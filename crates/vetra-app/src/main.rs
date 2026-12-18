@@ -1,0 +1,79 @@
+use std::path::{Path, PathBuf};
+use tracing::info;
+#[cfg(feature = "cef")]
+use tracing::warn;
+use vetra_engine::{StubEngine, WebEngine};
+use vetra_ui::{AppConfig, run_app};
+
+const DEFAULT_THEME_CSS: &str = include_str!("../../../assets/default_theme.css");
+const DEFAULT_INIT_JS: &str = include_str!("../../../assets/default_init.js");
+
+fn ensure_profile_files(profile_dir: &Path) -> (PathBuf, PathBuf) {
+    let _ = std::fs::create_dir_all(profile_dir);
+    let theme_path = profile_dir.join("theme.css");
+    let script_path = profile_dir.join("init.js");
+
+    if !theme_path.exists() {
+        let _ = std::fs::write(&theme_path, DEFAULT_THEME_CSS);
+    }
+    if !script_path.exists() {
+        let _ = std::fs::write(&script_path, DEFAULT_INIT_JS);
+    }
+    (theme_path, script_path)
+}
+
+fn main() {
+    #[cfg(feature = "cef")]
+    if let Some(exit_code) = vetra_engine_cef::try_execute_subprocess() {
+        std::process::exit(exit_code);
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "vetra=info,warn".into()),
+        )
+        .init();
+
+    let profile_dir = std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("profile");
+    let (theme_path, script_path) = ensure_profile_files(&profile_dir);
+
+    let engine: Box<dyn WebEngine> = build_engine(&profile_dir);
+    info!(
+        backend = engine.backend_name(),
+        theme = %theme_path.display(),
+        script = %script_path.display(),
+        "Starting Vetra MVP v0.1"
+    );
+
+    run_app(
+        engine,
+        AppConfig {
+            theme_path,
+            script_path,
+            initial_urls: vec![
+                "https://example.com".to_string(),
+                "https://www.rust-lang.org".to_string(),
+            ],
+        },
+    );
+}
+
+fn build_engine(profile_dir: &Path) -> Box<dyn WebEngine> {
+    #[cfg(feature = "cef")]
+    {
+        if std::env::var("VETRA_ENGINE").as_deref() != Ok("stub") {
+            let cache_dir = profile_dir.join("cef_cache");
+            match vetra_engine_cef::CefEngine::new(Some(&cache_dir)) {
+                Ok(cef) => return Box::new(cef),
+                Err(err) => {
+                    warn!(%err, "Falling back to StubEngine");
+                }
+            }
+        }
+    }
+    let _ = profile_dir;
+    Box::new(StubEngine::default())
+}

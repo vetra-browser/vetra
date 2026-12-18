@@ -1,0 +1,39 @@
+# Vetra — Project Vision & Engineering Rules
+
+## Vision & Goals
+
+**Vetra** is a fast, lightweight native desktop browser written from scratch in **Rust** (Windows first, cross-platform architecture from day one, with a platform-independent core reusable on mobile).
+
+### Core Pillars
+1. **Speed & low footprint** — 100% native GPU-rendered UI (no Electron/React/web UI for browser chrome), zero lag with hundreds of tabs, aggressive out-of-the-box freeze/discard of inactive tabs.
+2. **Pixel-level panel customization** — layout and styling of browser chrome panels driven by an external user `theme.css` (CSS subset: flex/grid, sizing, spacing, colors, gradients, borders, border-radius, `order`, `opacity`, `transition`, `:hover`, state classes) with live hot-reload and no browser recompilation.
+3. **Scriptable panel behavior** — embedded lightweight scripting engine (**QuickJS** via `rquickjs`, ES2020+ JS, no heavy V8 and no DOM) controlling panels, hotkeys, auto-hide, and tab lifecycle through an explicit Rust API with hot-reload (`init.js`).
+4. **Decoupled web rendering engine** — strict `WebEngine` trait boundary between chrome/core and the rendering engine. Starts with **Blink (CEF)** in native child-window mode (with GPUI `WindowKind::PopUp` overlays when needed), designed so **Servo** or another experimental engine can be plugged in later as a second backend.
+
+## Architecture (Cargo Workspace)
+
+- `crates/vetra-core` — platform-independent core: tab/group/tree/split model, LRU/idle discard policy, URL normalization, CSS subset parser (`cssparser`), QuickJS scripting engine (`rquickjs`).
+- `crates/vetra-engine` — `WebEngine` trait, `EngineEvent`, `ViewportRect`, `EngineError`, and `StubEngine` for headless/UI-only testing.
+- `crates/vetra-engine-cef` — Blink backend on `cef` (native child `HWND` on Windows, real process/browser teardown on `discard_tab`, multi-process subprocess hook).
+- `crates/vetra-ui` — native GPU UI on **GPUI** (`gpui` + `gpui_platform`), CSS-to-GPUI bridge, live `notify` hot-reload for `theme.css` and `init.js`.
+- `crates/vetra-app` — desktop binary wiring subprocess entry, user profile bootstrap (`profile/theme.css`, `profile/init.js`), `WebEngine`, and `vetra-ui`.
+
+## Dependency & Toolchain Policy
+
+- **Latest & up-to-date first**: always target the newest actual versions of the Rust toolchain, GPUI, CEF, and crate dependencies.
+- **Prefer stable releases**: use the latest stable versions by default.
+- **Pre-releases / betas**: allowed when justified, **only after asking and confirming with the user**.
+- Keep crate versions aligned across the workspace via `[workspace.dependencies]` in the root `Cargo.toml`.
+
+## Local Dev Notes (Windows)
+
+- Build/test commands (`cargo check`, `cargo test`, `cargo build`) require MSVC `link.exe` and (on first run) network access for crates / CEF binaries.
+- Use `VETRA_ENGINE=stub` or `--no-default-features` to launch/check the GPUI shell without initializing CEF.
+
+## Engineering Invariants & Verification Gate
+
+1. **No synchronous Win32/CEF calls inside GPUI callbacks**: `render()`, `on_mouse_down()`, `on_key_down()`, and `on_tick()` must NEVER synchronously invoke Win32 window calls (`SetWindowPos`, `ShowWindow`, `DestroyWindow`) or CEF calls (`browser_host_create_browser`, `close_browser`, `do_message_loop_work`). Enqueue commands into `CefEngine`'s `pending_ops` and execute them strictly inside `WebEngine::tick()` **outside** GPUI's `App`/`Window` borrow.
+2. **Never hold a `Mutex` across Win32/CEF calls**: copy/take the needed handles or ops, release the lock, then call Win32/CEF. Re-entrant Win32 callbacks will otherwise deadlock.
+3. **Child-HWND close contract in CEF**: `LifeSpanHandler::do_close` MUST return `1` for embedded child `HWND`s on Windows and defer `DestroyWindow(child_hwnd)` to `tick()` — otherwise CEF posts `WM_CLOSE` to the top-level GPUI parent window.
+4. **Verify crate/API contracts in source before coding**: when integrating new CEF handlers or GPUI window/focus/input APIs, inspect the exact local crate signatures and docs first rather than coding from memory.
+5. **Live CEF test gate**: never report a core browser feature or bugfix as done on `cargo build` alone. Every core lifecycle operation (launch, open tab, switch tab, navigate, freeze/discard, close tab, close last tab, clean window close) must be covered by automated tests (including live `vetra.exe` CEF tests in `crates/vetra-app/tests/smoke.rs`) and pass `cargo test --workspace` with zero panics, zero `RefCell` errors, and zero `FATAL` logs.

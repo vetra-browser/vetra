@@ -1,0 +1,21 @@
+[package]
+name = "vetra-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vetra"
+path = "src/main.rs"
+
+[features]
+default = ["cef"]
+cef = ["dep:vetra-engine-cef"]
+
+[dependencies]
+tracing.workspace = true
+tracing-subscriber.workspace = true
+vetra-core = { path = "../vetra-core" }
+vetra-engine = { path = "../vetra-engine" }
+vetra-engine-cef = { path = "../vetra-engine-cef", optional = true }
+vetra-ui = { path = "../vetra-ui" }

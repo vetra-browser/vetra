@@ -1,0 +1,11 @@
+[package]
+name = "vetra-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cssparser.workspace = true
+rquickjs.workspace = true
+serde.workspace = true
+thiserror.workspace = true

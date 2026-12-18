@@ -1,0 +1,19 @@
+[package]
+name = "vetra-engine-cef"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cef = { workspace = true, default-features = false, features = ["resources"] }
+raw-window-handle.workspace = true
+tracing.workspace = true
+vetra-core = { path = "../vetra-core" }
+vetra-engine = { path = "../vetra-engine" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

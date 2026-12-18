@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vetra-core",
+    "crates/vetra-engine",
+    "crates/vetra-engine-cef",
+    "crates/vetra-ui",
+    "crates/vetra-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+cssparser = "0.38"
+rquickjs = "0.15"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+notify = "9"
+gpui = "0.3"
+gpui_platform = "0.3"
+cef = "158.1"
+raw-window-handle = "0.6"

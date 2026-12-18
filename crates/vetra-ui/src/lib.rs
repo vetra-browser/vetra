@@ -1,0 +1,1096 @@
+mod style_bridge;
+
+use gpui::{
+    App, Bounds, ClipboardItem, Context, FocusHandle, IntoElement, KeyDownEvent, MouseMoveEvent,
+    Render, ShapedLine, SharedString, TextAlign, TextRun, Window, WindowBounds, WindowOptions,
+    bounds, canvas, div, fill, point, prelude::*, px, rgba, size,
+};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use raw_window_handle::HasWindowHandle;
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+use vetra_core::model::normalize_url;
+use vetra_core::{
+    BrowserCommand, BrowserEvent, BrowserState, DiscardPolicy, ScriptEngine, StyleSheet, TabId,
+    TabLifecycle, TextInputState, parse_stylesheet,
+};
+use vetra_engine::{EngineEvent, ViewportRect, WebEngine};
+
+use crate::style_bridge::{apply_hover, apply_style};
+
+pub struct AppConfig {
+    pub theme_path: PathBuf,
+    pub script_path: PathBuf,
+    pub initial_urls: Vec<String>,
+}
+
+pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
+    // Keep a handle to the engine outside GPUI's run loop so `CefEngine::shutdown()`
+    // never runs mid-loop and consumes GPUI's `WM_QUIT` message.
+    let engine_rc: Rc<dyn WebEngine> = Rc::from(engine);
+    let engine_for_app = engine_rc.clone();
+    let quitting = Arc::new(AtomicBool::new(false));
+    let quitting_for_app = quitting.clone();
+
+    gpui_platform::application().run(move |cx: &mut App| {
+        let window_bounds = WindowBounds::Windowed(bounds(
+            point(px(120.0), px(80.0)),
+            size(px(1280.0), px(820.0)),
+        ));
+        let engine_for_window = engine_for_app.clone();
+        let quitting_for_window = quitting_for_app.clone();
+        let quitting_for_close = quitting_for_app.clone();
+        let cfg = AppConfig {
+            theme_path: config.theme_path.clone(),
+            script_path: config.script_path.clone(),
+            initial_urls: config.initial_urls.clone(),
+        };
+
+        cx.on_window_closed(move |cx, _window_id| {
+            info!(remaining = cx.windows().len(), "GPUI window closed");
+            if cx.windows().is_empty() {
+                quitting_for_close.store(true, Ordering::Release);
+                cx.quit();
+            }
+        })
+        .detach();
+
+        info!("Opening GPUI window");
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(window_bounds),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    VetraWindow::new(engine_for_window, quitting_for_window, cfg, window, cx)
+                })
+            },
+        );
+        cx.spawn(async move |_cx| match open_task.await {
+            Ok(_) => info!("GPUI window opened"),
+            Err(err) => tracing::error!(%err, "Failed to open GPUI window"),
+        })
+        .detach();
+        cx.activate(true);
+    });
+
+    engine_rc.shutdown();
+}
+
+struct VetraWindow {
+    state: BrowserState,
+    stylesheet: StyleSheet,
+    script_engine: Option<ScriptEngine>,
+    engine: Rc<dyn WebEngine>,
+    host_attached: Rc<RefCell<bool>>,
+    last_viewport: Rc<RefCell<ViewportRect>>,
+    config: AppConfig,
+    address_input: TextInputState,
+    address_focused: bool,
+    address_dragging: bool,
+    address_line: Rc<RefCell<Option<ShapedLine>>>,
+    address_text_origin_x: Rc<RefCell<f32>>,
+    status_message: String,
+    focus_handle: FocusHandle,
+    theme_dirty: Arc<AtomicBool>,
+    script_dirty: Arc<AtomicBool>,
+    _watcher: Option<RecommendedWatcher>,
+    pointer_near_top: bool,
+    last_sweep: Instant,
+}
+
+impl VetraWindow {
+    fn new(
+        engine_rc: Rc<dyn WebEngine>,
+        quitting: Arc<AtomicBool>,
+        config: AppConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut state = BrowserState::new(DiscardPolicy {
+            max_live_tabs: 3,
+            idle_discard_after: Duration::from_secs(120),
+            protect_pinned: true,
+        });
+
+        for (idx, url) in config.initial_urls.iter().enumerate() {
+            state.open_tab(url.clone(), idx == 0);
+        }
+        if state.tabs.is_empty() {
+            state.open_tab("https://example.com", true);
+        }
+
+        let initial_addr = state
+            .active_tab()
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+
+        let stylesheet = load_stylesheet_file(&config.theme_path);
+        let mut script_engine = match ScriptEngine::new() {
+            Ok(se) => Some(se),
+            Err(err) => {
+                warn!(%err, "Failed to initialize QuickJS");
+                None
+            }
+        };
+
+        let mut status_message =
+            format!("Backend: {} | theme.css loaded", engine_rc.backend_name());
+        if let Some(ref mut se) = script_engine
+            && let Ok(src) = std::fs::read_to_string(&config.script_path)
+        {
+            match se.load_script(&src) {
+                Ok(cmds) => {
+                    for cmd in cmds {
+                        if let BrowserCommand::Log { message } = cmd {
+                            status_message = message;
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(%err, "Failed to execute init.js");
+                    status_message = format!("Script error: {err}");
+                }
+            }
+        }
+
+        let theme_dirty = Arc::new(AtomicBool::new(false));
+        let script_dirty = Arc::new(AtomicBool::new(false));
+        let watcher = start_file_watcher(
+            config.theme_path.clone(),
+            config.script_path.clone(),
+            theme_dirty.clone(),
+            script_dirty.clone(),
+        );
+
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
+        let host_attached = Rc::new(RefCell::new(false));
+        let last_viewport = Rc::new(RefCell::new(ViewportRect::default()));
+
+        // Spawn 16ms UI/engine pump loop (CEF message loop + hot-reload + idle tab discard).
+        // Pump the engine OUTSIDE `this.update` so Win32 messages dispatched by CEF
+        // cannot re-enter GPUI while `App` is mutably borrowed.
+        let engine_for_pump = engine_rc.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                if quitting.load(Ordering::Acquire) {
+                    break;
+                }
+                engine_for_pump.tick();
+                if quitting.load(Ordering::Acquire) {
+                    break;
+                }
+                let keep_going = this.update(cx, |view, cx| {
+                    view.on_tick(cx);
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            state,
+            stylesheet,
+            script_engine,
+            engine: engine_rc,
+            host_attached,
+            last_viewport,
+            config,
+            address_input: TextInputState::new(initial_addr),
+            address_focused: false,
+            address_dragging: false,
+            address_line: Rc::new(RefCell::new(None)),
+            address_text_origin_x: Rc::new(RefCell::new(0.0)),
+            status_message,
+            focus_handle,
+            theme_dirty,
+            script_dirty,
+            _watcher: watcher,
+            pointer_near_top: false,
+            last_sweep: Instant::now(),
+        }
+    }
+
+    fn on_tick(&mut self, cx: &mut Context<Self>) {
+        let mut needs_redraw = false;
+
+        // 1. Drain engine events (tick already ran outside App borrow).
+        let events = self.engine.drain_events();
+
+        for ev in events {
+            match ev {
+                EngineEvent::UrlChanged { tab_id, url } => {
+                    if let Some(tab) = self.state.tab_mut(tab_id) {
+                        tab.url = url.clone();
+                    }
+                    if self.state.active_tab == Some(tab_id) && !self.address_focused {
+                        self.address_input.set_text(url);
+                    }
+                    needs_redraw = true;
+                }
+                EngineEvent::TitleChanged { tab_id, title } => {
+                    if let Some(tab) = self.state.tab_mut(tab_id) {
+                        tab.title = title;
+                    }
+                    needs_redraw = true;
+                }
+                EngineEvent::LoadingStateChanged {
+                    tab_id,
+                    is_loading,
+                    can_go_back,
+                    can_go_forward,
+                } => {
+                    if let Some(tab) = self.state.tab_mut(tab_id) {
+                        tab.is_loading = is_loading;
+                        tab.can_go_back = can_go_back;
+                        tab.can_go_forward = can_go_forward;
+                    }
+                    needs_redraw = true;
+                }
+                EngineEvent::HotkeyIntercepted { shortcut } => {
+                    self.dispatch_shortcut(&shortcut);
+                    needs_redraw = true;
+                }
+            }
+        }
+
+        // 2. Hot-reload theme.css
+        if self.theme_dirty.swap(false, Ordering::AcqRel) {
+            self.stylesheet = load_stylesheet_file(&self.config.theme_path);
+            self.status_message = "Hot-reloaded theme.css".to_string();
+            info!("Hot-reloaded theme.css");
+            needs_redraw = true;
+        }
+
+        // 3. Hot-reload init.js
+        if self.script_dirty.swap(false, Ordering::AcqRel)
+            && let Ok(src) = std::fs::read_to_string(&self.config.script_path)
+            && let Some(ref mut se) = self.script_engine
+        {
+            match se.load_script(&src) {
+                Ok(cmds) => {
+                    self.apply_script_commands(cmds);
+                    self.status_message = "Hot-reloaded init.js".to_string();
+                    info!("Hot-reloaded init.js");
+                }
+                Err(err) => {
+                    warn!(%err, "Failed to hot-reload init.js");
+                    self.status_message = format!("init.js error: {err}");
+                }
+            }
+            needs_redraw = true;
+        }
+
+        // 4. Periodic idle tab discard sweep (every 5 seconds).
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_sweep) >= Duration::from_secs(5) {
+            self.last_sweep = now;
+            let discarded = self.state.sweep_idle_tabs(now);
+            if !discarded.is_empty() {
+                for id in &discarded {
+                    let _ = self.engine.discard_tab(*id);
+                }
+                self.status_message = format!("Auto-discarded {} idle tab(s)", discarded.len());
+                needs_redraw = true;
+            }
+        }
+
+        if needs_redraw {
+            cx.notify();
+        }
+    }
+
+    fn sync_active_tab_with_engine(&mut self) {
+        if !*self.host_attached.borrow() {
+            return;
+        }
+        if let Some(tab) = self.state.active_tab().cloned() {
+            let _ = self.engine.ensure_tab_loaded(tab.id, &tab.url);
+            let _ = self.engine.set_active_tab(tab.id);
+        }
+    }
+
+    fn activate_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
+        let discarded = self.state.activate_tab(id);
+        if let Some(tab) = self.state.active_tab() {
+            self.address_input.set_text(tab.url.clone());
+            self.address_focused = false;
+            self.address_dragging = false;
+        }
+        for dead_id in discarded {
+            let _ = self.engine.discard_tab(dead_id);
+        }
+        self.sync_active_tab_with_engine();
+        if let Some(ref mut se) = self.script_engine
+            && let Ok(cmds) = se.emit_event(BrowserEvent::TabActivated(id.0))
+        {
+            self.apply_script_commands(cmds);
+        }
+        cx.notify();
+    }
+
+    fn open_new_tab(&mut self, url: String, cx: &mut Context<Self>) {
+        let id = self.state.open_tab(url, true);
+        self.activate_tab(id, cx);
+    }
+
+    fn close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
+        let _ = self.engine.discard_tab(id);
+        let next = self.state.close_tab(id);
+        if let Some(next_id) = next {
+            self.activate_tab(next_id, cx);
+        } else {
+            self.open_new_tab("https://example.com".to_string(), cx);
+        }
+    }
+
+    fn navigate_active(&mut self, raw_input: &str, cx: &mut Context<Self>) {
+        let url = normalize_url(raw_input);
+        self.address_input.set_text(url.clone());
+        self.address_focused = false;
+        self.address_dragging = false;
+        if let Some(active_id) = self.state.active_tab {
+            if let Some(tab) = self.state.tab_mut(active_id) {
+                tab.url = url.clone();
+            }
+            let _ = self.engine.ensure_tab_loaded(active_id, &url);
+            let _ = self.engine.navigate(active_id, &url);
+        }
+        cx.notify();
+    }
+
+    fn discard_inactive_tabs(&mut self, cx: &mut Context<Self>) {
+        let discarded = self.state.discard_all_inactive();
+        for id in &discarded {
+            let _ = self.engine.discard_tab(*id);
+        }
+        self.status_message = format!("Discarded {} inactive tab(s)", discarded.len());
+        cx.notify();
+    }
+
+    fn apply_script_commands(&mut self, commands: Vec<BrowserCommand>) {
+        for cmd in commands {
+            match cmd {
+                BrowserCommand::SetPanelVisible { panel, visible } => {
+                    self.state.set_panel_visible(&panel, visible);
+                }
+                BrowserCommand::DiscardInactiveTabs => {
+                    let discarded = self.state.discard_all_inactive();
+                    for id in &discarded {
+                        let _ = self.engine.discard_tab(*id);
+                    }
+                    self.status_message = format!("Discarded {} inactive tab(s)", discarded.len());
+                }
+                BrowserCommand::OpenTab { url } => {
+                    let id = self.state.open_tab(normalize_url(&url), true);
+                    let _ = self.state.activate_tab(id);
+                    self.sync_active_tab_with_engine();
+                }
+                BrowserCommand::CloseActiveTab => {
+                    if let Some(active) = self.state.active_tab {
+                        let _ = self.engine.discard_tab(active);
+                        let next = self.state.close_tab(active);
+                        if let Some(next_id) = next {
+                            let discarded = self.state.activate_tab(next_id);
+                            for dead_id in discarded {
+                                let _ = self.engine.discard_tab(dead_id);
+                            }
+                        } else {
+                            let id = self.state.open_tab("https://example.com".to_string(), true);
+                            let _ = self.state.activate_tab(id);
+                        }
+                        if let Some(tab) = self.state.active_tab() {
+                            self.address_input.set_text(tab.url.clone());
+                        }
+                        self.sync_active_tab_with_engine();
+                    }
+                }
+                BrowserCommand::Navigate { url } => {
+                    let normalized = normalize_url(&url);
+                    self.address_input.set_text(normalized.clone());
+                    if let Some(active_id) = self.state.active_tab {
+                        if let Some(tab) = self.state.tab_mut(active_id) {
+                            tab.url = normalized.clone();
+                        }
+                        let _ = self.engine.ensure_tab_loaded(active_id, &normalized);
+                        let _ = self.engine.navigate(active_id, &normalized);
+                    }
+                }
+                BrowserCommand::ActivateTab { index } => {
+                    if let Some(target_id) = self.state.tabs.get(index).map(|t| t.id) {
+                        let discarded = self.state.activate_tab(target_id);
+                        for dead_id in discarded {
+                            let _ = self.engine.discard_tab(dead_id);
+                        }
+                        if let Some(tab) = self.state.active_tab() {
+                            self.address_input.set_text(tab.url.clone());
+                        }
+                        self.sync_active_tab_with_engine();
+                    }
+                }
+                BrowserCommand::Log { message } => {
+                    info!(script_log = %message);
+                    self.status_message = message;
+                }
+            }
+        }
+    }
+
+    fn dispatch_shortcut(&mut self, shortcut: &str) -> bool {
+        if let Some(ref mut se) = self.script_engine
+            && let Ok((true, cmds)) = se.trigger_hotkey(shortcut)
+        {
+            self.apply_script_commands(cmds);
+            return true;
+        }
+        false
+    }
+
+    fn address_index_for_x(&self, window_x: f32) -> usize {
+        let origin_x = *self.address_text_origin_x.borrow();
+        let rel_x = (window_x - origin_x).max(0.0);
+        if let Some(ref line) = *self.address_line.borrow() {
+            line.closest_index_for_x(px(rel_x))
+        } else {
+            self.address_input.text().len()
+        }
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let ctrl = ks.modifiers.control || ks.modifiers.platform;
+        let shift = ks.modifiers.shift;
+        let alt = ks.modifiers.alt;
+        let key_lower = ks.key.to_lowercase();
+
+        // Address bar editing takes priority for text/selection/clipboard shortcuts.
+        if self.address_focused {
+            if ctrl && !alt {
+                match key_lower.as_str() {
+                    "a" | "ф" => {
+                        self.address_input.select_all();
+                        cx.notify();
+                        return;
+                    }
+                    "c" | "с" => {
+                        if self.address_input.has_selection() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                self.address_input.selected_text().to_string(),
+                            ));
+                        }
+                        return;
+                    }
+                    "x" | "ч" => {
+                        if let Some(cut) = self.address_input.cut_selected() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "v" | "м" => {
+                        if let Some(item) = cx.read_from_clipboard()
+                            && let Some(text) = item.text()
+                        {
+                            self.address_input.insert_str(&text);
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "l" | "д" => {
+                        self.address_input.select_all();
+                        cx.notify();
+                        return;
+                    }
+                    "left" => {
+                        self.address_input.move_left(shift, true);
+                        cx.notify();
+                        return;
+                    }
+                    "right" => {
+                        self.address_input.move_right(shift, true);
+                        cx.notify();
+                        return;
+                    }
+                    "backspace" => {
+                        self.address_input.backspace(true);
+                        cx.notify();
+                        return;
+                    }
+                    "delete" => {
+                        self.address_input.delete(true);
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            } else if !ctrl && !alt {
+                match key_lower.as_str() {
+                    "enter" => {
+                        let target = self.address_input.text().to_string();
+                        self.navigate_active(&target, cx);
+                        return;
+                    }
+                    "escape" => {
+                        self.address_focused = false;
+                        self.address_dragging = false;
+                        if let Some(tab) = self.state.active_tab() {
+                            self.address_input.set_text(tab.url.clone());
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    "left" => {
+                        self.address_input.move_left(shift, false);
+                        cx.notify();
+                        return;
+                    }
+                    "right" => {
+                        self.address_input.move_right(shift, false);
+                        cx.notify();
+                        return;
+                    }
+                    "home" => {
+                        self.address_input.move_home(shift);
+                        cx.notify();
+                        return;
+                    }
+                    "end" => {
+                        self.address_input.move_end(shift);
+                        cx.notify();
+                        return;
+                    }
+                    "backspace" => {
+                        self.address_input.backspace(false);
+                        cx.notify();
+                        return;
+                    }
+                    "delete" => {
+                        self.address_input.delete(false);
+                        cx.notify();
+                        return;
+                    }
+                    _ => {
+                        if let Some(ref ch) = ks.key_char
+                            && !ch.chars().any(char::is_control)
+                        {
+                            self.address_input.insert_str(ch);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        if ctrl {
+            let mut parts = Vec::new();
+            parts.push("Ctrl");
+            if shift {
+                parts.push("Shift");
+            }
+            if alt {
+                parts.push("Alt");
+            }
+            let key_upper = ks.key.to_ascii_uppercase();
+            parts.push(&key_upper);
+            let shortcut = parts.join("+");
+
+            if self.dispatch_shortcut(&shortcut) {
+                cx.notify();
+                return;
+            }
+
+            match key_lower.as_str() {
+                "t" | "е" => {
+                    self.open_new_tab("https://example.com".to_string(), cx);
+                }
+                "w" | "ц" => {
+                    if let Some(active) = self.state.active_tab {
+                        self.close_tab(active, cx);
+                    }
+                }
+                "l" | "д" => {
+                    self.address_focused = true;
+                    self.address_dragging = false;
+                    self.address_input.select_all();
+                    self.focus_handle.focus(window, cx);
+                    let _ = self.engine.focus_host();
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.address_dragging && self.address_focused {
+            let idx = self.address_index_for_x(f32::from(event.position.x));
+            self.address_input.set_cursor(idx, true);
+            cx.notify();
+        }
+
+        let near_top = f32::from(event.position.y) <= 44.0;
+        if near_top != self.pointer_near_top {
+            self.pointer_near_top = near_top;
+            if let Some(ref mut se) = self.script_engine
+                && let Ok(cmds) = se.emit_event(BrowserEvent::PointerTopEdge(near_top))
+            {
+                self.apply_script_commands(cmds);
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let bar_style = self.stylesheet.resolve(Some("tab-bar"), &[]);
+        let mut bar = apply_style(div().id("tab-bar"), &bar_style).items_center();
+
+        for tab in &self.state.tabs {
+            let is_active = self.state.active_tab == Some(tab.id);
+            let is_discarded = tab.lifecycle == TabLifecycle::Discarded;
+            let mut classes = vec!["tab"];
+            if is_active {
+                classes.push("active");
+            }
+            if is_discarded {
+                classes.push("discarded");
+            }
+
+            let decl = self.stylesheet.resolve(None, &classes);
+            let hover_decl = self.stylesheet.resolve_hover(None, &classes);
+            let tab_id = tab.id;
+            let label = if is_discarded {
+                format!("💤 {}", truncate_title(&tab.title, 26))
+            } else {
+                truncate_title(&tab.title, 28)
+            };
+
+            let tab_el = apply_style(div(), &decl)
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .hover(move |s| apply_hover(s, &hover_decl))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.activate_tab(tab_id, cx);
+                    }),
+                )
+                .child(SharedString::from(label))
+                .child(
+                    div()
+                        .px_1()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(tab_id, cx);
+                            }),
+                        )
+                        .child("×"),
+                );
+
+            bar = bar.child(tab_el);
+        }
+
+        let btn_decl = self.stylesheet.resolve(None, &["nav-btn"]);
+        let btn_hover = self.stylesheet.resolve_hover(None, &["nav-btn"]);
+        let new_tab_btn = apply_style(div(), &btn_decl)
+            .cursor_pointer()
+            .hover(move |s| apply_hover(s, &btn_hover))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.open_new_tab("https://example.com".to_string(), cx);
+                }),
+            )
+            .child("+");
+
+        bar.child(new_tab_btn)
+    }
+
+    fn render_url_bar(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let bar_style = self.stylesheet.resolve(Some("url-bar"), &[]);
+        let btn_decl = self.stylesheet.resolve(None, &["nav-btn"]);
+        let btn_hover = self.stylesheet.resolve_hover(None, &["nav-btn"]);
+        let input_decl = self.stylesheet.resolve(Some("address-input"), &[]);
+        let input_hover = self.stylesheet.resolve_hover(Some("address-input"), &[]);
+
+        type NavAction = Box<dyn Fn(&mut VetraWindow, &mut Context<VetraWindow>)>;
+        let make_btn = |label: &'static str, on_click: NavAction| {
+            let h = btn_hover.clone();
+            apply_style(div(), &btn_decl)
+                .cursor_pointer()
+                .hover(move |s| apply_hover(s, &h))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| on_click(this, cx)),
+                )
+                .child(label)
+        };
+
+        let back_btn = make_btn(
+            "←",
+            Box::new(|this, _| {
+                if let Some(id) = this.state.active_tab {
+                    let _ = this.engine.go_back(id);
+                }
+            }),
+        );
+        let fwd_btn = make_btn(
+            "→",
+            Box::new(|this, _| {
+                if let Some(id) = this.state.active_tab {
+                    let _ = this.engine.go_forward(id);
+                }
+            }),
+        );
+        let reload_btn = make_btn(
+            "↻",
+            Box::new(|this, _| {
+                if let Some(id) = this.state.active_tab {
+                    let _ = this.engine.reload(id);
+                }
+            }),
+        );
+        let freeze_btn = make_btn(
+            "💤 Freeze",
+            Box::new(|this, cx| {
+                this.discard_inactive_tabs(cx);
+            }),
+        );
+
+        let focused = self.address_focused;
+        let text_value = self.address_input.text().to_string();
+        let is_placeholder = !focused && text_value.is_empty();
+        let display_text: SharedString = if is_placeholder {
+            SharedString::from("Enter URL or search...")
+        } else {
+            SharedString::from(text_value)
+        };
+        let sel_range = self.address_input.selected_range();
+        let cursor_idx = self.address_input.cursor();
+        let address_line = self.address_line.clone();
+        let address_origin_x = self.address_text_origin_x.clone();
+
+        let text_canvas = canvas(
+            |_bounds, _window, _cx| {},
+            move |bounds, (), window, cx| {
+                let text_style = window.text_style();
+                let font_size = text_style.font_size.to_pixels(window.rem_size());
+                let line_height = (font_size * 1.35).max(px(18.0));
+                let text_color = if is_placeholder {
+                    rgba(0x9ca3afaa).into()
+                } else {
+                    text_style.color
+                };
+                let run = TextRun {
+                    len: display_text.len(),
+                    font: text_style.font(),
+                    color: text_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line =
+                    window
+                        .text_system()
+                        .shape_line(display_text.clone(), font_size, &[run], None);
+
+                let text_y =
+                    bounds.origin.y + ((bounds.size.height - line_height) * 0.5).max(px(0.0));
+                let text_origin = point(bounds.origin.x, text_y);
+
+                *address_origin_x.borrow_mut() = f32::from(bounds.origin.x);
+
+                if focused && sel_range.start != sel_range.end {
+                    let start_x = line.x_for_index(sel_range.start);
+                    let end_x = line.x_for_index(sel_range.end);
+                    let sel_bounds = Bounds::new(
+                        point(bounds.origin.x + start_x, text_y),
+                        size((end_x - start_x).max(px(2.0)), line_height),
+                    );
+                    window.paint_quad(fill(sel_bounds, rgba(0x3b82f666)));
+                }
+
+                let _ = line.paint(text_origin, line_height, TextAlign::Left, None, window, cx);
+
+                if focused {
+                    let caret_x = line.x_for_index(cursor_idx);
+                    let caret_bounds = Bounds::new(
+                        point(bounds.origin.x + caret_x, text_y),
+                        size(px(2.0), line_height),
+                    );
+                    window.paint_quad(fill(caret_bounds, rgba(0x93c5fdff)));
+                }
+
+                if !is_placeholder {
+                    *address_line.borrow_mut() = Some(line);
+                } else {
+                    *address_line.borrow_mut() = None;
+                }
+            },
+        )
+        .w_full()
+        .h(px(22.0));
+
+        let mut addr_box = apply_style(div(), &input_decl)
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .cursor_text()
+            .hover(move |s| apply_hover(s, &input_hover))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    let _ = this.engine.focus_host();
+                    if !this.address_focused {
+                        this.address_focused = true;
+                        this.address_dragging = false;
+                        this.address_input.select_all();
+                    } else {
+                        let idx = this.address_index_for_x(f32::from(event.position.x));
+                        if event.click_count >= 3 {
+                            this.address_input.select_all();
+                            this.address_dragging = false;
+                        } else if event.click_count == 2 {
+                            this.address_input.select_word_at(idx);
+                            this.address_dragging = false;
+                        } else {
+                            this.address_input.set_cursor(idx, event.modifiers.shift);
+                            this.address_dragging = true;
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(text_canvas);
+
+        if focused {
+            addr_box = addr_box.border_color(rgba(0x60a5faff));
+        }
+
+        apply_style(div().id("url-bar"), &bar_style)
+            .items_center()
+            .child(back_btn)
+            .child(fwd_btn)
+            .child(reload_btn)
+            .child(addr_box)
+            .child(freeze_btn)
+    }
+
+    fn render_viewport_slot(&self) -> impl IntoElement {
+        let engine_rc = self.engine.clone();
+        let host_attached = self.host_attached.clone();
+        let last_viewport = self.last_viewport.clone();
+        let active_tab = self.state.active_tab().cloned();
+        let backend_name = self.engine.backend_name();
+
+        let slot_canvas = canvas(
+            move |bounds, window, _cx| {
+                let scale = window.scale_factor();
+                let rect = ViewportRect {
+                    x: (f32::from(bounds.origin.x) * scale).round() as i32,
+                    y: (f32::from(bounds.origin.y) * scale).round() as i32,
+                    width: (f32::from(bounds.size.width) * scale).max(1.0).round() as u32,
+                    height: (f32::from(bounds.size.height) * scale).max(1.0).round() as u32,
+                };
+
+                let mut attached = host_attached.borrow_mut();
+                if !*attached {
+                    match window.window_handle() {
+                        Ok(wh) => {
+                            info!(?rect, "Attaching web engine to GPUI host window");
+                            match engine_rc.attach_host(wh.as_raw(), rect) {
+                                Ok(()) => {
+                                    *attached = true;
+                                    *last_viewport.borrow_mut() = rect;
+                                    if let Some(ref tab) = active_tab {
+                                        info!(tab_id = ?tab.id, url = %tab.url, "Ensuring initial tab loaded");
+                                        if let Err(err) =
+                                            engine_rc.ensure_tab_loaded(tab.id, &tab.url)
+                                        {
+                                            warn!(%err, "ensure_tab_loaded failed");
+                                        }
+                                        if let Err(err) = engine_rc.set_active_tab(tab.id) {
+                                            warn!(%err, "set_active_tab failed");
+                                        }
+                                    }
+                                }
+                                Err(err) => warn!(%err, "attach_host failed"),
+                            }
+                        }
+                        Err(err) => warn!(%err, "window_handle() failed"),
+                    }
+                } else if *last_viewport.borrow() != rect {
+                    *last_viewport.borrow_mut() = rect;
+                    let _ = engine_rc.set_viewport(rect);
+                }
+            },
+            |_bounds, _state, _window, _cx| {},
+        )
+        .size_full();
+
+        let fallback_label = if backend_name == "stub" {
+            let url = self
+                .state
+                .active_tab()
+                .map(|t| t.url.clone())
+                .unwrap_or_default();
+            Some(format!(
+                "StubEngine viewport — {url}\n(Launch with CEF binaries to render live Chromium)"
+            ))
+        } else {
+            None
+        };
+
+        let mut container = div().relative().flex_1().size_full().child(slot_canvas);
+        if let Some(msg) = fallback_label {
+            container = container.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(SharedString::from(msg)),
+            );
+        }
+        container
+    }
+}
+
+impl Render for VetraWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root_style = self.stylesheet.resolve(Some("root"), &[]);
+        let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
+        let status_style = self.stylesheet.resolve(Some("status-bar"), &[]);
+
+        // Respect CSS `order` on panels (#tab-bar vs #url-bar).
+        let mut chrome_panels: Vec<(i32, gpui::Stateful<gpui::Div>)> = Vec::new();
+        if self.state.is_panel_visible("tab-bar") {
+            let order = self
+                .stylesheet
+                .resolve(Some("tab-bar"), &[])
+                .order
+                .unwrap_or(1);
+            chrome_panels.push((order, self.render_tab_bar(cx)));
+        }
+        if self.state.is_panel_visible("url-bar") {
+            let order = self
+                .stylesheet
+                .resolve(Some("url-bar"), &[])
+                .order
+                .unwrap_or(2);
+            chrome_panels.push((order, self.render_url_bar(cx)));
+        }
+        chrome_panels.sort_by_key(|(order, _)| *order);
+
+        let mut chrome = apply_style(div(), &chrome_style);
+        for (_, panel) in chrome_panels {
+            chrome = chrome.child(panel);
+        }
+
+        let live = self.state.live_tab_count();
+        let total = self.state.tabs.len();
+        let status_text = format!(
+            "Vetra MVP v0.1 | Live tabs: {live}/{total} | {} | Ctrl+B: tabs | Ctrl+Shift+B: auto-hide | Ctrl+Shift+D: freeze",
+            self.status_message
+        );
+        let status_bar = apply_style(div(), &status_style).child(SharedString::from(status_text));
+
+        apply_style(div(), &root_style)
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(Self::handle_mouse_move))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.address_dragging = false;
+                }),
+            )
+            .child(chrome)
+            .child(self.render_viewport_slot())
+            .child(status_bar)
+    }
+}
+
+fn load_stylesheet_file(path: &PathBuf) -> StyleSheet {
+    match std::fs::read_to_string(path) {
+        Ok(css) => match parse_stylesheet(&css) {
+            Ok(sheet) => sheet,
+            Err(err) => {
+                warn!(%err, "Failed to parse theme.css");
+                StyleSheet::default()
+            }
+        },
+        Err(err) => {
+            warn!(%err, path = %path.display(), "Failed to read theme.css");
+            StyleSheet::default()
+        }
+    }
+}
+
+fn start_file_watcher(
+    theme_path: PathBuf,
+    script_path: PathBuf,
+    theme_dirty: Arc<AtomicBool>,
+    script_dirty: Arc<AtomicBool>,
+) -> Option<RecommendedWatcher> {
+    let watch_dir = theme_path.parent()?.to_path_buf();
+    let theme_name = theme_path.file_name().map(|n| n.to_os_string());
+    let script_name = script_path.file_name().map(|n| n.to_os_string());
+
+    let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+        if let Ok(event) = res {
+            for p in event.paths {
+                if p.file_name().map(|n| n.to_os_string()) == theme_name {
+                    theme_dirty.store(true, Ordering::Release);
+                }
+                if p.file_name().map(|n| n.to_os_string()) == script_name {
+                    script_dirty.store(true, Ordering::Release);
+                }
+            }
+        }
+    })
+    .ok()?;
+
+    let _ = watcher.watch(&watch_dir, RecursiveMode::NonRecursive);
+    Some(watcher)
+}
+
+fn truncate_title(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}

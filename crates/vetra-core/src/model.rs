@@ -1,0 +1,387 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TabId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GroupId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TabLifecycle {
+    /// Currently visible and active in the viewport.
+    Active,
+    /// Loaded in memory in the web engine, but not currently visible.
+    Loaded,
+    /// Frozen (timers/JS throttled or suspended by engine).
+    Frozen,
+    /// Completely unloaded from the web engine; only metadata is retained.
+    Discarded,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Tab {
+    pub id: TabId,
+    pub title: String,
+    pub url: String,
+    pub lifecycle: TabLifecycle,
+    pub pinned: bool,
+    pub parent: Option<TabId>,
+    pub group: Option<GroupId>,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub is_loading: bool,
+    #[serde(skip, default = "Instant::now")]
+    pub last_active_at: Instant,
+}
+
+impl Tab {
+    pub fn new(id: TabId, url: impl Into<String>) -> Self {
+        let url = url.into();
+        let title = if url.is_empty() {
+            "New Tab".to_string()
+        } else {
+            url.clone()
+        };
+        Self {
+            id,
+            title,
+            url,
+            lifecycle: TabLifecycle::Discarded,
+            pinned: false,
+            parent: None,
+            group: None,
+            can_go_back: false,
+            can_go_forward: false,
+            is_loading: false,
+            last_active_at: Instant::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TabGroup {
+    pub id: GroupId,
+    pub name: String,
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitDirection {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PanelId(pub String);
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DiscardPolicy {
+    /// Maximum number of simultaneously live (Active + Loaded) tabs.
+    /// Any extra inactive tabs are aggressively discarded (LRU).
+    pub max_live_tabs: usize,
+    /// Inactive tabs older than this duration are eligible for automatic discard.
+    pub idle_discard_after: Duration,
+    /// Never auto-discard pinned tabs.
+    pub protect_pinned: bool,
+}
+
+impl Default for DiscardPolicy {
+    fn default() -> Self {
+        Self {
+            max_live_tabs: 4,
+            idle_discard_after: Duration::from_secs(5 * 60),
+            protect_pinned: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowserState {
+    next_tab_id: u64,
+    next_group_id: u64,
+    pub tabs: Vec<Tab>,
+    pub groups: HashMap<GroupId, TabGroup>,
+    pub active_tab: Option<TabId>,
+    pub discard_policy: DiscardPolicy,
+    pub hidden_panels: HashSet<String>,
+}
+
+impl Default for BrowserState {
+    fn default() -> Self {
+        Self::new(DiscardPolicy::default())
+    }
+}
+
+impl BrowserState {
+    pub fn new(discard_policy: DiscardPolicy) -> Self {
+        Self {
+            next_tab_id: 1,
+            next_group_id: 1,
+            tabs: Vec::new(),
+            groups: HashMap::new(),
+            active_tab: None,
+            discard_policy,
+            hidden_panels: HashSet::new(),
+        }
+    }
+
+    pub fn open_tab(&mut self, url: impl Into<String>, activate: bool) -> TabId {
+        let id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+        let mut tab = Tab::new(id, url);
+        if activate {
+            tab.lifecycle = TabLifecycle::Active;
+            tab.last_active_at = Instant::now();
+        } else {
+            tab.lifecycle = TabLifecycle::Discarded;
+        }
+        self.tabs.push(tab);
+        if activate {
+            self.activate_tab(id);
+        }
+        id
+    }
+
+    pub fn create_group(&mut self, name: impl Into<String>) -> GroupId {
+        let id = GroupId(self.next_group_id);
+        self.next_group_id += 1;
+        self.groups.insert(
+            id,
+            TabGroup {
+                id,
+                name: name.into(),
+                collapsed: false,
+            },
+        );
+        id
+    }
+
+    /// Activates a tab and returns the list of tab IDs that must be discarded
+    /// immediately to satisfy `discard_policy.max_live_tabs`.
+    pub fn activate_tab(&mut self, id: TabId) -> Vec<TabId> {
+        if !self.tabs.iter().any(|t| t.id == id) {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        for tab in &mut self.tabs {
+            if tab.id == id {
+                tab.lifecycle = TabLifecycle::Active;
+                tab.last_active_at = now;
+            } else if tab.lifecycle == TabLifecycle::Active {
+                tab.lifecycle = TabLifecycle::Loaded;
+                tab.last_active_at = now;
+            }
+        }
+        self.active_tab = Some(id);
+        self.enforce_live_limit()
+    }
+
+    pub fn close_tab(&mut self, id: TabId) -> Option<TabId> {
+        let idx = self.tabs.iter().position(|t| t.id == id)?;
+        self.tabs.remove(idx);
+        if self.active_tab == Some(id) {
+            let next = if self.tabs.is_empty() {
+                None
+            } else {
+                let next_idx = idx.min(self.tabs.len() - 1);
+                Some(self.tabs[next_idx].id)
+            };
+            self.active_tab = next;
+            if let Some(next_id) = next {
+                self.activate_tab(next_id);
+            }
+        }
+        self.active_tab
+    }
+
+    pub fn active_tab(&self) -> Option<&Tab> {
+        let id = self.active_tab?;
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Enforces `max_live_tabs` by discarding least-recently-active tabs.
+    /// Returns IDs of tabs transitioned to `Discarded`.
+    pub fn enforce_live_limit(&mut self) -> Vec<TabId> {
+        let limit = self.discard_policy.max_live_tabs.max(1);
+        let mut live_candidates: Vec<(TabId, Instant)> = self
+            .tabs
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.lifecycle,
+                    TabLifecycle::Active | TabLifecycle::Loaded | TabLifecycle::Frozen
+                )
+            })
+            .map(|t| (t.id, t.last_active_at))
+            .collect();
+
+        if live_candidates.len() <= limit {
+            return Vec::new();
+        }
+
+        // Oldest first, skipping active and (optionally) pinned tabs.
+        live_candidates.sort_by_key(|(_, ts)| *ts);
+        let excess = live_candidates.len() - limit;
+        let mut discarded = Vec::new();
+
+        for (id, _) in live_candidates {
+            if discarded.len() >= excess {
+                break;
+            }
+            if Some(id) == self.active_tab {
+                continue;
+            }
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                if self.discard_policy.protect_pinned && tab.pinned {
+                    continue;
+                }
+                tab.lifecycle = TabLifecycle::Discarded;
+                tab.is_loading = false;
+                discarded.push(id);
+            }
+        }
+        discarded
+    }
+
+    /// Discards all inactive tabs immediately (manual trigger or memory pressure).
+    pub fn discard_all_inactive(&mut self) -> Vec<TabId> {
+        let active = self.active_tab;
+        let protect_pinned = self.discard_policy.protect_pinned;
+        let mut discarded = Vec::new();
+        for tab in &mut self.tabs {
+            if Some(tab.id) == active {
+                continue;
+            }
+            if protect_pinned && tab.pinned {
+                continue;
+            }
+            if tab.lifecycle != TabLifecycle::Discarded {
+                tab.lifecycle = TabLifecycle::Discarded;
+                tab.is_loading = false;
+                discarded.push(tab.id);
+            }
+        }
+        discarded
+    }
+
+    /// Discards inactive tabs that have been idle longer than `idle_discard_after`.
+    pub fn sweep_idle_tabs(&mut self, now: Instant) -> Vec<TabId> {
+        let active = self.active_tab;
+        let protect_pinned = self.discard_policy.protect_pinned;
+        let timeout = self.discard_policy.idle_discard_after;
+        let mut discarded = Vec::new();
+
+        for tab in &mut self.tabs {
+            if Some(tab.id) == active || tab.lifecycle == TabLifecycle::Discarded {
+                continue;
+            }
+            if protect_pinned && tab.pinned {
+                continue;
+            }
+            if now.saturating_duration_since(tab.last_active_at) >= timeout {
+                tab.lifecycle = TabLifecycle::Discarded;
+                tab.is_loading = false;
+                discarded.push(tab.id);
+            }
+        }
+        discarded
+    }
+
+    pub fn set_panel_visible(&mut self, panel: &str, visible: bool) {
+        if visible {
+            self.hidden_panels.remove(panel);
+        } else {
+            self.hidden_panels.insert(panel.to_string());
+        }
+    }
+
+    pub fn is_panel_visible(&self, panel: &str) -> bool {
+        !self.hidden_panels.contains(panel)
+    }
+
+    pub fn live_tab_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter(|t| t.lifecycle != TabLifecycle::Discarded)
+            .count()
+    }
+}
+
+pub fn normalize_url(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return "about:blank".to_string();
+    }
+    if trimmed.contains("://") || trimmed.starts_with("about:") || trimmed.starts_with("data:") {
+        return trimmed.to_string();
+    }
+    if !trimmed.contains(' ') && trimmed.contains('.') {
+        return format!("https://{trimmed}");
+    }
+    let encoded = trimmed.replace(' ', "+");
+    format!("https://duckduckgo.com/?q={encoded}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_max_live_tabs_lru() {
+        let mut state = BrowserState::new(DiscardPolicy {
+            max_live_tabs: 2,
+            idle_discard_after: Duration::from_secs(60),
+            protect_pinned: true,
+        });
+
+        let t1 = state.open_tab("https://a.test", true);
+        let t2 = state.open_tab("https://b.test", true);
+        let t3 = state.open_tab("https://c.test", true);
+
+        assert_eq!(state.active_tab, Some(t3));
+        assert_eq!(state.live_tab_count(), 2);
+        assert_eq!(
+            state.tab_mut(t1).unwrap().lifecycle,
+            TabLifecycle::Discarded
+        );
+        assert_eq!(state.tab_mut(t2).unwrap().lifecycle, TabLifecycle::Loaded);
+        assert_eq!(state.tab_mut(t3).unwrap().lifecycle, TabLifecycle::Active);
+    }
+
+    #[test]
+    fn discard_all_inactive_respects_pinned() {
+        let mut state = BrowserState::default();
+        let t1 = state.open_tab("https://pinned.test", true);
+        state.tab_mut(t1).unwrap().pinned = true;
+        let t2 = state.open_tab("https://normal.test", true);
+        let t3 = state.open_tab("https://active.test", true);
+
+        let discarded = state.discard_all_inactive();
+        assert_eq!(discarded, vec![t2]);
+        assert_eq!(state.tab_mut(t1).unwrap().lifecycle, TabLifecycle::Loaded);
+        assert_eq!(
+            state.tab_mut(t2).unwrap().lifecycle,
+            TabLifecycle::Discarded
+        );
+        assert_eq!(state.tab_mut(t3).unwrap().lifecycle, TabLifecycle::Active);
+    }
+
+    #[test]
+    fn normalizes_urls_and_queries() {
+        assert_eq!(normalize_url("example.com"), "https://example.com");
+        assert_eq!(
+            normalize_url("http://localhost:8080"),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            normalize_url("rust gpui browser"),
+            "https://duckduckgo.com/?q=rust+gpui+browser"
+        );
+    }
+}
