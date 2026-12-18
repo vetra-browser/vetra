@@ -83,12 +83,3 @@
 #address-input:hover {
     border: 1px solid #4c5a82;
 }
-
-#status-bar {
-    display: flex;
-    flex-direction: row;
-    padding: 3px 10px;
-    background: #14161c;
-    color: #828ca3;
-    border-top: 1px solid #252a38;
-}

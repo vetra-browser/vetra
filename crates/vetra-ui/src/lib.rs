@@ -131,7 +131,6 @@ struct VetraWindow {
     address_dragging: bool,
     address_line: Rc<RefCell<Option<ShapedLine>>>,
     address_text_origin_x: Rc<RefCell<f32>>,
-    status_message: String,
     focus_handle: FocusHandle,
     theme_dirty: Arc<AtomicBool>,
     script_dirty: Arc<AtomicBool>,
@@ -176,8 +175,6 @@ impl VetraWindow {
             }
         };
 
-        let mut status_message =
-            format!("Backend: {} | theme.css loaded", engine_rc.backend_name());
         if let Some(ref mut se) = script_engine
             && let Ok(src) = std::fs::read_to_string(&config.script_path)
         {
@@ -185,13 +182,12 @@ impl VetraWindow {
                 Ok(cmds) => {
                     for cmd in cmds {
                         if let BrowserCommand::Log { message } = cmd {
-                            status_message = message;
+                            info!(script_log = %message);
                         }
                     }
                 }
                 Err(err) => {
                     warn!(%err, "Failed to execute init.js");
-                    status_message = format!("Script error: {err}");
                 }
             }
         }
@@ -257,7 +253,6 @@ impl VetraWindow {
             address_dragging: false,
             address_line: Rc::new(RefCell::new(None)),
             address_text_origin_x: Rc::new(RefCell::new(0.0)),
-            status_message,
             focus_handle,
             theme_dirty,
             script_dirty,
@@ -323,7 +318,6 @@ impl VetraWindow {
         // 2. Hot-reload theme.css
         if self.theme_dirty.swap(false, Ordering::AcqRel) {
             self.stylesheet = load_stylesheet_file(&self.config.theme_path);
-            self.status_message = "Hot-reloaded theme.css".to_string();
             info!("Hot-reloaded theme.css");
             needs_redraw = true;
         }
@@ -337,12 +331,10 @@ impl VetraWindow {
                 Ok(cmds) => {
                     self.apply_script_commands(cmds);
                     self.sync_intercepted_shortcuts();
-                    self.status_message = "Hot-reloaded init.js".to_string();
                     info!("Hot-reloaded init.js");
                 }
                 Err(err) => {
                     warn!(%err, "Failed to hot-reload init.js");
-                    self.status_message = format!("init.js error: {err}");
                 }
             }
             needs_redraw = true;
@@ -357,7 +349,6 @@ impl VetraWindow {
                 for id in &discarded {
                     let _ = self.engine.discard_tab(*id);
                 }
-                self.status_message = format!("Auto-discarded {} idle tab(s)", discarded.len());
                 needs_redraw = true;
             }
         }
@@ -433,7 +424,6 @@ impl VetraWindow {
         for id in &discarded {
             let _ = self.engine.discard_tab(*id);
         }
-        self.status_message = format!("Discarded {} inactive tab(s)", discarded.len());
         cx.notify();
     }
 
@@ -448,7 +438,6 @@ impl VetraWindow {
                     for id in &discarded {
                         let _ = self.engine.discard_tab(*id);
                     }
-                    self.status_message = format!("Discarded {} inactive tab(s)", discarded.len());
                 }
                 BrowserCommand::OpenTab { url } => {
                     let id = self.state.open_tab(normalize_url(&url), true);
@@ -499,7 +488,6 @@ impl VetraWindow {
                 }
                 BrowserCommand::Log { message } => {
                     info!(script_log = %message);
-                    self.status_message = message;
                 }
             }
         }
@@ -1062,7 +1050,6 @@ impl Render for VetraWindow {
 
         let root_style = self.stylesheet.resolve(Some("root"), &[]);
         let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
-        let status_style = self.stylesheet.resolve(Some("status-bar"), &[]);
 
         // Respect CSS `order` on panels (#tab-bar vs #url-bar).
         let mut chrome_panels: Vec<(i32, gpui::Stateful<gpui::Div>)> = Vec::new();
@@ -1089,14 +1076,6 @@ impl Render for VetraWindow {
             chrome = chrome.child(panel);
         }
 
-        let live = self.state.live_tab_count();
-        let total = self.state.tabs.len();
-        let status_text = format!(
-            "Vetra MVP v0.1 | Live tabs: {live}/{total} | {} | Ctrl+Shift+D: freeze",
-            self.status_message
-        );
-        let status_bar = apply_style(div(), &status_style).child(SharedString::from(status_text));
-
         apply_style(div(), &root_style)
             .size_full()
             .track_focus(&self.focus_handle)
@@ -1110,7 +1089,6 @@ impl Render for VetraWindow {
             )
             .child(chrome)
             .child(self.render_viewport_slot())
-            .child(status_bar)
     }
 }
 
@@ -1171,7 +1149,22 @@ fn truncate_title(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{collect_intercepted_shortcuts, format_window_title};
-    use vetra_core::ScriptEngine;
+    use vetra_core::{ScriptEngine, parse_stylesheet};
+
+    #[test]
+    fn default_theme_omits_status_bar_rule() {
+        let sheet = parse_stylesheet(include_str!("../../../assets/default_theme.css"))
+            .expect("parse default_theme.css");
+        let has_status_bar = sheet.rules.iter().any(|rule| {
+            rule.selectors
+                .iter()
+                .any(|sel| sel.id.as_deref() == Some("status-bar"))
+        });
+        assert!(
+            !has_status_bar,
+            "did not expect #status-bar rule in default_theme.css"
+        );
+    }
 
     #[test]
     fn formats_window_title_with_app_name() {
