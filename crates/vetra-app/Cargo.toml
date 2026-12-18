@@ -3,6 +3,7 @@ name = "vetra-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "build.rs"
 
 [[bin]]
 name = "vetra"
@@ -19,3 +20,13 @@ vetra-core = { path = "../vetra-core" }
 vetra-engine = { path = "../vetra-engine" }
 vetra-engine-cef = { path = "../vetra-engine-cef", optional = true }
 vetra-ui = { path = "../vetra-ui" }
+
+[build-dependencies]
+embed-resource.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }

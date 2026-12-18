@@ -2,7 +2,61 @@ use std::fs::File;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-fn run_smoke(engine: &str, hold_for: Duration) -> (bool, String, String) {
+#[cfg(target_os = "windows")]
+fn assert_live_gpui_window_has_icon(target_pid: u32) {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetClassNameW,
+        GetWindowThreadProcessId,
+    };
+
+    struct SearchCtx {
+        target_pid: u32,
+        found_hwnd: HWND,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam as *mut SearchCtx) };
+        let mut win_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut win_pid) };
+        if win_pid == ctx.target_pid {
+            let mut buf = [0u16; 64];
+            let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+            if len > 0 {
+                let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+                if class_name == "Zed::Window" {
+                    ctx.found_hwnd = hwnd;
+                    return 0;
+                }
+            }
+        }
+        1
+    }
+
+    let mut ctx = SearchCtx {
+        target_pid,
+        found_hwnd: std::ptr::null_mut(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), &mut ctx as *mut SearchCtx as isize);
+    }
+    assert!(
+        !ctx.found_hwnd.is_null(),
+        "could not locate live GPUI Zed::Window HWND for pid {target_pid}"
+    );
+    let (hicon_large, hicon_small) = unsafe {
+        (
+            GetClassLongPtrW(ctx.found_hwnd, GCLP_HICON),
+            GetClassLongPtrW(ctx.found_hwnd, GCLP_HICONSM),
+        )
+    };
+    assert!(
+        hicon_large != 0 && hicon_small != 0,
+        "expected non-zero GCLP_HICON ({hicon_large}) and GCLP_HICONSM ({hicon_small}) on GPUI window"
+    );
+}
+
+fn run_smoke_ext(engine: &str, hold_for: Duration, check_window_icon: bool) -> (bool, String, String) {
     let bin = env!("CARGO_BIN_EXE_vetra");
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -26,11 +80,20 @@ fn run_smoke(engine: &str, hold_for: Duration) -> (bool, String, String) {
     let pid = child.id();
     let deadline = Instant::now() + hold_for;
     let mut exited_early = false;
+    let mut icon_checked = !check_window_icon;
 
     while Instant::now() < deadline {
         if let Some(_status) = child.try_wait().expect("poll child status") {
             exited_early = true;
             break;
+        }
+        if !icon_checked {
+            let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+            if log.contains("GPUI window opened") {
+                #[cfg(target_os = "windows")]
+                assert_live_gpui_window_has_icon(pid);
+                icon_checked = true;
+            }
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -52,12 +115,23 @@ fn run_smoke(engine: &str, hold_for: Duration) -> (bool, String, String) {
     let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&work_dir);
 
+    if check_window_icon && !exited_early {
+        assert!(
+            icon_checked,
+            "GPUI window did not open in time to verify live window icon\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        );
+    }
+
     (!exited_early, stdout, stderr)
+}
+
+fn run_smoke(engine: &str, hold_for: Duration) -> (bool, String, String) {
+    run_smoke_ext(engine, hold_for, false)
 }
 
 #[test]
 fn launches_with_stub_engine_without_panics() {
-    let (stayed_alive, stdout, stderr) = run_smoke("stub", Duration::from_secs(2));
+    let (stayed_alive, stdout, stderr) = run_smoke_ext("stub", Duration::from_secs(2), true);
     assert!(
         stayed_alive,
         "vetra (stub) exited prematurely!\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
@@ -70,6 +144,47 @@ fn launches_with_stub_engine_without_panics() {
         !stdout.contains("RefCell") && !stderr.contains("panicked"),
         "unexpected panic or RefCell error\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn embeds_app_icon_resources_in_binary() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, IMAGE_ICON, LoadImageW};
+
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let wide_bin: Vec<u16> = OsStr::new(bin)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let hmod = LoadLibraryExW(
+            wide_bin.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+        );
+        assert!(
+            !hmod.is_null(),
+            "failed to load vetra.exe as image resource"
+        );
+
+        for size in [16, 24, 32, 48, 64, 256] {
+            let hicon = LoadImageW(hmod, 1usize as *const u16, IMAGE_ICON, size, size, 0);
+            assert!(
+                !hicon.is_null(),
+                "missing embedded icon resource ID 1 at {size}x{size} in vetra.exe"
+            );
+            let _ = DestroyIcon(hicon);
+        }
+
+        let _ = FreeLibrary(hmod);
+    }
 }
 
 #[cfg(feature = "cef")]
