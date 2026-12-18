@@ -28,7 +28,10 @@
 ## Local Dev Notes (Windows)
 
 - Build/test commands (`cargo check`, `cargo test`, `cargo build`) require MSVC `link.exe` and (on first run) network access for crates / CEF binaries.
+- On this dev machine, `D:\Projects\Vetra\target` is an NTFS junction to `C:\Users\alexw\AppData\Local\cargo-target\Vetra` so Cargo artifacts, `.pdb` linking, and `libcef.dll` live on the NVMe SSD (`C:`) while keeping `target\debug\vetra.exe` at its standard workspace path.
 - Use `VETRA_ENGINE=stub` or `--no-default-features` to launch/check the GPUI shell without initializing CEF.
+- Always pass `--workspace` for fast unit-test runs (`cargo test --workspace --lib`) rather than `-p <crate> --lib`: per-package invocations change Cargo feature unification on `gpui`/`tracing` and trigger a ~90s full rebuild of `gpui`.
+- Never kill a user-launched `vetra.exe` process yourself. Before running `cargo build` / `smoke.rs` (or if linking fails with `os error 5` / `LNK1104` on `target\debug\vetra.exe`), check if `vetra.exe` is running and, if so, immediately ask the user to close it via the interactive question prompt (`ask_question`, so the app triggers an audible notification) and wait for confirmation.
 
 ## Engineering Invariants & Verification Gate
 
@@ -36,4 +39,6 @@
 2. **Never hold a `Mutex` across Win32/CEF calls**: copy/take the needed handles or ops, release the lock, then call Win32/CEF. Re-entrant Win32 callbacks will otherwise deadlock.
 3. **Child-HWND close contract in CEF**: `LifeSpanHandler::do_close` MUST return `1` for embedded child `HWND`s on Windows and defer `DestroyWindow(child_hwnd)` to `tick()` — otherwise CEF posts `WM_CLOSE` to the top-level GPUI parent window.
 4. **Verify crate/API contracts in source before coding**: when integrating new CEF handlers or GPUI window/focus/input APIs, inspect the exact local crate signatures and docs first rather than coding from memory.
-5. **Live CEF test gate**: never report a core browser feature or bugfix as done on `cargo build` alone. Every core lifecycle operation (launch, open tab, switch tab, navigate, freeze/discard, close tab, close last tab, clean window close) must be covered by automated tests (including live `vetra.exe` CEF tests in `crates/vetra-app/tests/smoke.rs`) and pass `cargo test --workspace` with zero panics, zero `RefCell` errors, and zero `FATAL` logs.
+5. **Verification gate (tiered by scope)**:
+   - **Core lifecycle, windowing, engine, or PE resources**: never report a core browser feature or bugfix as done on `cargo build` alone. Every change touching Win32/HWND/GPUI window behavior, binary resources, `WebEngine`/CEF, or tab lifecycle (launch, open tab, switch tab, navigate, freeze/discard, close tab, close last tab, clean window close) must be covered by automated tests (including live `vetra.exe` CEF tests in `crates/vetra-app/tests/smoke.rs`) and pass `cargo test --workspace` with zero panics, zero `RefCell` errors, and zero `FATAL` logs.
+   - **Cosmetic, string, style, or pure `vetra-core` tweaks**: for minor text/formatting, CSS bridge, or pure model edits that do not affect Win32/CEF/window lifecycle or PE resources, verify with `cargo test --workspace --lib` (~7s) plus `cargo build` instead of launching the full live CEF `smoke.rs` suite on every tweak.
