@@ -1,1 +1,31 @@
+#pragma code_page(65001)
+#include "vetra_version.h"
+
 1 ICON "../../assets/icon.ico"
+
+1 VERSIONINFO
+FILEVERSION VETRA_VER_TUPLE
+PRODUCTVERSION VETRA_VER_TUPLE
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x00040004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Vetra\0"
+            VALUE "FileVersion", VETRA_VER_STR
+            VALUE "InternalName", "vetra\0"
+            VALUE "OriginalFilename", "vetra.exe\0"
+            VALUE "ProductName", "Vetra\0"
+            VALUE "ProductVersion", VETRA_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

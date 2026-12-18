@@ -2,8 +2,8 @@ mod style_bridge;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, FocusHandle, IntoElement, KeyDownEvent, MouseMoveEvent,
-    Render, ShapedLine, SharedString, TextAlign, TextRun, Window, WindowBounds, WindowOptions,
-    bounds, canvas, div, fill, point, prelude::*, px, rgba, size,
+    Render, ShapedLine, SharedString, TextAlign, TextRun, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, bounds, canvas, div, fill, point, prelude::*, px, rgba, size,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use raw_window_handle::HasWindowHandle;
@@ -22,6 +22,17 @@ use vetra_core::{
 use vetra_engine::{EngineEvent, ViewportRect, WebEngine};
 
 use crate::style_bridge::{apply_hover, apply_style};
+
+const APP_NAME: &str = "Vetra";
+
+fn format_window_title(active_tab_title: Option<&str>) -> String {
+    match active_tab_title.map(str::trim) {
+        Some(title) if !title.is_empty() && title != APP_NAME => {
+            format!("{title} • {APP_NAME}")
+        }
+        _ => APP_NAME.to_string(),
+    }
+}
 
 pub struct AppConfig {
     pub theme_path: PathBuf,
@@ -64,6 +75,11 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         let open_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from(APP_NAME)),
+                    ..Default::default()
+                }),
+                app_id: Some("vetra".to_string()),
                 ..Default::default()
             },
             move |window, cx| {
@@ -103,6 +119,7 @@ struct VetraWindow {
     _watcher: Option<RecommendedWatcher>,
     pointer_near_top: bool,
     last_sweep: Instant,
+    last_window_title: String,
 }
 
 impl VetraWindow {
@@ -172,14 +189,18 @@ impl VetraWindow {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        let initial_window_title =
+            format_window_title(state.active_tab().map(|t| t.title.as_str()));
+        window.set_window_title(&initial_window_title);
+
         let host_attached = Rc::new(RefCell::new(false));
         let last_viewport = Rc::new(RefCell::new(ViewportRect::default()));
 
         // Spawn 16ms UI/engine pump loop (CEF message loop + hot-reload + idle tab discard).
-        // Pump the engine OUTSIDE `this.update` so Win32 messages dispatched by CEF
+        // Pump the engine OUTSIDE `this.update_in` so Win32 messages dispatched by CEF
         // cannot re-enter GPUI while `App` is mutably borrowed.
         let engine_for_pump = engine_rc.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
@@ -191,8 +212,8 @@ impl VetraWindow {
                 if quitting.load(Ordering::Acquire) {
                     break;
                 }
-                let keep_going = this.update(cx, |view, cx| {
-                    view.on_tick(cx);
+                let keep_going = this.update_in(cx, |view, window, cx| {
+                    view.on_tick(window, cx);
                 });
                 if keep_going.is_err() {
                     break;
@@ -221,10 +242,19 @@ impl VetraWindow {
             _watcher: watcher,
             pointer_near_top: false,
             last_sweep: Instant::now(),
+            last_window_title: initial_window_title,
         }
     }
 
-    fn on_tick(&mut self, cx: &mut Context<Self>) {
+    fn sync_window_title(&mut self, window: &mut Window) {
+        let desired = format_window_title(self.state.active_tab().map(|t| t.title.as_str()));
+        if self.last_window_title != desired {
+            window.set_window_title(&desired);
+            self.last_window_title = desired;
+        }
+    }
+
+    fn on_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut needs_redraw = false;
 
         // 1. Drain engine events (tick already ran outside App borrow).
@@ -307,6 +337,8 @@ impl VetraWindow {
                 needs_redraw = true;
             }
         }
+
+        self.sync_window_title(window);
 
         if needs_redraw {
             cx.notify();
@@ -986,7 +1018,9 @@ impl VetraWindow {
 }
 
 impl Render for VetraWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_window_title(window);
+
         let root_style = self.stylesheet.resolve(Some("root"), &[]);
         let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
         let status_style = self.stylesheet.resolve(Some("status-bar"), &[]);
@@ -1092,5 +1126,22 @@ fn truncate_title(s: &str, max_chars: usize) -> String {
         format!("{head}…")
     } else {
         head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_window_title;
+
+    #[test]
+    fn formats_window_title_with_app_name() {
+        assert_eq!(format_window_title(None), "Vetra");
+        assert_eq!(format_window_title(Some("")), "Vetra");
+        assert_eq!(format_window_title(Some("   ")), "Vetra");
+        assert_eq!(format_window_title(Some("Vetra")), "Vetra");
+        assert_eq!(
+            format_window_title(Some("Example Domain")),
+            "Example Domain • Vetra"
+        );
     }
 }

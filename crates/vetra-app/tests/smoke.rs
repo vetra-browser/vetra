@@ -3,11 +3,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "windows")]
-fn assert_live_gpui_window_has_icon(target_pid: u32) {
+fn find_live_gpui_window_hwnd(target_pid: u32) -> windows_sys::Win32::Foundation::HWND {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetClassNameW,
-        GetWindowThreadProcessId,
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId,
     };
 
     struct SearchCtx {
@@ -44,15 +43,47 @@ fn assert_live_gpui_window_has_icon(target_pid: u32) {
         !ctx.found_hwnd.is_null(),
         "could not locate live GPUI Zed::Window HWND for pid {target_pid}"
     );
+    ctx.found_hwnd
+}
+
+#[cfg(target_os = "windows")]
+fn read_window_title(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len as usize) + 1];
+    let copied = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if copied <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..copied as usize])
+}
+
+#[cfg(target_os = "windows")]
+fn assert_live_gpui_window_has_icon_and_title(target_pid: u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW,
+    };
+
+    let hwnd = find_live_gpui_window_hwnd(target_pid);
     let (hicon_large, hicon_small) = unsafe {
         (
-            GetClassLongPtrW(ctx.found_hwnd, GCLP_HICON),
-            GetClassLongPtrW(ctx.found_hwnd, GCLP_HICONSM),
+            GetClassLongPtrW(hwnd, GCLP_HICON),
+            GetClassLongPtrW(hwnd, GCLP_HICONSM),
         )
     };
     assert!(
         hicon_large != 0 && hicon_small != 0,
         "expected non-zero GCLP_HICON ({hicon_large}) and GCLP_HICONSM ({hicon_small}) on GPUI window"
+    );
+
+    let title = read_window_title(hwnd);
+    assert!(
+        title == "Vetra" || title.ends_with(" • Vetra"),
+        "expected live GPUI window title to be 'Vetra' or end with ' • Vetra', got {title:?}"
     );
 }
 
@@ -91,7 +122,7 @@ fn run_smoke_ext(engine: &str, hold_for: Duration, check_window_icon: bool) -> (
             let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
             if log.contains("GPUI window opened") {
                 #[cfg(target_os = "windows")]
-                assert_live_gpui_window_has_icon(pid);
+                assert_live_gpui_window_has_icon_and_title(pid);
                 icon_checked = true;
             }
         }
@@ -184,6 +215,61 @@ fn embeds_app_icon_resources_in_binary() {
         }
 
         let _ = FreeLibrary(hmod);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn embeds_version_info_app_name_in_binary() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+
+    fn wide_nul(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let wide_bin = wide_nul(bin);
+
+    unsafe {
+        let mut handle = 0u32;
+        let size = GetFileVersionInfoSizeW(wide_bin.as_ptr(), &mut handle);
+        assert!(
+            size > 0,
+            "vetra.exe is missing VS_VERSION_INFO resource (GetFileVersionInfoSizeW returned 0)"
+        );
+
+        let mut data = vec![0u8; size as usize];
+        let ok = GetFileVersionInfoW(wide_bin.as_ptr(), 0, size, data.as_mut_ptr().cast());
+        assert!(ok != 0, "GetFileVersionInfoW failed on vetra.exe");
+
+        for (field, expected) in [
+            ("FileDescription", "Vetra"),
+            ("ProductName", "Vetra"),
+            ("OriginalFilename", "vetra.exe"),
+        ] {
+            let query = wide_nul(&format!("\\StringFileInfo\\040904B0\\{field}"));
+            let mut value_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut value_len = 0u32;
+            let found = VerQueryValueW(
+                data.as_ptr().cast(),
+                query.as_ptr(),
+                &mut value_ptr,
+                &mut value_len,
+            );
+            assert!(
+                found != 0 && !value_ptr.is_null() && value_len > 0,
+                "missing {field} in vetra.exe VS_VERSION_INFO"
+            );
+            let slice =
+                std::slice::from_raw_parts(value_ptr.cast::<u16>(), value_len as usize);
+            let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let actual = String::from_utf16_lossy(&slice[..end]);
+            assert_eq!(actual, expected, "unexpected {field} in vetra.exe VS_VERSION_INFO");
+        }
     }
 }
 
@@ -389,6 +475,9 @@ vetra.log("smoke-lifecycle-ok");
         std::fs::read_to_string(&stdout_path).unwrap_or_default(),
         std::fs::read_to_string(&stderr_path).unwrap_or_default()
     );
+
+    #[cfg(target_os = "windows")]
+    assert_live_gpui_window_has_icon_and_title(pid);
 
     // Now request a graceful window close (WM_CLOSE) and verify vetra exits cleanly without hanging.
     #[cfg(target_os = "windows")]
