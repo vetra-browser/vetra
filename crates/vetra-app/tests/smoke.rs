@@ -162,7 +162,7 @@ fn run_smoke(engine: &str, hold_for: Duration) -> (bool, String, String) {
 
 #[test]
 fn launches_with_stub_engine_without_panics() {
-    let (stayed_alive, stdout, stderr) = run_smoke_ext("stub", Duration::from_secs(2), true);
+    let (stayed_alive, stdout, stderr) = run_smoke_ext("stub", Duration::from_secs(5), true);
     assert!(
         stayed_alive,
         "vetra (stub) exited prematurely!\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
@@ -538,5 +538,183 @@ vetra.log("smoke-lifecycle-ok");
             && !stderr.contains("panicked")
             && !stderr.contains("FATAL"),
         "unexpected RefCell/panic/FATAL during lifecycle or exit\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn find_cef_widget_child_hwnd(
+    parent_hwnd: windows_sys::Win32::Foundation::HWND,
+) -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, GetClassNameW, IsWindowVisible,
+    };
+
+    struct ChildSearch {
+        render_hwnd: HWND,
+        widget_hwnd: HWND,
+    }
+
+    unsafe extern "system" fn enum_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let ctx = unsafe { &mut *(lparam as *mut ChildSearch) };
+        let mut buf = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 0 {
+            let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+            if class_name == "Chrome_RenderWidgetHostHWND" {
+                ctx.render_hwnd = hwnd;
+                return 0;
+            }
+            if class_name == "Chrome_WidgetWin_0" && ctx.widget_hwnd.is_null() {
+                ctx.widget_hwnd = hwnd;
+            }
+        }
+        1
+    }
+
+    let mut ctx = ChildSearch {
+        render_hwnd: std::ptr::null_mut(),
+        widget_hwnd: std::ptr::null_mut(),
+    };
+    unsafe {
+        let _ = EnumChildWindows(
+            parent_hwnd,
+            Some(enum_child),
+            &mut ctx as *mut ChildSearch as isize,
+        );
+    }
+    if !ctx.render_hwnd.is_null() {
+        ctx.render_hwnd
+    } else {
+        ctx.widget_hwnd
+    }
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn intercepts_hotkey_right_after_launch_when_cef_child_hwnd_receives_key_event() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
+
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let work_dir = std::env::temp_dir().join(format!("vetra-smoke-hotkey-{nonce}"));
+    let profile_dir = work_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+
+    // Pre-seed init.js before launching vetra so we test initial startup registration
+    // (without any Alt-Tab or hot-reload) when the CEF child HWND receives key events.
+    std::fs::write(
+        profile_dir.join("init.js"),
+        r#"
+let visible = true;
+vetra.bind("Ctrl+B", () => {
+    visible = !visible;
+    vetra.ui.setPanelVisible("tab-bar", visible);
+});
+vetra.bind("F9", () => {
+    visible = !visible;
+    vetra.ui.setPanelVisible("tab-bar", visible);
+    vetra.log(`smoke-cef-hotkey-visible:${visible}`);
+});
+"#,
+    )
+    .expect("write startup init.js");
+
+    let stdout_path = work_dir.join("stdout.log");
+    let stderr_path = work_dir.join("stderr.log");
+    let stdout_file = File::create(&stdout_path).expect("create stdout.log");
+    let stderr_file = File::create(&stderr_path).expect("create stderr.log");
+
+    let mut child = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "cef")
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn vetra binary");
+    let pid = child.id();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let mut cef_hwnd = std::ptr::null_mut();
+    while Instant::now() < ready_deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "vetra exited prematurely before CEF child HWND appeared"
+        );
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("GPUI window opened") {
+            let gpui_hwnd = find_live_gpui_window_hwnd(pid);
+            let candidate = find_cef_widget_child_hwnd(gpui_hwnd);
+            if !candidate.is_null() {
+                cef_hwnd = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    assert!(
+        !cef_hwnd.is_null(),
+        "expected visible CEF child HWND inside GPUI host window\nSTDOUT:\n{}\nSTDERR:\n{}",
+        std::fs::read_to_string(&stdout_path).unwrap_or_default(),
+        std::fs::read_to_string(&stderr_path).unwrap_or_default(),
+    );
+
+    // Give CEF a brief moment to finish attaching its browser input pipeline, then post F9
+    // directly to the CEF child HWND (no global SendInput, no Alt-Tab to GPUI).
+    std::thread::sleep(Duration::from_millis(400));
+    const VK_F9: usize = 0x78;
+    unsafe {
+        let _ = PostMessageW(cef_hwnd, WM_KEYDOWN, VK_F9, 0x0043_0001);
+        let _ = PostMessageW(cef_hwnd, WM_KEYUP, VK_F9, 0xC043_0001u32 as isize);
+    }
+
+    let hotkey_deadline = Instant::now() + Duration::from_secs(4);
+    let mut intercepted = false;
+    while Instant::now() < hotkey_deadline {
+        if child.try_wait().expect("poll child").is_some() {
+            break;
+        }
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("smoke-cef-hotkey-visible:false") {
+            intercepted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    assert!(
+        intercepted,
+        "expected CEF KeyboardHandler::on_pre_key_event to intercept F9 right after launch!\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_eq!(
+        stdout.matches("smoke-cef-hotkey-visible:false").count(),
+        1,
+        "expected hotkey to fire exactly once (no double dispatch)!\nSTDOUT:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("RefCell")
+            && !stderr.contains("RefCell")
+            && !stderr.contains("panicked")
+            && !stderr.contains("FATAL"),
+        "unexpected RefCell/panic/FATAL during CEF hotkey interception\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
 }

@@ -82,6 +82,13 @@ pub trait WebEngine {
         Ok(())
     }
 
+    /// Updates the set of browser-level shortcuts (canonical lowercased form, e.g. `"ctrl+b"`)
+    /// that the engine must intercept before the web page and report via `HotkeyIntercepted`.
+    fn set_intercepted_shortcuts(&self, shortcuts: &[String]) -> Result<(), EngineError> {
+        let _ = shortcuts;
+        Ok(())
+    }
+
     /// Pumps the engine message loop (no-op for backends running on their own thread).
     /// Must never hold internal locks across OS message dispatch.
     fn tick(&self);

@@ -17,13 +17,32 @@ use tracing::{info, warn};
 use vetra_core::model::normalize_url;
 use vetra_core::{
     BrowserCommand, BrowserEvent, BrowserState, DiscardPolicy, ScriptEngine, StyleSheet, TabId,
-    TabLifecycle, TextInputState, parse_stylesheet,
+    TabLifecycle, TextInputState, format_shortcut, map_key_to_us_qwerty, normalize_shortcut,
+    parse_stylesheet,
 };
 use vetra_engine::{EngineEvent, ViewportRect, WebEngine};
 
 use crate::style_bridge::{apply_hover, apply_style};
 
 const APP_NAME: &str = "Vetra";
+const BUILTIN_SHORTCUTS: &[&str] = &["ctrl+t", "ctrl+w", "ctrl+l"];
+
+fn collect_intercepted_shortcuts(script_engine: Option<&ScriptEngine>) -> Vec<String> {
+    let mut set: Vec<String> = BUILTIN_SHORTCUTS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if let Some(se) = script_engine
+        && let Ok(bound) = se.bound_hotkeys()
+    {
+        for key in bound {
+            if !set.contains(&key) {
+                set.push(key);
+            }
+        }
+    }
+    set
+}
 
 fn format_window_title(active_tab_title: Option<&str>) -> String {
     match active_tab_title.map(str::trim) {
@@ -177,6 +196,9 @@ impl VetraWindow {
             }
         }
 
+        let initial_shortcuts = collect_intercepted_shortcuts(script_engine.as_ref());
+        let _ = engine_rc.set_intercepted_shortcuts(&initial_shortcuts);
+
         let theme_dirty = Arc::new(AtomicBool::new(false));
         let script_dirty = Arc::new(AtomicBool::new(false));
         let watcher = start_file_watcher(
@@ -291,8 +313,9 @@ impl VetraWindow {
                     needs_redraw = true;
                 }
                 EngineEvent::HotkeyIntercepted { shortcut } => {
-                    self.dispatch_shortcut(&shortcut);
-                    needs_redraw = true;
+                    if self.handle_browser_shortcut(&shortcut, window, cx) {
+                        needs_redraw = true;
+                    }
                 }
             }
         }
@@ -313,6 +336,7 @@ impl VetraWindow {
             match se.load_script(&src) {
                 Ok(cmds) => {
                     self.apply_script_commands(cmds);
+                    self.sync_intercepted_shortcuts();
                     self.status_message = "Hot-reloaded init.js".to_string();
                     info!("Hot-reloaded init.js");
                 }
@@ -481,6 +505,19 @@ impl VetraWindow {
         }
     }
 
+    fn sync_intercepted_shortcuts(&self) {
+        let shortcuts = collect_intercepted_shortcuts(self.script_engine.as_ref());
+        let _ = self.engine.set_intercepted_shortcuts(&shortcuts);
+    }
+
+    fn focus_address_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.address_focused = true;
+        self.address_dragging = false;
+        self.address_input.select_all();
+        self.focus_handle.focus(window, cx);
+        let _ = self.engine.focus_host();
+    }
+
     fn dispatch_shortcut(&mut self, shortcut: &str) -> bool {
         if let Some(ref mut se) = self.script_engine
             && let Ok((true, cmds)) = se.trigger_hotkey(shortcut)
@@ -489,6 +526,37 @@ impl VetraWindow {
             return true;
         }
         false
+    }
+
+    fn handle_browser_shortcut(
+        &mut self,
+        shortcut: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.dispatch_shortcut(shortcut) {
+            return true;
+        }
+        let Some(canonical) = normalize_shortcut(shortcut) else {
+            return false;
+        };
+        match canonical.as_str() {
+            "ctrl+t" => {
+                self.open_new_tab("https://example.com".to_string(), cx);
+                true
+            }
+            "ctrl+w" => {
+                if let Some(active) = self.state.active_tab {
+                    self.close_tab(active, cx);
+                }
+                true
+            }
+            "ctrl+l" => {
+                self.focus_address_bar(window, cx);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn address_index_for_x(&self, window_x: f32) -> usize {
@@ -511,18 +579,19 @@ impl VetraWindow {
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
-        let key_lower = ks.key.to_lowercase();
+        let key_canonical =
+            map_key_to_us_qwerty(&ks.key).unwrap_or_else(|| ks.key.to_lowercase());
 
         // Address bar editing takes priority for text/selection/clipboard shortcuts.
         if self.address_focused {
             if ctrl && !alt {
-                match key_lower.as_str() {
-                    "a" | "ф" => {
+                match key_canonical.as_str() {
+                    "a" => {
                         self.address_input.select_all();
                         cx.notify();
                         return;
                     }
-                    "c" | "с" => {
+                    "c" => {
                         if self.address_input.has_selection() {
                             cx.write_to_clipboard(ClipboardItem::new_string(
                                 self.address_input.selected_text().to_string(),
@@ -530,14 +599,14 @@ impl VetraWindow {
                         }
                         return;
                     }
-                    "x" | "ч" => {
+                    "x" => {
                         if let Some(cut) = self.address_input.cut_selected() {
                             cx.write_to_clipboard(ClipboardItem::new_string(cut));
                             cx.notify();
                         }
                         return;
                     }
-                    "v" | "м" => {
+                    "v" => {
                         if let Some(item) = cx.read_from_clipboard()
                             && let Some(text) = item.text()
                         {
@@ -546,7 +615,7 @@ impl VetraWindow {
                         }
                         return;
                     }
-                    "l" | "д" => {
+                    "l" => {
                         self.address_input.select_all();
                         cx.notify();
                         return;
@@ -574,7 +643,7 @@ impl VetraWindow {
                     _ => {}
                 }
             } else if !ctrl && !alt {
-                match key_lower.as_str() {
+                match key_canonical.as_str() {
                     "enter" => {
                         let target = self.address_input.text().to_string();
                         self.navigate_active(&target, cx);
@@ -632,42 +701,12 @@ impl VetraWindow {
             }
         }
 
-        if ctrl {
-            let mut parts = Vec::new();
-            parts.push("Ctrl");
-            if shift {
-                parts.push("Shift");
-            }
-            if alt {
-                parts.push("Alt");
-            }
-            let key_upper = ks.key.to_ascii_uppercase();
-            parts.push(&key_upper);
-            let shortcut = parts.join("+");
-
-            if self.dispatch_shortcut(&shortcut) {
-                cx.notify();
+        if let Some(shortcut) = format_shortcut(ctrl, shift, alt, &ks.key) {
+            if event.is_held {
                 return;
             }
-
-            match key_lower.as_str() {
-                "t" | "е" => {
-                    self.open_new_tab("https://example.com".to_string(), cx);
-                }
-                "w" | "ц" => {
-                    if let Some(active) = self.state.active_tab {
-                        self.close_tab(active, cx);
-                    }
-                }
-                "l" | "д" => {
-                    self.address_focused = true;
-                    self.address_dragging = false;
-                    self.address_input.select_all();
-                    self.focus_handle.focus(window, cx);
-                    let _ = self.engine.focus_host();
-                    cx.notify();
-                }
-                _ => {}
+            if self.handle_browser_shortcut(&shortcut, window, cx) {
+                cx.notify();
             }
         }
     }
@@ -1131,7 +1170,8 @@ fn truncate_title(s: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_window_title;
+    use super::{collect_intercepted_shortcuts, format_window_title};
+    use vetra_core::ScriptEngine;
 
     #[test]
     fn formats_window_title_with_app_name() {
@@ -1143,5 +1183,27 @@ mod tests {
             format_window_title(Some("Example Domain")),
             "Example Domain • Vetra"
         );
+    }
+
+    #[test]
+    fn collects_script_and_builtin_intercepted_shortcuts() {
+        let mut se = ScriptEngine::new().expect("QuickJS init");
+        se.load_script(include_str!("../../../assets/default_init.js"))
+            .expect("load default_init.js");
+
+        let shortcuts = collect_intercepted_shortcuts(Some(&se));
+        for expected in [
+            "ctrl+t",
+            "ctrl+w",
+            "ctrl+l",
+            "ctrl+b",
+            "ctrl+shift+b",
+            "ctrl+shift+d",
+        ] {
+            assert!(
+                shortcuts.iter().any(|s| s == expected),
+                "expected {expected} in intercepted shortcuts {shortcuts:?}"
+            );
+        }
     }
 }

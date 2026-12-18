@@ -3,11 +3,12 @@ use cef::rc::Rc;
 use cef::{
     App, Browser, BrowserSettings, CefString, Client, CommandLine, DisplayHandler, Frame, ImplApp,
     ImplBrowser, ImplBrowserHost, ImplClient, ImplCommandLine, ImplDisplayHandler, ImplFrame,
-    ImplLifeSpanHandler, ImplLoadHandler, LifeSpanHandler, LoadHandler, Rect, RuntimeStyle,
-    Settings, WindowInfo, WrapApp, WrapClient, WrapDisplayHandler, WrapLifeSpanHandler,
+    ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler, KeyEvent, KeyEventType,
+    KeyboardHandler, LifeSpanHandler, LoadHandler, Rect, RuntimeStyle, Settings, WindowInfo,
+    WrapApp, WrapClient, WrapDisplayHandler, WrapKeyboardHandler, WrapLifeSpanHandler,
     WrapLoadHandler, api_hash, browser_host_create_browser, do_message_loop_work, execute_process,
-    initialize, shutdown, wrap_app, wrap_client, wrap_display_handler, wrap_life_span_handler,
-    wrap_load_handler,
+    initialize, shutdown, wrap_app, wrap_client, wrap_display_handler, wrap_keyboard_handler,
+    wrap_life_span_handler, wrap_load_handler,
 };
 use raw_window_handle::RawWindowHandle;
 use std::cell::Cell;
@@ -22,7 +23,7 @@ use vetra_engine::{EngineError, EngineEvent, ViewportRect, WebEngine};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, HWND_TOP, IsWindow, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    DestroyWindow, HWND_TOP, IsWindow, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER,
     SetWindowPos, ShowWindow,
 };
 
@@ -75,6 +76,7 @@ enum EngineOp {
 struct SharedState {
     browsers: HashMap<TabId, Browser>,
     pending_creates: HashSet<TabId>,
+    intercepted_shortcuts: HashSet<String>,
     active_tab: Option<TabId>,
     viewport: ViewportRect,
     events: Vec<EngineEvent>,
@@ -195,11 +197,33 @@ wrap_load_handler! {
     }
 }
 
+wrap_keyboard_handler! {
+    struct VetraKeyboardHandler {
+        shared: Arc<Mutex<SharedState>>,
+    }
+
+    impl KeyboardHandler {
+        fn on_pre_key_event(
+            &self,
+            _browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: Option<&mut cef::sys::MSG>,
+            _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let Some(event) = event else {
+                return 0;
+            };
+            handle_pre_key_event(&self.shared, event)
+        }
+    }
+}
+
 wrap_client! {
     struct VetraClient {
         life_span: LifeSpanHandler,
         display: DisplayHandler,
         load: LoadHandler,
+        keyboard: KeyboardHandler,
     }
 
     impl Client {
@@ -213,6 +237,10 @@ wrap_client! {
 
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(self.load.clone())
+        }
+
+        fn keyboard_handler(&self) -> Option<KeyboardHandler> {
+            Some(self.keyboard.clone())
         }
     }
 }
@@ -262,6 +290,7 @@ impl CefEngine {
             shared: Arc::new(Mutex::new(SharedState {
                 browsers: HashMap::new(),
                 pending_creates: HashSet::new(),
+                intercepted_shortcuts: HashSet::new(),
                 active_tab: None,
                 viewport: ViewportRect::default(),
                 events: Vec::new(),
@@ -332,7 +361,8 @@ impl CefEngine {
         let life_span = VetraLifeSpanHandler::new(tab_id, self.shared.clone());
         let display = VetraDisplayHandler::new(tab_id, self.shared.clone());
         let load = VetraLoadHandler::new(tab_id, self.shared.clone());
-        let mut client = VetraClient::new(life_span, display, load);
+        let keyboard = VetraKeyboardHandler::new(self.shared.clone());
+        let mut client = VetraClient::new(life_span, display, load, keyboard);
         let url = CefString::from(initial_url);
         let browser_settings = BrowserSettings::default();
 
@@ -566,6 +596,16 @@ impl WebEngine for CefEngine {
         Ok(())
     }
 
+    fn set_intercepted_shortcuts(&self, shortcuts: &[String]) -> Result<(), EngineError> {
+        let normalized: HashSet<String> = shortcuts
+            .iter()
+            .filter_map(|s| vetra_core::normalize_shortcut(s))
+            .collect();
+        let mut state = self.shared.lock().expect("cef state lock");
+        state.intercepted_shortcuts = normalized;
+        Ok(())
+    }
+
     fn tick(&self) {
         if !self.initialized.load(Ordering::Acquire) {
             return;
@@ -647,7 +687,7 @@ fn apply_browser_window_state(browser: &Browser, rect: ViewportRect, visible: bo
                     rect.height.max(1) as i32,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
-                ShowWindow(hwnd, SW_SHOW);
+                ShowWindow(hwnd, SW_SHOWNA);
             } else {
                 ShowWindow(hwnd, SW_HIDE);
             }
@@ -656,5 +696,231 @@ fn apply_browser_window_state(browser: &Browser, rect: ViewportRect, visible: bo
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (host, rect, visible);
+    }
+}
+
+fn vk_to_key_name(vk: i32) -> Option<&'static str> {
+    match vk {
+        0x41 => Some("a"),
+        0x42 => Some("b"),
+        0x43 => Some("c"),
+        0x44 => Some("d"),
+        0x45 => Some("e"),
+        0x46 => Some("f"),
+        0x47 => Some("g"),
+        0x48 => Some("h"),
+        0x49 => Some("i"),
+        0x4A => Some("j"),
+        0x4B => Some("k"),
+        0x4C => Some("l"),
+        0x4D => Some("m"),
+        0x4E => Some("n"),
+        0x4F => Some("o"),
+        0x50 => Some("p"),
+        0x51 => Some("q"),
+        0x52 => Some("r"),
+        0x53 => Some("s"),
+        0x54 => Some("t"),
+        0x55 => Some("u"),
+        0x56 => Some("v"),
+        0x57 => Some("w"),
+        0x58 => Some("x"),
+        0x59 => Some("y"),
+        0x5A => Some("z"),
+        0x30 => Some("0"),
+        0x31 => Some("1"),
+        0x32 => Some("2"),
+        0x33 => Some("3"),
+        0x34 => Some("4"),
+        0x35 => Some("5"),
+        0x36 => Some("6"),
+        0x37 => Some("7"),
+        0x38 => Some("8"),
+        0x39 => Some("9"),
+        0x70 => Some("f1"),
+        0x71 => Some("f2"),
+        0x72 => Some("f3"),
+        0x73 => Some("f4"),
+        0x74 => Some("f5"),
+        0x75 => Some("f6"),
+        0x76 => Some("f7"),
+        0x77 => Some("f8"),
+        0x78 => Some("f9"),
+        0x79 => Some("f10"),
+        0x7A => Some("f11"),
+        0x7B => Some("f12"),
+        0x7C => Some("f13"),
+        0x7D => Some("f14"),
+        0x7E => Some("f15"),
+        0x7F => Some("f16"),
+        0x80 => Some("f17"),
+        0x81 => Some("f18"),
+        0x82 => Some("f19"),
+        0x83 => Some("f20"),
+        0x84 => Some("f21"),
+        0x85 => Some("f22"),
+        0x86 => Some("f23"),
+        0x87 => Some("f24"),
+        0x08 => Some("backspace"),
+        0x09 => Some("tab"),
+        0x0D => Some("enter"),
+        0x1B => Some("escape"),
+        0x20 => Some("space"),
+        0x21 => Some("pageup"),
+        0x22 => Some("pagedown"),
+        0x23 => Some("end"),
+        0x24 => Some("home"),
+        0x25 => Some("left"),
+        0x26 => Some("up"),
+        0x27 => Some("right"),
+        0x28 => Some("down"),
+        0x2D => Some("insert"),
+        0x2E => Some("delete"),
+        0xBA => Some(";"),
+        0xBB => Some("="),
+        0xBC => Some(","),
+        0xBD => Some("-"),
+        0xBE => Some("."),
+        0xBF => Some("/"),
+        0xC0 => Some("`"),
+        0xDB => Some("["),
+        0xDC => Some("\\"),
+        0xDD => Some("]"),
+        0xDE => Some("'"),
+        _ => None,
+    }
+}
+
+fn shortcut_from_cef_key_event(event: &KeyEvent) -> Option<(String, bool)> {
+    if !matches!(event.type_, KeyEventType::RAWKEYDOWN | KeyEventType::KEYDOWN) {
+        return None;
+    }
+
+    let shift_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_SHIFT_DOWN.0 as u32;
+    let ctrl_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_CONTROL_DOWN.0 as u32;
+    let alt_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_ALT_DOWN.0 as u32;
+    let cmd_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_COMMAND_DOWN.0 as u32;
+    let altgr_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_ALTGR_DOWN.0 as u32;
+    let repeat_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_IS_REPEAT.0 as u32;
+
+    if (event.modifiers & altgr_flag) != 0 {
+        return None;
+    }
+
+    let ctrl = (event.modifiers & (ctrl_flag | cmd_flag)) != 0;
+    let shift = (event.modifiers & shift_flag) != 0;
+    let alt = (event.modifiers & alt_flag) != 0;
+    let is_repeat = (event.modifiers & repeat_flag) != 0;
+
+    let key_name = vk_to_key_name(event.windows_key_code)?;
+    let shortcut = vetra_core::format_shortcut(ctrl, shift, alt, key_name)?;
+    Some((shortcut, is_repeat))
+}
+
+fn handle_pre_key_event(shared: &Mutex<SharedState>, event: &KeyEvent) -> ::std::os::raw::c_int {
+    let Some((shortcut, is_repeat)) = shortcut_from_cef_key_event(event) else {
+        return 0;
+    };
+    let mut state = shared.lock().expect("cef state lock");
+    if !state.intercepted_shortcuts.contains(&shortcut) {
+        return 0;
+    }
+    if !is_repeat {
+        state.events.push(EngineEvent::HotkeyIntercepted { shortcut });
+    }
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_shared_state(shortcuts: &[&str]) -> Mutex<SharedState> {
+        Mutex::new(SharedState {
+            browsers: HashMap::new(),
+            pending_creates: HashSet::new(),
+            intercepted_shortcuts: shortcuts.iter().map(|s| (*s).to_string()).collect(),
+            active_tab: None,
+            viewport: ViewportRect::default(),
+            events: Vec::new(),
+            pending_ops: Vec::new(),
+            #[cfg(target_os = "windows")]
+            pending_destroy_hwnds: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn intercepts_registered_shortcuts_in_pre_key_event_and_passes_web_keys_through() {
+        let ctrl_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_CONTROL_DOWN.0 as u32;
+        let shift_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_SHIFT_DOWN.0 as u32;
+        let repeat_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_IS_REPEAT.0 as u32;
+
+        let shared = test_shared_state(&["ctrl+b", "ctrl+shift+b", "f9"]);
+
+        // Ctrl+B on RAWKEYDOWN -> intercepted (1) and queued once.
+        let ctrl_b = KeyEvent {
+            type_: KeyEventType::RAWKEYDOWN,
+            modifiers: ctrl_flag,
+            windows_key_code: i32::from(b'B'),
+            ..KeyEvent::default()
+        };
+        assert_eq!(handle_pre_key_event(&shared, &ctrl_b), 1);
+
+        // Held repeat of Ctrl+B -> still consumed (1), no duplicate event queued.
+        let ctrl_b_repeat = KeyEvent {
+            modifiers: ctrl_flag | repeat_flag,
+            ..ctrl_b.clone()
+        };
+        assert_eq!(handle_pre_key_event(&shared, &ctrl_b_repeat), 1);
+
+        // KEYUP of Ctrl+B -> not intercepted as a second trigger.
+        let ctrl_b_up = KeyEvent {
+            type_: KeyEventType::KEYUP,
+            ..ctrl_b.clone()
+        };
+        assert_eq!(handle_pre_key_event(&shared, &ctrl_b_up), 0);
+
+        // Ctrl+Shift+B -> intercepted (1).
+        let ctrl_shift_b = KeyEvent {
+            type_: KeyEventType::RAWKEYDOWN,
+            modifiers: ctrl_flag | shift_flag,
+            windows_key_code: i32::from(b'B'),
+            ..KeyEvent::default()
+        };
+        assert_eq!(handle_pre_key_event(&shared, &ctrl_shift_b), 1);
+
+        // Unregistered Ctrl+C -> passed through to web page (0) so copy keeps working.
+        let ctrl_c = KeyEvent {
+            type_: KeyEventType::RAWKEYDOWN,
+            modifiers: ctrl_flag,
+            windows_key_code: i32::from(b'C'),
+            ..KeyEvent::default()
+        };
+        assert_eq!(handle_pre_key_event(&shared, &ctrl_c), 0);
+
+        // Function key F9 (VK_F9 = 0x78) without modifiers -> intercepted (1).
+        let f9 = KeyEvent {
+            type_: KeyEventType::RAWKEYDOWN,
+            modifiers: 0,
+            windows_key_code: 0x78,
+            ..KeyEvent::default()
+        };
+        assert_eq!(handle_pre_key_event(&shared, &f9), 1);
+
+        let events = std::mem::take(&mut shared.lock().unwrap().events);
+        assert_eq!(
+            events,
+            vec![
+                EngineEvent::HotkeyIntercepted {
+                    shortcut: "ctrl+b".into(),
+                },
+                EngineEvent::HotkeyIntercepted {
+                    shortcut: "ctrl+shift+b".into(),
+                },
+                EngineEvent::HotkeyIntercepted {
+                    shortcut: "f9".into(),
+                },
+            ]
+        );
     }
 }
