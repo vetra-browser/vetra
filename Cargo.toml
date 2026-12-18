@@ -27,3 +27,8 @@ cef = "158.1"
 raw-window-handle = "0.6"
 embed-resource = "3.0"
 windows-sys = "0.59"
+
+# Keep full debug info for workspace crates (`vetra-*`), strip 300+ MB of third-party
+# symbols (`gpui`, `windows`, `skrifa`, `resvg`) from dev `.pdb` files for fast linking.
+[profile.dev.package."*"]
+debug = false
