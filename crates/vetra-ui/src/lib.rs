@@ -1092,7 +1092,7 @@ impl Render for VetraWindow {
         let live = self.state.live_tab_count();
         let total = self.state.tabs.len();
         let status_text = format!(
-            "Vetra MVP v0.1 | Live tabs: {live}/{total} | {} | Ctrl+B: tabs | Ctrl+Shift+B: auto-hide | Ctrl+Shift+D: freeze",
+            "Vetra MVP v0.1 | Live tabs: {live}/{total} | {} | Ctrl+Shift+D: freeze",
             self.status_message
         );
         let status_bar = apply_style(div(), &status_style).child(SharedString::from(status_text));
@@ -1192,17 +1192,16 @@ mod tests {
             .expect("load default_init.js");
 
         let shortcuts = collect_intercepted_shortcuts(Some(&se));
-        for expected in [
-            "ctrl+t",
-            "ctrl+w",
-            "ctrl+l",
-            "ctrl+b",
-            "ctrl+shift+b",
-            "ctrl+shift+d",
-        ] {
+        for expected in ["ctrl+t", "ctrl+w", "ctrl+l", "ctrl+shift+d"] {
             assert!(
                 shortcuts.iter().any(|s| s == expected),
                 "expected {expected} in intercepted shortcuts {shortcuts:?}"
+            );
+        }
+        for removed in ["ctrl+b", "ctrl+shift+b"] {
+            assert!(
+                !shortcuts.iter().any(|s| s == removed),
+                "did not expect {removed} in default intercepted shortcuts {shortcuts:?}"
             );
         }
     }
