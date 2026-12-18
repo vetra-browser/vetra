@@ -26,6 +26,172 @@ pub enum BrowserEvent {
     TabActivated(u64),
 }
 
+fn russian_char_to_qwerty(ch: char) -> Option<&'static str> {
+    match ch {
+        'й' | 'Й' => Some("q"),
+        'ц' | 'Ц' => Some("w"),
+        'у' | 'У' => Some("e"),
+        'к' | 'К' => Some("r"),
+        'е' | 'Е' => Some("t"),
+        'н' | 'Н' => Some("y"),
+        'г' | 'Г' => Some("u"),
+        'ш' | 'Ш' => Some("i"),
+        'щ' | 'Щ' => Some("o"),
+        'з' | 'З' => Some("p"),
+        'х' | 'Х' => Some("["),
+        'ъ' | 'Ъ' => Some("]"),
+        'ф' | 'Ф' => Some("a"),
+        'ы' | 'Ы' => Some("s"),
+        'в' | 'В' => Some("d"),
+        'а' | 'А' => Some("f"),
+        'п' | 'П' => Some("g"),
+        'р' | 'Р' => Some("h"),
+        'о' | 'О' => Some("j"),
+        'л' | 'Л' => Some("k"),
+        'д' | 'Д' => Some("l"),
+        'ж' | 'Ж' => Some(";"),
+        'э' | 'Э' => Some("'"),
+        'я' | 'Я' => Some("z"),
+        'ч' | 'Ч' => Some("x"),
+        'с' | 'С' => Some("c"),
+        'м' | 'М' => Some("v"),
+        'и' | 'И' => Some("b"),
+        'т' | 'Т' => Some("n"),
+        'ь' | 'Ь' => Some("m"),
+        'б' | 'Б' => Some(","),
+        'ю' | 'Ю' => Some("."),
+        'ё' | 'Ё' => Some("`"),
+        _ => None,
+    }
+}
+
+fn is_function_key(key: &str) -> bool {
+    let Some(num) = key.strip_prefix('f') else {
+        return false;
+    };
+    matches!(num.parse::<u8>(), Ok(1..=24))
+}
+
+/// Maps a key token (from GPUI `Keystroke::key`, Win32/CEF key names, or user `init.js`)
+/// to a canonical lowercased US-QWERTY key identifier.
+pub fn map_key_to_us_qwerty(raw_key: &str) -> Option<String> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut chars = trimmed.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        if let Some(mapped) = russian_char_to_qwerty(ch) {
+            return Some(mapped.to_string());
+        }
+        if ch.is_ascii_graphic() {
+            return Some(ch.to_ascii_lowercase().to_string());
+        }
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "esc" => Some("escape".to_string()),
+        "return" => Some("enter".to_string()),
+        "del" => Some("delete".to_string()),
+        "ins" => Some("insert".to_string()),
+        "pgup" => Some("pageup".to_string()),
+        "pgdn" | "pgdown" => Some("pagedown".to_string()),
+        "space" | "backspace" | "tab" | "enter" | "escape" | "up" | "down" | "left" | "right"
+        | "home" | "end" | "pageup" | "pagedown" | "insert" | "delete" | "back" | "forward"
+        | "menu" => Some(lower),
+        _ if is_function_key(&lower) => Some(lower),
+        _ => None,
+    }
+}
+
+fn compose_canonical_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> String {
+    let mut parts = Vec::with_capacity(4);
+    if ctrl {
+        parts.push("ctrl");
+    }
+    if shift {
+        parts.push("shift");
+    }
+    if alt {
+        parts.push("alt");
+    }
+    parts.push(key);
+    parts.join("+")
+}
+
+/// Formats a keyboard event into a canonical lowercased shortcut (e.g. `"ctrl+shift+b"`, `"f9"`).
+/// Returns `None` for unmodified non-function keys so ordinary typing is never treated as a hotkey.
+pub fn format_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<String> {
+    let canonical_key = map_key_to_us_qwerty(key)?;
+    if !ctrl && !alt && !is_function_key(&canonical_key) {
+        return None;
+    }
+    Some(compose_canonical_shortcut(ctrl, shift, alt, &canonical_key))
+}
+
+/// Parses a human-written or engine-emitted shortcut string (supporting `+` or `-` separators,
+/// arbitrary modifier order, and Cyrillic layout keys) into canonical `"ctrl+shift+alt+<key>"`.
+pub fn normalize_shortcut(raw: &str) -> Option<String> {
+    let mut rest = raw.trim();
+    if rest.is_empty() {
+        return None;
+    }
+
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+
+    const MODIFIER_PREFIXES: &[(&str, u8)] = &[
+        ("control", 1),
+        ("ctrl", 1),
+        ("command", 1),
+        ("cmd", 1),
+        ("meta", 1),
+        ("super", 1),
+        ("win", 1),
+        ("shift", 2),
+        ("alt", 3),
+        ("option", 3),
+        ("opt", 3),
+    ];
+
+    'outer: loop {
+        let trimmed = rest.trim_start();
+        for &(name, kind) in MODIFIER_PREFIXES {
+            if trimmed
+                .get(..name.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(name))
+            {
+                let after_mod = trimmed[name.len()..].trim_start();
+                if let Some(after_sep) = after_mod
+                    .strip_prefix('+')
+                    .or_else(|| after_mod.strip_prefix('-'))
+                {
+                    let next = after_sep.trim_start();
+                    if !next.is_empty() {
+                        match kind {
+                            1 => ctrl = true,
+                            2 => shift = true,
+                            3 => alt = true,
+                            _ => {}
+                        }
+                        rest = next;
+                        continue 'outer;
+                    }
+                }
+            }
+        }
+        rest = trimmed;
+        break;
+    }
+
+    let canonical_key = map_key_to_us_qwerty(rest)?;
+    Some(compose_canonical_shortcut(ctrl, shift, alt, &canonical_key))
+}
+
 pub struct ScriptEngine {
     _runtime: Runtime,
     context: Context,
@@ -100,6 +266,11 @@ impl ScriptEngine {
             })
             .map_err(|e| ScriptError::Js(e.to_string()))?;
 
+            let normalize_fn = Function::new(ctx.clone(), |shortcut: String| {
+                normalize_shortcut(&shortcut).unwrap_or_default()
+            })
+            .map_err(|e| ScriptError::Js(e.to_string()))?;
+
             let native = Object::new(ctx.clone()).map_err(|e| ScriptError::Js(e.to_string()))?;
             native
                 .set("setPanelVisible", set_panel)
@@ -122,6 +293,9 @@ impl ScriptEngine {
             native
                 .set("log", log_fn)
                 .map_err(|e| ScriptError::Js(e.to_string()))?;
+            native
+                .set("normalizeShortcut", normalize_fn)
+                .map_err(|e| ScriptError::Js(e.to_string()))?;
 
             globals
                 .set("__vetra_native", native)
@@ -134,8 +308,10 @@ impl ScriptEngine {
 
                 globalThis.vetra = {
                     bind(shortcut, handler) {
-                        const key = String(shortcut).toLowerCase();
-                        globalThis.__vetra_hotkeys[key] = handler;
+                        const key = __vetra_native.normalizeShortcut(String(shortcut));
+                        if (key) {
+                            globalThis.__vetra_hotkeys[key] = handler;
+                        }
                     },
                     on(eventName, handler) {
                         const key = String(eventName);
@@ -172,7 +348,8 @@ impl ScriptEngine {
                 };
 
                 globalThis.__vetra_dispatch_hotkey = function(shortcut) {
-                    const fn = globalThis.__vetra_hotkeys[String(shortcut).toLowerCase()];
+                    const key = __vetra_native.normalizeShortcut(String(shortcut));
+                    const fn = key ? globalThis.__vetra_hotkeys[key] : undefined;
                     if (typeof fn === "function") {
                         fn();
                         return true;
@@ -244,6 +421,13 @@ impl ScriptEngine {
         Ok(self.drain_commands())
     }
 
+    pub fn bound_hotkeys(&self) -> Result<Vec<String>, ScriptError> {
+        self.context.with(|ctx| -> Result<Vec<String>, ScriptError> {
+            ctx.eval::<Vec<String>, _>("Object.keys(globalThis.__vetra_hotkeys)")
+                .map_err(|e| ScriptError::Js(e.to_string()))
+        })
+    }
+
     fn drain_commands(&self) -> Vec<BrowserCommand> {
         self.queue.borrow_mut().drain(..).collect()
     }
@@ -289,6 +473,80 @@ mod tests {
             vec![BrowserCommand::SetPanelVisible {
                 panel: "tab-bar".into(),
                 visible: true
+            }]
+        );
+    }
+
+    #[test]
+    fn normalizes_shortcuts_across_separators_modifier_order_and_russian_layout() {
+        assert_eq!(normalize_shortcut("Ctrl+B").as_deref(), Some("ctrl+b"));
+        assert_eq!(normalize_shortcut("Ctrl-B").as_deref(), Some("ctrl+b"));
+        assert_eq!(
+            normalize_shortcut("Ctrl-Shift-B").as_deref(),
+            Some("ctrl+shift+b")
+        );
+        assert_eq!(
+            normalize_shortcut("Shift+Ctrl+b").as_deref(),
+            Some("ctrl+shift+b")
+        );
+        assert_eq!(normalize_shortcut("Ctrl+И").as_deref(), Some("ctrl+b"));
+        assert_eq!(
+            normalize_shortcut("Ctrl+Shift+И").as_deref(),
+            Some("ctrl+shift+b")
+        );
+        assert_eq!(
+            normalize_shortcut("Ctrl+Shift+В").as_deref(),
+            Some("ctrl+shift+d")
+        );
+        assert_eq!(normalize_shortcut("Ctrl+-").as_deref(), Some("ctrl+-"));
+        assert_eq!(
+            format_shortcut(true, false, false, "И").as_deref(),
+            Some("ctrl+b")
+        );
+        assert_eq!(
+            format_shortcut(true, true, false, "и").as_deref(),
+            Some("ctrl+shift+b")
+        );
+        assert_eq!(format_shortcut(false, false, false, "b"), None);
+        assert_eq!(
+            format_shortcut(false, false, false, "f9").as_deref(),
+            Some("f9")
+        );
+    }
+
+    #[test]
+    fn binds_and_lists_hotkeys_with_hyphen_and_russian_trigger() {
+        let mut engine = ScriptEngine::new().expect("QuickJS init");
+        engine
+            .load_script(
+                r#"
+                vetra.bind("Ctrl-B", () => vetra.log("toggled-b"));
+                vetra.bind("Ctrl+Shift+B", () => vetra.log("toggled-autohide"));
+                "#,
+            )
+            .expect("script load");
+
+        let mut bound = engine.bound_hotkeys().expect("bound_hotkeys");
+        bound.sort();
+        assert_eq!(bound, vec!["ctrl+b".to_string(), "ctrl+shift+b".to_string()]);
+
+        let (handled_ru, cmds_ru) = engine.trigger_hotkey("Ctrl+И").expect("ru hotkey");
+        assert!(handled_ru);
+        assert_eq!(
+            cmds_ru,
+            vec![BrowserCommand::Log {
+                message: "toggled-b".into()
+            }]
+        );
+
+        let (handled_hyphen, cmds_hyphen) = engine
+            .trigger_hotkey("Ctrl-Shift-B")
+            .expect("hyphen hotkey");
+        assert!(handled_hyphen);
+        assert_eq!(
+            cmds_hyphen,
+            vec![BrowserCommand::Log {
+                message: "toggled-autohide".into()
             }]
         );
     }
