@@ -29,7 +29,7 @@ use vetra_engine::{EngineEvent, ViewportRect, WebEngine};
 use crate::dialogs::{MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView};
 use crate::pages::{render_about_page, render_settings_page};
 use crate::style_bridge::{apply_hover, apply_style, resolve_interactive_style};
-use crate::widgets::{UiPalette, sync_window_hover_state};
+use crate::widgets::{IconGlyph, UiPalette, VectorIcon, sync_window_hover_state};
 
 const APP_NAME: &str = "Vetra";
 const BUILTIN_SHORTCUTS: &[&str] = &["ctrl+t", "ctrl+w", "ctrl+l"];
@@ -1252,38 +1252,48 @@ impl VetraWindow {
             let tab_style = resolve_interactive_style(&self.stylesheet, None, &classes);
             let hover_decl = tab_style.hover;
             let tab_id = tab.id;
-            let label = if is_discarded {
-                format!("💤 {}", truncate_title(&tab.title, 26))
-            } else {
-                truncate_title(&tab.title, 28)
-            };
+            let label = truncate_title(&tab.title, if is_discarded { 26 } else { 28 });
 
-            let tab_el = apply_style(div().id(("tab", tab_id.0)), &tab_style.base)
-                .items_center()
-                .gap_2()
-                .hover(move |s| apply_hover(s, &hover_decl))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.activate_tab(tab_id, cx);
-                    }),
-                )
+            let mut tab_el = apply_style(
+                div().id(("tab", tab_id.0)).flex().flex_row(),
+                &tab_style.base,
+            )
+            .items_center()
+            .gap_2()
+            .hover(move |s| apply_hover(s, &hover_decl))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.activate_tab(tab_id, cx);
+                }),
+            );
+
+            if is_discarded {
+                tab_el = tab_el.child(VectorIcon::new(IconGlyph::Snowflake).size(13.0));
+            }
+
+            let tab_el = tab_el
                 .child(SharedString::from(label))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
                         .child(
                             div()
                                 .id(("tab-close", tab_id.0))
-                                .px_1()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .rounded(px(4.0))
                                 .hover(|s| s.bg(rgba(0xffffff22)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.close_tab(tab_id, cx);
                                 }))
-                                .child("×"),
+                                .child(VectorIcon::new(IconGlyph::Close).size(13.0)),
                         ),
                 );
 
@@ -1292,12 +1302,20 @@ impl VetraWindow {
 
         let btn_decl = self.stylesheet.resolve(None, &["nav-btn"]);
         let btn_hover = self.stylesheet.resolve_hover(None, &["nav-btn"]);
-        let new_tab_btn = apply_style(div().id("new-tab-btn"), &btn_decl)
-            .hover(move |s| apply_hover(s, &btn_hover))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.open_new_tab("https://example.com".to_string(), cx);
-            }))
-            .child("+");
+        let new_tab_btn = apply_style(
+            div()
+                .id("new-tab-btn")
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center(),
+            &btn_decl,
+        )
+        .hover(move |s| apply_hover(s, &btn_hover))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.open_new_tab("https://example.com".to_string(), cx);
+        }))
+        .child(nav_icon_slot(IconGlyph::Plus));
 
         bar.child(new_tab_btn)
     }
@@ -1310,17 +1328,25 @@ impl VetraWindow {
         let input_hover = self.stylesheet.resolve_hover(Some("address-input"), &[]);
 
         type NavAction = Box<dyn Fn(&mut VetraWindow, &mut Context<VetraWindow>)>;
-        let make_btn = |id: &'static str, label: &'static str, on_click: NavAction| {
+        let make_icon_btn = |id: &'static str, glyph: IconGlyph, on_click: NavAction| {
             let h = btn_hover.clone();
-            apply_style(div().id(id), &btn_decl)
-                .hover(move |s| apply_hover(s, &h))
-                .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
-                .child(label)
+            apply_style(
+                div()
+                    .id(id)
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center(),
+                &btn_decl,
+            )
+            .hover(move |s| apply_hover(s, &h))
+            .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+            .child(nav_icon_slot(glyph))
         };
 
-        let back_btn = make_btn(
+        let back_btn = make_icon_btn(
             "nav-back",
-            "←",
+            IconGlyph::ArrowLeft,
             Box::new(|this, _| {
                 if let Some(tab) = this.state.active_tab()
                     && !tab.is_internal()
@@ -1329,9 +1355,9 @@ impl VetraWindow {
                 }
             }),
         );
-        let fwd_btn = make_btn(
+        let fwd_btn = make_icon_btn(
             "nav-forward",
-            "→",
+            IconGlyph::ArrowRight,
             Box::new(|this, _| {
                 if let Some(tab) = this.state.active_tab()
                     && !tab.is_internal()
@@ -1340,9 +1366,9 @@ impl VetraWindow {
                 }
             }),
         );
-        let reload_btn = make_btn(
+        let reload_btn = make_icon_btn(
             "nav-reload",
-            "↻",
+            IconGlyph::RotateCw,
             Box::new(|this, _| {
                 if let Some(tab) = this.state.active_tab()
                     && !tab.is_internal()
@@ -1351,13 +1377,24 @@ impl VetraWindow {
                 }
             }),
         );
-        let freeze_btn = make_btn(
-            "nav-freeze",
-            "💤 Freeze",
-            Box::new(|this, cx| {
-                this.discard_inactive_tabs(cx);
-            }),
-        );
+        let freeze_hover = btn_hover.clone();
+        let freeze_btn = apply_style(
+            div()
+                .id("nav-freeze")
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0)),
+            &btn_decl,
+        )
+        .hover(move |s| apply_hover(s, &freeze_hover))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.discard_inactive_tabs(cx);
+        }))
+        .child(VectorIcon::new(IconGlyph::Snowflake).size(15.0))
+        .child("Freeze");
         let menu_open = self.is_menu_popup_open(cx);
         let menu_classes: &[&str] = if menu_open {
             &["nav-btn", "active"]
@@ -1376,17 +1413,25 @@ impl VetraWindow {
         )
         .absolute()
         .inset_0();
-        let menu_btn = apply_style(div().id("nav-menu"), &menu_style.base)
-            .relative()
-            .hover(move |s| apply_hover(s, &menu_hover))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    this.toggle_menu_popup(event.position.y, window, cx);
-                }),
-            )
-            .child(menu_bounds_probe)
-            .child("☰");
+        let menu_btn = apply_style(
+            div()
+                .id("nav-menu")
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center(),
+            &menu_style.base,
+        )
+        .relative()
+        .hover(move |s| apply_hover(s, &menu_hover))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                this.toggle_menu_popup(event.position.y, window, cx);
+            }),
+        )
+        .child(menu_bounds_probe)
+        .child(nav_icon_slot(IconGlyph::Menu));
 
         let focused = self.address_focused;
         let text_value = self.address_input.text().to_string();
@@ -1718,6 +1763,17 @@ impl Render for VetraWindow {
             .child(chrome)
             .child(self.render_viewport_slot(cx))
     }
+}
+
+fn nav_icon_slot(glyph: IconGlyph) -> gpui::Div {
+    div()
+        .w(px(16.0))
+        .h(px(22.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(VectorIcon::new(glyph).size(16.0))
 }
 
 fn load_stylesheet_file(path: &PathBuf) -> StyleSheet {

@@ -9,12 +9,12 @@
 //! - Explicit Flexbox sizing guards (`flex_shrink_0` on fixed controls/icons,
 //!   `flex_1` + `min_w(px(0.0))` on text columns) so long localized strings wrap
 //!   or truncate cleanly without crushing adjacent indicators.
-//! - Crisp DPI-independent vector glyphs via GPUI `PathBuilder` (zero icon-font dependencies).
+//! - Crisp DPI-independent vector icons via GPUI `Window::paint_svg` (zero icon-font dependencies).
 
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, FocusHandle, Hsla, IntoElement, KeyDownEvent, LineCap,
-    LineJoin, Modifiers, MouseMoveEvent, PathBuilder, PathStyle, PlatformInput, RenderOnce,
-    SharedString, StrokeOptions, Window, canvas, div, point, prelude::*, px, rgba,
+    AnyElement, App, ClickEvent, ElementId, FocusHandle, Hsla, IntoElement, KeyDownEvent,
+    Modifiers, MouseMoveEvent, PlatformInput, RenderOnce, SharedString, TransformationMatrix,
+    Window, canvas, div, point, prelude::*, px, rgba,
 };
 use vetra_core::StyleSheet;
 use vetra_core::style::Background;
@@ -206,30 +206,75 @@ impl UiPalette {
     }
 }
 
-/// Built-in crisp vector glyphs drawn with `PathBuilder`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Built-in crisp Lucide vector icons rasterized via GPUI's `SvgRenderer` (`resvg` 2x supersampled GPU atlas).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IconGlyph {
-    Check,
+    ArrowLeft,
+    ArrowRight,
+    RotateCw,
+    Plus,
     Close,
     Menu,
+    Snowflake,
+    Check,
     ChevronRight,
+}
+
+impl IconGlyph {
+    pub const ALL: &[Self] = &[
+        Self::ArrowLeft,
+        Self::ArrowRight,
+        Self::RotateCw,
+        Self::Plus,
+        Self::Close,
+        Self::Menu,
+        Self::Snowflake,
+        Self::Check,
+        Self::ChevronRight,
+    ];
+
+    pub const fn cache_key(self) -> &'static str {
+        match self {
+            Self::ArrowLeft => "vetra://icons/arrow-left.svg",
+            Self::ArrowRight => "vetra://icons/arrow-right.svg",
+            Self::RotateCw => "vetra://icons/rotate-cw.svg",
+            Self::Plus => "vetra://icons/plus.svg",
+            Self::Close => "vetra://icons/close.svg",
+            Self::Menu => "vetra://icons/menu.svg",
+            Self::Snowflake => "vetra://icons/snowflake.svg",
+            Self::Check => "vetra://icons/check.svg",
+            Self::ChevronRight => "vetra://icons/chevron-right.svg",
+        }
+    }
+
+    pub const fn svg_bytes(self) -> &'static [u8] {
+        match self {
+            Self::ArrowLeft => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>"##,
+            Self::ArrowRight => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>"##,
+            Self::RotateCw => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>"##,
+            Self::Plus => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>"##,
+            Self::Close => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"##,
+            Self::Menu => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/></svg>"##,
+            Self::Snowflake => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="2" x2="22" y1="12" y2="12"/><line x1="12" x2="12" y1="2" y2="22"/><path d="m20 16-4-4 4-4"/><path d="m4 8 4 4-4 4"/><path d="m16 4-4 4-4-4"/><path d="m8 20 4-4 4 4"/></svg>"##,
+            Self::Check => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"##,
+            Self::ChevronRight => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"##,
+        }
+    }
 }
 
 #[derive(IntoElement)]
 pub struct VectorIcon {
     glyph: IconGlyph,
     size_px: f32,
-    stroke_width: f32,
-    color: Hsla,
+    color: Option<Hsla>,
 }
 
 impl VectorIcon {
     pub fn new(glyph: IconGlyph) -> Self {
         Self {
             glyph,
-            size_px: 14.0,
-            stroke_width: 1.8,
-            color: rgba(0xffffffff).into(),
+            size_px: 16.0,
+            color: None,
         }
     }
 
@@ -238,13 +283,12 @@ impl VectorIcon {
         self
     }
 
-    pub fn stroke_width(mut self, stroke_width: f32) -> Self {
-        self.stroke_width = stroke_width;
+    pub fn stroke_width(self, _stroke_width: f32) -> Self {
         self
     }
 
     pub fn color(mut self, color: impl Into<Hsla>) -> Self {
-        self.color = color.into();
+        self.color = Some(color.into());
         self
     }
 }
@@ -252,8 +296,7 @@ impl VectorIcon {
 impl RenderOnce for VectorIcon {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let glyph = self.glyph;
-        let stroke_width = self.stroke_width;
-        let color = self.color;
+        let explicit_color = self.color;
 
         div()
             .w(px(self.size_px))
@@ -262,67 +305,16 @@ impl RenderOnce for VectorIcon {
             .child(
                 canvas(
                     |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let ox = bounds.origin.x;
-                        let oy = bounds.origin.y;
-                        let w = bounds.size.width;
-                        let h = bounds.size.height;
-
-                        let make_builder = || {
-                            PathBuilder::stroke(px(stroke_width)).with_style(PathStyle::Stroke(
-                                StrokeOptions {
-                                    line_width: stroke_width,
-                                    line_cap: LineCap::Round,
-                                    line_join: LineJoin::Round,
-                                    ..Default::default()
-                                },
-                            ))
-                        };
-
-                        match glyph {
-                            IconGlyph::Check => {
-                                let mut b = make_builder();
-                                b.move_to(point(ox + w * 0.20, oy + h * 0.52));
-                                b.line_to(point(ox + w * 0.42, oy + h * 0.74));
-                                b.line_to(point(ox + w * 0.80, oy + h * 0.26));
-                                if let Ok(path) = b.build() {
-                                    window.paint_path(path, color);
-                                }
-                            }
-                            IconGlyph::Close => {
-                                let mut b1 = make_builder();
-                                b1.move_to(point(ox + w * 0.24, oy + h * 0.24));
-                                b1.line_to(point(ox + w * 0.76, oy + h * 0.76));
-                                if let Ok(path) = b1.build() {
-                                    window.paint_path(path, color);
-                                }
-                                let mut b2 = make_builder();
-                                b2.move_to(point(ox + w * 0.76, oy + h * 0.24));
-                                b2.line_to(point(ox + w * 0.24, oy + h * 0.76));
-                                if let Ok(path) = b2.build() {
-                                    window.paint_path(path, color);
-                                }
-                            }
-                            IconGlyph::Menu => {
-                                for y_ratio in [0.26_f32, 0.50, 0.74] {
-                                    let mut b = make_builder();
-                                    b.move_to(point(ox + w * 0.18, oy + h * y_ratio));
-                                    b.line_to(point(ox + w * 0.82, oy + h * y_ratio));
-                                    if let Ok(path) = b.build() {
-                                        window.paint_path(path, color);
-                                    }
-                                }
-                            }
-                            IconGlyph::ChevronRight => {
-                                let mut b = make_builder();
-                                b.move_to(point(ox + w * 0.36, oy + h * 0.22));
-                                b.line_to(point(ox + w * 0.64, oy + h * 0.50));
-                                b.line_to(point(ox + w * 0.36, oy + h * 0.78));
-                                if let Ok(path) = b.build() {
-                                    window.paint_path(path, color);
-                                }
-                            }
-                        }
+                    move |bounds, (), window, cx| {
+                        let color = explicit_color.unwrap_or_else(|| window.text_style().color);
+                        let _ = window.paint_svg(
+                            bounds,
+                            SharedString::from(glyph.cache_key()),
+                            Some(glyph.svg_bytes()),
+                            TransformationMatrix::unit(),
+                            color,
+                            cx,
+                        );
                     },
                 )
                 .size_full(),
@@ -481,7 +473,7 @@ impl RenderOnce for Button {
         }
 
         if let Some(glyph) = self.icon {
-            el = el.child(VectorIcon::new(glyph).size(text_px).color(fg));
+            el = el.child(VectorIcon::new(glyph).size(text_px));
         }
         el = el.child(self.label);
 
@@ -569,11 +561,8 @@ impl RenderOnce for IconButton {
             .items_center()
             .justify_center()
             .rounded(px(6.0))
-            .child(
-                VectorIcon::new(self.glyph)
-                    .size(self.icon_size_px)
-                    .color(p.text_primary),
-            );
+            .text_color(p.text_primary)
+            .child(VectorIcon::new(self.glyph).size(self.icon_size_px));
 
         if !self.ghost {
             el = el.bg(p.control_bg).border_1().border_color(p.control_border);
@@ -583,7 +572,8 @@ impl RenderOnce for IconButton {
             el.opacity(0.45)
         } else {
             let hover_bg = p.control_hover_bg;
-            el = el.hover(move |s| s.bg(hover_bg));
+            let hover_fg = p.text_strong;
+            el = el.hover(move |s| s.bg(hover_bg).text_color(hover_fg));
             if let Some(handler) = self.on_click {
                 el = el.on_click(handler);
             }
@@ -995,7 +985,7 @@ impl RenderOnce for MenuItem {
             .text_color(fg);
 
         if let Some(glyph) = self.icon {
-            row = row.child(VectorIcon::new(glyph).size(13.0).color(fg));
+            row = row.child(VectorIcon::new(glyph).size(13.0));
         }
 
         row = row.child(
@@ -1563,5 +1553,33 @@ mod tests {
         let light_palette = UiPalette::from_stylesheet(&light_sheet);
         assert_eq!(light_palette.link, Hsla::from(rgba(0x2563ebff)));
         assert_eq!(light_palette.link_hover, Hsla::from(rgba(0x1d4ed8ff)));
+    }
+
+    #[test]
+    fn all_vector_icon_svgs_parse_and_rasterize_cleanly() {
+        let renderer = gpui::SvgRenderer::new(std::sync::Arc::new(()));
+        let mut seen_keys = std::collections::HashSet::new();
+
+        for &glyph in IconGlyph::ALL {
+            assert!(
+                seen_keys.insert(glyph.cache_key()),
+                "duplicate cache key for {glyph:?}"
+            );
+            let image = renderer
+                .render_single_frame(glyph.svg_bytes(), 1.0)
+                .unwrap_or_else(|err| panic!("failed to rasterize {glyph:?}: {err}"));
+            let size = image.size(0);
+            assert!(
+                i32::from(size.width) > 0 && i32::from(size.height) > 0,
+                "zero-sized rasterization for {glyph:?}: {size:?}"
+            );
+            let bytes = image
+                .as_bytes(0)
+                .unwrap_or_else(|| panic!("missing frame bytes for {glyph:?}"));
+            assert!(
+                bytes.chunks_exact(4).any(|bgra| bgra[3] > 0),
+                "rasterized icon {glyph:?} had no visible alpha pixels"
+            );
+        }
     }
 }
