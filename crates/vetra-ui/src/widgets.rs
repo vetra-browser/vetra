@@ -12,15 +12,20 @@
 //! - Crisp DPI-independent vector icons via GPUI `Window::paint_svg` (zero icon-font dependencies).
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Element, ElementId, FocusHandle, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseDownEvent,
-    MouseMoveEvent, Pixels, PlatformInput, Point, RenderOnce, SharedString, TextLayout,
-    TransformationMatrix, Window, anchored, canvas, deferred, div, point, prelude::*, px, rgba,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, Element, ElementId, FocusHandle,
+    GlobalElementId, Hsla, InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Modifiers,
+    MouseDownEvent, MouseMoveEvent, Pixels, PlatformInput, Point, RenderOnce, SharedString,
+    TextLayout, TransformationMatrix, Window, anchored, canvas, deferred, div, point, prelude::*,
+    px, rgba,
 };
 use std::sync::Arc;
 use vetra_core::StyleSheet;
 use vetra_core::style::Background;
 
+use crate::motion::{
+    InteractiveMotion, PAGE_ENTER_DURATION, POPUP_ENTER_DURATION, apply_press_tint, lerp_hsla,
+    lerp_optional_hsla, m3_emphasized_decelerate, spatial_fast_spring,
+};
 use crate::style_bridge::to_hsla;
 
 pub type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -426,8 +431,11 @@ pub fn resolve_optical_baseline_delta(
     first_run_font_id: Option<gpui::FontId>,
     window: &Window,
 ) -> Pixels {
-    let font_id = first_run_font_id
-        .unwrap_or_else(|| window.text_system().resolve_font(&window.text_style().font()));
+    let font_id = first_run_font_id.unwrap_or_else(|| {
+        window
+            .text_system()
+            .resolve_font(&window.text_style().font())
+    });
     let cap_height = window.text_system().cap_height(font_id, font_size);
     let x_height = window.text_system().x_height(font_id, font_size);
     optical_baseline_delta(ascent, descent, cap_height, x_height)
@@ -630,17 +638,19 @@ impl RenderOnce for Button {
             ButtonSize::Md => (14.0, 6.0, 13.0, 6.0),
         };
 
-        let (bg, hover_bg, border, fg, hover_fg) = match self.variant {
+        let (bg, hover_bg, border, hover_border, fg, hover_fg) = match self.variant {
             ButtonVariant::Secondary => (
                 Some(p.control_bg),
                 p.control_hover_bg,
                 Some(p.control_border),
+                Some(p.card_hover_border),
                 p.text_primary,
                 p.text_strong,
             ),
             ButtonVariant::Primary => (
                 Some(p.accent_bg),
                 p.accent_hover_bg,
+                Some(p.accent_border),
                 Some(p.accent_border),
                 p.text_strong,
                 p.text_strong,
@@ -649,6 +659,7 @@ impl RenderOnce for Button {
                 None,
                 p.control_hover_bg,
                 None,
+                None,
                 p.text_primary,
                 p.text_strong,
             ),
@@ -656,47 +667,60 @@ impl RenderOnce for Button {
                 Some(p.danger_bg),
                 p.danger_hover_bg,
                 Some(p.danger_border),
+                Some(p.danger_border),
                 p.text_strong,
                 p.text_strong,
             ),
         };
 
-        let mut el = div()
-            .id(self.id)
-            .px(px(px_val))
-            .py(px(py_val))
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(px(6.0))
-            .rounded(px(radius_px))
-            .text_size(px(text_px))
-            .line_height(px(text_px + 5.0))
-            .text_color(fg);
+        let id = self.id;
+        let icon = self.icon;
+        let label = self.label;
+        let disabled = self.disabled;
+        let on_click = self.on_click;
 
-        if let Some(bg_color) = bg {
-            el = el.bg(bg_color);
-        }
-        if let Some(border_color) = border {
-            el = el.border_1().border_color(border_color);
-        }
+        InteractiveMotion::new(id.clone(), move |frame| {
+            let cur_fg = lerp_hsla(fg, hover_fg, frame.hover);
+            let cur_bg = lerp_optional_hsla(bg, Some(hover_bg), frame.hover)
+                .map(|c| apply_press_tint(c, frame.press));
+            let cur_border = lerp_optional_hsla(border, hover_border, frame.hover);
 
-        if let Some(glyph) = self.icon {
-            el = el.child(VectorIcon::new(glyph).size(text_px));
-        }
-        el = el.child(UiLabel::new(self.label));
+            let mut el = div()
+                .id(id)
+                .px(px(px_val))
+                .py(px(py_val))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .rounded(px(radius_px))
+                .text_size(px(text_px))
+                .line_height(px(text_px + 5.0))
+                .text_color(cur_fg);
 
-        if self.disabled {
-            el.opacity(0.45)
-        } else {
-            el = el.hover(move |s| s.bg(hover_bg).text_color(hover_fg));
-            if let Some(handler) = self.on_click {
-                el = el.on_click(handler);
+            if let Some(bg_color) = cur_bg {
+                el = el.bg(bg_color);
             }
-            el
-        }
+            if let Some(border_color) = cur_border {
+                el = el.border_1().border_color(border_color);
+            }
+
+            if let Some(glyph) = icon {
+                el = el.child(VectorIcon::new(glyph).size(text_px));
+            }
+            el = el.child(UiLabel::new(label));
+
+            if disabled {
+                el.opacity(0.45)
+            } else if let Some(handler) = on_click {
+                el.on_click(handler)
+            } else {
+                el
+            }
+        })
+        .disabled(disabled)
     }
 }
 
@@ -763,33 +787,49 @@ impl IconButton {
 impl RenderOnce for IconButton {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let p = self.palette;
-        let mut el = div()
-            .id(self.id)
-            .w(px(self.box_size_px))
-            .h(px(self.box_size_px))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .text_color(p.text_primary)
-            .child(VectorIcon::new(self.glyph).size(self.icon_size_px));
+        let id = self.id;
+        let glyph = self.glyph;
+        let box_size_px = self.box_size_px;
+        let icon_size_px = self.icon_size_px;
+        let ghost = self.ghost;
+        let disabled = self.disabled;
+        let on_click = self.on_click;
 
-        if !self.ghost {
-            el = el.bg(p.control_bg).border_1().border_color(p.control_border);
-        }
+        InteractiveMotion::new(id.clone(), move |frame| {
+            let base_bg = if ghost { None } else { Some(p.control_bg) };
+            let cur_bg = lerp_optional_hsla(base_bg, Some(p.control_hover_bg), frame.hover)
+                .map(|c| apply_press_tint(c, frame.press));
+            let cur_fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
 
-        if self.disabled {
-            el.opacity(0.45)
-        } else {
-            let hover_bg = p.control_hover_bg;
-            let hover_fg = p.text_strong;
-            el = el.hover(move |s| s.bg(hover_bg).text_color(hover_fg));
-            if let Some(handler) = self.on_click {
-                el = el.on_click(handler);
+            let mut el = div()
+                .id(id)
+                .w(px(box_size_px))
+                .h(px(box_size_px))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .text_color(cur_fg)
+                .child(VectorIcon::new(glyph).size(icon_size_px));
+
+            if let Some(bg_color) = cur_bg {
+                el = el.bg(bg_color);
             }
-            el
-        }
+            if !ghost {
+                let border_color = lerp_hsla(p.control_border, p.card_hover_border, frame.hover);
+                el = el.border_1().border_color(border_color);
+            }
+
+            if disabled {
+                el.opacity(0.45)
+            } else if let Some(handler) = on_click {
+                el.on_click(handler)
+            } else {
+                el
+            }
+        })
+        .disabled(disabled)
     }
 }
 
@@ -835,46 +875,55 @@ impl Checkbox {
 impl RenderOnce for Checkbox {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let p = self.palette;
-        let bg = if self.checked {
-            p.accent_bg
-        } else {
-            p.control_bg
-        };
-        let border = if self.checked {
-            p.accent_border
-        } else {
-            p.control_border
-        };
+        let id = self.id;
+        let checked = self.checked;
+        let disabled = self.disabled;
+        let on_click = self.on_click;
 
-        let mut el = div()
-            .id(self.id)
-            .w(px(20.0))
-            .h(px(20.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(5.0))
-            .bg(bg)
-            .border_1()
-            .border_color(border);
-
-        if self.checked {
-            el = el.child(
-                VectorIcon::new(IconGlyph::Check)
-                    .size(15.0)
-                    .stroke_width(2.0)
-                    .color(p.text_strong),
+        InteractiveMotion::new(id.clone(), move |frame| {
+            let unchecked_bg = lerp_hsla(p.control_bg, p.control_hover_bg, frame.hover);
+            let checked_bg = lerp_hsla(p.accent_bg, p.accent_hover_bg, frame.hover);
+            let bg = apply_press_tint(
+                lerp_hsla(unchecked_bg, checked_bg, frame.active),
+                frame.press,
             );
-        }
+            let unchecked_border = lerp_hsla(p.control_border, p.card_hover_border, frame.hover);
+            let border = lerp_hsla(unchecked_border, p.accent_border, frame.active);
 
-        if self.disabled {
-            el.opacity(0.45)
-        } else if let Some(handler) = self.on_click {
-            el.on_click(handler)
-        } else {
-            el
-        }
+            let mut el = div()
+                .id(id)
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border);
+
+            if frame.active > 0.02 {
+                let icon_size = 10.0 + 5.0 * frame.active;
+                el = el.child(
+                    VectorIcon::new(IconGlyph::Check)
+                        .size(icon_size)
+                        .stroke_width(2.0)
+                        .color(p.text_strong.opacity(frame.active)),
+                );
+            }
+
+            if disabled {
+                el.opacity(0.45)
+            } else if let Some(handler) = on_click {
+                el.on_click(handler)
+            } else {
+                el
+            }
+        })
+        .active(checked)
+        .active_spring(Some(spatial_fast_spring()))
+        .disabled(disabled)
     }
 }
 
@@ -920,52 +969,61 @@ impl Switch {
 impl RenderOnce for Switch {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let p = self.palette;
-        let track_bg = if self.checked {
-            p.accent_bg
-        } else {
-            p.control_bg
-        };
-        let track_border = if self.checked {
-            p.accent_border
-        } else {
-            p.control_border
-        };
+        let id = self.id;
+        let checked = self.checked;
+        let disabled = self.disabled;
+        let on_click = self.on_click;
 
-        let thumb = div()
-            .w(px(14.0))
-            .h(px(14.0))
-            .flex_shrink_0()
-            .rounded(px(99.0))
-            .bg(p.text_strong);
+        InteractiveMotion::new(id.clone(), move |frame| {
+            let unchecked_bg = lerp_hsla(p.control_bg, p.control_hover_bg, frame.hover);
+            let checked_bg = lerp_hsla(p.accent_bg, p.accent_hover_bg, frame.hover);
+            let track_bg = apply_press_tint(
+                lerp_hsla(unchecked_bg, checked_bg, frame.active),
+                frame.press,
+            );
+            let unchecked_border = lerp_hsla(p.control_border, p.card_hover_border, frame.hover);
+            let track_border = lerp_hsla(unchecked_border, p.accent_border, frame.active);
 
-        let mut el = div()
-            .id(self.id)
-            .w(px(36.0))
-            .h(px(20.0))
-            .px(px(2.0))
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .rounded(px(99.0))
-            .bg(track_bg)
-            .border_1()
-            .border_color(track_border);
+            // M3 tactile thumb stretch while pressed (14px -> 16.5px inside 30px inner track).
+            let thumb_w = 14.0 + 2.5 * frame.press.clamp(0.0, 1.0);
+            let max_travel = (30.0 - thumb_w).max(0.0);
+            let thumb_offset = max_travel * frame.active;
 
-        el = if self.checked {
-            el.justify_end()
-        } else {
-            el.justify_start()
-        };
-        el = el.child(thumb);
+            let thumb = div()
+                .w(px(thumb_w))
+                .h(px(14.0))
+                .ml(px(thumb_offset))
+                .flex_shrink_0()
+                .rounded(px(99.0))
+                .bg(p.text_strong);
 
-        if self.disabled {
-            el.opacity(0.45)
-        } else if let Some(handler) = self.on_click {
-            el.on_click(handler)
-        } else {
-            el
-        }
+            let el = div()
+                .id(id)
+                .w(px(36.0))
+                .h(px(20.0))
+                .px(px(2.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_start()
+                .rounded(px(99.0))
+                .bg(track_bg)
+                .border_1()
+                .border_color(track_border)
+                .child(thumb);
+
+            if disabled {
+                el.opacity(0.45)
+            } else if let Some(handler) = on_click {
+                el.on_click(handler)
+            } else {
+                el
+            }
+        })
+        .active(checked)
+        .active_spring(Some(spatial_fast_spring()))
+        .disabled(disabled)
     }
 }
 
@@ -1038,70 +1096,84 @@ impl SettingToggleRow {
 impl RenderOnce for SettingToggleRow {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let p = self.palette;
+        let id = self.id;
+        let indicator_id =
+            ElementId::NamedChild(Arc::new(id.clone()), SharedString::from("indicator"));
+        let checked = self.checked;
+        let kind = self.kind;
+        let title = self.title;
+        let description = self.description;
+        let disabled = self.disabled;
+        let on_click = self.on_click;
 
-        let indicator: AnyElement = match self.kind {
-            ToggleKind::Checkbox => Checkbox::new("toggle-indicator", self.checked)
-                .palette(p)
-                .into_any_element(),
-            ToggleKind::Switch => Switch::new("toggle-indicator", self.checked)
-                .palette(p)
-                .into_any_element(),
-        };
+        InteractiveMotion::new(id.clone(), move |frame| {
+            let indicator: AnyElement = match kind {
+                ToggleKind::Checkbox => Checkbox::new(indicator_id, checked)
+                    .palette(p)
+                    .into_any_element(),
+                ToggleKind::Switch => Switch::new(indicator_id, checked)
+                    .palette(p)
+                    .into_any_element(),
+            };
 
-        let mut text_col = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .text_size(px(16.0))
-                    .line_height(px(22.0))
-                    .text_color(p.text_strong)
-                    .child(self.title),
-            );
+            let mut text_col = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .line_height(px(22.0))
+                        .text_color(p.text_strong)
+                        .child(title),
+                );
 
-        if let Some(desc) = self.description {
-            text_col = text_col.child(
-                div()
-                    .text_size(px(14.0))
-                    .line_height(px(20.0))
-                    .text_color(p.text_secondary)
-                    .child(desc),
-            );
-        }
-
-        let mut row = div()
-            .id(self.id)
-            .w_full()
-            .px(px(16.0))
-            .py(px(14.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(14.0))
-            .rounded(px(10.0))
-            .bg(p.card_bg)
-            .border_1()
-            .border_color(p.card_border);
-
-        row = match self.kind {
-            ToggleKind::Checkbox => row.child(indicator).child(text_col),
-            ToggleKind::Switch => row.child(text_col).child(indicator),
-        };
-
-        if self.disabled {
-            row.opacity(0.45)
-        } else {
-            let hover_bg = p.card_hover_bg;
-            let hover_border = p.card_hover_border;
-            row = row.hover(move |s| s.bg(hover_bg).border_color(hover_border));
-            if let Some(handler) = self.on_click {
-                row = row.on_click(handler);
+            if let Some(desc) = description {
+                text_col = text_col.child(
+                    div()
+                        .text_size(px(14.0))
+                        .line_height(px(20.0))
+                        .text_color(p.text_secondary)
+                        .child(desc),
+                );
             }
-            row
-        }
+
+            let row_bg = apply_press_tint(
+                lerp_hsla(p.card_bg, p.card_hover_bg, frame.hover),
+                frame.press * 0.65,
+            );
+            let row_border = lerp_hsla(p.card_border, p.card_hover_border, frame.hover);
+
+            let mut row = div()
+                .id(id)
+                .w_full()
+                .px(px(16.0))
+                .py(px(14.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(14.0))
+                .rounded(px(10.0))
+                .bg(row_bg)
+                .border_1()
+                .border_color(row_border);
+
+            row = match kind {
+                ToggleKind::Checkbox => row.child(indicator).child(text_col),
+                ToggleKind::Switch => row.child(text_col).child(indicator),
+            };
+
+            if disabled {
+                row.opacity(0.45)
+            } else if let Some(handler) = on_click {
+                row.on_click(handler)
+            } else {
+                row
+            }
+        })
+        .disabled(disabled)
     }
 }
 
@@ -1152,11 +1224,7 @@ pub struct SelectOption {
 }
 
 impl SelectOption {
-    pub fn new(
-        id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
-        selected: bool,
-    ) -> Self {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Self {
         Self {
             id: id.into(),
             label: label.into(),
@@ -1263,83 +1331,65 @@ impl RenderOnce for Select {
         let p = self.palette;
         let is_open = self.open && !self.disabled && !self.options.is_empty();
         let current_label = self.selected_label();
+        let trigger_id = self.id.clone();
+        let width_px = self.width_px;
+        let disabled = self.disabled;
+        let on_toggle = self.on_toggle;
 
-        let trigger_bg = if is_open {
-            p.control_hover_bg
-        } else {
-            p.control_bg
-        };
-        let trigger_border = if is_open {
-            p.accent_border
-        } else {
-            p.control_border
-        };
-        let trigger_fg = if is_open {
-            p.text_strong
-        } else {
-            p.text_primary
-        };
-        let chevron_glyph = if is_open {
-            IconGlyph::ChevronUp
-        } else {
-            IconGlyph::ChevronDown
-        };
-        let chevron_color = if is_open {
-            p.text_primary
-        } else {
-            p.text_secondary
-        };
-
-        let mut trigger = div()
-            .id(self.id.clone())
-            .w(px(self.width_px))
-            .h(px(SELECT_TRIGGER_HEIGHT_PX))
-            .px(px(12.0))
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .rounded(px(7.0))
-            .bg(trigger_bg)
-            .border_1()
-            .border_color(trigger_border)
-            .text_size(px(14.0))
-            .line_height(px(20.0))
-            .text_color(trigger_fg)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .child(UiLabel::new(current_label)),
-            )
-            .child(
-                VectorIcon::new(chevron_glyph)
-                    .size(15.0)
-                    .color(chevron_color),
+        let trigger = InteractiveMotion::new(trigger_id.clone(), move |frame| {
+            let emph = frame.hover.max(frame.active);
+            let trigger_bg = apply_press_tint(
+                lerp_hsla(p.control_bg, p.control_hover_bg, emph),
+                frame.press,
             );
+            let closed_border = lerp_hsla(p.control_border, p.card_hover_border, frame.hover);
+            let trigger_border = lerp_hsla(closed_border, p.accent_border, frame.active);
+            let trigger_fg = lerp_hsla(p.text_primary, p.text_strong, emph);
+            let chevron_color = lerp_hsla(p.text_secondary, p.text_primary, emph);
+            let chevron_angle = frame.active * std::f32::consts::PI;
 
-        if self.disabled {
-            trigger = trigger.opacity(0.45);
-        } else {
-            let hover_bg = p.control_hover_bg;
-            let hover_border = if is_open {
-                p.accent_border
-            } else {
-                p.card_hover_border
-            };
-            let hover_fg = p.text_strong;
-            trigger = trigger.hover(move |s| {
-                s.bg(hover_bg)
-                    .border_color(hover_border)
-                    .text_color(hover_fg)
-            });
-            if let Some(on_toggle) = self.on_toggle {
-                trigger = trigger.on_click(on_toggle);
+            let mut el = div()
+                .id(trigger_id)
+                .w(px(width_px))
+                .h(px(SELECT_TRIGGER_HEIGHT_PX))
+                .px(px(12.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .rounded(px(7.0))
+                .bg(trigger_bg)
+                .border_1()
+                .border_color(trigger_border)
+                .text_size(px(14.0))
+                .line_height(px(20.0))
+                .text_color(trigger_fg)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .child(UiLabel::new(current_label)),
+                )
+                .child(
+                    VectorIcon::new(IconGlyph::ChevronDown)
+                        .size(15.0)
+                        .color(chevron_color)
+                        .rotate(chevron_angle),
+                );
+
+            if disabled {
+                el = el.opacity(0.45);
+            } else if let Some(handler) = on_toggle {
+                el = el.on_click(handler);
             }
-        }
+            el
+        })
+        .active(is_open)
+        .active_spring(Some(spatial_fast_spring()))
+        .disabled(disabled);
 
         let mut wrapper = div()
             .relative()
@@ -1350,6 +1400,8 @@ impl RenderOnce for Select {
         if is_open {
             let menu_id =
                 ElementId::NamedChild(Arc::new(self.id.clone()), SharedString::from("menu"));
+            let menu_anim_id =
+                ElementId::NamedChild(Arc::new(self.id.clone()), SharedString::from("menu-enter"));
             let max_h = select_popup_height(SELECT_MAX_VISIBLE_ITEMS);
             let needs_scroll = self.options.len() > SELECT_MAX_VISIBLE_ITEMS;
 
@@ -1387,55 +1439,75 @@ impl RenderOnce for Select {
                 };
                 let hover_bg = p.popup_item_hover_bg;
                 let hover_fg = p.text_strong;
+                let opt_id = opt.id;
+                let opt_label = opt.label;
+                let opt_selected = opt.selected;
+                let opt_disabled = opt.disabled;
+                let opt_click = opt.on_click;
+                let link_color = p.link;
 
-                let check_slot: AnyElement = if opt.selected {
-                    VectorIcon::new(IconGlyph::Check)
-                        .size(14.0)
-                        .color(p.link)
-                        .into_any_element()
-                } else {
-                    div()
-                        .w(px(14.0))
-                        .h(px(14.0))
-                        .flex_shrink_0()
-                        .into_any_element()
-                };
-
-                let mut row = div()
-                    .id(opt.id)
-                    .w_full()
-                    .h(px(MENU_ITEM_HEIGHT_PX))
-                    .px(px(8.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .rounded(px(5.0))
-                    .text_size(px(14.0))
-                    .line_height(px(20.0))
-                    .text_color(row_fg)
-                    .child(
+                let row = InteractiveMotion::new(opt_id.clone(), move |frame| {
+                    let check_slot: AnyElement = if opt_selected {
+                        VectorIcon::new(IconGlyph::Check)
+                            .size(14.0)
+                            .color(link_color)
+                            .into_any_element()
+                    } else {
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .child(UiLabel::new(opt.label)),
-                    )
-                    .child(check_slot);
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .flex_shrink_0()
+                            .into_any_element()
+                    };
 
-                if opt.disabled {
-                    row = row.opacity(0.45);
-                } else {
-                    row = row.hover(move |s| s.bg(hover_bg).text_color(hover_fg));
-                    if let Some(handler) = opt.on_click {
-                        row = row.on_click(handler);
+                    let cur_fg = lerp_hsla(row_fg, hover_fg, frame.hover);
+                    let cur_bg = lerp_optional_hsla(None, Some(hover_bg), frame.hover)
+                        .map(|c| apply_press_tint(c, frame.press));
+
+                    let mut r = div()
+                        .id(opt_id)
+                        .w_full()
+                        .h(px(MENU_ITEM_HEIGHT_PX))
+                        .px(px(8.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .rounded(px(5.0))
+                        .text_size(px(14.0))
+                        .line_height(px(20.0))
+                        .text_color(cur_fg)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .child(UiLabel::new(opt_label)),
+                        )
+                        .child(check_slot);
+
+                    if let Some(bg_c) = cur_bg {
+                        r = r.bg(bg_c);
                     }
-                }
+                    if opt_disabled {
+                        r = r.opacity(0.45);
+                    } else if let Some(handler) = opt_click {
+                        r = r.on_click(handler);
+                    }
+                    r
+                })
+                .disabled(opt_disabled);
 
                 menu_panel = menu_panel.child(row);
             }
+
+            let animated_panel = menu_panel.with_animation(
+                menu_anim_id,
+                Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
+                |panel, t| panel.opacity(t).mt(px(-6.0 * (1.0 - t))),
+            );
 
             wrapper = wrapper.child(
                 div().absolute().left_0().bottom_0().child(
@@ -1443,7 +1515,7 @@ impl RenderOnce for Select {
                         anchored()
                             .snap_to_window_with_margin(px(8.0))
                             .offset(point(px(0.0), px(4.0)))
-                            .child(menu_panel),
+                            .child(animated_panel),
                     )
                     .with_priority(10),
                 ),
@@ -1609,53 +1681,68 @@ impl RenderOnce for MenuItem {
             p.popup_item_hover_bg
         };
         let hover_fg = p.text_strong;
+        let id = self.id;
+        let icon = self.icon;
+        let label = self.label;
+        let hint = self.hint;
+        let disabled = self.disabled;
+        let on_click = self.on_click;
 
-        let mut row = div()
-            .id(self.id)
-            .w_full()
-            .h(px(MENU_ITEM_HEIGHT_PX))
-            .px(px(10.0))
-            .flex_shrink_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .rounded(px(5.0))
-            .text_size(px(13.0))
-            .line_height(px(18.0))
-            .text_color(fg);
+        InteractiveMotion::new(id.clone(), move |frame| {
+            let cur_fg = lerp_hsla(fg, hover_fg, frame.hover);
+            let cur_bg = lerp_optional_hsla(None, Some(hover_bg), frame.hover)
+                .map(|c| apply_press_tint(c, frame.press));
 
-        if let Some(glyph) = self.icon {
-            row = row.child(VectorIcon::new(glyph).size(13.0));
-        }
+            let mut row = div()
+                .id(id)
+                .w_full()
+                .h(px(MENU_ITEM_HEIGHT_PX))
+                .px(px(10.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .rounded(px(5.0))
+                .text_size(px(13.0))
+                .line_height(px(18.0))
+                .text_color(cur_fg);
 
-        row = row.child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .child(UiLabel::new(self.label)),
-        );
+            if let Some(bg_c) = cur_bg {
+                row = row.bg(bg_c);
+            }
 
-        if let Some(hint) = self.hint {
+            if let Some(glyph) = icon {
+                row = row.child(VectorIcon::new(glyph).size(13.0));
+            }
+
             row = row.child(
                 div()
-                    .flex_shrink_0()
-                    .text_size(px(11.0))
-                    .text_color(p.text_subtle)
-                    .child(UiLabel::new(hint)),
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(UiLabel::new(label)),
             );
-        }
 
-        if self.disabled {
-            row.opacity(0.45)
-        } else {
-            row = row.hover(move |s| s.bg(hover_bg).text_color(hover_fg));
-            if let Some(handler) = self.on_click {
-                row = row.on_click(handler);
+            if let Some(hint_str) = hint {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .text_color(p.text_subtle)
+                        .child(UiLabel::new(hint_str)),
+                );
             }
-            row
-        }
+
+            if disabled {
+                row.opacity(0.45)
+            } else if let Some(handler) = on_click {
+                row.on_click(handler)
+            } else {
+                row
+            }
+        })
+        .disabled(disabled)
     }
 }
 
@@ -1782,23 +1869,30 @@ impl TextLink {
 impl RenderOnce for TextLink {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let p = self.palette;
-        let hover_fg = p.link_hover;
-        let mut el = div()
-            .id(self.id)
-            .min_w(px(0.0))
-            .cursor_pointer()
-            .text_color(p.link)
-            .underline()
-            .hover(move |s| s.text_color(hover_fg));
+        let id = self.id;
+        let label = self.label;
+        let text_size_px = self.text_size_px;
+        let on_click = self.on_click;
 
-        if let Some(sz) = self.text_size_px {
-            el = el.text_size(px(sz));
-        }
-        if let Some(handler) = self.on_click {
-            el = el.on_click(handler);
-        }
+        InteractiveMotion::new(id.clone(), move |frame| {
+            let cur_fg =
+                apply_press_tint(lerp_hsla(p.link, p.link_hover, frame.hover), frame.press);
+            let mut el = div()
+                .id(id)
+                .min_w(px(0.0))
+                .cursor_pointer()
+                .text_color(cur_fg)
+                .underline();
 
-        el.child(self.label)
+            if let Some(sz) = text_size_px {
+                el = el.text_size(px(sz));
+            }
+            if let Some(handler) = on_click {
+                el = el.on_click(handler);
+            }
+
+            el.child(label)
+        })
     }
 }
 
@@ -1853,15 +1947,13 @@ impl RenderOnce for KeyValueRow {
                 .min_w(px(0.0))
                 .flex()
                 .flex_row()
-                .child(
-                    TextLink {
-                        id,
-                        label: self.value,
-                        text_size_px: None,
-                        palette: p,
-                        on_click: Some(handler),
-                    },
-                )
+                .child(TextLink {
+                    id,
+                    label: self.value,
+                    text_size_px: None,
+                    palette: p,
+                    on_click: Some(handler),
+                })
                 .into_any_element()
         } else {
             div()
@@ -1973,6 +2065,17 @@ impl RenderOnce for PopupShell {
         let close_on_escape = self.close_on_escape;
         let extra_handler = self.on_key_down;
 
+        let content = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .children(self.children)
+            .with_animation(
+                "popup-shell-content-enter",
+                Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
+                |el, t| el.mt(px(-4.0 * (1.0 - t))),
+            );
+
         div()
             .size_full()
             .p(px(MENU_POPUP_PADDING_PX))
@@ -1993,7 +2096,12 @@ impl RenderOnce for PopupShell {
                     handler(event, window, cx);
                 }
             })
-            .children(self.children)
+            .child(content)
+            .with_animation(
+                "popup-shell-enter",
+                Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
+                |el, t| el.opacity(t),
+            )
     }
 }
 
@@ -2143,7 +2251,11 @@ impl RenderOnce for DialogShell {
             );
         }
 
-        root
+        root.with_animation(
+            "dialog-shell-enter",
+            Animation::new(PAGE_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
+            |el, t| el.opacity(t).mt(px(6.0 * (1.0 - t))),
+        )
     }
 }
 
@@ -2278,7 +2390,12 @@ mod tests {
     fn optical_baseline_delta_centers_segoe_ui_labels_in_tabs_and_buttons() {
         // DirectWrite Segoe UI design metrics (unitsPerEm = 2048):
         // ascent = 2210, descent = 514, capHeight = 1434, xHeight = 1024.
-        for (font_px, box_height_px) in [(16.0_f32, 26.0_f32), (14.0, 20.0), (13.0, 18.0), (12.0, 17.0)] {
+        for (font_px, box_height_px) in [
+            (16.0_f32, 26.0_f32),
+            (14.0, 20.0),
+            (13.0, 18.0),
+            (12.0, 17.0),
+        ] {
             let scale = font_px / 2048.0;
             let ascent = px(2210.0 * scale);
             let descent = px(514.0 * scale);
@@ -2292,7 +2409,10 @@ mod tests {
                 "expected upward optical shift < -1px for Segoe UI at {font_px}px, got {delta:?}"
             );
 
-            let bounds = gpui::bounds(point(px(12.0), px(41.0)), gpui::size(px(120.0), line_height));
+            let bounds = gpui::bounds(
+                point(px(12.0), px(41.0)),
+                gpui::size(px(120.0), line_height),
+            );
             let shifted = UiLabel::shift_bounds(bounds, delta);
             assert_eq!(shifted.origin.x, bounds.origin.x);
             assert_eq!(shifted.size, bounds.size);

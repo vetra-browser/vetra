@@ -1,13 +1,24 @@
-use gpui::{App, ClickEvent, IntoElement, MouseDownEvent, Window, div, prelude::*, px};
+use gpui::{
+    Animation, AnimationExt, App, ClickEvent, IntoElement, MouseDownEvent, Window, div, prelude::*,
+    px,
+};
 use std::rc::Rc;
 use vetra_core::Language;
 
+use crate::motion::{PAGE_ENTER_DURATION, m3_emphasized_decelerate};
 use crate::widgets::{
-    Divider, KeyValueRow, SectionHeader, Select, SelectOption, SettingRow, SettingToggleRow,
-    TextLink, UiPalette,
+    ClickHandler, Divider, KeyValueRow, SectionHeader, Select, SelectOption, SettingRow,
+    SettingToggleRow, TextLink, UiPalette,
 };
 
-fn page_shell(palette: UiPalette, content: impl IntoElement) -> impl IntoElement {
+pub type SelectDismissHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+pub type LanguageSelectHandler = Rc<dyn Fn(&Language, &mut Window, &mut App)>;
+
+fn page_shell(
+    anim_id: &'static str,
+    palette: UiPalette,
+    content: impl IntoElement,
+) -> impl IntoElement {
     div()
         .size_full()
         .bg(palette.window_bg)
@@ -24,7 +35,12 @@ fn page_shell(palette: UiPalette, content: impl IntoElement) -> impl IntoElement
                 .flex()
                 .flex_col()
                 .gap(px(18.0))
-                .child(content),
+                .child(content)
+                .with_animation(
+                    anim_id,
+                    Animation::new(PAGE_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
+                    |el, t| el.opacity(t).mt(px(8.0 * (1.0 - t))),
+                ),
         )
 }
 
@@ -32,30 +48,45 @@ pub struct SettingsPageData {
     pub palette: UiPalette,
     pub language: Language,
     pub language_select_open: bool,
+    pub animations: bool,
     pub restore_previous_tabs: bool,
     pub auto_hide_tabs: bool,
     pub settings_path: String,
 }
 
+pub struct SettingsPageActions {
+    pub on_toggle_language_select: ClickHandler,
+    pub on_dismiss_language_select: SelectDismissHandler,
+    pub on_select_language: LanguageSelectHandler,
+    pub on_toggle_animations: ClickHandler,
+    pub on_toggle_restore_tabs: ClickHandler,
+    pub on_toggle_auto_hide: ClickHandler,
+    pub on_open_settings_file: ClickHandler,
+}
+
 pub fn render_settings_page(
     data: SettingsPageData,
-    on_toggle_language_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_dismiss_language_select: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-    on_select_language: impl Fn(&Language, &mut Window, &mut App) + 'static,
-    on_toggle_restore_tabs: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_toggle_auto_hide: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_open_settings_file: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    actions: SettingsPageActions,
 ) -> impl IntoElement {
     let SettingsPageData {
         palette,
         language,
         language_select_open,
+        animations,
         restore_previous_tabs,
         auto_hide_tabs,
         settings_path,
     } = data;
+    let SettingsPageActions {
+        on_toggle_language_select,
+        on_dismiss_language_select,
+        on_select_language,
+        on_toggle_animations,
+        on_toggle_restore_tabs,
+        on_toggle_auto_hide,
+        on_open_settings_file,
+    } = actions;
     let s = language.strings();
-    let on_select_language = Rc::new(on_select_language);
 
     let mut language_control = Select::new("setting-language-select", language_select_open)
         .palette(palette)
@@ -95,6 +126,16 @@ pub fn render_settings_page(
             )
             .description(s.settings_language_description)
             .palette(palette),
+        )
+        .child(
+            SettingToggleRow::new(
+                "setting-animations",
+                s.settings_animations_title,
+                animations,
+            )
+            .description(s.settings_animations_description)
+            .palette(palette)
+            .on_click(on_toggle_animations),
         )
         .child(
             SettingToggleRow::new(
@@ -140,7 +181,7 @@ pub fn render_settings_page(
                 ),
         );
 
-    page_shell(palette, body)
+    page_shell("page-enter-settings", palette, body)
 }
 
 pub fn render_about_page(
@@ -197,5 +238,5 @@ pub fn render_about_page(
                 ),
         );
 
-    page_shell(palette, body)
+    page_shell("page-enter-about", palette, body)
 }

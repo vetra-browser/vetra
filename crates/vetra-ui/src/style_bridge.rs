@@ -1,10 +1,15 @@
 use gpui::{
-    Background as GpuiBackground, Hsla, Length as GpuiLength, Styled, linear_color_stop,
-    linear_gradient, px, relative, rgba,
+    Background as GpuiBackground, Hsla, Length as GpuiLength, SpringConfig, Styled,
+    linear_color_stop, linear_gradient, px, relative, rgba,
 };
 use vetra_core::style::{
     Background, BorderSide, Color, ColorStop, DisplayMode, FlexDirection, Length, LinearGradient,
     StyleDeclaration, StyleSheet,
+};
+
+use crate::motion::{
+    MotionFrame, apply_press_tint, effects_fast_spring, effects_standard_spring,
+    lerp_gpui_background, lerp_optional_hsla, spring_from_css_declaration,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,11 +107,8 @@ pub fn resolve_interactive_style(
     let mut hover = stylesheet.resolve_hover(id, classes);
 
     if classes.contains(&"active") {
-        let inactive_classes: Vec<&str> = classes
-            .iter()
-            .copied()
-            .filter(|c| *c != "active")
-            .collect();
+        let inactive_classes: Vec<&str> =
+            classes.iter().copied().filter(|c| *c != "active").collect();
         let inactive_base = stylesheet.resolve(id, &inactive_classes);
         if base == inactive_base {
             let surface = resolve_shared_active_surface(stylesheet);
@@ -266,6 +268,209 @@ pub fn apply_hover(
     style
 }
 
+fn decl_border_color(decl: &StyleDeclaration) -> Option<Hsla> {
+    decl.border_color
+        .or_else(|| decl.border.map(|b| b.color))
+        .map(to_hsla)
+}
+
+fn press_shifted_background(bg: &Background, press_t: f32) -> Background {
+    if press_t <= 1e-3 {
+        return bg.clone();
+    }
+    let shift_color = |c: Color| -> Color {
+        let shifted = gpui::Rgba::from(apply_press_tint(to_hsla(c), press_t));
+        Color::rgba(
+            (shifted.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (shifted.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (shifted.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (shifted.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+        )
+    };
+    match bg {
+        Background::Solid(c) => Background::Solid(shift_color(*c)),
+        Background::LinearGradient(grad) => Background::LinearGradient(LinearGradient {
+            angle_deg: grad.angle_deg,
+            stops: grad
+                .stops
+                .iter()
+                .map(|s| ColorStop {
+                    color: shift_color(s.color),
+                    position: s.position,
+                })
+                .collect(),
+        }),
+    }
+}
+
+/// Resolves hover and active-state `SpringConfig`s from CSS `transition` rules on `decl`,
+/// falling back to Vetra's M3-hybrid effects springs when `transition` is omitted.
+pub fn resolve_css_motion_springs(
+    decl: &StyleDeclaration,
+) -> (Option<SpringConfig>, Option<SpringConfig>) {
+    let hover = spring_from_css_declaration(decl, "background", effects_fast_spring());
+    let active = spring_from_css_declaration(decl, "background", effects_standard_spring());
+    (hover, active)
+}
+
+/// Applies layout styles from `inactive.base` / `active.base` and smoothly interpolates
+/// background (including `Solid <-> LinearGradient`), text color, border color, opacity, and
+/// tactile press feedback across `(frame.hover, frame.press, frame.active)`.
+pub fn apply_animated_interactive_style<E: Styled>(
+    el: E,
+    inactive: &ResolvedInteractiveStyle,
+    active: Option<&ResolvedInteractiveStyle>,
+    frame: MotionFrame,
+) -> E {
+    let layout_decl = match active {
+        Some(act) if frame.active >= 0.5 => &act.base,
+        _ => &inactive.base,
+    };
+    let mut el = apply_style(el, layout_decl);
+
+    let hover_t = frame.hover.clamp(0.0, 1.0);
+    let press_t = frame.press.clamp(0.0, 1.0);
+    let active_t = if active.is_some() {
+        frame.active.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Resolve inactive hovered background/colors, then blend toward active surface by `active_t`.
+    let inactive_hover_bg = inactive
+        .hover
+        .background
+        .as_ref()
+        .or(inactive.base.background.as_ref());
+    let inactive_bg_pressed_base = inactive.base.background.as_ref().map(|b| {
+        if press_t > 1e-3 {
+            press_shifted_background(b, press_t)
+        } else {
+            b.clone()
+        }
+    });
+    let inactive_bg_pressed_hover = inactive_hover_bg.map(|b| {
+        if press_t > 1e-3 {
+            press_shifted_background(b, press_t)
+        } else {
+            b.clone()
+        }
+    });
+
+    if let Some(act) = active
+        && active_t > 1e-3
+    {
+        let act_hover_bg = act
+            .hover
+            .background
+            .as_ref()
+            .or(act.base.background.as_ref());
+        let act_bg = if hover_t > 1e-3 {
+            act_hover_bg
+        } else {
+            act.base.background.as_ref()
+        }
+        .map(|b| press_shifted_background(b, press_t));
+
+        let inact_effective = if hover_t >= 0.999 {
+            inactive_bg_pressed_hover.as_ref()
+        } else if hover_t <= 1e-3 {
+            inactive_bg_pressed_base.as_ref()
+        } else {
+            // Interpolate inactive base->hover first if solid, else pick blended endpoint.
+            inactive_bg_pressed_hover.as_ref()
+        };
+
+        // When inactive is mid-hover and transitioning active, blend cleanly across all states.
+        let blended_bg = if active_t >= 0.999 {
+            lerp_gpui_background(
+                act.base
+                    .background
+                    .as_ref()
+                    .map(|b| press_shifted_background(b, press_t))
+                    .as_ref(),
+                act_hover_bg
+                    .map(|b| press_shifted_background(b, press_t))
+                    .as_ref(),
+                hover_t,
+            )
+        } else if hover_t <= 1e-3 || inactive_bg_pressed_base == inactive_bg_pressed_hover {
+            lerp_gpui_background(inactive_bg_pressed_base.as_ref(), act_bg.as_ref(), active_t)
+        } else {
+            lerp_gpui_background(inact_effective, act_bg.as_ref(), active_t)
+        };
+        if let Some(bg) = blended_bg {
+            el = el.bg(bg);
+        }
+
+        let inact_fg = lerp_optional_hsla(
+            inactive.base.color.map(to_hsla),
+            inactive.hover.color.or(inactive.base.color).map(to_hsla),
+            hover_t,
+        );
+        let act_fg = lerp_optional_hsla(
+            act.base.color.map(to_hsla),
+            act.hover.color.or(act.base.color).map(to_hsla),
+            hover_t,
+        );
+        if let Some(fg) = lerp_optional_hsla(inact_fg, act_fg, active_t) {
+            el = el.text_color(fg);
+        }
+
+        let inact_border = lerp_optional_hsla(
+            decl_border_color(&inactive.base),
+            decl_border_color(&inactive.hover).or_else(|| decl_border_color(&inactive.base)),
+            hover_t,
+        );
+        let act_border = lerp_optional_hsla(
+            decl_border_color(&act.base),
+            decl_border_color(&act.hover).or_else(|| decl_border_color(&act.base)),
+            hover_t,
+        );
+        if let Some(bc) = lerp_optional_hsla(inact_border, act_border, active_t) {
+            el = el.border_color(bc);
+        }
+    } else {
+        if let Some(bg) = lerp_gpui_background(
+            inactive_bg_pressed_base.as_ref(),
+            inactive_bg_pressed_hover.as_ref(),
+            hover_t,
+        ) {
+            el = el.bg(bg);
+        }
+        if let Some(fg) = lerp_optional_hsla(
+            inactive.base.color.map(to_hsla),
+            inactive.hover.color.or(inactive.base.color).map(to_hsla),
+            hover_t,
+        ) {
+            el = el.text_color(fg);
+        }
+        if let Some(bc) = lerp_optional_hsla(
+            decl_border_color(&inactive.base),
+            decl_border_color(&inactive.hover).or_else(|| decl_border_color(&inactive.base)),
+            hover_t,
+        ) {
+            el = el.border_color(bc);
+        }
+    }
+
+    let base_op = layout_decl.opacity.unwrap_or(1.0);
+    let hover_op = match active {
+        Some(act) if active_t >= 0.5 => act.hover.opacity.or(act.base.opacity).unwrap_or(base_op),
+        _ => inactive
+            .hover
+            .opacity
+            .or(inactive.base.opacity)
+            .unwrap_or(base_op),
+    };
+    let op = base_op + (hover_op - base_op) * hover_t;
+    if (op - 1.0).abs() > 1e-3 {
+        el = el.opacity(op.clamp(0.0, 1.0));
+    }
+
+    el
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,7 +482,8 @@ mod tests {
             .expect("parse default_theme.css");
 
         let active_tab = resolve_interactive_style(&sheet, None, &["tab", "active"]);
-        let active_menu = resolve_interactive_style(&sheet, Some("nav-menu"), &["nav-btn", "active"]);
+        let active_menu =
+            resolve_interactive_style(&sheet, Some("nav-menu"), &["nav-btn", "active"]);
 
         assert_eq!(active_tab.base.background, active_menu.base.background);
         assert_eq!(active_tab.base.color, active_menu.base.color);
@@ -298,7 +504,8 @@ mod tests {
 
         let nav_base = sheet.resolve(None, &["nav-btn"]);
         let active_tab = resolve_interactive_style(&sheet, None, &["tab", "active"]);
-        let active_menu = resolve_interactive_style(&sheet, Some("nav-menu"), &["nav-btn", "active"]);
+        let active_menu =
+            resolve_interactive_style(&sheet, Some("nav-menu"), &["nav-btn", "active"]);
 
         assert_eq!(active_menu.base.background, active_tab.base.background);
         assert_eq!(active_menu.base.color, active_tab.base.color);

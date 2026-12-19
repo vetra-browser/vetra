@@ -64,7 +64,7 @@
     background: #202430;
     color: #cbd2e1;
     border: 1px solid #2d3345;
-    transition: background 120ms ease;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
 .nav-btn:hover {
@@ -85,6 +85,7 @@
     background: #11131a;
     color: #f0f3fa;
     border: 1px solid #30374c;
+    transition: border-color 120ms ease, background 120ms ease;
 }
 
 #address-input:hover {

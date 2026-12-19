@@ -1,12 +1,13 @@
 mod dialogs;
+pub mod motion;
 mod pages;
-mod style_bridge;
+pub mod style_bridge;
 pub mod widgets;
 
 use gpui::{
-    Animation, AnimationExt, App, Bounds, ClipboardItem, Context, FocusHandle, Image as GpuiImage,
-    ImageFormat, IntoElement, KeyDownEvent, MouseMoveEvent, Pixels, Render, RenderImage,
-    ShapedLine, SharedString, TextAlign, TextRun, TitlebarOptions, Window,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Hsla,
+    Image as GpuiImage, ImageFormat, IntoElement, KeyDownEvent, MouseMoveEvent, Pixels, Render,
+    RenderImage, ShapedLine, SharedString, TextAlign, TextRun, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions,
     bounds, canvas, div, fill, img, point, prelude::*, px, relative, rgba, size,
 };
@@ -30,9 +31,16 @@ use vetra_core::{
 use vetra_engine::{EngineEvent, PumpWakeSignal, ViewportRect, WebEngine};
 
 use crate::dialogs::{MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView};
-use crate::pages::{SettingsPageData, render_about_page, render_settings_page};
+use crate::motion::{
+    ClosingTabGhost, ICON_SPIN_DURATION, InteractiveMotion, POPUP_ENTER_DURATION, TabBarSlideState,
+    apply_press_tint, caret_blink_alpha, lerp_hsla, lerp_optional_hsla, m3_emphasized_decelerate,
+};
+use crate::pages::{
+    SettingsPageActions, SettingsPageData, render_about_page, render_settings_page,
+};
 use crate::style_bridge::{
-    ResolvedInteractiveStyle, apply_hover, apply_style, resolve_interactive_style,
+    ResolvedInteractiveStyle, apply_animated_interactive_style, apply_style,
+    resolve_css_motion_springs, resolve_interactive_style,
 };
 use crate::widgets::{
     IconGlyph, SelectState, UiLabel, UiPalette, VectorIcon, resolve_optical_baseline_delta,
@@ -44,6 +52,10 @@ const BUILTIN_SHORTCUTS: &[&str] = &["ctrl+t", "ctrl+w", "ctrl+l", "f11"];
 const TOP_EDGE_REVEAL_Y: f32 = 5.0;
 const TOP_EDGE_KEEP_SLOP_Y: f32 = 6.0;
 const DEFAULT_EXPANDED_CHROME_BOTTOM_Y: f32 = 80.0;
+const DEFAULT_TAB_BAR_HEIGHT_PX: f32 = 34.0;
+const TAB_OPEN_ANIM_DURATION: Duration = Duration::from_millis(165);
+const TAB_OPEN_PRUNE_AFTER: Duration = Duration::from_millis(240);
+const MAX_CLOSING_TAB_GHOSTS: usize = 8;
 const TAB_CONTROL_INNER_HEIGHT_PX: f32 = 18.0;
 const TAB_FAVICON_SIZE_PX: f32 = 16.0;
 const TAB_SPINNER_PERIOD_MS: u64 = 800;
@@ -168,6 +180,10 @@ fn apply_initial_auto_hide(state: &mut BrowserState, settings: &AppSettings) {
     if settings.auto_hide_tabs {
         state.set_panel_visible("tab-bar", false);
     }
+}
+
+fn should_reduce_motion(settings: &AppSettings) -> bool {
+    !settings.animations
 }
 
 fn populate_initial_tabs(
@@ -1029,6 +1045,16 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     engine_rc.shutdown();
 }
 
+#[derive(Clone)]
+struct ClosingTabVisual {
+    ghost: ClosingTabGhost,
+    title: String,
+    classes: Vec<&'static str>,
+    is_discarded: bool,
+    leading: TabLeadingVisual,
+    favicon: Option<Arc<RenderImage>>,
+}
+
 struct VetraWindow {
     state: BrowserState,
     stylesheet: StyleSheet,
@@ -1040,6 +1066,7 @@ struct VetraWindow {
     address_input: TextInputState,
     address_focused: bool,
     address_dragging: bool,
+    address_caret_active_at: Instant,
     address_line: Rc<RefCell<Option<ShapedLine>>>,
     address_text_origin_x: Rc<RefCell<f32>>,
     focus_handle: FocusHandle,
@@ -1049,6 +1076,13 @@ struct VetraWindow {
     _watcher: Option<RecommendedWatcher>,
     pointer_near_top: bool,
     expanded_chrome_bottom_y: Rc<RefCell<f32>>,
+    measured_tab_bar_height: Rc<Cell<f32>>,
+    tab_bar_slide: TabBarSlideState,
+    tab_widths: Rc<RefCell<HashMap<TabId, f32>>>,
+    opening_tabs: HashMap<TabId, Instant>,
+    closing_tabs: Vec<ClosingTabVisual>,
+    reload_spin_nonce: u64,
+    freeze_spin_nonce: u64,
     window_hwnd: Arc<AtomicUsize>,
     window_scale_bits: Arc<AtomicU32>,
     settings: AppSettings,
@@ -1080,6 +1114,7 @@ impl VetraWindow {
     ) -> Self {
         let stylesheet = load_stylesheet_file(&config.theme_path);
         let settings = AppSettings::load_from_file(&config.settings_path);
+        cx.set_reduce_motion(should_reduce_motion(&settings));
         let mut state = BrowserState::new(DiscardPolicy {
             max_live_tabs: 3,
             idle_discard_after: Duration::from_secs(120),
@@ -1232,6 +1267,9 @@ impl VetraWindow {
         })
         .detach();
 
+        let initial_now = Instant::now();
+        let initial_tab_bar_visible = state.is_panel_visible("tab-bar");
+
         Self {
             state,
             stylesheet,
@@ -1243,6 +1281,7 @@ impl VetraWindow {
             address_input: TextInputState::new(initial_addr),
             address_focused: false,
             address_dragging: false,
+            address_caret_active_at: initial_now,
             address_line: Rc::new(RefCell::new(None)),
             address_text_origin_x: Rc::new(RefCell::new(0.0)),
             focus_handle,
@@ -1252,6 +1291,13 @@ impl VetraWindow {
             _watcher: watcher,
             pointer_near_top: false,
             expanded_chrome_bottom_y: Rc::new(RefCell::new(DEFAULT_EXPANDED_CHROME_BOTTOM_Y)),
+            measured_tab_bar_height: Rc::new(Cell::new(DEFAULT_TAB_BAR_HEIGHT_PX)),
+            tab_bar_slide: TabBarSlideState::new(initial_tab_bar_visible, initial_now),
+            tab_widths: Rc::new(RefCell::new(HashMap::new())),
+            opening_tabs: HashMap::new(),
+            closing_tabs: Vec::new(),
+            reload_spin_nonce: 0,
+            freeze_spin_nonce: 0,
             window_hwnd,
             window_scale_bits,
             settings,
@@ -1400,7 +1446,7 @@ impl VetraWindow {
             needs_redraw = true;
         }
 
-        if !self.is_fullscreen() && self.pointer_near_top && !window.is_window_hovered() {
+        if self.pointer_near_top && !window.is_window_hovered() {
             let menu_open = self.is_menu_popup_open(cx);
             let near_top = if let Some((x, y, client_width)) = leave_poll {
                 next_top_edge_state(
@@ -1587,6 +1633,9 @@ impl VetraWindow {
         if self.fullscreen.expire_pending_exits(now) {
             needs_redraw = true;
         }
+        self.opening_tabs.retain(|_, opened_at| {
+            now.saturating_duration_since(*opened_at) < TAB_OPEN_PRUNE_AFTER
+        });
         self.reconcile_content_fullscreen_with_active_tab();
         if self.sync_window_fullscreen(window, cx) {
             needs_redraw = true;
@@ -1679,8 +1728,58 @@ impl VetraWindow {
         cx.notify();
     }
 
+    fn record_closing_tab(&mut self, id: TabId) {
+        if !self.settings.animations {
+            self.opening_tabs.remove(&id);
+            self.tab_widths.borrow_mut().remove(&id);
+            return;
+        }
+        if let Some((idx, tab)) = self.state.tabs.iter().enumerate().find(|(_, t)| t.id == id) {
+            let is_active = self.state.active_tab == Some(id);
+            let is_discarded = tab.lifecycle == TabLifecycle::Discarded;
+            let classes = tab_css_classes(tab, is_active);
+            let leading = resolve_tab_leading_visual(tab, self.tab_favicons.contains_key(&id));
+            let favicon = self.tab_favicons.get(&id).cloned();
+            let initial_width_px = self
+                .tab_widths
+                .borrow()
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| estimate_tab_natural_width_px(&tab.title, is_discarded))
+                .max(36.0);
+            let gap_px = self
+                .stylesheet
+                .resolve(Some("tab-bar"), &[])
+                .gap
+                .unwrap_or(6.0);
+
+            if self.closing_tabs.len() >= MAX_CLOSING_TAB_GHOSTS {
+                self.closing_tabs.remove(0);
+            }
+            self.closing_tabs.push(ClosingTabVisual {
+                ghost: ClosingTabGhost {
+                    id,
+                    visual_index: idx,
+                    initial_width_px,
+                    gap_px,
+                    started_at: Instant::now(),
+                },
+                title: tab.title.clone(),
+                classes,
+                is_discarded,
+                leading,
+                favicon,
+            });
+        }
+        self.opening_tabs.remove(&id);
+        self.tab_widths.borrow_mut().remove(&id);
+    }
+
     fn open_new_tab(&mut self, url: String, cx: &mut Context<Self>) {
         let id = self.state.open_tab(url, true);
+        if self.settings.animations {
+            self.opening_tabs.insert(id, Instant::now());
+        }
         self.activate_tab(id, cx);
     }
 
@@ -1699,6 +1798,7 @@ impl VetraWindow {
     }
 
     fn close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
+        self.record_closing_tab(id);
         self.tab_favicons.remove(&id);
         self.fullscreen.forget_tab(id);
         let _ = self.engine.discard_tab(id);
@@ -1754,10 +1854,19 @@ impl VetraWindow {
 
     fn apply_loaded_settings(&mut self, loaded: AppSettings, cx: &mut Context<Self>) {
         let lang_changed = self.settings.language != loaded.language;
+        let animations_changed = self.settings.animations != loaded.animations;
         let auto_hide_changed = self.settings.auto_hide_tabs != loaded.auto_hide_tabs;
         let restore_turned_on =
             !self.settings.restore_previous_tabs && loaded.restore_previous_tabs;
         self.settings = loaded;
+
+        if animations_changed {
+            if !self.settings.animations {
+                self.opening_tabs.clear();
+                self.closing_tabs.clear();
+            }
+            cx.set_reduce_motion(should_reduce_motion(&self.settings));
+        }
 
         if lang_changed {
             let language = self.settings.language;
@@ -1795,6 +1904,22 @@ impl VetraWindow {
         }
         self.sync_window_title(window);
         self.sync_session_persistence(Instant::now(), false);
+        cx.notify();
+    }
+
+    fn set_animations(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.animations == enabled {
+            return;
+        }
+        self.settings.animations = enabled;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        if !enabled {
+            self.opening_tabs.clear();
+            self.closing_tabs.clear();
+        }
+        cx.set_reduce_motion(should_reduce_motion(&self.settings));
         cx.notify();
     }
 
@@ -1984,6 +2109,9 @@ impl VetraWindow {
     }
 
     fn discard_inactive_tabs(&mut self, cx: &mut Context<Self>) {
+        if self.settings.animations {
+            self.freeze_spin_nonce = self.freeze_spin_nonce.wrapping_add(1);
+        }
         let discarded = self.state.discard_all_inactive();
         for id in &discarded {
             let _ = self.engine.discard_tab(*id);
@@ -1998,6 +2126,9 @@ impl VetraWindow {
                     self.state.set_panel_visible(&panel, visible);
                 }
                 BrowserCommand::DiscardInactiveTabs => {
+                    if self.settings.animations {
+                        self.freeze_spin_nonce = self.freeze_spin_nonce.wrapping_add(1);
+                    }
                     let discarded = self.state.discard_all_inactive();
                     for id in &discarded {
                         let _ = self.engine.discard_tab(*id);
@@ -2006,6 +2137,9 @@ impl VetraWindow {
                 BrowserCommand::OpenTab { url } => {
                     self.select_state.dismiss();
                     let id = self.state.open_tab(normalize_url(&url), true);
+                    if self.settings.animations {
+                        self.opening_tabs.insert(id, Instant::now());
+                    }
                     let discarded = self.state.activate_tab(id);
                     for dead_id in discarded {
                         let _ = self.engine.discard_tab(dead_id);
@@ -2018,6 +2152,7 @@ impl VetraWindow {
                 BrowserCommand::CloseActiveTab => {
                     if let Some(active) = self.state.active_tab {
                         self.select_state.dismiss();
+                        self.record_closing_tab(active);
                         self.tab_favicons.remove(&active);
                         self.fullscreen.forget_tab(active);
                         let _ = self.engine.discard_tab(active);
@@ -2029,6 +2164,9 @@ impl VetraWindow {
                             }
                         } else {
                             let id = self.state.open_tab("https://example.com".to_string(), true);
+                            if self.settings.animations {
+                                self.opening_tabs.insert(id, Instant::now());
+                            }
                             let _ = self.state.activate_tab(id);
                         }
                         if let Some(tab) = self.state.active_tab() {
@@ -2081,6 +2219,7 @@ impl VetraWindow {
         self.select_state.dismiss();
         self.address_focused = true;
         self.address_dragging = false;
+        self.address_caret_active_at = Instant::now();
         self.address_input.select_all();
         self.focus_handle.focus(window, cx);
         let _ = self.engine.focus_host();
@@ -2165,6 +2304,7 @@ impl VetraWindow {
 
         // Address bar editing takes priority for text/selection/clipboard shortcuts.
         if self.address_focused {
+            self.address_caret_active_at = Instant::now();
             if ctrl && !alt {
                 match key_canonical.as_str() {
                     "a" => {
@@ -2326,6 +2466,7 @@ impl VetraWindow {
         if self.address_dragging && self.address_focused {
             let idx = self.address_index_for_x(f32::from(event.position.x));
             self.address_input.set_cursor(idx, true);
+            self.address_caret_active_at = Instant::now();
             cx.notify();
         }
 
@@ -2348,213 +2489,368 @@ impl VetraWindow {
         }
     }
 
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_tab_bar(
+        &self,
+        now: Instant,
+        reduce_motion: bool,
+        tab_bar_settled: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let bar_style = self.stylesheet.resolve(Some("tab-bar"), &[]);
-        let mut bar = apply_style(div().id("tab-bar"), &bar_style).items_center();
+        let height_slot = self.measured_tab_bar_height.clone();
+        let height_probe = canvas(
+            move |bounds, _window, _cx| {
+                if tab_bar_settled {
+                    let h = f32::from(bounds.size.height);
+                    if h > 4.0 {
+                        height_slot.set(h);
+                    }
+                }
+            },
+            |_bounds, (), _window, _cx| {},
+        )
+        .absolute()
+        .inset_0();
+
+        let mut bar = apply_style(div().id("tab-bar").relative(), &bar_style)
+            .items_center()
+            .child(height_probe);
+
+        let mut tab_items: Vec<AnyElement> =
+            Vec::with_capacity(self.state.tabs.len() + self.closing_tabs.len());
 
         for tab in &self.state.tabs {
             let is_active = self.state.active_tab == Some(tab.id);
             let is_discarded = tab.lifecycle == TabLifecycle::Discarded;
-            let classes = tab_css_classes(tab, is_active);
+            let inactive_classes = tab_css_classes(tab, false);
+            let active_classes = tab_css_classes(tab, true);
 
-            let tab_style = resolve_interactive_style(&self.stylesheet, None, &classes);
-            let hover_decl = tab_style.hover;
+            let inactive_style =
+                resolve_interactive_style(&self.stylesheet, None, &inactive_classes);
+            let active_style = resolve_interactive_style(&self.stylesheet, None, &active_classes);
+            let (hover_spring, active_spring) = resolve_css_motion_springs(&inactive_style.base);
+
             let tab_id = tab.id;
             let label = truncate_title(&tab.title, if is_discarded { 26 } else { 28 });
+            let leading_el = self.render_tab_favicon(tab, is_discarded);
+            let widths_slot = self.tab_widths.clone();
+            let is_newly_opened = self
+                .opening_tabs
+                .get(&tab_id)
+                .is_some_and(|t| now.saturating_duration_since(*t) < TAB_OPEN_PRUNE_AFTER);
+            let natural_est_w = inactive_style
+                .base
+                .width
+                .and_then(|len| match len {
+                    vetra_core::style::Length::Px(v) => Some(v),
+                    _ => None,
+                })
+                .unwrap_or_else(|| estimate_tab_natural_width_px(&tab.title, is_discarded));
 
-            let mut tab_el = apply_style(
-                div().id(("tab", tab_id.0)).flex().flex_row(),
-                &tab_style.base,
-            )
-            .items_center()
-            .gap(px(6.0))
-            .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX))
-            .hover(move |s| apply_hover(s, &hover_decl))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.activate_tab(tab_id, cx);
-                }),
-            )
-            .child(self.render_tab_favicon(tab, is_discarded));
+            let on_close = cx.listener(move |this, _, _, cx| {
+                this.close_tab(tab_id, cx);
+            });
+            let close_btn = InteractiveMotion::new(("tab-close", tab_id.0), move |cframe| {
+                let close_bg =
+                    lerp_optional_hsla(None, Some(rgba(0xffffff24).into()), cframe.hover)
+                        .map(|c| apply_press_tint(c, cframe.press));
 
-            if is_discarded {
-                tab_el = tab_el.child(VectorIcon::new(IconGlyph::Snowflake).size(12.0));
-            }
+                let mut btn = div()
+                    .id(("tab-close", tab_id.0))
+                    .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                    .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .on_click(on_close)
+                    .child(VectorIcon::new(IconGlyph::Close).size(12.0));
+                if let Some(bg_c) = close_bg {
+                    btn = btn.bg(bg_c);
+                }
+                btn
+            });
 
-            let tab_el = tab_el.child(UiLabel::new(label)).child(
+            let close_wrapper = div()
+                .flex_shrink_0()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(close_btn);
+
+            let on_activate = cx.listener(move |this, _, _, cx| {
+                this.activate_tab(tab_id, cx);
+            });
+            let tab_motion = InteractiveMotion::new(("tab", tab_id.0), move |frame| {
+                let mut tab_el = apply_animated_interactive_style(
+                    div().id(("tab", tab_id.0)).flex().flex_row(),
+                    &inactive_style,
+                    Some(&active_style),
+                    frame,
+                )
+                .items_center()
+                .gap(px(6.0))
+                .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                .on_mouse_down(gpui::MouseButton::Left, on_activate)
+                .child(leading_el);
+
+                if is_discarded {
+                    tab_el = tab_el.child(VectorIcon::new(IconGlyph::Snowflake).size(12.0));
+                }
+
+                tab_el.child(UiLabel::new(label)).child(close_wrapper)
+            })
+            .active(is_active)
+            .hover_spring(hover_spring)
+            .active_spring(active_spring)
+            .on_bounds(move |bounds| {
+                let w = f32::from(bounds.size.width);
+                if w > 12.0 {
+                    widths_slot.borrow_mut().insert(tab_id, w);
+                }
+            });
+
+            let item: AnyElement = if is_newly_opened {
                 div()
                     .flex_shrink_0()
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .id(("tab-close", tab_id.0))
-                            .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
-                            .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.0))
-                            .hover(|s| s.bg(rgba(0xffffff22)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.close_tab(tab_id, cx);
-                            }))
-                            .child(VectorIcon::new(IconGlyph::Close).size(12.0)),
-                    ),
-            );
+                    .child(tab_motion)
+                    .with_animation(
+                        ("tab-enter", tab_id.0),
+                        Animation::new(TAB_OPEN_ANIM_DURATION)
+                            .with_easing(m3_emphasized_decelerate),
+                        move |wrapper, t| {
+                            if t < 0.999 {
+                                wrapper
+                                    .max_w(px((natural_est_w * t).max(0.0)))
+                                    .opacity(t)
+                                    .overflow_hidden()
+                            } else {
+                                wrapper
+                            }
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                tab_motion.into_any_element()
+            };
 
-            bar = bar.child(tab_el);
+            tab_items.push(item);
         }
 
-        let new_tab_style = resolve_new_tab_btn_style(&self.stylesheet);
-        let btn_hover = new_tab_style.hover;
-        let new_tab_btn = apply_style(
-            div()
-                .id("new-tab-btn")
+        // Splice collapsing ghost chips for tabs currently animating closed.
+        for ghost_vis in &self.closing_tabs {
+            let (width_px, margin_right_px, opacity) = ghost_vis.ghost.metrics(now, reduce_motion);
+            if width_px <= 0.5 && opacity <= 0.01 {
+                continue;
+            }
+            let ghost_style = resolve_interactive_style(&self.stylesheet, None, &ghost_vis.classes);
+            let label = truncate_title(
+                &ghost_vis.title,
+                if ghost_vis.is_discarded { 26 } else { 28 },
+            );
+            let leading = render_static_tab_leading_visual(
+                ghost_vis.ghost.id,
+                ghost_vis.leading,
+                ghost_vis.favicon.clone(),
+                ghost_vis.is_discarded,
+                false,
+            );
+            let mut ghost_el = apply_style(div().flex().flex_row(), &ghost_style.base)
+                .w(px(width_px))
+                .mr(px(margin_right_px))
+                .opacity(opacity)
                 .flex_shrink_0()
-                .flex()
+                .overflow_hidden()
                 .items_center()
-                .justify_center(),
-            &new_tab_style.base,
-        )
-        .hover(move |s| apply_hover(s, &btn_hover))
-        .on_click(cx.listener(|this, _, _, cx| {
+                .gap(px(6.0))
+                .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                .child(leading);
+            if ghost_vis.is_discarded {
+                ghost_el = ghost_el.child(VectorIcon::new(IconGlyph::Snowflake).size(12.0));
+            }
+            ghost_el = ghost_el.child(UiLabel::new(label));
+
+            let insert_ix = ghost_vis.ghost.visual_index.min(tab_items.len());
+            tab_items.insert(insert_ix, ghost_el.into_any_element());
+        }
+
+        bar = bar.children(tab_items);
+
+        let new_tab_style = resolve_new_tab_btn_style(&self.stylesheet);
+        let (nt_hover_spring, _) = resolve_css_motion_springs(&new_tab_style.base);
+        let on_new_tab = cx.listener(|this, _, _, cx| {
             this.open_new_tab("https://example.com".to_string(), cx);
-        }))
-        .child(tab_icon_slot(IconGlyph::Plus));
+        });
+        let new_tab_btn = InteractiveMotion::new("new-tab-btn", move |frame| {
+            apply_animated_interactive_style(
+                div()
+                    .id("new-tab-btn")
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center(),
+                &new_tab_style,
+                None,
+                frame,
+            )
+            .on_click(on_new_tab)
+            .child(tab_icon_slot(IconGlyph::Plus))
+        })
+        .hover_spring(nt_hover_spring);
 
         bar.child(new_tab_btn)
     }
 
     fn render_tab_favicon(&self, tab: &vetra_core::Tab, is_discarded: bool) -> gpui::Div {
-        let slot = div()
-            .w(px(TAB_FAVICON_SIZE_PX))
-            .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center();
-
-        match resolve_tab_leading_visual(tab, self.tab_favicons.contains_key(&tab.id)) {
-            TabLeadingVisual::Internal(glyph) => slot.child(VectorIcon::new(glyph).size(14.0)),
-            TabLeadingVisual::LoadingSpinner => slot.child(
-                VectorIcon::new(IconGlyph::LoaderCircle)
-                    .size(14.0)
-                    .with_animation(
-                        ("tab-loading-spinner", tab.id.0),
-                        Animation::new(Duration::from_millis(TAB_SPINNER_PERIOD_MS))
-                            .repeat_synced(),
-                        |icon, delta| icon.rotate(delta * std::f32::consts::TAU),
-                    ),
-            ),
-            TabLeadingVisual::SiteFavicon => {
-                if let Some(render_img) = self.tab_favicons.get(&tab.id).cloned() {
-                    let mut favicon_el = img(render_img)
-                        .w(px(TAB_FAVICON_SIZE_PX))
-                        .h(px(TAB_FAVICON_SIZE_PX))
-                        .flex_shrink_0();
-                    if is_discarded {
-                        favicon_el = favicon_el.opacity(0.55);
-                    }
-                    slot.child(favicon_el)
-                } else {
-                    slot.child(VectorIcon::new(IconGlyph::Globe).size(14.0))
-                }
-            }
-            TabLeadingVisual::FallbackGlobe => {
-                slot.child(VectorIcon::new(IconGlyph::Globe).size(14.0))
-            }
-        }
+        let leading = resolve_tab_leading_visual(tab, self.tab_favicons.contains_key(&tab.id));
+        render_static_tab_leading_visual(
+            tab.id,
+            leading,
+            self.tab_favicons.get(&tab.id).cloned(),
+            is_discarded,
+            true,
+        )
     }
 
     fn render_url_bar(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let bar_style = self.stylesheet.resolve(Some("url-bar"), &[]);
-        let btn_decl = self.stylesheet.resolve(None, &["nav-btn"]);
-        let btn_hover = self.stylesheet.resolve_hover(None, &["nav-btn"]);
-        let input_decl = self.stylesheet.resolve(Some("address-input"), &[]);
-        let input_hover = self.stylesheet.resolve_hover(Some("address-input"), &[]);
+        let nav_btn_style = resolve_interactive_style(&self.stylesheet, None, &["nav-btn"]);
+        let (btn_hover_spring, btn_active_spring) = resolve_css_motion_springs(&nav_btn_style.base);
+        let input_style = resolve_interactive_style(&self.stylesheet, Some("address-input"), &[]);
+        let (input_hover_spring, input_active_spring) =
+            resolve_css_motion_springs(&input_style.base);
 
-        type NavAction = Box<dyn Fn(&mut VetraWindow, &mut Context<VetraWindow>)>;
-        let make_icon_btn = |id: &'static str, glyph: IconGlyph, on_click: NavAction| {
-            let h = btn_hover.clone();
-            apply_style(
-                div()
-                    .id(id)
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center(),
-                &btn_decl,
-            )
-            .hover(move |s| apply_hover(s, &h))
-            .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
-            .child(nav_icon_slot(glyph))
+        let make_icon_btn = |id: &'static str,
+                             glyph: IconGlyph,
+                             spin_nonce: u64,
+                             on_click: crate::widgets::ClickHandler| {
+            let st = nav_btn_style.clone();
+            InteractiveMotion::new(id, move |frame| {
+                let icon_slot = if spin_nonce > 0 {
+                    div()
+                        .w(px(16.0))
+                        .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            VectorIcon::new(glyph).size(16.0).with_animation(
+                                (id, spin_nonce),
+                                Animation::new(ICON_SPIN_DURATION)
+                                    .with_easing(m3_emphasized_decelerate),
+                                |icon, t| icon.rotate(t * std::f32::consts::TAU),
+                            ),
+                        )
+                } else {
+                    nav_icon_slot(glyph)
+                };
+
+                apply_animated_interactive_style(
+                    div()
+                        .id(id)
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center(),
+                    &st,
+                    None,
+                    frame,
+                )
+                .on_click(on_click)
+                .child(icon_slot)
+            })
+            .hover_spring(btn_hover_spring)
         };
 
         let back_btn = make_icon_btn(
             "nav-back",
             IconGlyph::ArrowLeft,
-            Box::new(|this, _| {
+            0,
+            Box::new(cx.listener(|this, _, _, _| {
                 if let Some(tab) = this.state.active_tab()
                     && !tab.is_internal()
                 {
                     let _ = this.engine.go_back(tab.id);
                 }
-            }),
+            })),
         );
         let fwd_btn = make_icon_btn(
             "nav-forward",
             IconGlyph::ArrowRight,
-            Box::new(|this, _| {
+            0,
+            Box::new(cx.listener(|this, _, _, _| {
                 if let Some(tab) = this.state.active_tab()
                     && !tab.is_internal()
                 {
                     let _ = this.engine.go_forward(tab.id);
                 }
-            }),
+            })),
         );
         let reload_btn = make_icon_btn(
             "nav-reload",
             IconGlyph::RotateCw,
-            Box::new(|this, _| {
+            self.reload_spin_nonce,
+            Box::new(cx.listener(|this, _, _, cx| {
+                if this.settings.animations {
+                    this.reload_spin_nonce = this.reload_spin_nonce.wrapping_add(1);
+                }
                 if let Some(tab) = this.state.active_tab()
                     && !tab.is_internal()
                 {
                     let _ = this.engine.reload(tab.id);
                 }
-            }),
+                cx.notify();
+            })),
         );
         let strings = self.settings.language.strings();
-        let freeze_hover = btn_hover.clone();
-        let freeze_btn = apply_style(
-            div()
-                .id("nav-freeze")
-                .flex_shrink_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .line_height(relative(nav_label_line_height_ratio())),
-            &btn_decl,
-        )
-        .hover(move |s| apply_hover(s, &freeze_hover))
-        .on_click(cx.listener(|this, _, _, cx| {
+        let freeze_style = nav_btn_style.clone();
+        let freeze_nonce = self.freeze_spin_nonce;
+        let freeze_label = strings.freeze_button;
+        let on_freeze = cx.listener(|this, _, _, cx| {
             this.discard_inactive_tabs(cx);
-        }))
-        .child(VectorIcon::new(IconGlyph::Snowflake).size(15.0))
-        .child(UiLabel::new(strings.freeze_button));
+        });
+        let freeze_btn = InteractiveMotion::new("nav-freeze", move |frame| {
+            let snow_icon: AnyElement = if freeze_nonce > 0 {
+                VectorIcon::new(IconGlyph::Snowflake)
+                    .size(15.0)
+                    .with_animation(
+                        ("nav-freeze-spin", freeze_nonce),
+                        Animation::new(ICON_SPIN_DURATION).with_easing(m3_emphasized_decelerate),
+                        |icon, t| icon.rotate(t * std::f32::consts::FRAC_PI_3 * 2.0),
+                    )
+                    .into_any_element()
+            } else {
+                VectorIcon::new(IconGlyph::Snowflake)
+                    .size(15.0)
+                    .into_any_element()
+            };
+
+            apply_animated_interactive_style(
+                div()
+                    .id("nav-freeze")
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .line_height(relative(nav_label_line_height_ratio())),
+                &freeze_style,
+                None,
+                frame,
+            )
+            .on_click(on_freeze)
+            .child(snow_icon)
+            .child(UiLabel::new(freeze_label))
+        })
+        .hover_spring(btn_hover_spring);
+
         let menu_open = self.is_menu_popup_open(cx);
-        let menu_classes: &[&str] = if menu_open {
-            &["nav-btn", "active"]
-        } else {
-            &["nav-btn"]
-        };
-        let menu_style =
-            resolve_interactive_style(&self.stylesheet, Some("nav-menu"), menu_classes);
-        let menu_hover = menu_style.hover;
+        let menu_inactive_style =
+            resolve_interactive_style(&self.stylesheet, Some("nav-menu"), &["nav-btn"]);
+        let menu_active_style =
+            resolve_interactive_style(&self.stylesheet, Some("nav-menu"), &["nav-btn", "active"]);
         let menu_bounds_slot = self.menu_btn_bounds.clone();
         let menu_bounds_probe = canvas(
             move |bounds, _window, _cx| {
@@ -2564,27 +2860,32 @@ impl VetraWindow {
         )
         .absolute()
         .inset_0();
-        let menu_btn = apply_style(
-            div()
-                .id("nav-menu")
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center(),
-            &menu_style.base,
-        )
-        .relative()
-        .hover(move |s| apply_hover(s, &menu_hover))
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                this.toggle_menu_popup(event.position.y, window, cx);
-            }),
-        )
-        .child(menu_bounds_probe)
-        .child(nav_icon_slot(IconGlyph::Menu));
+        let on_menu_down = cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+            this.toggle_menu_popup(event.position.y, window, cx);
+        });
+        let menu_btn = InteractiveMotion::new("nav-menu", move |frame| {
+            apply_animated_interactive_style(
+                div()
+                    .id("nav-menu")
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center(),
+                &menu_inactive_style,
+                Some(&menu_active_style),
+                frame,
+            )
+            .relative()
+            .on_mouse_down(gpui::MouseButton::Left, on_menu_down)
+            .child(menu_bounds_probe)
+            .child(nav_icon_slot(IconGlyph::Menu))
+        })
+        .active(menu_open)
+        .hover_spring(btn_hover_spring)
+        .active_spring(btn_active_spring);
 
         let focused = self.address_focused;
+        let caret_active_at = self.address_caret_active_at;
         let text_value = self.address_input.text().to_string();
         let is_placeholder = !focused && text_value.is_empty();
         let display_text: SharedString = if is_placeholder {
@@ -2651,12 +2952,21 @@ impl VetraWindow {
                 let _ = line.paint(text_origin, line_height, TextAlign::Left, None, window, cx);
 
                 if focused {
+                    let reduce_motion = cx.reduce_motion();
+                    let alpha = caret_blink_alpha(
+                        Instant::now().saturating_duration_since(caret_active_at),
+                        reduce_motion,
+                    );
                     let caret_x = line.x_for_index(cursor_idx);
                     let caret_bounds = Bounds::new(
                         point(bounds.origin.x + caret_x, box_y),
                         size(px(2.0), line_height),
                     );
-                    window.paint_quad(fill(caret_bounds, rgba(0x93c5fdff)));
+                    let caret_color = Hsla::from(rgba(0x93c5fdff)).opacity(alpha);
+                    window.paint_quad(fill(caret_bounds, caret_color));
+                    if !reduce_motion {
+                        window.request_animation_frame();
+                    }
                 }
 
                 if !is_placeholder {
@@ -2669,43 +2979,68 @@ impl VetraWindow {
         .w_full()
         .h(px(NAV_CONTROL_INNER_HEIGHT_PX));
 
-        let mut addr_box = apply_style(div().id("address-input"), &input_decl)
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .cursor_text()
-            .hover(move |s| apply_hover(s, &input_hover))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    this.select_state.dismiss();
-                    this.focus_handle.focus(window, cx);
-                    let _ = this.engine.focus_host();
-                    if !this.address_focused {
-                        this.address_focused = true;
-                        this.address_dragging = false;
-                        this.address_input.select_all();
-                    } else {
-                        let idx = this.address_index_for_x(f32::from(event.position.x));
-                        if event.click_count >= 3 {
-                            this.address_input.select_all();
-                            this.address_dragging = false;
-                        } else if event.click_count == 2 {
-                            this.address_input.select_word_at(idx);
-                            this.address_dragging = false;
-                        } else {
-                            this.address_input.set_cursor(idx, event.modifiers.shift);
-                            this.address_dragging = true;
-                        }
-                    }
-                    cx.notify();
-                }),
-            )
-            .child(text_canvas);
+        let focus_border_target: Hsla = rgba(0x60a5faff).into();
+        let on_addr_down = cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+            this.select_state.dismiss();
+            this.focus_handle.focus(window, cx);
+            let _ = this.engine.focus_host();
+            this.address_caret_active_at = Instant::now();
+            if !this.address_focused {
+                this.address_focused = true;
+                this.address_dragging = false;
+                this.address_input.select_all();
+            } else {
+                let idx = this.address_index_for_x(f32::from(event.position.x));
+                if event.click_count >= 3 {
+                    this.address_input.select_all();
+                    this.address_dragging = false;
+                } else if event.click_count == 2 {
+                    this.address_input.select_word_at(idx);
+                    this.address_dragging = false;
+                } else {
+                    this.address_input.set_cursor(idx, event.modifiers.shift);
+                    this.address_dragging = true;
+                }
+            }
+            cx.notify();
+        });
+        let addr_box = div().flex_1().min_w_0().child(
+            InteractiveMotion::new("address-input", move |frame| {
+                let mut box_el = apply_animated_interactive_style(
+                    div().id("address-input"),
+                    &input_style,
+                    None,
+                    frame,
+                )
+                .w_full()
+                .overflow_hidden()
+                .cursor_text()
+                .on_mouse_down(gpui::MouseButton::Left, on_addr_down)
+                .child(text_canvas);
 
-        if focused {
-            addr_box = addr_box.border_color(rgba(0x60a5faff));
-        }
+                if frame.active > 1e-3 {
+                    let rest_bc = input_style
+                        .base
+                        .border_color
+                        .or_else(|| input_style.base.border.map(|b| b.color))
+                        .map(crate::style_bridge::to_hsla)
+                        .unwrap_or(focus_border_target);
+                    let hov_bc = input_style
+                        .hover
+                        .border_color
+                        .or_else(|| input_style.hover.border.map(|b| b.color))
+                        .map(crate::style_bridge::to_hsla)
+                        .unwrap_or(rest_bc);
+                    let base_bc = lerp_hsla(rest_bc, hov_bc, frame.hover);
+                    box_el =
+                        box_el.border_color(lerp_hsla(base_bc, focus_border_target, frame.active));
+                }
+                box_el
+            })
+            .active(focused)
+            .hover_spring(input_hover_spring)
+            .active_spring(input_active_spring),
+        );
 
         apply_style(div().id("url-bar"), &bar_style)
             .items_center()
@@ -2728,15 +3063,28 @@ impl VetraWindow {
         let web_fullscreen_backdrop =
             self.is_fullscreen() && active_internal.is_none() && backend_name != "stub";
 
+        let is_fullscreen = self.is_fullscreen();
+        let cef_extra_reserve_logical = if !is_fullscreen
+            && self.tab_bar_slide.cef_reserves_tab_bar()
+            && !self.tab_bar_slide.is_settled()
+        {
+            self.measured_tab_bar_height.get() * (1.0 - self.tab_bar_slide.phase())
+        } else {
+            0.0
+        };
+
         let slot_canvas = canvas(
             move |bounds, window, _cx| {
                 let scale = window.scale_factor();
                 let win_phys = window_physical_size(window);
+                let adj_y_logical = f32::from(bounds.origin.y) + cef_extra_reserve_logical;
+                let adj_h_logical =
+                    (f32::from(bounds.size.height) - cef_extra_reserve_logical).max(1.0);
                 let rect = ViewportRect {
                     x: (f32::from(bounds.origin.x) * scale).round() as i32,
-                    y: (f32::from(bounds.origin.y) * scale).round() as i32,
+                    y: (adj_y_logical * scale).round() as i32,
                     width: (f32::from(bounds.size.width) * scale).max(1.0).round() as u32,
-                    height: (f32::from(bounds.size.height) * scale).max(1.0).round() as u32,
+                    height: (adj_h_logical * scale).max(1.0).round() as u32,
                 };
 
                 let mut attached = host_attached.borrow_mut();
@@ -2815,42 +3163,47 @@ impl VetraWindow {
                         palette,
                         language: self.settings.language,
                         language_select_open: self.select_state.is_open("setting-language-select"),
+                        animations: self.settings.animations,
                         restore_previous_tabs: self.settings.restore_previous_tabs,
                         auto_hide_tabs: self.settings.auto_hide_tabs,
                         settings_path,
                     };
-                    container.child(page_overlay.child(render_settings_page(
-                        page_data,
-                        cx.listener(|this, _, window, cx| {
+                    let page_actions = SettingsPageActions {
+                        on_toggle_language_select: Box::new(cx.listener(|this, _, window, cx| {
                             this.address_focused = false;
                             this.address_dragging = false;
                             this.focus_handle.focus(window, cx);
                             this.select_state.toggle("setting-language-select");
                             cx.notify();
-                        }),
-                        cx.listener(|this, _, _, cx| {
+                        })),
+                        on_dismiss_language_select: Box::new(cx.listener(|this, _, _, cx| {
                             if this.select_state.dismiss() {
                                 cx.notify();
                             }
-                        }),
-                        cx.listener(|this, &lang, window, cx| {
+                        })),
+                        on_select_language: Rc::new(cx.listener(|this, &lang, window, cx| {
                             this.select_state.dismiss();
                             this.set_language(lang, window, cx);
                             cx.notify();
-                        }),
-                        cx.listener(|this, _, _, cx| {
+                        })),
+                        on_toggle_animations: Box::new(cx.listener(|this, _, _, cx| {
+                            this.set_animations(!this.settings.animations, cx);
+                        })),
+                        on_toggle_restore_tabs: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_restore_previous_tabs(
                                 !this.settings.restore_previous_tabs,
                                 cx,
                             );
-                        }),
-                        cx.listener(|this, _, _, cx| {
+                        })),
+                        on_toggle_auto_hide: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_auto_hide_tabs(!this.settings.auto_hide_tabs, cx);
-                        }),
-                        cx.listener(|this, _, _, cx| {
+                        })),
+                        on_open_settings_file: Box::new(cx.listener(|this, _, _, cx| {
                             this.reveal_settings_file(cx);
-                        }),
-                    )))
+                        })),
+                    };
+                    container
+                        .child(page_overlay.child(render_settings_page(page_data, page_actions)))
                 }
                 InternalPage::About => {
                     let profile_dir = resolve_profile_dir_path(
@@ -2930,19 +3283,48 @@ impl Render for VetraWindow {
             root = root.bg(gpui::black());
         }
 
+        let now = Instant::now();
+        let reduce_motion = cx.reduce_motion();
+        self.closing_tabs
+            .retain(|v| !v.ghost.is_finished(now, reduce_motion));
+        self.tab_bar_slide
+            .set_target(self.state.is_panel_visible("tab-bar"), now, reduce_motion);
+        let (tab_bar_phase, tab_bar_settled) = self.tab_bar_slide.step(now, reduce_motion);
+        if !self.closing_tabs.is_empty() || !tab_bar_settled {
+            window.request_animation_frame();
+        }
+
         if !self.is_fullscreen() {
             let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
             let tab_bar_visible = self.state.is_panel_visible("tab-bar");
 
             // Respect CSS `order` on panels (#tab-bar vs #url-bar).
-            let mut chrome_panels: Vec<(i32, gpui::Stateful<gpui::Div>)> = Vec::new();
-            if tab_bar_visible {
+            let mut chrome_panels: Vec<(i32, AnyElement)> = Vec::new();
+            if self.tab_bar_slide.should_render_panel() {
                 let order = self
                     .stylesheet
                     .resolve(Some("tab-bar"), &[])
                     .order
                     .unwrap_or(1);
-                chrome_panels.push((order, self.render_tab_bar(cx)));
+                let tab_bar_el = self.render_tab_bar(now, reduce_motion, tab_bar_settled, cx);
+                let panel_el: AnyElement = if tab_bar_settled {
+                    tab_bar_el.into_any_element()
+                } else {
+                    let bar_h = self.measured_tab_bar_height.get();
+                    div()
+                        .w_full()
+                        .h(px((bar_h * tab_bar_phase).max(0.0)))
+                        .overflow_hidden()
+                        .opacity(tab_bar_phase)
+                        .child(
+                            div()
+                                .w_full()
+                                .mt(px(-bar_h * (1.0 - tab_bar_phase)))
+                                .child(tab_bar_el),
+                        )
+                        .into_any_element()
+                };
+                chrome_panels.push((order, panel_el));
             }
             if self.state.is_panel_visible("url-bar") {
                 let order = self
@@ -2950,14 +3332,14 @@ impl Render for VetraWindow {
                     .resolve(Some("url-bar"), &[])
                     .order
                     .unwrap_or(2);
-                chrome_panels.push((order, self.render_url_bar(cx)));
+                chrome_panels.push((order, self.render_url_bar(cx).into_any_element()));
             }
             chrome_panels.sort_by_key(|(order, _)| *order);
 
             let expanded_bottom_slot = self.expanded_chrome_bottom_y.clone();
             let chrome_bounds_probe = canvas(
                 move |bounds, _window, _cx| {
-                    if tab_bar_visible {
+                    if tab_bar_visible && tab_bar_settled {
                         let bottom = f32::from(bounds.origin.y + bounds.size.height);
                         if bottom > 0.0 {
                             *expanded_bottom_slot.borrow_mut() = bottom;
@@ -2985,6 +3367,70 @@ impl Render for VetraWindow {
 impl Drop for VetraWindow {
     fn drop(&mut self) {
         self.sync_session_persistence(Instant::now(), true);
+    }
+}
+
+fn estimate_tab_natural_width_px(title: &str, is_discarded: bool) -> f32 {
+    let max_chars = if is_discarded { 26 } else { 28 };
+    let chars = title.chars().count().min(max_chars) as f32;
+    let discard_extra = if is_discarded { 18.0 } else { 0.0 };
+    (58.0 + chars * 7.4 + discard_extra).clamp(96.0, 260.0)
+}
+
+fn render_static_tab_leading_visual(
+    tab_id: TabId,
+    leading: TabLeadingVisual,
+    favicon: Option<Arc<RenderImage>>,
+    is_discarded: bool,
+    animate_spinner_and_favicon: bool,
+) -> gpui::Div {
+    let slot = div()
+        .w(px(TAB_FAVICON_SIZE_PX))
+        .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center();
+
+    match leading {
+        TabLeadingVisual::Internal(glyph) => slot.child(VectorIcon::new(glyph).size(14.0)),
+        TabLeadingVisual::LoadingSpinner => {
+            if animate_spinner_and_favicon {
+                slot.child(
+                    VectorIcon::new(IconGlyph::LoaderCircle)
+                        .size(14.0)
+                        .with_animation(
+                            ("tab-loading-spinner", tab_id.0),
+                            Animation::new(Duration::from_millis(TAB_SPINNER_PERIOD_MS))
+                                .repeat_synced(),
+                            |icon, delta| icon.rotate(delta * std::f32::consts::TAU),
+                        ),
+                )
+            } else {
+                slot.child(VectorIcon::new(IconGlyph::LoaderCircle).size(14.0))
+            }
+        }
+        TabLeadingVisual::SiteFavicon => {
+            if let Some(render_img) = favicon {
+                let target_op = if is_discarded { 0.55 } else { 1.0 };
+                let favicon_el = img(render_img)
+                    .w(px(TAB_FAVICON_SIZE_PX))
+                    .h(px(TAB_FAVICON_SIZE_PX))
+                    .flex_shrink_0();
+                if animate_spinner_and_favicon {
+                    slot.child(favicon_el.with_animation(
+                        ("tab-favicon-enter", tab_id.0),
+                        Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
+                        move |el, t| el.opacity(target_op * t),
+                    ))
+                } else {
+                    slot.child(favicon_el.opacity(target_op))
+                }
+            } else {
+                slot.child(VectorIcon::new(IconGlyph::Globe).size(14.0))
+            }
+        }
+        TabLeadingVisual::FallbackGlobe => slot.child(VectorIcon::new(IconGlyph::Globe).size(14.0)),
     }
 }
 
@@ -3083,7 +3529,7 @@ mod tests {
         apply_initial_auto_hide, collect_intercepted_shortcuts, format_window_title,
         nav_label_line_height_ratio, next_top_edge_state, populate_initial_tabs,
         prepare_settings_file_for_reveal, resolve_new_tab_btn_style, resolve_profile_dir_path,
-        resolve_tab_leading_visual, tab_css_classes,
+        resolve_tab_leading_visual, should_reduce_motion, tab_css_classes,
     };
     use crate::widgets::{IconGlyph, optical_baseline_delta};
     use gpui::px;
@@ -3380,6 +3826,15 @@ mod tests {
         assert_eq!(resolved_dir, dir);
 
         let _ = std::fs::remove_dir_all(dir.parent().expect("temp root"));
+    }
+
+    #[test]
+    fn maps_animations_setting_inversely_to_gpui_reduce_motion() {
+        assert!(!should_reduce_motion(&AppSettings::default()));
+        assert!(should_reduce_motion(&AppSettings {
+            animations: false,
+            ..AppSettings::default()
+        }));
     }
 
     #[test]

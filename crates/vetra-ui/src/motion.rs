@@ -1,0 +1,1108 @@
+//! Vetra unified motion system: M3 Expressive tokens + GPUI physical springs.
+//!
+//! Motion hierarchy:
+//! - **Effects** (`effects_fast_spring`, `effects_standard_spring`): critically damped
+//!   ($\zeta = 1.0$) springs for colors, gradients, borders, and opacity — zero overshoot.
+//! - **Spatial** (`spatial_fast_spring`, `spatial_standard_spring`): fast responsive
+//!   ($\zeta \approx 0.94$) springs for movement, thumb travel, chevron rotation, and layout.
+//! - **Asymmetric M3 curves** (`m3_standard`, `m3_emphasized_decelerate`, `m3_emphasized_accelerate`):
+//!   deterministic entrance/exit easings for popups, dropdowns, closing tabs, and pages.
+
+use gpui::{
+    AnyElement, App, Background as GpuiBackground, Bounds, DispatchPhase, Element, ElementId,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Rgba, SharedString,
+    SpringConfig, SpringState, Window, linear_color_stop, linear_gradient,
+};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use vetra_core::TabId;
+use vetra_core::style::{Background, Color, LinearGradient, StyleDeclaration};
+
+use crate::style_bridge::to_hsla;
+
+/// Settling tolerance for normalized `0.0..=1.0` UI spring channels.
+pub const SPRING_SETTLE_EPSILON: f32 = 0.005;
+
+/// Duration of oneshot popup / dropdown reveal animations.
+pub const POPUP_ENTER_DURATION: Duration = Duration::from_millis(140);
+
+/// Duration of internal `vetra://...` page and modal dialog entrance animations.
+pub const PAGE_ENTER_DURATION: Duration = Duration::from_millis(180);
+
+/// Duration of closing-tab collapse animation (fast M3 accelerate exit).
+pub const TAB_CLOSE_DURATION: Duration = Duration::from_millis(145);
+
+/// Duration of oneshot icon feedback spins (`Reload`, `Freeze`).
+pub const ICON_SPIN_DURATION: Duration = Duration::from_millis(280);
+
+/// Duration the address-bar text caret remains solid (`alpha = 1.0`) after input activity.
+pub const CARET_SOLID_HOLD: Duration = Duration::from_millis(420);
+
+/// Period of smooth address-bar caret breathing once idle.
+pub const CARET_BLINK_PERIOD: Duration = Duration::from_millis(1060);
+
+/// Critically damped ($\zeta = 1.0$, ~105ms settle) spring for hover, press tint, and focus borders.
+pub const fn effects_fast_spring() -> SpringConfig {
+    // omega_0 = 70.8 -> settle ~= 7.43 / 70.8 ~= 105ms, c = 2 * 1.0 * 70.8 = 141.6
+    SpringConfig::new(5012.64, 141.6, 1.0)
+}
+
+/// Critically damped ($\zeta = 1.0$, ~148ms settle) spring for active state and track fills.
+pub const fn effects_standard_spring() -> SpringConfig {
+    // omega_0 = 50.2 -> settle ~= 7.43 / 50.2 ~= 148ms, c = 2 * 1.0 * 50.2 = 100.4
+    SpringConfig::new(2520.04, 100.4, 1.0)
+}
+
+/// Fast spatial spring ($\zeta \approx 0.94$, ~135ms settle) for switch thumbs, chevrons, and press response.
+pub const fn spatial_fast_spring() -> SpringConfig {
+    // omega_0 = 49.0, zeta = 0.94 -> k = 2401.0, c = 2 * 0.94 * 49.0 = 92.12
+    SpringConfig::new(2401.0, 92.12, 1.0)
+}
+
+/// Standard spatial spring ($\zeta \approx 0.94$, ~175ms settle) for tab reveal and panel slide.
+pub const fn spatial_standard_spring() -> SpringConfig {
+    // omega_0 = 38.0, zeta = 0.94 -> k = 1444.0, c = 2 * 0.94 * 38.0 = 71.44
+    SpringConfig::new(1444.0, 71.44, 1.0)
+}
+
+/// Builds a physical `SpringConfig` calibrated to settle within `duration_ms` at `SPRING_SETTLE_EPSILON`.
+/// Returns `None` when `duration_ms == 0` (instant snap).
+pub fn spring_for_duration_ms(duration_ms: u32, damping_ratio: f32) -> Option<SpringConfig> {
+    if duration_ms == 0 {
+        return None;
+    }
+    let duration_s = (duration_ms as f32 / 1000.0).clamp(0.03, 5.0);
+    let zeta = damping_ratio.clamp(0.50, 1.0);
+    let settle_factor = if zeta >= 0.999 { 7.43 } else { 6.25 / zeta };
+    let omega = settle_factor / duration_s;
+    Some(SpringConfig::new(omega * omega, 2.0 * zeta * omega, 1.0))
+}
+
+/// Evaluates a CSS `cubic-bezier(x1, y1, x2, y2)` curve at normalized time `t` (`0.0..=1.0`).
+pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let x1 = x1.clamp(0.0, 1.0);
+    let x2 = x2.clamp(0.0, 1.0);
+
+    let sample_x = |u: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u
+    };
+    let sample_dx = |u: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * x1 + 6.0 * inv * u * (x2 - x1) + 3.0 * u * u * (1.0 - x2)
+    };
+    let sample_y = |u: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * y1 + 3.0 * inv * u * u * y2 + u * u * u
+    };
+
+    let mut u = t;
+    let mut solved = false;
+    for _ in 0..6 {
+        let err = sample_x(u) - t;
+        if err.abs() < 1e-5 {
+            solved = true;
+            break;
+        }
+        let dx = sample_dx(u);
+        if dx.abs() < 1e-5 {
+            break;
+        }
+        let next = u - err / dx;
+        if !(0.0..=1.0).contains(&next) {
+            break;
+        }
+        u = next;
+    }
+
+    if !solved {
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        u = t;
+        for _ in 0..12 {
+            let x = sample_x(u);
+            if (x - t).abs() < 1e-5 {
+                break;
+            }
+            if t > x {
+                lo = u;
+            } else {
+                hi = u;
+            }
+            u = 0.5 * (lo + hi);
+        }
+    }
+
+    sample_y(u)
+}
+
+/// Material Design 3 Standard curve: `cubic-bezier(0.2, 0.0, 0.0, 1.0)`.
+pub fn m3_standard(t: f32) -> f32 {
+    cubic_bezier(0.2, 0.0, 0.0, 1.0, t)
+}
+
+/// Material Design 3 Emphasized Decelerate curve: `cubic-bezier(0.05, 0.7, 0.1, 1.0)`.
+pub fn m3_emphasized_decelerate(t: f32) -> f32 {
+    cubic_bezier(0.05, 0.7, 0.1, 1.0, t)
+}
+
+/// Material Design 3 Emphasized Accelerate curve: `cubic-bezier(0.3, 0.0, 0.8, 0.15)`.
+pub fn m3_emphasized_accelerate(t: f32) -> f32 {
+    cubic_bezier(0.3, 0.0, 0.8, 0.15, t)
+}
+
+fn parse_cubic_bezier_params(easing: &str) -> Option<(f32, f32, f32, f32)> {
+    let trimmed = easing.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let inner = lower
+        .strip_prefix("cubic-bezier(")
+        .and_then(|s| s.strip_suffix(')'))?;
+    let mut nums = inner.split(',').map(|p| p.trim().parse::<f32>().ok());
+    let x1 = nums.next()??;
+    let y1 = nums.next()??;
+    let x2 = nums.next()??;
+    let y2 = nums.next()??;
+    if nums.next().is_some() {
+        return None;
+    }
+    Some((x1, y1, x2, y2))
+}
+
+fn damping_ratio_for_css_easing(easing: &str) -> f32 {
+    let e = easing.trim();
+    if e.eq_ignore_ascii_case("spring") {
+        return 0.88;
+    }
+    if let Some((_x1, y1, _x2, y2)) = parse_cubic_bezier_params(e) {
+        let peak = y1.max(y2);
+        if peak > 1.02 {
+            return (1.0 - (peak - 1.0) * 0.45).clamp(0.60, 0.92);
+        }
+    }
+    1.0
+}
+
+/// Resolves a CSS `transition` rule on `decl` for `property` into a `SpringConfig`.
+///
+/// - Returns `None` when `transition: none` or `0ms` is declared (instant snap).
+/// - Returns `Some(calibrated_spring)` when a CSS transition matches `property` or `all`.
+/// - Falls back to `Some(default_spring)` when `decl` leaves `transition` unspecified.
+pub fn spring_from_css_declaration(
+    decl: &StyleDeclaration,
+    property: &str,
+    default_spring: SpringConfig,
+) -> Option<SpringConfig> {
+    let Some(spec) = decl.effective_transition_for(property) else {
+        return Some(default_spring);
+    };
+    if spec.is_none() || spec.duration_ms == 0 {
+        return None;
+    }
+    let zeta = damping_ratio_for_css_easing(&spec.easing);
+    spring_for_duration_ms(spec.duration_ms, zeta)
+}
+
+/// Interpolates two `Hsla` colors in RGBA space while preserving visible RGB channels when
+/// transitioning from/to fully transparent colors (eliminating dark halos on ghost controls).
+pub fn lerp_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return from;
+    }
+    if t >= 1.0 {
+        return to;
+    }
+    let a = Rgba::from(from);
+    let b = Rgba::from(to);
+    if a.a <= 1e-4 && b.a <= 1e-4 {
+        return Hsla::from(Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        });
+    }
+    if a.a <= 1e-4 {
+        return Hsla::from(Rgba {
+            r: b.r,
+            g: b.g,
+            b: b.b,
+            a: (b.a * t).clamp(0.0, 1.0),
+        });
+    }
+    if b.a <= 1e-4 {
+        return Hsla::from(Rgba {
+            r: a.r,
+            g: a.g,
+            b: a.b,
+            a: (a.a * (1.0 - t)).clamp(0.0, 1.0),
+        });
+    }
+    Hsla::from(Rgba {
+        r: (a.r + (b.r - a.r) * t).clamp(0.0, 1.0),
+        g: (a.g + (b.g - a.g) * t).clamp(0.0, 1.0),
+        b: (a.b + (b.b - a.b) * t).clamp(0.0, 1.0),
+        a: (a.a + (b.a - a.a) * t).clamp(0.0, 1.0),
+    })
+}
+
+/// Interpolates optional `Hsla` values, fading alpha cleanly when one side is `None` (transparent).
+pub fn lerp_optional_hsla(from: Option<Hsla>, to: Option<Hsla>, t: f32) -> Option<Hsla> {
+    let t = t.clamp(0.0, 1.0);
+    match (from, to) {
+        (None, None) => None,
+        (Some(a), Some(b)) => Some(lerp_hsla(a, b, t)),
+        (None, Some(b)) => {
+            if t <= 1e-3 {
+                None
+            } else {
+                Some(lerp_hsla(b.opacity(0.0), b, t))
+            }
+        }
+        (Some(a), None) => {
+            if t >= 1.0 - 1e-3 {
+                None
+            } else {
+                Some(lerp_hsla(a, a.opacity(0.0), t))
+            }
+        }
+    }
+}
+
+/// Applies a subtle tactile press-state lightness/alpha shift (`press_t` in `0.0..=1.0`).
+pub fn apply_press_tint(color: Hsla, press_t: f32) -> Hsla {
+    let p = press_t.clamp(0.0, 1.0);
+    if p <= 1e-3 {
+        return color;
+    }
+    let delta_l = if color.l > 0.55 { -0.06 } else { 0.055 };
+    let target = Hsla {
+        h: color.h,
+        s: color.s,
+        l: (color.l + delta_l).clamp(0.0, 1.0),
+        a: (color.a + 0.06 * (1.0 - color.a)).clamp(0.0, 1.0),
+    };
+    lerp_hsla(color, target, p)
+}
+
+fn gradient_endpoints(grad: &LinearGradient) -> ((Hsla, f32), (Hsla, f32)) {
+    let first = grad
+        .stops
+        .first()
+        .map(|s| (to_hsla(s.color), s.position))
+        .unwrap_or_else(|| (to_hsla(Color::rgb(32, 36, 48)), 0.0));
+    let last = grad
+        .stops
+        .last()
+        .map(|s| (to_hsla(s.color), s.position))
+        .unwrap_or_else(|| (to_hsla(Color::rgb(24, 28, 38)), 1.0));
+    (first, last)
+}
+
+/// Interpolates CSS `Background` values (`Solid <-> Solid`, `LinearGradient <-> LinearGradient`,
+/// `Solid <-> LinearGradient`, and `None <-> Some`) without visual pops.
+pub fn lerp_gpui_background(
+    from: Option<&Background>,
+    to: Option<&Background>,
+    t: f32,
+) -> Option<GpuiBackground> {
+    let t = t.clamp(0.0, 1.0);
+    match (from, to) {
+        (None, None) => None,
+        (Some(Background::Solid(a)), Some(Background::Solid(b))) => {
+            Some(lerp_hsla(to_hsla(*a), to_hsla(*b), t).into())
+        }
+        (None, Some(Background::Solid(b))) => {
+            lerp_optional_hsla(None, Some(to_hsla(*b)), t).map(Into::into)
+        }
+        (Some(Background::Solid(a)), None) => {
+            lerp_optional_hsla(Some(to_hsla(*a)), None, t).map(Into::into)
+        }
+        (Some(Background::LinearGradient(ga)), Some(Background::LinearGradient(gb))) => {
+            let ((c1a, p1a), (c2a, p2a)) = gradient_endpoints(ga);
+            let ((c1b, p1b), (c2b, p2b)) = gradient_endpoints(gb);
+            let angle = ga.angle_deg + (gb.angle_deg - ga.angle_deg) * t;
+            Some(linear_gradient(
+                angle,
+                linear_color_stop(lerp_hsla(c1a, c1b, t), p1a + (p1b - p1a) * t),
+                linear_color_stop(lerp_hsla(c2a, c2b, t), p2a + (p2b - p2a) * t),
+            ))
+        }
+        (Some(Background::Solid(a)), Some(Background::LinearGradient(gb))) => {
+            let ca = to_hsla(*a);
+            let ((c1b, p1b), (c2b, p2b)) = gradient_endpoints(gb);
+            Some(linear_gradient(
+                gb.angle_deg,
+                linear_color_stop(lerp_hsla(ca, c1b, t), p1b),
+                linear_color_stop(lerp_hsla(ca, c2b, t), p2b),
+            ))
+        }
+        (Some(Background::LinearGradient(ga)), Some(Background::Solid(b))) => {
+            let cb = to_hsla(*b);
+            let ((c1a, p1a), (c2a, p2a)) = gradient_endpoints(ga);
+            Some(linear_gradient(
+                ga.angle_deg,
+                linear_color_stop(lerp_hsla(c1a, cb, t), p1a),
+                linear_color_stop(lerp_hsla(c2a, cb, t), p2a),
+            ))
+        }
+        (None, Some(Background::LinearGradient(gb))) => {
+            if t <= 1e-3 {
+                None
+            } else {
+                let ((c1b, p1b), (c2b, p2b)) = gradient_endpoints(gb);
+                Some(linear_gradient(
+                    gb.angle_deg,
+                    linear_color_stop(lerp_hsla(c1b.opacity(0.0), c1b, t), p1b),
+                    linear_color_stop(lerp_hsla(c2b.opacity(0.0), c2b, t), p2b),
+                ))
+            }
+        }
+        (Some(Background::LinearGradient(ga)), None) => {
+            if t >= 1.0 - 1e-3 {
+                None
+            } else {
+                let ((c1a, p1a), (c2a, p2a)) = gradient_endpoints(ga);
+                Some(linear_gradient(
+                    ga.angle_deg,
+                    linear_color_stop(lerp_hsla(c1a, c1a.opacity(0.0), t), p1a),
+                    linear_color_stop(lerp_hsla(c2a, c2a.opacity(0.0), t), p2a),
+                ))
+            }
+        }
+    }
+}
+
+/// Computes the address-bar caret alpha (`0.14..=1.0`), staying solid right after typing/cursor moves
+/// and smoothly breathing while idle. Always returns `1.0` when `reduce_motion` is active.
+pub fn caret_blink_alpha(elapsed_since_interaction: Duration, reduce_motion: bool) -> f32 {
+    if reduce_motion || elapsed_since_interaction < CARET_SOLID_HOLD {
+        return 1.0;
+    }
+    let idle = elapsed_since_interaction - CARET_SOLID_HOLD;
+    let phase = (idle.as_secs_f32() / CARET_BLINK_PERIOD.as_secs_f32()) % 1.0;
+    // Cosine wave starting at peak (1.0) at phase=0, dipping smoothly to 0.14 at phase=0.5.
+    let wave = 0.5 * (1.0 + (phase * std::f32::consts::TAU).cos());
+    0.14 + 0.86 * wave
+}
+
+/// Coordinates smooth GPUI slide/opacity animation of `#tab-bar` with single-shot native CEF
+/// child-HWND viewport updates (avoiding 120Hz `SetWindowPos` Chromium reflow thrashing).
+#[derive(Clone, Debug)]
+pub struct TabBarSlideState {
+    target_visible: bool,
+    spring: SpringState,
+    settled: bool,
+    last_step: Instant,
+}
+
+impl TabBarSlideState {
+    pub fn new(initial_visible: bool, now: Instant) -> Self {
+        Self {
+            target_visible: initial_visible,
+            spring: SpringState {
+                position: if initial_visible { 1.0 } else { 0.0 },
+                velocity: 0.0,
+            },
+            settled: true,
+            last_step: now,
+        }
+    }
+
+    pub fn target_visible(&self) -> bool {
+        self.target_visible
+    }
+
+    pub fn phase(&self) -> f32 {
+        self.spring.position.clamp(0.0, 1.0)
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.settled
+    }
+
+    pub fn set_target(&mut self, visible: bool, now: Instant, reduce_motion: bool) {
+        if self.target_visible == visible {
+            return;
+        }
+        let _ = self.step(now, reduce_motion);
+        self.target_visible = visible;
+        self.last_step = now;
+        if reduce_motion {
+            self.spring = SpringState {
+                position: if visible { 1.0 } else { 0.0 },
+                velocity: 0.0,
+            };
+            self.settled = true;
+        } else {
+            self.settled = false;
+        }
+    }
+
+    /// Steps the slide spring to `now`, returning `(clamped_phase, settled)`.
+    pub fn step(&mut self, now: Instant, reduce_motion: bool) -> (f32, bool) {
+        let target = if self.target_visible { 1.0 } else { 0.0 };
+        if reduce_motion {
+            self.spring = SpringState {
+                position: target,
+                velocity: 0.0,
+            };
+            self.settled = true;
+            self.last_step = now;
+            return (target, true);
+        }
+
+        let dt = now
+            .saturating_duration_since(self.last_step)
+            .as_secs_f32()
+            .min(0.1);
+        self.last_step = now;
+        if dt > 0.0 && !self.settled {
+            let cfg = spatial_fast_spring();
+            self.spring = cfg.step(self.spring, target, dt);
+            if cfg.is_settled(self.spring, target, SPRING_SETTLE_EPSILON) {
+                self.spring = SpringState {
+                    position: target,
+                    velocity: 0.0,
+                };
+                self.settled = true;
+            }
+        }
+        (self.spring.position.clamp(0.0, 1.0), self.settled)
+    }
+
+    /// Whether the GPUI `#tab-bar` node should remain mounted in the layout tree.
+    pub fn should_render_panel(&self) -> bool {
+        self.target_visible || !self.settled || self.spring.position > SPRING_SETTLE_EPSILON
+    }
+
+    /// Whether the native CEF child `HWND` should reserve top space for the expanded `#tab-bar`.
+    ///
+    /// - Expands immediately when revealing (`target_visible == true`) so CEF steps down once and
+    ///   never clips the sliding-down GPUI `#tab-bar`.
+    /// - Holds the expanded offset while hiding (`!settled`) so CEF never clips the sliding-up
+    ///   `#tab-bar`, then collapses in a single `SetWindowPos` once settled at `0.0`.
+    pub fn cef_reserves_tab_bar(&self) -> bool {
+        self.target_visible || self.should_render_panel()
+    }
+}
+
+/// Visual snapshot of a closed tab collapsing smoothly in `#tab-bar` after `BrowserState` has
+/// already closed the tab synchronously.
+#[derive(Clone, Debug)]
+pub struct ClosingTabGhost {
+    pub id: TabId,
+    pub visual_index: usize,
+    pub initial_width_px: f32,
+    pub gap_px: f32,
+    pub started_at: Instant,
+}
+
+impl ClosingTabGhost {
+    pub fn progress(&self, now: Instant, reduce_motion: bool) -> f32 {
+        if reduce_motion {
+            return 1.0;
+        }
+        let elapsed = now.saturating_duration_since(self.started_at).as_secs_f32();
+        let raw = (elapsed / TAB_CLOSE_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+        m3_emphasized_accelerate(raw)
+    }
+
+    pub fn is_finished(&self, now: Instant, reduce_motion: bool) -> bool {
+        if reduce_motion {
+            return true;
+        }
+        now.saturating_duration_since(self.started_at) >= TAB_CLOSE_DURATION
+    }
+
+    /// Returns `(current_width_px, right_margin_compensation_px, opacity)`.
+    pub fn metrics(&self, now: Instant, reduce_motion: bool) -> (f32, f32, f32) {
+        let p = self.progress(now, reduce_motion);
+        let remain = (1.0 - p).clamp(0.0, 1.0);
+        let width_px = (self.initial_width_px * remain).max(0.0);
+        let margin_right_px = -self.gap_px * p;
+        let opacity = (1.0 - p * 1.15).clamp(0.0, 1.0);
+        (width_px, margin_right_px, opacity)
+    }
+}
+
+/// Instantaneous spring channels supplied to an [`InteractiveMotion`] element builder.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MotionFrame {
+    pub hover: f32,
+    pub press: f32,
+    pub active: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PointerFlags {
+    hovered: bool,
+    pressed: bool,
+}
+
+struct InteractiveMotionState {
+    flags: Rc<Cell<PointerFlags>>,
+    hover_spring: SpringState,
+    press_spring: SpringState,
+    active_spring: SpringState,
+    updated_at: Instant,
+}
+
+fn step_channel(
+    spring: &mut SpringState,
+    target: f32,
+    cfg: Option<SpringConfig>,
+    dt: f32,
+    reduce_motion: bool,
+) -> bool {
+    let Some(cfg) = cfg.filter(|_| !reduce_motion) else {
+        *spring = SpringState {
+            position: target,
+            velocity: 0.0,
+        };
+        return true;
+    };
+    if dt > 0.0 {
+        *spring = cfg.step(*spring, target, dt);
+    }
+    if cfg.is_settled(*spring, target, SPRING_SETTLE_EPSILON) {
+        *spring = SpringState {
+            position: target,
+            velocity: 0.0,
+        };
+        true
+    } else {
+        false
+    }
+}
+
+/// Stateful GPUI element wrapper driving continuous `hover`, `press`, and `active` springs
+/// with automatic velocity preservation on mid-flight interruption and `reduce_motion` support.
+pub struct InteractiveMotion {
+    motion_id: ElementId,
+    is_active: bool,
+    disabled: bool,
+    hover_spring: Option<SpringConfig>,
+    press_spring: Option<SpringConfig>,
+    active_spring: Option<SpringConfig>,
+    on_bounds: Option<Box<dyn Fn(Bounds<Pixels>)>>,
+    builder: Option<Box<dyn FnOnce(MotionFrame) -> AnyElement>>,
+}
+
+impl InteractiveMotion {
+    pub fn new<E: IntoElement + 'static>(
+        base_id: impl Into<ElementId>,
+        builder: impl FnOnce(MotionFrame) -> E + 'static,
+    ) -> Self {
+        let base: ElementId = base_id.into();
+        let motion_id = ElementId::NamedChild(Arc::new(base), SharedString::from("motion"));
+        Self {
+            motion_id,
+            is_active: false,
+            disabled: false,
+            hover_spring: Some(effects_fast_spring()),
+            press_spring: Some(spatial_fast_spring()),
+            active_spring: Some(effects_standard_spring()),
+            on_bounds: None,
+            builder: Some(Box::new(move |frame| builder(frame).into_any_element())),
+        }
+    }
+
+    pub fn active(mut self, is_active: bool) -> Self {
+        self.is_active = is_active;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn hover_spring(mut self, spring: Option<SpringConfig>) -> Self {
+        self.hover_spring = spring;
+        self
+    }
+
+    pub fn press_spring(mut self, spring: Option<SpringConfig>) -> Self {
+        self.press_spring = spring;
+        self
+    }
+
+    pub fn active_spring(mut self, spring: Option<SpringConfig>) -> Self {
+        self.active_spring = spring;
+        self
+    }
+
+    pub fn on_bounds(mut self, probe: impl Fn(Bounds<Pixels>) + 'static) -> Self {
+        self.on_bounds = Some(Box::new(probe));
+        self
+    }
+}
+
+pub struct MotionLayoutState {
+    inner: AnyElement,
+    flags: Rc<Cell<PointerFlags>>,
+}
+
+impl Element for InteractiveMotion {
+    type RequestLayoutState = MotionLayoutState;
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.motion_id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let reduce_motion = cx.reduce_motion();
+        let active_target = if self.is_active { 1.0 } else { 0.0 };
+
+        window.with_element_state(
+            global_id.expect("InteractiveMotion has ElementId"),
+            |state, window| {
+                let now = Instant::now();
+                let mut state = state.unwrap_or_else(|| InteractiveMotionState {
+                    flags: Rc::new(Cell::new(PointerFlags::default())),
+                    hover_spring: SpringState::default(),
+                    press_spring: SpringState::default(),
+                    active_spring: SpringState {
+                        position: active_target,
+                        velocity: 0.0,
+                    },
+                    updated_at: now,
+                });
+
+                if self.disabled {
+                    state.flags.set(PointerFlags::default());
+                }
+                let flags = state.flags.get();
+                let hover_target = if flags.hovered { 1.0 } else { 0.0 };
+                let press_target = if flags.pressed { 1.0 } else { 0.0 };
+                let dt = now
+                    .saturating_duration_since(state.updated_at)
+                    .as_secs_f32()
+                    .min(0.1);
+                state.updated_at = now;
+
+                let hover_settled = step_channel(
+                    &mut state.hover_spring,
+                    hover_target,
+                    self.hover_spring,
+                    dt,
+                    reduce_motion,
+                );
+                let press_settled = step_channel(
+                    &mut state.press_spring,
+                    press_target,
+                    self.press_spring,
+                    dt,
+                    reduce_motion,
+                );
+                let active_settled = step_channel(
+                    &mut state.active_spring,
+                    active_target,
+                    self.active_spring,
+                    dt,
+                    reduce_motion,
+                );
+
+                let frame = MotionFrame {
+                    hover: state.hover_spring.position.clamp(0.0, 1.0),
+                    press: state.press_spring.position.clamp(0.0, 1.15),
+                    active: state.active_spring.position.clamp(0.0, 1.0),
+                };
+
+                let builder = self
+                    .builder
+                    .take()
+                    .expect("InteractiveMotion::request_layout called once");
+                let mut inner = builder(frame);
+                let layout_id = inner.request_layout(window, cx);
+
+                if !(hover_settled && press_settled && active_settled) {
+                    window.request_animation_frame();
+                }
+
+                (
+                    (
+                        layout_id,
+                        MotionLayoutState {
+                            inner,
+                            flags: state.flags.clone(),
+                        },
+                    ),
+                    state,
+                )
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout_state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        if let Some(ref probe) = self.on_bounds {
+            probe(bounds);
+        }
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        layout_state.inner.prepaint(window, cx);
+        hitbox
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        layout_state: &mut Self::RequestLayoutState,
+        hitbox: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if !self.disabled {
+            let current_view = window.current_view();
+            let flags = &layout_state.flags;
+
+            // Register BEFORE `inner.paint` so any nested child calling `cx.stop_propagation()`
+            // in `DispatchPhase::Bubble` (which iterates listeners in reverse paint order)
+            // suppresses parent `pressed` state cleanly (e.g. `#tab-close` inside `.tab`).
+            let hb_move = hitbox.clone();
+            let flags_move = flags.clone();
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    let hovered = hb_move.is_hovered(window);
+                    let mut cur = flags_move.get();
+                    if cur.hovered != hovered {
+                        cur.hovered = hovered;
+                        flags_move.set(cur);
+                        cx.notify(current_view);
+                    }
+                }
+            });
+
+            let hb_down = hitbox.clone();
+            let flags_down = flags.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                    let hovered = hb_down.is_hovered(window);
+                    let mut cur = flags_down.get();
+                    if hovered && (!cur.pressed || !cur.hovered) {
+                        cur.hovered = true;
+                        cur.pressed = true;
+                        flags_down.set(cur);
+                        cx.notify(current_view);
+                    }
+                }
+            });
+
+            let hb_up = hitbox.clone();
+            let flags_up = flags.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    let hovered = hb_up.is_hovered(window);
+                    let mut cur = flags_up.get();
+                    if cur.pressed || cur.hovered != hovered {
+                        cur.pressed = false;
+                        cur.hovered = hovered;
+                        flags_up.set(cur);
+                        cx.notify(current_view);
+                    }
+                }
+            });
+        }
+
+        layout_state.inner.paint(window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::rgba;
+    use vetra_core::style::{ColorStop, parse_stylesheet};
+
+    #[test]
+    fn effects_and_spatial_springs_settle_within_desktop_budget_and_effects_never_overshoot() {
+        for (name, cfg, min_ms, max_ms) in [
+            ("effects_fast", effects_fast_spring(), 70, 145),
+            ("effects_standard", effects_standard_spring(), 110, 195),
+        ] {
+            let mut state = SpringState {
+                position: 0.0,
+                velocity: 0.0,
+            };
+            for ms in 1..=300 {
+                state = cfg.step(state, 1.0, 0.001);
+                assert!(
+                    state.position <= 1.0 + 1e-4,
+                    "{name} overshot 1.0 at {ms}ms: {}",
+                    state.position
+                );
+            }
+            let settle_ms = cfg
+                .settle_time(
+                    SpringState {
+                        position: 0.0,
+                        velocity: 0.0,
+                    },
+                    1.0,
+                    SPRING_SETTLE_EPSILON,
+                )
+                .as_millis();
+            assert!(
+                (min_ms..=max_ms).contains(&settle_ms),
+                "{name} settle_ms={settle_ms} outside {min_ms}..={max_ms}"
+            );
+        }
+
+        for (name, cfg, min_ms, max_ms) in [
+            ("spatial_fast", spatial_fast_spring(), 95, 175),
+            ("spatial_standard", spatial_standard_spring(), 130, 225),
+        ] {
+            let settle_ms = cfg
+                .settle_time(
+                    SpringState {
+                        position: 0.0,
+                        velocity: 0.0,
+                    },
+                    1.0,
+                    SPRING_SETTLE_EPSILON,
+                )
+                .as_millis();
+            assert!(
+                (min_ms..=max_ms).contains(&settle_ms),
+                "{name} settle_ms={settle_ms} outside {min_ms}..={max_ms}"
+            );
+
+            // Retargeting mid-flight must preserve positive forward velocity without snapping.
+            let mid = cfg.step(
+                SpringState {
+                    position: 0.0,
+                    velocity: 0.0,
+                },
+                1.0,
+                0.035,
+            );
+            assert!(mid.position > 0.15 && mid.velocity > 1.0);
+            let after_reverse = cfg.step(mid, 0.0, 0.002);
+            assert!((after_reverse.position - mid.position).abs() < 0.15);
+        }
+    }
+
+    #[test]
+    fn css_transition_specs_map_to_springs_and_honor_none_or_zero_ms() {
+        let css = r#"
+            .fast { transition: background 90ms ease-out; }
+            .slow { transition: all 320ms ease; }
+            .bouncy { transition: all 200ms cubic-bezier(0.2, 1.25, 0.3, 1.0); }
+            .off { transition: none; }
+            .zero { transition: background 0ms linear; }
+        "#;
+        let sheet = parse_stylesheet(css).expect("parse css");
+        let init = SpringState {
+            position: 0.0,
+            velocity: 0.0,
+        };
+
+        let fast = spring_from_css_declaration(
+            &sheet.resolve(None, &["fast"]),
+            "background",
+            effects_standard_spring(),
+        )
+        .expect("fast spring");
+        let slow = spring_from_css_declaration(
+            &sheet.resolve(None, &["slow"]),
+            "background",
+            effects_standard_spring(),
+        )
+        .expect("slow spring");
+        assert!(
+            slow.settle_time(init, 1.0, SPRING_SETTLE_EPSILON)
+                > fast.settle_time(init, 1.0, SPRING_SETTLE_EPSILON) + Duration::from_millis(120)
+        );
+
+        let bouncy = spring_from_css_declaration(
+            &sheet.resolve(None, &["bouncy"]),
+            "background",
+            effects_standard_spring(),
+        )
+        .expect("bouncy spring");
+        let (_, damping_ratio) = bouncy.canonical();
+        assert!(
+            damping_ratio < 0.95,
+            "overshooting cubic-bezier should map to underdamped spring, got zeta={damping_ratio}"
+        );
+
+        assert!(
+            spring_from_css_declaration(
+                &sheet.resolve(None, &["off"]),
+                "background",
+                effects_standard_spring()
+            )
+            .is_none()
+        );
+        assert!(
+            spring_from_css_declaration(
+                &sheet.resolve(None, &["zero"]),
+                "background",
+                effects_standard_spring()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn m3_cubic_bezier_curves_are_monotonic_and_asymmetric() {
+        assert!((m3_standard(0.0)).abs() < 1e-4);
+        assert!((m3_standard(1.0) - 1.0).abs() < 1e-4);
+        assert!(
+            m3_emphasized_decelerate(0.25) > 0.60,
+            "decelerate must launch fast, got {}",
+            m3_emphasized_decelerate(0.25)
+        );
+        assert!(
+            m3_emphasized_accelerate(0.50) < 0.30,
+            "accelerate must start slow and exit fast, got {}",
+            m3_emphasized_accelerate(0.50)
+        );
+
+        let mut prev = 0.0;
+        for i in 1..=20 {
+            let t = i as f32 / 20.0;
+            let y = m3_emphasized_decelerate(t);
+            assert!(y >= prev - 1e-4, "non-monotonic at t={t}: {y} < {prev}");
+            prev = y;
+        }
+    }
+
+    #[test]
+    fn transparent_to_solid_and_solid_to_gradient_interpolation_avoid_dark_halos_and_pops() {
+        let hover_bg: Hsla = rgba(0x3b82f6ff).into();
+        let mid = lerp_optional_hsla(None, Some(hover_bg), 0.5).expect("interpolated color");
+        assert!(
+            (mid.a - 0.5).abs() < 0.02,
+            "expected 0.5 alpha, got {}",
+            mid.a
+        );
+        assert!(
+            (mid.l - hover_bg.l).abs() < 0.03,
+            "transparent->solid must keep target lightness without black halo (got l={}, expected {})",
+            mid.l,
+            hover_bg.l
+        );
+        assert!(lerp_optional_hsla(None, Some(hover_bg), 0.0).is_none());
+
+        let solid = Background::Solid(Color::rgb(0x20, 0x24, 0x30));
+        let grad = Background::LinearGradient(LinearGradient {
+            angle_deg: 135.0,
+            stops: vec![
+                ColorStop {
+                    color: Color::rgb(0x33, 0x40, 0x66),
+                    position: 0.0,
+                },
+                ColorStop {
+                    color: Color::rgb(0x27, 0x32, 0x52),
+                    position: 1.0,
+                },
+            ],
+        });
+        let blended = lerp_gpui_background(Some(&solid), Some(&grad), 0.5);
+        assert!(blended.is_some(), "expected blended gradient background");
+    }
+
+    #[test]
+    fn caret_blink_holds_solid_while_typing_then_pulses_smoothly_and_respects_reduce_motion() {
+        assert_eq!(caret_blink_alpha(Duration::from_millis(0), false), 1.0);
+        assert_eq!(caret_blink_alpha(Duration::from_millis(350), false), 1.0);
+
+        let dimmed = caret_blink_alpha(Duration::from_millis(950), false);
+        assert!(
+            dimmed < 0.30,
+            "expected caret to dim smoothly during idle phase, got {dimmed}"
+        );
+        assert_eq!(caret_blink_alpha(Duration::from_millis(950), true), 1.0);
+    }
+
+    #[test]
+    fn tab_bar_slide_expands_cef_immediately_on_reveal_and_defers_cef_collapse_until_hidden() {
+        let t0 = Instant::now();
+        let mut slide = TabBarSlideState::new(false, t0);
+        assert!(!slide.should_render_panel());
+        assert!(!slide.cef_reserves_tab_bar());
+
+        // Reveal: CEF reserves space immediately on frame 1 (single SetWindowPos),
+        // while GPUI slides `#tab-bar` smoothly from 0.0 -> 1.0.
+        slide.set_target(true, t0, false);
+        assert!(slide.should_render_panel());
+        assert!(slide.cef_reserves_tab_bar());
+        let (p_mid, settled_mid) = slide.step(t0 + Duration::from_millis(40), false);
+        assert!(p_mid > 0.1 && p_mid < 0.99 && !settled_mid);
+        let (p_done, settled_done) = slide.step(t0 + Duration::from_millis(220), false);
+        assert!((p_done - 1.0).abs() < 1e-3 && settled_done);
+
+        // Hide: GPUI slides `#tab-bar` up while CEF keeps its offset until slide settles,
+        // then CEF collapses in a single SetWindowPos!
+        let t1 = t0 + Duration::from_millis(300);
+        slide.set_target(false, t1, false);
+        let (p_hiding, settled_hiding) = slide.step(t1 + Duration::from_millis(40), false);
+        assert!(p_hiding > 0.05 && p_hiding < 0.95 && !settled_hiding);
+        assert!(slide.should_render_panel());
+        assert!(
+            slide.cef_reserves_tab_bar(),
+            "CEF must wait for slide-up to finish so child HWND does not clip sliding tab-bar"
+        );
+
+        let (p_hidden, settled_hidden) = slide.step(t1 + Duration::from_millis(220), false);
+        assert!(p_hidden.abs() < 1e-3 && settled_hidden);
+        assert!(!slide.should_render_panel());
+        assert!(!slide.cef_reserves_tab_bar());
+    }
+
+    #[test]
+    fn closing_tab_ghost_collapses_from_measured_width_and_prunes_when_finished() {
+        let t0 = Instant::now();
+        let ghost = ClosingTabGhost {
+            id: TabId(7),
+            visual_index: 1,
+            initial_width_px: 160.0,
+            gap_px: 6.0,
+            started_at: t0,
+        };
+        let (w0, margin0, op0) = ghost.metrics(t0, false);
+        assert!((w0 - 160.0).abs() < 0.1);
+        assert!(margin0.abs() < 0.1);
+        assert!((op0 - 1.0).abs() < 0.01);
+
+        let (w_mid, margin_mid, op_mid) = ghost.metrics(t0 + Duration::from_millis(75), false);
+        assert!(w_mid < 140.0 && w_mid > 5.0);
+        assert!((-6.0..0.0).contains(&margin_mid));
+        assert!(op_mid < 0.9 && op_mid > 0.05);
+        assert!(!ghost.is_finished(t0 + Duration::from_millis(75), false));
+
+        assert!(ghost.is_finished(t0 + Duration::from_millis(180), false));
+        assert!(ghost.is_finished(t0, true));
+    }
+}
