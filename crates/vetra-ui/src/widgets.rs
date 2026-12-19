@@ -12,8 +12,8 @@
 
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, FocusHandle, Hsla, IntoElement, KeyDownEvent, LineCap,
-    LineJoin, PathBuilder, PathStyle, RenderOnce, SharedString, StrokeOptions, Window, canvas, div,
-    point, prelude::*, px, rgba,
+    LineJoin, Modifiers, MouseMoveEvent, PathBuilder, PathStyle, PlatformInput, RenderOnce,
+    SharedString, StrokeOptions, Window, canvas, div, point, prelude::*, px, rgba,
 };
 use vetra_core::StyleSheet;
 use vetra_core::style::Background;
@@ -22,6 +22,37 @@ use crate::style_bridge::to_hsla;
 
 pub type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub type KeyDownHandler = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
+
+/// Off-window cursor coordinate used to clear GPUI's cached `mouse_position` and
+/// every stateful element's `hover_state` when the pointer leaves a window (`WM_MOUSELEAVE`).
+pub const OFF_WINDOW_CURSOR_COORD: f32 = -10_000.0;
+
+/// Clears stale GPUI hover highlights whenever the pointer is no longer over `window`.
+///
+/// On Windows, `gpui_platform_windows` handles `WM_MOUSELEAVE` by setting
+/// `window.is_window_hovered() == false` and calling `window.refresh()`, without ever
+/// dispatching `MouseExited` or resetting `Window::mouse_position`. Calling this from a
+/// window's root `render()` detects that state and defers a single off-window `MouseMove`
+/// to reset `mouse_hit_test` and every stateful element's `hover_state`.
+pub fn sync_window_hover_state(window: &mut Window, cx: &mut App) {
+    if !window.is_window_hovered() {
+        let off = point(px(OFF_WINDOW_CURSOR_COORD), px(OFF_WINDOW_CURSOR_COORD));
+        if window.mouse_position() != off {
+            window.defer(cx, move |window, cx| {
+                if !window.is_window_hovered() && window.mouse_position() != off {
+                    window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: off,
+                            pressed_button: None,
+                            modifiers: Modifiers::default(),
+                        }),
+                        cx,
+                    );
+                }
+            });
+        }
+    }
+}
 
 pub const MENU_POPUP_DEFAULT_WIDTH: f32 = 176.0;
 pub const MENU_POPUP_BORDER_PX: f32 = 1.0;
@@ -1195,7 +1226,8 @@ impl PopupShell {
 }
 
 impl RenderOnce for PopupShell {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
         let p = self.palette;
         let close_on_escape = self.close_on_escape;
         let extra_handler = self.on_key_down;
@@ -1300,7 +1332,8 @@ impl DialogShell {
 }
 
 impl RenderOnce for DialogShell {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
         let p = self.palette;
         let close_on_escape = self.close_on_escape;
         let extra_handler = self.on_key_down;

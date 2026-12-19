@@ -29,7 +29,7 @@ use crate::dialogs::{
     AboutView, MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView, SettingsView,
 };
 use crate::style_bridge::{apply_hover, apply_style};
-use crate::widgets::UiPalette;
+use crate::widgets::{UiPalette, sync_window_hover_state};
 
 const APP_NAME: &str = "Vetra";
 const BUILTIN_SHORTCUTS: &[&str] = &["ctrl+t", "ctrl+w", "ctrl+l"];
@@ -1557,6 +1557,7 @@ impl VetraWindow {
 
 impl Render for VetraWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
         self.sync_window_title(window);
         if self.window_hwnd.load(Ordering::Relaxed) == 0 {
             let hwnd = raw_window_hwnd_usize(window);
