@@ -54,6 +54,11 @@ Official `cef-builds.spotifycdn.com` archives compile Chromium with `proprietary
 - Never kill a user-launched `vetra.exe` process yourself. Before running `cargo build` / `smoke.rs` (or if linking fails with `os error 5` / `LNK1104` on `target\debug\vetra.exe`), check if `vetra.exe` is running and, if so, immediately ask the user to close it via the interactive question prompt (`ask_question`, so the app triggers an audible notification) and wait for confirmation.
 - `ensure_profile_files` in `crates/vetra-app/src/main.rs` seeds `profile/theme.css` and `profile/init.js` only when missing. When editing `assets/default_theme.css` or `assets/default_init.js`, mirror the corresponding rule/binding updates into local gitignored `profile/theme.css` / `profile/init.js` (without overwriting unrelated local user overrides) so manual runs immediately reflect default asset changes.
 
+## Git & Commit Conventions
+
+- Use Conventional Commits in English: `<type>(<scope>): <imperative summary>` (or `<type>: <summary>` for repo-wide changes), lowercase summary without a trailing period — types `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `chore`; scopes matching crates or areas (`core`, `engine`, `cef`, `ui`, `app`, `download-cef`, `i18n`, `smoke`, `agents`).
+- Do not run `git log` before committing just to check commit message style.
+
 ## Engineering Invariants & Verification Gate
 
 1. **No synchronous Win32/CEF calls inside GPUI callbacks**: `render()`, `on_mouse_down()`, `on_key_down()`, and `on_tick()` must NEVER synchronously invoke Win32 window calls (`SetWindowPos`, `ShowWindow`, `DestroyWindow`) or CEF calls (`browser_host_create_browser`, `close_browser`, `do_message_loop_work`). Enqueue commands into `CefEngine`'s `pending_ops` and execute them strictly inside `WebEngine::tick()` **outside** GPUI's `App`/`Window` borrow.
