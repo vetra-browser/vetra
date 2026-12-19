@@ -14,7 +14,7 @@
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Element, ElementId, FocusHandle, GlobalElementId, Hsla,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseDownEvent,
-    MouseMoveEvent, Pixels, PlatformInput, RenderOnce, SharedString, TextLayout,
+    MouseMoveEvent, Pixels, PlatformInput, Point, RenderOnce, SharedString, TextLayout,
     TransformationMatrix, Window, anchored, canvas, deferred, div, point, prelude::*, px, rgba,
 };
 use std::sync::Arc;
@@ -236,6 +236,7 @@ pub enum IconGlyph {
     Globe,
     Settings,
     Info,
+    LoaderCircle,
     Check,
     ChevronRight,
     ChevronDown,
@@ -254,6 +255,7 @@ impl IconGlyph {
         Self::Globe,
         Self::Settings,
         Self::Info,
+        Self::LoaderCircle,
         Self::Check,
         Self::ChevronRight,
         Self::ChevronDown,
@@ -272,6 +274,7 @@ impl IconGlyph {
             Self::Globe => "vetra://icons/globe.svg",
             Self::Settings => "vetra://icons/settings.svg",
             Self::Info => "vetra://icons/info.svg",
+            Self::LoaderCircle => "vetra://icons/loader-circle.svg",
             Self::Check => "vetra://icons/check.svg",
             Self::ChevronRight => "vetra://icons/chevron-right.svg",
             Self::ChevronDown => "vetra://icons/chevron-down.svg",
@@ -291,6 +294,7 @@ impl IconGlyph {
             Self::Globe => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>"##,
             Self::Settings => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>"##,
             Self::Info => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>"##,
+            Self::LoaderCircle => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" stroke-opacity="0.24"/><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>"##,
             Self::Check => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"##,
             Self::ChevronRight => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"##,
             Self::ChevronDown => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"##,
@@ -304,6 +308,7 @@ pub struct VectorIcon {
     glyph: IconGlyph,
     size_px: f32,
     color: Option<Hsla>,
+    rotation_rad: f32,
 }
 
 impl VectorIcon {
@@ -312,6 +317,7 @@ impl VectorIcon {
             glyph,
             size_px: 16.0,
             color: None,
+            rotation_rad: 0.0,
         }
     }
 
@@ -328,12 +334,18 @@ impl VectorIcon {
         self.color = Some(color.into());
         self
     }
+
+    pub fn rotate(mut self, angle_rad: f32) -> Self {
+        self.rotation_rad = angle_rad;
+        self
+    }
 }
 
 impl RenderOnce for VectorIcon {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let glyph = self.glyph;
         let explicit_color = self.color;
+        let rotation_rad = self.rotation_rad;
 
         div()
             .w(px(self.size_px))
@@ -344,11 +356,16 @@ impl RenderOnce for VectorIcon {
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
                         let color = explicit_color.unwrap_or_else(|| window.text_style().color);
+                        let transformation = icon_rotation_matrix(
+                            bounds.center(),
+                            window.scale_factor(),
+                            rotation_rad,
+                        );
                         let _ = window.paint_svg(
                             bounds,
                             SharedString::from(glyph.cache_key()),
                             Some(glyph.svg_bytes()),
-                            TransformationMatrix::unit(),
+                            transformation,
                             color,
                             cx,
                         );
@@ -356,6 +373,27 @@ impl RenderOnce for VectorIcon {
                 )
                 .size_full(),
             )
+    }
+}
+
+/// Builds a physical-pixel 2D rotation matrix around `center` for `Window::paint_svg`.
+pub fn icon_rotation_matrix(
+    center: Point<Pixels>,
+    scale_factor: f32,
+    angle_rad: f32,
+) -> TransformationMatrix {
+    if angle_rad.abs() <= f32::EPSILON {
+        return TransformationMatrix::unit();
+    }
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    let cx_phys = f32::from(center.x) * scale_factor;
+    let cy_phys = f32::from(center.y) * scale_factor;
+    TransformationMatrix {
+        rotation_scale: [[cos_a, -sin_a], [sin_a, cos_a]],
+        translation: [
+            cx_phys * (1.0 - cos_a) + cy_phys * sin_a,
+            cy_phys * (1.0 - cos_a) - cx_phys * sin_a,
+        ],
     }
 }
 
@@ -2279,5 +2317,38 @@ mod tests {
             optical_baseline_delta(px(17.0), px(4.0), px(0.0), px(0.0)),
             px(0.0)
         );
+    }
+
+    #[test]
+    fn rotation_matrix_keeps_icon_center_stationary_and_rotates_quadrants() {
+        assert!(IconGlyph::ALL.contains(&IconGlyph::LoaderCircle));
+
+        let apply = |m: TransformationMatrix, x: f32, y: f32| -> (f32, f32) {
+            (
+                m.rotation_scale[0][0] * x + m.rotation_scale[0][1] * y + m.translation[0],
+                m.rotation_scale[1][0] * x + m.rotation_scale[1][1] * y + m.translation[1],
+            )
+        };
+
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let center = point(px(24.0), px(15.0));
+            let m = icon_rotation_matrix(center, scale, std::f32::consts::FRAC_PI_2);
+
+            let cx_phys = 24.0 * scale;
+            let cy_phys = 15.0 * scale;
+            let (rx, ry) = apply(m, cx_phys, cy_phys);
+            assert!(
+                (rx - cx_phys).abs() < 1e-3 && (ry - cy_phys).abs() < 1e-3,
+                "expected center ({cx_phys}, {cy_phys}) to stay fixed at scale {scale}, got ({rx}, {ry})"
+            );
+
+            // 90 deg clockwise turns (cx + r, cy) -> (cx, cy + r).
+            let r = 6.0 * scale;
+            let (qx, qy) = apply(m, cx_phys + r, cy_phys);
+            assert!(
+                (qx - cx_phys).abs() < 1e-3 && (qy - (cy_phys + r)).abs() < 1e-3,
+                "expected right edge to rotate clockwise to bottom edge at scale {scale}, got ({qx}, {qy})"
+            );
+        }
     }
 }

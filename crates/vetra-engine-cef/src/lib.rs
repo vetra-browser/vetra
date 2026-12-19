@@ -2,15 +2,16 @@ use cef::args::Args;
 use cef::rc::Rc;
 use cef::{
     App, Browser, BrowserSettings, CefString, CefStringList, Client, CommandLine, DisplayHandler,
-    DownloadImageCallback, Frame, Image, ImplApp, ImplBinaryValue, ImplBrowser, ImplBrowserHost,
-    ImplClient, ImplCommandLine, ImplDisplayHandler, ImplDownloadImageCallback, ImplFrame,
-    ImplImage, ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler, KeyEvent, KeyEventType,
-    KeyboardHandler, LifeSpanHandler, LoadHandler, Rect, RuntimeStyle, Settings, WindowInfo,
-    WrapApp, WrapClient, WrapDisplayHandler, WrapDownloadImageCallback, WrapKeyboardHandler,
-    WrapLifeSpanHandler, WrapLoadHandler, api_hash, browser_host_create_browser,
-    do_message_loop_work, execute_process, initialize, shutdown, wrap_app, wrap_client,
-    wrap_display_handler, wrap_download_image_callback, wrap_keyboard_handler,
-    wrap_life_span_handler, wrap_load_handler,
+    DownloadImageCallback, Errorcode, Frame, Image, ImplApp, ImplBinaryValue, ImplBrowser,
+    ImplBrowserHost, ImplClient, ImplCommandLine, ImplDisplayHandler, ImplDownloadImageCallback,
+    ImplFrame, ImplImage, ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler,
+    ImplRequestHandler, KeyEvent, KeyEventType, KeyboardHandler, LifeSpanHandler, LoadHandler,
+    Rect, Request, RequestHandler, RuntimeStyle, Settings, TransitionType, WindowInfo, WrapApp,
+    WrapClient, WrapDisplayHandler, WrapDownloadImageCallback, WrapKeyboardHandler,
+    WrapLifeSpanHandler, WrapLoadHandler, WrapRequestHandler, api_hash,
+    browser_host_create_browser, do_message_loop_work, execute_process, initialize, shutdown,
+    wrap_app, wrap_client, wrap_display_handler, wrap_download_image_callback,
+    wrap_keyboard_handler, wrap_life_span_handler, wrap_load_handler, wrap_request_handler,
 };
 use raw_window_handle::RawWindowHandle;
 use std::cell::Cell;
@@ -75,12 +76,28 @@ enum EngineOp {
     DiscardTab { tab_id: TabId },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TabLoadTracker {
+    pending_main_commit: bool,
+    committed_main_loading: bool,
+    can_go_back: bool,
+    can_go_forward: bool,
+    last_emitted: (bool, bool, bool),
+}
+
+impl TabLoadTracker {
+    fn is_loading(&self) -> bool {
+        self.pending_main_commit || self.committed_main_loading
+    }
+}
+
 struct SharedState {
     shutting_down: bool,
     browsers: HashMap<TabId, Browser>,
     pending_creates: HashSet<TabId>,
     pending_navigations: HashMap<TabId, String>,
     favicon_generations: HashMap<TabId, u64>,
+    tab_loads: HashMap<TabId, TabLoadTracker>,
     intercepted_shortcuts: HashSet<String>,
     active_tab: Option<TabId>,
     viewport: ViewportRect,
@@ -146,6 +163,7 @@ wrap_life_span_handler! {
             state.pending_creates.remove(&self.tab_id);
             state.pending_navigations.remove(&self.tab_id);
             state.favicon_generations.remove(&self.tab_id);
+            state.tab_loads.remove(&self.tab_id);
         }
     }
 }
@@ -366,6 +384,41 @@ wrap_display_handler! {
     }
 }
 
+fn is_main_cef_frame(frame: Option<&mut Frame>) -> bool {
+    frame.is_some_and(|f| f.is_main() != 0)
+}
+
+fn browser_nav_caps(browser: Option<&mut Browser>) -> Option<(bool, bool)> {
+    browser.map(|b| (b.can_go_back() != 0, b.can_go_forward() != 0))
+}
+
+wrap_request_handler! {
+    struct VetraRequestHandler {
+        tab_id: TabId,
+        shared: Arc<Mutex<SharedState>>,
+    }
+
+    impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            _user_gesture: ::std::os::raw::c_int,
+            _is_redirect: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let is_main = is_main_cef_frame(frame);
+            let nav_caps = if is_main {
+                browser_nav_caps(browser)
+            } else {
+                None
+            };
+            let _ = record_frame_before_browse(&self.shared, self.tab_id, is_main, nav_caps);
+            0
+        }
+    }
+}
+
 wrap_load_handler! {
     struct VetraLoadHandler {
         tab_id: TabId,
@@ -380,15 +433,229 @@ wrap_load_handler! {
             can_go_back: i32,
             can_go_forward: i32,
         ) {
-            let mut state = self.shared.lock().expect("cef state lock");
-            state.events.push(EngineEvent::LoadingStateChanged {
-                tab_id: self.tab_id,
-                is_loading: is_loading != 0,
-                can_go_back: can_go_back != 0,
-                can_go_forward: can_go_forward != 0,
-            });
+            let _ = record_loading_state_change(
+                &self.shared,
+                self.tab_id,
+                is_loading != 0,
+                can_go_back != 0,
+                can_go_forward != 0,
+            );
+        }
+
+        fn on_load_start(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _transition_type: TransitionType,
+        ) {
+            let is_main = is_main_cef_frame(frame);
+            let nav_caps = if is_main {
+                browser_nav_caps(browser)
+            } else {
+                None
+            };
+            let _ = record_frame_load_start(&self.shared, self.tab_id, is_main, nav_caps);
+        }
+
+        fn on_load_end(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _http_status_code: ::std::os::raw::c_int,
+        ) {
+            let is_main = is_main_cef_frame(frame);
+            let nav_caps = if is_main {
+                browser_nav_caps(browser)
+            } else {
+                None
+            };
+            let _ = record_frame_load_end(&self.shared, self.tab_id, is_main, nav_caps);
+        }
+
+        fn on_load_error(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _error_code: Errorcode,
+            _error_text: Option<&CefString>,
+            _failed_url: Option<&CefString>,
+        ) {
+            let is_main = is_main_cef_frame(frame);
+            let nav_caps = if is_main {
+                browser_nav_caps(browser)
+            } else {
+                None
+            };
+            let _ = record_frame_load_error(&self.shared, self.tab_id, is_main, nav_caps);
         }
     }
+}
+
+fn is_live_or_pending_tab(state: &SharedState, tab_id: TabId) -> bool {
+    !state.shutting_down
+        && (state.browsers.contains_key(&tab_id) || state.pending_creates.contains(&tab_id))
+}
+
+fn emit_tab_load_if_changed(state: &mut SharedState, tab_id: TabId) -> bool {
+    let Some(tracker) = state.tab_loads.get_mut(&tab_id) else {
+        return false;
+    };
+    let snapshot = (
+        tracker.is_loading(),
+        tracker.can_go_back,
+        tracker.can_go_forward,
+    );
+    if tracker.last_emitted == snapshot {
+        return false;
+    }
+    tracker.last_emitted = snapshot;
+    state.events.push(EngineEvent::LoadingStateChanged {
+        tab_id,
+        is_loading: snapshot.0,
+        can_go_back: snapshot.1,
+        can_go_forward: snapshot.2,
+    });
+    true
+}
+
+fn queue_ensure_tab_loaded(
+    shared: &Mutex<SharedState>,
+    tab_id: TabId,
+    initial_url: &str,
+) -> bool {
+    let mut state = shared.lock().expect("cef state lock");
+    if state.shutting_down
+        || state.browsers.contains_key(&tab_id)
+        || !state.pending_creates.insert(tab_id)
+    {
+        return false;
+    }
+    state.tab_loads.insert(
+        tab_id,
+        TabLoadTracker {
+            pending_main_commit: true,
+            ..TabLoadTracker::default()
+        },
+    );
+    let _ = emit_tab_load_if_changed(&mut state, tab_id);
+    state.pending_ops.push(EngineOp::EnsureTabLoaded {
+        tab_id,
+        initial_url: initial_url.to_string(),
+    });
+    true
+}
+
+fn record_frame_before_browse(
+    shared: &Mutex<SharedState>,
+    tab_id: TabId,
+    is_main_frame: bool,
+    nav_caps: Option<(bool, bool)>,
+) -> bool {
+    if !is_main_frame {
+        return false;
+    }
+    let mut state = shared.lock().expect("cef state lock");
+    if !is_live_or_pending_tab(&state, tab_id) {
+        return false;
+    }
+    let tracker = state.tab_loads.entry(tab_id).or_default();
+    tracker.pending_main_commit = true;
+    if let Some((back, forward)) = nav_caps {
+        tracker.can_go_back = back;
+        tracker.can_go_forward = forward;
+    }
+    emit_tab_load_if_changed(&mut state, tab_id)
+}
+
+fn record_frame_load_start(
+    shared: &Mutex<SharedState>,
+    tab_id: TabId,
+    is_main_frame: bool,
+    nav_caps: Option<(bool, bool)>,
+) -> bool {
+    if !is_main_frame {
+        return false;
+    }
+    let mut state = shared.lock().expect("cef state lock");
+    if !is_live_or_pending_tab(&state, tab_id) {
+        return false;
+    }
+    let tracker = state.tab_loads.entry(tab_id).or_default();
+    tracker.pending_main_commit = false;
+    tracker.committed_main_loading = true;
+    if let Some((back, forward)) = nav_caps {
+        tracker.can_go_back = back;
+        tracker.can_go_forward = forward;
+    }
+    emit_tab_load_if_changed(&mut state, tab_id)
+}
+
+fn record_frame_load_end(
+    shared: &Mutex<SharedState>,
+    tab_id: TabId,
+    is_main_frame: bool,
+    nav_caps: Option<(bool, bool)>,
+) -> bool {
+    if !is_main_frame {
+        return false;
+    }
+    let mut state = shared.lock().expect("cef state lock");
+    if !is_live_or_pending_tab(&state, tab_id) {
+        return false;
+    }
+    let tracker = state.tab_loads.entry(tab_id).or_default();
+    tracker.committed_main_loading = false;
+    if let Some((back, forward)) = nav_caps {
+        tracker.can_go_back = back;
+        tracker.can_go_forward = forward;
+    }
+    emit_tab_load_if_changed(&mut state, tab_id)
+}
+
+fn record_frame_load_error(
+    shared: &Mutex<SharedState>,
+    tab_id: TabId,
+    is_main_frame: bool,
+    nav_caps: Option<(bool, bool)>,
+) -> bool {
+    if !is_main_frame {
+        return false;
+    }
+    let mut state = shared.lock().expect("cef state lock");
+    if !is_live_or_pending_tab(&state, tab_id) {
+        return false;
+    }
+    let tracker = state.tab_loads.entry(tab_id).or_default();
+    tracker.pending_main_commit = false;
+    if let Some((back, forward)) = nav_caps {
+        tracker.can_go_back = back;
+        tracker.can_go_forward = forward;
+    }
+    emit_tab_load_if_changed(&mut state, tab_id)
+}
+
+fn record_loading_state_change(
+    shared: &Mutex<SharedState>,
+    tab_id: TabId,
+    browser_is_loading: bool,
+    can_go_back: bool,
+    can_go_forward: bool,
+) -> bool {
+    let mut state = shared.lock().expect("cef state lock");
+    if !is_live_or_pending_tab(&state, tab_id) {
+        return false;
+    }
+    let tracker = state.tab_loads.entry(tab_id).or_default();
+    tracker.can_go_back = can_go_back;
+    tracker.can_go_forward = can_go_forward;
+    // Subframe (`<iframe>`) navigations trigger `browser_is_loading = true` even when the main
+    // document is idle, so never turn the tab spinner ON here; only clear main-frame flags when
+    // the entire browser goes idle (`browser_is_loading = false`) as a safety floor.
+    if !browser_is_loading {
+        tracker.pending_main_commit = false;
+        tracker.committed_main_loading = false;
+    }
+    emit_tab_load_if_changed(&mut state, tab_id)
 }
 
 wrap_keyboard_handler! {
@@ -417,6 +684,7 @@ wrap_client! {
         life_span: LifeSpanHandler,
         display: DisplayHandler,
         load: LoadHandler,
+        request: RequestHandler,
         keyboard: KeyboardHandler,
     }
 
@@ -431,6 +699,10 @@ wrap_client! {
 
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(self.load.clone())
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(self.request.clone())
         }
 
         fn keyboard_handler(&self) -> Option<KeyboardHandler> {
@@ -487,6 +759,7 @@ impl CefEngine {
                 pending_creates: HashSet::new(),
                 pending_navigations: HashMap::new(),
                 favicon_generations: HashMap::new(),
+                tab_loads: HashMap::new(),
                 intercepted_shortcuts: HashSet::new(),
                 active_tab: None,
                 viewport: ViewportRect::default(),
@@ -542,7 +815,15 @@ impl CefEngine {
                 "Cannot create CEF browser before host window is attached"
             );
             let mut state = self.shared.lock().expect("cef state lock");
-            state.pending_creates.remove(&tab_id);
+            state.tab_loads.remove(&tab_id);
+            if state.pending_creates.remove(&tab_id) {
+                state.events.push(EngineEvent::LoadingStateChanged {
+                    tab_id,
+                    is_loading: false,
+                    can_go_back: false,
+                    can_go_forward: false,
+                });
+            }
             return;
         };
 
@@ -558,8 +839,9 @@ impl CefEngine {
         let life_span = VetraLifeSpanHandler::new(tab_id, self.shared.clone());
         let display = VetraDisplayHandler::new(tab_id, self.shared.clone());
         let load = VetraLoadHandler::new(tab_id, self.shared.clone());
+        let request = VetraRequestHandler::new(tab_id, self.shared.clone());
         let keyboard = VetraKeyboardHandler::new(self.shared.clone());
-        let mut client = VetraClient::new(life_span, display, load, keyboard);
+        let mut client = VetraClient::new(life_span, display, load, request, keyboard);
         let url = CefString::from(initial_url);
         let browser_settings = BrowserSettings::default();
 
@@ -574,7 +856,15 @@ impl CefEngine {
         if created == 0 {
             warn!(?tab_id, "browser_host_create_browser returned 0");
             let mut state = self.shared.lock().expect("cef state lock");
-            state.pending_creates.remove(&tab_id);
+            state.tab_loads.remove(&tab_id);
+            if state.pending_creates.remove(&tab_id) {
+                state.events.push(EngineEvent::LoadingStateChanged {
+                    tab_id,
+                    is_loading: false,
+                    can_go_back: false,
+                    can_go_forward: false,
+                });
+            }
         }
     }
 
@@ -584,6 +874,7 @@ impl CefEngine {
             state.pending_creates.remove(&tab_id);
             state.pending_navigations.remove(&tab_id);
             state.favicon_generations.remove(&tab_id);
+            state.tab_loads.remove(&tab_id);
             state.browsers.remove(&tab_id)
         };
         if let Some(browser) = browser {
@@ -731,14 +1022,7 @@ impl WebEngine for CefEngine {
     }
 
     fn ensure_tab_loaded(&self, tab_id: TabId, initial_url: &str) -> Result<(), EngineError> {
-        let mut state = self.shared.lock().expect("cef state lock");
-        if state.browsers.contains_key(&tab_id) || !state.pending_creates.insert(tab_id) {
-            return Ok(());
-        }
-        state.pending_ops.push(EngineOp::EnsureTabLoaded {
-            tab_id,
-            initial_url: initial_url.to_string(),
-        });
+        let _ = queue_ensure_tab_loaded(&self.shared, tab_id, initial_url);
         Ok(())
     }
 
@@ -790,6 +1074,7 @@ impl WebEngine for CefEngine {
         let mut state = self.shared.lock().expect("cef state lock");
         state.pending_creates.remove(&tab_id);
         state.pending_navigations.remove(&tab_id);
+        state.tab_loads.remove(&tab_id);
         state.pending_ops.push(EngineOp::DiscardTab { tab_id });
         Ok(())
     }
@@ -837,6 +1122,7 @@ impl WebEngine for CefEngine {
             state.pending_creates.clear();
             state.pending_navigations.clear();
             state.favicon_generations.clear();
+            state.tab_loads.clear();
             state.browsers.values().cloned().collect()
         };
         for browser in browsers {
@@ -1049,6 +1335,7 @@ mod tests {
             pending_creates: HashSet::new(),
             pending_navigations: HashMap::new(),
             favicon_generations: HashMap::new(),
+            tab_loads: HashMap::new(),
             intercepted_shortcuts: shortcuts.iter().map(|s| (*s).to_string()).collect(),
             active_tab: None,
             viewport: ViewportRect::default(),
@@ -1179,5 +1466,140 @@ mod tests {
         }
         assert!(!record_downloaded_favicon(&shared, tab, 2, vec![4, 5]));
         assert!(shared.lock().unwrap().events.is_empty());
+    }
+
+    #[test]
+    fn queues_initial_loading_state_on_new_tab_and_drops_stale_loading_callbacks_after_discard() {
+        let shared = test_shared_state(&[]);
+        let tab = TabId(11);
+
+        // First creation immediately signals `is_loading: true` so the tab spinner starts on frame 1.
+        assert!(queue_ensure_tab_loaded(&shared, tab, "https://example.com"));
+        assert_eq!(
+            std::mem::take(&mut shared.lock().unwrap().events),
+            vec![EngineEvent::LoadingStateChanged {
+                tab_id: tab,
+                is_loading: true,
+                can_go_back: false,
+                can_go_forward: false,
+            }]
+        );
+
+        // Repeated ensure_tab_loaded while already pending/live must not re-emit spurious `is_loading: true`.
+        assert!(!queue_ensure_tab_loaded(&shared, tab, "https://example.com"));
+        assert!(shared.lock().unwrap().events.is_empty());
+
+        // Live load completion is recorded normally.
+        assert!(record_loading_state_change(&shared, tab, false, true, false));
+        assert_eq!(
+            std::mem::take(&mut shared.lock().unwrap().events),
+            vec![EngineEvent::LoadingStateChanged {
+                tab_id: tab,
+                is_loading: false,
+                can_go_back: true,
+                can_go_forward: false,
+            }]
+        );
+
+        // After discard removes tab from pending_creates/browsers, late CEF callbacks must be dropped.
+        {
+            let mut st = shared.lock().unwrap();
+            st.pending_creates.remove(&tab);
+        }
+        assert!(!record_loading_state_change(&shared, tab, true, false, false));
+        assert!(shared.lock().unwrap().events.is_empty());
+    }
+
+    #[test]
+    fn ignores_subframe_loading_bursts_while_tracking_main_frame_and_history_flags() {
+        let shared = test_shared_state(&[]);
+        let tab = TabId(12);
+
+        // 1. Initial main-frame load starts immediately on tab creation.
+        assert!(queue_ensure_tab_loaded(&shared, tab, "https://www.twitch.tv"));
+        assert_eq!(
+            std::mem::take(&mut shared.lock().unwrap().events),
+            vec![EngineEvent::LoadingStateChanged {
+                tab_id: tab,
+                is_loading: true,
+                can_go_back: false,
+                can_go_forward: false,
+            }]
+        );
+
+        // Browser-wide OnLoadingStateChange(true), main-frame OnBeforeBrowse, and OnLoadStart
+        // keep `is_loading: true` without emitting duplicate events.
+        assert!(!record_loading_state_change(&shared, tab, true, false, false));
+        assert!(!record_frame_before_browse(&shared, tab, true, Some((false, false))));
+        assert!(!record_frame_load_start(&shared, tab, true, Some((false, false))));
+        assert!(shared.lock().unwrap().events.is_empty());
+
+        // Main frame finishes (`OnLoadEnd`) while a slow initial subframe is still open ->
+        // tab spinner stops immediately without waiting for subframes.
+        assert!(record_frame_load_end(&shared, tab, true, Some((false, false))));
+        assert_eq!(
+            std::mem::take(&mut shared.lock().unwrap().events),
+            vec![EngineEvent::LoadingStateChanged {
+                tab_id: tab,
+                is_loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+            }]
+        );
+
+        // 2. Post-hydration SPA mounts a dynamic `<iframe>` (like Twitch auth/telemetry iframes):
+        // CEF fires `OnLoadingStateChange(true)`, subframe `OnBeforeBrowse` (`is_main = false`),
+        // subframe `OnLoadStart`, subframe `OnLoadEnd`, and `OnLoadingStateChange(false)`.
+        // None of these may re-enable `is_loading: true`!
+        assert!(!record_loading_state_change(&shared, tab, true, false, false));
+        assert!(!record_frame_before_browse(&shared, tab, false, Some((false, false))));
+        assert!(!record_frame_load_start(&shared, tab, false, Some((false, false))));
+        assert!(!record_frame_load_end(&shared, tab, false, Some((false, false))));
+        assert!(!record_loading_state_change(&shared, tab, false, false, false));
+        assert!(shared.lock().unwrap().events.is_empty());
+
+        // If an iframe or SPA `history.pushState` updates `can_go_back = true` while a subframe
+        // is loading, history capability still updates with `is_loading: false`.
+        assert!(record_loading_state_change(&shared, tab, true, true, false));
+        assert_eq!(
+            std::mem::take(&mut shared.lock().unwrap().events),
+            vec![EngineEvent::LoadingStateChanged {
+                tab_id: tab,
+                is_loading: false,
+                can_go_back: true,
+                can_go_forward: false,
+            }]
+        );
+        assert!(!record_loading_state_change(&shared, tab, false, true, false));
+
+        // 3. User clicks a real top-level link (`OnBeforeBrowse` with `is_main = true`) ->
+        // spinner turns on immediately before commit.
+        assert!(record_frame_before_browse(&shared, tab, true, Some((true, false))));
+        assert_eq!(
+            std::mem::take(&mut shared.lock().unwrap().events),
+            vec![EngineEvent::LoadingStateChanged {
+                tab_id: tab,
+                is_loading: true,
+                can_go_back: true,
+                can_go_forward: false,
+            }]
+        );
+
+        // Overlapping navigation: if previous document fires `OnLoadEnd` before the new pending
+        // main-frame navigation commits, spinner must stay `true` without a 1-frame drop.
+        assert!(!record_frame_load_end(&shared, tab, true, Some((true, false))));
+        assert!(shared.lock().unwrap().events.is_empty());
+
+        // Pre-commit abort/failure (`OnLoadError` on main frame) clears pending state cleanly.
+        assert!(record_frame_load_error(&shared, tab, true, Some((true, false))));
+        assert_eq!(
+            std::mem::take(&mut shared.lock().unwrap().events),
+            vec![EngineEvent::LoadingStateChanged {
+                tab_id: tab,
+                is_loading: false,
+                can_go_back: true,
+                can_go_forward: false,
+            }]
+        );
     }
 }

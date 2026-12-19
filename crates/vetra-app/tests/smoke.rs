@@ -1105,6 +1105,8 @@ fn downloads_and_renders_raster_and_svg_favicons_with_404_fallback_in_cef() {
     let port = listener.local_addr().expect("local_addr").port();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_server = stop.clone();
+    let late_iframe_served = Arc::new(AtomicBool::new(false));
+    let late_iframe_served_for_server = late_iframe_served.clone();
 
     let server_thread = std::thread::spawn(move || {
         while !stop_for_server.load(Ordering::Relaxed) {
@@ -1128,11 +1130,27 @@ fn downloads_and_renders_raster_and_svg_favicons_with_404_fallback_in_cef() {
                             br#"<!doctype html><html><head><title>Raster Favicon Page</title><link rel="icon" href="/broken-404.png"><link rel="icon" type="image/x-icon" href="/good.ico"></head><body>ok</body></html>"#.to_vec(),
                         ),
                         "/good.ico" => ("200 OK", "image/x-icon", REAL_ICO_BYTES.to_vec()),
-                        "/svg" => (
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            br#"<!doctype html><html><head><title>SVG Favicon Page</title><link rel="icon" type="image/svg+xml" href="/icon.svg"></head><body>svg</body></html>"#.to_vec(),
-                        ),
+                        "/svg" => {
+                            // Hold response briefly so GPUI renders multiple live frames of the
+                            // animated tab loading spinner before transitioning to the SVG favicon,
+                            // then mount a post-onload dynamic `<iframe>` (like Twitch SPA) to verify
+                            // subframe navigations do not flash the tab loading spinner again.
+                            std::thread::sleep(Duration::from_millis(240));
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                br#"<!doctype html><html><head><title>SVG Favicon Page</title><link rel="icon" type="image/svg+xml" href="/icon.svg"></head><body>svg<script>window.addEventListener("load",()=>{setTimeout(()=>{const f=document.createElement("iframe");f.src="/late-iframe";document.body.appendChild(f);},120);});</script></body></html>"#.to_vec(),
+                            )
+                        }
+                        "/late-iframe" => {
+                            std::thread::sleep(Duration::from_millis(140));
+                            late_iframe_served_for_server.store(true, Ordering::Release);
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                b"<!doctype html><html><body>subframe</body></html>".to_vec(),
+                            )
+                        }
                         "/icon.svg" => ("200 OK", "image/svg+xml", SAMPLE_SVG.to_vec()),
                         _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
                     };
@@ -1239,6 +1257,7 @@ vetra.log("smoke-favicon-svg-opened");
         let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
         if log.contains("smoke-favicon-svg-opened")
             && log.matches("Updated tab favicon").count() >= 2
+            && late_iframe_served.load(Ordering::Acquire)
         {
             std::thread::sleep(Duration::from_millis(250));
             second_favicon_loaded = true;
@@ -1264,11 +1283,25 @@ vetra.log("smoke-favicon-svg-opened");
 
     assert!(
         first_favicon_loaded,
-        "expected CEF to fall back past 404 icon and load /good.png favicon\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "expected CEF to fall back past 404 icon and load /good.ico favicon\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         second_favicon_loaded,
         "expected CEF to rasterize and deliver /icon.svg favicon on second tab\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        late_iframe_served.load(Ordering::Acquire),
+        "expected post-onload dynamic iframe to be fetched by CEF\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_eq!(
+        stdout.matches("Tab TabId(3) loading=true").count(),
+        1,
+        "expected TabId(3) spinner to start once for main frame and NOT re-trigger on post-onload iframe\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_eq!(
+        stdout.matches("Tab TabId(3) loading=false").count(),
+        1,
+        "expected TabId(3) spinner to finish once for main frame without iframe flicker\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         !stdout.contains("RefCell")

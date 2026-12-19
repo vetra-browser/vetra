@@ -4,11 +4,11 @@ mod style_bridge;
 pub mod widgets;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, FocusHandle, Image as GpuiImage, ImageFormat, IntoElement,
-    KeyDownEvent, MouseMoveEvent, Pixels, Render, RenderImage, ShapedLine, SharedString, TextAlign,
-    TextRun, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowId, WindowKind, WindowOptions, bounds, canvas, div, fill, img, point, prelude::*, px,
-    relative, rgba, size,
+    Animation, AnimationExt, App, Bounds, ClipboardItem, Context, FocusHandle, Image as GpuiImage,
+    ImageFormat, IntoElement, KeyDownEvent, MouseMoveEvent, Pixels, Render, RenderImage,
+    ShapedLine, SharedString, TextAlign, TextRun, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions,
+    bounds, canvas, div, fill, img, point, prelude::*, px, relative, rgba, size,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use raw_window_handle::HasWindowHandle;
@@ -45,6 +45,7 @@ const TOP_EDGE_KEEP_SLOP_Y: f32 = 6.0;
 const DEFAULT_EXPANDED_CHROME_BOTTOM_Y: f32 = 80.0;
 const TAB_CONTROL_INNER_HEIGHT_PX: f32 = 18.0;
 const TAB_FAVICON_SIZE_PX: f32 = 16.0;
+const TAB_SPINNER_PERIOD_MS: u64 = 800;
 const NAV_CONTROL_INNER_HEIGHT_PX: f32 = 22.0;
 const DEFAULT_CHROME_FONT_SIZE_PX: f32 = 16.0;
 
@@ -86,6 +87,43 @@ fn decode_favicon_render_image(png_bytes: &[u8], cx: &App) -> Option<Arc<RenderI
     let image = GpuiImage::from_bytes(ImageFormat::Png, png_bytes.to_vec());
     let render_image = image.to_image_data(cx.svg_renderer()).ok()?;
     (render_image.frame_count() > 0).then_some(render_image)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabLeadingVisual {
+    Internal(IconGlyph),
+    LoadingSpinner,
+    SiteFavicon,
+    FallbackGlobe,
+}
+
+fn resolve_tab_leading_visual(tab: &vetra_core::Tab, has_decoded_favicon: bool) -> TabLeadingVisual {
+    match tab.internal_page() {
+        Some(InternalPage::Settings) => TabLeadingVisual::Internal(IconGlyph::Settings),
+        Some(InternalPage::About) => TabLeadingVisual::Internal(IconGlyph::Info),
+        None => {
+            if tab.lifecycle != TabLifecycle::Discarded && tab.is_loading {
+                TabLeadingVisual::LoadingSpinner
+            } else if has_decoded_favicon {
+                TabLeadingVisual::SiteFavicon
+            } else {
+                TabLeadingVisual::FallbackGlobe
+            }
+        }
+    }
+}
+
+fn tab_css_classes(tab: &vetra_core::Tab, is_active: bool) -> Vec<&'static str> {
+    let mut classes = vec!["tab"];
+    if is_active {
+        classes.push("active");
+    }
+    if tab.lifecycle == TabLifecycle::Discarded {
+        classes.push("discarded");
+    } else if !tab.is_internal() && tab.is_loading {
+        classes.push("loading");
+    }
+    classes
 }
 
 fn address_text_vertical_positions(
@@ -681,10 +719,18 @@ impl VetraWindow {
                 } => {
                     if let Some(tab) = self.state.tab_mut(tab_id)
                         && !tab.is_internal()
+                        && tab.lifecycle != TabLifecycle::Discarded
+                        && (tab.is_loading != is_loading
+                            || tab.can_go_back != can_go_back
+                            || tab.can_go_forward != can_go_forward)
                     {
+                        let loading_changed = tab.is_loading != is_loading;
                         tab.is_loading = is_loading;
                         tab.can_go_back = can_go_back;
                         tab.can_go_forward = can_go_forward;
+                        if loading_changed {
+                            info!("Tab {tab_id:?} loading={is_loading}");
+                        }
                         needs_redraw = true;
                     }
                 }
@@ -1426,13 +1472,7 @@ impl VetraWindow {
         for tab in &self.state.tabs {
             let is_active = self.state.active_tab == Some(tab.id);
             let is_discarded = tab.lifecycle == TabLifecycle::Discarded;
-            let mut classes = vec!["tab"];
-            if is_active {
-                classes.push("active");
-            }
-            if is_discarded {
-                classes.push("discarded");
-            }
+            let classes = tab_css_classes(tab, is_active);
 
             let tab_style = resolve_interactive_style(&self.stylesheet, None, &classes);
             let hover_decl = tab_style.hover;
@@ -1516,12 +1556,19 @@ impl VetraWindow {
             .items_center()
             .justify_center();
 
-        match tab.internal_page() {
-            Some(InternalPage::Settings) => {
-                slot.child(VectorIcon::new(IconGlyph::Settings).size(14.0))
-            }
-            Some(InternalPage::About) => slot.child(VectorIcon::new(IconGlyph::Info).size(14.0)),
-            None => {
+        match resolve_tab_leading_visual(tab, self.tab_favicons.contains_key(&tab.id)) {
+            TabLeadingVisual::Internal(glyph) => slot.child(VectorIcon::new(glyph).size(14.0)),
+            TabLeadingVisual::LoadingSpinner => slot.child(
+                VectorIcon::new(IconGlyph::LoaderCircle)
+                    .size(14.0)
+                    .with_animation(
+                        ("tab-loading-spinner", tab.id.0),
+                        Animation::new(Duration::from_millis(TAB_SPINNER_PERIOD_MS))
+                            .repeat_synced(),
+                        |icon, delta| icon.rotate(delta * std::f32::consts::TAU),
+                    ),
+            ),
+            TabLeadingVisual::SiteFavicon => {
                 if let Some(render_img) = self.tab_favicons.get(&tab.id).cloned() {
                     let mut favicon_el = img(render_img)
                         .w(px(TAB_FAVICON_SIZE_PX))
@@ -1534,6 +1581,9 @@ impl VetraWindow {
                 } else {
                     slot.child(VectorIcon::new(IconGlyph::Globe).size(14.0))
                 }
+            }
+            TabLeadingVisual::FallbackGlobe => {
+                slot.child(VectorIcon::new(IconGlyph::Globe).size(14.0))
             }
         }
     }
@@ -2110,14 +2160,18 @@ fn truncate_title(s: &str, max_chars: usize) -> String {
 mod tests {
     use super::{
         DEFAULT_CHROME_FONT_SIZE_PX, NAV_CONTROL_INNER_HEIGHT_PX, TAB_CONTROL_INNER_HEIGHT_PX,
-        TopEdgePointerSample, address_text_vertical_positions, apply_initial_auto_hide,
-        collect_intercepted_shortcuts, format_window_title, nav_label_line_height_ratio,
-        next_top_edge_state, prepare_settings_file_for_reveal, resolve_new_tab_btn_style,
-        resolve_profile_dir_path,
+        TabLeadingVisual, TopEdgePointerSample, address_text_vertical_positions,
+        apply_initial_auto_hide, collect_intercepted_shortcuts, format_window_title,
+        nav_label_line_height_ratio, next_top_edge_state, prepare_settings_file_for_reveal,
+        resolve_new_tab_btn_style, resolve_profile_dir_path, resolve_tab_leading_visual,
+        tab_css_classes,
     };
-    use crate::widgets::optical_baseline_delta;
+    use crate::widgets::{IconGlyph, optical_baseline_delta};
     use gpui::px;
-    use vetra_core::{AppSettings, BrowserState, DiscardPolicy, ScriptEngine, parse_stylesheet};
+    use vetra_core::{
+        AppSettings, BrowserState, DiscardPolicy, ScriptEngine, Tab, TabId, TabLifecycle,
+        parse_stylesheet,
+    };
 
     #[test]
     fn initial_auto_hide_setting_hides_tab_bar_on_startup() {
@@ -2494,5 +2548,63 @@ mod tests {
             legacy_tab_pad.top + legacy_tab_pad.bottom
         );
         assert_eq!(legacy_btn.border_radius, Some(7.0));
+    }
+
+    #[test]
+    fn tab_leading_visual_and_classes_reflect_loading_favicon_discard_and_internal_states() {
+        let mut web_tab = Tab::new(TabId(1), "https://example.com");
+        web_tab.lifecycle = TabLifecycle::Active;
+        web_tab.is_loading = true;
+
+        // Live loading web tab shows spinner (even if same-origin favicon is already cached)
+        // and exposes `.tab.active.loading` to theme.css.
+        assert_eq!(
+            resolve_tab_leading_visual(&web_tab, false),
+            TabLeadingVisual::LoadingSpinner
+        );
+        assert_eq!(
+            resolve_tab_leading_visual(&web_tab, true),
+            TabLeadingVisual::LoadingSpinner
+        );
+        assert_eq!(
+            tab_css_classes(&web_tab, true),
+            vec!["tab", "active", "loading"]
+        );
+        assert_eq!(tab_css_classes(&web_tab, false), vec!["tab", "loading"]);
+
+        // Once loading finishes, cached site favicon or fallback globe takes over.
+        web_tab.is_loading = false;
+        assert_eq!(
+            resolve_tab_leading_visual(&web_tab, true),
+            TabLeadingVisual::SiteFavicon
+        );
+        assert_eq!(
+            resolve_tab_leading_visual(&web_tab, false),
+            TabLeadingVisual::FallbackGlobe
+        );
+        assert_eq!(tab_css_classes(&web_tab, true), vec!["tab", "active"]);
+
+        // Discarded tabs never show a spinner or `.loading`, even if `is_loading` was stale.
+        web_tab.lifecycle = TabLifecycle::Discarded;
+        web_tab.is_loading = true;
+        assert_eq!(
+            resolve_tab_leading_visual(&web_tab, true),
+            TabLeadingVisual::SiteFavicon
+        );
+        assert_eq!(
+            resolve_tab_leading_visual(&web_tab, false),
+            TabLeadingVisual::FallbackGlobe
+        );
+        assert_eq!(tab_css_classes(&web_tab, false), vec!["tab", "discarded"]);
+
+        // Internal vetra:// pages always display their dedicated page icon without `.loading`.
+        let mut settings_tab = Tab::new(TabId(2), "vetra://settings");
+        settings_tab.lifecycle = TabLifecycle::Active;
+        settings_tab.is_loading = true;
+        assert_eq!(
+            resolve_tab_leading_visual(&settings_tab, false),
+            TabLeadingVisual::Internal(IconGlyph::Settings)
+        );
+        assert_eq!(tab_css_classes(&settings_tab, true), vec!["tab", "active"]);
     }
 }
