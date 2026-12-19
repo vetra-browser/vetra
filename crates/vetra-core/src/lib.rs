@@ -16,7 +16,7 @@ pub use script::{
     BrowserCommand, BrowserEvent, ScriptEngine, ScriptError, format_shortcut, map_key_to_us_qwerty,
     normalize_shortcut,
 };
-pub use session::{SavedSession, SavedTab};
+pub use session::{SavedSession, SavedTab, SavedWindowPlacement};
 pub use settings::AppSettings;
 pub use style::{
     Color, ColorStop, DisplayMode, Edges, FlexDirection, Length, LinearGradient, Selector,

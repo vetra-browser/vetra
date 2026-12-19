@@ -689,6 +689,7 @@ mod tests {
 
         let saved = SavedSession {
             active_index: 1,
+            window: None,
             tabs: vec![
                 SavedTab {
                     url: "https://rust-lang.org".to_string(),

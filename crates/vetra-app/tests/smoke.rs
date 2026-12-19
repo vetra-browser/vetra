@@ -2685,3 +2685,251 @@ fn supports_proprietary_media_codecs_for_twitch_playback_in_cef() {
         "unexpected RefCell/panic/FATAL during CEF codec smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn persists_and_restores_window_position_size_and_maximized_state_on_close() {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+        HWND_BOTTOM, PostMessageW, SW_HIDE, SW_SHOWMAXIMIZED, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+        SWP_NOACTIVATE, SetWindowLongPtrW, SetWindowPos, WINDOWPLACEMENT, WM_CLOSE, WS_MAXIMIZE,
+    };
+
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let work_dir = unique_work_dir("window-placement");
+    let profile_dir = work_dir.join("profile");
+
+    let grace_close_or_kill = |child: &mut std::process::Child, hwnd: HWND| -> bool {
+        let pid = child.id();
+        if !hwnd.is_null() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut clean = false;
+        while Instant::now() < deadline {
+            if child.try_wait().expect("poll exit").is_some() {
+                clean = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        if !clean {
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        clean
+    };
+
+    let wait_for_opened_hwnd = |child: &mut std::process::Child, stdout_path: &PathBuf| -> HWND {
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline {
+            assert!(
+                child.try_wait().expect("poll child").is_none(),
+                "vetra exited early while waiting for GPUI window"
+            );
+            let log = std::fs::read_to_string(stdout_path).unwrap_or_default();
+            if log.contains("GPUI window opened") {
+                let candidate = find_live_gpui_window_hwnd(pid);
+                if !candidate.is_null() {
+                    return candidate;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        panic!("timed out waiting for GPUI window to open");
+    };
+
+    let read_normal_client_rect = |hwnd: HWND| -> ((i32, i32, i32, i32), u32) {
+        unsafe {
+            let mut win_rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let mut client_rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let _ = GetWindowRect(hwnd, &mut win_rc);
+            let _ = GetClientRect(hwnd, &mut client_rc);
+            let border_w =
+                ((win_rc.right - win_rc.left) - (client_rc.right - client_rc.left)).max(0);
+            let border_h =
+                ((win_rc.bottom - win_rc.top) - (client_rc.bottom - client_rc.top)).max(0);
+            let left_off = border_w / 2;
+            let top_off = border_h / 2;
+            let right_off = border_w - left_off;
+            let bottom_off = border_h - top_off;
+
+            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            let _ = GetWindowPlacement(hwnd, &mut wp);
+            let nr = wp.rcNormalPosition;
+            (
+                (
+                    nr.left + left_off,
+                    nr.top + top_off,
+                    nr.right - right_off,
+                    nr.bottom - bottom_off,
+                ),
+                wp.showCmd,
+            )
+        }
+    };
+
+    // --- Launch 1: move & resize window, then close via WM_CLOSE ---
+    let stdout1_path = work_dir.join("stdout1.log");
+    let stderr1_path = work_dir.join("stderr1.log");
+    let mut child1 = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "stub")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .env("VETRA_TEST_PERSIST_WINDOW", "1")
+        .stdout(Stdio::from(File::create(&stdout1_path).expect("stdout1")))
+        .stderr(Stdio::from(File::create(&stderr1_path).expect("stderr1")))
+        .spawn()
+        .expect("spawn launch 1");
+    let hwnd1 = wait_for_opened_hwnd(&mut child1, &stdout1_path);
+    std::thread::sleep(Duration::from_millis(120));
+
+    // Move & resize to a distinct outer rect while keeping window hidden (`SWP_HIDEWINDOW | SWP_NOACTIVATE`).
+    let target_outer_x = 180;
+    let target_outer_y = 140;
+    let target_outer_w = 1040;
+    let target_outer_h = 700;
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd1,
+            HWND_BOTTOM,
+            target_outer_x,
+            target_outer_y,
+            target_outer_w,
+            target_outer_h,
+            SWP_NOACTIVATE | SWP_HIDEWINDOW,
+        );
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    let (expected_client_1, _) = read_normal_client_rect(hwnd1);
+    let expected_w_1 = expected_client_1.2 - expected_client_1.0;
+    let expected_h_1 = expected_client_1.3 - expected_client_1.1;
+
+    let clean1 = grace_close_or_kill(&mut child1, hwnd1);
+    let session1_raw = std::fs::read_to_string(profile_dir.join("session.cfg")).unwrap_or_default();
+
+    // --- Launch 2: verify restored bounds match Launch 1, then maximize and close ---
+    let stdout2_path = work_dir.join("stdout2.log");
+    let stderr2_path = work_dir.join("stderr2.log");
+    let mut child2 = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "stub")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .env("VETRA_TEST_PERSIST_WINDOW", "1")
+        .stdout(Stdio::from(File::create(&stdout2_path).expect("stdout2")))
+        .stderr(Stdio::from(File::create(&stderr2_path).expect("stderr2")))
+        .spawn()
+        .expect("spawn launch 2");
+    let hwnd2 = wait_for_opened_hwnd(&mut child2, &stdout2_path);
+    std::thread::sleep(Duration::from_millis(120));
+
+    let (restored_client_2, _) = read_normal_client_rect(hwnd2);
+    let restored_w_2 = restored_client_2.2 - restored_client_2.0;
+    let restored_h_2 = restored_client_2.3 - restored_client_2.1;
+
+    // Mark window maximized while staying hidden, then close immediately.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd2, GWL_STYLE);
+        let _ = SetWindowLongPtrW(hwnd2, GWL_STYLE, style | (WS_MAXIMIZE as isize));
+        let _ = SetWindowPos(
+            hwnd2,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE
+                | SWP_FRAMECHANGED
+                | SWP_HIDEWINDOW
+                | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
+        );
+    }
+    let clean2 = grace_close_or_kill(&mut child2, hwnd2);
+    let session2_raw = std::fs::read_to_string(profile_dir.join("session.cfg")).unwrap_or_default();
+
+    // --- Launch 3: disable `restore_previous_tabs = false` and verify window bounds + maximized state STILL restore ---
+    std::fs::write(
+        profile_dir.join("settings.cfg"),
+        "language = en\nanimations = true\nauto_hide_tabs = false\nrestore_previous_tabs = false\n",
+    )
+    .expect("write restore_previous_tabs = false");
+
+    let stdout3_path = work_dir.join("stdout3.log");
+    let stderr3_path = work_dir.join("stderr3.log");
+    let mut child3 = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "stub")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .env("VETRA_TEST_PERSIST_WINDOW", "1")
+        .stdout(Stdio::from(File::create(&stdout3_path).expect("stdout3")))
+        .stderr(Stdio::from(File::create(&stderr3_path).expect("stderr3")))
+        .spawn()
+        .expect("spawn launch 3");
+    let hwnd3 = wait_for_opened_hwnd(&mut child3, &stdout3_path);
+    std::thread::sleep(Duration::from_millis(120));
+
+    let (restored_client_3, show_cmd_3) = read_normal_client_rect(hwnd3);
+    let restored_w_3 = restored_client_3.2 - restored_client_3.0;
+    let restored_h_3 = restored_client_3.3 - restored_client_3.1;
+    let style_3 = unsafe { GetWindowLongPtrW(hwnd3, GWL_STYLE) };
+    let is_maximized_3 =
+        (style_3 & (WS_MAXIMIZE as isize)) != 0 || show_cmd_3 == SW_SHOWMAXIMIZED as u32;
+    let _ = SW_HIDE;
+    let clean3 = grace_close_or_kill(&mut child3, hwnd3);
+
+    let stdout1 = std::fs::read_to_string(&stdout1_path).unwrap_or_default();
+    let stderr1 = std::fs::read_to_string(&stderr1_path).unwrap_or_default();
+    let stdout2 = std::fs::read_to_string(&stdout2_path).unwrap_or_default();
+    let stderr2 = std::fs::read_to_string(&stderr2_path).unwrap_or_default();
+    let stdout3 = std::fs::read_to_string(&stdout3_path).unwrap_or_default();
+    let stderr3 = std::fs::read_to_string(&stderr3_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    assert!(
+        clean1 && clean2 && clean3,
+        "expected clean close across all 3 launches ({clean1}, {clean2}, {clean3})\nSTDOUT1:\n{stdout1}\nSTDERR1:\n{stderr1}\nSTDOUT2:\n{stdout2}\nSTDERR2:\n{stderr2}\nSTDOUT3:\n{stdout3}\nSTDERR3:\n{stderr3}"
+    );
+    assert!(
+        session1_raw.contains("window_width =")
+            && session1_raw.contains("window_maximized = false"),
+        "expected session.cfg after launch 1 close to contain saved window geometry, got:\n{session1_raw}"
+    );
+    assert!(
+        (restored_client_2.0 - expected_client_1.0).abs() <= 2
+            && (restored_client_2.1 - expected_client_1.1).abs() <= 2
+            && (restored_w_2 - expected_w_1).abs() <= 2
+            && (restored_h_2 - expected_h_1).abs() <= 2,
+        "expected launch 2 to restore saved client rect {expected_client_1:?} ({expected_w_1}x{expected_h_1}), got {restored_client_2:?} ({restored_w_2}x{restored_h_2})\nSESSION1:\n{session1_raw}"
+    );
+    assert!(
+        session2_raw.contains("window_maximized = true"),
+        "expected session.cfg after launch 2 close to record window_maximized = true, got:\n{session2_raw}"
+    );
+    assert!(
+        is_maximized_3
+            && (restored_w_3 - expected_w_1).abs() <= 2
+            && (restored_h_3 - expected_h_1).abs() <= 2,
+        "expected launch 3 (with restore_previous_tabs=false) to still restore maximized state ({is_maximized_3}) and pre-maximize size ({restored_w_3}x{restored_h_3} vs {expected_w_1}x{expected_h_1})\nSESSION2:\n{session2_raw}"
+    );
+}

@@ -9,14 +9,67 @@ pub struct SavedTab {
     pub pinned: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindowPlacement {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+    pub display_uuid: Option<String>,
+}
+
+impl Eq for SavedWindowPlacement {}
+
+impl SavedWindowPlacement {
+    pub fn new(
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        maximized: bool,
+        display_uuid: Option<String>,
+    ) -> Option<Self> {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+        {
+            return None;
+        }
+        let norm = |v: f32| if v == 0.0 { 0.0 } else { v };
+        let display_uuid = display_uuid
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Some(Self {
+            x: norm(x),
+            y: norm(y),
+            width: norm(width),
+            height: norm(height),
+            maximized,
+            display_uuid,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSession {
     pub tabs: Vec<SavedTab>,
     pub active_index: usize,
+    pub window: Option<SavedWindowPlacement>,
 }
 
 impl SavedSession {
     pub fn from_browser_state(state: &BrowserState) -> Self {
+        Self::from_browser_state_and_window(state, None)
+    }
+
+    pub fn from_browser_state_and_window(
+        state: &BrowserState,
+        window: Option<SavedWindowPlacement>,
+    ) -> Self {
         let tabs: Vec<SavedTab> = state
             .tabs
             .iter()
@@ -31,17 +84,26 @@ impl SavedSession {
             .and_then(|active_id| state.tabs.iter().position(|t| t.id == active_id))
             .unwrap_or(0)
             .min(tabs.len().saturating_sub(1));
-        Self { tabs, active_index }
+        Self {
+            tabs,
+            active_index,
+            window,
+        }
     }
 
     pub fn load_from_file(path: &Path) -> Option<Self> {
         let content = std::fs::read_to_string(path).ok()?;
         let parsed = Self::parse(&content);
-        if parsed.tabs.is_empty() {
+        if parsed.tabs.is_empty() && parsed.window.is_none() {
             None
         } else {
             Some(parsed)
         }
+    }
+
+    pub fn load_window_from_file(path: &Path) -> Option<SavedWindowPlacement> {
+        let content = std::fs::read_to_string(path).ok()?;
+        Self::parse(&content).window
     }
 
     pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
@@ -68,6 +130,12 @@ impl SavedSession {
     pub fn parse(content: &str) -> Self {
         let mut tabs = Vec::new();
         let mut active_index = 0usize;
+        let mut window_x: Option<f32> = None;
+        let mut window_y: Option<f32> = None;
+        let mut window_width: Option<f32> = None;
+        let mut window_height: Option<f32> = None;
+        let mut window_maximized = false;
+        let mut window_display: Option<String> = None;
 
         for raw_line in content.lines() {
             let trimmed_start = raw_line.trim_start();
@@ -81,6 +149,26 @@ impl SavedSession {
             if key == "active_index" {
                 if let Ok(parsed) = raw_val.trim().parse::<usize>() {
                     active_index = parsed;
+                }
+            } else if key == "window_x" {
+                window_x = raw_val.trim().parse::<f32>().ok();
+            } else if key == "window_y" {
+                window_y = raw_val.trim().parse::<f32>().ok();
+            } else if key == "window_width" {
+                window_width = raw_val.trim().parse::<f32>().ok();
+            } else if key == "window_height" {
+                window_height = raw_val.trim().parse::<f32>().ok();
+            } else if key == "window_maximized" {
+                let val = raw_val.trim();
+                if val == "1" || val.eq_ignore_ascii_case("true") {
+                    window_maximized = true;
+                } else if val == "0" || val.eq_ignore_ascii_case("false") {
+                    window_maximized = false;
+                }
+            } else if key == "window_display" {
+                let unescaped = unescape_field(raw_val.trim());
+                if !unescaped.trim().is_empty() {
+                    window_display = Some(unescaped);
                 }
             } else if key == "tab" {
                 let rest = raw_val.strip_prefix(' ').unwrap_or(raw_val);
@@ -100,13 +188,38 @@ impl SavedSession {
             }
         }
 
+        let window = match (window_x, window_y, window_width, window_height) {
+            (Some(x), Some(y), Some(w), Some(h)) => {
+                SavedWindowPlacement::new(x, y, w, h, window_maximized, window_display)
+            }
+            _ => None,
+        };
+
         active_index = active_index.min(tabs.len().saturating_sub(1));
-        Self { tabs, active_index }
+        Self {
+            tabs,
+            active_index,
+            window,
+        }
     }
 
     pub fn serialize(&self) -> String {
         let clamped_active = self.active_index.min(self.tabs.len().saturating_sub(1));
         let mut out = format!("active_index = {clamped_active}\n");
+        if let Some(ref win) = self.window {
+            out.push_str(&format!(
+                "window_x = {}\nwindow_y = {}\nwindow_width = {}\nwindow_height = {}\nwindow_maximized = {}\n",
+                win.x, win.y, win.width, win.height, win.maximized
+            ));
+            if let Some(ref display_uuid) = win.display_uuid
+                && !display_uuid.is_empty()
+            {
+                out.push_str(&format!(
+                    "window_display = {}\n",
+                    escape_field(display_uuid)
+                ));
+            }
+        }
         for tab in &self.tabs {
             let pinned = u8::from(tab.pinned);
             let url = escape_field(&tab.url);
@@ -228,5 +341,63 @@ mod tests {
         assert!(!dir.join("session.cfg.tmp").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round_trips_window_placement_fractional_dpi_and_window_only_sessions() {
+        use super::SavedWindowPlacement;
+
+        let mut state = BrowserState::default();
+        state.open_tab("https://example.com", true);
+        let win = SavedWindowPlacement::new(
+            66.666664,
+            133.33333,
+            1440.5,
+            900.25,
+            true,
+            Some("display-uuid-2".to_string()),
+        )
+        .expect("valid window placement");
+
+        let session = SavedSession::from_browser_state_and_window(&state, Some(win.clone()));
+        let serialized = session.serialize();
+        let parsed = SavedSession::parse(&serialized);
+        assert_eq!(parsed, session);
+        assert_eq!(parsed.window, Some(win.clone()));
+
+        // Window-only session (no tabs) must still round-trip `load_window_from_file`
+        let window_only = SavedSession {
+            tabs: Vec::new(),
+            active_index: 0,
+            window: Some(
+                SavedWindowPlacement::new(-1600.0, 40.0, 1200.0, 780.0, false, None)
+                    .expect("valid negative-x placement"),
+            ),
+        };
+        let unique = format!(
+            "vetra-session-win-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let path = dir.join("session.cfg");
+        window_only
+            .save_to_file(&path)
+            .expect("save window-only session");
+        assert_eq!(
+            SavedSession::load_window_from_file(&path),
+            window_only.window
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Corrupt or incomplete window fields must safely resolve to `window: None`
+        let corrupt = SavedSession::parse(
+            "active_index = 0\nwindow_x = 100\nwindow_y = 100\nwindow_width = -50\nwindow_height = 600\ntab = 0\thttps://a.test\tA\n",
+        );
+        assert_eq!(corrupt.window, None);
+        assert_eq!(corrupt.tabs.len(), 1);
     }
 }

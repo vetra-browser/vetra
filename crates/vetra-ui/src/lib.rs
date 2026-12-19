@@ -26,8 +26,8 @@ use tracing::{info, warn};
 use vetra_core::model::normalize_url;
 use vetra_core::{
     AppSettings, BrowserCommand, BrowserEvent, BrowserState, DiscardPolicy, InternalPage, Language,
-    SavedSession, ScriptEngine, StyleSheet, TabId, TabLifecycle, TextInputState, format_shortcut,
-    map_key_to_us_qwerty, normalize_shortcut, parse_stylesheet,
+    SavedSession, SavedWindowPlacement, ScriptEngine, StyleSheet, TabId, TabLifecycle,
+    TextInputState, format_shortcut, map_key_to_us_qwerty, normalize_shortcut, parse_stylesheet,
 };
 use vetra_engine::{EngineEvent, PumpWakeSignal, ViewportRect, WebEngine};
 
@@ -548,6 +548,288 @@ fn is_background_test_mode() -> bool {
     )
 }
 
+fn is_persist_window_test_mode() -> bool {
+    matches!(
+        std::env::var("VETRA_TEST_PERSIST_WINDOW").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes")
+    )
+}
+
+fn should_persist_window_bounds() -> bool {
+    !is_background_test_mode() || is_persist_window_test_mode()
+}
+
+const DEFAULT_WINDOW_X: f32 = 120.0;
+const DEFAULT_WINDOW_Y: f32 = 80.0;
+const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
+const DEFAULT_WINDOW_HEIGHT: f32 = 820.0;
+const MIN_SAVED_WINDOW_WIDTH: f32 = 320.0;
+const MIN_SAVED_WINDOW_HEIGHT: f32 = 240.0;
+const TITLEBAR_VISIBLE_FLOOR_PX: f32 = 48.0;
+const DISPLAY_CENTER_MARGIN_PX: f32 = 2.0;
+
+#[derive(Clone)]
+struct DisplayLayoutSnapshot {
+    display_id: gpui::DisplayId,
+    uuid: Option<String>,
+    bounds: Bounds<Pixels>,
+    visible_bounds: Bounds<Pixels>,
+    is_primary: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ResolvedInitialWindow {
+    window_bounds: WindowBounds,
+    display_id: Option<gpui::DisplayId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SampledWindowState {
+    Minimized {
+        restore_to_maximized: bool,
+        restore_bounds: Option<(f32, f32, f32, f32)>,
+    },
+    Fullscreen,
+    Maximized {
+        restore_bounds: (f32, f32, f32, f32),
+    },
+    Windowed {
+        bounds: (f32, f32, f32, f32),
+    },
+}
+
+fn wrap_window_bounds(rect: Bounds<Pixels>, maximized: bool) -> WindowBounds {
+    if maximized {
+        WindowBounds::Maximized(rect)
+    } else {
+        WindowBounds::Windowed(rect)
+    }
+}
+
+fn resolve_initial_window_placement(
+    saved: Option<&SavedWindowPlacement>,
+    displays: &[DisplayLayoutSnapshot],
+    workspace_coords: bool,
+) -> ResolvedInitialWindow {
+    let Some(win) = saved else {
+        return ResolvedInitialWindow {
+            window_bounds: WindowBounds::Windowed(bounds(
+                point(px(DEFAULT_WINDOW_X), px(DEFAULT_WINDOW_Y)),
+                size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+            )),
+            display_id: None,
+        };
+    };
+
+    if displays.is_empty() {
+        let w = win.width.max(MIN_SAVED_WINDOW_WIDTH);
+        let h = win.height.max(MIN_SAVED_WINDOW_HEIGHT);
+        return ResolvedInitialWindow {
+            window_bounds: wrap_window_bounds(
+                bounds(point(px(win.x), px(win.y)), size(px(w), px(h))),
+                win.maximized,
+            ),
+            display_id: None,
+        };
+    }
+
+    let saved_cx = win.x + win.width * 0.5;
+    let saved_cy = win.y + win.height * 0.5;
+    let matched_by_uuid = win
+        .display_uuid
+        .as_deref()
+        .and_then(|uuid| displays.iter().find(|d| d.uuid.as_deref() == Some(uuid)));
+    let matched_by_center = matched_by_uuid.or_else(|| {
+        displays.iter().find(|d| {
+            let left = d.bounds.origin.x.as_f32();
+            let top = d.bounds.origin.y.as_f32();
+            let right = left + d.bounds.size.width.as_f32();
+            let bottom = top + d.bounds.size.height.as_f32();
+            (left..right).contains(&saved_cx) && (top..bottom).contains(&saved_cy)
+        })
+    });
+    let matched_same_display = matched_by_center.is_some();
+    let target = matched_by_center
+        .or_else(|| displays.iter().find(|d| d.is_primary))
+        .unwrap_or(&displays[0]);
+
+    let mon_left = target.bounds.origin.x.as_f32();
+    let mon_top = target.bounds.origin.y.as_f32();
+    let mon_w = target.bounds.size.width.as_f32().max(1.0);
+    let mon_h = target.bounds.size.height.as_f32().max(1.0);
+
+    // On Windows, `GetWindowPlacement` / `SetWindowPlacement` express `rcNormalPosition` in
+    // workspace coordinates (where `bounds.origin` maps to the top-left of `rcWork`), while
+    // usable dimensions come from `visible_bounds.size`.
+    let work_origin = if workspace_coords {
+        target.bounds.origin
+    } else {
+        target.visible_bounds.origin
+    };
+    let work_left = work_origin.x.as_f32();
+    let work_top = work_origin.y.as_f32();
+    let work_w = target.visible_bounds.size.width.as_f32().max(1.0);
+    let work_h = target.visible_bounds.size.height.as_f32().max(1.0);
+
+    let min_w = MIN_SAVED_WINDOW_WIDTH.min(work_w);
+    let min_h = MIN_SAVED_WINDOW_HEIGHT.min(work_h);
+    let w = win.width.clamp(min_w, work_w);
+    let h = win.height.clamp(min_h, work_h);
+
+    let clamp_into_work = |raw_x: f32, raw_y: f32| -> (f32, f32) {
+        let max_x = (work_left + work_w - w).max(work_left);
+        let max_y = (work_top + work_h - h).max(work_top);
+        (raw_x.clamp(work_left, max_x), raw_y.clamp(work_top, max_y))
+    };
+
+    let (x, y) = if !matched_same_display {
+        clamp_into_work(win.x, win.y)
+    } else {
+        let max_titlebar_y = (work_top + work_h - TITLEBAR_VISIBLE_FLOOR_PX).max(work_top);
+        let candidate_x = win.x;
+        let candidate_y = win.y.clamp(work_top, max_titlebar_y);
+        let center_x = candidate_x + w * 0.5;
+        let center_y = candidate_y + h * 0.5;
+        let margin_x = DISPLAY_CENTER_MARGIN_PX.min(mon_w * 0.25);
+        let margin_y = DISPLAY_CENTER_MARGIN_PX.min(mon_h * 0.25);
+        let center_in_monitor = center_x >= mon_left + margin_x
+            && center_x <= mon_left + mon_w - margin_x
+            && center_y >= mon_top + margin_y
+            && center_y <= mon_top + mon_h - margin_y;
+        if center_in_monitor {
+            (candidate_x, candidate_y)
+        } else {
+            clamp_into_work(candidate_x, candidate_y)
+        }
+    };
+
+    ResolvedInitialWindow {
+        window_bounds: wrap_window_bounds(
+            bounds(point(px(x), px(y)), size(px(w), px(h))),
+            win.maximized,
+        ),
+        display_id: Some(target.display_id),
+    }
+}
+
+fn collect_display_snapshots(cx: &App) -> Vec<DisplayLayoutSnapshot> {
+    let primary_id = cx.primary_display().map(|d| d.id());
+    cx.displays()
+        .into_iter()
+        .map(|d| {
+            let id = d.id();
+            DisplayLayoutSnapshot {
+                display_id: id,
+                uuid: d.uuid().ok().map(|u| u.to_string()),
+                bounds: d.bounds(),
+                visible_bounds: d.visible_bounds(),
+                is_primary: primary_id == Some(id),
+            }
+        })
+        .collect()
+}
+
+fn resolve_initial_window_for_app(
+    saved: Option<&SavedWindowPlacement>,
+    cx: &App,
+) -> ResolvedInitialWindow {
+    let snapshots = collect_display_snapshots(cx);
+    resolve_initial_window_placement(saved, &snapshots, cfg!(target_os = "windows"))
+}
+
+fn next_tracked_window_placement(
+    previous: Option<&SavedWindowPlacement>,
+    sampled: SampledWindowState,
+    display_uuid: Option<String>,
+) -> Option<SavedWindowPlacement> {
+    let fallback_uuid = || {
+        display_uuid
+            .clone()
+            .or_else(|| previous.and_then(|p| p.display_uuid.clone()))
+    };
+    match sampled {
+        SampledWindowState::Fullscreen => previous.cloned(),
+        SampledWindowState::Minimized {
+            restore_to_maximized,
+            restore_bounds,
+        } => {
+            if let Some(prev) = previous {
+                let mut kept = prev.clone();
+                kept.maximized = restore_to_maximized;
+                Some(kept)
+            } else if let Some((x, y, w, h)) = restore_bounds {
+                SavedWindowPlacement::new(x, y, w, h, restore_to_maximized, fallback_uuid())
+            } else {
+                None
+            }
+        }
+        SampledWindowState::Maximized {
+            restore_bounds: (x, y, w, h),
+        } => SavedWindowPlacement::new(x, y, w, h, true, fallback_uuid())
+            .or_else(|| previous.cloned()),
+        SampledWindowState::Windowed {
+            bounds: (x, y, w, h),
+        } => {
+            // Ignore Win32 minimized sentinel (-32000) or off-screen background tile coordinates.
+            if x <= -30_000.0 || y <= -30_000.0 {
+                return previous.cloned();
+            }
+            SavedWindowPlacement::new(x, y, w, h, false, fallback_uuid())
+                .or_else(|| previous.cloned())
+        }
+    }
+}
+
+fn sample_window_placement_state(window: &Window, in_app_fullscreen: bool) -> SampledWindowState {
+    if in_app_fullscreen || window.is_fullscreen() {
+        return SampledWindowState::Fullscreen;
+    }
+
+    let wb = window.window_bounds();
+    let b = wb.get_bounds();
+    let rect_tuple = (
+        b.origin.x.as_f32(),
+        b.origin.y.as_f32(),
+        b.size.width.as_f32(),
+        b.size.height.as_f32(),
+    );
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowPlacement, IsIconic, IsWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+        };
+
+        let hwnd_raw = raw_window_hwnd_usize(window);
+        if hwnd_raw != 0 {
+            let hwnd = hwnd_raw as HWND;
+            unsafe {
+                if IsWindow(hwnd) != 0 && IsIconic(hwnd) != 0 {
+                    let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+                    wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                    let restore_to_maximized = GetWindowPlacement(hwnd, &mut wp) != 0
+                        && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0;
+                    let restore_bounds =
+                        (rect_tuple.2 > 0.0 && rect_tuple.3 > 0.0).then_some(rect_tuple);
+                    return SampledWindowState::Minimized {
+                        restore_to_maximized,
+                        restore_bounds,
+                    };
+                }
+            }
+        }
+    }
+
+    match wb {
+        WindowBounds::Fullscreen(_) => SampledWindowState::Fullscreen,
+        WindowBounds::Maximized(_) => SampledWindowState::Maximized {
+            restore_bounds: rect_tuple,
+        },
+        WindowBounds::Windowed(_) => SampledWindowState::Windowed { bounds: rect_tuple },
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn notify_windows_taskbar_fullscreen(hwnd: windows_sys::Win32::Foundation::HWND, fullscreen: bool) {
     use windows_sys::Win32::Foundation::{BOOL, HWND};
@@ -849,6 +1131,128 @@ fn show_window_in_background_test_mode(hwnd_raw: usize) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = hwnd_raw;
+    }
+}
+
+fn ensure_initial_window_maximized(hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindow, IsZoomed, SW_MAXIMIZE, ShowWindow,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 && IsZoomed(hwnd) == 0 {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
+fn apply_hidden_test_window_bounds(
+    hwnd_raw: usize,
+    resolved_bounds: WindowBounds,
+    scale_factor: f32,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM,
+            IsWindow, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_MAXIMIZE,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_ex_style = (ex_style & !(WS_EX_APPWINDOW as isize))
+                | (WS_EX_TOOLWINDOW as isize)
+                | (WS_EX_NOACTIVATE as isize);
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+
+            let mut win_rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let mut client_rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let _ = GetWindowRect(hwnd, &mut win_rc);
+            let _ = GetClientRect(hwnd, &mut client_rc);
+            let border_w =
+                ((win_rc.right - win_rc.left) - (client_rc.right - client_rc.left)).max(0);
+            let border_h =
+                ((win_rc.bottom - win_rc.top) - (client_rc.bottom - client_rc.top)).max(0);
+            let left_off = border_w / 2;
+            let top_off = border_h / 2;
+
+            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
+                scale_factor
+            } else {
+                1.0
+            };
+            let b = resolved_bounds.get_bounds();
+            let client_x = (b.origin.x.as_f32() * s).round() as i32;
+            let client_y = (b.origin.y.as_f32() * s).round() as i32;
+            let client_w = (b.size.width.as_f32() * s).round().max(1.0) as i32;
+            let client_h = (b.size.height.as_f32() * s).round().max(1.0) as i32;
+            let outer_x = client_x - left_off;
+            let outer_y = client_y - top_off;
+            let outer_w = client_w + border_w;
+            let outer_h = client_h + border_h;
+
+            // Ensure `WS_MAXIMIZE` is cleared first so `SetWindowPos` updates `rcNormalPosition`.
+            let base_style = GetWindowLongPtrW(hwnd, GWL_STYLE) & !(WS_MAXIMIZE as isize);
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, base_style);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                outer_x,
+                outer_y,
+                outer_w,
+                outer_h,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_HIDEWINDOW,
+            );
+
+            if matches!(resolved_bounds, WindowBounds::Maximized(_)) {
+                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, base_style | (WS_MAXIMIZE as isize));
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, resolved_bounds, scale_factor);
     }
 }
 
@@ -1221,17 +1625,21 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
 
     gpui_platform::application().run(move |cx: &mut App| {
         let background_test = is_background_test_mode();
-        let window_bounds = if background_test {
-            WindowBounds::Windowed(bounds(
-                point(px(-10_000.0), px(-10_000.0)),
-                size(px(1280.0), px(820.0)),
-            ))
+        let persist_window_test = is_persist_window_test_mode();
+        let resolved_initial_window = if background_test && !persist_window_test {
+            ResolvedInitialWindow {
+                window_bounds: WindowBounds::Windowed(bounds(
+                    point(px(-10_000.0), px(-10_000.0)),
+                    size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+                )),
+                display_id: None,
+            }
         } else {
-            WindowBounds::Windowed(bounds(
-                point(px(120.0), px(80.0)),
-                size(px(1280.0), px(820.0)),
-            ))
+            let saved_window = SavedSession::load_window_from_file(&config.session_path);
+            resolve_initial_window_for_app(saved_window.as_ref(), cx)
         };
+        let initial_window_bounds = resolved_initial_window.window_bounds;
+        let open_maximized = matches!(initial_window_bounds, WindowBounds::Maximized(_));
         let engine_for_window = engine_for_app.clone();
         let quitting_for_window = quitting_for_app.clone();
         let quitting_for_close = quitting_for_app.clone();
@@ -1272,7 +1680,8 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         info!("Opening GPUI window");
         let open_task = cx.open_window(
             WindowOptions {
-                window_bounds: Some(window_bounds),
+                window_bounds: Some(initial_window_bounds),
+                display_id: resolved_initial_window.display_id,
                 titlebar: Some(TitlebarOptions {
                     title: Some(SharedString::from(APP_NAME)),
                     ..Default::default()
@@ -1299,10 +1708,33 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             Ok(handle) => {
                 *main_window_id_for_open.borrow_mut() = Some(handle.window_id());
                 if background_test {
+                    let (hwnd_raw, scale_factor) = handle
+                        .update(cx, |_, window, _| {
+                            (raw_window_hwnd_usize(window), window.scale_factor())
+                        })
+                        .unwrap_or((0, 1.0));
+                    if persist_window_test {
+                        apply_hidden_test_window_bounds(
+                            hwnd_raw,
+                            initial_window_bounds,
+                            scale_factor,
+                        );
+                        let _ = handle.update(cx, |view, window, cx| {
+                            view.refresh_tracked_window_placement(window, cx);
+                            view.stage_unsaved_session_snapshot(Instant::now());
+                        });
+                    } else {
+                        show_window_in_background_test_mode(hwnd_raw);
+                    }
+                } else if open_maximized {
                     let hwnd_raw = handle
                         .update(cx, |_, window, _| raw_window_hwnd_usize(window))
                         .unwrap_or(0);
-                    show_window_in_background_test_mode(hwnd_raw);
+                    ensure_initial_window_maximized(hwnd_raw);
+                    let _ = handle.update(cx, |view, window, cx| {
+                        view.refresh_tracked_window_placement(window, cx);
+                        view.stage_unsaved_session_snapshot(Instant::now());
+                    });
                 }
                 info!("GPUI window opened");
             }
@@ -1380,6 +1812,7 @@ struct VetraWindow {
     applied_fullscreen_was_html5: bool,
     viewport_guard: Rc<RefCell<ViewportTransitionGuard>>,
     background_test_saved_window: Arc<Mutex<Option<SavedWin32Placement>>>,
+    tracked_window_placement: Option<SavedWindowPlacement>,
     last_saved_session: SavedSession,
     pending_session: SavedSession,
     session_dirty_since: Option<Instant>,
@@ -1408,13 +1841,29 @@ impl VetraWindow {
         state.set_language(settings.language);
         let existing_disk_session =
             SavedSession::load_from_file(&config.session_path).unwrap_or_default();
+        let initial_tracked_window_placement = if existing_disk_session.window.is_some()
+            || !should_persist_window_bounds()
+            || is_background_test_mode()
+        {
+            existing_disk_session.window.clone()
+        } else {
+            let sampled = sample_window_placement_state(window, false);
+            let display_uuid = window
+                .display(cx)
+                .and_then(|d| d.uuid().ok())
+                .map(|u| u.to_string());
+            next_tracked_window_placement(None, sampled, display_uuid)
+        };
         populate_initial_tabs(
             &mut state,
             &settings,
             &config.session_path,
             &config.initial_urls,
         );
-        let initial_session = SavedSession::from_browser_state(&state);
+        let initial_session = SavedSession::from_browser_state_and_window(
+            &state,
+            initial_tracked_window_placement.clone(),
+        );
         let session_dirty_since = if initial_session != existing_disk_session {
             if let Ok(mut guard) = unsaved_session.lock() {
                 *guard = Some(initial_session.clone());
@@ -1482,7 +1931,9 @@ impl VetraWindow {
         })
         .detach();
 
-        cx.observe_window_bounds(window, |this, window, _cx| {
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.refresh_tracked_window_placement(window, cx);
+            this.stage_unsaved_session_snapshot(Instant::now());
             if *this.host_attached.borrow() && this.is_fullscreen() {
                 let win_phys = window_physical_size(window);
                 let candidate = ViewportRect {
@@ -1503,6 +1954,15 @@ impl VetraWindow {
             }
         })
         .detach();
+
+        let weak_for_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak_for_close.update(cx, |this, cx| {
+                this.refresh_tracked_window_placement(window, cx);
+                this.sync_session_persistence(Instant::now(), true);
+            });
+            true
+        });
 
         let initial_window_title =
             format_window_title(state.active_tab().map(|t| t.title.as_str()));
@@ -1609,6 +2069,7 @@ impl VetraWindow {
             applied_fullscreen_was_html5: false,
             viewport_guard,
             background_test_saved_window: Arc::new(Mutex::new(None)),
+            tracked_window_placement: initial_tracked_window_placement,
             last_saved_session: existing_disk_session,
             pending_session: initial_session,
             session_dirty_since,
@@ -2275,8 +2736,36 @@ impl VetraWindow {
         }
     }
 
-    fn sync_session_persistence(&mut self, now: Instant, force: bool) {
-        let current = SavedSession::from_browser_state(&self.state);
+    fn refresh_tracked_window_placement(&mut self, window: &Window, cx: &App) {
+        if !should_persist_window_bounds() {
+            return;
+        }
+        let in_fullscreen = self.is_fullscreen()
+            || self.applied_window_fullscreen
+            || self.fullscreen_transition_pending_apply.is_some();
+        let sampled = sample_window_placement_state(window, in_fullscreen);
+        let display_uuid = window
+            .display(cx)
+            .and_then(|d| d.uuid().ok())
+            .map(|u| u.to_string());
+        if let Some(next) = next_tracked_window_placement(
+            self.tracked_window_placement.as_ref(),
+            sampled,
+            display_uuid,
+        ) {
+            self.tracked_window_placement = Some(next);
+        }
+    }
+
+    fn current_saved_session(&self) -> SavedSession {
+        SavedSession::from_browser_state_and_window(
+            &self.state,
+            self.tracked_window_placement.clone(),
+        )
+    }
+
+    fn stage_unsaved_session_snapshot(&mut self, now: Instant) {
+        let current = self.current_saved_session();
         if current != self.pending_session {
             self.pending_session = current.clone();
             if current == self.last_saved_session {
@@ -2291,6 +2780,10 @@ impl VetraWindow {
                 }
             }
         }
+    }
+
+    fn sync_session_persistence(&mut self, now: Instant, force: bool) {
+        self.stage_unsaved_session_snapshot(now);
 
         if let Some(since) = self.session_dirty_since
             && (force || now.saturating_duration_since(since) >= SESSION_SAVE_DEBOUNCE)
@@ -5034,6 +5527,7 @@ mod tests {
         // 2. Save a custom session and verify default settings restore it on next startup.
         let saved = SavedSession {
             active_index: 1,
+            window: None,
             tabs: vec![
                 SavedTab {
                     url: "https://first.test/one".to_string(),
@@ -5174,5 +5668,176 @@ mod tests {
                 "expected mouse clicks to still dispatch after MA_NOACTIVATE"
             );
         }
+    }
+
+    #[test]
+    fn resolve_initial_window_placement_handles_multimonitor_dpi_taskbar_and_unplugged_display() {
+        use super::{
+            DisplayLayoutSnapshot, SavedWindowPlacement, WindowBounds, bounds, point, px,
+            resolve_initial_window_placement, size,
+        };
+        use gpui::DisplayId;
+
+        let primary_id = DisplayId::new(1);
+        let secondary_id = DisplayId::new(2);
+        // Simulate 4K primary @ 150% DPI (logical 0..2560 x 0..1440) + 4K secondary @ 200% DPI
+        // (physical x=3840..7680 => GPUI logical 1920..3840, overlapping 1920..2560!).
+        let displays = vec![
+            DisplayLayoutSnapshot {
+                display_id: primary_id,
+                uuid: Some("mon-primary".to_string()),
+                bounds: bounds(point(px(0.0), px(0.0)), size(px(2560.0), px(1440.0))),
+                visible_bounds: bounds(point(px(0.0), px(48.0)), size(px(2560.0), px(1392.0))),
+                is_primary: true,
+            },
+            DisplayLayoutSnapshot {
+                display_id: secondary_id,
+                uuid: Some("mon-secondary".to_string()),
+                bounds: bounds(point(px(1920.0), px(0.0)), size(px(1920.0), px(1080.0))),
+                visible_bounds: bounds(point(px(1920.0), px(0.0)), size(px(1920.0), px(1032.0))),
+                is_primary: false,
+            },
+        ];
+
+        // 1. Overlapping logical coordinate (x=2000, w=1000 => center=2500 inside both 0..2560 and 1920..3840)
+        // must match secondary display via `display_uuid` instead of primary!
+        let on_secondary = SavedWindowPlacement::new(
+            2000.0,
+            60.0,
+            1000.0,
+            720.0,
+            false,
+            Some("mon-secondary".to_string()),
+        )
+        .unwrap();
+        let resolved_sec = resolve_initial_window_placement(Some(&on_secondary), &displays, true);
+        assert!(resolved_sec.display_id == Some(secondary_id));
+        assert_eq!(
+            resolved_sec.window_bounds,
+            WindowBounds::Windowed(bounds(
+                point(px(2000.0), px(60.0)),
+                size(px(1000.0), px(720.0)),
+            ))
+        );
+
+        // 2. Top-docked taskbar on Windows (`visible_bounds.origin.y == 48`, `bounds.origin.y == 0`):
+        // Win32 workspace coordinate `y = 0` must NOT be pushed down to 48!
+        let top_taskbar_win = SavedWindowPlacement::new(
+            80.0,
+            0.0,
+            1280.0,
+            900.0,
+            false,
+            Some("mon-primary".to_string()),
+        )
+        .unwrap();
+        let resolved_top =
+            resolve_initial_window_placement(Some(&top_taskbar_win), &displays, true);
+        assert!(resolved_top.display_id == Some(primary_id));
+        assert_eq!(
+            resolved_top.window_bounds,
+            WindowBounds::Windowed(bounds(
+                point(px(80.0), px(0.0)),
+                size(px(1280.0), px(900.0)),
+            ))
+        );
+
+        // 3. Maximized window on secondary monitor restores as `WindowBounds::Maximized(restore_bounds)`.
+        let max_secondary = SavedWindowPlacement::new(
+            2100.0,
+            90.0,
+            1100.0,
+            700.0,
+            true,
+            Some("mon-secondary".to_string()),
+        )
+        .unwrap();
+        let resolved_max = resolve_initial_window_placement(Some(&max_secondary), &displays, true);
+        assert!(resolved_max.display_id == Some(secondary_id));
+        assert_eq!(
+            resolved_max.window_bounds,
+            WindowBounds::Maximized(bounds(
+                point(px(2100.0), px(90.0)),
+                size(px(1100.0), px(700.0)),
+            ))
+        );
+
+        // 4. Unplugged monitor (`mon-unplugged` at x=5000, size=3000x2000 larger than laptop primary):
+        // falls back to primary monitor, clamps size to fit primary work area (2560x1392), and clamps onto screen.
+        let unplugged = SavedWindowPlacement::new(
+            5000.0,
+            300.0,
+            3000.0,
+            2000.0,
+            false,
+            Some("mon-unplugged".to_string()),
+        )
+        .unwrap();
+        let resolved_unplugged =
+            resolve_initial_window_placement(Some(&unplugged), &displays[..1], true);
+        assert!(resolved_unplugged.display_id == Some(primary_id));
+        assert_eq!(
+            resolved_unplugged.window_bounds,
+            WindowBounds::Windowed(bounds(
+                point(px(0.0), px(0.0)),
+                size(px(2560.0), px(1392.0)),
+            ))
+        );
+    }
+
+    #[test]
+    fn tracked_window_placement_preserves_pre_fullscreen_and_pre_minimize_states() {
+        use super::{SampledWindowState, SavedWindowPlacement, next_tracked_window_placement};
+
+        let windowed =
+            SavedWindowPlacement::new(220.0, 140.0, 1360.0, 860.0, false, Some("m1".to_string()))
+                .unwrap();
+        let tracked = next_tracked_window_placement(
+            None,
+            SampledWindowState::Windowed {
+                bounds: (220.0, 140.0, 1360.0, 860.0),
+            },
+            Some("m1".to_string()),
+        );
+        assert_eq!(tracked, Some(windowed.clone()));
+
+        // Entering fullscreen must keep the pre-fullscreen windowed placement untouched.
+        let during_fs = next_tracked_window_placement(
+            tracked.as_ref(),
+            SampledWindowState::Fullscreen,
+            Some("m1".to_string()),
+        );
+        assert_eq!(during_fs, Some(windowed.clone()));
+
+        // Maximizing updates `maximized = true` while keeping restore bounds; entering fullscreen
+        // from maximized preserves `maximized = true`.
+        let maximized = next_tracked_window_placement(
+            during_fs.as_ref(),
+            SampledWindowState::Maximized {
+                restore_bounds: (220.0, 140.0, 1360.0, 860.0),
+            },
+            Some("m1".to_string()),
+        );
+        assert_eq!(
+            maximized,
+            SavedWindowPlacement::new(220.0, 140.0, 1360.0, 860.0, true, Some("m1".to_string()))
+        );
+        let fs_from_max = next_tracked_window_placement(
+            maximized.as_ref(),
+            SampledWindowState::Fullscreen,
+            Some("m1".to_string()),
+        );
+        assert_eq!(fs_from_max, maximized);
+
+        // Minimizing from maximized (`WPF_RESTORETOMAXIMIZED`) preserves maximized + restore bounds.
+        let min_from_max = next_tracked_window_placement(
+            maximized.as_ref(),
+            SampledWindowState::Minimized {
+                restore_to_maximized: true,
+                restore_bounds: Some((220.0, 140.0, 1360.0, 860.0)),
+            },
+            None,
+        );
+        assert_eq!(min_from_max, maximized);
     }
 }
