@@ -1832,6 +1832,7 @@ pub struct TextLink {
     id: ElementId,
     label: SharedString,
     text_size_px: Option<f32>,
+    optical_baseline: bool,
     palette: UiPalette,
     on_click: Option<ClickHandler>,
 }
@@ -1842,6 +1843,7 @@ impl TextLink {
             id: id.into(),
             label: label.into(),
             text_size_px: None,
+            optical_baseline: false,
             palette: UiPalette::default(),
             on_click: None,
         }
@@ -1849,6 +1851,11 @@ impl TextLink {
 
     pub fn text_size(mut self, text_size_px: f32) -> Self {
         self.text_size_px = Some(text_size_px);
+        self
+    }
+
+    pub fn optical_baseline(mut self) -> Self {
+        self.optical_baseline = true;
         self
     }
 
@@ -1872,6 +1879,7 @@ impl RenderOnce for TextLink {
         let id = self.id;
         let label = self.label;
         let text_size_px = self.text_size_px;
+        let optical_baseline = self.optical_baseline;
         let on_click = self.on_click;
 
         InteractiveMotion::new(id.clone(), move |frame| {
@@ -1884,6 +1892,9 @@ impl RenderOnce for TextLink {
                 .text_color(cur_fg)
                 .underline();
 
+            if optical_baseline {
+                el = el.flex_shrink_0();
+            }
             if let Some(sz) = text_size_px {
                 el = el.text_size(px(sz));
             }
@@ -1891,7 +1902,11 @@ impl RenderOnce for TextLink {
                 el = el.on_click(handler);
             }
 
-            el.child(label)
+            if optical_baseline {
+                el.child(UiLabel::new(label))
+            } else {
+                el.child(label)
+            }
         })
     }
 }
@@ -1951,6 +1966,7 @@ impl RenderOnce for KeyValueRow {
                     id,
                     label: self.value,
                     text_size_px: None,
+                    optical_baseline: false,
                     palette: p,
                     on_click: Some(handler),
                 })

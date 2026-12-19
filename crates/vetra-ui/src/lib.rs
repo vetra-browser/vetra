@@ -30,10 +30,15 @@ use vetra_core::{
 };
 use vetra_engine::{EngineEvent, PumpWakeSignal, ViewportRect, WebEngine};
 
-use crate::dialogs::{MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView};
+use crate::dialogs::{
+    FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH,
+    MenuPopupView, fullscreen_toast_copy, measure_fullscreen_toast_width,
+};
 use crate::motion::{
-    ClosingTabGhost, ICON_SPIN_DURATION, InteractiveMotion, POPUP_ENTER_DURATION, TabBarSlideState,
-    apply_press_tint, caret_blink_alpha, lerp_hsla, lerp_optional_hsla, m3_emphasized_decelerate,
+    ClosingTabGhost, FULLSCREEN_TOAST_TOP_OFFSET_PX, ICON_SPIN_DURATION, InteractiveMotion,
+    POPUP_ENTER_DURATION, TabBarSlideState, apply_press_tint, caret_blink_alpha,
+    fullscreen_chrome_reveal_phase, is_fullscreen_toast_keep_zone,
+    is_fullscreen_top_center_trigger, lerp_hsla, lerp_optional_hsla, m3_emphasized_decelerate,
 };
 use crate::pages::{
     SettingsPageActions, SettingsPageData, render_about_page, render_settings_page,
@@ -840,7 +845,7 @@ fn show_window_in_background_test_mode(hwnd_raw: usize) {
     }
 }
 
-fn raw_window_hwnd_usize(window: &Window) -> usize {
+pub(crate) fn raw_window_hwnd_usize(window: &Window) -> usize {
     #[cfg(target_os = "windows")]
     {
         if let Ok(wh) = HasWindowHandle::window_handle(window)
@@ -853,12 +858,23 @@ fn raw_window_hwnd_usize(window: &Window) -> usize {
     0
 }
 
-fn poll_client_cursor_logical(hwnd_raw: usize, scale: f32) -> Option<(f32, f32, f32)> {
+#[derive(Clone, Copy, Debug)]
+struct ClientCursorPoll {
+    x: f32,
+    y: f32,
+    client_width: f32,
+    client_height: f32,
+    app_foreground: bool,
+}
+
+fn poll_client_cursor_logical(hwnd_raw: usize, scale: f32) -> Option<ClientCursorPoll> {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
         use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, IsWindow};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
+        };
 
         if hwnd_raw == 0 {
             return None;
@@ -884,22 +900,266 @@ fn poll_client_cursor_logical(hwnd_raw: usize, scale: f32) -> Option<(f32, f32, 
             if GetClientRect(hwnd, &mut rc) == 0 {
                 return None;
             }
+            let fg = GetForegroundWindow();
+            let mut fg_pid: u32 = 0;
+            let app_foreground = (fg as usize) != 0
+                && GetWindowThreadProcessId(fg, &mut fg_pid) != 0
+                && fg_pid == std::process::id();
             let s = if scale.is_finite() && scale > 0.01 {
                 scale
             } else {
                 1.0
             };
-            return Some((
-                pt.x as f32 / s,
-                pt.y as f32 / s,
-                ((rc.right - rc.left).max(1) as f32) / s,
-            ));
+            Some(ClientCursorPoll {
+                x: pt.x as f32 / s,
+                y: pt.y as f32 / s,
+                client_width: ((rc.right - rc.left).max(1) as f32) / s,
+                client_height: ((rc.bottom - rc.top).max(1) as f32) / s,
+                app_foreground,
+            })
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (hwnd_raw, scale);
         None
+    }
+}
+
+#[cfg(target_os = "windows")]
+const NOACTIVATE_ORIG_WNDPROC_PROP: &[u16] = &[
+    b'V' as u16,
+    b'e' as u16,
+    b't' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'N' as u16,
+    b'o' as u16,
+    b'A' as u16,
+    b'c' as u16,
+    b't' as u16,
+    b'P' as u16,
+    b'r' as u16,
+    b'o' as u16,
+    b'c' as u16,
+    0,
+];
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn noactivate_popup_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GetPropW, MA_NOACTIVATE, RemovePropW, WM_MOUSEACTIVATE,
+        WM_NCDESTROY,
+    };
+
+    if msg == WM_MOUSEACTIVATE {
+        return MA_NOACTIVATE as _;
+    }
+    let orig = unsafe { GetPropW(hwnd, NOACTIVATE_ORIG_WNDPROC_PROP.as_ptr()) };
+    if msg == WM_NCDESTROY && !orig.is_null() {
+        unsafe {
+            let _ = RemovePropW(hwnd, NOACTIVATE_ORIG_WNDPROC_PROP.as_ptr());
+        }
+    }
+    if !orig.is_null() {
+        let orig_fn: unsafe extern "system" fn(
+            windows_sys::Win32::Foundation::HWND,
+            u32,
+            windows_sys::Win32::Foundation::WPARAM,
+            windows_sys::Win32::Foundation::LPARAM,
+        ) -> windows_sys::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
+        unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
+/// Marks a `WindowKind::PopUp` `HWND` as `WS_EX_NOACTIVATE` and overrides `gpui_platform_windows`'s
+/// `WM_MOUSEACTIVATE => MA_ACTIVATE` with `MA_NOACTIVATE` so clicking the popup neither darkens its
+/// Windows 11 DWM shadow to active-window shadow nor steals Win32 keyboard focus from CEF / host.
+#[cfg(target_os = "windows")]
+fn ensure_noactivate_popup_hwnd(toast_hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GWLP_WNDPROC, GetWindowLongPtrW, IsWindow, SetPropW, SetWindowLongPtrW,
+        WS_EX_NOACTIVATE,
+    };
+
+    if toast_hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        if IsWindow(toast_hwnd) == 0 {
+            return;
+        }
+        let ex_style = GetWindowLongPtrW(toast_hwnd, GWL_EXSTYLE);
+        let noactivate_bit = WS_EX_NOACTIVATE as isize;
+        if (ex_style & noactivate_bit) == 0 {
+            let _ = SetWindowLongPtrW(toast_hwnd, GWL_EXSTYLE, ex_style | noactivate_bit);
+        }
+
+        let hook_fn: unsafe extern "system" fn(
+            windows_sys::Win32::Foundation::HWND,
+            u32,
+            windows_sys::Win32::Foundation::WPARAM,
+            windows_sys::Win32::Foundation::LPARAM,
+        ) -> windows_sys::Win32::Foundation::LRESULT = noactivate_popup_wndproc;
+        let hook_addr = hook_fn as usize as isize;
+        let cur_proc = GetWindowLongPtrW(toast_hwnd, GWLP_WNDPROC);
+        if cur_proc != 0
+            && cur_proc != hook_addr
+            && SetPropW(
+                toast_hwnd,
+                NOACTIVATE_ORIG_WNDPROC_PROP.as_ptr(),
+                cur_proc as HANDLE,
+            ) != 0
+        {
+            let _ = SetWindowLongPtrW(toast_hwnd, GWLP_WNDPROC, hook_addr);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_fullscreen_toast_hwnd(
+    toast_hwnd_raw: usize,
+    parent_hwnd_raw: usize,
+    width_logical_px: f32,
+    height_logical_px: f32,
+    phase: f32,
+    top_offset_logical_px: f32,
+    scale_factor: f32,
+    show: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
+            MonitorFromPoint, MonitorFromWindow,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, GetWindowRect, HWND_TOPMOST, IsWindow, SWP_NOACTIVATE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SetWindowPos,
+        };
+
+        if toast_hwnd_raw == 0 {
+            return;
+        }
+        let toast_hwnd = toast_hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(toast_hwnd) == 0 {
+                return;
+            }
+            ensure_noactivate_popup_hwnd(toast_hwnd);
+            let ref_hwnd = if parent_hwnd_raw != 0 && IsWindow(parent_hwnd_raw as HWND) != 0 {
+                parent_hwnd_raw as HWND
+            } else {
+                toast_hwnd
+            };
+            let monitor = MonitorFromWindow(ref_hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return;
+            }
+            let mut toast_rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let mut client_rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(toast_hwnd, &mut toast_rc) == 0
+                || GetClientRect(toast_hwnd, &mut client_rc) == 0
+            {
+                return;
+            }
+
+            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
+                scale_factor
+            } else {
+                1.0
+            };
+            let cur_win_w = (toast_rc.right - toast_rc.left).max(0);
+            let cur_win_h = (toast_rc.bottom - toast_rc.top).max(0);
+            let cur_client_w = (client_rc.right - client_rc.left).max(0);
+            let cur_client_h = (client_rc.bottom - client_rc.top).max(0);
+            let border_w = (cur_win_w - cur_client_w).max(0);
+            let border_h = (cur_win_h - cur_client_h).max(0);
+            let left_offset = border_w / 2;
+            let top_offset = border_h / 2;
+
+            let target_client_w = (width_logical_px * s).round().max(1.0) as i32;
+            let target_client_h = (height_logical_px * s).round().max(1.0) as i32;
+            let target_win_w = target_client_w + border_w;
+            let target_win_h = target_client_h + border_h;
+
+            let rc = info.rcMonitor;
+            let monitor_w = (rc.right - rc.left).max(1);
+            let client_x = rc.left + (monitor_w - target_client_w) / 2;
+
+            let above_pt = POINT {
+                x: rc.left + monitor_w / 2,
+                y: rc.top - 4,
+            };
+            let monitor_above = MonitorFromPoint(above_pt, MONITOR_DEFAULTTONULL);
+            let has_monitor_above = (monitor_above as usize) != 0 && monitor_above != monitor;
+
+            let visible_client_y = rc.top + (top_offset_logical_px * s).round() as i32;
+            let shadow_pad = (10.0 * s).round() as i32;
+            let hidden_client_y = if has_monitor_above {
+                rc.top
+            } else {
+                rc.top - target_client_h - shadow_pad
+            };
+            let clamped = phase.clamp(0.0, 1.0);
+            let client_y = ((hidden_client_y as f32)
+                + ((visible_client_y - hidden_client_y) as f32) * clamped)
+                .round() as i32;
+
+            let phys_x = client_x - left_offset;
+            let phys_y = client_y - top_offset;
+
+            let mut flags = SWP_NOACTIVATE;
+            if cur_win_w == target_win_w && cur_win_h == target_win_h {
+                flags |= SWP_NOSIZE;
+            }
+            if show && !is_background_test_mode() {
+                flags |= SWP_SHOWWINDOW;
+            }
+            let _ = SetWindowPos(
+                toast_hwnd,
+                HWND_TOPMOST,
+                phys_x,
+                phys_y,
+                target_win_w,
+                target_win_h,
+                flags,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (
+            toast_hwnd_raw,
+            parent_hwnd_raw,
+            width_logical_px,
+            height_logical_px,
+            phase,
+            top_offset_logical_px,
+            scale_factor,
+            show,
+        );
     }
 }
 
@@ -1090,6 +1350,11 @@ struct VetraWindow {
     menu_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     menu_popup_opening: bool,
     menu_window: Option<WindowHandle<MenuPopupView>>,
+    fullscreen_toast_opening: bool,
+    fullscreen_toast_dismissed_in_trigger: bool,
+    fullscreen_toast_width_px: f32,
+    fullscreen_toast_window: Option<WindowHandle<FullscreenToastView>>,
+    chrome_reveal_started_at: Option<Instant>,
     tab_favicons: HashMap<TabId, Arc<RenderImage>>,
     fullscreen: FullscreenState,
     applied_window_fullscreen: bool,
@@ -1305,6 +1570,11 @@ impl VetraWindow {
             menu_btn_bounds: Rc::new(RefCell::new(None)),
             menu_popup_opening: false,
             menu_window: None,
+            fullscreen_toast_opening: false,
+            fullscreen_toast_dismissed_in_trigger: false,
+            fullscreen_toast_width_px: 280.0,
+            fullscreen_toast_window: None,
+            chrome_reveal_started_at: None,
             tab_favicons: HashMap::new(),
             fullscreen: FullscreenState::default(),
             applied_window_fullscreen: false,
@@ -1345,6 +1615,7 @@ impl VetraWindow {
         self.applied_window_fullscreen = desired;
 
         if desired {
+            self.chrome_reveal_started_at = None;
             self.select_state.dismiss();
             self.address_focused = false;
             self.address_dragging = false;
@@ -1360,6 +1631,9 @@ impl VetraWindow {
                     self.state.set_panel_visible("tab-bar", false);
                 }
             }
+        } else {
+            self.close_fullscreen_toast(cx);
+            self.chrome_reveal_started_at = (!cx.reduce_motion()).then(Instant::now);
         }
 
         let hwnd_raw = {
@@ -1417,6 +1691,12 @@ impl VetraWindow {
             *self.last_viewport.borrow_mut() = target_rect;
             let _ = self.engine.set_viewport(target_rect);
         }
+        if desired {
+            let is_content_fs = self
+                .fullscreen
+                .is_tab_content_fullscreen(self.active_web_tab_id());
+            self.open_fullscreen_toast(is_content_fs, false, window, cx);
+        }
         true
     }
 
@@ -1430,7 +1710,7 @@ impl VetraWindow {
 
     fn on_tick(
         &mut self,
-        leave_poll: Option<(f32, f32, f32)>,
+        leave_poll: Option<ClientCursorPoll>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1446,12 +1726,70 @@ impl VetraWindow {
             needs_redraw = true;
         }
 
-        if self.pointer_near_top && !window.is_window_hovered() {
+        if let Some(existing) = self.fullscreen_toast_window
+            && !cx
+                .windows()
+                .iter()
+                .any(|win| win.window_id() == existing.window_id())
+        {
+            self.fullscreen_toast_window = None;
+        }
+
+        if self.applied_window_fullscreen {
+            let is_content_fs = self
+                .fullscreen
+                .is_tab_content_fullscreen(self.active_web_tab_id());
+            if let Some(toast) = self.fullscreen_toast_window {
+                let mut updated_width = None;
+                let _ = toast.update(cx, |view, win, cx| {
+                    updated_width = view.set_content_fullscreen(is_content_fs, win, cx);
+                });
+                if let Some(new_w) = updated_width {
+                    self.fullscreen_toast_width_px = new_w;
+                }
+                let toast_w = self.fullscreen_toast_width_px;
+                let in_keep_zone = leave_poll.is_some_and(|p| {
+                    p.app_foreground
+                        && is_fullscreen_toast_keep_zone(
+                            p.x,
+                            p.y,
+                            p.client_width,
+                            p.client_height,
+                            toast_w,
+                        )
+                });
+                let _ = toast.update(cx, |view, win, cx| {
+                    view.set_cursor_in_keep_zone(in_keep_zone, win, cx);
+                });
+            } else if !self.fullscreen_toast_opening
+                && let Some(p) = leave_poll
+                && p.app_foreground
+            {
+                let copy = fullscreen_toast_copy(self.settings.language, is_content_fs);
+                let toast_w = measure_fullscreen_toast_width(copy, window);
+                let in_trigger = is_fullscreen_top_center_trigger(
+                    p.x,
+                    p.y,
+                    p.client_width,
+                    p.client_height,
+                    toast_w,
+                );
+                if !in_trigger {
+                    self.fullscreen_toast_dismissed_in_trigger = false;
+                } else if !self.fullscreen_toast_dismissed_in_trigger {
+                    self.open_fullscreen_toast(is_content_fs, true, window, cx);
+                }
+            }
+        } else if self.pointer_near_top && !window.is_window_hovered() {
             let menu_open = self.is_menu_popup_open(cx);
-            let near_top = if let Some((x, y, client_width)) = leave_poll {
+            let near_top = if let Some(p) = leave_poll {
                 next_top_edge_state(
                     self.pointer_near_top,
-                    TopEdgePointerSample::LeavePoll { x, y, client_width },
+                    TopEdgePointerSample::LeavePoll {
+                        x: p.x,
+                        y: p.y,
+                        client_width: p.client_width,
+                    },
                     *self.expanded_chrome_bottom_y.borrow(),
                     menu_open,
                 )
@@ -1864,6 +2202,7 @@ impl VetraWindow {
             if !self.settings.animations {
                 self.opening_tabs.clear();
                 self.closing_tabs.clear();
+                self.chrome_reveal_started_at = None;
             }
             cx.set_reduce_motion(should_reduce_motion(&self.settings));
         }
@@ -1873,6 +2212,15 @@ impl VetraWindow {
             self.state.set_language(language);
             if let Some(menu) = self.menu_window {
                 let _ = menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+            }
+            if let Some(toast) = self.fullscreen_toast_window {
+                let mut new_w = None;
+                let _ = toast.update(cx, |view, win, cx| {
+                    new_w = Some(view.set_language(language, win, cx));
+                });
+                if let Some(w) = new_w {
+                    self.fullscreen_toast_width_px = w;
+                }
             }
         }
 
@@ -1902,6 +2250,15 @@ impl VetraWindow {
         if let Some(menu) = self.menu_window {
             let _ = menu.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
+        if let Some(toast) = self.fullscreen_toast_window {
+            let mut new_w = None;
+            let _ = toast.update(cx, |view, win, cx| {
+                new_w = Some(view.set_language(language, win, cx));
+            });
+            if let Some(w) = new_w {
+                self.fullscreen_toast_width_px = w;
+            }
+        }
         self.sync_window_title(window);
         self.sync_session_persistence(Instant::now(), false);
         cx.notify();
@@ -1918,6 +2275,7 @@ impl VetraWindow {
         if !enabled {
             self.opening_tabs.clear();
             self.closing_tabs.clear();
+            self.chrome_reveal_started_at = None;
         }
         cx.set_reduce_motion(should_reduce_motion(&self.settings));
         cx.notify();
@@ -2106,6 +2464,156 @@ impl VetraWindow {
         if let Some(menu) = self.menu_window {
             let _ = menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
+        if let Some(toast) = self.fullscreen_toast_window {
+            let _ = toast.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
+    }
+
+    fn close_fullscreen_toast(&mut self, cx: &mut Context<Self>) {
+        self.fullscreen_toast_opening = false;
+        self.fullscreen_toast_dismissed_in_trigger = false;
+        if let Some(existing) = self.fullscreen_toast_window.take() {
+            let _ = existing.update(cx, |_, win, _| {
+                win.remove_window();
+            });
+        }
+    }
+
+    fn exit_all_fullscreen(&mut self, cx: &mut Context<Self>) {
+        self.close_fullscreen_toast(cx);
+        let active_web = self.active_web_tab_id();
+        self.fullscreen.browser_fullscreen = false;
+        if let Some(tab_id) = active_web
+            && self.fullscreen.is_tab_content_fullscreen(Some(tab_id))
+        {
+            let (exit_tab, will_resize) = self.fullscreen.request_exit_content_fullscreen(
+                tab_id,
+                Some(tab_id),
+                Instant::now(),
+            );
+            let _ = self.engine.exit_fullscreen(exit_tab, will_resize);
+        }
+        cx.notify();
+    }
+
+    fn open_fullscreen_toast(
+        &mut self,
+        is_content_fullscreen: bool,
+        opened_by_cursor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_fullscreen_toast(cx);
+
+        let language = self.settings.language;
+        let copy = fullscreen_toast_copy(language, is_content_fullscreen);
+        let toast_width = measure_fullscreen_toast_width(copy, window);
+        self.fullscreen_toast_width_px = toast_width;
+
+        let parent_scale_factor = window.scale_factor();
+        let display = window.display(cx);
+        let display_id = display.as_ref().map(|d| d.id());
+        let monitor_bounds = display
+            .map(|d| d.bounds())
+            .unwrap_or_else(|| window.bounds());
+        let popup_x = monitor_bounds.origin.x
+            + ((monitor_bounds.size.width - px(toast_width)) * 0.5).max(px(0.0));
+        let popup_y = monitor_bounds.origin.y + px(FULLSCREEN_TOAST_TOP_OFFSET_PX);
+        let popup_bounds = bounds(
+            point(popup_x, popup_y),
+            size(px(toast_width), px(FULLSCREEN_TOAST_HEIGHT)),
+        );
+
+        let parent_hwnd_raw = {
+            let cached = self.window_hwnd.load(Ordering::Relaxed);
+            if cached != 0 {
+                cached
+            } else {
+                raw_window_hwnd_usize(window)
+            }
+        };
+
+        let weak_exit = cx.entity().downgrade();
+        let on_exit = Rc::new(move |app: &mut App| {
+            let weak = weak_exit.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.fullscreen_toast_opening = false;
+                    this.fullscreen_toast_window = None;
+                    this.exit_all_fullscreen(cx);
+                });
+            })
+            .detach();
+        });
+        let weak_dismiss = cx.entity().downgrade();
+        let on_dismiss = Rc::new(move |app: &mut App| {
+            let weak = weak_dismiss.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, _| {
+                    this.fullscreen_toast_dismissed_in_trigger = true;
+                });
+            })
+            .detach();
+        });
+
+        self.fullscreen_toast_opening = true;
+        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
+                titlebar: None,
+                focus: false,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_resizable: false,
+                is_minimizable: false,
+                display_id,
+                window_background: WindowBackgroundAppearance::Transparent,
+                app_id: Some("vetra-fs-toast".to_string()),
+                ..Default::default()
+            },
+            move |win, cx| {
+                cx.new(|cx| {
+                    FullscreenToastView::new(
+                        palette,
+                        language,
+                        is_content_fullscreen,
+                        opened_by_cursor,
+                        toast_width,
+                        parent_scale_factor,
+                        parent_hwnd_raw,
+                        on_exit,
+                        on_dismiss,
+                        win,
+                        cx,
+                    )
+                })
+            },
+        );
+
+        cx.spawn(async move |this, cx| match open_task.await {
+            Ok(handle) => {
+                let _ = this.update(cx, |view, cx| {
+                    view.fullscreen_toast_opening = false;
+                    if view.applied_window_fullscreen {
+                        view.fullscreen_toast_window = Some(handle);
+                        let _ = handle.update(cx, |_, win, cx| {
+                            win.refresh();
+                            cx.notify();
+                        });
+                    } else {
+                        let _ = handle.update(cx, |_, win, _| win.remove_window());
+                    }
+                });
+            }
+            Err(err) => {
+                let _ = this.update(cx, |view, _| {
+                    view.fullscreen_toast_opening = false;
+                });
+                warn!(%err, "Failed to open fullscreen toast popup");
+            }
+        })
+        .detach();
     }
 
     fn discard_inactive_tabs(&mut self, cx: &mut Context<Self>) {
@@ -3290,7 +3798,12 @@ impl Render for VetraWindow {
         self.tab_bar_slide
             .set_target(self.state.is_panel_visible("tab-bar"), now, reduce_motion);
         let (tab_bar_phase, tab_bar_settled) = self.tab_bar_slide.step(now, reduce_motion);
-        if !self.closing_tabs.is_empty() || !tab_bar_settled {
+        let (chrome_reveal_phase, chrome_reveal_settled) =
+            fullscreen_chrome_reveal_phase(self.chrome_reveal_started_at, now, reduce_motion);
+        if chrome_reveal_settled {
+            self.chrome_reveal_started_at = None;
+        }
+        if !self.closing_tabs.is_empty() || !tab_bar_settled || !chrome_reveal_settled {
             window.request_animation_frame();
         }
 
@@ -3339,7 +3852,7 @@ impl Render for VetraWindow {
             let expanded_bottom_slot = self.expanded_chrome_bottom_y.clone();
             let chrome_bounds_probe = canvas(
                 move |bounds, _window, _cx| {
-                    if tab_bar_visible && tab_bar_settled {
+                    if tab_bar_visible && tab_bar_settled && chrome_reveal_settled {
                         let bottom = f32::from(bounds.origin.y + bounds.size.height);
                         if bottom > 0.0 {
                             *expanded_bottom_slot.borrow_mut() = bottom;
@@ -3357,7 +3870,25 @@ impl Render for VetraWindow {
             for (_, panel) in chrome_panels {
                 chrome = chrome.child(panel);
             }
-            root = root.child(chrome);
+            if chrome_reveal_settled {
+                root = root.child(chrome);
+            } else {
+                let est_chrome_h = if tab_bar_visible {
+                    *self.expanded_chrome_bottom_y.borrow()
+                } else {
+                    (*self.expanded_chrome_bottom_y.borrow() - self.measured_tab_bar_height.get())
+                        .max(36.0)
+                };
+                let slide_offset = (est_chrome_h * (1.0 - chrome_reveal_phase)).max(0.0);
+                root = root.child(
+                    div().w_full().flex_shrink_0().overflow_hidden().child(
+                        chrome
+                            .mt(px(-slide_offset))
+                            .mb(px(slide_offset))
+                            .opacity(chrome_reveal_phase),
+                    ),
+                );
+            }
         }
 
         root.child(self.render_viewport_slot(cx))
@@ -4261,5 +4792,97 @@ mod tests {
         assert_eq!(disabled_state.active_tab, Some(disabled_state.tabs[0].id));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fullscreen_toast_copy_builds_localized_inline_exit_sentences() {
+        let en_esc = super::fullscreen_toast_copy(super::Language::English, true);
+        assert_eq!(en_esc.prefix, "Press Esc or ");
+        assert_eq!(en_esc.action, "Exit");
+        assert_eq!(en_esc.suffix, " to leave full screen");
+
+        let ru_f11 = super::fullscreen_toast_copy(super::Language::Russian, false);
+        assert_eq!(ru_f11.prefix, "Нажмите F11 или ");
+        assert_eq!(ru_f11.action, "Выйти");
+        assert_eq!(ru_f11.suffix, ", чтобы покинуть полноэкранный режим");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn popup_noactivate_hook_sets_exstyle_and_returns_ma_noactivate_without_eating_clicks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_WNDPROC,
+            GetWindowLongPtrW, MA_ACTIVATE, MA_NOACTIVATE, SendMessageW, SetWindowLongPtrW,
+            WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE, WS_POPUP,
+        };
+
+        static CLICKS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "system" fn fake_gpui_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_MOUSEACTIVATE {
+                return MA_ACTIVATE as LRESULT;
+            }
+            if msg == WM_LBUTTONDOWN {
+                CLICKS.fetch_add(1, Ordering::SeqCst);
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        CLICKS.store(0, Ordering::SeqCst);
+        let class_static: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let title: Vec<u16> = "vetra-noactivate-test\0".encode_utf16().collect();
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                class_static.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                40,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert!(!hwnd.is_null(), "expected test popup HWND");
+            let fn_ptr: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+                fake_gpui_wndproc;
+            let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, fn_ptr as usize as isize);
+
+            // Calling twice must be idempotent (never self-recursing on `GWLP_WNDPROC`).
+            super::ensure_noactivate_popup_hwnd(hwnd);
+            super::ensure_noactivate_popup_hwnd(hwnd);
+
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let ma_res = SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0);
+            let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, 1, 0);
+            let _ = DestroyWindow(hwnd);
+
+            assert_ne!(
+                ex_style & (WS_EX_NOACTIVATE as isize),
+                0,
+                "expected WS_EX_NOACTIVATE on fullscreen toast HWND"
+            );
+            assert_eq!(
+                ma_res, MA_NOACTIVATE as LRESULT,
+                "expected WM_MOUSEACTIVATE to return MA_NOACTIVATE instead of MA_ACTIVATE"
+            );
+            assert_eq!(
+                CLICKS.load(Ordering::SeqCst),
+                1,
+                "expected mouse clicks to still dispatch after MA_NOACTIVATE"
+            );
+        }
     }
 }

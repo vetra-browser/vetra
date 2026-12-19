@@ -63,6 +63,54 @@ fn find_live_gpui_window_hwnd(target_pid: u32) -> windows_sys::Win32::Foundation
 }
 
 #[cfg(target_os = "windows")]
+fn find_secondary_gpui_window_hwnd(
+    target_pid: u32,
+    primary_hwnd: windows_sys::Win32::Foundation::HWND,
+) -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId,
+    };
+
+    struct SearchCtx {
+        target_pid: u32,
+        primary_hwnd: HWND,
+        found_hwnd: HWND,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam as *mut SearchCtx) };
+        if hwnd == ctx.primary_hwnd {
+            return 1;
+        }
+        let mut win_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut win_pid) };
+        if win_pid == ctx.target_pid {
+            let mut buf = [0u16; 64];
+            let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+            if len > 0 {
+                let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+                if class_name == "Zed::Window" {
+                    ctx.found_hwnd = hwnd;
+                    return 0;
+                }
+            }
+        }
+        1
+    }
+
+    let mut ctx = SearchCtx {
+        target_pid,
+        primary_hwnd,
+        found_hwnd: std::ptr::null_mut(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), &mut ctx as *mut SearchCtx as isize);
+    }
+    ctx.found_hwnd
+}
+
+#[cfg(target_os = "windows")]
 fn read_window_title(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
 
@@ -1362,8 +1410,9 @@ fn expands_window_and_cef_viewport_to_full_monitor_on_html5_fullscreen() {
         GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetWindowRect, PostMessageW, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-        WM_LBUTTONUP,
+        GWL_EXSTYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect, IsWindow, MA_NOACTIVATE,
+        PostMessageW, SendMessageW, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEACTIVATE, WM_PAINT, WS_EX_NOACTIVATE,
     };
 
     const FULLSCREEN_HTML: &[u8] = br#"<!doctype html>
@@ -1586,6 +1635,10 @@ document.addEventListener('fullscreenchange', () => {
     let enter_deadline = Instant::now() + Duration::from_secs(5);
     let mut entered_js = false;
     let mut expanded_to_monitor = false;
+    let mut toast_client_during_fs: Option<(i32, i32)> = None;
+    let mut toast_hwnd_initial = std::ptr::null_mut();
+    let mut toast_has_noactivate_exstyle = false;
+    let mut toast_returns_ma_noactivate = false;
     while Instant::now() < enter_deadline {
         if child.try_wait().expect("poll child").is_some() {
             break;
@@ -1598,7 +1651,31 @@ document.addEventListener('fullscreenchange', () => {
         let gpui_rc = window_rect(gpui_hwnd);
         let (gpui_client_w, gpui_client_h) = client_size(gpui_hwnd);
         let live_cef = find_cef_widget_child_hwnd(gpui_hwnd);
-        if entered_js && !live_cef.is_null() {
+        let toast_hwnd = find_secondary_gpui_window_hwnd(pid, gpui_hwnd);
+        if !toast_hwnd.is_null() {
+            let cs = client_size(toast_hwnd);
+            toast_client_during_fs = Some(cs);
+            let ex_style = unsafe { GetWindowLongPtrW(toast_hwnd, GWL_EXSTYLE) };
+            let has_noact = (ex_style & (WS_EX_NOACTIVATE as isize)) != 0;
+            if has_noact && (36..=120).contains(&cs.1) {
+                toast_hwnd_initial = toast_hwnd;
+                toast_has_noactivate_exstyle = true;
+                let ma = unsafe {
+                    SendMessageW(
+                        toast_hwnd,
+                        WM_MOUSEACTIVATE,
+                        gpui_hwnd as usize,
+                        ((WM_LBUTTONDOWN as isize) << 16) | 1,
+                    )
+                };
+                toast_returns_ma_noactivate = ma == MA_NOACTIVATE as isize;
+            }
+        }
+        if entered_js
+            && !live_cef.is_null()
+            && !toast_hwnd_initial.is_null()
+            && toast_has_noactivate_exstyle
+        {
             let cef_rc = window_rect(live_cef);
             let cef_w = cef_rc.right - cef_rc.left;
             let cef_h = cef_rc.bottom - cef_rc.top;
@@ -1614,6 +1691,47 @@ document.addEventListener('fullscreenchange', () => {
             }
         }
         std::thread::sleep(Duration::from_millis(60));
+    }
+
+    // 1b. Clicking `×` on the fullscreen plaque must dismiss ONLY the plaque without leaving fullscreen.
+    let mut dismissed_toast_without_exiting_fs = false;
+    if expanded_to_monitor && !toast_hwnd_initial.is_null() {
+        let (tw, th) = client_size(toast_hwnd_initial);
+        let scale = (th as f32 / 40.0).max(0.5);
+        let close_x = (tw - (21.0 * scale).round() as i32).max(1);
+        let close_y = (th / 2).max(1);
+        let close_lparam: isize = ((close_y as isize) << 16) | ((close_x as isize) & 0xFFFF);
+        unsafe {
+            let _ = SendMessageW(toast_hwnd_initial, WM_PAINT, 0, 0);
+            let _ = PostMessageW(
+                toast_hwnd_initial,
+                WM_LBUTTONDOWN,
+                MK_LBUTTON_WPARAM,
+                close_lparam,
+            );
+            let _ = PostMessageW(toast_hwnd_initial, WM_LBUTTONUP, 0, close_lparam);
+        }
+        let dismiss_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dismiss_deadline {
+            unsafe {
+                if IsWindow(toast_hwnd_initial) != 0 {
+                    let _ = PostMessageW(toast_hwnd_initial, WM_PAINT, 0, 0);
+                }
+            }
+            if find_secondary_gpui_window_hwnd(pid, gpui_hwnd).is_null() {
+                let (cw, ch) = client_size(gpui_hwnd);
+                let any_exit = fs_events
+                    .lock()
+                    .expect("fs_events lock")
+                    .iter()
+                    .any(|e| e == "active=false");
+                if cw == monitor_w && ch == monitor_h && !any_exit {
+                    dismissed_toast_without_exiting_fs = true;
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     let fs_gpui_rc = window_rect(gpui_hwnd);
@@ -1686,6 +1804,7 @@ document.addEventListener('fullscreenchange', () => {
         }
         let esc_enter_deadline = Instant::now() + Duration::from_secs(5);
         let mut entered_for_esc = false;
+        let mut esc_toast_hwnd = std::ptr::null_mut();
         while Instant::now() < esc_enter_deadline {
             let enter_count = fs_events
                 .lock()
@@ -1694,16 +1813,43 @@ document.addEventListener('fullscreenchange', () => {
                 .filter(|e| e.as_str() == "active=true")
                 .count();
             let (cw, ch) = client_size(gpui_hwnd);
-            if enter_count >= 2 && cw == monitor_w && ch == monitor_h {
-                entered_for_esc = true;
-                break;
+            let candidate_toast = find_secondary_gpui_window_hwnd(pid, gpui_hwnd);
+            if enter_count >= 2 && cw == monitor_w && ch == monitor_h && !candidate_toast.is_null()
+            {
+                let (_, th) = client_size(candidate_toast);
+                if (36..=120).contains(&th) {
+                    esc_toast_hwnd = candidate_toast;
+                    entered_for_esc = true;
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(40));
         }
 
         if entered_for_esc {
+            // Click neutral prefix text on the plaque first, then press Escape (must still exit!).
+            if !esc_toast_hwnd.is_null() {
+                let (_, th) = client_size(esc_toast_hwnd);
+                let scale = (th as f32 / 40.0).max(0.5);
+                let bg_x = (24.0 * scale).round().max(2.0) as i32;
+                let bg_y = (th / 2).max(1);
+                let bg_lparam: isize = ((bg_y as isize) << 16) | ((bg_x as isize) & 0xFFFF);
+                unsafe {
+                    let _ = SendMessageW(esc_toast_hwnd, WM_PAINT, 0, 0);
+                    let _ =
+                        PostMessageW(esc_toast_hwnd, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, bg_lparam);
+                    let _ = PostMessageW(esc_toast_hwnd, WM_LBUTTONUP, 0, bg_lparam);
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+
             const VK_ESCAPE: usize = 0x1B;
-            let esc_target = find_cef_widget_child_hwnd(gpui_hwnd);
+            let esc_target = if !esc_toast_hwnd.is_null() {
+                // Also exercises FullscreenToastView's own Escape fallback directly on the plaque!
+                esc_toast_hwnd
+            } else {
+                find_cef_widget_child_hwnd(gpui_hwnd)
+            };
             unsafe {
                 let _ = PostMessageW(esc_target, WM_KEYDOWN, VK_ESCAPE, 0x0001_0001);
                 let _ = PostMessageW(esc_target, WM_KEYUP, VK_ESCAPE, 0xC001_0001u32 as isize);
@@ -1736,9 +1882,92 @@ document.addEventListener('fullscreenchange', () => {
         }
     }
 
+    // 3b. Re-enter HTML5 fullscreen, then click the inline "Exit" link on the plaque -> must exit
+    //     renderer fullscreen and restore windowed size + #chrome purely via mouse click.
+    let mut restored_on_toast_exit_link = false;
+    if restored_on_escape {
+        let link_enter_cef = find_cef_widget_child_hwnd(gpui_hwnd);
+        unsafe {
+            let _ = PostMessageW(
+                link_enter_cef,
+                WM_LBUTTONDOWN,
+                MK_LBUTTON_WPARAM,
+                click_lparam,
+            );
+            let _ = PostMessageW(link_enter_cef, WM_LBUTTONUP, 0, click_lparam);
+        }
+        let link_enter_deadline = Instant::now() + Duration::from_secs(5);
+        let mut link_toast_hwnd = std::ptr::null_mut();
+        while Instant::now() < link_enter_deadline {
+            let enter_count = fs_events
+                .lock()
+                .expect("fs_events lock")
+                .iter()
+                .filter(|e| e.as_str() == "active=true")
+                .count();
+            let (cw, ch) = client_size(gpui_hwnd);
+            let candidate_toast = find_secondary_gpui_window_hwnd(pid, gpui_hwnd);
+            if enter_count >= 3 && cw == monitor_w && ch == monitor_h && !candidate_toast.is_null()
+            {
+                let (_, th) = client_size(candidate_toast);
+                if (36..=120).contains(&th) {
+                    link_toast_hwnd = candidate_toast;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        if !link_toast_hwnd.is_null() {
+            let (tw, th) = client_size(link_toast_hwnd);
+            let scale = (th as f32 / 40.0).max(0.5);
+            let tw_logical = tw as f32 / scale;
+            let text_w_logical = (tw_logical - 68.0).max(100.0);
+            let exit_link_x = ((15.0 + 0.395 * text_w_logical) * scale).round() as i32;
+            let exit_link_y = (th / 2).max(1);
+            let exit_link_lparam: isize =
+                ((exit_link_y as isize) << 16) | ((exit_link_x as isize) & 0xFFFF);
+            unsafe {
+                let _ = SendMessageW(link_toast_hwnd, WM_PAINT, 0, 0);
+                let _ = PostMessageW(
+                    link_toast_hwnd,
+                    WM_LBUTTONDOWN,
+                    MK_LBUTTON_WPARAM,
+                    exit_link_lparam,
+                );
+                let _ = PostMessageW(link_toast_hwnd, WM_LBUTTONUP, 0, exit_link_lparam);
+            }
+            let link_exit_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < link_exit_deadline {
+                let gpui_rc = window_rect(gpui_hwnd);
+                let win_w = gpui_rc.right - gpui_rc.left;
+                let win_h = gpui_rc.bottom - gpui_rc.top;
+                let exited_count = fs_events
+                    .lock()
+                    .expect("fs_events lock")
+                    .iter()
+                    .filter(|e| e.as_str() == "active=false")
+                    .count();
+                let live_cef = find_cef_widget_child_hwnd(gpui_hwnd);
+                if exited_count >= 3 && !live_cef.is_null() {
+                    let cef_rc = window_rect(live_cef);
+                    let top_offset = cef_rc.top - gpui_rc.top;
+                    if win_w == initial_win_w
+                        && win_h == initial_win_h
+                        && top_offset == initial_top_offset
+                    {
+                        restored_on_toast_exit_link = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
     // 4. Re-enter HTML5 fullscreen, then open a new tab -> must exit fullscreen & restore chrome.
     let mut restored_on_tab_switch = false;
-    if restored_on_escape {
+    if restored_on_toast_exit_link {
         let reenter_cef = find_cef_widget_child_hwnd(gpui_hwnd);
         unsafe {
             let _ = PostMessageW(reenter_cef, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, click_lparam);
@@ -1773,7 +2002,7 @@ document.addEventListener('fullscreenchange', () => {
                     .iter()
                     .filter(|e| e.as_str() == "active=false")
                     .count();
-                if win_w == initial_win_w && win_h == initial_win_h && exited_count >= 3 {
+                if win_w == initial_win_w && win_h == initial_win_h && exited_count >= 4 {
                     restored_on_tab_switch = true;
                     break;
                 }
@@ -1814,13 +2043,30 @@ document.addEventListener('fullscreenchange', () => {
         fs_cef_rc.right,
         fs_cef_rc.bottom,
     );
+    let (toast_w, toast_h) = toast_client_during_fs.unwrap_or((0, 0));
+    assert!(
+        (200..=1400).contains(&toast_w) && (36..=120).contains(&toast_h),
+        "expected fullscreen exit toast popup HWND to size cleanly to compact card (~40px logical height), got client_size={toast_client_during_fs:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        toast_has_noactivate_exstyle && toast_returns_ma_noactivate,
+        "expected fullscreen toast popup HWND to carry WS_EX_NOACTIVATE ({toast_has_noactivate_exstyle}) and answer WM_MOUSEACTIVATE with MA_NOACTIVATE ({toast_returns_ma_noactivate})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        dismissed_toast_without_exiting_fs,
+        "expected clicking × on fullscreen plaque to dismiss only the plaque while keeping HTML5 fullscreen active, events={recorded_events:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
     assert!(
         restored_windowed,
         "expected exiting HTML5 fullscreen to restore windowed size ({initial_win_w}x{initial_win_h}) and #chrome offset ({initial_top_offset}), events={recorded_events:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         restored_on_escape,
-        "expected pressing Escape in HTML5 fullscreen to exit renderer fullscreen and restore windowed size + #chrome offset, events={recorded_events:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "expected pressing Escape after clicking fullscreen plaque to exit renderer fullscreen and restore windowed size + #chrome offset, events={recorded_events:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        restored_on_toast_exit_link,
+        "expected clicking inline 'Exit' link on fullscreen plaque to exit renderer fullscreen and restore windowed size + #chrome offset, events={recorded_events:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         restored_on_tab_switch,

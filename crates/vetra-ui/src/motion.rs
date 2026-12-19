@@ -44,6 +44,30 @@ pub const CARET_SOLID_HOLD: Duration = Duration::from_millis(420);
 /// Period of smooth address-bar caret breathing once idle.
 pub const CARET_BLINK_PERIOD: Duration = Duration::from_millis(1060);
 
+/// Duration of `#chrome` top-down slide reveal when exiting fullscreen.
+pub const FULLSCREEN_CHROME_REVEAL_DURATION: Duration = Duration::from_millis(170);
+
+/// Slide-down entrance duration of the floating fullscreen hint pill.
+pub const FULLSCREEN_TOAST_ENTER: Duration = Duration::from_millis(180);
+
+/// Steady hold duration of the floating fullscreen hint pill before retracting.
+pub const FULLSCREEN_TOAST_HOLD: Duration = Duration::from_millis(2200);
+
+/// Slide-up exit duration of the floating fullscreen hint pill.
+pub const FULLSCREEN_TOAST_EXIT: Duration = Duration::from_millis(170);
+
+/// Dwell delay before retracting the fullscreen hint banner after the cursor leaves the top-center zone.
+pub const FULLSCREEN_TOAST_HOVER_DISMISS_DELAY: Duration = Duration::from_millis(450);
+
+/// Resting logical distance from the top monitor edge to the fullscreen hint card.
+pub const FULLSCREEN_TOAST_TOP_OFFSET_PX: f32 = 12.0;
+
+/// Fixed logical height of the fullscreen hint card (`WindowKind::PopUp` matches this 1:1).
+pub const FULLSCREEN_TOAST_HEIGHT_PX: f32 = 40.0;
+
+/// Vertical trigger strip thickness at the top-center edge of a fullscreen monitor.
+pub const FULLSCREEN_TOP_TRIGGER_Y_PX: f32 = 6.0;
+
 /// Critically damped ($\zeta = 1.0$, ~105ms settle) spring for hover, press tint, and focus borders.
 pub const fn effects_fast_spring() -> SpringConfig {
     // omega_0 = 70.8 -> settle ~= 7.43 / 70.8 ~= 105ms, c = 2 * 1.0 * 70.8 = 141.6
@@ -393,6 +417,253 @@ pub fn caret_blink_alpha(elapsed_since_interaction: Duration, reduce_motion: boo
     // Cosine wave starting at peak (1.0) at phase=0, dipping smoothly to 0.14 at phase=0.5.
     let wave = 0.5 * (1.0 + (phase * std::f32::consts::TAU).cos());
     0.14 + 0.86 * wave
+}
+
+/// Computes `(phase, settled)` in `0.0..=1.0` for sliding `#chrome` smoothly back into view
+/// after exiting fullscreen without altering `#chrome`'s outer layout box height.
+pub fn fullscreen_chrome_reveal_phase(
+    started_at: Option<Instant>,
+    now: Instant,
+    reduce_motion: bool,
+) -> (f32, bool) {
+    let Some(start) = started_at.filter(|_| !reduce_motion) else {
+        return (1.0, true);
+    };
+    let elapsed = now.saturating_duration_since(start);
+    if elapsed >= FULLSCREEN_CHROME_REVEAL_DURATION {
+        (1.0, true)
+    } else {
+        let raw = (elapsed.as_secs_f32() / FULLSCREEN_CHROME_REVEAL_DURATION.as_secs_f32())
+            .clamp(0.0, 1.0);
+        (m3_emphasized_decelerate(raw), false)
+    }
+}
+
+/// Computes `(phase, should_close)` in `0.0..=1.0` for the floating fullscreen hint capsule
+/// (smooth M3 decelerate slide-in -> steady hold -> fast M3 accelerate slide-out).
+pub fn fullscreen_toast_phase(elapsed: Duration, reduce_motion: bool) -> (f32, bool) {
+    let exit_start = FULLSCREEN_TOAST_ENTER + FULLSCREEN_TOAST_HOLD;
+    if reduce_motion {
+        return if elapsed >= exit_start {
+            (0.0, true)
+        } else {
+            (1.0, false)
+        };
+    }
+    if elapsed < FULLSCREEN_TOAST_ENTER {
+        let raw = (elapsed.as_secs_f32() / FULLSCREEN_TOAST_ENTER.as_secs_f32()).clamp(0.0, 1.0);
+        (m3_emphasized_decelerate(raw), false)
+    } else if elapsed < exit_start {
+        (1.0, false)
+    } else {
+        let exit_elapsed = elapsed - exit_start;
+        if exit_elapsed >= FULLSCREEN_TOAST_EXIT {
+            (0.0, true)
+        } else {
+            let raw =
+                (exit_elapsed.as_secs_f32() / FULLSCREEN_TOAST_EXIT.as_secs_f32()).clamp(0.0, 1.0);
+            (1.0 - m3_emphasized_accelerate(raw), false)
+        }
+    }
+}
+
+fn fullscreen_top_center_trigger_width(client_width: f32, toast_width: f32) -> f32 {
+    (client_width * 0.28)
+        .clamp(320.0, 560.0)
+        .max(toast_width + 32.0)
+        .min(client_width.max(1.0))
+}
+
+/// Returns `true` when the cursor hits the top-center edge of a fullscreen monitor to reveal
+/// the fullscreen exit banner (ignoring top-left and top-right corners).
+pub fn is_fullscreen_top_center_trigger(
+    x: f32,
+    y: f32,
+    client_width: f32,
+    client_height: f32,
+    toast_width: f32,
+) -> bool {
+    if client_width <= 1.0 || client_height <= 1.0 {
+        return false;
+    }
+    if !(-2.0..=FULLSCREEN_TOP_TRIGGER_Y_PX).contains(&y) {
+        return false;
+    }
+    let center_x = client_width * 0.5;
+    let half_w = fullscreen_top_center_trigger_width(client_width, toast_width) * 0.5;
+    (x - center_x).abs() <= half_w
+}
+
+/// Returns `true` while the cursor remains in the padded top-center region spanning from the
+/// top bezel down across the fullscreen exit banner (`trigger_zone` is strictly inside this zone).
+pub fn is_fullscreen_toast_keep_zone(
+    x: f32,
+    y: f32,
+    client_width: f32,
+    client_height: f32,
+    toast_width: f32,
+) -> bool {
+    if client_width <= 1.0 || client_height <= 1.0 {
+        return false;
+    }
+    let keep_bottom = FULLSCREEN_TOAST_TOP_OFFSET_PX + FULLSCREEN_TOAST_HEIGHT_PX + 18.0;
+    if !(-8.0..=keep_bottom).contains(&y) || y > client_height {
+        return false;
+    }
+    let center_x = client_width * 0.5;
+    let keep_w = (toast_width + 56.0)
+        .max(fullscreen_top_center_trigger_width(
+            client_width,
+            toast_width,
+        ))
+        .min(client_width);
+    (x - center_x).abs() <= keep_w * 0.5
+}
+
+/// Spring-driven slide & hold controller for the fullscreen exit banner, supporting automatic
+/// enter hold, top-center cursor pinning, mid-flight reversal, and `reduce_motion`.
+#[derive(Clone, Debug)]
+pub struct FullscreenToastMotion {
+    target_visible: bool,
+    dismissed: bool,
+    pinned_by_cursor: bool,
+    auto_hide_at: Option<Instant>,
+    spring: SpringState,
+    settled: bool,
+    last_step: Instant,
+}
+
+impl FullscreenToastMotion {
+    pub fn new(opened_by_cursor: bool, now: Instant, reduce_motion: bool) -> Self {
+        let auto_hide_at = if opened_by_cursor {
+            None
+        } else {
+            Some(now + FULLSCREEN_TOAST_ENTER + FULLSCREEN_TOAST_HOLD)
+        };
+        Self {
+            target_visible: true,
+            dismissed: false,
+            pinned_by_cursor: opened_by_cursor,
+            auto_hide_at,
+            spring: SpringState {
+                position: if reduce_motion { 1.0 } else { 0.0 },
+                velocity: 0.0,
+            },
+            settled: reduce_motion,
+            last_step: now,
+        }
+    }
+
+    pub fn auto_hide_deadline(&self) -> Option<Instant> {
+        if self.pinned_by_cursor || !self.target_visible {
+            None
+        } else {
+            self.auto_hide_at
+        }
+    }
+
+    fn set_target(&mut self, visible: bool, now: Instant, reduce_motion: bool) {
+        if self.target_visible == visible {
+            return;
+        }
+        let _ = self.step_spring_only(now, reduce_motion);
+        self.target_visible = visible;
+        self.last_step = now;
+        if reduce_motion {
+            self.spring = SpringState {
+                position: if visible { 1.0 } else { 0.0 },
+                velocity: 0.0,
+            };
+            self.settled = true;
+        } else {
+            self.settled = false;
+        }
+    }
+
+    /// Explicitly dismisses the banner (e.g. via the `×` close button), smoothly sliding it up
+    /// even while the cursor remains over the banner.
+    pub fn dismiss(&mut self, now: Instant, reduce_motion: bool) {
+        if self.dismissed {
+            return;
+        }
+        self.dismissed = true;
+        self.pinned_by_cursor = false;
+        self.auto_hide_at = None;
+        self.set_target(false, now, reduce_motion);
+    }
+
+    /// Updates cursor keep-zone pinning, returning `true` when visibility target or deadline changed.
+    pub fn set_cursor_pinned(&mut self, pinned: bool, now: Instant, reduce_motion: bool) -> bool {
+        if self.dismissed {
+            return false;
+        }
+        if pinned {
+            let changed =
+                !self.pinned_by_cursor || !self.target_visible || self.auto_hide_at.is_some();
+            self.pinned_by_cursor = true;
+            self.auto_hide_at = None;
+            self.set_target(true, now, reduce_motion);
+            changed
+        } else if self.pinned_by_cursor {
+            self.pinned_by_cursor = false;
+            let hover_deadline = now + FULLSCREEN_TOAST_HOVER_DISMISS_DELAY;
+            self.auto_hide_at = Some(
+                self.auto_hide_at
+                    .map_or(hover_deadline, |prev| prev.max(hover_deadline)),
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn step_spring_only(&mut self, now: Instant, reduce_motion: bool) -> (f32, bool) {
+        let target = if self.target_visible { 1.0 } else { 0.0 };
+        if reduce_motion {
+            self.spring = SpringState {
+                position: target,
+                velocity: 0.0,
+            };
+            self.settled = true;
+            self.last_step = now;
+            return (target, true);
+        }
+
+        let dt = now
+            .saturating_duration_since(self.last_step)
+            .as_secs_f32()
+            .min(1.0);
+        self.last_step = now;
+        if dt > 0.0 && !self.settled {
+            let cfg = spring_for_duration_ms(175, 1.0).unwrap_or_else(effects_standard_spring);
+            self.spring = cfg.step(self.spring, target, dt);
+            if cfg.is_settled(self.spring, target, SPRING_SETTLE_EPSILON) {
+                self.spring = SpringState {
+                    position: target,
+                    velocity: 0.0,
+                };
+                self.settled = true;
+            }
+        }
+        (self.spring.position.clamp(0.0, 1.0), self.settled)
+    }
+
+    /// Advances toast motion to `now`, returning `(phase, animating, should_close)`.
+    pub fn step(&mut self, now: Instant, reduce_motion: bool) -> (f32, bool, bool) {
+        if !self.pinned_by_cursor
+            && self.target_visible
+            && let Some(deadline) = self.auto_hide_at
+            && now >= deadline
+        {
+            self.auto_hide_at = None;
+            self.set_target(false, deadline, reduce_motion);
+        }
+
+        let (phase, settled) = self.step_spring_only(now, reduce_motion);
+        let should_close = !self.target_visible && settled;
+        let animating = !settled && !reduce_motion;
+        (phase, animating, should_close)
+    }
 }
 
 /// Coordinates smooth GPUI slide/opacity animation of `#tab-bar` with single-shot native CEF
@@ -1104,5 +1375,187 @@ mod tests {
 
         assert!(ghost.is_finished(t0 + Duration::from_millis(180), false));
         assert!(ghost.is_finished(t0, true));
+    }
+
+    #[test]
+    fn fullscreen_chrome_reveal_slides_in_and_respects_reduce_motion() {
+        let t0 = Instant::now();
+        assert_eq!(fullscreen_chrome_reveal_phase(None, t0, false), (1.0, true));
+        assert_eq!(
+            fullscreen_chrome_reveal_phase(Some(t0), t0, true),
+            (1.0, true)
+        );
+
+        let (p0, s0) = fullscreen_chrome_reveal_phase(Some(t0), t0, false);
+        assert!(p0.abs() < 1e-4 && !s0);
+
+        let (p_mid, s_mid) =
+            fullscreen_chrome_reveal_phase(Some(t0), t0 + Duration::from_millis(70), false);
+        assert!(p_mid > 0.25 && p_mid < 0.99 && !s_mid);
+
+        let (p_end, s_end) =
+            fullscreen_chrome_reveal_phase(Some(t0), t0 + Duration::from_millis(200), false);
+        assert!((p_end - 1.0).abs() < 1e-4 && s_end);
+    }
+
+    #[test]
+    fn fullscreen_toast_slides_in_holds_slides_out_and_respects_reduce_motion() {
+        let (p0, close0) = fullscreen_toast_phase(Duration::ZERO, false);
+        assert!(p0.abs() < 1e-4 && !close0);
+
+        let (p_enter, close_enter) = fullscreen_toast_phase(Duration::from_millis(80), false);
+        assert!(p_enter > 0.2 && p_enter < 0.99 && !close_enter);
+
+        let (p_hold, close_hold) = fullscreen_toast_phase(Duration::from_millis(600), false);
+        assert!((p_hold - 1.0).abs() < 1e-4 && !close_hold);
+
+        let exit_probe = FULLSCREEN_TOAST_ENTER + FULLSCREEN_TOAST_HOLD + Duration::from_millis(85);
+        let (p_exit, close_exit) = fullscreen_toast_phase(exit_probe, false);
+        assert!(p_exit > 0.05 && p_exit < 0.95 && !close_exit);
+
+        let after_total = FULLSCREEN_TOAST_ENTER
+            + FULLSCREEN_TOAST_HOLD
+            + FULLSCREEN_TOAST_EXIT
+            + Duration::from_millis(10);
+        let (p_done, close_done) = fullscreen_toast_phase(after_total, false);
+        assert!(p_done.abs() < 1e-4 && close_done);
+
+        // With `reduce_motion`: static 1.0 during hold, then closes cleanly once hold expires.
+        assert_eq!(
+            fullscreen_toast_phase(Duration::from_millis(20), true),
+            (1.0, false)
+        );
+        assert_eq!(
+            fullscreen_toast_phase(FULLSCREEN_TOAST_ENTER + FULLSCREEN_TOAST_HOLD, true),
+            (0.0, true)
+        );
+    }
+
+    #[test]
+    fn fullscreen_toast_motion_supports_enter_hold_hover_pin_and_midflight_reversal() {
+        let t0 = Instant::now();
+        let mut toast = FullscreenToastMotion::new(false, t0, false);
+        let (p0, anim0, close0) = toast.step(t0, false);
+        assert!(p0.abs() < 1e-4 && anim0 && !close0);
+
+        let (p_mid, anim_mid, close_mid) = toast.step(t0 + Duration::from_millis(70), false);
+        assert!(p_mid > 0.25 && p_mid < 0.99 && anim_mid && !close_mid);
+
+        let t_settled = t0 + Duration::from_millis(260);
+        let (p_hold, anim_hold, close_hold) = toast.step(t_settled, false);
+        assert!((p_hold - 1.0).abs() < 1e-3 && !anim_hold && !close_hold);
+        assert!(toast.auto_hide_deadline().is_some());
+
+        // Once hold expires, it begins sliding back up; entering keep-zone mid-exit reverses smoothly.
+        let t_retract =
+            t0 + FULLSCREEN_TOAST_ENTER + FULLSCREEN_TOAST_HOLD + Duration::from_millis(70);
+        let (p_retract, anim_retract, close_retract) = toast.step(t_retract, false);
+        assert!(p_retract > 0.05 && p_retract < 0.90 && anim_retract && !close_retract);
+
+        assert!(toast.set_cursor_pinned(true, t_retract, false));
+        assert!(toast.auto_hide_deadline().is_none());
+        let (p_rev, _anim_rev, close_rev) =
+            toast.step(t_retract + Duration::from_millis(90), false);
+        assert!(
+            p_rev > p_retract && !close_rev,
+            "re-entering keep-zone must reverse upward retraction back down, got {p_retract} -> {p_rev}"
+        );
+
+        // Stays open indefinitely while cursor remains pinned in keep-zone.
+        let t_pinned_long = t_retract + Duration::from_secs(5);
+        let (p_pinned, anim_pinned, close_pinned) = toast.step(t_pinned_long, false);
+        assert!((p_pinned - 1.0).abs() < 1e-3 && !anim_pinned && !close_pinned);
+
+        // Leaving keep-zone schedules short hover-dismiss delay, then slides up and closes.
+        assert!(toast.set_cursor_pinned(false, t_pinned_long, false));
+        let t_after_leave =
+            t_pinned_long + FULLSCREEN_TOAST_HOVER_DISMISS_DELAY + Duration::from_millis(260);
+        let _ = toast.step(
+            t_pinned_long + FULLSCREEN_TOAST_HOVER_DISMISS_DELAY + Duration::from_millis(20),
+            false,
+        );
+        let (p_closed, anim_closed, close_closed) = toast.step(t_after_leave, false);
+        assert!(p_closed.abs() < 1e-3 && !anim_closed && close_closed);
+
+        // Hover-opened toast with `reduce_motion` snaps to 1.0 and closes cleanly after unpin delay.
+        let mut instant_toast = FullscreenToastMotion::new(true, t0, true);
+        assert_eq!(instant_toast.step(t0, true), (1.0, false, false));
+        assert_eq!(
+            instant_toast.step(t0 + Duration::from_secs(10), true),
+            (1.0, false, false)
+        );
+        assert!(instant_toast.set_cursor_pinned(false, t0 + Duration::from_secs(10), true));
+        assert_eq!(
+            instant_toast.step(
+                t0 + Duration::from_secs(10) + FULLSCREEN_TOAST_HOVER_DISMISS_DELAY,
+                true
+            ),
+            (0.0, false, true)
+        );
+    }
+
+    #[test]
+    fn fullscreen_toast_motion_dismiss_overrides_cursor_pin_and_slides_out() {
+        let t0 = Instant::now();
+        let mut toast = FullscreenToastMotion::new(true, t0, false);
+        let t_open = t0 + Duration::from_millis(260);
+        let (p_open, anim_open, close_open) = toast.step(t_open, false);
+        assert!((p_open - 1.0).abs() < 1e-3 && !anim_open && !close_open);
+
+        // User clicks `×` while cursor is hovering directly over the plaque.
+        toast.dismiss(t_open, false);
+        assert!(!toast.set_cursor_pinned(true, t_open + Duration::from_millis(16), false));
+
+        let (p_mid, anim_mid, close_mid) = toast.step(t_open + Duration::from_millis(70), false);
+        assert!(
+            p_mid > 0.05 && p_mid < 0.90 && anim_mid && !close_mid,
+            "expected smooth upward slide after dismiss, got ({p_mid}, {anim_mid}, {close_mid})"
+        );
+
+        let (p_end, anim_end, close_end) = toast.step(t_open + Duration::from_millis(260), false);
+        assert!(p_end.abs() < 1e-3 && !anim_end && close_end);
+
+        // With `reduce_motion`, dismiss closes immediately.
+        let mut instant = FullscreenToastMotion::new(true, t0, true);
+        instant.dismiss(t0, true);
+        assert!(!instant.set_cursor_pinned(true, t0, true));
+        assert_eq!(instant.step(t0, true), (0.0, false, true));
+    }
+
+    #[test]
+    fn fullscreen_top_center_trigger_is_centered_and_strictly_inside_keep_zone() {
+        let w = 1920.0;
+        let h = 1080.0;
+        let toast_w = 280.0;
+
+        // Top-center triggers; top-left, top-right, and lower screen do not.
+        assert!(is_fullscreen_top_center_trigger(960.0, 0.0, w, h, toast_w));
+        assert!(is_fullscreen_top_center_trigger(960.0, 5.0, w, h, toast_w));
+        assert!(!is_fullscreen_top_center_trigger(120.0, 1.0, w, h, toast_w));
+        assert!(!is_fullscreen_top_center_trigger(
+            1820.0, 1.0, w, h, toast_w
+        ));
+        assert!(!is_fullscreen_top_center_trigger(
+            960.0, 24.0, w, h, toast_w
+        ));
+
+        // Moving down from y=0 onto the toast at y=12..52 stays inside keep-zone.
+        assert!(is_fullscreen_toast_keep_zone(960.0, 0.0, w, h, toast_w));
+        assert!(is_fullscreen_toast_keep_zone(960.0, 32.0, w, h, toast_w));
+        assert!(is_fullscreen_toast_keep_zone(960.0, 64.0, w, h, toast_w));
+        assert!(!is_fullscreen_toast_keep_zone(960.0, 120.0, w, h, toast_w));
+
+        // Every trigger point must be inside keep-zone so toast can never oscillate open/close.
+        for x_step in 0..=192 {
+            let x = x_step as f32 * 10.0;
+            for y in [-2.0_f32, 0.0, 3.0, 6.0] {
+                if is_fullscreen_top_center_trigger(x, y, w, h, toast_w) {
+                    assert!(
+                        is_fullscreen_toast_keep_zone(x, y, w, h, toast_w),
+                        "trigger point ({x}, {y}) escaped keep-zone"
+                    );
+                }
+            }
+        }
     }
 }
