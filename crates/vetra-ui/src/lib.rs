@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use vetra_core::model::normalize_url;
@@ -33,6 +33,127 @@ use crate::widgets::UiPalette;
 
 const APP_NAME: &str = "Vetra";
 const BUILTIN_SHORTCUTS: &[&str] = &["ctrl+t", "ctrl+w", "ctrl+l"];
+const TOP_EDGE_REVEAL_Y: f32 = 5.0;
+const TOP_EDGE_KEEP_SLOP_Y: f32 = 6.0;
+const DEFAULT_EXPANDED_CHROME_BOTTOM_Y: f32 = 92.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TopEdgePointerSample {
+    WindowMove {
+        x: f32,
+        y: f32,
+        client_width: f32,
+    },
+    LeavePoll {
+        x: f32,
+        y: f32,
+        client_width: f32,
+    },
+}
+
+fn apply_initial_auto_hide(state: &mut BrowserState, settings: &AppSettings) {
+    if settings.auto_hide_tabs {
+        state.set_panel_visible("tab-bar", false);
+    }
+}
+
+fn next_top_edge_state(
+    currently_near_top: bool,
+    sample: TopEdgePointerSample,
+    expanded_chrome_bottom_y: f32,
+    menu_popup_open: bool,
+) -> bool {
+    if currently_near_top && menu_popup_open {
+        return true;
+    }
+    if !currently_near_top {
+        return match sample {
+            TopEdgePointerSample::WindowMove {
+                x,
+                y,
+                client_width,
+            } => (0.0..client_width.max(1.0)).contains(&x) && (0.0..=TOP_EDGE_REVEAL_Y).contains(&y),
+            TopEdgePointerSample::LeavePoll { .. } => false,
+        };
+    }
+    let (x, y, client_width) = match sample {
+        TopEdgePointerSample::WindowMove {
+            x,
+            y,
+            client_width,
+        }
+        | TopEdgePointerSample::LeavePoll {
+            x,
+            y,
+            client_width,
+        } => (x, y, client_width),
+    };
+    let keep_bottom = expanded_chrome_bottom_y.max(TOP_EDGE_REVEAL_Y);
+    (0.0..client_width.max(1.0)).contains(&x) && (-TOP_EDGE_KEEP_SLOP_Y..=keep_bottom).contains(&y)
+}
+
+fn raw_window_hwnd_usize(window: &Window) -> usize {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(wh) = HasWindowHandle::window_handle(window)
+            && let raw_window_handle::RawWindowHandle::Win32(win32) = wh.as_raw()
+        {
+            return win32.hwnd.get() as usize;
+        }
+    }
+    let _ = window;
+    0
+}
+
+fn poll_client_cursor_logical(hwnd_raw: usize, scale: f32) -> Option<(f32, f32, f32)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, IsWindow};
+
+        if hwnd_raw == 0 {
+            return None;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return None;
+            }
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) == 0 {
+                return None;
+            }
+            if ScreenToClient(hwnd, &mut pt) == 0 {
+                return None;
+            }
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetClientRect(hwnd, &mut rc) == 0 {
+                return None;
+            }
+            let s = if scale.is_finite() && scale > 0.01 {
+                scale
+            } else {
+                1.0
+            };
+            return Some((
+                pt.x as f32 / s,
+                pt.y as f32 / s,
+                ((rc.right - rc.left).max(1) as f32) / s,
+            ));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, scale);
+        None
+    }
+}
 
 fn collect_intercepted_shortcuts(script_engine: Option<&ScriptEngine>) -> Vec<String> {
     let mut set: Vec<String> = BUILTIN_SHORTCUTS
@@ -167,8 +288,12 @@ struct VetraWindow {
     script_dirty: Arc<AtomicBool>,
     _watcher: Option<RecommendedWatcher>,
     pointer_near_top: bool,
+    expanded_chrome_bottom_y: Rc<RefCell<f32>>,
+    window_hwnd: Arc<AtomicUsize>,
+    window_scale_bits: Arc<AtomicU32>,
     settings: AppSettings,
     menu_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    menu_popup_opening: bool,
     menu_window: Option<WindowHandle<MenuPopupView>>,
     settings_window: Option<WindowHandle<SettingsView>>,
     about_window: Option<WindowHandle<AboutView>>,
@@ -204,6 +329,7 @@ impl VetraWindow {
 
         let stylesheet = load_stylesheet_file(&config.theme_path);
         let settings = AppSettings::load_from_file(&config.settings_path);
+        apply_initial_auto_hide(&mut state, &settings);
         let mut script_engine = match ScriptEngine::new() {
             Ok(se) => Some(se),
             Err(err) => {
@@ -250,11 +376,15 @@ impl VetraWindow {
 
         let host_attached = Rc::new(RefCell::new(false));
         let last_viewport = Rc::new(RefCell::new(ViewportRect::default()));
+        let window_hwnd = Arc::new(AtomicUsize::new(raw_window_hwnd_usize(window)));
+        let window_scale_bits = Arc::new(AtomicU32::new(window.scale_factor().to_bits()));
 
         // Spawn 16ms UI/engine pump loop (CEF message loop + hot-reload + idle tab discard).
         // Pump the engine OUTSIDE `this.update_in` so Win32 messages dispatched by CEF
         // cannot re-enter GPUI while `App` is mutably borrowed.
         let engine_for_pump = engine_rc.clone();
+        let hwnd_for_pump = window_hwnd.clone();
+        let scale_for_pump = window_scale_bits.clone();
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -267,8 +397,12 @@ impl VetraWindow {
                 if quitting.load(Ordering::Acquire) {
                     break;
                 }
+                let leave_poll = poll_client_cursor_logical(
+                    hwnd_for_pump.load(Ordering::Relaxed),
+                    f32::from_bits(scale_for_pump.load(Ordering::Relaxed)),
+                );
                 let keep_going = this.update_in(cx, |view, window, cx| {
-                    view.on_tick(window, cx);
+                    view.on_tick(leave_poll, window, cx);
                 });
                 if keep_going.is_err() {
                     break;
@@ -295,8 +429,12 @@ impl VetraWindow {
             script_dirty,
             _watcher: watcher,
             pointer_near_top: false,
+            expanded_chrome_bottom_y: Rc::new(RefCell::new(DEFAULT_EXPANDED_CHROME_BOTTOM_Y)),
+            window_hwnd,
+            window_scale_bits,
             settings,
             menu_btn_bounds: Rc::new(RefCell::new(None)),
+            menu_popup_opening: false,
             menu_window: None,
             settings_window: None,
             about_window: None,
@@ -313,8 +451,43 @@ impl VetraWindow {
         }
     }
 
-    fn on_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_tick(
+        &mut self,
+        leave_poll: Option<(f32, f32, f32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut needs_redraw = false;
+
+        if let Some(existing) = self.menu_window
+            && !cx
+                .windows()
+                .iter()
+                .any(|win| win.window_id() == existing.window_id())
+        {
+            self.menu_window = None;
+        }
+
+        if self.pointer_near_top && !window.is_window_hovered() {
+            let menu_open = self.is_menu_popup_open(cx);
+            let near_top = if let Some((x, y, client_width)) = leave_poll {
+                next_top_edge_state(
+                    self.pointer_near_top,
+                    TopEdgePointerSample::LeavePoll {
+                        x,
+                        y,
+                        client_width,
+                    },
+                    *self.expanded_chrome_bottom_y.borrow(),
+                    menu_open,
+                )
+            } else {
+                menu_open
+            };
+            if self.update_pointer_near_top(near_top) {
+                needs_redraw = true;
+            }
+        }
 
         // 1. Drain engine events (tick already ran outside App borrow).
         let events = self.engine.drain_events();
@@ -476,6 +649,36 @@ impl VetraWindow {
         cx.notify();
     }
 
+    fn is_menu_popup_open(&self, cx: &App) -> bool {
+        if self.menu_popup_opening {
+            return true;
+        }
+        self.menu_window.is_some_and(|handle| {
+            cx.windows()
+                .iter()
+                .any(|win| win.window_id() == handle.window_id())
+        })
+    }
+
+    fn update_pointer_near_top(&mut self, near_top: bool) -> bool {
+        if near_top == self.pointer_near_top {
+            return false;
+        }
+        self.pointer_near_top = near_top;
+        let mut changed = false;
+        if self.settings.auto_hide_tabs {
+            self.state.set_panel_visible("tab-bar", near_top);
+            changed = true;
+        }
+        if let Some(ref mut se) = self.script_engine
+            && let Ok(cmds) = se.emit_event(BrowserEvent::PointerTopEdge(near_top))
+        {
+            self.apply_script_commands(cmds);
+            changed = true;
+        }
+        changed
+    }
+
     fn toggle_menu_popup(
         &mut self,
         fallback_y: Pixels,
@@ -489,6 +692,7 @@ impl VetraWindow {
                 })
                 .is_ok();
             if was_open {
+                self.menu_popup_opening = false;
                 return;
             }
         }
@@ -539,6 +743,7 @@ impl VetraWindow {
             .detach();
         });
 
+        self.menu_popup_opening = true;
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
         let open_task = cx.open_window(
             WindowOptions {
@@ -561,10 +766,16 @@ impl VetraWindow {
         cx.spawn(async move |this, cx| match open_task.await {
             Ok(handle) => {
                 let _ = this.update(cx, |view, _| {
+                    view.menu_popup_opening = false;
                     view.menu_window = Some(handle);
                 });
             }
-            Err(err) => warn!(%err, "Failed to open menu popup"),
+            Err(err) => {
+                let _ = this.update(cx, |view, _| {
+                    view.menu_popup_opening = false;
+                });
+                warn!(%err, "Failed to open menu popup");
+            }
         })
         .detach();
     }
@@ -978,7 +1189,7 @@ impl VetraWindow {
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.address_dragging && self.address_focused {
@@ -987,23 +1198,18 @@ impl VetraWindow {
             cx.notify();
         }
 
-        let near_top = f32::from(event.position.y) <= 44.0;
-        if near_top != self.pointer_near_top {
-            self.pointer_near_top = near_top;
-            let mut changed = false;
-            if self.settings.auto_hide_tabs {
-                self.state.set_panel_visible("tab-bar", near_top);
-                changed = true;
-            }
-            if let Some(ref mut se) = self.script_engine
-                && let Ok(cmds) = se.emit_event(BrowserEvent::PointerTopEdge(near_top))
-            {
-                self.apply_script_commands(cmds);
-                changed = true;
-            }
-            if changed {
-                cx.notify();
-            }
+        let near_top = next_top_edge_state(
+            self.pointer_near_top,
+            TopEdgePointerSample::WindowMove {
+                x: f32::from(event.position.x),
+                y: f32::from(event.position.y),
+                client_width: f32::from(window.viewport_size().width),
+            },
+            *self.expanded_chrome_bottom_y.borrow(),
+            self.is_menu_popup_open(cx),
+        );
+        if self.update_pointer_near_top(near_top) {
+            cx.notify();
         }
     }
 
@@ -1353,13 +1559,22 @@ impl VetraWindow {
 impl Render for VetraWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_window_title(window);
+        if self.window_hwnd.load(Ordering::Relaxed) == 0 {
+            let hwnd = raw_window_hwnd_usize(window);
+            if hwnd != 0 {
+                self.window_hwnd.store(hwnd, Ordering::Relaxed);
+            }
+        }
+        self.window_scale_bits
+            .store(window.scale_factor().to_bits(), Ordering::Relaxed);
 
         let root_style = self.stylesheet.resolve(Some("root"), &[]);
         let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
+        let tab_bar_visible = self.state.is_panel_visible("tab-bar");
 
         // Respect CSS `order` on panels (#tab-bar vs #url-bar).
         let mut chrome_panels: Vec<(i32, gpui::Stateful<gpui::Div>)> = Vec::new();
-        if self.state.is_panel_visible("tab-bar") {
+        if tab_bar_visible {
             let order = self
                 .stylesheet
                 .resolve(Some("tab-bar"), &[])
@@ -1377,7 +1592,24 @@ impl Render for VetraWindow {
         }
         chrome_panels.sort_by_key(|(order, _)| *order);
 
-        let mut chrome = apply_style(div(), &chrome_style);
+        let expanded_bottom_slot = self.expanded_chrome_bottom_y.clone();
+        let chrome_bounds_probe = canvas(
+            move |bounds, _window, _cx| {
+                if tab_bar_visible {
+                    let bottom = f32::from(bounds.origin.y + bounds.size.height);
+                    if bottom > 0.0 {
+                        *expanded_bottom_slot.borrow_mut() = bottom;
+                    }
+                }
+            },
+            |_bounds, (), _window, _cx| {},
+        )
+        .absolute()
+        .inset_0();
+
+        let mut chrome = apply_style(div(), &chrome_style)
+            .relative()
+            .child(chrome_bounds_probe);
         for (_, panel) in chrome_panels {
             chrome = chrome.child(panel);
         }
@@ -1454,8 +1686,179 @@ fn truncate_title(s: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_intercepted_shortcuts, format_window_title};
-    use vetra_core::{ScriptEngine, parse_stylesheet};
+    use super::{
+        TopEdgePointerSample, apply_initial_auto_hide, collect_intercepted_shortcuts,
+        format_window_title, next_top_edge_state,
+    };
+    use vetra_core::{AppSettings, BrowserState, DiscardPolicy, ScriptEngine, parse_stylesheet};
+
+    #[test]
+    fn initial_auto_hide_setting_hides_tab_bar_on_startup() {
+        let mut hidden_state = BrowserState::new(DiscardPolicy::default());
+        apply_initial_auto_hide(&mut hidden_state, &AppSettings { auto_hide_tabs: true });
+        assert!(
+            !hidden_state.is_panel_visible("tab-bar"),
+            "expected tab-bar to start hidden when auto_hide_tabs is enabled"
+        );
+        assert!(hidden_state.is_panel_visible("url-bar"));
+
+        let mut visible_state = BrowserState::new(DiscardPolicy::default());
+        apply_initial_auto_hide(&mut visible_state, &AppSettings { auto_hide_tabs: false });
+        assert!(visible_state.is_panel_visible("tab-bar"));
+    }
+
+    #[test]
+    fn hovering_url_bar_or_menu_button_while_tabs_hidden_does_not_reveal_tab_bar() {
+        for y in [6.0, 20.0, 38.0] {
+            assert!(
+                !next_top_edge_state(
+                    false,
+                    TopEdgePointerSample::WindowMove {
+                        x: 1250.0,
+                        y,
+                        client_width: 1280.0,
+                    },
+                    86.0,
+                    false,
+                ),
+                "hovering menu button / url-bar at y={y} while collapsed must not reveal tab-bar"
+            );
+        }
+
+        // Hovering native OS titlebar caption buttons (y < 0) must not pop open tab-bar.
+        assert!(!next_top_edge_state(
+            false,
+            TopEdgePointerSample::WindowMove {
+                x: 1260.0,
+                y: -18.0,
+                client_width: 1280.0,
+            },
+            86.0,
+            false,
+        ));
+
+        // LeavePoll alone (e.g. cursor over another foreground window) must never reveal tab-bar.
+        assert!(!next_top_edge_state(
+            false,
+            TopEdgePointerSample::LeavePoll {
+                x: 400.0,
+                y: 2.0,
+                client_width: 1280.0,
+            },
+            86.0,
+            false,
+        ));
+    }
+
+    #[test]
+    fn reaching_top_edge_reveals_tabs_and_moving_down_to_menu_button_keeps_tabs_open() {
+        // Push cursor to top client edge -> reveals tab-bar.
+        let revealed = next_top_edge_state(
+            false,
+            TopEdgePointerSample::WindowMove {
+                x: 600.0,
+                y: 2.0,
+                client_width: 1280.0,
+            },
+            86.0,
+            false,
+        );
+        assert!(revealed, "top client edge must reveal tab-bar");
+
+        // Moving across tab-bar and slight upward border slop keeps tab-bar visible.
+        assert!(next_top_edge_state(
+            true,
+            TopEdgePointerSample::WindowMove {
+                x: 600.0,
+                y: 24.0,
+                client_width: 1280.0,
+            },
+            86.0,
+            false,
+        ));
+        assert!(next_top_edge_state(
+            true,
+            TopEdgePointerSample::WindowMove {
+                x: 600.0,
+                y: -3.0,
+                client_width: 1280.0,
+            },
+            86.0,
+            false,
+        ));
+
+        // Moving down into #url-bar onto the menu button (y = 62 inside expanded #chrome = 86)
+        // MUST keep tab-bar open instead of collapsing it and yanking the menu button upward.
+        assert!(
+            next_top_edge_state(
+                true,
+                TopEdgePointerSample::WindowMove {
+                    x: 1250.0,
+                    y: 62.0,
+                    client_width: 1280.0,
+                },
+                86.0,
+                false,
+            ),
+            "moving down onto menu button inside expanded #chrome must keep tab-bar open"
+        );
+
+        // Leaving #chrome downward into web viewport / CEF child HWND collapses tab-bar.
+        assert!(!next_top_edge_state(
+            true,
+            TopEdgePointerSample::LeavePoll {
+                x: 600.0,
+                y: 95.0,
+                client_width: 1280.0,
+            },
+            86.0,
+            false,
+        ));
+    }
+
+    #[test]
+    fn revealed_tabs_stay_open_while_menu_popup_is_open_and_collapse_after_close() {
+        // While menu popup is open, moving cursor down into the popup (y = 130 > 86) keeps tab-bar open.
+        assert!(next_top_edge_state(
+            true,
+            TopEdgePointerSample::LeavePoll {
+                x: 1220.0,
+                y: 130.0,
+                client_width: 1280.0,
+            },
+            86.0,
+            true,
+        ));
+
+        // Once popup closes, LeavePoll outside #chrome (below, left, right, or far above) collapses it.
+        for (x, y) in [(1220.0, 130.0), (-10.0, 30.0), (1295.0, 30.0), (500.0, -20.0)] {
+            assert!(
+                !next_top_edge_state(
+                    true,
+                    TopEdgePointerSample::LeavePoll {
+                        x,
+                        y,
+                        client_width: 1280.0,
+                    },
+                    86.0,
+                    false,
+                ),
+                "expected LeavePoll at ({x}, {y}) after popup close to collapse tab-bar"
+            );
+        }
+
+        // Opening menu popup while tab-bar was hidden must NOT pop tab-bar open.
+        assert!(!next_top_edge_state(
+            false,
+            TopEdgePointerSample::LeavePoll {
+                x: 1220.0,
+                y: 70.0,
+                client_width: 1280.0,
+            },
+            86.0,
+            true,
+        ));
+    }
 
     #[test]
     fn default_theme_omits_status_bar_rule() {

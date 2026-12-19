@@ -718,3 +718,140 @@ vetra.bind("F9", () => {
         "unexpected RefCell/panic/FATAL during CEF hotkey interception\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn starts_with_tab_bar_hidden_when_auto_hide_enabled_in_settings() {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    fn cef_top_offset(
+        gpui_hwnd: windows_sys::Win32::Foundation::HWND,
+        cef_hwnd: windows_sys::Win32::Foundation::HWND,
+    ) -> i32 {
+        let mut parent_rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let mut child_rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            assert!(GetWindowRect(gpui_hwnd, &mut parent_rc) != 0);
+            assert!(GetWindowRect(cef_hwnd, &mut child_rc) != 0);
+        }
+        child_rc.top - parent_rc.top
+    }
+
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let work_dir = std::env::temp_dir().join(format!("vetra-smoke-autohide-{nonce}"));
+    let profile_dir = work_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+    std::fs::write(profile_dir.join("settings.cfg"), "auto_hide_tabs = true\n")
+        .expect("write startup settings.cfg");
+
+    let stdout_path = work_dir.join("stdout.log");
+    let stderr_path = work_dir.join("stderr.log");
+    let stdout_file = File::create(&stdout_path).expect("create stdout.log");
+    let stderr_file = File::create(&stderr_path).expect("create stderr.log");
+
+    let mut child = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "cef")
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn vetra binary");
+    let pid = child.id();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let mut gpui_hwnd = std::ptr::null_mut();
+    let mut cef_hwnd = std::ptr::null_mut();
+    while Instant::now() < ready_deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "vetra exited prematurely before CEF child HWND appeared"
+        );
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("GPUI window opened") {
+            let parent = find_live_gpui_window_hwnd(pid);
+            let candidate = find_cef_widget_child_hwnd(parent);
+            if !candidate.is_null() {
+                gpui_hwnd = parent;
+                cef_hwnd = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    assert!(
+        !cef_hwnd.is_null(),
+        "expected visible CEF child HWND inside GPUI host window"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    let collapsed_offset = cef_top_offset(gpui_hwnd, cef_hwnd);
+
+    // Reveal tab-bar via init.js hot-reload and verify CEF viewport shifts down by tab-bar height.
+    std::fs::write(
+        profile_dir.join("init.js"),
+        r#"
+vetra.ui.setPanelVisible("tab-bar", true);
+vetra.log("smoke-autohide-expanded");
+"#,
+    )
+    .expect("write reveal init.js");
+
+    let expand_deadline = Instant::now() + Duration::from_secs(4);
+    let mut expanded_logged = false;
+    while Instant::now() < expand_deadline {
+        if child.try_wait().expect("poll child").is_some() {
+            break;
+        }
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("smoke-autohide-expanded") {
+            expanded_logged = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    let expanded_offset = cef_top_offset(gpui_hwnd, cef_hwnd);
+
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    assert!(
+        expanded_logged,
+        "expected init.js reveal log\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        expanded_offset >= collapsed_offset + 28,
+        "expected startup auto_hide_tabs=true to hide tab-bar (collapsed_offset={collapsed_offset}, expanded_offset={expanded_offset})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("RefCell")
+            && !stderr.contains("RefCell")
+            && !stderr.contains("panicked")
+            && !stderr.contains("FATAL"),
+        "unexpected RefCell/panic/FATAL during auto-hide smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+}

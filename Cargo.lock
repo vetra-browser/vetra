@@ -5560,6 +5560,7 @@ dependencies = [
  "tracing",
  "vetra-core",
  "vetra-engine",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
