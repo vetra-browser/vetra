@@ -13,15 +13,17 @@
 
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, FocusHandle, Hsla, IntoElement, KeyDownEvent,
-    Modifiers, MouseMoveEvent, PlatformInput, RenderOnce, SharedString, TransformationMatrix,
-    Window, canvas, div, point, prelude::*, px, rgba,
+    Modifiers, MouseDownEvent, MouseMoveEvent, PlatformInput, RenderOnce, SharedString,
+    TransformationMatrix, Window, anchored, canvas, deferred, div, point, prelude::*, px, rgba,
 };
+use std::sync::Arc;
 use vetra_core::StyleSheet;
 use vetra_core::style::Background;
 
 use crate::style_bridge::to_hsla;
 
 pub type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+pub type DismissHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
 pub type KeyDownHandler = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
 
 /// Off-window cursor coordinate used to clear GPUI's cached `mouse_position` and
@@ -62,12 +64,26 @@ pub const MENU_ITEM_HEIGHT_PX: f32 = 32.0;
 pub const MENU_DIVIDER_MARGIN_Y_PX: f32 = 3.0;
 pub const MENU_DIVIDER_HEIGHT_PX: f32 = 1.0;
 
+pub const SELECT_DEFAULT_WIDTH_PX: f32 = 180.0;
+pub const SELECT_TRIGGER_HEIGHT_PX: f32 = 34.0;
+pub const SELECT_MAX_VISIBLE_ITEMS: usize = 8;
+
 /// Exact outer pixel height for a `PopupShell` containing `items` menu rows and `dividers`.
 pub const fn menu_popup_height(items: usize, dividers: usize) -> f32 {
     2.0 * MENU_POPUP_BORDER_PX
         + 2.0 * MENU_POPUP_PADDING_PX
         + (items as f32) * MENU_ITEM_HEIGHT_PX
         + (dividers as f32) * (2.0 * MENU_DIVIDER_MARGIN_Y_PX + MENU_DIVIDER_HEIGHT_PX)
+}
+
+/// Exact outer pixel height for a `Select` dropdown menu capped at `SELECT_MAX_VISIBLE_ITEMS`.
+pub const fn select_popup_height(items: usize) -> f32 {
+    let visible = if items > SELECT_MAX_VISIBLE_ITEMS {
+        SELECT_MAX_VISIBLE_ITEMS
+    } else {
+        items
+    };
+    menu_popup_height(visible, 0)
 }
 
 /// Shared color tokens for dialogs, popups, and reusable widgets.
@@ -218,6 +234,8 @@ pub enum IconGlyph {
     Snowflake,
     Check,
     ChevronRight,
+    ChevronDown,
+    ChevronUp,
 }
 
 impl IconGlyph {
@@ -231,6 +249,8 @@ impl IconGlyph {
         Self::Snowflake,
         Self::Check,
         Self::ChevronRight,
+        Self::ChevronDown,
+        Self::ChevronUp,
     ];
 
     pub const fn cache_key(self) -> &'static str {
@@ -244,6 +264,8 @@ impl IconGlyph {
             Self::Snowflake => "vetra://icons/snowflake.svg",
             Self::Check => "vetra://icons/check.svg",
             Self::ChevronRight => "vetra://icons/chevron-right.svg",
+            Self::ChevronDown => "vetra://icons/chevron-down.svg",
+            Self::ChevronUp => "vetra://icons/chevron-up.svg",
         }
     }
 
@@ -258,6 +280,8 @@ impl IconGlyph {
             Self::Snowflake => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="2" x2="22" y1="12" y2="12"/><line x1="12" x2="12" y1="2" y2="22"/><path d="m20 16-4-4 4-4"/><path d="m4 8 4 4-4 4"/><path d="m16 4-4 4-4-4"/><path d="m8 20 4-4 4 4"/></svg>"##,
             Self::Check => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"##,
             Self::ChevronRight => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"##,
+            Self::ChevronDown => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"##,
+            Self::ChevronUp => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>"##,
         }
     }
 }
@@ -894,6 +918,430 @@ impl RenderOnce for SettingToggleRow {
     }
 }
 
+/// Tracks which `Select` dropdown (if any) is currently expanded within a view or dialog.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectState {
+    open_id: Option<ElementId>,
+}
+
+impl SelectState {
+    pub fn new() -> Self {
+        Self { open_id: None }
+    }
+
+    pub fn is_open(&self, id: impl Into<ElementId>) -> bool {
+        let id = id.into();
+        self.open_id.as_ref() == Some(&id)
+    }
+
+    pub fn has_open(&self) -> bool {
+        self.open_id.is_some()
+    }
+
+    /// Toggles `id` open/closed (closing any other open select) and returns the new open state for `id`.
+    pub fn toggle(&mut self, id: impl Into<ElementId>) -> bool {
+        let id = id.into();
+        if self.open_id.as_ref() == Some(&id) {
+            self.open_id = None;
+            false
+        } else {
+            self.open_id = Some(id);
+            true
+        }
+    }
+
+    /// Closes any currently open select, returning `true` if one was open.
+    pub fn dismiss(&mut self) -> bool {
+        self.open_id.take().is_some()
+    }
+}
+
+pub struct SelectOption {
+    id: ElementId,
+    label: SharedString,
+    selected: bool,
+    disabled: bool,
+    on_click: Option<ClickHandler>,
+}
+
+impl SelectOption {
+    pub fn new(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        selected: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            selected,
+            disabled: false,
+            on_click: None,
+        }
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+#[derive(IntoElement)]
+pub struct Select {
+    id: ElementId,
+    placeholder: SharedString,
+    options: Vec<SelectOption>,
+    open: bool,
+    width_px: f32,
+    disabled: bool,
+    palette: UiPalette,
+    on_toggle: Option<ClickHandler>,
+    on_dismiss: Option<DismissHandler>,
+}
+
+impl Select {
+    pub fn new(id: impl Into<ElementId>, open: bool) -> Self {
+        Self {
+            id: id.into(),
+            placeholder: SharedString::default(),
+            options: Vec::new(),
+            open,
+            width_px: SELECT_DEFAULT_WIDTH_PX,
+            disabled: false,
+            palette: UiPalette::default(),
+            on_toggle: None,
+            on_dismiss: None,
+        }
+    }
+
+    pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
+        self.placeholder = placeholder.into();
+        self
+    }
+
+    pub fn option(mut self, option: SelectOption) -> Self {
+        self.options.push(option);
+        self
+    }
+
+    pub fn width(mut self, width_px: f32) -> Self {
+        self.width_px = width_px;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn on_toggle(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_toggle = Some(Box::new(handler));
+        self
+    }
+
+    pub fn on_dismiss(
+        mut self,
+        handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_dismiss = Some(Box::new(handler));
+        self
+    }
+
+    pub fn selected_label(&self) -> SharedString {
+        self.options
+            .iter()
+            .find(|opt| opt.selected)
+            .map(|opt| opt.label.clone())
+            .unwrap_or_else(|| self.placeholder.clone())
+    }
+}
+
+impl RenderOnce for Select {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let is_open = self.open && !self.disabled && !self.options.is_empty();
+        let current_label = self.selected_label();
+
+        let trigger_bg = if is_open {
+            p.control_hover_bg
+        } else {
+            p.control_bg
+        };
+        let trigger_border = if is_open {
+            p.accent_border
+        } else {
+            p.control_border
+        };
+        let trigger_fg = if is_open {
+            p.text_strong
+        } else {
+            p.text_primary
+        };
+        let chevron_glyph = if is_open {
+            IconGlyph::ChevronUp
+        } else {
+            IconGlyph::ChevronDown
+        };
+        let chevron_color = if is_open {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+
+        let mut trigger = div()
+            .id(self.id.clone())
+            .w(px(self.width_px))
+            .h(px(SELECT_TRIGGER_HEIGHT_PX))
+            .px(px(12.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .rounded(px(7.0))
+            .bg(trigger_bg)
+            .border_1()
+            .border_color(trigger_border)
+            .text_size(px(14.0))
+            .line_height(px(20.0))
+            .text_color(trigger_fg)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(current_label),
+            )
+            .child(
+                VectorIcon::new(chevron_glyph)
+                    .size(15.0)
+                    .color(chevron_color),
+            );
+
+        if self.disabled {
+            trigger = trigger.opacity(0.45);
+        } else {
+            let hover_bg = p.control_hover_bg;
+            let hover_border = if is_open {
+                p.accent_border
+            } else {
+                p.card_hover_border
+            };
+            let hover_fg = p.text_strong;
+            trigger = trigger.hover(move |s| {
+                s.bg(hover_bg)
+                    .border_color(hover_border)
+                    .text_color(hover_fg)
+            });
+            if let Some(on_toggle) = self.on_toggle {
+                trigger = trigger.on_click(on_toggle);
+            }
+        }
+
+        let mut wrapper = div()
+            .relative()
+            .w(px(self.width_px))
+            .flex_shrink_0()
+            .child(trigger);
+
+        if is_open {
+            let menu_id =
+                ElementId::NamedChild(Arc::new(self.id.clone()), SharedString::from("menu"));
+            let max_h = select_popup_height(SELECT_MAX_VISIBLE_ITEMS);
+            let needs_scroll = self.options.len() > SELECT_MAX_VISIBLE_ITEMS;
+
+            let mut menu_panel = div()
+                .id(menu_id)
+                .occlude()
+                .w(px(self.width_px))
+                .max_h(px(max_h))
+                .p(px(MENU_POPUP_PADDING_PX))
+                .flex()
+                .flex_col()
+                .bg(p.popup_bg)
+                .border_1()
+                .border_color(p.popup_border)
+                .rounded(px(8.0));
+
+            menu_panel = if needs_scroll {
+                menu_panel.overflow_y_scroll()
+            } else {
+                menu_panel.overflow_hidden()
+            };
+
+            if let Some(on_dismiss) = self.on_dismiss {
+                menu_panel = menu_panel.on_mouse_down_out(move |event, window, cx| {
+                    cx.stop_propagation();
+                    on_dismiss(event, window, cx);
+                });
+            }
+
+            for opt in self.options {
+                let row_fg = if opt.selected {
+                    p.text_strong
+                } else {
+                    p.text_primary
+                };
+                let hover_bg = p.popup_item_hover_bg;
+                let hover_fg = p.text_strong;
+
+                let check_slot: AnyElement = if opt.selected {
+                    VectorIcon::new(IconGlyph::Check)
+                        .size(14.0)
+                        .color(p.link)
+                        .into_any_element()
+                } else {
+                    div()
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .flex_shrink_0()
+                        .into_any_element()
+                };
+
+                let mut row = div()
+                    .id(opt.id)
+                    .w_full()
+                    .h(px(MENU_ITEM_HEIGHT_PX))
+                    .px(px(8.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .rounded(px(5.0))
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
+                    .text_color(row_fg)
+                    .child(div().flex_1().min_w(px(0.0)).truncate().child(opt.label))
+                    .child(check_slot);
+
+                if opt.disabled {
+                    row = row.opacity(0.45);
+                } else {
+                    row = row.hover(move |s| s.bg(hover_bg).text_color(hover_fg));
+                    if let Some(handler) = opt.on_click {
+                        row = row.on_click(handler);
+                    }
+                }
+
+                menu_panel = menu_panel.child(row);
+            }
+
+            wrapper = wrapper.child(
+                div().absolute().left_0().bottom_0().child(
+                    deferred(
+                        anchored()
+                            .snap_to_window_with_margin(px(8.0))
+                            .offset(point(px(0.0), px(4.0)))
+                            .child(menu_panel),
+                    )
+                    .with_priority(10),
+                ),
+            );
+        }
+
+        wrapper
+    }
+}
+
+#[derive(IntoElement)]
+pub struct SettingRow {
+    id: ElementId,
+    title: SharedString,
+    description: Option<SharedString>,
+    control: AnyElement,
+    palette: UiPalette,
+}
+
+impl SettingRow {
+    pub fn new(
+        id: impl Into<ElementId>,
+        title: impl Into<SharedString>,
+        control: impl IntoElement,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            description: None,
+            control: control.into_any_element(),
+            palette: UiPalette::default(),
+        }
+    }
+
+    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+}
+
+impl RenderOnce for SettingRow {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+
+        let mut text_col = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .text_size(px(16.0))
+                    .line_height(px(22.0))
+                    .text_color(p.text_strong)
+                    .child(self.title),
+            );
+
+        if let Some(desc) = self.description {
+            text_col = text_col.child(
+                div()
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
+                    .text_color(p.text_secondary)
+                    .child(desc),
+            );
+        }
+
+        div()
+            .id(self.id)
+            .w_full()
+            .px(px(16.0))
+            .py(px(14.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(14.0))
+            .rounded(px(10.0))
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(p.card_border)
+            .child(text_col)
+            .child(div().flex_shrink_0().child(self.control))
+    }
+}
+
 #[derive(IntoElement)]
 pub struct MenuItem {
     id: ElementId,
@@ -1356,7 +1804,7 @@ impl RenderOnce for PopupShell {
     }
 }
 
-/// Framed full-window container for modal/utility dialogs ("Настройки", "О программе", etc.).
+/// Framed full-window container for modal/utility dialogs ("Settings", "About", etc.).
 #[derive(IntoElement)]
 pub struct DialogShell {
     focus_handle: FocusHandle,
@@ -1519,6 +1967,54 @@ mod tests {
     }
 
     #[test]
+    fn computes_select_popup_height_and_caps_at_max_visible_items() {
+        assert_eq!(select_popup_height(2), 74.0);
+        assert_eq!(select_popup_height(5), 170.0);
+        assert_eq!(select_popup_height(SELECT_MAX_VISIBLE_ITEMS), 266.0);
+        assert_eq!(select_popup_height(14), 266.0);
+    }
+
+    #[test]
+    fn select_resolves_selected_option_label_or_placeholder() {
+        let with_selection = Select::new("lang", false)
+            .placeholder("Choose language")
+            .option(SelectOption::new("en", "English", false))
+            .option(SelectOption::new("ru", "Русский", true));
+        assert_eq!(with_selection.selected_label().as_ref(), "Русский");
+
+        let fallback = Select::new("lang", false)
+            .placeholder("Choose language")
+            .option(SelectOption::new("en", "English", false))
+            .option(SelectOption::new("ru", "Русский", false));
+        assert_eq!(fallback.selected_label().as_ref(), "Choose language");
+    }
+
+    #[test]
+    fn select_state_toggles_switches_active_dropdown_and_dismisses() {
+        let mut state = SelectState::new();
+        assert!(!state.has_open());
+        assert!(!state.is_open("setting-language-select"));
+        assert!(!state.dismiss());
+
+        assert!(state.toggle("setting-language-select"));
+        assert!(state.has_open());
+        assert!(state.is_open("setting-language-select"));
+
+        assert!(state.toggle("setting-search-select"));
+        assert!(!state.is_open("setting-language-select"));
+        assert!(state.is_open("setting-search-select"));
+
+        assert!(!state.toggle("setting-search-select"));
+        assert!(!state.has_open());
+        assert!(!state.is_open("setting-search-select"));
+
+        assert!(state.toggle("setting-language-select"));
+        assert!(state.dismiss());
+        assert!(!state.has_open());
+        assert!(!state.dismiss());
+    }
+
+    #[test]
     fn palette_inherits_solid_colors_from_stylesheet_and_keeps_accent_for_gradients() {
         let css = r#"
             #root {
@@ -1557,6 +2053,8 @@ mod tests {
 
     #[test]
     fn all_vector_icon_svgs_parse_and_rasterize_cleanly() {
+        assert!(IconGlyph::ALL.contains(&IconGlyph::ChevronDown));
+        assert!(IconGlyph::ALL.contains(&IconGlyph::ChevronUp));
         let renderer = gpui::SvgRenderer::new(std::sync::Arc::new(()));
         let mut seen_keys = std::collections::HashSet::new();
 
