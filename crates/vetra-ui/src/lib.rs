@@ -13,11 +13,11 @@ use gpui::{
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use raw_window_handle::HasWindowHandle;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use vetra_core::model::normalize_url;
@@ -39,7 +39,7 @@ use crate::widgets::{
 };
 
 const APP_NAME: &str = "Vetra";
-const BUILTIN_SHORTCUTS: &[&str] = &["ctrl+t", "ctrl+w", "ctrl+l"];
+const BUILTIN_SHORTCUTS: &[&str] = &["ctrl+t", "ctrl+w", "ctrl+l", "f11"];
 const TOP_EDGE_REVEAL_Y: f32 = 5.0;
 const TOP_EDGE_KEEP_SLOP_Y: f32 = 6.0;
 const DEFAULT_EXPANDED_CHROME_BOTTOM_Y: f32 = 80.0;
@@ -97,7 +97,10 @@ enum TabLeadingVisual {
     FallbackGlobe,
 }
 
-fn resolve_tab_leading_visual(tab: &vetra_core::Tab, has_decoded_favicon: bool) -> TabLeadingVisual {
+fn resolve_tab_leading_visual(
+    tab: &vetra_core::Tab,
+    has_decoded_favicon: bool,
+) -> TabLeadingVisual {
     match tab.internal_page() {
         Some(InternalPage::Settings) => TabLeadingVisual::Internal(IconGlyph::Settings),
         Some(InternalPage::About) => TabLeadingVisual::Internal(IconGlyph::Info),
@@ -138,16 +141,8 @@ fn address_text_vertical_positions(
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TopEdgePointerSample {
-    WindowMove {
-        x: f32,
-        y: f32,
-        client_width: f32,
-    },
-    LeavePoll {
-        x: f32,
-        y: f32,
-        client_width: f32,
-    },
+    WindowMove { x: f32, y: f32, client_width: f32 },
+    LeavePoll { x: f32, y: f32, client_width: f32 },
 }
 
 fn prepare_settings_file_for_reveal(path: &Path, settings: &AppSettings) -> PathBuf {
@@ -184,28 +179,111 @@ fn next_top_edge_state(
     }
     if !currently_near_top {
         return match sample {
-            TopEdgePointerSample::WindowMove {
-                x,
-                y,
-                client_width,
-            } => (0.0..client_width.max(1.0)).contains(&x) && (0.0..=TOP_EDGE_REVEAL_Y).contains(&y),
+            TopEdgePointerSample::WindowMove { x, y, client_width } => {
+                (0.0..client_width.max(1.0)).contains(&x) && (0.0..=TOP_EDGE_REVEAL_Y).contains(&y)
+            }
             TopEdgePointerSample::LeavePoll { .. } => false,
         };
     }
     let (x, y, client_width) = match sample {
-        TopEdgePointerSample::WindowMove {
-            x,
-            y,
-            client_width,
-        }
-        | TopEdgePointerSample::LeavePoll {
-            x,
-            y,
-            client_width,
-        } => (x, y, client_width),
+        TopEdgePointerSample::WindowMove { x, y, client_width }
+        | TopEdgePointerSample::LeavePoll { x, y, client_width } => (x, y, client_width),
     };
     let keep_bottom = expanded_chrome_bottom_y.max(TOP_EDGE_REVEAL_Y);
     (0.0..client_width.max(1.0)).contains(&x) && (-TOP_EDGE_KEEP_SLOP_Y..=keep_bottom).contains(&y)
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct FullscreenState {
+    browser_fullscreen: bool,
+    content_tabs: HashSet<TabId>,
+}
+
+impl FullscreenState {
+    fn is_tab_content_fullscreen(&self, tab_id: Option<TabId>) -> bool {
+        tab_id.is_some_and(|id| self.content_tabs.contains(&id))
+    }
+
+    fn is_active(&self, active_web_tab: Option<TabId>) -> bool {
+        self.browser_fullscreen || self.is_tab_content_fullscreen(active_web_tab)
+    }
+
+    fn on_content_fullscreen_changed(
+        &mut self,
+        tab_id: TabId,
+        fullscreen: bool,
+        active_web_tab: Option<TabId>,
+    ) -> Option<(TabId, bool)> {
+        if !fullscreen {
+            self.content_tabs.remove(&tab_id);
+            return None;
+        }
+        if active_web_tab != Some(tab_id) {
+            self.content_tabs.remove(&tab_id);
+            return Some((tab_id, false));
+        }
+        self.content_tabs.insert(tab_id);
+        None
+    }
+
+    fn request_exit_content_fullscreen(
+        &mut self,
+        tab_id: TabId,
+        active_web_tab: Option<TabId>,
+    ) -> (TabId, bool) {
+        let will_cause_resize = !self.browser_fullscreen && active_web_tab == Some(tab_id);
+        self.content_tabs.remove(&tab_id);
+        (tab_id, will_cause_resize)
+    }
+
+    fn toggle_f11(&mut self, active_web_tab: Option<TabId>) -> Vec<(TabId, bool)> {
+        if self.is_tab_content_fullscreen(active_web_tab) {
+            self.browser_fullscreen = false;
+            let mut exits: Vec<(TabId, bool)> =
+                self.content_tabs.drain().map(|id| (id, true)).collect();
+            exits.sort_by_key(|(id, _)| id.0);
+            return exits;
+        }
+        self.browser_fullscreen = !self.browser_fullscreen;
+        Vec::new()
+    }
+
+    fn exit_all_for_ui_reveal(&mut self) -> Vec<(TabId, bool)> {
+        self.browser_fullscreen = false;
+        let mut exits: Vec<(TabId, bool)> =
+            self.content_tabs.drain().map(|id| (id, true)).collect();
+        exits.sort_by_key(|(id, _)| id.0);
+        exits
+    }
+
+    fn reconcile_active_web_tab(&mut self, active_web_tab: Option<TabId>) -> Vec<(TabId, bool)> {
+        let stale: Vec<TabId> = self
+            .content_tabs
+            .iter()
+            .copied()
+            .filter(|&id| Some(id) != active_web_tab)
+            .collect();
+        if stale.is_empty() {
+            return Vec::new();
+        }
+        let will_cause_resize = !self.browser_fullscreen;
+        let mut exits = Vec::with_capacity(stale.len());
+        for id in stale {
+            self.content_tabs.remove(&id);
+            exits.push((id, will_cause_resize));
+        }
+        exits.sort_by_key(|(id, _)| id.0);
+        exits
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SavedWin32Placement {
+    style: isize,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
 }
 
 fn is_background_test_mode() -> bool {
@@ -213,6 +291,215 @@ fn is_background_test_mode() -> bool {
         std::env::var("VETRA_TEST_BACKGROUND").as_deref(),
         Ok("1" | "true" | "TRUE" | "yes")
     )
+}
+
+#[cfg(target_os = "windows")]
+fn notify_windows_taskbar_fullscreen(hwnd: windows_sys::Win32::Foundation::HWND, fullscreen: bool) {
+    use windows_sys::Win32::Foundation::{BOOL, HWND};
+    use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows_sys::core::{GUID, HRESULT};
+
+    #[repr(C)]
+    struct ITaskbarList2 {
+        lp_vtbl: *const ITaskbarList2Vtbl,
+    }
+
+    #[repr(C)]
+    struct ITaskbarList2Vtbl {
+        query_interface: unsafe extern "system" fn(
+            *mut ITaskbarList2,
+            *const GUID,
+            *mut *mut core::ffi::c_void,
+        ) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut ITaskbarList2) -> u32,
+        release: unsafe extern "system" fn(*mut ITaskbarList2) -> u32,
+        hr_init: unsafe extern "system" fn(*mut ITaskbarList2) -> HRESULT,
+        add_tab: unsafe extern "system" fn(*mut ITaskbarList2, HWND) -> HRESULT,
+        delete_tab: unsafe extern "system" fn(*mut ITaskbarList2, HWND) -> HRESULT,
+        activate_tab: unsafe extern "system" fn(*mut ITaskbarList2, HWND) -> HRESULT,
+        set_active_alt: unsafe extern "system" fn(*mut ITaskbarList2, HWND) -> HRESULT,
+        mark_fullscreen_window:
+            unsafe extern "system" fn(*mut ITaskbarList2, HWND, BOOL) -> HRESULT,
+    }
+
+    const CLSID_TASKBAR_LIST: GUID = GUID {
+        data1: 0x56FD_F344,
+        data2: 0xFD6D,
+        data3: 0x11D0,
+        data4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+    };
+    const IID_ITASKBAR_LIST2: GUID = GUID {
+        data1: 0x602D_4995,
+        data2: 0xB13A,
+        data3: 0x429B,
+        data4: [0xA6, 0x6E, 0x19, 0x35, 0xE4, 0x4F, 0x43, 0x17],
+    };
+
+    unsafe {
+        let mut raw_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_TASKBAR_LIST,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ITASKBAR_LIST2,
+            &mut raw_ptr,
+        );
+        if hr >= 0 && !raw_ptr.is_null() {
+            let taskbar = raw_ptr.cast::<ITaskbarList2>();
+            let vtbl = (*taskbar).lp_vtbl;
+            if !vtbl.is_null() && ((*vtbl).hr_init)(taskbar) >= 0 {
+                let _ = ((*vtbl).mark_fullscreen_window)(taskbar, hwnd, i32::from(fullscreen));
+            }
+            if !vtbl.is_null() {
+                let _ = ((*vtbl).release)(taskbar);
+            }
+        }
+    }
+}
+
+fn finalize_win32_fullscreen_transition(hwnd_raw: usize, fullscreen: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_MAXIMIZE,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            if fullscreen {
+                // `gpui_platform_windows::toggle_fullscreen` keeps `WS_MAXIMIZE` set if the
+                // window was maximized beforehand; clear it while fullscreen so Windows Shell
+                // treats the window as a true full-monitor surface rather than a maximized frame.
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                if (style & (WS_MAXIMIZE as isize)) != 0 {
+                    let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_MAXIMIZE as isize));
+                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut info: MONITORINFO = std::mem::zeroed();
+                    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(monitor, &mut info) != 0 {
+                        let rc = info.rcMonitor;
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOP,
+                            rc.left,
+                            rc.top,
+                            rc.right - rc.left,
+                            rc.bottom - rc.top,
+                            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
+                    }
+                }
+            }
+            notify_windows_taskbar_fullscreen(hwnd, fullscreen);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, fullscreen);
+    }
+}
+
+fn apply_background_test_window_fullscreen(
+    hwnd_raw: usize,
+    fullscreen: bool,
+    saved_slot: &Mutex<Option<SavedWin32Placement>>,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, IsWindow, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_CAPTION,
+            WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            if fullscreen {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if GetWindowRect(hwnd, &mut rc) != 0 {
+                    saved_slot
+                        .lock()
+                        .expect("background test fullscreen placement lock")
+                        .get_or_insert(SavedWin32Placement {
+                            style,
+                            x: rc.left,
+                            y: rc.top,
+                            width: rc.right - rc.left,
+                            height: rc.bottom - rc.top,
+                        });
+                }
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+                let mut info: MONITORINFO = std::mem::zeroed();
+                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(monitor, &mut info) != 0 {
+                    let monitor_w = info.rcMonitor.right - info.rcMonitor.left;
+                    let monitor_h = info.rcMonitor.bottom - info.rcMonitor.top;
+                    let strip_mask = (WS_CAPTION
+                        | WS_THICKFRAME
+                        | WS_SYSMENU
+                        | WS_MINIMIZEBOX
+                        | WS_MAXIMIZEBOX
+                        | WS_MAXIMIZE) as isize;
+                    let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style & !strip_mask);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_BOTTOM,
+                        rc.left,
+                        rc.top,
+                        monitor_w,
+                        monitor_h,
+                        SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                }
+            } else if let Some(saved) = saved_slot
+                .lock()
+                .expect("background test fullscreen placement lock")
+                .take()
+            {
+                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, saved.style);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    saved.x,
+                    saved.y,
+                    saved.width,
+                    saved.height,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, fullscreen, saved_slot);
+    }
 }
 
 fn show_window_in_background_test_mode(hwnd_raw: usize) {
@@ -319,10 +606,7 @@ fn poll_client_cursor_logical(hwnd_raw: usize, scale: f32) -> Option<(f32, f32, 
 }
 
 fn collect_intercepted_shortcuts(script_engine: Option<&ScriptEngine>) -> Vec<String> {
-    let mut set: Vec<String> = BUILTIN_SHORTCUTS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
+    let mut set: Vec<String> = BUILTIN_SHORTCUTS.iter().map(|s| (*s).to_string()).collect();
     if let Some(se) = script_engine
         && let Ok(bound) = se.bound_hotkeys()
     {
@@ -473,6 +757,9 @@ struct VetraWindow {
     menu_popup_opening: bool,
     menu_window: Option<WindowHandle<MenuPopupView>>,
     tab_favicons: HashMap<TabId, Arc<RenderImage>>,
+    fullscreen: FullscreenState,
+    applied_window_fullscreen: bool,
+    background_test_saved_window: Arc<Mutex<Option<SavedWin32Placement>>>,
     last_sweep: Instant,
     last_window_title: String,
 }
@@ -626,9 +913,86 @@ impl VetraWindow {
             menu_popup_opening: false,
             menu_window: None,
             tab_favicons: HashMap::new(),
+            fullscreen: FullscreenState::default(),
+            applied_window_fullscreen: false,
+            background_test_saved_window: Arc::new(Mutex::new(None)),
             last_sweep: Instant::now(),
             last_window_title: initial_window_title,
         }
+    }
+
+    fn active_web_tab_id(&self) -> Option<TabId> {
+        self.state
+            .active_tab()
+            .filter(|tab| !tab.is_internal())
+            .map(|tab| tab.id)
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.fullscreen.is_active(self.active_web_tab_id())
+    }
+
+    fn reconcile_content_fullscreen_with_active_tab(&mut self) {
+        let active_web = self.active_web_tab_id();
+        for (tab_id, will_resize) in self.fullscreen.reconcile_active_web_tab(active_web) {
+            let _ = self.engine.exit_fullscreen(tab_id, will_resize);
+        }
+    }
+
+    fn sync_window_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let desired = self.is_fullscreen();
+        if desired == self.applied_window_fullscreen {
+            return false;
+        }
+        self.applied_window_fullscreen = desired;
+
+        if desired {
+            self.select_state.dismiss();
+            self.address_focused = false;
+            self.address_dragging = false;
+            if let Some(existing) = self.menu_window.take() {
+                let _ = existing.update(cx, |_, win, _| {
+                    win.remove_window();
+                });
+            }
+            self.menu_popup_opening = false;
+            if self.pointer_near_top {
+                self.pointer_near_top = false;
+                if self.settings.auto_hide_tabs {
+                    self.state.set_panel_visible("tab-bar", false);
+                }
+            }
+        }
+
+        let hwnd_raw = {
+            let cached = self.window_hwnd.load(Ordering::Relaxed);
+            if cached != 0 {
+                cached
+            } else {
+                let fresh = raw_window_hwnd_usize(window);
+                if fresh != 0 {
+                    self.window_hwnd.store(fresh, Ordering::Relaxed);
+                }
+                fresh
+            }
+        };
+
+        if is_background_test_mode() {
+            let saved_slot = self.background_test_saved_window.clone();
+            cx.foreground_executor()
+                .spawn(async move {
+                    apply_background_test_window_fullscreen(hwnd_raw, desired, &saved_slot);
+                })
+                .detach();
+        } else {
+            window.toggle_fullscreen();
+            cx.foreground_executor()
+                .spawn(async move {
+                    finalize_win32_fullscreen_transition(hwnd_raw, desired);
+                })
+                .detach();
+        }
+        true
     }
 
     fn sync_window_title(&mut self, window: &mut Window) {
@@ -657,16 +1021,12 @@ impl VetraWindow {
             needs_redraw = true;
         }
 
-        if self.pointer_near_top && !window.is_window_hovered() {
+        if !self.is_fullscreen() && self.pointer_near_top && !window.is_window_hovered() {
             let menu_open = self.is_menu_popup_open(cx);
             let near_top = if let Some((x, y, client_width)) = leave_poll {
                 next_top_edge_state(
                     self.pointer_near_top,
-                    TopEdgePointerSample::LeavePoll {
-                        x,
-                        y,
-                        client_width,
-                    },
+                    TopEdgePointerSample::LeavePoll { x, y, client_width },
                     *self.expanded_chrome_bottom_y.borrow(),
                     menu_open,
                 )
@@ -762,6 +1122,26 @@ impl VetraWindow {
                         }
                     }
                 }
+                EngineEvent::FullscreenChanged { tab_id, fullscreen } => {
+                    let active_web = self.active_web_tab_id();
+                    if let Some((reject_tab, will_resize)) = self
+                        .fullscreen
+                        .on_content_fullscreen_changed(tab_id, fullscreen, active_web)
+                    {
+                        let _ = self.engine.exit_fullscreen(reject_tab, will_resize);
+                    } else {
+                        info!(?tab_id, fullscreen, "Tab HTML5 fullscreen changed");
+                    }
+                    needs_redraw = true;
+                }
+                EngineEvent::FullscreenExitRequested { tab_id } => {
+                    let active_web = self.active_web_tab_id();
+                    let (exit_tab, will_resize) = self
+                        .fullscreen
+                        .request_exit_content_fullscreen(tab_id, active_web);
+                    let _ = self.engine.exit_fullscreen(exit_tab, will_resize);
+                    needs_redraw = true;
+                }
                 EngineEvent::HotkeyIntercepted { shortcut } => {
                     if self.handle_browser_shortcut(&shortcut, window, cx) {
                         needs_redraw = true;
@@ -822,6 +1202,10 @@ impl VetraWindow {
             }
         }
 
+        self.reconcile_content_fullscreen_with_active_tab();
+        if self.sync_window_fullscreen(window, cx) {
+            needs_redraw = true;
+        }
         self.sync_window_title(window);
 
         if needs_redraw {
@@ -857,6 +1241,7 @@ impl VetraWindow {
         for dead_id in discarded {
             let _ = self.engine.discard_tab(dead_id);
         }
+        self.reconcile_content_fullscreen_with_active_tab();
         self.sync_active_tab_with_engine();
         if let Some(ref mut se) = self.script_engine
             && let Ok(cmds) = se.emit_event(BrowserEvent::TabActivated(id.0))
@@ -887,6 +1272,7 @@ impl VetraWindow {
 
     fn close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
         self.tab_favicons.remove(&id);
+        self.fullscreen.content_tabs.remove(&id);
         let _ = self.engine.discard_tab(id);
         let next = self.state.close_tab(id);
         if let Some(next_id) = next {
@@ -908,6 +1294,7 @@ impl VetraWindow {
                 tab.can_go_forward = false;
             }
             self.tab_favicons.remove(&tab_id);
+            self.fullscreen.content_tabs.remove(&tab_id);
             let _ = self.engine.discard_tab(tab_id);
             let _ = self.engine.set_active_tab(None);
             let _ = self.engine.focus_host();
@@ -1182,6 +1569,7 @@ impl VetraWindow {
                     if let Some(active) = self.state.active_tab {
                         self.select_state.dismiss();
                         self.tab_favicons.remove(&active);
+                        self.fullscreen.content_tabs.remove(&active);
                         let _ = self.engine.discard_tab(active);
                         let next = self.state.close_tab(active);
                         if let Some(next_id) = next {
@@ -1224,6 +1612,7 @@ impl VetraWindow {
                 }
             }
         }
+        self.reconcile_content_fullscreen_with_active_tab();
     }
 
     fn sync_intercepted_shortcuts(&self) {
@@ -1232,6 +1621,12 @@ impl VetraWindow {
     }
 
     fn focus_address_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_fullscreen() {
+            for (tab_id, will_resize) in self.fullscreen.exit_all_for_ui_reveal() {
+                let _ = self.engine.exit_fullscreen(tab_id, will_resize);
+            }
+            self.sync_window_fullscreen(window, cx);
+        }
         self.select_state.dismiss();
         self.address_focused = true;
         self.address_dragging = false;
@@ -1257,12 +1652,13 @@ impl VetraWindow {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.dispatch_shortcut(shortcut) {
+            self.sync_window_fullscreen(window, cx);
             return true;
         }
         let Some(canonical) = normalize_shortcut(shortcut) else {
             return false;
         };
-        match canonical.as_str() {
+        let handled = match canonical.as_str() {
             "ctrl+t" => {
                 self.open_new_tab("https://example.com".to_string(), cx);
                 true
@@ -1277,8 +1673,20 @@ impl VetraWindow {
                 self.focus_address_bar(window, cx);
                 true
             }
+            "f11" => {
+                let active_web = self.active_web_tab_id();
+                for (tab_id, will_resize) in self.fullscreen.toggle_f11(active_web) {
+                    let _ = self.engine.exit_fullscreen(tab_id, will_resize);
+                }
+                true
+            }
             _ => false,
+        };
+        if handled {
+            self.reconcile_content_fullscreen_with_active_tab();
+            self.sync_window_fullscreen(window, cx);
         }
+        handled
     }
 
     fn address_index_for_x(&self, window_x: f32) -> usize {
@@ -1301,8 +1709,7 @@ impl VetraWindow {
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
-        let key_canonical =
-            map_key_to_us_qwerty(&ks.key).unwrap_or_else(|| ks.key.to_lowercase());
+        let key_canonical = map_key_to_us_qwerty(&ks.key).unwrap_or_else(|| ks.key.to_lowercase());
 
         // Address bar editing takes priority for text/selection/clipboard shortcuts.
         if self.address_focused {
@@ -1428,6 +1835,24 @@ impl VetraWindow {
             return;
         }
 
+        if !ctrl
+            && !alt
+            && !shift
+            && key_canonical == "escape"
+            && let Some(active_web) = self.active_web_tab_id()
+            && self.fullscreen.is_tab_content_fullscreen(Some(active_web))
+        {
+            if !event.is_held {
+                let (exit_tab, will_resize) = self
+                    .fullscreen
+                    .request_exit_content_fullscreen(active_web, Some(active_web));
+                let _ = self.engine.exit_fullscreen(exit_tab, will_resize);
+                self.sync_window_fullscreen(window, cx);
+                cx.notify();
+            }
+            return;
+        }
+
         if let Some(shortcut) = format_shortcut(ctrl, shift, alt, &ks.key) {
             if event.is_held {
                 return;
@@ -1448,6 +1873,10 @@ impl VetraWindow {
             let idx = self.address_index_for_x(f32::from(event.position.x));
             self.address_input.set_cursor(idx, true);
             cx.notify();
+        }
+
+        if self.is_fullscreen() {
+            return;
         }
 
         let near_top = next_top_edge_state(
@@ -1499,30 +1928,28 @@ impl VetraWindow {
                 tab_el = tab_el.child(VectorIcon::new(IconGlyph::Snowflake).size(12.0));
             }
 
-            let tab_el = tab_el
-                .child(UiLabel::new(label))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .child(
-                            div()
-                                .id(("tab-close", tab_id.0))
-                                .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
-                                .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(4.0))
-                                .hover(|s| s.bg(rgba(0xffffff22)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.close_tab(tab_id, cx);
-                                }))
-                                .child(VectorIcon::new(IconGlyph::Close).size(12.0)),
-                        ),
-                );
+            let tab_el = tab_el.child(UiLabel::new(label)).child(
+                div()
+                    .flex_shrink_0()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .id(("tab-close", tab_id.0))
+                            .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                            .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(rgba(0xffffff22)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_tab(tab_id, cx);
+                            }))
+                            .child(VectorIcon::new(IconGlyph::Close).size(12.0)),
+                    ),
+            );
 
             bar = bar.child(tab_el);
         }
@@ -1898,19 +2325,16 @@ impl VetraWindow {
 
         if let Some(page) = active_internal {
             let palette = UiPalette::from_stylesheet(&self.stylesheet);
-            let page_overlay = div()
-                .absolute()
-                .inset_0()
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        if this.address_focused {
-                            this.address_focused = false;
-                            this.address_dragging = false;
-                            cx.notify();
-                        }
-                    }),
-                );
+            let page_overlay = div().absolute().inset_0().on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.address_focused {
+                        this.address_focused = false;
+                        this.address_dragging = false;
+                        cx.notify();
+                    }
+                }),
+            );
 
             container = match page {
                 InternalPage::Settings => {
@@ -1919,8 +2343,7 @@ impl VetraWindow {
                         .display()
                         .to_string();
                     let language = self.settings.language;
-                    let language_select_open =
-                        self.select_state.is_open("setting-language-select");
+                    let language_select_open = self.select_state.is_open("setting-language-select");
                     let auto_hide_tabs = self.settings.auto_hide_tabs;
                     container.child(page_overlay.child(render_settings_page(
                         palette,
@@ -1954,10 +2377,12 @@ impl VetraWindow {
                     )))
                 }
                 InternalPage::About => {
-                    let profile_dir =
-                        resolve_profile_dir_path(&self.config.theme_path, &self.config.settings_path)
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default();
+                    let profile_dir = resolve_profile_dir_path(
+                        &self.config.theme_path,
+                        &self.config.settings_path,
+                    )
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
                     let language = self.settings.language;
                     container.child(page_overlay.child(render_about_page(
                         palette,
@@ -1998,6 +2423,8 @@ impl VetraWindow {
 impl Render for VetraWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_window_hover_state(window, cx);
+        self.reconcile_content_fullscreen_with_active_tab();
+        self.sync_window_fullscreen(window, cx);
         self.sync_window_title(window);
         if self.window_hwnd.load(Ordering::Relaxed) == 0 {
             let hwnd = raw_window_hwnd_usize(window);
@@ -2009,52 +2436,7 @@ impl Render for VetraWindow {
             .store(window.scale_factor().to_bits(), Ordering::Relaxed);
 
         let root_style = self.stylesheet.resolve(Some("root"), &[]);
-        let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
-        let tab_bar_visible = self.state.is_panel_visible("tab-bar");
-
-        // Respect CSS `order` on panels (#tab-bar vs #url-bar).
-        let mut chrome_panels: Vec<(i32, gpui::Stateful<gpui::Div>)> = Vec::new();
-        if tab_bar_visible {
-            let order = self
-                .stylesheet
-                .resolve(Some("tab-bar"), &[])
-                .order
-                .unwrap_or(1);
-            chrome_panels.push((order, self.render_tab_bar(cx)));
-        }
-        if self.state.is_panel_visible("url-bar") {
-            let order = self
-                .stylesheet
-                .resolve(Some("url-bar"), &[])
-                .order
-                .unwrap_or(2);
-            chrome_panels.push((order, self.render_url_bar(cx)));
-        }
-        chrome_panels.sort_by_key(|(order, _)| *order);
-
-        let expanded_bottom_slot = self.expanded_chrome_bottom_y.clone();
-        let chrome_bounds_probe = canvas(
-            move |bounds, _window, _cx| {
-                if tab_bar_visible {
-                    let bottom = f32::from(bounds.origin.y + bounds.size.height);
-                    if bottom > 0.0 {
-                        *expanded_bottom_slot.borrow_mut() = bottom;
-                    }
-                }
-            },
-            |_bounds, (), _window, _cx| {},
-        )
-        .absolute()
-        .inset_0();
-
-        let mut chrome = apply_style(div(), &chrome_style)
-            .relative()
-            .child(chrome_bounds_probe);
-        for (_, panel) in chrome_panels {
-            chrome = chrome.child(panel);
-        }
-
-        apply_style(div(), &root_style)
+        let mut root = apply_style(div(), &root_style)
             .size_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
@@ -2064,9 +2446,57 @@ impl Render for VetraWindow {
                 cx.listener(|this, _, _, _| {
                     this.address_dragging = false;
                 }),
+            );
+
+        if !self.is_fullscreen() {
+            let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
+            let tab_bar_visible = self.state.is_panel_visible("tab-bar");
+
+            // Respect CSS `order` on panels (#tab-bar vs #url-bar).
+            let mut chrome_panels: Vec<(i32, gpui::Stateful<gpui::Div>)> = Vec::new();
+            if tab_bar_visible {
+                let order = self
+                    .stylesheet
+                    .resolve(Some("tab-bar"), &[])
+                    .order
+                    .unwrap_or(1);
+                chrome_panels.push((order, self.render_tab_bar(cx)));
+            }
+            if self.state.is_panel_visible("url-bar") {
+                let order = self
+                    .stylesheet
+                    .resolve(Some("url-bar"), &[])
+                    .order
+                    .unwrap_or(2);
+                chrome_panels.push((order, self.render_url_bar(cx)));
+            }
+            chrome_panels.sort_by_key(|(order, _)| *order);
+
+            let expanded_bottom_slot = self.expanded_chrome_bottom_y.clone();
+            let chrome_bounds_probe = canvas(
+                move |bounds, _window, _cx| {
+                    if tab_bar_visible {
+                        let bottom = f32::from(bounds.origin.y + bounds.size.height);
+                        if bottom > 0.0 {
+                            *expanded_bottom_slot.borrow_mut() = bottom;
+                        }
+                    }
+                },
+                |_bounds, (), _window, _cx| {},
             )
-            .child(chrome)
-            .child(self.render_viewport_slot(cx))
+            .absolute()
+            .inset_0();
+
+            let mut chrome = apply_style(div(), &chrome_style)
+                .relative()
+                .child(chrome_bounds_probe);
+            for (_, panel) in chrome_panels {
+                chrome = chrome.child(panel);
+            }
+            root = root.child(chrome);
+        }
+
+        root.child(self.render_viewport_slot(cx))
     }
 }
 
@@ -2159,12 +2589,12 @@ fn truncate_title(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_CHROME_FONT_SIZE_PX, NAV_CONTROL_INNER_HEIGHT_PX, TAB_CONTROL_INNER_HEIGHT_PX,
-        TabLeadingVisual, TopEdgePointerSample, address_text_vertical_positions,
-        apply_initial_auto_hide, collect_intercepted_shortcuts, format_window_title,
-        nav_label_line_height_ratio, next_top_edge_state, prepare_settings_file_for_reveal,
-        resolve_new_tab_btn_style, resolve_profile_dir_path, resolve_tab_leading_visual,
-        tab_css_classes,
+        DEFAULT_CHROME_FONT_SIZE_PX, FullscreenState, NAV_CONTROL_INNER_HEIGHT_PX,
+        TAB_CONTROL_INNER_HEIGHT_PX, TabLeadingVisual, TopEdgePointerSample,
+        address_text_vertical_positions, apply_initial_auto_hide, collect_intercepted_shortcuts,
+        format_window_title, nav_label_line_height_ratio, next_top_edge_state,
+        prepare_settings_file_for_reveal, resolve_new_tab_btn_style, resolve_profile_dir_path,
+        resolve_tab_leading_visual, tab_css_classes,
     };
     use crate::widgets::{IconGlyph, optical_baseline_delta};
     use gpui::px;
@@ -2324,7 +2754,12 @@ mod tests {
         ));
 
         // Once popup closes, LeavePoll outside #chrome (below, left, right, or far above) collapses it.
-        for (x, y) in [(1220.0, 130.0), (-10.0, 30.0), (1295.0, 30.0), (500.0, -20.0)] {
+        for (x, y) in [
+            (1220.0, 130.0),
+            (-10.0, 30.0),
+            (1295.0, 30.0),
+            (500.0, -20.0),
+        ] {
             assert!(
                 !next_top_edge_state(
                     true,
@@ -2387,7 +2822,7 @@ mod tests {
             .expect("load default_init.js");
 
         let shortcuts = collect_intercepted_shortcuts(Some(&se));
-        for expected in ["ctrl+t", "ctrl+w", "ctrl+l", "ctrl+shift+d"] {
+        for expected in ["ctrl+t", "ctrl+w", "ctrl+l", "f11", "ctrl+shift+d"] {
             assert!(
                 shortcuts.iter().any(|s| s == expected),
                 "expected {expected} in intercepted shortcuts {shortcuts:?}"
@@ -2521,9 +2956,12 @@ mod tests {
         let btn_pad = new_tab_btn.padding.expect("new-tab-btn padding");
         let btn_border = new_tab_btn.border.expect("new-tab-btn border").width;
 
-        let tab_outer_h = tab_pad.top + tab_pad.bottom + 2.0 * tab_border + TAB_CONTROL_INNER_HEIGHT_PX;
-        let btn_outer_h = btn_pad.top + btn_pad.bottom + 2.0 * btn_border + TAB_CONTROL_INNER_HEIGHT_PX;
-        let btn_outer_w = btn_pad.left + btn_pad.right + 2.0 * btn_border + TAB_CONTROL_INNER_HEIGHT_PX;
+        let tab_outer_h =
+            tab_pad.top + tab_pad.bottom + 2.0 * tab_border + TAB_CONTROL_INNER_HEIGHT_PX;
+        let btn_outer_h =
+            btn_pad.top + btn_pad.bottom + 2.0 * btn_border + TAB_CONTROL_INNER_HEIGHT_PX;
+        let btn_outer_w =
+            btn_pad.left + btn_pad.right + 2.0 * btn_border + TAB_CONTROL_INNER_HEIGHT_PX;
 
         assert_eq!(tab_outer_h, 28.0);
         assert_eq!(btn_outer_h, tab_outer_h);
@@ -2606,5 +3044,76 @@ mod tests {
             TabLeadingVisual::Internal(IconGlyph::Settings)
         );
         assert_eq!(tab_css_classes(&settings_tab, true), vec!["tab", "active"]);
+    }
+
+    #[test]
+    fn fullscreen_state_composes_html5_and_f11_and_handles_tab_transitions() {
+        let mut fs = FullscreenState::default();
+        let tab1 = TabId(1);
+        let tab2 = TabId(2);
+        assert!(!fs.is_active(Some(tab1)));
+
+        // Background tab trying to enter HTML5 fullscreen is immediately rejected.
+        assert_eq!(
+            fs.on_content_fullscreen_changed(tab2, true, Some(tab1)),
+            Some((tab2, false))
+        );
+        assert!(!fs.is_active(Some(tab1)));
+
+        // Active web tab enters HTML5 fullscreen -> host window becomes fullscreen.
+        assert_eq!(
+            fs.on_content_fullscreen_changed(tab1, true, Some(tab1)),
+            None
+        );
+        assert!(fs.is_active(Some(tab1)));
+        assert!(fs.is_tab_content_fullscreen(Some(tab1)));
+
+        // Escape exits HTML5 fullscreen with `will_cause_resize = true` when not in F11 mode.
+        assert_eq!(
+            fs.request_exit_content_fullscreen(tab1, Some(tab1)),
+            (tab1, true)
+        );
+        assert!(!fs.is_active(Some(tab1)));
+
+        // F11 browser fullscreen toggles on and off, and also works on internal pages (`None`).
+        assert!(fs.toggle_f11(Some(tab1)).is_empty());
+        assert!(fs.is_active(Some(tab1)));
+        assert!(fs.is_active(None));
+
+        // HTML5 fullscreen entered on top of F11 exits with `will_cause_resize = false`
+        // and leaves the window in F11 fullscreen until F11 is pressed again.
+        assert_eq!(
+            fs.on_content_fullscreen_changed(tab1, true, Some(tab1)),
+            None
+        );
+        assert_eq!(
+            fs.request_exit_content_fullscreen(tab1, Some(tab1)),
+            (tab1, false)
+        );
+        assert!(fs.is_active(Some(tab1)));
+        assert!(fs.toggle_f11(Some(tab1)).is_empty());
+        assert!(!fs.is_active(Some(tab1)));
+
+        // Pressing F11 while in HTML5-only fullscreen exits HTML5 fullscreen and restores window.
+        assert_eq!(
+            fs.on_content_fullscreen_changed(tab1, true, Some(tab1)),
+            None
+        );
+        assert_eq!(fs.toggle_f11(Some(tab1)), vec![(tab1, true)]);
+        assert!(!fs.is_active(Some(tab1)));
+
+        // Switching to another tab or an internal `vetra://` page exits HTML5 fullscreen on tab1.
+        assert_eq!(
+            fs.on_content_fullscreen_changed(tab1, true, Some(tab1)),
+            None
+        );
+        assert_eq!(fs.reconcile_active_web_tab(Some(tab2)), vec![(tab1, true)]);
+        assert!(!fs.is_active(Some(tab2)));
+
+        // Ctrl+L (`exit_all_for_ui_reveal`) exits both F11 and HTML5 fullscreen to reveal #url-bar.
+        let _ = fs.toggle_f11(Some(tab1));
+        let _ = fs.on_content_fullscreen_changed(tab1, true, Some(tab1));
+        assert_eq!(fs.exit_all_for_ui_reveal(), vec![(tab1, true)]);
+        assert!(!fs.is_active(Some(tab1)));
     }
 }

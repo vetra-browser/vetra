@@ -1311,3 +1311,417 @@ vetra.log("smoke-favicon-svg-opened");
         "unexpected RefCell/panic/FATAL during CEF favicon smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn expands_window_and_cef_viewport_to_full_monitor_on_html5_fullscreen() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowRect, PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    };
+
+    const FULLSCREEN_HTML: &[u8] = br#"<!doctype html>
+<html><head><title>Fullscreen Probe</title>
+<style>html,body{margin:0;padding:0;width:100%;height:100%;}</style>
+</head><body>
+<button id="toggle" style="position:fixed;inset:0;width:100vw;height:100vh;border:0;">FS</button>
+<script>
+window.addEventListener('load', () => {
+  fetch('/ready');
+});
+document.getElementById('toggle').addEventListener('click', async () => {
+  try {
+    if (!document.fullscreenElement) {
+      await document.documentElement.requestFullscreen();
+    } else {
+      await document.exitFullscreen();
+    }
+  } catch (err) {
+    fetch('/fs-error?msg=' + encodeURIComponent(String(err)));
+  }
+});
+document.addEventListener('fullscreenchange', () => {
+  const active = Boolean(document.fullscreenElement);
+  fetch('/fs-state?active=' + active);
+});
+</script>
+</body></html>"#;
+
+    fn window_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> RECT {
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            assert!(GetWindowRect(hwnd, &mut rc) != 0, "GetWindowRect failed");
+        }
+        rc
+    }
+
+    fn client_size(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, i32) {
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            assert!(GetClientRect(hwnd, &mut rc) != 0, "GetClientRect failed");
+        }
+        (rc.right - rc.left, rc.bottom - rc.top)
+    }
+
+    fn primary_monitor_size(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, i32) {
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            assert!(
+                GetMonitorInfoW(monitor, &mut info) != 0,
+                "GetMonitorInfoW failed"
+            );
+            (
+                info.rcMonitor.right - info.rcMonitor.left,
+                info.rcMonitor.bottom - info.rcMonitor.top,
+            )
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local fullscreen probe server");
+    listener
+        .set_nonblocking(true)
+        .expect("set listener nonblocking");
+    let port = listener.local_addr().expect("local_addr").port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_server = stop.clone();
+    let page_ready = Arc::new(AtomicBool::new(false));
+    let page_ready_for_server = page_ready.clone();
+    let fs_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let fs_events_for_server = fs_events.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        while !stop_for_server.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    let (status, content_type, body): (&str, &str, &[u8]) = if target == "/ready" {
+                        page_ready_for_server.store(true, Ordering::Release);
+                        ("200 OK", "text/plain", b"ok")
+                    } else if let Some(rest) = target.strip_prefix("/fs-state?") {
+                        fs_events_for_server
+                            .lock()
+                            .expect("fs_events lock")
+                            .push(rest.to_string());
+                        ("200 OK", "text/plain", b"ok")
+                    } else if let Some(err) = target.strip_prefix("/fs-error?") {
+                        fs_events_for_server
+                            .lock()
+                            .expect("fs_events lock")
+                            .push(format!("error:{err}"));
+                        ("200 OK", "text/plain", b"ok")
+                    } else if target == "/fullscreen" {
+                        ("200 OK", "text/html; charset=utf-8", FULLSCREEN_HTML)
+                    } else {
+                        ("404 Not Found", "text/plain", b"not found")
+                    };
+
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let work_dir = unique_work_dir("fullscreen");
+    let profile_dir = work_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+
+    let stdout_path = work_dir.join("stdout.log");
+    let stderr_path = work_dir.join("stderr.log");
+    let stdout_file = File::create(&stdout_path).expect("create stdout.log");
+    let stderr_file = File::create(&stderr_path).expect("create stderr.log");
+
+    let mut child = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn vetra binary");
+    let pid = child.id();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
+    let mut gpui_hwnd = std::ptr::null_mut();
+    let mut cef_hwnd = std::ptr::null_mut();
+    while Instant::now() < ready_deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "vetra exited prematurely before GPUI window opened"
+        );
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("GPUI window opened") {
+            let parent = find_live_gpui_window_hwnd(pid);
+            let candidate = find_cef_widget_child_hwnd(parent);
+            if !candidate.is_null() {
+                gpui_hwnd = parent;
+                cef_hwnd = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(!cef_hwnd.is_null(), "expected visible CEF child HWND");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let (monitor_w, monitor_h) = primary_monitor_size(gpui_hwnd);
+    let initial_gpui_rc = window_rect(gpui_hwnd);
+    let initial_cef_rc = window_rect(cef_hwnd);
+    let initial_win_w = initial_gpui_rc.right - initial_gpui_rc.left;
+    let initial_win_h = initial_gpui_rc.bottom - initial_gpui_rc.top;
+    let initial_top_offset = initial_cef_rc.top - initial_gpui_rc.top;
+    assert!(
+        initial_top_offset >= 50,
+        "expected initial CEF viewport below #chrome, got top offset {initial_top_offset}"
+    );
+
+    let probe_url = format!("http://127.0.0.1:{port}/fullscreen");
+    std::fs::write(
+        profile_dir.join("init.js"),
+        format!("vetra.tabs.navigate(\"{probe_url}\");\n"),
+    )
+    .expect("write fullscreen probe init.js");
+
+    let nav_deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < nav_deadline {
+        if page_ready.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(
+        page_ready.load(Ordering::Acquire),
+        "fullscreen probe page did not finish loading"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+
+    let click_lparam: isize = (120 << 16) | 120;
+    const MK_LBUTTON_WPARAM: usize = 0x0001;
+
+    // 1. Click page button -> enters HTML5 fullscreen; window & CEF child HWND must fill full monitor.
+    let target_hwnd = find_cef_widget_child_hwnd(gpui_hwnd);
+    unsafe {
+        let _ = PostMessageW(target_hwnd, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, click_lparam);
+        let _ = PostMessageW(target_hwnd, WM_LBUTTONUP, 0, click_lparam);
+    }
+
+    let enter_deadline = Instant::now() + Duration::from_secs(5);
+    let mut entered_js = false;
+    let mut expanded_to_monitor = false;
+    while Instant::now() < enter_deadline {
+        if child.try_wait().expect("poll child").is_some() {
+            break;
+        }
+        entered_js = fs_events
+            .lock()
+            .expect("fs_events lock")
+            .iter()
+            .any(|e| e == "active=true");
+        let gpui_rc = window_rect(gpui_hwnd);
+        let (gpui_client_w, gpui_client_h) = client_size(gpui_hwnd);
+        let live_cef = find_cef_widget_child_hwnd(gpui_hwnd);
+        if entered_js && !live_cef.is_null() {
+            let cef_rc = window_rect(live_cef);
+            let cef_w = cef_rc.right - cef_rc.left;
+            let cef_h = cef_rc.bottom - cef_rc.top;
+            let top_offset = cef_rc.top - gpui_rc.top;
+            if gpui_client_w == monitor_w
+                && gpui_client_h == monitor_h
+                && cef_w == monitor_w
+                && cef_h == monitor_h
+                && top_offset == 0
+            {
+                expanded_to_monitor = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    let fs_gpui_rc = window_rect(gpui_hwnd);
+    let fs_client = client_size(gpui_hwnd);
+    let live_cef_during_fs = find_cef_widget_child_hwnd(gpui_hwnd);
+    let fs_cef_rc = if !live_cef_during_fs.is_null() {
+        window_rect(live_cef_during_fs)
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        }
+    };
+
+    // 2. Click page button again -> exits HTML5 fullscreen; window & #chrome restore cleanly.
+    if entered_js && !live_cef_during_fs.is_null() {
+        unsafe {
+            let _ = PostMessageW(
+                live_cef_during_fs,
+                WM_LBUTTONDOWN,
+                MK_LBUTTON_WPARAM,
+                click_lparam,
+            );
+            let _ = PostMessageW(live_cef_during_fs, WM_LBUTTONUP, 0, click_lparam);
+        }
+    }
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let mut restored_windowed = false;
+    while Instant::now() < exit_deadline {
+        if !expanded_to_monitor || child.try_wait().expect("poll child").is_some() {
+            break;
+        }
+        let exited_js = fs_events
+            .lock()
+            .expect("fs_events lock")
+            .iter()
+            .any(|e| e == "active=false");
+        let gpui_rc = window_rect(gpui_hwnd);
+        let live_cef = find_cef_widget_child_hwnd(gpui_hwnd);
+        if exited_js && !live_cef.is_null() {
+            let cef_rc = window_rect(live_cef);
+            let win_w = gpui_rc.right - gpui_rc.left;
+            let win_h = gpui_rc.bottom - gpui_rc.top;
+            let top_offset = cef_rc.top - gpui_rc.top;
+            if win_w == initial_win_w && win_h == initial_win_h && top_offset == initial_top_offset
+            {
+                restored_windowed = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    // 3. Re-enter HTML5 fullscreen, then open a new tab -> must exit fullscreen & restore chrome.
+    let mut restored_on_tab_switch = false;
+    if restored_windowed {
+        let reenter_cef = find_cef_widget_child_hwnd(gpui_hwnd);
+        unsafe {
+            let _ = PostMessageW(reenter_cef, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, click_lparam);
+            let _ = PostMessageW(reenter_cef, WM_LBUTTONUP, 0, click_lparam);
+        }
+        let reenter_deadline = Instant::now() + Duration::from_secs(5);
+        let mut reentered = false;
+        while Instant::now() < reenter_deadline {
+            let (cw, ch) = client_size(gpui_hwnd);
+            if cw == monitor_w && ch == monitor_h {
+                reentered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+
+        if reentered {
+            std::fs::write(
+                profile_dir.join("init.js"),
+                "vetra.tabs.open(\"vetra://about\");\nvetra.log(\"smoke-fs-tab-switch\");\n",
+            )
+            .expect("write tab-switch init.js");
+
+            let switch_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < switch_deadline {
+                let gpui_rc = window_rect(gpui_hwnd);
+                let win_w = gpui_rc.right - gpui_rc.left;
+                let win_h = gpui_rc.bottom - gpui_rc.top;
+                let exited_count = fs_events
+                    .lock()
+                    .expect("fs_events lock")
+                    .iter()
+                    .filter(|e| e.as_str() == "active=false")
+                    .count();
+                if win_w == initial_win_w && win_h == initial_win_h && exited_count >= 2 {
+                    restored_on_tab_switch = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
+
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&work_dir);
+    let recorded_events = fs_events.lock().expect("fs_events lock").clone();
+
+    assert!(
+        entered_js,
+        "expected click on page to enter HTML5 fullscreen in CEF, events={recorded_events:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        expanded_to_monitor,
+        "expected GPUI window & CEF viewport to expand to full monitor ({monitor_w}x{monitor_h}) with 0 top offset, got gpui_client={fs_client:?}, gpui_rc=({}, {}, {}, {}), cef_rc=({}, {}, {}, {}), events={recorded_events:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+        fs_gpui_rc.left,
+        fs_gpui_rc.top,
+        fs_gpui_rc.right,
+        fs_gpui_rc.bottom,
+        fs_cef_rc.left,
+        fs_cef_rc.top,
+        fs_cef_rc.right,
+        fs_cef_rc.bottom,
+    );
+    assert!(
+        restored_windowed,
+        "expected exiting HTML5 fullscreen to restore windowed size ({initial_win_w}x{initial_win_h}) and #chrome offset ({initial_top_offset}), events={recorded_events:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        restored_on_tab_switch,
+        "expected switching tabs while in HTML5 fullscreen to exit renderer fullscreen and restore windowed size, events={recorded_events:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("RefCell")
+            && !stderr.contains("RefCell")
+            && !stderr.contains("panicked")
+            && !stderr.contains("FATAL"),
+        "unexpected RefCell/panic/FATAL during CEF fullscreen smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+}

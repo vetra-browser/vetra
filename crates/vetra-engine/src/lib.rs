@@ -42,6 +42,13 @@ pub enum EngineEvent {
         tab_id: TabId,
         png_bytes: Option<Vec<u8>>,
     },
+    FullscreenChanged {
+        tab_id: TabId,
+        fullscreen: bool,
+    },
+    FullscreenExitRequested {
+        tab_id: TabId,
+    },
     HotkeyIntercepted {
         shortcut: String,
     },
@@ -84,6 +91,13 @@ pub trait WebEngine {
 
     /// Returns native keyboard focus from the embedded webview back to the host UI window.
     fn focus_host(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    /// Requests the web view of `tab_id` to exit HTML5 content fullscreen.
+    /// `will_cause_resize` tells the engine whether exiting fullscreen will resize the viewport.
+    fn exit_fullscreen(&self, tab_id: TabId, will_cause_resize: bool) -> Result<(), EngineError> {
+        let _ = (tab_id, will_cause_resize);
         Ok(())
     }
 
