@@ -1,5 +1,6 @@
 pub mod model;
 pub mod script;
+pub mod settings;
 pub mod style;
 pub mod text_input;
 
@@ -10,6 +11,7 @@ pub use script::{
     BrowserCommand, BrowserEvent, ScriptEngine, ScriptError, format_shortcut,
     map_key_to_us_qwerty, normalize_shortcut,
 };
+pub use settings::AppSettings;
 pub use style::{
     Color, ColorStop, DisplayMode, Edges, FlexDirection, Length, LinearGradient, Selector,
     StyleDeclaration, StyleError, StyleSheet, TransitionSpec, parse_stylesheet,
