@@ -92,6 +92,53 @@ fn next_top_edge_state(
     (0.0..client_width.max(1.0)).contains(&x) && (-TOP_EDGE_KEEP_SLOP_Y..=keep_bottom).contains(&y)
 }
 
+fn is_background_test_mode() -> bool {
+    matches!(
+        std::env::var("VETRA_TEST_BACKGROUND").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes")
+    )
+}
+
+fn show_window_in_background_test_mode(hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, HWND_BOTTOM, IsWindow, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_ex_style = (ex_style & !(WS_EX_APPWINDOW as isize))
+                | (WS_EX_TOOLWINDOW as isize)
+                | (WS_EX_NOACTIVATE as isize);
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                -10_000,
+                -10_000,
+                1280,
+                820,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
 fn raw_window_hwnd_usize(window: &Window) -> usize {
     #[cfg(target_os = "windows")]
     {
@@ -198,10 +245,18 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     let quitting_for_app = quitting.clone();
 
     gpui_platform::application().run(move |cx: &mut App| {
-        let window_bounds = WindowBounds::Windowed(bounds(
-            point(px(120.0), px(80.0)),
-            size(px(1280.0), px(820.0)),
-        ));
+        let background_test = is_background_test_mode();
+        let window_bounds = if background_test {
+            WindowBounds::Windowed(bounds(
+                point(px(-10_000.0), px(-10_000.0)),
+                size(px(1280.0), px(820.0)),
+            ))
+        } else {
+            WindowBounds::Windowed(bounds(
+                point(px(120.0), px(80.0)),
+                size(px(1280.0), px(820.0)),
+            ))
+        };
         let engine_for_window = engine_for_app.clone();
         let quitting_for_window = quitting_for_app.clone();
         let quitting_for_close = quitting_for_app.clone();
@@ -241,6 +296,8 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                     title: Some(SharedString::from(APP_NAME)),
                     ..Default::default()
                 }),
+                focus: !background_test,
+                show: !background_test,
                 app_id: Some("vetra".to_string()),
                 ..Default::default()
             },
@@ -250,15 +307,23 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                 })
             },
         );
-        cx.spawn(async move |_cx| match open_task.await {
+        cx.spawn(async move |cx| match open_task.await {
             Ok(handle) => {
                 *main_window_id_for_open.borrow_mut() = Some(handle.window_id());
+                if background_test {
+                    let hwnd_raw = handle
+                        .update(cx, |_, window, _| raw_window_hwnd_usize(window))
+                        .unwrap_or(0);
+                    show_window_in_background_test_mode(hwnd_raw);
+                }
                 info!("GPUI window opened");
             }
             Err(err) => tracing::error!(%err, "Failed to open GPUI window"),
         })
         .detach();
-        cx.activate(true);
+        if !background_test {
+            cx.activate(true);
+        }
     });
 
     engine_rc.shutdown();

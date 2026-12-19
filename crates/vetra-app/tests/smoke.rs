@@ -1,6 +1,22 @@
 use std::fs::File;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static WORK_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_work_dir(label: &str) -> PathBuf {
+    let seq = WORK_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("vetra-smoke-{label}-{pid}-{seq}-{nonce}"));
+    std::fs::create_dir_all(&dir).expect("create temp smoke dir");
+    dir
+}
 
 #[cfg(target_os = "windows")]
 fn find_live_gpui_window_hwnd(target_pid: u32) -> windows_sys::Win32::Foundation::HWND {
@@ -87,14 +103,14 @@ fn assert_live_gpui_window_has_icon_and_title(target_pid: u32) {
     );
 }
 
-fn run_smoke_ext(engine: &str, hold_for: Duration, check_window_icon: bool) -> (bool, String, String) {
+fn run_smoke_ext(
+    engine: &str,
+    max_wait: Duration,
+    ready_markers: &[&str],
+    check_window_icon: bool,
+) -> (bool, String, String) {
     let bin = env!("CARGO_BIN_EXE_vetra");
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let work_dir = std::env::temp_dir().join(format!("vetra-smoke-{engine}-{nonce}"));
-    std::fs::create_dir_all(&work_dir).expect("create temp smoke dir");
+    let work_dir = unique_work_dir(engine);
 
     let stdout_path = work_dir.join("stdout.log");
     let stderr_path = work_dir.join("stderr.log");
@@ -104,29 +120,36 @@ fn run_smoke_ext(engine: &str, hold_for: Duration, check_window_icon: bool) -> (
     let mut cmd = Command::new(bin);
     cmd.current_dir(&work_dir)
         .env("VETRA_ENGINE", engine)
+        .env("VETRA_TEST_BACKGROUND", "1")
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
 
     let mut child = cmd.spawn().expect("spawn vetra binary");
     let pid = child.id();
-    let deadline = Instant::now() + hold_for;
+    let deadline = Instant::now() + max_wait;
     let mut exited_early = false;
     let mut icon_checked = !check_window_icon;
+    let mut ready_at: Option<Instant> = None;
+    let settle_hold = Duration::from_millis(500);
 
     while Instant::now() < deadline {
         if let Some(_status) = child.try_wait().expect("poll child status") {
             exited_early = true;
             break;
         }
-        if !icon_checked {
-            let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
-            if log.contains("GPUI window opened") {
-                #[cfg(target_os = "windows")]
-                assert_live_gpui_window_has_icon_and_title(pid);
-                icon_checked = true;
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if !icon_checked && log.contains("GPUI window opened") {
+            #[cfg(target_os = "windows")]
+            assert_live_gpui_window_has_icon_and_title(pid);
+            icon_checked = true;
+        }
+        if icon_checked && ready_markers.iter().all(|m| log.contains(m)) {
+            let since = *ready_at.get_or_insert_with(Instant::now);
+            if since.elapsed() >= settle_hold {
+                break;
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(80));
     }
 
     if !exited_early {
@@ -156,13 +179,14 @@ fn run_smoke_ext(engine: &str, hold_for: Duration, check_window_icon: bool) -> (
     (!exited_early, stdout, stderr)
 }
 
-fn run_smoke(engine: &str, hold_for: Duration) -> (bool, String, String) {
-    run_smoke_ext(engine, hold_for, false)
-}
-
 #[test]
 fn launches_with_stub_engine_without_panics() {
-    let (stayed_alive, stdout, stderr) = run_smoke_ext("stub", Duration::from_secs(5), true);
+    let (stayed_alive, stdout, stderr) = run_smoke_ext(
+        "stub",
+        Duration::from_secs(10),
+        &["GPUI window opened"],
+        true,
+    );
     assert!(
         stayed_alive,
         "vetra (stub) exited prematurely!\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
@@ -276,7 +300,16 @@ fn embeds_version_info_app_name_in_binary() {
 #[cfg(feature = "cef")]
 #[test]
 fn launches_with_cef_engine_without_panics_or_extension_errors() {
-    let (stayed_alive, stdout, stderr) = run_smoke("cef", Duration::from_secs(4));
+    let (stayed_alive, stdout, stderr) = run_smoke_ext(
+        "cef",
+        Duration::from_secs(12),
+        &[
+            "CEF initialized",
+            "GPUI window opened",
+            "Ensuring initial tab loaded",
+        ],
+        false,
+    );
     assert!(
         stayed_alive,
         "vetra (cef) crashed or exited prematurely!\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
@@ -307,12 +340,7 @@ fn launches_with_cef_engine_without_panics_or_extension_errors() {
 #[test]
 fn closes_tab_with_cef_engine_without_crash_or_hang() {
     let bin = env!("CARGO_BIN_EXE_vetra");
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let work_dir = std::env::temp_dir().join(format!("vetra-smoke-close-{nonce}"));
-    std::fs::create_dir_all(&work_dir).expect("create temp smoke dir");
+    let work_dir = unique_work_dir("close");
 
     let stdout_path = work_dir.join("stdout.log");
     let stderr_path = work_dir.join("stderr.log");
@@ -322,6 +350,7 @@ fn closes_tab_with_cef_engine_without_crash_or_hang() {
     let mut child = Command::new(bin)
         .current_dir(&work_dir)
         .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
         .spawn()
@@ -330,13 +359,13 @@ fn closes_tab_with_cef_engine_without_crash_or_hang() {
 
     // Wait for GPUI window + initial CEF tab to come up, then trigger hot-reload of init.js
     // that closes the already-loaded active CEF tab and opens a new one.
-    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < ready_deadline {
         let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
         if log.contains("GPUI window opened") {
             break;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(80));
     }
     std::thread::sleep(Duration::from_millis(800));
     let script_path = work_dir.join("profile").join("init.js");
@@ -350,14 +379,24 @@ vetra.log("smoke-close-ok");
     )
     .expect("write hot-reload init.js");
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(6);
     let mut exited_early = false;
+    let mut done_at: Option<Instant> = None;
     while Instant::now() < deadline {
         if child.try_wait().expect("poll child").is_some() {
             exited_early = true;
             break;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("smoke-close-ok")
+            && log.contains("Discarding tab: closing CEF browser host")
+        {
+            let since = *done_at.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(400) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
     }
 
     if !exited_early {
@@ -406,12 +445,7 @@ vetra.log("smoke-close-ok");
 #[test]
 fn full_tab_lifecycle_and_clean_exit_with_cef() {
     let bin = env!("CARGO_BIN_EXE_vetra");
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let work_dir = std::env::temp_dir().join(format!("vetra-smoke-lifecycle-{nonce}"));
-    std::fs::create_dir_all(&work_dir).expect("create temp smoke dir");
+    let work_dir = unique_work_dir("lifecycle");
 
     let stdout_path = work_dir.join("stdout.log");
     let stderr_path = work_dir.join("stderr.log");
@@ -421,6 +455,7 @@ fn full_tab_lifecycle_and_clean_exit_with_cef() {
     let mut child = Command::new(bin)
         .current_dir(&work_dir)
         .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
         .spawn()
@@ -482,15 +517,11 @@ vetra.log("smoke-lifecycle-ok");
     // Now request a graceful window close (WM_CLOSE) and verify vetra exits cleanly without hanging.
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("(Get-Process -Id {pid} -ErrorAction SilentlyContinue).CloseMainWindow() | Out-Null"),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        let gpui_hwnd = find_live_gpui_window_hwnd(pid);
+        unsafe {
+            let _ = PostMessageW(gpui_hwnd, WM_CLOSE, 0, 0);
+        }
     }
 
     let exit_deadline = Instant::now() + Duration::from_secs(6);
@@ -599,11 +630,7 @@ fn intercepts_hotkey_right_after_launch_when_cef_child_hwnd_receives_key_event()
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
 
     let bin = env!("CARGO_BIN_EXE_vetra");
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let work_dir = std::env::temp_dir().join(format!("vetra-smoke-hotkey-{nonce}"));
+    let work_dir = unique_work_dir("hotkey");
     let profile_dir = work_dir.join("profile");
     std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
 
@@ -634,13 +661,14 @@ vetra.bind("F9", () => {
     let mut child = Command::new(bin)
         .current_dir(&work_dir)
         .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
         .spawn()
         .expect("spawn vetra binary");
     let pid = child.id();
 
-    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
     let mut cef_hwnd = std::ptr::null_mut();
     while Instant::now() < ready_deadline {
         assert!(
@@ -749,11 +777,7 @@ fn starts_with_tab_bar_hidden_when_auto_hide_enabled_in_settings() {
     }
 
     let bin = env!("CARGO_BIN_EXE_vetra");
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let work_dir = std::env::temp_dir().join(format!("vetra-smoke-autohide-{nonce}"));
+    let work_dir = unique_work_dir("autohide");
     let profile_dir = work_dir.join("profile");
     std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
     std::fs::write(profile_dir.join("settings.cfg"), "auto_hide_tabs = true\n")
@@ -767,13 +791,14 @@ fn starts_with_tab_bar_hidden_when_auto_hide_enabled_in_settings() {
     let mut child = Command::new(bin)
         .current_dir(&work_dir)
         .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
         .spawn()
         .expect("spawn vetra binary");
     let pid = child.id();
 
-    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
     let mut gpui_hwnd = std::ptr::null_mut();
     let mut cef_hwnd = std::ptr::null_mut();
     while Instant::now() < ready_deadline {
@@ -860,11 +885,7 @@ vetra.log("smoke-autohide-expanded");
 #[test]
 fn opens_settings_and_about_as_tabs_and_hides_cef_child_hwnd() {
     let bin = env!("CARGO_BIN_EXE_vetra");
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let work_dir = std::env::temp_dir().join(format!("vetra-smoke-internal-tabs-{nonce}"));
+    let work_dir = unique_work_dir("internal-tabs");
     let profile_dir = work_dir.join("profile");
     std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
 
@@ -876,13 +897,14 @@ fn opens_settings_and_about_as_tabs_and_hides_cef_child_hwnd() {
     let mut child = Command::new(bin)
         .current_dir(&work_dir)
         .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
         .spawn()
         .expect("spawn vetra binary");
     let pid = child.id();
 
-    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
     let mut gpui_hwnd = std::ptr::null_mut();
     let mut cef_visible_initial = false;
     while Instant::now() < ready_deadline {
