@@ -32,6 +32,10 @@ pub struct UiStrings {
     pub about_license_label: &'static str,
     pub about_profile_label: &'static str,
     pub stub_viewport_hint: &'static str,
+    pub fullscreen_exit_f11_prefix: &'static str,
+    pub fullscreen_exit_esc_prefix: &'static str,
+    pub fullscreen_exit_action: &'static str,
+    pub fullscreen_exit_suffix: &'static str,
 }
 
 const EN_STRINGS: UiStrings = UiStrings {
@@ -58,6 +62,10 @@ const EN_STRINGS: UiStrings = UiStrings {
     about_license_label: "License:",
     about_profile_label: "Profile:",
     stub_viewport_hint: "(Launch with CEF binaries to render live Chromium)",
+    fullscreen_exit_f11_prefix: "Press F11 or ",
+    fullscreen_exit_esc_prefix: "Press Esc or ",
+    fullscreen_exit_action: "Exit",
+    fullscreen_exit_suffix: " to leave full screen",
 };
 
 const RU_STRINGS: UiStrings = UiStrings {
@@ -84,6 +92,10 @@ const RU_STRINGS: UiStrings = UiStrings {
     about_license_label: "Лицензия:",
     about_profile_label: "Профиль:",
     stub_viewport_hint: "(Запустите с библиотеками CEF для рендеринга Chromium)",
+    fullscreen_exit_f11_prefix: "Нажмите F11 или ",
+    fullscreen_exit_esc_prefix: "Нажмите Esc или ",
+    fullscreen_exit_action: "Выйти",
+    fullscreen_exit_suffix: ", чтобы покинуть полноэкранный режим",
 };
 
 impl Language {
@@ -188,6 +200,10 @@ mod tests {
             s.about_license_label,
             s.about_profile_label,
             s.stub_viewport_hint,
+            s.fullscreen_exit_f11_prefix,
+            s.fullscreen_exit_esc_prefix,
+            s.fullscreen_exit_action,
+            s.fullscreen_exit_suffix,
         ];
         for field in fields {
             assert!(!field.is_empty());
@@ -198,5 +214,40 @@ mod tests {
                 "unexpected Cyrillic in English string: {field:?}"
             );
         }
+    }
+
+    #[test]
+    fn fullscreen_exit_toast_phrases_compose_cleanly_in_all_languages() {
+        let en = Language::English.strings();
+        assert_eq!(
+            format!(
+                "{}{}{}",
+                en.fullscreen_exit_esc_prefix, en.fullscreen_exit_action, en.fullscreen_exit_suffix
+            ),
+            "Press Esc or Exit to leave full screen"
+        );
+        assert_eq!(
+            format!(
+                "{}{}{}",
+                en.fullscreen_exit_f11_prefix, en.fullscreen_exit_action, en.fullscreen_exit_suffix
+            ),
+            "Press F11 or Exit to leave full screen"
+        );
+
+        let ru = Language::Russian.strings();
+        assert_eq!(
+            format!(
+                "{}{}{}",
+                ru.fullscreen_exit_esc_prefix, ru.fullscreen_exit_action, ru.fullscreen_exit_suffix
+            ),
+            "Нажмите Esc или Выйти, чтобы покинуть полноэкранный режим"
+        );
+        assert_eq!(
+            format!(
+                "{}{}{}",
+                ru.fullscreen_exit_f11_prefix, ru.fullscreen_exit_action, ru.fullscreen_exit_suffix
+            ),
+            "Нажмите F11 или Выйти, чтобы покинуть полноэкранный режим"
+        );
     }
 }

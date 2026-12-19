@@ -422,10 +422,11 @@ impl ScriptEngine {
     }
 
     pub fn bound_hotkeys(&self) -> Result<Vec<String>, ScriptError> {
-        self.context.with(|ctx| -> Result<Vec<String>, ScriptError> {
-            ctx.eval::<Vec<String>, _>("Object.keys(globalThis.__vetra_hotkeys)")
-                .map_err(|e| ScriptError::Js(e.to_string()))
-        })
+        self.context
+            .with(|ctx| -> Result<Vec<String>, ScriptError> {
+                ctx.eval::<Vec<String>, _>("Object.keys(globalThis.__vetra_hotkeys)")
+                    .map_err(|e| ScriptError::Js(e.to_string()))
+            })
     }
 
     fn drain_commands(&self) -> Vec<BrowserCommand> {
@@ -528,7 +529,10 @@ mod tests {
 
         let mut bound = engine.bound_hotkeys().expect("bound_hotkeys");
         bound.sort();
-        assert_eq!(bound, vec!["ctrl+b".to_string(), "ctrl+shift+b".to_string()]);
+        assert_eq!(
+            bound,
+            vec!["ctrl+b".to_string(), "ctrl+shift+b".to_string()]
+        );
 
         let (handled_ru, cmds_ru) = engine.trigger_hotkey("Ctrl+И").expect("ru hotkey");
         assert!(handled_ru);
