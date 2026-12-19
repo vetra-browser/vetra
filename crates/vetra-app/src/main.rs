@@ -1,7 +1,11 @@
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use tracing::info;
 #[cfg(feature = "cef")]
 use tracing::warn;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use vetra_core::AppSettings;
 use vetra_engine::{StubEngine, WebEngine};
 use vetra_ui::{AppConfig, run_app};
@@ -34,17 +38,12 @@ fn main() {
         std::process::exit(exit_code);
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "vetra=info,warn".into()),
-        )
-        .init();
-
     let profile_dir = std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join("profile");
     let (theme_path, script_path, settings_path, session_path) = ensure_profile_files(&profile_dir);
+    let log_path = profile_dir.join("vetra.log");
+    init_logging(&log_path);
 
     let engine: Box<dyn WebEngine> = build_engine(&profile_dir);
     info!(
@@ -53,6 +52,7 @@ fn main() {
         script = %script_path.display(),
         settings = %settings_path.display(),
         session = %session_path.display(),
+        log = %log_path.display(),
         "Starting Vetra MVP v0.1"
     );
 
@@ -70,6 +70,27 @@ fn main() {
             ],
         },
     );
+}
+
+fn init_logging(log_path: &Path) {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "vetra=info,warn".into());
+    let file_layer = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(log_path)
+        .ok()
+        .map(|file| {
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(Mutex::new(file))
+        });
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(file_layer)
+        .init();
 }
 
 fn build_engine(profile_dir: &Path) -> Box<dyn WebEngine> {
