@@ -134,6 +134,16 @@ impl PumpWakeSignal {
         inner.last_tick_end = Some(now);
     }
 
+    /// Returns `true` and clears the pending re-entrant work flag if
+    /// `schedule_engine_work(<= 0)` fired during the current `tick()`.
+    /// Allows `WebEngine::tick()` to drain a bounded burst of back-to-back
+    /// CEF message-loop turns without paying Windows' ~15.6ms timer sleep
+    /// between every single task.
+    pub fn take_reentrant_work_pending(&self) -> bool {
+        let mut inner = self.inner.lock().expect("pump wake lock");
+        inner.reentrant_floor_at.take().is_some()
+    }
+
     pub fn has_immediate_work(&self, now: Instant) -> bool {
         let inner = self.inner.lock().expect("pump wake lock");
         inner.ui_immediate
@@ -536,8 +546,13 @@ mod tests {
         assert!(!sig.has_immediate_work(t0));
 
         // 3. Re-entrant `on_schedule_message_pump_work(0)` during `tick()` must NOT spin at 0ms;
-        //    it schedules a 1ms yield floor so GPUI can service `WM_PAINT` / `WM_SIZE` first.
+        //    it schedules a 1ms yield floor so GPUI can service `WM_PAINT` / `WM_SIZE` first,
+        //    and `take_reentrant_work_pending()` lets `tick()` drain a bounded burst inline.
         sig.begin_tick_at(t0);
+        assert!(!sig.take_reentrant_work_pending());
+        sig.schedule_engine_work_at(0, t0);
+        assert!(sig.take_reentrant_work_pending());
+        assert!(!sig.take_reentrant_work_pending());
         sig.schedule_engine_work_at(0, t0);
         sig.end_tick_at(t0);
         assert!(!sig.has_immediate_work(t0));

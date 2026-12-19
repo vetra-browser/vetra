@@ -1,6 +1,6 @@
 use gpui::{
-    App, Context, FocusHandle, IntoElement, KeyDownEvent, Render, SharedString, Task, TextRun,
-    Window, div, prelude::*, px,
+    App, Context, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Render, SharedString, Task,
+    TextRun, Window, div, prelude::*, px,
 };
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -334,6 +334,9 @@ impl FullscreenToastView {
 impl Render for FullscreenToastView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_window_hover_state(window, cx);
+        if !self.focus_handle.is_focused(window) {
+            self.focus_handle.focus(window, cx);
+        }
         let now = Instant::now();
         let reduce_motion = cx.reduce_motion();
         let pinned = self.cursor_in_keep_zone || window.is_window_hovered();
@@ -401,6 +404,12 @@ impl Render for FullscreenToastView {
             .border_color(p.popup_border)
             .overflow_hidden()
             .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                }),
+            )
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(
                 div()

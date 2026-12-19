@@ -29,7 +29,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetFocus}
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsWindow, SW_HIDE, SW_SHOWNA,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CLIPCHILDREN,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WS_CLIPCHILDREN,
 };
 
 type PumpWakeSlot = Arc<Mutex<Option<Arc<PumpWakeSignal>>>>;
@@ -925,6 +926,12 @@ impl CefEngine {
                 .collect();
             (state.viewport, state.active_tab, list)
         };
+        tracing::debug!(
+            ?viewport,
+            ?active,
+            count = snapshot.len(),
+            "cef sync_windows_now"
+        );
         for (id, browser) in snapshot {
             apply_browser_window_state(&browser, viewport, Some(id) == active);
         }
@@ -1303,6 +1310,9 @@ impl WebEngine for CefEngine {
         if !self.initialized.load(Ordering::Acquire) {
             return;
         }
+        const MAX_CEF_WORK_DRAIN_ITERS: usize = 32;
+        const MAX_CEF_WORK_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
+
         let wake_sig = self.pump_wake.lock().expect("pump wake slot lock").clone();
         if let Some(ref sig) = wake_sig {
             sig.begin_tick();
@@ -1310,7 +1320,30 @@ impl WebEngine for CefEngine {
         self.ensure_host_clip_children();
         self.flush_pending_ops();
         self.flush_pending_destroys();
-        do_message_loop_work();
+        let drain_start = std::time::Instant::now();
+        let mut drained = 0usize;
+        loop {
+            do_message_loop_work();
+            drained += 1;
+            if drained >= MAX_CEF_WORK_DRAIN_ITERS
+                || drain_start.elapsed() >= MAX_CEF_WORK_DRAIN_BUDGET
+            {
+                break;
+            }
+            let more = wake_sig
+                .as_ref()
+                .is_some_and(|sig| sig.take_reentrant_work_pending());
+            if !more {
+                break;
+            }
+        }
+        if drained >= 8 || drain_start.elapsed() >= MAX_CEF_WORK_DRAIN_BUDGET {
+            tracing::debug!(
+                drained,
+                elapsed_ms = format_args!("{:.1}", drain_start.elapsed().as_secs_f64() * 1000.0),
+                "cef tick burst drain"
+            );
+        }
         self.flush_pending_ops();
         self.flush_pending_destroys();
         if let Some(ref sig) = wake_sig {
@@ -1393,7 +1426,7 @@ fn apply_browser_window_state(browser: &Browser, rect: ViewportRect, visible: bo
                     rect.y,
                     rect.width.max(1) as i32,
                     rect.height.max(1) as i32,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
                 );
                 ShowWindow(hwnd, SW_SHOWNA);
             } else {

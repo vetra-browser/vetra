@@ -1,4 +1,5 @@
 mod dialogs;
+mod fullscreen_anim;
 pub mod motion;
 mod pages;
 pub mod style_bridge;
@@ -33,6 +34,10 @@ use vetra_engine::{EngineEvent, PumpWakeSignal, ViewportRect, WebEngine};
 use crate::dialogs::{
     FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH,
     MenuPopupView, fullscreen_toast_copy, measure_fullscreen_toast_width,
+};
+use crate::fullscreen_anim::{
+    DwmFullscreenAnimator, DwmTransitionRequest, DwmTransitionStyle, PhysicalRect,
+    query_window_visual_geometry,
 };
 use crate::motion::{
     ClosingTabGhost, FULLSCREEN_TOAST_TOP_OFFSET_PX, ICON_SPIN_DURATION, InteractiveMotion,
@@ -246,7 +251,7 @@ fn next_top_edge_state(
 }
 
 const CONTENT_FULLSCREEN_EXIT_TIMEOUT: Duration = Duration::from_millis(180);
-const WINDOW_VIEWPORT_TRANSITION_TIMEOUT: Duration = Duration::from_millis(200);
+const WINDOW_VIEWPORT_TRANSITION_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct FullscreenState {
@@ -642,7 +647,7 @@ fn notify_windows_taskbar_fullscreen(hwnd: windows_sys::Win32::Foundation::HWND,
     });
 }
 
-fn finalize_win32_fullscreen_transition(hwnd_raw: usize, fullscreen: bool) {
+fn finalize_win32_fullscreen_transition(hwnd_raw: usize, fullscreen: bool, notify_taskbar: bool) {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::{HWND, RECT};
@@ -701,7 +706,9 @@ fn finalize_win32_fullscreen_transition(hwnd_raw: usize, fullscreen: bool) {
                     }
                 }
             }
-            notify_windows_taskbar_fullscreen(hwnd, fullscreen);
+            if notify_taskbar {
+                notify_windows_taskbar_fullscreen(hwnd, fullscreen);
+            }
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -1163,6 +1170,12 @@ pub(crate) fn sync_fullscreen_toast_hwnd(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreFullscreenGeometry {
+    client_rect: PhysicalRect,
+    monitor_rect: PhysicalRect,
+}
+
 fn collect_intercepted_shortcuts(script_engine: Option<&ScriptEngine>) -> Vec<String> {
     let mut set: Vec<String> = BUILTIN_SHORTCUTS.iter().map(|s| (*s).to_string()).collect();
     if let Some(se) = script_engine
@@ -1332,6 +1345,7 @@ struct VetraWindow {
     focus_handle: FocusHandle,
     theme_dirty: Arc<AtomicBool>,
     script_dirty: Arc<AtomicBool>,
+    last_script_source: String,
     settings_dirty: Arc<AtomicBool>,
     _watcher: Option<RecommendedWatcher>,
     pointer_near_top: bool,
@@ -1354,10 +1368,16 @@ struct VetraWindow {
     fullscreen_toast_dismissed_in_trigger: bool,
     fullscreen_toast_width_px: f32,
     fullscreen_toast_window: Option<WindowHandle<FullscreenToastView>>,
+    fullscreen_dwm_animator: DwmFullscreenAnimator,
+    fullscreen_transition_pending_apply: Option<bool>,
+    fullscreen_transition_generation: u64,
+    fullscreen_viewport_pretargeted: bool,
+    saved_pre_fullscreen_geometry: Option<PreFullscreenGeometry>,
     chrome_reveal_started_at: Option<Instant>,
     tab_favicons: HashMap<TabId, Arc<RenderImage>>,
     fullscreen: FullscreenState,
     applied_window_fullscreen: bool,
+    applied_fullscreen_was_html5: bool,
     viewport_guard: Rc<RefCell<ViewportTransitionGuard>>,
     background_test_saved_window: Arc<Mutex<Option<SavedWin32Placement>>>,
     last_saved_session: SavedSession,
@@ -1418,6 +1438,7 @@ impl VetraWindow {
             }
         };
 
+        let mut last_script_source = String::new();
         if let Some(ref mut se) = script_engine
             && let Ok(src) = std::fs::read_to_string(&config.script_path)
         {
@@ -1433,6 +1454,7 @@ impl VetraWindow {
                     warn!(%err, "Failed to execute init.js");
                 }
             }
+            last_script_source = src;
         }
 
         let initial_shortcuts = collect_intercepted_shortcuts(script_engine.as_ref());
@@ -1552,6 +1574,7 @@ impl VetraWindow {
             focus_handle,
             theme_dirty,
             script_dirty,
+            last_script_source,
             settings_dirty,
             _watcher: watcher,
             pointer_near_top: false,
@@ -1574,10 +1597,16 @@ impl VetraWindow {
             fullscreen_toast_dismissed_in_trigger: false,
             fullscreen_toast_width_px: 280.0,
             fullscreen_toast_window: None,
+            fullscreen_dwm_animator: DwmFullscreenAnimator::new(!is_background_test_mode()),
+            fullscreen_transition_pending_apply: None,
+            fullscreen_transition_generation: 0,
+            fullscreen_viewport_pretargeted: false,
+            saved_pre_fullscreen_geometry: None,
             chrome_reveal_started_at: None,
             tab_favicons: HashMap::new(),
             fullscreen: FullscreenState::default(),
             applied_window_fullscreen: false,
+            applied_fullscreen_was_html5: false,
             viewport_guard,
             background_test_saved_window: Arc::new(Mutex::new(None)),
             last_saved_session: existing_disk_session,
@@ -1607,66 +1636,7 @@ impl VetraWindow {
         }
     }
 
-    fn sync_window_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let desired = self.is_fullscreen();
-        if desired == self.applied_window_fullscreen {
-            return false;
-        }
-        self.applied_window_fullscreen = desired;
-
-        if desired {
-            self.chrome_reveal_started_at = None;
-            self.select_state.dismiss();
-            self.address_focused = false;
-            self.address_dragging = false;
-            if let Some(existing) = self.menu_window.take() {
-                let _ = existing.update(cx, |_, win, _| {
-                    win.remove_window();
-                });
-            }
-            self.menu_popup_opening = false;
-            if self.pointer_near_top {
-                self.pointer_near_top = false;
-                if self.settings.auto_hide_tabs {
-                    self.state.set_panel_visible("tab-bar", false);
-                }
-            }
-        } else {
-            self.close_fullscreen_toast(cx);
-            self.chrome_reveal_started_at = (!cx.reduce_motion()).then(Instant::now);
-        }
-
-        let hwnd_raw = {
-            let cached = self.window_hwnd.load(Ordering::Relaxed);
-            if cached != 0 {
-                cached
-            } else {
-                let fresh = raw_window_hwnd_usize(window);
-                if fresh != 0 {
-                    self.window_hwnd.store(fresh, Ordering::Relaxed);
-                }
-                fresh
-            }
-        };
-
-        if is_background_test_mode() {
-            let saved_slot = self.background_test_saved_window.clone();
-            cx.foreground_executor()
-                .spawn(async move {
-                    apply_background_test_window_fullscreen(hwnd_raw, desired, &saved_slot);
-                })
-                .detach();
-        } else {
-            window.toggle_fullscreen();
-            cx.foreground_executor()
-                .spawn(async move {
-                    finalize_win32_fullscreen_transition(hwnd_raw, desired);
-                })
-                .detach();
-        }
-
-        // Pre-target the post-transition viewport right behind the foreground window-resize task
-        // so parent and child HWNDs resize in lockstep without intermediate pre-WM_SIZE layouts.
+    fn pretarget_fullscreen_viewport(&mut self, desired: bool, window: &Window, cx: &App) {
         let now = Instant::now();
         let current_win_phys = window_physical_size(window);
         let pretargeted_viewport = if desired {
@@ -1688,14 +1658,330 @@ impl VetraWindow {
             && *self.host_attached.borrow()
             && *self.last_viewport.borrow() != target_rect
         {
+            tracing::debug!(desired, ?target_rect, "fs_anim ui pretarget_viewport");
             *self.last_viewport.borrow_mut() = target_rect;
             let _ = self.engine.set_viewport(target_rect);
         }
-        if desired {
+    }
+
+    fn apply_window_fullscreen_now(
+        &mut self,
+        desired: bool,
+        open_toast_now: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hwnd_raw = {
+            let cached = self.window_hwnd.load(Ordering::Relaxed);
+            if cached != 0 {
+                cached
+            } else {
+                let fresh = raw_window_hwnd_usize(window);
+                if fresh != 0 {
+                    self.window_hwnd.store(fresh, Ordering::Relaxed);
+                }
+                fresh
+            }
+        };
+
+        if is_background_test_mode() {
+            let saved_slot = self.background_test_saved_window.clone();
+            cx.foreground_executor()
+                .spawn(async move {
+                    apply_background_test_window_fullscreen(hwnd_raw, desired, &saved_slot);
+                })
+                .detach();
+        } else {
+            let notify_taskbar = !desired || open_toast_now;
+            tracing::debug!(
+                desired,
+                open_toast_now,
+                notify_taskbar,
+                "fs_anim ui apply_window_fullscreen_now"
+            );
+            window.toggle_fullscreen();
+            cx.foreground_executor()
+                .spawn(async move {
+                    finalize_win32_fullscreen_transition(hwnd_raw, desired, notify_taskbar);
+                })
+                .detach();
+        }
+
+        // Pre-target the post-transition viewport right behind the foreground window-resize task
+        // so parent and child HWNDs resize in lockstep without intermediate pre-WM_SIZE layouts.
+        // Skip if already pre-targeted when the opaque HTML5 scrim covered the windowed frame.
+        if !desired || !self.fullscreen_viewport_pretargeted {
+            self.pretarget_fullscreen_viewport(desired, window, cx);
+        }
+        self.fullscreen_viewport_pretargeted = false;
+        if !desired {
+            self.close_fullscreen_toast(cx);
+        } else if open_toast_now {
             let is_content_fs = self
                 .fullscreen
                 .is_tab_content_fullscreen(self.active_web_tab_id());
             self.open_fullscreen_toast(is_content_fs, false, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Fullscreen state used for GPUI chrome layout/rendering. While a DWM transition is waiting
+    /// for `freeze_hwnd` to cover the monitor before applying the Win32 toggle, keep rendering the
+    /// previous chrome state so tabs/URL bar do not flash in front of the freeze capture.
+    fn visual_fullscreen(&self) -> bool {
+        match self.fullscreen_transition_pending_apply {
+            Some(pending_desired) => !pending_desired,
+            None => self.is_fullscreen(),
+        }
+    }
+
+    fn try_start_fullscreen_dwm_transition(
+        &mut self,
+        desired: bool,
+        style: DwmTransitionStyle,
+        hwnd_raw: usize,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if cx.reduce_motion() || is_background_test_mode() {
+            return false;
+        }
+        let Some(main_window_handle) = Window::window_handle(window).downcast::<VetraWindow>()
+        else {
+            return false;
+        };
+        let Some(geom) = query_window_visual_geometry(hwnd_raw) else {
+            return false;
+        };
+        let mon_rect = geom.monitor_rect;
+        let full_rel = mon_rect.relative_to(mon_rect);
+
+        let (from_rect, to_rect, source_rect) = if desired {
+            self.saved_pre_fullscreen_geometry = Some(PreFullscreenGeometry {
+                client_rect: geom.visible_rect,
+                monitor_rect: mon_rect,
+            });
+            (
+                geom.visible_rect.relative_to(mon_rect),
+                full_rel,
+                geom.source_rect,
+            )
+        } else {
+            let target_rel = self
+                .saved_pre_fullscreen_geometry
+                .filter(|saved| saved.monitor_rect == mon_rect)
+                .map(|saved| saved.client_rect.relative_to(mon_rect))
+                .unwrap_or(full_rel);
+            (full_rel, target_rel, None)
+        };
+
+        let (scrim_opaque_tx, scrim_opaque_rx) =
+            if desired && style == DwmTransitionStyle::ScrimZoom {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+        let (apply_tx, apply_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let theme_bg: gpui::Rgba = UiPalette::from_stylesheet(&self.stylesheet)
+            .window_bg
+            .into();
+        let scrim_color_rgb = (
+            (theme_bg.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (theme_bg.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (theme_bg.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        );
+
+        let started = self.fullscreen_dwm_animator.start(DwmTransitionRequest {
+            generation,
+            main_hwnd_raw: hwnd_raw,
+            monitor_rect: mon_rect,
+            from_rect,
+            to_rect,
+            source_rect,
+            entering: desired,
+            style,
+            scrim_color_rgb,
+            on_scrim_opaque: scrim_opaque_tx.map(|tx| {
+                Box::new(move || {
+                    let _ = tx.try_send(());
+                }) as Box<dyn FnOnce() + Send + 'static>
+            }),
+            on_apply_fullscreen: Box::new(move || {
+                let _ = apply_tx.try_send(());
+            }),
+            on_complete: Box::new(move || {
+                let _ = done_tx.try_send(());
+            }),
+        });
+        if !started {
+            return false;
+        }
+
+        self.fullscreen_transition_pending_apply = Some(desired);
+        self.fullscreen_viewport_pretargeted = false;
+
+        cx.spawn(async move |_, cx| {
+            if let Some(scrim_opaque_rx) = scrim_opaque_rx {
+                let opaque_res = cx
+                    .background_executor()
+                    .spawn(async move { scrim_opaque_rx.recv() })
+                    .await;
+                if opaque_res.is_ok() {
+                    let _ = cx.update(|app| {
+                        let _ = main_window_handle.update(app, |this, win, cx| {
+                            if this.fullscreen_transition_generation != generation
+                                || this.fullscreen_viewport_pretargeted
+                            {
+                                return;
+                            }
+                            this.pretarget_fullscreen_viewport(true, win, cx);
+                            this.fullscreen_viewport_pretargeted = true;
+                        });
+                    });
+                }
+            }
+
+            let apply_res = cx
+                .background_executor()
+                .spawn(async move { apply_rx.recv() })
+                .await;
+            if apply_res.is_ok() {
+                let _ = cx.update(|app| {
+                    let _ = main_window_handle.update(app, |this, win, cx| {
+                        if this.fullscreen_transition_generation != generation {
+                            return;
+                        }
+                        if let Some(pending) = this.fullscreen_transition_pending_apply.take() {
+                            this.apply_window_fullscreen_now(pending, false, win, cx);
+                        }
+                    });
+                });
+            }
+
+            let done_res = cx
+                .background_executor()
+                .spawn(async move { done_rx.recv() })
+                .await;
+            if done_res.is_ok() {
+                let _ = cx.update(|app| {
+                    let _ = main_window_handle.update(app, |this, win, cx| {
+                        if this.fullscreen_transition_generation != generation {
+                            return;
+                        }
+                        if let Some(pending) = this.fullscreen_transition_pending_apply.take() {
+                            this.apply_window_fullscreen_now(pending, false, win, cx);
+                        }
+                        if desired && this.is_fullscreen() {
+                            #[cfg(target_os = "windows")]
+                            {
+                                cx.foreground_executor()
+                                    .spawn(async move {
+                                        if hwnd_raw != 0 {
+                                            notify_windows_taskbar_fullscreen(
+                                                hwnd_raw as windows_sys::Win32::Foundation::HWND,
+                                                true,
+                                            );
+                                        }
+                                    })
+                                    .detach();
+                            }
+                            let is_content_fs = this
+                                .fullscreen
+                                .is_tab_content_fullscreen(this.active_web_tab_id());
+                            this.open_fullscreen_toast(is_content_fs, false, win, cx);
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
+
+        true
+    }
+
+    fn sync_window_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let desired = self.is_fullscreen();
+        if desired == self.applied_window_fullscreen {
+            return false;
+        }
+
+        // If an earlier transition is still in flight, cancel it and flush any deferred Win32
+        // toggle before starting the opposite transition.
+        self.fullscreen_dwm_animator.cancel();
+        if let Some(pending_desired) = self.fullscreen_transition_pending_apply.take() {
+            self.apply_window_fullscreen_now(pending_desired, false, window, cx);
+        }
+
+        self.applied_window_fullscreen = desired;
+        let use_scrim_zoom = if desired {
+            let is_html5 = self
+                .fullscreen
+                .is_tab_content_fullscreen(self.active_web_tab_id());
+            self.applied_fullscreen_was_html5 = is_html5;
+            is_html5
+        } else {
+            let was_html5 = self.applied_fullscreen_was_html5;
+            self.applied_fullscreen_was_html5 = false;
+            was_html5
+        };
+        let transition_style = if use_scrim_zoom {
+            DwmTransitionStyle::ScrimZoom
+        } else {
+            DwmTransitionStyle::Morph
+        };
+        let generation = self.fullscreen_dwm_animator.next_generation();
+        self.fullscreen_transition_generation = generation;
+
+        if desired {
+            self.chrome_reveal_started_at = None;
+            self.select_state.dismiss();
+            self.address_focused = false;
+            self.address_dragging = false;
+            if let Some(existing) = self.menu_window.take() {
+                let _ = existing.update(cx, |_, win, _| {
+                    win.remove_window();
+                });
+            }
+            self.menu_popup_opening = false;
+            if self.pointer_near_top {
+                self.pointer_near_top = false;
+                if self.settings.auto_hide_tabs {
+                    self.state.set_panel_visible("tab-bar", false);
+                }
+            }
+        } else {
+            self.chrome_reveal_started_at = None;
+        }
+
+        let hwnd_raw = {
+            let cached = self.window_hwnd.load(Ordering::Relaxed);
+            if cached != 0 {
+                cached
+            } else {
+                let fresh = raw_window_hwnd_usize(window);
+                if fresh != 0 {
+                    self.window_hwnd.store(fresh, Ordering::Relaxed);
+                }
+                fresh
+            }
+        };
+
+        if !self.try_start_fullscreen_dwm_transition(
+            desired,
+            transition_style,
+            hwnd_raw,
+            generation,
+            window,
+            cx,
+        ) {
+            if !desired {
+                self.chrome_reveal_started_at = (!cx.reduce_motion()).then(Instant::now);
+            }
+            self.apply_window_fullscreen_now(desired, true, window, cx);
         }
         true
     }
@@ -1924,11 +2210,14 @@ impl VetraWindow {
             needs_redraw = true;
         }
 
-        // 3. Hot-reload init.js
+        // 3. Hot-reload init.js (deduplicate duplicate Win32 file-watcher notifications for the
+        //    same write so `init.js` does not execute twice in a row).
         if self.script_dirty.swap(false, Ordering::AcqRel)
             && let Ok(src) = std::fs::read_to_string(&self.config.script_path)
+            && src != self.last_script_source
             && let Some(ref mut se) = self.script_engine
         {
+            self.last_script_source = src.clone();
             match se.load_script(&src) {
                 Ok(cmds) => {
                     self.apply_script_commands(cmds);
@@ -3568,10 +3857,10 @@ impl VetraWindow {
         let active_tab = self.state.active_tab().cloned();
         let active_internal = active_tab.as_ref().and_then(|t| t.internal_page());
         let backend_name = self.engine.backend_name();
+        let is_fullscreen = self.visual_fullscreen();
         let web_fullscreen_backdrop =
-            self.is_fullscreen() && active_internal.is_none() && backend_name != "stub";
+            is_fullscreen && active_internal.is_none() && backend_name != "stub";
 
-        let is_fullscreen = self.is_fullscreen();
         let cef_extra_reserve_logical = if !is_fullscreen
             && self.tab_bar_slide.cef_reserves_tab_bar()
             && !self.tab_bar_slide.is_settled()
@@ -3784,7 +4073,8 @@ impl Render for VetraWindow {
                     this.address_dragging = false;
                 }),
             );
-        if self.is_fullscreen()
+        let visual_fullscreen = self.visual_fullscreen();
+        if visual_fullscreen
             && self.active_web_tab_id().is_some()
             && self.engine.backend_name() != "stub"
         {
@@ -3807,7 +4097,7 @@ impl Render for VetraWindow {
             window.request_animation_frame();
         }
 
-        if !self.is_fullscreen() {
+        if !visual_fullscreen {
             let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
             let tab_bar_visible = self.state.is_panel_visible("tab-bar");
 
