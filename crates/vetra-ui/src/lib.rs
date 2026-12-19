@@ -12,8 +12,9 @@ use gpui::{
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use raw_window_handle::HasWindowHandle;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -26,7 +27,7 @@ use vetra_core::{
     ScriptEngine, StyleSheet, TabId, TabLifecycle, TextInputState, format_shortcut,
     map_key_to_us_qwerty, normalize_shortcut, parse_stylesheet,
 };
-use vetra_engine::{EngineEvent, ViewportRect, WebEngine};
+use vetra_engine::{EngineEvent, PumpWakeSignal, ViewportRect, WebEngine};
 
 use crate::dialogs::{MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView};
 use crate::pages::{render_about_page, render_settings_page};
@@ -193,10 +194,14 @@ fn next_top_edge_state(
     (0.0..client_width.max(1.0)).contains(&x) && (-TOP_EDGE_KEEP_SLOP_Y..=keep_bottom).contains(&y)
 }
 
+const CONTENT_FULLSCREEN_EXIT_TIMEOUT: Duration = Duration::from_millis(180);
+const WINDOW_VIEWPORT_TRANSITION_TIMEOUT: Duration = Duration::from_millis(200);
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct FullscreenState {
     browser_fullscreen: bool,
     content_tabs: HashSet<TabId>,
+    pending_content_exits: HashMap<TabId, Instant>,
 }
 
 impl FullscreenState {
@@ -216,12 +221,15 @@ impl FullscreenState {
     ) -> Option<(TabId, bool)> {
         if !fullscreen {
             self.content_tabs.remove(&tab_id);
+            self.pending_content_exits.remove(&tab_id);
             return None;
         }
         if active_web_tab != Some(tab_id) {
             self.content_tabs.remove(&tab_id);
+            self.pending_content_exits.remove(&tab_id);
             return Some((tab_id, false));
         }
+        self.pending_content_exits.remove(&tab_id);
         self.content_tabs.insert(tab_id);
         None
     }
@@ -230,17 +238,49 @@ impl FullscreenState {
         &mut self,
         tab_id: TabId,
         active_web_tab: Option<TabId>,
+        now: Instant,
     ) -> (TabId, bool) {
-        let will_cause_resize = !self.browser_fullscreen && active_web_tab == Some(tab_id);
-        self.content_tabs.remove(&tab_id);
+        let is_active_tab = active_web_tab == Some(tab_id);
+        let will_cause_resize = !self.browser_fullscreen && is_active_tab;
+        if is_active_tab && self.content_tabs.contains(&tab_id) {
+            self.pending_content_exits
+                .entry(tab_id)
+                .or_insert(now + CONTENT_FULLSCREEN_EXIT_TIMEOUT);
+        } else {
+            self.content_tabs.remove(&tab_id);
+            self.pending_content_exits.remove(&tab_id);
+        }
         (tab_id, will_cause_resize)
     }
 
-    fn toggle_f11(&mut self, active_web_tab: Option<TabId>) -> Vec<(TabId, bool)> {
+    fn toggle_f11(&mut self, active_web_tab: Option<TabId>, now: Instant) -> Vec<(TabId, bool)> {
         if self.is_tab_content_fullscreen(active_web_tab) {
+            let was_browser_fs = self.browser_fullscreen;
             self.browser_fullscreen = false;
-            let mut exits: Vec<(TabId, bool)> =
-                self.content_tabs.drain().map(|id| (id, true)).collect();
+            let already_pending =
+                active_web_tab.is_some_and(|id| self.pending_content_exits.contains_key(&id));
+            if already_pending && !was_browser_fs {
+                self.pending_content_exits.clear();
+                let mut exits: Vec<(TabId, bool)> =
+                    self.content_tabs.drain().map(|id| (id, true)).collect();
+                exits.sort_by_key(|(id, _)| id.0);
+                return exits;
+            }
+            let mut exits: Vec<(TabId, bool)> = self
+                .content_tabs
+                .iter()
+                .copied()
+                .map(|id| (id, true))
+                .collect();
+            for &(id, _) in &exits {
+                if Some(id) == active_web_tab {
+                    self.pending_content_exits
+                        .insert(id, now + CONTENT_FULLSCREEN_EXIT_TIMEOUT);
+                } else {
+                    self.content_tabs.remove(&id);
+                    self.pending_content_exits.remove(&id);
+                }
+            }
             exits.sort_by_key(|(id, _)| id.0);
             return exits;
         }
@@ -248,8 +288,33 @@ impl FullscreenState {
         Vec::new()
     }
 
+    fn expire_pending_exits(&mut self, now: Instant) -> bool {
+        if self.pending_content_exits.is_empty() {
+            return false;
+        }
+        let expired: Vec<TabId> = self
+            .pending_content_exits
+            .iter()
+            .filter_map(|(&id, &deadline)| (now >= deadline).then_some(id))
+            .collect();
+        if expired.is_empty() {
+            return false;
+        }
+        for id in expired {
+            self.pending_content_exits.remove(&id);
+            self.content_tabs.remove(&id);
+        }
+        true
+    }
+
+    fn forget_tab(&mut self, tab_id: TabId) {
+        self.content_tabs.remove(&tab_id);
+        self.pending_content_exits.remove(&tab_id);
+    }
+
     fn exit_all_for_ui_reveal(&mut self) -> Vec<(TabId, bool)> {
         self.browser_fullscreen = false;
+        self.pending_content_exits.clear();
         let mut exits: Vec<(TabId, bool)> =
             self.content_tabs.drain().map(|id| (id, true)).collect();
         exits.sort_by_key(|(id, _)| id.0);
@@ -270,11 +335,145 @@ impl FullscreenState {
         let mut exits = Vec::with_capacity(stale.len());
         for id in stale {
             self.content_tabs.remove(&id);
+            self.pending_content_exits.remove(&id);
             exits.push((id, will_cause_resize));
         }
         exits.sort_by_key(|(id, _)| id.0);
         exits
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ViewportTransitionGuard {
+    saved_window_size: Option<(u32, u32)>,
+    saved_windowed_viewport: Option<ViewportRect>,
+    awaiting_window_size: Option<((u32, u32), Instant)>,
+}
+
+impl ViewportTransitionGuard {
+    fn begin_enter_fullscreen(
+        &mut self,
+        current_window_size: (u32, u32),
+        current_viewport: ViewportRect,
+        monitor_size: (u32, u32),
+        now: Instant,
+    ) -> Option<ViewportRect> {
+        if current_window_size.0 > 0 && current_window_size.1 > 0 {
+            self.saved_window_size = Some(current_window_size);
+        }
+        if current_viewport.width > 0 && current_viewport.height > 0 {
+            self.saved_windowed_viewport = Some(current_viewport);
+        }
+        if monitor_size.0 == 0 || monitor_size.1 == 0 {
+            self.awaiting_window_size = None;
+            return None;
+        }
+        if current_window_size != monitor_size {
+            self.awaiting_window_size =
+                Some((monitor_size, now + WINDOW_VIEWPORT_TRANSITION_TIMEOUT));
+        } else {
+            self.awaiting_window_size = None;
+        }
+        Some(ViewportRect {
+            x: 0,
+            y: 0,
+            width: monitor_size.0,
+            height: monitor_size.1,
+        })
+    }
+
+    fn begin_exit_fullscreen(
+        &mut self,
+        current_window_size: (u32, u32),
+        now: Instant,
+    ) -> Option<ViewportRect> {
+        let restored_vp = self.saved_windowed_viewport.take();
+        if let Some(target_win) = self.saved_window_size.take()
+            && target_win != current_window_size
+        {
+            self.awaiting_window_size =
+                Some((target_win, now + WINDOW_VIEWPORT_TRANSITION_TIMEOUT));
+        } else {
+            self.awaiting_window_size = None;
+        }
+        restored_vp
+    }
+
+    fn filter_canvas_viewport(
+        &mut self,
+        window_size: (u32, u32),
+        candidate: ViewportRect,
+        now: Instant,
+    ) -> Option<ViewportRect> {
+        if let Some((expected_win, deadline)) = self.awaiting_window_size {
+            if window_size == expected_win || now >= deadline {
+                self.awaiting_window_size = None;
+            } else {
+                return None;
+            }
+        }
+        Some(candidate)
+    }
+}
+
+fn window_physical_size(window: &Window) -> (u32, u32) {
+    let scale = window.scale_factor();
+    let vp = window.viewport_size();
+    (
+        (f32::from(vp.width) * scale).max(1.0).round() as u32,
+        (f32::from(vp.height) * scale).max(1.0).round() as u32,
+    )
+}
+
+fn window_monitor_physical_size(window: &Window, cx: &App) -> Option<(u32, u32)> {
+    let display = window.display(cx)?;
+    let scale = window.scale_factor();
+    let bounds = display.bounds();
+    let w = (f32::from(bounds.size.width) * scale).round() as u32;
+    let h = (f32::from(bounds.size.height) * scale).round() as u32;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+async fn wait_for_next_pump_turn(
+    signal: &PumpWakeSignal,
+    executor: &gpui::BackgroundExecutor,
+    max_interval: Duration,
+) {
+    let mut parked_once = false;
+    let mut active_timer: Option<(Instant, gpui::Task<()>)> = None;
+    std::future::poll_fn(|task_cx| {
+        let now = Instant::now();
+        if !parked_once && signal.has_immediate_work(now) {
+            // Yield once behind any foreground tasks queued during `on_tick` (such as
+            // `window.toggle_fullscreen()`), so parent `SetWindowPos` runs right before
+            // `engine.tick()` resizes the child CEF HWND in the very same frame batch.
+            parked_once = true;
+            task_cx.waker().wake_by_ref();
+            return std::task::Poll::Pending;
+        }
+        parked_once = true;
+        let Some(wait) = signal.poll_next_turn(now, max_interval, Some(task_cx.waker())) else {
+            return std::task::Poll::Ready(());
+        };
+        let desired_deadline = now + wait;
+        let needs_new_timer = match &active_timer {
+            None => true,
+            Some((timer_deadline, _)) => {
+                timer_deadline.saturating_duration_since(desired_deadline)
+                    > Duration::from_micros(250)
+            }
+        };
+        if needs_new_timer {
+            active_timer = Some((desired_deadline, executor.timer(wait)));
+        }
+        if let Some((_, ref mut timer_task)) = active_timer
+            && std::pin::Pin::new(timer_task).poll(task_cx).is_ready()
+        {
+            return std::task::Poll::Ready(());
+        }
+        std::task::Poll::Pending
+    })
+    .await;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -335,38 +534,74 @@ fn notify_windows_taskbar_fullscreen(hwnd: windows_sys::Win32::Foundation::HWND,
         data4: [0xA6, 0x6E, 0x19, 0x35, 0xE4, 0x4F, 0x43, 0x17],
     };
 
-    unsafe {
-        let mut raw_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-        let hr = CoCreateInstance(
-            &CLSID_TASKBAR_LIST,
-            std::ptr::null_mut(),
-            CLSCTX_INPROC_SERVER,
-            &IID_ITASKBAR_LIST2,
-            &mut raw_ptr,
-        );
-        if hr >= 0 && !raw_ptr.is_null() {
-            let taskbar = raw_ptr.cast::<ITaskbarList2>();
-            let vtbl = (*taskbar).lp_vtbl;
-            if !vtbl.is_null() && ((*vtbl).hr_init)(taskbar) >= 0 {
-                let _ = ((*vtbl).mark_fullscreen_window)(taskbar, hwnd, i32::from(fullscreen));
-            }
-            if !vtbl.is_null() {
-                let _ = ((*vtbl).release)(taskbar);
+    struct CachedTaskbarList(*mut ITaskbarList2);
+
+    impl Drop for CachedTaskbarList {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtbl = (*self.0).lp_vtbl;
+                    if !vtbl.is_null() {
+                        let _ = ((*vtbl).release)(self.0);
+                    }
+                }
             }
         }
     }
+
+    thread_local! {
+        static TASKBAR_LIST: Cell<Option<*mut ITaskbarList2>> = const { Cell::new(None) };
+        static TASKBAR_LIST_GUARD: RefCell<Option<CachedTaskbarList>> = const { RefCell::new(None) };
+    }
+
+    TASKBAR_LIST.with(|slot| unsafe {
+        let taskbar = match slot.get() {
+            Some(existing) if !existing.is_null() => existing,
+            _ => {
+                let mut raw_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    &CLSID_TASKBAR_LIST,
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    &IID_ITASKBAR_LIST2,
+                    &mut raw_ptr,
+                );
+                if hr < 0 || raw_ptr.is_null() {
+                    return;
+                }
+                let created = raw_ptr.cast::<ITaskbarList2>();
+                let vtbl = (*created).lp_vtbl;
+                if vtbl.is_null() || ((*vtbl).hr_init)(created) < 0 {
+                    if !vtbl.is_null() {
+                        let _ = ((*vtbl).release)(created);
+                    }
+                    return;
+                }
+                slot.set(Some(created));
+                TASKBAR_LIST_GUARD.with(|guard| {
+                    *guard.borrow_mut() = Some(CachedTaskbarList(created));
+                });
+                created
+            }
+        };
+        let vtbl = (*taskbar).lp_vtbl;
+        if !vtbl.is_null() {
+            let _ = ((*vtbl).mark_fullscreen_window)(taskbar, hwnd, i32::from(fullscreen));
+        }
+    });
 }
 
 fn finalize_win32_fullscreen_transition(hwnd_raw: usize, fullscreen: bool) {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Foundation::{HWND, RECT};
         use windows_sys::Win32::Graphics::Gdi::{
             GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-            SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_MAXIMIZE,
+            GWL_STYLE, GetClientRect, GetWindowLongPtrW, HWND_TOP, IsWindow, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+            WS_MAXIMIZE,
         };
 
         if hwnd_raw == 0 {
@@ -389,14 +624,28 @@ fn finalize_win32_fullscreen_transition(hwnd_raw: usize, fullscreen: bool) {
                     info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
                     if GetMonitorInfoW(monitor, &mut info) != 0 {
                         let rc = info.rcMonitor;
+                        let monitor_w = rc.right - rc.left;
+                        let monitor_h = rc.bottom - rc.top;
+                        let mut client_rc = RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        };
+                        let already_sized = GetClientRect(hwnd, &mut client_rc) != 0
+                            && (client_rc.right - client_rc.left) == monitor_w
+                            && (client_rc.bottom - client_rc.top) == monitor_h;
+                        let flags = if already_sized {
+                            SWP_FRAMECHANGED
+                                | SWP_NOACTIVATE
+                                | SWP_NOZORDER
+                                | SWP_NOMOVE
+                                | SWP_NOSIZE
+                        } else {
+                            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER
+                        };
                         let _ = SetWindowPos(
-                            hwnd,
-                            HWND_TOP,
-                            rc.left,
-                            rc.top,
-                            rc.right - rc.left,
-                            rc.bottom - rc.top,
-                            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER,
+                            hwnd, HWND_TOP, rc.left, rc.top, monitor_w, monitor_h, flags,
                         );
                     }
                 }
@@ -525,11 +774,14 @@ fn show_window_in_background_test_mode(hwnd_raw: usize) {
                 | (WS_EX_TOOLWINDOW as isize)
                 | (WS_EX_NOACTIVATE as isize);
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+            let slot = ((std::process::id() / 4) % 64) as i32;
+            let tile_x = -31_000 + (slot % 8) * 2_800;
+            let tile_y = -31_000 + (slot / 8) * 1_700;
             let _ = SetWindowPos(
                 hwnd,
                 HWND_BOTTOM,
-                -10_000,
-                -10_000,
+                tile_x,
+                tile_y,
                 1280,
                 820,
                 SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
@@ -759,6 +1011,7 @@ struct VetraWindow {
     tab_favicons: HashMap<TabId, Arc<RenderImage>>,
     fullscreen: FullscreenState,
     applied_window_fullscreen: bool,
+    viewport_guard: Rc<RefCell<ViewportTransitionGuard>>,
     background_test_saved_window: Arc<Mutex<Option<SavedWin32Placement>>>,
     last_sweep: Instant,
     last_window_title: String,
@@ -844,30 +1097,60 @@ impl VetraWindow {
         })
         .detach();
 
+        cx.observe_window_bounds(window, |this, window, _cx| {
+            if *this.host_attached.borrow() && this.is_fullscreen() {
+                let win_phys = window_physical_size(window);
+                let candidate = ViewportRect {
+                    x: 0,
+                    y: 0,
+                    width: win_phys.0,
+                    height: win_phys.1,
+                };
+                if let Some(rect) = this.viewport_guard.borrow_mut().filter_canvas_viewport(
+                    win_phys,
+                    candidate,
+                    Instant::now(),
+                ) && *this.last_viewport.borrow() != rect
+                {
+                    *this.last_viewport.borrow_mut() = rect;
+                    let _ = this.engine.set_viewport(rect);
+                }
+            }
+        })
+        .detach();
+
         let initial_window_title =
             format_window_title(state.active_tab().map(|t| t.title.as_str()));
         window.set_window_title(&initial_window_title);
 
         let host_attached = Rc::new(RefCell::new(false));
         let last_viewport = Rc::new(RefCell::new(ViewportRect::default()));
+        let viewport_guard = Rc::new(RefCell::new(ViewportTransitionGuard::default()));
         let window_hwnd = Arc::new(AtomicUsize::new(raw_window_hwnd_usize(window)));
         let window_scale_bits = Arc::new(AtomicU32::new(window.scale_factor().to_bits()));
 
-        // Spawn 16ms UI/engine pump loop (CEF message loop + hot-reload + idle tab discard).
+        let pump_wake = PumpWakeSignal::new();
+        engine_rc.set_pump_wake_signal(Some(pump_wake.clone()));
+
+        // Event-driven UI/engine pump loop (woken in <1ms by `PumpWakeSignal` on CEF IPC
+        // or queued `EngineOp`s, with a 16ms idle ceiling for hot-reload and tab discard).
         // Pump the engine OUTSIDE `this.update_in` so Win32 messages dispatched by CEF
         // cannot re-enter GPUI while `App` is mutably borrowed.
         let engine_for_pump = engine_rc.clone();
         let hwnd_for_pump = window_hwnd.clone();
         let scale_for_pump = window_scale_bits.clone();
+        let pump_wake_for_loop = pump_wake;
         cx.spawn_in(window, async move |this, cx| {
+            const MAX_PUMP_INTERVAL: Duration = Duration::from_millis(16);
+            let bg_executor = cx.background_executor().clone();
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
+                wait_for_next_pump_turn(&pump_wake_for_loop, &bg_executor, MAX_PUMP_INTERVAL).await;
                 if quitting.load(Ordering::Acquire) {
                     break;
                 }
+                pump_wake_for_loop.begin_tick();
                 engine_for_pump.tick();
+                pump_wake_for_loop.end_tick();
                 if quitting.load(Ordering::Acquire) {
                     break;
                 }
@@ -882,6 +1165,7 @@ impl VetraWindow {
                     break;
                 }
             }
+            engine_for_pump.set_pump_wake_signal(None);
         })
         .detach();
 
@@ -915,6 +1199,7 @@ impl VetraWindow {
             tab_favicons: HashMap::new(),
             fullscreen: FullscreenState::default(),
             applied_window_fullscreen: false,
+            viewport_guard,
             background_test_saved_window: Arc::new(Mutex::new(None)),
             last_sweep: Instant::now(),
             last_window_title: initial_window_title,
@@ -991,6 +1276,33 @@ impl VetraWindow {
                     finalize_win32_fullscreen_transition(hwnd_raw, desired);
                 })
                 .detach();
+        }
+
+        // Pre-target the post-transition viewport right behind the foreground window-resize task
+        // so parent and child HWNDs resize in lockstep without intermediate pre-WM_SIZE layouts.
+        let now = Instant::now();
+        let current_win_phys = window_physical_size(window);
+        let pretargeted_viewport = if desired {
+            let current_vp = *self.last_viewport.borrow();
+            window_monitor_physical_size(window, cx).and_then(|monitor_phys| {
+                self.viewport_guard.borrow_mut().begin_enter_fullscreen(
+                    current_win_phys,
+                    current_vp,
+                    monitor_phys,
+                    now,
+                )
+            })
+        } else {
+            self.viewport_guard
+                .borrow_mut()
+                .begin_exit_fullscreen(current_win_phys, now)
+        };
+        if let Some(target_rect) = pretargeted_viewport
+            && *self.host_attached.borrow()
+            && *self.last_viewport.borrow() != target_rect
+        {
+            *self.last_viewport.borrow_mut() = target_rect;
+            let _ = self.engine.set_viewport(target_rect);
         }
         true
     }
@@ -1136,9 +1448,11 @@ impl VetraWindow {
                 }
                 EngineEvent::FullscreenExitRequested { tab_id } => {
                     let active_web = self.active_web_tab_id();
-                    let (exit_tab, will_resize) = self
-                        .fullscreen
-                        .request_exit_content_fullscreen(tab_id, active_web);
+                    let (exit_tab, will_resize) = self.fullscreen.request_exit_content_fullscreen(
+                        tab_id,
+                        active_web,
+                        Instant::now(),
+                    );
                     let _ = self.engine.exit_fullscreen(exit_tab, will_resize);
                     needs_redraw = true;
                 }
@@ -1202,6 +1516,9 @@ impl VetraWindow {
             }
         }
 
+        if self.fullscreen.expire_pending_exits(now) {
+            needs_redraw = true;
+        }
         self.reconcile_content_fullscreen_with_active_tab();
         if self.sync_window_fullscreen(window, cx) {
             needs_redraw = true;
@@ -1272,7 +1589,7 @@ impl VetraWindow {
 
     fn close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
         self.tab_favicons.remove(&id);
-        self.fullscreen.content_tabs.remove(&id);
+        self.fullscreen.forget_tab(id);
         let _ = self.engine.discard_tab(id);
         let next = self.state.close_tab(id);
         if let Some(next_id) = next {
@@ -1294,7 +1611,7 @@ impl VetraWindow {
                 tab.can_go_forward = false;
             }
             self.tab_favicons.remove(&tab_id);
-            self.fullscreen.content_tabs.remove(&tab_id);
+            self.fullscreen.forget_tab(tab_id);
             let _ = self.engine.discard_tab(tab_id);
             let _ = self.engine.set_active_tab(None);
             let _ = self.engine.focus_host();
@@ -1569,7 +1886,7 @@ impl VetraWindow {
                     if let Some(active) = self.state.active_tab {
                         self.select_state.dismiss();
                         self.tab_favicons.remove(&active);
-                        self.fullscreen.content_tabs.remove(&active);
+                        self.fullscreen.forget_tab(active);
                         let _ = self.engine.discard_tab(active);
                         let next = self.state.close_tab(active);
                         if let Some(next_id) = next {
@@ -1675,7 +1992,8 @@ impl VetraWindow {
             }
             "f11" => {
                 let active_web = self.active_web_tab_id();
-                for (tab_id, will_resize) in self.fullscreen.toggle_f11(active_web) {
+                for (tab_id, will_resize) in self.fullscreen.toggle_f11(active_web, Instant::now())
+                {
                     let _ = self.engine.exit_fullscreen(tab_id, will_resize);
                 }
                 true
@@ -1843,9 +2161,11 @@ impl VetraWindow {
             && self.fullscreen.is_tab_content_fullscreen(Some(active_web))
         {
             if !event.is_held {
-                let (exit_tab, will_resize) = self
-                    .fullscreen
-                    .request_exit_content_fullscreen(active_web, Some(active_web));
+                let (exit_tab, will_resize) = self.fullscreen.request_exit_content_fullscreen(
+                    active_web,
+                    Some(active_web),
+                    Instant::now(),
+                );
                 let _ = self.engine.exit_fullscreen(exit_tab, will_resize);
                 self.sync_window_fullscreen(window, cx);
                 cx.notify();
@@ -2267,13 +2587,17 @@ impl VetraWindow {
         let engine_rc = self.engine.clone();
         let host_attached = self.host_attached.clone();
         let last_viewport = self.last_viewport.clone();
+        let viewport_guard = self.viewport_guard.clone();
         let active_tab = self.state.active_tab().cloned();
         let active_internal = active_tab.as_ref().and_then(|t| t.internal_page());
         let backend_name = self.engine.backend_name();
+        let web_fullscreen_backdrop =
+            self.is_fullscreen() && active_internal.is_none() && backend_name != "stub";
 
         let slot_canvas = canvas(
             move |bounds, window, _cx| {
                 let scale = window.scale_factor();
+                let win_phys = window_physical_size(window);
                 let rect = ViewportRect {
                     x: (f32::from(bounds.origin.x) * scale).round() as i32,
                     y: (f32::from(bounds.origin.y) * scale).round() as i32,
@@ -2283,6 +2607,9 @@ impl VetraWindow {
 
                 let mut attached = host_attached.borrow_mut();
                 if !*attached {
+                    if f32::from(bounds.size.width) < 2.0 || f32::from(bounds.size.height) < 2.0 {
+                        return;
+                    }
                     match window.window_handle() {
                         Ok(wh) => {
                             info!(?rect, "Attaching web engine to GPUI host window");
@@ -2312,9 +2639,14 @@ impl VetraWindow {
                         }
                         Err(err) => warn!(%err, "window_handle() failed"),
                     }
-                } else if *last_viewport.borrow() != rect {
-                    *last_viewport.borrow_mut() = rect;
-                    let _ = engine_rc.set_viewport(rect);
+                } else if let Some(filtered) = viewport_guard.borrow_mut().filter_canvas_viewport(
+                    win_phys,
+                    rect,
+                    Instant::now(),
+                ) && *last_viewport.borrow() != filtered
+                {
+                    *last_viewport.borrow_mut() = filtered;
+                    let _ = engine_rc.set_viewport(filtered);
                 }
             },
             |_bounds, _state, _window, _cx| {},
@@ -2322,6 +2654,9 @@ impl VetraWindow {
         .size_full();
 
         let mut container = div().relative().flex_1().size_full().child(slot_canvas);
+        if web_fullscreen_backdrop {
+            container = container.bg(gpui::black());
+        }
 
         if let Some(page) = active_internal {
             let palette = UiPalette::from_stylesheet(&self.stylesheet);
@@ -2447,6 +2782,12 @@ impl Render for VetraWindow {
                     this.address_dragging = false;
                 }),
             );
+        if self.is_fullscreen()
+            && self.active_web_tab_id().is_some()
+            && self.engine.backend_name() != "stub"
+        {
+            root = root.bg(gpui::black());
+        }
 
         if !self.is_fullscreen() {
             let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
@@ -2589,19 +2930,22 @@ fn truncate_title(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_CHROME_FONT_SIZE_PX, FullscreenState, NAV_CONTROL_INNER_HEIGHT_PX,
-        TAB_CONTROL_INNER_HEIGHT_PX, TabLeadingVisual, TopEdgePointerSample,
-        address_text_vertical_positions, apply_initial_auto_hide, collect_intercepted_shortcuts,
-        format_window_title, nav_label_line_height_ratio, next_top_edge_state,
-        prepare_settings_file_for_reveal, resolve_new_tab_btn_style, resolve_profile_dir_path,
-        resolve_tab_leading_visual, tab_css_classes,
+        CONTENT_FULLSCREEN_EXIT_TIMEOUT, DEFAULT_CHROME_FONT_SIZE_PX, FullscreenState,
+        NAV_CONTROL_INNER_HEIGHT_PX, TAB_CONTROL_INNER_HEIGHT_PX, TabLeadingVisual,
+        TopEdgePointerSample, ViewportTransitionGuard, address_text_vertical_positions,
+        apply_initial_auto_hide, collect_intercepted_shortcuts, format_window_title,
+        nav_label_line_height_ratio, next_top_edge_state, prepare_settings_file_for_reveal,
+        resolve_new_tab_btn_style, resolve_profile_dir_path, resolve_tab_leading_visual,
+        tab_css_classes,
     };
     use crate::widgets::{IconGlyph, optical_baseline_delta};
     use gpui::px;
+    use std::time::{Duration, Instant};
     use vetra_core::{
         AppSettings, BrowserState, DiscardPolicy, ScriptEngine, Tab, TabId, TabLifecycle,
         parse_stylesheet,
     };
+    use vetra_engine::ViewportRect;
 
     #[test]
     fn initial_auto_hide_setting_hides_tab_bar_on_startup() {
@@ -3047,10 +3391,11 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_state_composes_html5_and_f11_and_handles_tab_transitions() {
+    fn fullscreen_state_composes_html5_and_f11_and_defers_host_shrink_until_renderer_exits() {
         let mut fs = FullscreenState::default();
         let tab1 = TabId(1);
         let tab2 = TabId(2);
+        let t0 = Instant::now();
         assert!(!fs.is_active(Some(tab1)));
 
         // Background tab trying to enter HTML5 fullscreen is immediately rejected.
@@ -3068,15 +3413,36 @@ mod tests {
         assert!(fs.is_active(Some(tab1)));
         assert!(fs.is_tab_content_fullscreen(Some(tab1)));
 
-        // Escape exits HTML5 fullscreen with `will_cause_resize = true` when not in F11 mode.
+        // Escape requests HTML5 fullscreen exit with `will_cause_resize = true`, while keeping
+        // the host window fullscreen until Blink confirms `FullscreenChanged(false)` so the
+        // restored window never shows a cropped 2560x1440 video frame.
         assert_eq!(
-            fs.request_exit_content_fullscreen(tab1, Some(tab1)),
+            fs.request_exit_content_fullscreen(tab1, Some(tab1), t0),
             (tab1, true)
+        );
+        assert!(
+            fs.is_active(Some(tab1)),
+            "host window must remain fullscreen while waiting for Blink to exit DOM fullscreen"
+        );
+        assert!(!fs.expire_pending_exits(t0 + Duration::from_millis(50)));
+        assert!(fs.is_active(Some(tab1)));
+
+        assert_eq!(
+            fs.on_content_fullscreen_changed(tab1, false, Some(tab1)),
+            None
         );
         assert!(!fs.is_active(Some(tab1)));
 
-        // F11 browser fullscreen toggles on and off, and also works on internal pages (`None`).
-        assert!(fs.toggle_f11(Some(tab1)).is_empty());
+        // Fallback safety deadline shrinks the host window if an unresponsive renderer never
+        // confirms `FullscreenChanged(false)`.
+        let _ = fs.on_content_fullscreen_changed(tab1, true, Some(tab1));
+        let _ = fs.request_exit_content_fullscreen(tab1, Some(tab1), t0);
+        assert!(fs.is_active(Some(tab1)));
+        assert!(fs.expire_pending_exits(t0 + CONTENT_FULLSCREEN_EXIT_TIMEOUT));
+        assert!(!fs.is_active(Some(tab1)));
+
+        // F11 browser fullscreen toggles on and off immediately, including on internal pages (`None`).
+        assert!(fs.toggle_f11(Some(tab1), t0).is_empty());
         assert!(fs.is_active(Some(tab1)));
         assert!(fs.is_active(None));
 
@@ -3087,22 +3453,32 @@ mod tests {
             None
         );
         assert_eq!(
-            fs.request_exit_content_fullscreen(tab1, Some(tab1)),
+            fs.request_exit_content_fullscreen(tab1, Some(tab1), t0),
             (tab1, false)
         );
+        assert_eq!(
+            fs.on_content_fullscreen_changed(tab1, false, Some(tab1)),
+            None
+        );
         assert!(fs.is_active(Some(tab1)));
-        assert!(fs.toggle_f11(Some(tab1)).is_empty());
+        assert!(fs.toggle_f11(Some(tab1), t0).is_empty());
         assert!(!fs.is_active(Some(tab1)));
 
-        // Pressing F11 while in HTML5-only fullscreen exits HTML5 fullscreen and restores window.
+        // Pressing F11 while in HTML5-only fullscreen requests renderer exit first and defers
+        // host shrink until `FullscreenChanged(false)` (or a second impatient F11 press).
         assert_eq!(
             fs.on_content_fullscreen_changed(tab1, true, Some(tab1)),
             None
         );
-        assert_eq!(fs.toggle_f11(Some(tab1)), vec![(tab1, true)]);
+        assert_eq!(fs.toggle_f11(Some(tab1), t0), vec![(tab1, true)]);
+        assert!(fs.is_active(Some(tab1)));
+        assert_eq!(
+            fs.on_content_fullscreen_changed(tab1, false, Some(tab1)),
+            None
+        );
         assert!(!fs.is_active(Some(tab1)));
 
-        // Switching to another tab or an internal `vetra://` page exits HTML5 fullscreen on tab1.
+        // Switching to another tab or an internal `vetra://` page exits host fullscreen immediately.
         assert_eq!(
             fs.on_content_fullscreen_changed(tab1, true, Some(tab1)),
             None
@@ -3110,10 +3486,94 @@ mod tests {
         assert_eq!(fs.reconcile_active_web_tab(Some(tab2)), vec![(tab1, true)]);
         assert!(!fs.is_active(Some(tab2)));
 
-        // Ctrl+L (`exit_all_for_ui_reveal`) exits both F11 and HTML5 fullscreen to reveal #url-bar.
-        let _ = fs.toggle_f11(Some(tab1));
+        // Ctrl+L (`exit_all_for_ui_reveal`) exits both F11 and HTML5 fullscreen immediately.
+        let _ = fs.toggle_f11(Some(tab1), t0);
         let _ = fs.on_content_fullscreen_changed(tab1, true, Some(tab1));
         assert_eq!(fs.exit_all_for_ui_reveal(), vec![(tab1, true)]);
         assert!(!fs.is_active(Some(tab1)));
+    }
+
+    #[test]
+    fn viewport_transition_guard_pretargets_monitor_and_suppresses_intermediate_canvas_rects() {
+        let mut guard = ViewportTransitionGuard::default();
+        let t0 = Instant::now();
+        let windowed_win = (1280, 820);
+        let windowed_vp = ViewportRect {
+            x: 0,
+            y: 70,
+            width: 1280,
+            height: 750,
+        };
+        let monitor = (2560, 1440);
+
+        // Entering fullscreen immediately pre-targets the full monitor viewport.
+        assert_eq!(
+            guard.begin_enter_fullscreen(windowed_win, windowed_vp, monitor, t0),
+            Some(ViewportRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            })
+        );
+
+        // If GPUI renders `#chrome`-less frame BEFORE `SetWindowPos` expands the HWND,
+        // `slot_canvas` sees `(0, 0, 1280, 820)` — guard must suppress it!
+        assert_eq!(
+            guard.filter_canvas_viewport(
+                windowed_win,
+                ViewportRect {
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 820,
+                },
+                t0 + Duration::from_millis(4),
+            ),
+            None
+        );
+
+        // Once `WM_SIZE` delivers the 2560x1440 fullscreen window size, canvas updates pass through.
+        let fs_vp = ViewportRect {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        assert_eq!(
+            guard.filter_canvas_viewport(monitor, fs_vp, t0 + Duration::from_millis(6)),
+            Some(fs_vp)
+        );
+
+        // Exiting fullscreen immediately restores the pre-fullscreen viewport and suppresses
+        // pre-shrink `(0, 70, 2560, 1370)` frames until the HWND shrinks back to 1280x820.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(guard.begin_exit_fullscreen(monitor, t1), Some(windowed_vp));
+        assert_eq!(
+            guard.filter_canvas_viewport(
+                monitor,
+                ViewportRect {
+                    x: 0,
+                    y: 70,
+                    width: 2560,
+                    height: 1370,
+                },
+                t1 + Duration::from_millis(3),
+            ),
+            None
+        );
+
+        // Once `WM_SIZE` shrinks the window back to 1280x820, even an auto-hidden-tab-adjusted
+        // `#chrome` height `(0, 42, 1280, 778)` passes right through.
+        let collapsed_vp = ViewportRect {
+            x: 0,
+            y: 42,
+            width: 1280,
+            height: 778,
+        };
+        assert_eq!(
+            guard.filter_canvas_viewport(windowed_win, collapsed_vp, t1 + Duration::from_millis(5)),
+            Some(collapsed_vp)
+        );
     }
 }

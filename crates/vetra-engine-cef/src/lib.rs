@@ -1,17 +1,19 @@
 use cef::args::Args;
 use cef::rc::Rc;
 use cef::{
-    App, Browser, BrowserSettings, CefString, CefStringList, Client, CommandLine, DisplayHandler,
-    DownloadImageCallback, Errorcode, Frame, Image, ImplApp, ImplBinaryValue, ImplBrowser,
-    ImplBrowserHost, ImplClient, ImplCommandLine, ImplDisplayHandler, ImplDownloadImageCallback,
-    ImplFrame, ImplImage, ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler,
-    ImplRequestHandler, KeyEvent, KeyEventType, KeyboardHandler, LifeSpanHandler, LoadHandler,
-    Rect, Request, RequestHandler, RuntimeStyle, Settings, TransitionType, WindowInfo, WrapApp,
+    App, Browser, BrowserProcessHandler, BrowserSettings, CefString, CefStringList, Client,
+    CommandLine, DisplayHandler, DownloadImageCallback, Errorcode, Frame, Image, ImplApp,
+    ImplBinaryValue, ImplBrowser, ImplBrowserHost, ImplBrowserProcessHandler, ImplClient,
+    ImplCommandLine, ImplDisplayHandler, ImplDownloadImageCallback, ImplFrame, ImplImage,
+    ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler, ImplRequestHandler, KeyEvent,
+    KeyEventType, KeyboardHandler, LifeSpanHandler, LoadHandler, Rect, Request, RequestHandler,
+    RuntimeStyle, Settings, TransitionType, WindowInfo, WrapApp, WrapBrowserProcessHandler,
     WrapClient, WrapDisplayHandler, WrapDownloadImageCallback, WrapKeyboardHandler,
     WrapLifeSpanHandler, WrapLoadHandler, WrapRequestHandler, api_hash,
     browser_host_create_browser, do_message_loop_work, execute_process, initialize, shutdown,
-    wrap_app, wrap_client, wrap_display_handler, wrap_download_image_callback,
-    wrap_keyboard_handler, wrap_life_span_handler, wrap_load_handler, wrap_request_handler,
+    wrap_app, wrap_browser_process_handler, wrap_client, wrap_display_handler,
+    wrap_download_image_callback, wrap_keyboard_handler, wrap_life_span_handler, wrap_load_handler,
+    wrap_request_handler,
 };
 use raw_window_handle::RawWindowHandle;
 use std::cell::Cell;
@@ -20,18 +22,48 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tracing::{info, warn};
 use vetra_core::TabId;
-use vetra_engine::{EngineError, EngineEvent, ViewportRect, WebEngine};
+use vetra_engine::{EngineError, EngineEvent, PumpWakeSignal, ViewportRect, WebEngine};
 
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetFocus};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, HWND_TOP, IsWindow, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetWindowPos, ShowWindow,
+    DestroyWindow, GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsWindow, SW_HIDE, SW_SHOWNA,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CLIPCHILDREN,
 };
 
+type PumpWakeSlot = Arc<Mutex<Option<Arc<PumpWakeSignal>>>>;
+
+fn notify_pump_wake_ui(slot: &PumpWakeSlot) {
+    let signal = slot.lock().expect("pump wake slot lock").clone();
+    if let Some(sig) = signal {
+        sig.wake_ui_now();
+    }
+}
+
+fn notify_pump_schedule_cef(slot: &PumpWakeSlot, delay_ms: i64) {
+    let signal = slot.lock().expect("pump wake slot lock").clone();
+    if let Some(sig) = signal {
+        sig.schedule_engine_work(delay_ms);
+    }
+}
+
+wrap_browser_process_handler! {
+    struct VetraBrowserProcessHandler {
+        pump_wake: PumpWakeSlot,
+    }
+
+    impl BrowserProcessHandler {
+        fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+            notify_pump_schedule_cef(&self.pump_wake, delay_ms);
+        }
+    }
+}
+
 wrap_app! {
-    struct VetraApp;
+    struct VetraApp {
+        browser_process_handler: Option<BrowserProcessHandler>,
+    }
 
     impl App {
         fn on_before_command_line_processing(
@@ -47,6 +79,10 @@ wrap_app! {
                 cmd.append_switch(Some(&CefString::from("disable-default-apps")));
             }
         }
+
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            self.browser_process_handler.clone()
+        }
     }
 }
 
@@ -56,7 +92,7 @@ wrap_app! {
 pub fn try_execute_subprocess() -> Option<i32> {
     let _ = api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
     let args = Args::new();
-    let mut app = VetraApp::new();
+    let mut app = VetraApp::new(None);
     let code = execute_process(
         Some(args.as_main_args()),
         Some(&mut app),
@@ -343,6 +379,7 @@ wrap_display_handler! {
     struct VetraDisplayHandler {
         tab_id: TabId,
         shared: Arc<Mutex<SharedState>>,
+        pump_wake: PumpWakeSlot,
     }
 
     impl DisplayHandler {
@@ -407,7 +444,9 @@ wrap_display_handler! {
             _browser: Option<&mut Browser>,
             fullscreen: ::std::os::raw::c_int,
         ) {
-            let _ = record_fullscreen_mode_change(&self.shared, self.tab_id, fullscreen != 0);
+            if record_fullscreen_mode_change(&self.shared, self.tab_id, fullscreen != 0) {
+                notify_pump_wake_ui(&self.pump_wake);
+            }
         }
     }
 }
@@ -710,6 +749,7 @@ wrap_keyboard_handler! {
     struct VetraKeyboardHandler {
         tab_id: TabId,
         shared: Arc<Mutex<SharedState>>,
+        pump_wake: PumpWakeSlot,
     }
 
     impl KeyboardHandler {
@@ -723,7 +763,12 @@ wrap_keyboard_handler! {
             let Some(event) = event else {
                 return 0;
             };
-            handle_pre_key_event(&self.shared, self.tab_id, event)
+            let (handled, pushed_event) =
+                handle_pre_key_event_inner(&self.shared, self.tab_id, event);
+            if pushed_event {
+                notify_pump_wake_ui(&self.pump_wake);
+            }
+            handled
         }
     }
 }
@@ -763,6 +808,8 @@ wrap_client! {
 pub struct CefEngine {
     initialized: AtomicBool,
     host_handle: Cell<Option<RawWindowHandle>>,
+    host_clip_configured: Cell<bool>,
+    pump_wake: PumpWakeSlot,
     shared: Arc<Mutex<SharedState>>,
 }
 
@@ -783,7 +830,9 @@ impl CefEngine {
             settings.root_cache_path = CefString::from(path_str.as_ref());
         }
 
-        let mut app = VetraApp::new();
+        let pump_wake: PumpWakeSlot = Arc::new(Mutex::new(None));
+        let bph = VetraBrowserProcessHandler::new(pump_wake.clone());
+        let mut app = VetraApp::new(Some(bph));
         let ok = initialize(
             Some(args.as_main_args()),
             Some(&settings),
@@ -802,6 +851,8 @@ impl CefEngine {
         Ok(Self {
             initialized: AtomicBool::new(true),
             host_handle: Cell::new(None),
+            host_clip_configured: Cell::new(false),
+            pump_wake,
             shared: Arc::new(Mutex::new(SharedState {
                 shutting_down: false,
                 browsers: HashMap::new(),
@@ -832,6 +883,35 @@ impl CefEngine {
                 Ok(cef::sys::HWND(win32.hwnd.get() as *mut cef::sys::HWND__))
             }
             _ => Err(EngineError::UnsupportedHandle),
+        }
+    }
+
+    fn ensure_host_clip_children(&self) {
+        if self.host_clip_configured.get() {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if let Ok(parent) = self.parent_cef_handle() {
+            let hwnd = parent.0 as windows_sys::Win32::Foundation::HWND;
+            if !hwnd.is_null() {
+                unsafe {
+                    if IsWindow(hwnd) != 0 {
+                        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                        if (style & (WS_CLIPCHILDREN as isize)) == 0 {
+                            let _ = SetWindowLongPtrW(
+                                hwnd,
+                                GWL_STYLE,
+                                style | (WS_CLIPCHILDREN as isize),
+                            );
+                        }
+                        self.host_clip_configured.set(true);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.host_clip_configured.set(true);
         }
     }
 
@@ -887,10 +967,11 @@ impl CefEngine {
         let mut window_info = WindowInfo::default().set_as_child(parent, &rect);
         window_info.runtime_style = RuntimeStyle::ALLOY;
         let life_span = VetraLifeSpanHandler::new(tab_id, self.shared.clone());
-        let display = VetraDisplayHandler::new(tab_id, self.shared.clone());
+        let display = VetraDisplayHandler::new(tab_id, self.shared.clone(), self.pump_wake.clone());
         let load = VetraLoadHandler::new(tab_id, self.shared.clone());
         let request = VetraRequestHandler::new(tab_id, self.shared.clone());
-        let keyboard = VetraKeyboardHandler::new(tab_id, self.shared.clone());
+        let keyboard =
+            VetraKeyboardHandler::new(tab_id, self.shared.clone(), self.pump_wake.clone());
         let mut client = VetraClient::new(life_span, display, load, request, keyboard);
         let url = CefString::from(initial_url);
         let browser_settings = BrowserSettings::default();
@@ -964,7 +1045,7 @@ impl CefEngine {
                         let hwnd = parent.0 as windows_sys::Win32::Foundation::HWND;
                         if !hwnd.is_null() {
                             unsafe {
-                                if IsWindow(hwnd) != 0 {
+                                if IsWindow(hwnd) != 0 && GetActiveWindow() == hwnd {
                                     SetFocus(hwnd);
                                 }
                             }
@@ -1086,80 +1167,110 @@ impl WebEngine for CefEngine {
         viewport: ViewportRect,
     ) -> Result<(), EngineError> {
         self.host_handle.set(Some(handle));
+        self.host_clip_configured.set(false);
         self.set_viewport(viewport)
     }
 
     fn ensure_tab_loaded(&self, tab_id: TabId, initial_url: &str) -> Result<(), EngineError> {
-        let _ = queue_ensure_tab_loaded(&self.shared, tab_id, initial_url);
+        if queue_ensure_tab_loaded(&self.shared, tab_id, initial_url) {
+            notify_pump_wake_ui(&self.pump_wake);
+        }
         Ok(())
     }
 
     fn set_active_tab(&self, tab_id: Option<TabId>) -> Result<(), EngineError> {
-        let mut state = self.shared.lock().expect("cef state lock");
-        state.active_tab = tab_id;
-        state.pending_ops.push(EngineOp::SyncWindows);
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.active_tab = tab_id;
+            state.pending_ops.push(EngineOp::SyncWindows);
+        }
+        notify_pump_wake_ui(&self.pump_wake);
         Ok(())
     }
 
     fn set_viewport(&self, rect: ViewportRect) -> Result<(), EngineError> {
-        let mut state = self.shared.lock().expect("cef state lock");
-        if state.viewport == rect {
-            return Ok(());
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            if state.viewport == rect {
+                return Ok(());
+            }
+            state.viewport = rect;
+            state.pending_ops.push(EngineOp::SyncWindows);
         }
-        state.viewport = rect;
-        state.pending_ops.push(EngineOp::SyncWindows);
+        notify_pump_wake_ui(&self.pump_wake);
         Ok(())
     }
 
     fn navigate(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
-        let mut state = self.shared.lock().expect("cef state lock");
-        state.pending_ops.push(EngineOp::Navigate {
-            tab_id,
-            url: url.to_string(),
-        });
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.pending_ops.push(EngineOp::Navigate {
+                tab_id,
+                url: url.to_string(),
+            });
+        }
+        notify_pump_wake_ui(&self.pump_wake);
         Ok(())
     }
 
     fn go_back(&self, tab_id: TabId) -> Result<(), EngineError> {
-        let mut state = self.shared.lock().expect("cef state lock");
-        state.pending_ops.push(EngineOp::GoBack { tab_id });
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.pending_ops.push(EngineOp::GoBack { tab_id });
+        }
+        notify_pump_wake_ui(&self.pump_wake);
         Ok(())
     }
 
     fn go_forward(&self, tab_id: TabId) -> Result<(), EngineError> {
-        let mut state = self.shared.lock().expect("cef state lock");
-        state.pending_ops.push(EngineOp::GoForward { tab_id });
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.pending_ops.push(EngineOp::GoForward { tab_id });
+        }
+        notify_pump_wake_ui(&self.pump_wake);
         Ok(())
     }
 
     fn reload(&self, tab_id: TabId) -> Result<(), EngineError> {
-        let mut state = self.shared.lock().expect("cef state lock");
-        state.pending_ops.push(EngineOp::Reload { tab_id });
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.pending_ops.push(EngineOp::Reload { tab_id });
+        }
+        notify_pump_wake_ui(&self.pump_wake);
         Ok(())
     }
 
     fn discard_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
-        let mut state = self.shared.lock().expect("cef state lock");
-        state.pending_creates.remove(&tab_id);
-        state.pending_navigations.remove(&tab_id);
-        state.tab_loads.remove(&tab_id);
-        state.fullscreen_tabs.remove(&tab_id);
-        state.pending_ops.push(EngineOp::DiscardTab { tab_id });
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.pending_creates.remove(&tab_id);
+            state.pending_navigations.remove(&tab_id);
+            state.tab_loads.remove(&tab_id);
+            state.fullscreen_tabs.remove(&tab_id);
+            state.pending_ops.push(EngineOp::DiscardTab { tab_id });
+        }
+        notify_pump_wake_ui(&self.pump_wake);
         Ok(())
     }
 
     fn focus_host(&self) -> Result<(), EngineError> {
-        let mut state = self.shared.lock().expect("cef state lock");
-        state.pending_ops.push(EngineOp::FocusHost);
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.pending_ops.push(EngineOp::FocusHost);
+        }
+        notify_pump_wake_ui(&self.pump_wake);
         Ok(())
     }
 
     fn exit_fullscreen(&self, tab_id: TabId, will_cause_resize: bool) -> Result<(), EngineError> {
-        let mut state = self.shared.lock().expect("cef state lock");
-        state.pending_ops.push(EngineOp::ExitFullscreen {
-            tab_id,
-            will_cause_resize,
-        });
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.pending_ops.push(EngineOp::ExitFullscreen {
+                tab_id,
+                will_cause_resize,
+            });
+        }
+        notify_pump_wake_ui(&self.pump_wake);
         Ok(())
     }
 
@@ -1173,15 +1284,38 @@ impl WebEngine for CefEngine {
         Ok(())
     }
 
+    fn set_pump_wake_signal(&self, signal: Option<Arc<PumpWakeSignal>>) {
+        let has_pending = !self
+            .shared
+            .lock()
+            .expect("cef state lock")
+            .pending_ops
+            .is_empty();
+        if let Some(ref sig) = signal
+            && has_pending
+        {
+            sig.wake_ui_now();
+        }
+        *self.pump_wake.lock().expect("pump wake slot lock") = signal;
+    }
+
     fn tick(&self) {
         if !self.initialized.load(Ordering::Acquire) {
             return;
         }
+        let wake_sig = self.pump_wake.lock().expect("pump wake slot lock").clone();
+        if let Some(ref sig) = wake_sig {
+            sig.begin_tick();
+        }
+        self.ensure_host_clip_children();
         self.flush_pending_ops();
         self.flush_pending_destroys();
         do_message_loop_work();
         self.flush_pending_ops();
         self.flush_pending_destroys();
+        if let Some(ref sig) = wake_sig {
+            sig.end_tick();
+        }
     }
 
     fn drain_events(&self) -> Vec<EngineEvent> {
@@ -1193,6 +1327,7 @@ impl WebEngine for CefEngine {
         if !self.initialized.swap(false, Ordering::AcqRel) {
             return;
         }
+        *self.pump_wake.lock().expect("pump wake slot lock") = None;
         info!("Shutting down CEF engine");
         let browsers: Vec<Browser> = {
             let mut state = self.shared.lock().expect("cef state lock");
@@ -1416,11 +1551,11 @@ fn unmodified_escape_keydown_repeat(event: &KeyEvent) -> Option<bool> {
     Some((event.modifiers & repeat_flag) != 0)
 }
 
-fn handle_pre_key_event(
+fn handle_pre_key_event_inner(
     shared: &Mutex<SharedState>,
     tab_id: TabId,
     event: &KeyEvent,
-) -> ::std::os::raw::c_int {
+) -> (::std::os::raw::c_int, bool) {
     if let Some(is_repeat) = unmodified_escape_keydown_repeat(event) {
         let mut state = shared.lock().expect("cef state lock");
         if state.fullscreen_tabs.contains(&tab_id) {
@@ -1429,22 +1564,31 @@ fn handle_pre_key_event(
                     .events
                     .push(EngineEvent::FullscreenExitRequested { tab_id });
             }
-            return 1;
+            return (1, !is_repeat);
         }
     }
     let Some((shortcut, is_repeat)) = shortcut_from_cef_key_event(event) else {
-        return 0;
+        return (0, false);
     };
     let mut state = shared.lock().expect("cef state lock");
     if !state.intercepted_shortcuts.contains(&shortcut) {
-        return 0;
+        return (0, false);
     }
     if !is_repeat {
         state
             .events
             .push(EngineEvent::HotkeyIntercepted { shortcut });
     }
-    1
+    (1, !is_repeat)
+}
+
+#[cfg(test)]
+fn handle_pre_key_event(
+    shared: &Mutex<SharedState>,
+    tab_id: TabId,
+    event: &KeyEvent,
+) -> ::std::os::raw::c_int {
+    handle_pre_key_event_inner(shared, tab_id, event).0
 }
 
 #[cfg(test)]

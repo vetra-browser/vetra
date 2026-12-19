@@ -627,7 +627,9 @@ fn find_cef_widget_child_hwnd(
 #[cfg(all(feature = "cef", target_os = "windows"))]
 #[test]
 fn intercepts_hotkey_right_after_launch_when_cef_child_hwnd_receives_key_event() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, PostMessageW, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    };
 
     let bin = env!("CARGO_BIN_EXE_vetra");
     let work_dir = unique_work_dir("hotkey");
@@ -676,31 +678,61 @@ vetra.bind("F9", () => {
             "vetra exited prematurely before CEF child HWND appeared"
         );
         let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
-        if log.contains("GPUI window opened") {
+        if log.contains("GPUI window opened") && log.contains("TabId(1) loading=false") {
             let gpui_hwnd = find_live_gpui_window_hwnd(pid);
             let candidate = find_cef_widget_child_hwnd(gpui_hwnd);
             if !candidate.is_null() {
-                cef_hwnd = candidate;
-                break;
+                let mut cls = [0u16; 64];
+                let len = unsafe { GetClassNameW(candidate, cls.as_mut_ptr(), cls.len() as i32) };
+                let class_name = String::from_utf16_lossy(&cls[..len.max(0) as usize]);
+                if class_name == "Chrome_RenderWidgetHostHWND" {
+                    cef_hwnd = candidate;
+                    break;
+                }
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(80));
     }
 
     assert!(
         !cef_hwnd.is_null(),
-        "expected visible CEF child HWND inside GPUI host window\nSTDOUT:\n{}\nSTDERR:\n{}",
+        "expected visible Chrome_RenderWidgetHostHWND inside GPUI host window\nSTDOUT:\n{}\nSTDERR:\n{}",
         std::fs::read_to_string(&stdout_path).unwrap_or_default(),
         std::fs::read_to_string(&stderr_path).unwrap_or_default(),
     );
 
-    // Give CEF a brief moment to finish attaching its browser input pipeline, then post F9
-    // directly to the CEF child HWND (no global SendInput, no Alt-Tab to GPUI).
-    std::thread::sleep(Duration::from_millis(400));
+    // Post an inert (4, 4) click to focus `RenderWidgetHostViewAura` inside Aura's internal
+    // `FocusController` (without stealing desktop focus, since `gpui_hwnd` has `WS_EX_NOACTIVATE`),
+    // then post F9 directly to the live CEF render-widget HWND.
+    std::thread::sleep(Duration::from_millis(120));
+    let target_hwnd = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
+    assert!(
+        !target_hwnd.is_null(),
+        "expected live CEF child HWND at PostMessageW time"
+    );
+    const MK_LBUTTON_WPARAM: usize = 0x0001;
+    const FOCUS_CLICK_LPARAM: isize = (4 << 16) | 4;
     const VK_F9: usize = 0x78;
     unsafe {
-        let _ = PostMessageW(cef_hwnd, WM_KEYDOWN, VK_F9, 0x0043_0001);
-        let _ = PostMessageW(cef_hwnd, WM_KEYUP, VK_F9, 0xC043_0001u32 as isize);
+        let _ = PostMessageW(
+            target_hwnd,
+            WM_LBUTTONDOWN,
+            MK_LBUTTON_WPARAM,
+            FOCUS_CLICK_LPARAM,
+        );
+        let _ = PostMessageW(target_hwnd, WM_LBUTTONUP, 0, FOCUS_CLICK_LPARAM);
+    }
+    std::thread::sleep(Duration::from_millis(40));
+    let target_hwnd = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
+    unsafe {
+        assert!(
+            PostMessageW(target_hwnd, WM_KEYDOWN, VK_F9, 0x0043_0001) != 0,
+            "PostMessageW(WM_KEYDOWN) failed"
+        );
+        assert!(
+            PostMessageW(target_hwnd, WM_KEYUP, VK_F9, 0xC043_0001u32 as isize) != 0,
+            "PostMessageW(WM_KEYUP) failed"
+        );
     }
 
     let hotkey_deadline = Instant::now() + Duration::from_secs(4);
@@ -1324,7 +1356,8 @@ fn expands_window_and_cef_viewport_to_full_monitor_on_html5_fullscreen() {
         GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetWindowRect, PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        GetClientRect, GetWindowRect, PostMessageW, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+        WM_LBUTTONUP,
     };
 
     const FULLSCREEN_HTML: &[u8] = br#"<!doctype html>
@@ -1631,9 +1664,70 @@ document.addEventListener('fullscreenchange', () => {
         std::thread::sleep(Duration::from_millis(60));
     }
 
-    // 3. Re-enter HTML5 fullscreen, then open a new tab -> must exit fullscreen & restore chrome.
-    let mut restored_on_tab_switch = false;
+    // 3. Re-enter HTML5 fullscreen, then press Escape on CEF child HWND -> renderer exits DOM
+    //    fullscreen and host window + #chrome restore cleanly.
+    let mut restored_on_escape = false;
     if restored_windowed {
+        let esc_enter_cef = find_cef_widget_child_hwnd(gpui_hwnd);
+        unsafe {
+            let _ = PostMessageW(esc_enter_cef, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, click_lparam);
+            let _ = PostMessageW(esc_enter_cef, WM_LBUTTONUP, 0, click_lparam);
+        }
+        let esc_enter_deadline = Instant::now() + Duration::from_secs(5);
+        let mut entered_for_esc = false;
+        while Instant::now() < esc_enter_deadline {
+            let enter_count = fs_events
+                .lock()
+                .expect("fs_events lock")
+                .iter()
+                .filter(|e| e.as_str() == "active=true")
+                .count();
+            let (cw, ch) = client_size(gpui_hwnd);
+            if enter_count >= 2 && cw == monitor_w && ch == monitor_h {
+                entered_for_esc = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        if entered_for_esc {
+            const VK_ESCAPE: usize = 0x1B;
+            let esc_target = find_cef_widget_child_hwnd(gpui_hwnd);
+            unsafe {
+                let _ = PostMessageW(esc_target, WM_KEYDOWN, VK_ESCAPE, 0x0001_0001);
+                let _ = PostMessageW(esc_target, WM_KEYUP, VK_ESCAPE, 0xC001_0001u32 as isize);
+            }
+            let esc_exit_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < esc_exit_deadline {
+                let gpui_rc = window_rect(gpui_hwnd);
+                let win_w = gpui_rc.right - gpui_rc.left;
+                let win_h = gpui_rc.bottom - gpui_rc.top;
+                let exited_count = fs_events
+                    .lock()
+                    .expect("fs_events lock")
+                    .iter()
+                    .filter(|e| e.as_str() == "active=false")
+                    .count();
+                let live_cef = find_cef_widget_child_hwnd(gpui_hwnd);
+                if exited_count >= 2 && !live_cef.is_null() {
+                    let cef_rc = window_rect(live_cef);
+                    let top_offset = cef_rc.top - gpui_rc.top;
+                    if win_w == initial_win_w
+                        && win_h == initial_win_h
+                        && top_offset == initial_top_offset
+                    {
+                        restored_on_escape = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
+    // 4. Re-enter HTML5 fullscreen, then open a new tab -> must exit fullscreen & restore chrome.
+    let mut restored_on_tab_switch = false;
+    if restored_on_escape {
         let reenter_cef = find_cef_widget_child_hwnd(gpui_hwnd);
         unsafe {
             let _ = PostMessageW(reenter_cef, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, click_lparam);
@@ -1668,7 +1762,7 @@ document.addEventListener('fullscreenchange', () => {
                     .iter()
                     .filter(|e| e.as_str() == "active=false")
                     .count();
-                if win_w == initial_win_w && win_h == initial_win_h && exited_count >= 2 {
+                if win_w == initial_win_w && win_h == initial_win_h && exited_count >= 3 {
                     restored_on_tab_switch = true;
                     break;
                 }
@@ -1712,6 +1806,10 @@ document.addEventListener('fullscreenchange', () => {
     assert!(
         restored_windowed,
         "expected exiting HTML5 fullscreen to restore windowed size ({initial_win_w}x{initial_win_h}) and #chrome offset ({initial_top_offset}), events={recorded_events:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        restored_on_escape,
+        "expected pressing Escape in HTML5 fullscreen to exit renderer fullscreen and restore windowed size + #chrome offset, events={recorded_events:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         restored_on_tab_switch,
