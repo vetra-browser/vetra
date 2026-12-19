@@ -7,7 +7,7 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, FocusHandle, IntoElement, KeyDownEvent, MouseMoveEvent,
     Pixels, Render, ShapedLine, SharedString, TextAlign, TextRun, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions,
-    bounds, canvas, div, fill, point, prelude::*, px, rgba, size,
+    bounds, canvas, div, fill, point, prelude::*, px, relative, rgba, size,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use raw_window_handle::HasWindowHandle;
@@ -29,13 +29,32 @@ use vetra_engine::{EngineEvent, ViewportRect, WebEngine};
 use crate::dialogs::{MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView};
 use crate::pages::{render_about_page, render_settings_page};
 use crate::style_bridge::{apply_hover, apply_style, resolve_interactive_style};
-use crate::widgets::{IconGlyph, SelectState, UiPalette, VectorIcon, sync_window_hover_state};
+use crate::widgets::{
+    IconGlyph, SelectState, UiLabel, UiPalette, VectorIcon, resolve_optical_baseline_delta,
+    sync_window_hover_state,
+};
 
 const APP_NAME: &str = "Vetra";
 const BUILTIN_SHORTCUTS: &[&str] = &["ctrl+t", "ctrl+w", "ctrl+l"];
 const TOP_EDGE_REVEAL_Y: f32 = 5.0;
 const TOP_EDGE_KEEP_SLOP_Y: f32 = 6.0;
 const DEFAULT_EXPANDED_CHROME_BOTTOM_Y: f32 = 92.0;
+const NAV_CONTROL_INNER_HEIGHT_PX: f32 = 22.0;
+const DEFAULT_CHROME_FONT_SIZE_PX: f32 = 16.0;
+
+const fn nav_label_line_height_ratio() -> f32 {
+    NAV_CONTROL_INNER_HEIGHT_PX / DEFAULT_CHROME_FONT_SIZE_PX
+}
+
+fn address_text_vertical_positions(
+    bounds_y: Pixels,
+    bounds_height: Pixels,
+    line_height: Pixels,
+    delta_y: Pixels,
+) -> (Pixels, Pixels) {
+    let box_y = bounds_y + ((bounds_height - line_height) * 0.5).max(px(0.0));
+    (box_y, box_y + delta_y)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TopEdgePointerSample {
@@ -1356,7 +1375,7 @@ impl VetraWindow {
             }
 
             let tab_el = tab_el
-                .child(SharedString::from(label))
+                .child(UiLabel::new(label))
                 .child(
                     div()
                         .flex_shrink_0()
@@ -1470,7 +1489,8 @@ impl VetraWindow {
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .gap(px(6.0)),
+                .gap(px(6.0))
+                .line_height(relative(nav_label_line_height_ratio())),
             &btn_decl,
         )
         .hover(move |s| apply_hover(s, &freeze_hover))
@@ -1478,7 +1498,7 @@ impl VetraWindow {
             this.discard_inactive_tabs(cx);
         }))
         .child(VectorIcon::new(IconGlyph::Snowflake).size(15.0))
-        .child(strings.freeze_button);
+        .child(UiLabel::new(strings.freeze_button));
         let menu_open = self.is_menu_popup_open(cx);
         let menu_classes: &[&str] = if menu_open {
             &["nav-btn", "active"]
@@ -1554,9 +1574,20 @@ impl VetraWindow {
                         .text_system()
                         .shape_line(display_text.clone(), font_size, &[run], None);
 
-                let text_y =
-                    bounds.origin.y + ((bounds.size.height - line_height) * 0.5).max(px(0.0));
-                let text_origin = point(bounds.origin.x, text_y);
+                let delta_y = resolve_optical_baseline_delta(
+                    line.ascent,
+                    line.descent,
+                    font_size,
+                    line.runs.first().map(|r| r.font_id),
+                    window,
+                );
+                let (box_y, glyph_paint_y) = address_text_vertical_positions(
+                    bounds.origin.y,
+                    bounds.size.height,
+                    line_height,
+                    delta_y,
+                );
+                let text_origin = point(bounds.origin.x, glyph_paint_y);
 
                 *address_origin_x.borrow_mut() = f32::from(bounds.origin.x);
 
@@ -1564,7 +1595,7 @@ impl VetraWindow {
                     let start_x = line.x_for_index(sel_range.start);
                     let end_x = line.x_for_index(sel_range.end);
                     let sel_bounds = Bounds::new(
-                        point(bounds.origin.x + start_x, text_y),
+                        point(bounds.origin.x + start_x, box_y),
                         size((end_x - start_x).max(px(2.0)), line_height),
                     );
                     window.paint_quad(fill(sel_bounds, rgba(0x3b82f666)));
@@ -1575,7 +1606,7 @@ impl VetraWindow {
                 if focused {
                     let caret_x = line.x_for_index(cursor_idx);
                     let caret_bounds = Bounds::new(
-                        point(bounds.origin.x + caret_x, text_y),
+                        point(bounds.origin.x + caret_x, box_y),
                         size(px(2.0), line_height),
                     );
                     window.paint_quad(fill(caret_bounds, rgba(0x93c5fdff)));
@@ -1589,7 +1620,7 @@ impl VetraWindow {
             },
         )
         .w_full()
-        .h(px(22.0));
+        .h(px(NAV_CONTROL_INNER_HEIGHT_PX));
 
         let mut addr_box = apply_style(div().id("address-input"), &input_decl)
             .flex_1()
@@ -1876,7 +1907,7 @@ impl Render for VetraWindow {
 fn nav_icon_slot(glyph: IconGlyph) -> gpui::Div {
     div()
         .w(px(16.0))
-        .h(px(22.0))
+        .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -1951,10 +1982,13 @@ fn truncate_title(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        TopEdgePointerSample, apply_initial_auto_hide, collect_intercepted_shortcuts,
-        format_window_title, next_top_edge_state, prepare_settings_file_for_reveal,
-        resolve_profile_dir_path,
+        DEFAULT_CHROME_FONT_SIZE_PX, NAV_CONTROL_INNER_HEIGHT_PX, TopEdgePointerSample,
+        address_text_vertical_positions, apply_initial_auto_hide, collect_intercepted_shortcuts,
+        format_window_title, nav_label_line_height_ratio, next_top_edge_state,
+        prepare_settings_file_for_reveal, resolve_profile_dir_path,
     };
+    use crate::widgets::optical_baseline_delta;
+    use gpui::px;
     use vetra_core::{AppSettings, BrowserState, DiscardPolicy, ScriptEngine, parse_stylesheet};
 
     #[test]
@@ -2238,5 +2272,58 @@ mod tests {
         assert_eq!(resolved_dir, dir);
 
         let _ = std::fs::remove_dir_all(dir.parent().expect("temp root"));
+    }
+
+    #[test]
+    fn address_input_and_freeze_button_align_height_and_optical_baseline() {
+        let sheet = parse_stylesheet(include_str!("../../../assets/default_theme.css"))
+            .expect("parse default_theme.css");
+        let nav_btn = sheet.resolve(None, &["nav-btn"]);
+        let addr_input = sheet.resolve(Some("address-input"), &[]);
+
+        let nav_pad = nav_btn.padding.expect("nav-btn padding");
+        let nav_border = nav_btn.border.expect("nav-btn border").width;
+        let addr_pad = addr_input.padding.expect("address-input padding");
+        let addr_border = addr_input.border.expect("address-input border").width;
+
+        let icon_btn_outer_h =
+            nav_pad.top + nav_pad.bottom + 2.0 * nav_border + NAV_CONTROL_INNER_HEIGHT_PX;
+        let addr_outer_h =
+            addr_pad.top + addr_pad.bottom + 2.0 * addr_border + NAV_CONTROL_INNER_HEIGHT_PX;
+        let freeze_font_px = nav_btn.font_size.unwrap_or(DEFAULT_CHROME_FONT_SIZE_PX);
+        let freeze_line_h = (freeze_font_px * nav_label_line_height_ratio()).round();
+        let freeze_outer_h = nav_pad.top + nav_pad.bottom + 2.0 * nav_border + freeze_line_h;
+
+        assert_eq!(icon_btn_outer_h, 34.0);
+        assert_eq!(addr_outer_h, 34.0);
+        assert_eq!(
+            freeze_outer_h, icon_btn_outer_h,
+            "expected #nav-freeze outer height ({freeze_outer_h}) to match icon .nav-btn and #address-input ({icon_btn_outer_h})"
+        );
+
+        // Verify #address-input centers selection/caret box while shifting Segoe UI glyphs to optical center.
+        let scale = 16.0_f32 / 2048.0;
+        let ascent = px(2210.0 * scale);
+        let descent = px(514.0 * scale);
+        let cap_height = px(1434.0 * scale);
+        let x_height = px(1024.0 * scale);
+        let delta_y = optical_baseline_delta(ascent, descent, cap_height, x_height);
+
+        let canvas_h = px(NAV_CONTROL_INNER_HEIGHT_PX);
+        let line_h = px(16.0 * 1.35);
+        let (box_y, glyph_paint_y) =
+            address_text_vertical_positions(px(85.0), canvas_h, line_h, delta_y);
+
+        // Caret & selection stay centered in the 22px canvas (top offset == 0.2px).
+        assert!((f32::from(box_y) - 85.2).abs() < 0.01);
+
+        // Painted baseline puts optical glyph center right on the canvas midpoint (85 + 11 = 96.0).
+        let painted_baseline = glyph_paint_y + (line_h - ascent - descent) * 0.5 + ascent;
+        let optical_height = (cap_height * 2.0 + x_height) / 3.0;
+        let optical_center_y = painted_baseline - optical_height * 0.5;
+        assert!(
+            (f32::from(optical_center_y) - 96.0).abs() < 0.01,
+            "expected address input optical text center {optical_center_y:?} to match canvas center 96.0px"
+        );
     }
 }
