@@ -7,7 +7,7 @@ use crate::widgets::{
 };
 
 pub const MENU_POPUP_WIDTH: f32 = MENU_POPUP_DEFAULT_WIDTH;
-pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(2, 1);
+pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(2, 0);
 
 pub struct MenuPopupView {
     focus_handle: FocusHandle,
@@ -70,7 +70,6 @@ impl Render for MenuPopupView {
                         on_settings(cx);
                     })),
             )
-            .child(Divider::menu().palette(p))
             .child(
                 MenuItem::new("menu-about", "О программе")
                     .palette(p)

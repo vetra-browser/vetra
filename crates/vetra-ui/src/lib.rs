@@ -28,7 +28,7 @@ use vetra_engine::{EngineEvent, ViewportRect, WebEngine};
 use crate::dialogs::{
     AboutView, MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView, SettingsView,
 };
-use crate::style_bridge::{apply_hover, apply_style};
+use crate::style_bridge::{apply_hover, apply_style, resolve_interactive_style};
 use crate::widgets::{UiPalette, sync_window_hover_state};
 
 const APP_NAME: &str = "Vetra";
@@ -466,6 +466,7 @@ impl VetraWindow {
                 .any(|win| win.window_id() == existing.window_id())
         {
             self.menu_window = None;
+            needs_redraw = true;
         }
 
         if self.pointer_near_top && !window.is_window_hovered() {
@@ -693,6 +694,7 @@ impl VetraWindow {
                 .is_ok();
             if was_open {
                 self.menu_popup_opening = false;
+                cx.notify();
                 return;
             }
         }
@@ -723,6 +725,7 @@ impl VetraWindow {
                 let _ = weak.update(cx, |this, cx| {
                     this.menu_window = None;
                     this.open_settings_window(parent_bounds, cx);
+                    cx.notify();
                 });
             })
             .detach();
@@ -738,12 +741,14 @@ impl VetraWindow {
                 let _ = weak.update(cx, |this, cx| {
                     this.menu_window = None;
                     this.open_about_window(parent_bounds, cx);
+                    cx.notify();
                 });
             })
             .detach();
         });
 
         self.menu_popup_opening = true;
+        cx.notify();
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
         let open_task = cx.open_window(
             WindowOptions {
@@ -771,8 +776,9 @@ impl VetraWindow {
                 });
             }
             Err(err) => {
-                let _ = this.update(cx, |view, _| {
+                let _ = this.update(cx, |view, cx| {
                     view.menu_popup_opening = false;
+                    cx.notify();
                 });
                 warn!(%err, "Failed to open menu popup");
             }
@@ -1228,8 +1234,8 @@ impl VetraWindow {
                 classes.push("discarded");
             }
 
-            let decl = self.stylesheet.resolve(None, &classes);
-            let hover_decl = self.stylesheet.resolve_hover(None, &classes);
+            let tab_style = resolve_interactive_style(&self.stylesheet, None, &classes);
+            let hover_decl = tab_style.hover;
             let tab_id = tab.id;
             let label = if is_discarded {
                 format!("💤 {}", truncate_title(&tab.title, 26))
@@ -1237,7 +1243,7 @@ impl VetraWindow {
                 truncate_title(&tab.title, 28)
             };
 
-            let tab_el = apply_style(div().id(("tab", tab_id.0)), &decl)
+            let tab_el = apply_style(div().id(("tab", tab_id.0)), &tab_style.base)
                 .items_center()
                 .gap_2()
                 .hover(move |s| apply_hover(s, &hover_decl))
@@ -1331,7 +1337,15 @@ impl VetraWindow {
                 this.discard_inactive_tabs(cx);
             }),
         );
-        let menu_hover = btn_hover.clone();
+        let menu_open = self.is_menu_popup_open(cx);
+        let menu_classes: &[&str] = if menu_open {
+            &["nav-btn", "active"]
+        } else {
+            &["nav-btn"]
+        };
+        let menu_style =
+            resolve_interactive_style(&self.stylesheet, Some("nav-menu"), menu_classes);
+        let menu_hover = menu_style.hover;
         let menu_bounds_slot = self.menu_btn_bounds.clone();
         let menu_bounds_probe = canvas(
             move |bounds, _window, _cx| {
@@ -1341,7 +1355,7 @@ impl VetraWindow {
         )
         .absolute()
         .inset_0();
-        let menu_btn = apply_style(div().id("nav-menu"), &btn_decl)
+        let menu_btn = apply_style(div().id("nav-menu"), &menu_style.base)
             .relative()
             .hover(move |s| apply_hover(s, &menu_hover))
             .on_mouse_down(

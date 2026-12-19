@@ -46,12 +46,6 @@
     color: #eef2ff;
 }
 
-.tab.active {
-    background: linear-gradient(135deg, #334066 0%, #273252 100%);
-    color: #ffffff;
-    border: 1px solid #4e64a3;
-}
-
 .tab.discarded {
     background: #191c24;
     color: #6b7285;
@@ -70,6 +64,13 @@
 .nav-btn:hover {
     background: #2e3548;
     color: #ffffff;
+}
+
+/* Shared active state for tabs, nav buttons, and toggleable chrome controls */
+.active {
+    background: linear-gradient(135deg, #334066 0%, #273252 100%);
+    color: #ffffff;
+    border: 1px solid #4e64a3;
 }
 
 #address-input {
