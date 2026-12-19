@@ -12,8 +12,9 @@
 //! - Crisp DPI-independent vector icons via GPUI `Window::paint_svg` (zero icon-font dependencies).
 
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, FocusHandle, Hsla, IntoElement, KeyDownEvent,
-    Modifiers, MouseDownEvent, MouseMoveEvent, PlatformInput, RenderOnce, SharedString,
+    AnyElement, App, Bounds, ClickEvent, Element, ElementId, FocusHandle, GlobalElementId, Hsla,
+    InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseDownEvent,
+    MouseMoveEvent, Pixels, PlatformInput, RenderOnce, SharedString, TextLayout,
     TransformationMatrix, Window, anchored, canvas, deferred, div, point, prelude::*, px, rgba,
 };
 use std::sync::Arc;
@@ -346,6 +347,142 @@ impl RenderOnce for VectorIcon {
     }
 }
 
+/// Computes the vertical offset (`delta_y`) needed so GPUI's `ShapedLine::paint` aligns a
+/// single-line UI control label's optical glyph height (weighted `2:1` between `cap_height`
+/// and `x_height`) with the geometric vertical center of its line box.
+pub fn optical_baseline_delta(
+    ascent: Pixels,
+    descent: Pixels,
+    cap_height: Pixels,
+    x_height: Pixels,
+) -> Pixels {
+    if cap_height <= px(0.0) {
+        return px(0.0);
+    }
+    let optical_height = if x_height > px(0.0) && x_height <= cap_height {
+        (cap_height * 2.0 + x_height) / 3.0
+    } else {
+        cap_height
+    };
+    (optical_height - (ascent - descent)) * 0.5
+}
+
+/// Resolves `cap_height` and `x_height` for a shaped line's primary font (or the active
+/// `window.text_style()` fallback) and returns [`optical_baseline_delta`].
+pub fn resolve_optical_baseline_delta(
+    ascent: Pixels,
+    descent: Pixels,
+    font_size: Pixels,
+    first_run_font_id: Option<gpui::FontId>,
+    window: &Window,
+) -> Pixels {
+    let font_id = first_run_font_id
+        .unwrap_or_else(|| window.text_system().resolve_font(&window.text_style().font()));
+    let cap_height = window.text_system().cap_height(font_id, font_size);
+    let x_height = window.text_system().x_height(font_id, font_size);
+    optical_baseline_delta(ascent, descent, cap_height, x_height)
+}
+
+/// Single-line label element for tabs, buttons, dropdown triggers, and menu items.
+///
+/// Preserves GPUI's exact `TextLayout` measurement, truncation, and `:hover` color inheritance
+/// while shifting the painted baseline from DirectWrite's `ascent - descent` box center to the
+/// font's optical `cap_height` / `x_height` center.
+pub struct UiLabel {
+    text: SharedString,
+}
+
+impl UiLabel {
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self { text: text.into() }
+    }
+
+    pub fn shift_bounds(bounds: Bounds<Pixels>, delta_y: Pixels) -> Bounds<Pixels> {
+        Bounds::new(
+            point(bounds.origin.x, bounds.origin.y + delta_y),
+            bounds.size,
+        )
+    }
+}
+
+impl Element for UiLabel {
+    type RequestLayoutState = TextLayout;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        <SharedString as Element>::request_layout(&mut self.text, id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        text_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let delta_y = text_layout
+            .line_layout_for_index(0)
+            .map(|line| {
+                resolve_optical_baseline_delta(
+                    line.ascent(),
+                    line.descent(),
+                    line.font_size(),
+                    line.runs().first().map(|run| run.font_id),
+                    window,
+                )
+            })
+            .unwrap_or(px(0.0));
+        let shifted = Self::shift_bounds(bounds, delta_y);
+        <SharedString as Element>::prepaint(
+            &mut self.text,
+            id,
+            inspector_id,
+            shifted,
+            text_layout,
+            window,
+            cx,
+        )
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        text_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        <SharedString as Element>::paint(
+            &mut self.text,
+            id,
+            inspector_id,
+            bounds,
+            text_layout,
+            prepaint,
+            window,
+            cx,
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonVariant {
     Secondary,
@@ -499,7 +636,7 @@ impl RenderOnce for Button {
         if let Some(glyph) = self.icon {
             el = el.child(VectorIcon::new(glyph).size(text_px));
         }
-        el = el.child(self.label);
+        el = el.child(UiLabel::new(self.label));
 
         if self.disabled {
             el.opacity(0.45)
@@ -1126,7 +1263,7 @@ impl RenderOnce for Select {
                     .flex_1()
                     .min_w(px(0.0))
                     .truncate()
-                    .child(current_label),
+                    .child(UiLabel::new(current_label)),
             )
             .child(
                 VectorIcon::new(chevron_glyph)
@@ -1229,7 +1366,13 @@ impl RenderOnce for Select {
                     .text_size(px(14.0))
                     .line_height(px(20.0))
                     .text_color(row_fg)
-                    .child(div().flex_1().min_w(px(0.0)).truncate().child(opt.label))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .child(UiLabel::new(opt.label)),
+                    )
                     .child(check_slot);
 
                 if opt.disabled {
@@ -1441,7 +1584,7 @@ impl RenderOnce for MenuItem {
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .child(self.label),
+                .child(UiLabel::new(self.label)),
         );
 
         if let Some(hint) = self.hint {
@@ -1450,7 +1593,7 @@ impl RenderOnce for MenuItem {
                     .flex_shrink_0()
                     .text_size(px(11.0))
                     .text_color(p.text_subtle)
-                    .child(hint),
+                    .child(UiLabel::new(hint)),
             );
         }
 
@@ -2079,5 +2222,50 @@ mod tests {
                 "rasterized icon {glyph:?} had no visible alpha pixels"
             );
         }
+    }
+
+    #[test]
+    fn optical_baseline_delta_centers_segoe_ui_labels_in_tabs_and_buttons() {
+        // DirectWrite Segoe UI design metrics (unitsPerEm = 2048):
+        // ascent = 2210, descent = 514, capHeight = 1434, xHeight = 1024.
+        for (font_px, box_height_px) in [(16.0_f32, 26.0_f32), (14.0, 20.0), (13.0, 18.0), (12.0, 17.0)] {
+            let scale = font_px / 2048.0;
+            let ascent = px(2210.0 * scale);
+            let descent = px(514.0 * scale);
+            let cap_height = px(1434.0 * scale);
+            let x_height = px(1024.0 * scale);
+            let line_height = px(box_height_px);
+
+            let delta = optical_baseline_delta(ascent, descent, cap_height, x_height);
+            assert!(
+                delta < px(-1.0),
+                "expected upward optical shift < -1px for Segoe UI at {font_px}px, got {delta:?}"
+            );
+
+            let bounds = gpui::bounds(point(px(12.0), px(41.0)), gpui::size(px(120.0), line_height));
+            let shifted = UiLabel::shift_bounds(bounds, delta);
+            assert_eq!(shifted.origin.x, bounds.origin.x);
+            assert_eq!(shifted.size, bounds.size);
+
+            // GPUI's paint_line places baseline at `origin.y + (line_height - ascent - descent)/2 + ascent`.
+            let painted_baseline =
+                shifted.origin.y + (line_height - ascent - descent) * 0.5 + ascent;
+            let box_center_y = bounds.origin.y + line_height * 0.5;
+            let expected_optical_height = (cap_height * 2.0 + x_height) / 3.0;
+            let optical_band_center_y = painted_baseline - expected_optical_height * 0.5;
+
+            assert!(
+                (f32::from(optical_band_center_y) - f32::from(box_center_y)).abs() < 0.01,
+                "expected optical glyph center {optical_band_center_y:?} to match box center {box_center_y:?} at {font_px}px"
+            );
+        }
+
+        // Fallbacks when x_height or cap_height are absent in custom/symbol fonts.
+        let cap_only = optical_baseline_delta(px(17.0), px(4.0), px(11.0), px(0.0));
+        assert!((f32::from(cap_only) - (-1.0)).abs() < 0.01);
+        assert_eq!(
+            optical_baseline_delta(px(17.0), px(4.0), px(0.0), px(0.0)),
+            px(0.0)
+        );
     }
 }
