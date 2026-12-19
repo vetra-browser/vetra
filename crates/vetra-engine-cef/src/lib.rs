@@ -539,9 +539,9 @@ impl WebEngine for CefEngine {
         Ok(())
     }
 
-    fn set_active_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
+    fn set_active_tab(&self, tab_id: Option<TabId>) -> Result<(), EngineError> {
         let mut state = self.shared.lock().expect("cef state lock");
-        state.active_tab = Some(tab_id);
+        state.active_tab = tab_id;
         state.pending_ops.push(EngineOp::SyncWindows);
         Ok(())
     }

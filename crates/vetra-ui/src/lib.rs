@@ -1,4 +1,5 @@
 mod dialogs;
+mod pages;
 mod style_bridge;
 pub mod widgets;
 
@@ -19,15 +20,14 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use vetra_core::model::normalize_url;
 use vetra_core::{
-    AppSettings, BrowserCommand, BrowserEvent, BrowserState, DiscardPolicy, ScriptEngine,
-    StyleSheet, TabId, TabLifecycle, TextInputState, format_shortcut, map_key_to_us_qwerty,
-    normalize_shortcut, parse_stylesheet,
+    AppSettings, BrowserCommand, BrowserEvent, BrowserState, DiscardPolicy, InternalPage,
+    ScriptEngine, StyleSheet, TabId, TabLifecycle, TextInputState, format_shortcut,
+    map_key_to_us_qwerty, normalize_shortcut, parse_stylesheet,
 };
 use vetra_engine::{EngineEvent, ViewportRect, WebEngine};
 
-use crate::dialogs::{
-    AboutView, MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView, SettingsView,
-};
+use crate::dialogs::{MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView};
+use crate::pages::{render_about_page, render_settings_page};
 use crate::style_bridge::{apply_hover, apply_style, resolve_interactive_style};
 use crate::widgets::{UiPalette, sync_window_hover_state};
 
@@ -189,12 +189,6 @@ pub struct AppConfig {
     pub initial_urls: Vec<String>,
 }
 
-fn centered_bounds(parent: Bounds<Pixels>, width: f32, height: f32) -> Bounds<Pixels> {
-    let x = parent.origin.x + ((parent.size.width - px(width)) * 0.5).max(px(0.0));
-    let y = parent.origin.y + ((parent.size.height - px(height)) * 0.5).max(px(0.0));
-    bounds(point(x, y), size(px(width), px(height)))
-}
-
 pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     // Keep a handle to the engine outside GPUI's run loop so `CefEngine::shutdown()`
     // never runs mid-loop and consumes GPUI's `WM_QUIT` message.
@@ -295,8 +289,6 @@ struct VetraWindow {
     menu_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     menu_popup_opening: bool,
     menu_window: Option<WindowHandle<MenuPopupView>>,
-    settings_window: Option<WindowHandle<SettingsView>>,
-    about_window: Option<WindowHandle<AboutView>>,
     last_sweep: Instant,
     last_window_title: String,
 }
@@ -436,8 +428,6 @@ impl VetraWindow {
             menu_btn_bounds: Rc::new(RefCell::new(None)),
             menu_popup_opening: false,
             menu_window: None,
-            settings_window: None,
-            about_window: None,
             last_sweep: Instant::now(),
             last_window_title: initial_window_title,
         }
@@ -496,19 +486,28 @@ impl VetraWindow {
         for ev in events {
             match ev {
                 EngineEvent::UrlChanged { tab_id, url } => {
-                    if let Some(tab) = self.state.tab_mut(tab_id) {
+                    let updated = if let Some(tab) = self.state.tab_mut(tab_id)
+                        && !tab.is_internal()
+                    {
                         tab.url = url.clone();
+                        true
+                    } else {
+                        false
+                    };
+                    if updated {
+                        if self.state.active_tab == Some(tab_id) && !self.address_focused {
+                            self.address_input.set_text(url);
+                        }
+                        needs_redraw = true;
                     }
-                    if self.state.active_tab == Some(tab_id) && !self.address_focused {
-                        self.address_input.set_text(url);
-                    }
-                    needs_redraw = true;
                 }
                 EngineEvent::TitleChanged { tab_id, title } => {
-                    if let Some(tab) = self.state.tab_mut(tab_id) {
+                    if let Some(tab) = self.state.tab_mut(tab_id)
+                        && !tab.is_internal()
+                    {
                         tab.title = title;
+                        needs_redraw = true;
                     }
-                    needs_redraw = true;
                 }
                 EngineEvent::LoadingStateChanged {
                     tab_id,
@@ -516,12 +515,14 @@ impl VetraWindow {
                     can_go_back,
                     can_go_forward,
                 } => {
-                    if let Some(tab) = self.state.tab_mut(tab_id) {
+                    if let Some(tab) = self.state.tab_mut(tab_id)
+                        && !tab.is_internal()
+                    {
                         tab.is_loading = is_loading;
                         tab.can_go_back = can_go_back;
                         tab.can_go_forward = can_go_forward;
+                        needs_redraw = true;
                     }
-                    needs_redraw = true;
                 }
                 EngineEvent::HotkeyIntercepted { shortcut } => {
                     if self.handle_browser_shortcut(&shortcut, window, cx) {
@@ -582,8 +583,15 @@ impl VetraWindow {
             return;
         }
         if let Some(tab) = self.state.active_tab().cloned() {
-            let _ = self.engine.ensure_tab_loaded(tab.id, &tab.url);
-            let _ = self.engine.set_active_tab(tab.id);
+            if tab.is_internal() {
+                let _ = self.engine.set_active_tab(None);
+                let _ = self.engine.focus_host();
+            } else {
+                let _ = self.engine.ensure_tab_loaded(tab.id, &tab.url);
+                let _ = self.engine.set_active_tab(Some(tab.id));
+            }
+        } else {
+            let _ = self.engine.set_active_tab(None);
         }
     }
 
@@ -611,6 +619,20 @@ impl VetraWindow {
         self.activate_tab(id, cx);
     }
 
+    fn open_internal_tab(&mut self, page: InternalPage, cx: &mut Context<Self>) {
+        if let Some(existing_id) = self
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.internal_page() == Some(page))
+            .map(|t| t.id)
+        {
+            self.activate_tab(existing_id, cx);
+        } else {
+            self.open_new_tab(page.url().to_string(), cx);
+        }
+    }
+
     fn close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
         let _ = self.engine.discard_tab(id);
         let next = self.state.close_tab(id);
@@ -621,17 +643,35 @@ impl VetraWindow {
         }
     }
 
+    fn navigate_tab_normalized(&mut self, tab_id: TabId, url: String) {
+        if let Some(page) = InternalPage::parse(&url) {
+            if let Some(tab) = self.state.tab_mut(tab_id) {
+                tab.url = page.url().to_string();
+                tab.title = page.title().to_string();
+                tab.is_loading = false;
+                tab.can_go_back = false;
+                tab.can_go_forward = false;
+            }
+            let _ = self.engine.discard_tab(tab_id);
+            let _ = self.engine.set_active_tab(None);
+            let _ = self.engine.focus_host();
+        } else {
+            if let Some(tab) = self.state.tab_mut(tab_id) {
+                tab.url = url.clone();
+            }
+            let _ = self.engine.ensure_tab_loaded(tab_id, &url);
+            let _ = self.engine.set_active_tab(Some(tab_id));
+            let _ = self.engine.navigate(tab_id, &url);
+        }
+    }
+
     fn navigate_active(&mut self, raw_input: &str, cx: &mut Context<Self>) {
         let url = normalize_url(raw_input);
         self.address_input.set_text(url.clone());
         self.address_focused = false;
         self.address_dragging = false;
         if let Some(active_id) = self.state.active_tab {
-            if let Some(tab) = self.state.tab_mut(active_id) {
-                tab.url = url.clone();
-            }
-            let _ = self.engine.ensure_tab_loaded(active_id, &url);
-            let _ = self.engine.navigate(active_id, &url);
+            self.navigate_tab_normalized(active_id, url);
         }
         cx.notify();
     }
@@ -719,13 +759,9 @@ impl VetraWindow {
         let on_open_settings = Rc::new(move |app: &mut App| {
             let weak = weak_for_settings.clone();
             app.spawn(async move |cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(25))
-                    .await;
                 let _ = weak.update(cx, |this, cx| {
                     this.menu_window = None;
-                    this.open_settings_window(parent_bounds, cx);
-                    cx.notify();
+                    this.open_internal_tab(InternalPage::Settings, cx);
                 });
             })
             .detach();
@@ -735,13 +771,9 @@ impl VetraWindow {
         let on_open_about = Rc::new(move |app: &mut App| {
             let weak = weak_for_about.clone();
             app.spawn(async move |cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(25))
-                    .await;
                 let _ = weak.update(cx, |this, cx| {
                     this.menu_window = None;
-                    this.open_about_window(parent_bounds, cx);
-                    cx.notify();
+                    this.open_internal_tab(InternalPage::About, cx);
                 });
             })
             .detach();
@@ -786,129 +818,10 @@ impl VetraWindow {
         .detach();
     }
 
-    fn open_settings_window(&mut self, parent_bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
-        if let Some(existing) = self.settings_window {
-            let alive = existing
-                .update(cx, |_, win, _| {
-                    win.activate_window();
-                })
-                .is_ok();
-            if alive {
-                return;
-            }
-            self.settings_window = None;
-        }
-
-        let auto_hide_tabs = self.settings.auto_hide_tabs;
-        let settings_path = self.config.settings_path.display().to_string();
-        let weak_self = cx.entity().downgrade();
-        let on_toggle = Rc::new(move |enabled: bool, app: &mut App| {
-            let _ = weak_self.update(app, |this, cx| {
-                this.set_auto_hide_tabs(enabled, cx);
-            });
-        });
-
-        let palette = UiPalette::from_stylesheet(&self.stylesheet);
-        let win_bounds = centered_bounds(parent_bounds, 460.0, 260.0);
-        let open_task = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(win_bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Настройки • Vetra")),
-                    ..Default::default()
-                }),
-                focus: true,
-                show: true,
-                is_resizable: false,
-                is_minimizable: false,
-                app_id: Some("vetra-settings".to_string()),
-                ..Default::default()
-            },
-            move |win, cx| {
-                cx.new(|cx| {
-                    SettingsView::new(palette, auto_hide_tabs, settings_path, on_toggle, win, cx)
-                })
-            },
-        );
-
-        cx.spawn(async move |this, cx| match open_task.await {
-            Ok(handle) => {
-                let _ = this.update(cx, |view, _| {
-                    view.settings_window = Some(handle);
-                });
-            }
-            Err(err) => warn!(%err, "Failed to open settings window"),
-        })
-        .detach();
-    }
-
-    fn open_about_window(&mut self, parent_bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
-        if let Some(existing) = self.about_window {
-            let alive = existing
-                .update(cx, |_, win, _| {
-                    win.activate_window();
-                })
-                .is_ok();
-            if alive {
-                return;
-            }
-            self.about_window = None;
-        }
-
-        let app_name = APP_NAME.to_string();
-        let version = self.config.app_version.clone();
-        let engine_name = self.engine.backend_name().to_string();
-        let profile_dir = self
-            .config
-            .theme_path
-            .parent()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-
-        let palette = UiPalette::from_stylesheet(&self.stylesheet);
-        let win_bounds = centered_bounds(parent_bounds, 440.0, 260.0);
-        let open_task = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(win_bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("О программе • Vetra")),
-                    ..Default::default()
-                }),
-                focus: true,
-                show: true,
-                is_resizable: false,
-                is_minimizable: false,
-                app_id: Some("vetra-about".to_string()),
-                ..Default::default()
-            },
-            move |win, cx| {
-                cx.new(|cx| {
-                    AboutView::new(palette, app_name, version, engine_name, profile_dir, win, cx)
-                })
-            },
-        );
-
-        cx.spawn(async move |this, cx| match open_task.await {
-            Ok(handle) => {
-                let _ = this.update(cx, |view, _| {
-                    view.about_window = Some(handle);
-                });
-            }
-            Err(err) => warn!(%err, "Failed to open about window"),
-        })
-        .detach();
-    }
-
     fn sync_dialog_palettes(&self, cx: &mut Context<Self>) {
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
         if let Some(menu) = self.menu_window {
             let _ = menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
-        }
-        if let Some(settings) = self.settings_window {
-            let _ = settings.update(cx, |view, _win, cx| view.set_palette(palette, cx));
-        }
-        if let Some(about) = self.about_window {
-            let _ = about.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
     }
 
@@ -934,7 +847,13 @@ impl VetraWindow {
                 }
                 BrowserCommand::OpenTab { url } => {
                     let id = self.state.open_tab(normalize_url(&url), true);
-                    let _ = self.state.activate_tab(id);
+                    let discarded = self.state.activate_tab(id);
+                    for dead_id in discarded {
+                        let _ = self.engine.discard_tab(dead_id);
+                    }
+                    if let Some(tab) = self.state.active_tab() {
+                        self.address_input.set_text(tab.url.clone());
+                    }
                     self.sync_active_tab_with_engine();
                 }
                 BrowserCommand::CloseActiveTab => {
@@ -960,11 +879,7 @@ impl VetraWindow {
                     let normalized = normalize_url(&url);
                     self.address_input.set_text(normalized.clone());
                     if let Some(active_id) = self.state.active_tab {
-                        if let Some(tab) = self.state.tab_mut(active_id) {
-                            tab.url = normalized.clone();
-                        }
-                        let _ = self.engine.ensure_tab_loaded(active_id, &normalized);
-                        let _ = self.engine.navigate(active_id, &normalized);
+                        self.navigate_tab_normalized(active_id, normalized);
                     }
                 }
                 BrowserCommand::ActivateTab { index } => {
@@ -1307,8 +1222,10 @@ impl VetraWindow {
             "nav-back",
             "←",
             Box::new(|this, _| {
-                if let Some(id) = this.state.active_tab {
-                    let _ = this.engine.go_back(id);
+                if let Some(tab) = this.state.active_tab()
+                    && !tab.is_internal()
+                {
+                    let _ = this.engine.go_back(tab.id);
                 }
             }),
         );
@@ -1316,8 +1233,10 @@ impl VetraWindow {
             "nav-forward",
             "→",
             Box::new(|this, _| {
-                if let Some(id) = this.state.active_tab {
-                    let _ = this.engine.go_forward(id);
+                if let Some(tab) = this.state.active_tab()
+                    && !tab.is_internal()
+                {
+                    let _ = this.engine.go_forward(tab.id);
                 }
             }),
         );
@@ -1325,8 +1244,10 @@ impl VetraWindow {
             "nav-reload",
             "↻",
             Box::new(|this, _| {
-                if let Some(id) = this.state.active_tab {
-                    let _ = this.engine.reload(id);
+                if let Some(tab) = this.state.active_tab()
+                    && !tab.is_internal()
+                {
+                    let _ = this.engine.reload(tab.id);
                 }
             }),
         );
@@ -1488,11 +1409,12 @@ impl VetraWindow {
             .child(menu_btn)
     }
 
-    fn render_viewport_slot(&self) -> impl IntoElement {
+    fn render_viewport_slot(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let engine_rc = self.engine.clone();
         let host_attached = self.host_attached.clone();
         let last_viewport = self.last_viewport.clone();
         let active_tab = self.state.active_tab().cloned();
+        let active_internal = active_tab.as_ref().and_then(|t| t.internal_page());
         let backend_name = self.engine.backend_name();
 
         let slot_canvas = canvas(
@@ -1515,14 +1437,19 @@ impl VetraWindow {
                                     *attached = true;
                                     *last_viewport.borrow_mut() = rect;
                                     if let Some(ref tab) = active_tab {
-                                        info!(tab_id = ?tab.id, url = %tab.url, "Ensuring initial tab loaded");
-                                        if let Err(err) =
-                                            engine_rc.ensure_tab_loaded(tab.id, &tab.url)
-                                        {
-                                            warn!(%err, "ensure_tab_loaded failed");
-                                        }
-                                        if let Err(err) = engine_rc.set_active_tab(tab.id) {
-                                            warn!(%err, "set_active_tab failed");
+                                        if tab.is_internal() {
+                                            let _ = engine_rc.set_active_tab(None);
+                                        } else {
+                                            info!(tab_id = ?tab.id, url = %tab.url, "Ensuring initial tab loaded");
+                                            if let Err(err) =
+                                                engine_rc.ensure_tab_loaded(tab.id, &tab.url)
+                                            {
+                                                warn!(%err, "ensure_tab_loaded failed");
+                                            }
+                                            if let Err(err) = engine_rc.set_active_tab(Some(tab.id))
+                                            {
+                                                warn!(%err, "set_active_tab failed");
+                                            }
                                         }
                                     }
                                 }
@@ -1540,21 +1467,62 @@ impl VetraWindow {
         )
         .size_full();
 
-        let fallback_label = if backend_name == "stub" {
+        let mut container = div().relative().flex_1().size_full().child(slot_canvas);
+
+        if let Some(page) = active_internal {
+            let palette = UiPalette::from_stylesheet(&self.stylesheet);
+            let page_overlay = div()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.address_focused {
+                            this.address_focused = false;
+                            this.address_dragging = false;
+                            cx.notify();
+                        }
+                    }),
+                );
+
+            container = match page {
+                InternalPage::Settings => {
+                    let settings_path = self.config.settings_path.display().to_string();
+                    let auto_hide_tabs = self.settings.auto_hide_tabs;
+                    container.child(page_overlay.child(render_settings_page(
+                        palette,
+                        auto_hide_tabs,
+                        settings_path,
+                        cx.listener(|this, _, _, cx| {
+                            this.set_auto_hide_tabs(!this.settings.auto_hide_tabs, cx);
+                        }),
+                    )))
+                }
+                InternalPage::About => {
+                    let profile_dir = self
+                        .config
+                        .theme_path
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    container.child(page_overlay.child(render_about_page(
+                        palette,
+                        APP_NAME.to_string(),
+                        self.config.app_version.clone(),
+                        backend_name.to_string(),
+                        profile_dir,
+                    )))
+                }
+            };
+        } else if backend_name == "stub" {
             let url = self
                 .state
                 .active_tab()
                 .map(|t| t.url.clone())
                 .unwrap_or_default();
-            Some(format!(
+            let msg = format!(
                 "StubEngine viewport — {url}\n(Launch with CEF binaries to render live Chromium)"
-            ))
-        } else {
-            None
-        };
-
-        let mut container = div().relative().flex_1().size_full().child(slot_canvas);
-        if let Some(msg) = fallback_label {
+            );
             container = container.child(
                 div()
                     .absolute()
@@ -1565,6 +1533,7 @@ impl VetraWindow {
                     .child(SharedString::from(msg)),
             );
         }
+
         container
     }
 }
@@ -1640,7 +1609,7 @@ impl Render for VetraWindow {
                 }),
             )
             .child(chrome)
-            .child(self.render_viewport_slot())
+            .child(self.render_viewport_slot(cx))
     }
 }
 

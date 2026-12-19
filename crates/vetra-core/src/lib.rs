@@ -5,7 +5,8 @@ pub mod style;
 pub mod text_input;
 
 pub use model::{
-    BrowserState, DiscardPolicy, PanelId, SplitDirection, Tab, TabGroup, TabId, TabLifecycle,
+    BrowserState, DiscardPolicy, InternalPage, PanelId, SplitDirection, Tab, TabGroup, TabId,
+    TabLifecycle,
 };
 pub use script::{
     BrowserCommand, BrowserEvent, ScriptEngine, ScriptError, format_shortcut,

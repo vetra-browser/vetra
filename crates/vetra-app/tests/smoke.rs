@@ -855,3 +855,154 @@ vetra.log("smoke-autohide-expanded");
         "unexpected RefCell/panic/FATAL during auto-hide smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn opens_settings_and_about_as_tabs_and_hides_cef_child_hwnd() {
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let work_dir = std::env::temp_dir().join(format!("vetra-smoke-internal-tabs-{nonce}"));
+    let profile_dir = work_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+
+    let stdout_path = work_dir.join("stdout.log");
+    let stderr_path = work_dir.join("stderr.log");
+    let stdout_file = File::create(&stdout_path).expect("create stdout.log");
+    let stderr_file = File::create(&stderr_path).expect("create stderr.log");
+
+    let mut child = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "cef")
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn vetra binary");
+    let pid = child.id();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let mut gpui_hwnd = std::ptr::null_mut();
+    let mut cef_visible_initial = false;
+    while Instant::now() < ready_deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "vetra exited prematurely before CEF child HWND appeared"
+        );
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("GPUI window opened") {
+            let parent = find_live_gpui_window_hwnd(pid);
+            if !find_cef_widget_child_hwnd(parent).is_null() {
+                gpui_hwnd = parent;
+                cef_visible_initial = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(cef_visible_initial, "expected initial visible CEF child HWND");
+
+    // 1. Open vetra://settings tab -> CEF child HWND must be hidden and title becomes "Настройки • Vetra".
+    std::fs::write(
+        profile_dir.join("init.js"),
+        r#"
+vetra.tabs.open("vetra://settings");
+vetra.log("smoke-internal-settings");
+"#,
+    )
+    .expect("write settings tab init.js");
+
+    let mut settings_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("smoke-internal-settings")
+            && find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+            && read_window_title(gpui_hwnd) == "Настройки • Vetra"
+        {
+            settings_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    // 2. Open vetra://about tab -> CEF child HWND stays hidden and title becomes "О программе • Vetra".
+    std::fs::write(
+        profile_dir.join("init.js"),
+        r#"
+vetra.tabs.open("vetra://about");
+vetra.log("smoke-internal-about");
+"#,
+    )
+    .expect("write about tab init.js");
+
+    let mut about_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("smoke-internal-about")
+            && find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+            && read_window_title(gpui_hwnd) == "О программе • Vetra"
+        {
+            about_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    // 3. Switch back to tab 0 (web tab) -> CEF child HWND must become visible again.
+    std::fs::write(
+        profile_dir.join("init.js"),
+        r#"
+vetra.tabs.activate(0);
+vetra.log("smoke-internal-back-to-web");
+"#,
+    )
+    .expect("write back-to-web init.js");
+
+    let mut back_to_web_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("smoke-internal-back-to-web")
+            && !find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+        {
+            back_to_web_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    assert!(
+        settings_ok,
+        "expected vetra://settings tab to hide CEF HWND and set title to 'Настройки • Vetra'\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        about_ok,
+        "expected vetra://about tab to keep CEF HWND hidden and set title to 'О программе • Vetra'\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        back_to_web_ok,
+        "expected switching back to web tab 0 to show CEF child HWND again\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("RefCell")
+            && !stderr.contains("RefCell")
+            && !stderr.contains("panicked")
+            && !stderr.contains("FATAL"),
+        "unexpected RefCell/panic/FATAL during internal tabs smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+}

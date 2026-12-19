@@ -9,6 +9,39 @@ pub struct TabId(pub u64);
 pub struct GroupId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum InternalPage {
+    Settings,
+    About,
+}
+
+impl InternalPage {
+    pub fn parse(url: &str) -> Option<Self> {
+        let trimmed = url.trim().trim_end_matches('/');
+        if trimmed.eq_ignore_ascii_case("vetra://settings") {
+            Some(Self::Settings)
+        } else if trimmed.eq_ignore_ascii_case("vetra://about") {
+            Some(Self::About)
+        } else {
+            None
+        }
+    }
+
+    pub const fn url(self) -> &'static str {
+        match self {
+            Self::Settings => "vetra://settings",
+            Self::About => "vetra://about",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Settings => "Настройки",
+            Self::About => "О программе",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TabLifecycle {
     /// Currently visible and active in the viewport.
     Active,
@@ -38,11 +71,16 @@ pub struct Tab {
 
 impl Tab {
     pub fn new(id: TabId, url: impl Into<String>) -> Self {
-        let url = url.into();
-        let title = if url.is_empty() {
-            "New Tab".to_string()
+        let raw_url = url.into();
+        let (url, title) = if let Some(page) = InternalPage::parse(&raw_url) {
+            (page.url().to_string(), page.title().to_string())
         } else {
-            url.clone()
+            let title = if raw_url.is_empty() {
+                "New Tab".to_string()
+            } else {
+                raw_url.clone()
+            };
+            (raw_url, title)
         };
         Self {
             id,
@@ -57,6 +95,14 @@ impl Tab {
             is_loading: false,
             last_active_at: Instant::now(),
         }
+    }
+
+    pub fn internal_page(&self) -> Option<InternalPage> {
+        InternalPage::parse(&self.url)
+    }
+
+    pub fn is_internal(&self) -> bool {
+        self.internal_page().is_some()
     }
 }
 
@@ -134,6 +180,8 @@ impl BrowserState {
         if activate {
             tab.lifecycle = TabLifecycle::Active;
             tab.last_active_at = Instant::now();
+        } else if tab.is_internal() {
+            tab.lifecycle = TabLifecycle::Loaded;
         } else {
             tab.lifecycle = TabLifecycle::Discarded;
         }
@@ -213,10 +261,11 @@ impl BrowserState {
             .tabs
             .iter()
             .filter(|t| {
-                matches!(
-                    t.lifecycle,
-                    TabLifecycle::Active | TabLifecycle::Loaded | TabLifecycle::Frozen
-                )
+                !t.is_internal()
+                    && matches!(
+                        t.lifecycle,
+                        TabLifecycle::Active | TabLifecycle::Loaded | TabLifecycle::Frozen
+                    )
             })
             .map(|t| (t.id, t.last_active_at))
             .collect();
@@ -255,7 +304,7 @@ impl BrowserState {
         let protect_pinned = self.discard_policy.protect_pinned;
         let mut discarded = Vec::new();
         for tab in &mut self.tabs {
-            if Some(tab.id) == active {
+            if Some(tab.id) == active || tab.is_internal() {
                 continue;
             }
             if protect_pinned && tab.pinned {
@@ -278,7 +327,10 @@ impl BrowserState {
         let mut discarded = Vec::new();
 
         for tab in &mut self.tabs {
-            if Some(tab.id) == active || tab.lifecycle == TabLifecycle::Discarded {
+            if Some(tab.id) == active
+                || tab.is_internal()
+                || tab.lifecycle == TabLifecycle::Discarded
+            {
                 continue;
             }
             if protect_pinned && tab.pinned {
@@ -308,7 +360,7 @@ impl BrowserState {
     pub fn live_tab_count(&self) -> usize {
         self.tabs
             .iter()
-            .filter(|t| t.lifecycle != TabLifecycle::Discarded)
+            .filter(|t| !t.is_internal() && t.lifecycle != TabLifecycle::Discarded)
             .count()
     }
 }
@@ -317,6 +369,9 @@ pub fn normalize_url(input: &str) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return "about:blank".to_string();
+    }
+    if let Some(page) = InternalPage::parse(trimmed) {
+        return page.url().to_string();
     }
     if trimmed.contains("://") || trimmed.starts_with("about:") || trimmed.starts_with("data:") {
         return trimmed.to_string();
@@ -383,5 +438,43 @@ mod tests {
             normalize_url("rust gpui browser"),
             "https://duckduckgo.com/?q=rust+gpui+browser"
         );
+        assert_eq!(normalize_url("VETRA://Settings/"), "vetra://settings");
+        assert_eq!(normalize_url("vetra://about"), "vetra://about");
+    }
+
+    #[test]
+    fn internal_tabs_get_localized_titles_and_are_never_discarded() {
+        let mut state = BrowserState::new(DiscardPolicy {
+            max_live_tabs: 2,
+            idle_discard_after: Duration::from_secs(0),
+            protect_pinned: true,
+        });
+
+        let web1 = state.open_tab("https://a.test", true);
+        let settings = state.open_tab(InternalPage::Settings.url(), true);
+        let about = state.open_tab(InternalPage::About.url(), true);
+        let web2 = state.open_tab("https://b.test", true);
+
+        assert_eq!(state.tab_mut(settings).unwrap().title, "Настройки");
+        assert_eq!(state.tab_mut(about).unwrap().title, "О программе");
+        assert_eq!(state.live_tab_count(), 2);
+        assert_eq!(state.tab_mut(web1).unwrap().lifecycle, TabLifecycle::Loaded);
+        assert_eq!(state.tab_mut(web2).unwrap().lifecycle, TabLifecycle::Active);
+        assert_eq!(
+            state.tab_mut(settings).unwrap().lifecycle,
+            TabLifecycle::Loaded
+        );
+        assert_eq!(state.tab_mut(about).unwrap().lifecycle, TabLifecycle::Loaded);
+
+        let discarded = state.discard_all_inactive();
+        assert_eq!(discarded, vec![web1]);
+        assert_eq!(
+            state.tab_mut(settings).unwrap().lifecycle,
+            TabLifecycle::Loaded
+        );
+        assert_eq!(state.tab_mut(about).unwrap().lifecycle, TabLifecycle::Loaded);
+
+        let swept = state.sweep_idle_tabs(Instant::now() + Duration::from_secs(60));
+        assert!(swept.is_empty());
     }
 }

@@ -63,7 +63,8 @@ pub trait WebEngine {
     fn ensure_tab_loaded(&self, tab_id: TabId, initial_url: &str) -> Result<(), EngineError>;
 
     /// Shows `tab_id` in the host viewport and hides other live tabs.
-    fn set_active_tab(&self, tab_id: TabId) -> Result<(), EngineError>;
+    /// Passing `None` hides all web views (e.g. when a native internal tab is active).
+    fn set_active_tab(&self, tab_id: Option<TabId>) -> Result<(), EngineError>;
 
     /// Updates the viewport rectangle of the active web view inside the host window.
     fn set_viewport(&self, rect: ViewportRect) -> Result<(), EngineError>;
@@ -137,8 +138,8 @@ impl WebEngine for StubEngine {
         Ok(())
     }
 
-    fn set_active_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
-        self.state.borrow_mut().active = Some(tab_id);
+    fn set_active_tab(&self, tab_id: Option<TabId>) -> Result<(), EngineError> {
+        self.state.borrow_mut().active = tab_id;
         Ok(())
     }
 
@@ -210,7 +211,7 @@ mod tests {
         fn ensure_tab_loaded(&self, _: TabId, _: &str) -> Result<(), EngineError> {
             Ok(())
         }
-        fn set_active_tab(&self, _: TabId) -> Result<(), EngineError> {
+        fn set_active_tab(&self, _: Option<TabId>) -> Result<(), EngineError> {
             Ok(())
         }
         fn set_viewport(&self, rect: ViewportRect) -> Result<(), EngineError> {
