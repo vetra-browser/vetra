@@ -108,6 +108,12 @@ pub struct TransitionSpec {
     pub easing: String,
 }
 
+impl TransitionSpec {
+    pub fn is_none(&self) -> bool {
+        self.property.eq_ignore_ascii_case("none")
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StyleDeclaration {
     pub display: Option<DisplayMode>,
@@ -213,6 +219,39 @@ impl StyleDeclaration {
         if !other.transitions.is_empty() {
             self.transitions = other.transitions.clone();
         }
+    }
+
+    pub fn effective_transition_for(&self, property: &str) -> Option<&TransitionSpec> {
+        if let Some(none_spec) = self.transitions.iter().rev().find(|t| t.is_none()) {
+            return Some(none_spec);
+        }
+        let target = canonical_transition_property(property);
+        if let Some(exact) = self
+            .transitions
+            .iter()
+            .rev()
+            .find(|t| canonical_transition_property(&t.property) == target)
+        {
+            return Some(exact);
+        }
+        self.transitions
+            .iter()
+            .rev()
+            .find(|t| t.property.eq_ignore_ascii_case("all"))
+    }
+}
+
+fn canonical_transition_property(prop: &str) -> &str {
+    if prop.eq_ignore_ascii_case("background-color") || prop.eq_ignore_ascii_case("background") {
+        "background"
+    } else if prop.eq_ignore_ascii_case("border-color") || prop.eq_ignore_ascii_case("border") {
+        "border-color"
+    } else if prop.eq_ignore_ascii_case("color") {
+        "color"
+    } else if prop.eq_ignore_ascii_case("opacity") {
+        "opacity"
+    } else {
+        prop
     }
 }
 
@@ -686,14 +725,73 @@ fn parse_border(s: &str) -> Option<BorderSide> {
     })
 }
 
+fn split_top_level(s: &str, sep: Option<char>) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                depth = depth.saturating_add(1);
+            }
+            ')' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                depth = depth.saturating_sub(1);
+            }
+            c if depth == 0
+                && match sep {
+                    Some(d) => c == d,
+                    None => c.is_whitespace(),
+                } =>
+            {
+                if let Some(st) = start.take() {
+                    let slice = s[st..idx].trim();
+                    if !slice.is_empty() {
+                        out.push(slice);
+                    }
+                } else if sep.is_some() {
+                    // Empty comma segment; skip.
+                }
+            }
+            c => {
+                if start.is_none() && (sep.is_some() || !c.is_whitespace()) {
+                    start = Some(idx);
+                }
+            }
+        }
+    }
+
+    if let Some(st) = start {
+        let slice = s[st..].trim();
+        if !slice.is_empty() {
+            out.push(slice);
+        }
+    }
+    out
+}
+
 fn parse_transitions(s: &str) -> Vec<TransitionSpec> {
     let mut out = Vec::new();
-    for item in s.split(',') {
-        let parts: Vec<&str> = item.split_whitespace().collect();
+    for item in split_top_level(s, Some(',')) {
+        let parts = split_top_level(item, None);
         if parts.is_empty() {
             continue;
         }
         let property = parts[0].to_string();
+        if property.eq_ignore_ascii_case("none") {
+            out.push(TransitionSpec {
+                property: "none".to_string(),
+                duration_ms: 0,
+                easing: "linear".to_string(),
+            });
+            continue;
+        }
         let duration_ms = parts
             .get(1)
             .and_then(|d| parse_duration_ms(d))
@@ -850,6 +948,47 @@ mod tests {
         assert_eq!(
             hover_tab.background,
             Some(Background::Solid(Color::rgb(0x2a, 0x30, 0x40)))
+        );
+    }
+
+    #[test]
+    fn parses_cubic_bezier_with_spaces_none_and_resolves_effective_transition() {
+        let css = r#"
+            .tab {
+                transition: all 160ms cubic-bezier(0.2, 0, 0, 1), border-color 110ms ease-out;
+            }
+            .instant {
+                transition: none;
+            }
+        "#;
+        let sheet = parse_stylesheet(css).expect("stylesheet must parse");
+        let tab = sheet.resolve(None, &["tab"]);
+        assert_eq!(tab.transitions.len(), 2);
+        assert_eq!(tab.transitions[0].property, "all");
+        assert_eq!(tab.transitions[0].duration_ms, 160);
+        assert_eq!(tab.transitions[0].easing, "cubic-bezier(0.2, 0, 0, 1)");
+        assert_eq!(tab.transitions[1].property, "border-color");
+        assert_eq!(tab.transitions[1].duration_ms, 110);
+        assert_eq!(tab.transitions[1].easing, "ease-out");
+
+        let border_tr = tab
+            .effective_transition_for("border-color")
+            .expect("border-color transition");
+        assert_eq!(border_tr.duration_ms, 110);
+        let bg_tr = tab
+            .effective_transition_for("background")
+            .expect("fallback to `all` transition");
+        assert_eq!(bg_tr.duration_ms, 160);
+
+        let instant = sheet.resolve(None, &["instant"]);
+        assert_eq!(instant.transitions.len(), 1);
+        assert!(instant.transitions[0].is_none());
+        assert_eq!(instant.transitions[0].duration_ms, 0);
+        assert!(
+            instant
+                .effective_transition_for("background")
+                .expect("none spec returned so caller knows transition is disabled")
+                .is_none()
         );
     }
 }
