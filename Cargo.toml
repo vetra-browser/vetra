@@ -1,12 +1,16 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/download-cef",
     "crates/vetra-core",
     "crates/vetra-engine",
     "crates/vetra-engine-cef",
     "crates/vetra-ui",
     "crates/vetra-app",
 ]
+
+[patch.crates-io]
+download-cef = { path = "crates/download-cef" }
 
 [workspace.package]
 version = "0.1.0"

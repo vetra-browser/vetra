@@ -17,6 +17,7 @@
 - `crates/vetra-engine-cef` — Blink backend on `cef` (native child `HWND` on Windows, real process/browser teardown on `discard_tab`, multi-process subprocess hook).
 - `crates/vetra-ui` — native GPU UI on **GPUI** (`gpui` + `gpui_platform`), unified M3 + physical spring motion system (`motion`), CSS-to-GPUI bridge (`style_bridge`), reusable GPUI widget kit (`widgets`) for menus/dialogs/`vetra://` pages, and live `notify` hot-reload for `theme.css` and `init.js`.
 - `crates/vetra-app` — desktop binary wiring subprocess entry, user profile bootstrap (`profile/theme.css`, `profile/init.js`), `WebEngine`, and `vetra-ui`.
+- `crates/download-cef` — workspace `[patch.crates-io]` replacement for `download-cef 3.0.1`: resolves minimal CEF binaries built with `proprietary_codecs=true` (`ffmpeg_branding="Chrome"` for H.264/AAC/HEVC playback on Twitch/MSE), enforces git-pinned SHA-256 digests across all 6 platforms (`PINNED_CEF_RELEASES`), and caches verified `.tar.bz2` archives in `%LOCALAPPDATA%\Vetra\cef-cache`.
 
 ## Dependency & Toolchain Policy
 
@@ -24,6 +25,20 @@
 - **Prefer stable releases**: use the latest stable versions by default.
 - **Pre-releases / betas**: allowed when justified, **only after asking and confirming with the user**.
 - Keep crate versions aligned across the workspace via `[workspace.dependencies]` in the root `Cargo.toml`.
+
+### CEF Upgrade & Checksum Pinning Procedure
+
+Official `cef-builds.spotifycdn.com` archives compile Chromium with `proprietary_codecs=false` (stripping H.264/AAC/HEVC and breaking Twitch with `Error #4000`). Vetra overrides `download-cef` via `[patch.crates-io]` (`crates/download-cef`) to pull audited minimal CEF distributions built with `proprietary_codecs=true` and `ffmpeg_branding="Chrome"`, verified offline against git-pinned SHA-256 checksums (`PINNED_CEF_RELEASES` in `crates/download-cef/src/lib.rs`).
+
+`crates/download-cef` **fails closed** with `Error::UnpinnedCefVersion` whenever `cef` / `cef-dll-sys` moves to a CEF version not listed in `PINNED_CEF_RELEASES`, making it impossible to upgrade CEF and forget to audit and pin the new binaries.
+
+**Mandatory checklist when checking for or applying a CEF update:**
+1. **Check upstream releases**: compare `[workspace.dependencies] cef` in `Cargo.toml` against the latest `cef` / `cef-dll-sys` crate on crates.io (the `+158.x.y` build metadata suffix is the required `short_version`).
+2. **Audit the upstream CI build before pinning**:
+   - Verify the matching release tag in `DEFAULT_CEF_GITHUB_REPO` was built and published automatically by GitHub Actions on standard isolated GitHub-hosted runners.
+   - Inspect the build workflow/logs and `<platform>_minimal.args.gn` to confirm clean upstream `chromiumembedded/cef` sources with `is_official_build=true`, `proprietary_codecs=true`, and `ffmpeg_branding="Chrome"`.
+3. **Pin all 6 SHA-256 digests**: update `PINNED_CEF_RELEASES` in `crates/download-cef/src/lib.rs` with `short_version`, `full_version`, `audited_ci_run`, and the 6 `.tar.bz2` SHA-256 hashes (`windows64`, `windowsarm64`, `linux64`, `linuxarm64`, `macosarm64`, `macosx64`).
+4. **Verify end-to-end**: run `cargo test -p download-cef` and `cargo test --workspace` (including `supports_proprietary_media_codecs_for_twitch_playback_in_cef` in `crates/vetra-app/tests/smoke.rs`).
 
 ## Local Dev Notes (Windows)
 

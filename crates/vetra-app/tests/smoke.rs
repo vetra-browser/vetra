@@ -2476,3 +2476,199 @@ vetra.log("smoke-disabled-restore-checked");
         );
     }
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn supports_proprietary_media_codecs_for_twitch_playback_in_cef() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    const CODEC_PROBE_HTML: &[u8] = br#"<!doctype html>
+<html><head><title>Codec Probe</title></head><body>
+<video id="v" muted playsinline></video>
+<script>
+(async () => {
+  const result = {
+    mse_h264_main_aac: MediaSource.isTypeSupported('video/mp4; codecs="avc1.4D401F, mp4a.40.2"'),
+    mse_h264_high_aac: MediaSource.isTypeSupported('video/mp4; codecs="avc1.64002A, mp4a.40.2"'),
+    mse_av1_aac: MediaSource.isTypeSupported('video/mp4; codecs="av01.0.08M.08, mp4a.40.2"'),
+    mse_aac: MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"'),
+    mse_hevc_aac: MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L123.B0, mp4a.40.2"'),
+    video_h264_aac: document.getElementById('v').canPlayType('video/mp4; codecs="avc1.42E01E, mp4a.40.2"') || 'none',
+    source_buffer_ok: false,
+  };
+  try {
+    const ms = new MediaSource();
+    const video = document.getElementById('v');
+    const opened = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('sourceopen timeout')), 2000);
+      ms.addEventListener('sourceopen', () => {
+        clearTimeout(timer);
+        resolve();
+      }, { once: true });
+    });
+    video.src = URL.createObjectURL(ms);
+    await opened;
+    ms.addSourceBuffer('video/mp4; codecs="avc1.4D401F, mp4a.40.2"');
+    result.source_buffer_ok = true;
+  } catch (_err) {
+    result.source_buffer_ok = false;
+  }
+  await fetch('/report?' + new URLSearchParams(result).toString());
+})();
+</script>
+</body></html>"#;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local codec probe server");
+    listener
+        .set_nonblocking(true)
+        .expect("set listener nonblocking");
+    let port = listener.local_addr().expect("local_addr").port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_server = stop.clone();
+    let captured_query: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let captured_for_server = captured_query.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        while !stop_for_server.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    let (status, content_type, body): (&str, &str, &[u8]) = if let Some(query) =
+                        target.strip_prefix("/report?")
+                    {
+                        *captured_for_server.lock().expect("query lock") = Some(query.to_string());
+                        ("200 OK", "text/plain", b"ok")
+                    } else if target == "/codecs" {
+                        ("200 OK", "text/html; charset=utf-8", CODEC_PROBE_HTML)
+                    } else {
+                        ("404 Not Found", "text/plain", b"not found")
+                    };
+
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let work_dir = unique_work_dir("codecs");
+    let profile_dir = work_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+
+    let stdout_path = work_dir.join("stdout.log");
+    let stderr_path = work_dir.join("stderr.log");
+    let stdout_file = File::create(&stdout_path).expect("create stdout.log");
+    let stderr_file = File::create(&stderr_path).expect("create stderr.log");
+
+    let mut child = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn vetra binary");
+    let pid = child.id();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < ready_deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "vetra exited prematurely before GPUI window opened"
+        );
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("GPUI window opened") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    std::thread::sleep(Duration::from_millis(400));
+
+    let probe_url = format!("http://127.0.0.1:{port}/codecs");
+    std::fs::write(
+        profile_dir.join("init.js"),
+        format!("vetra.tabs.navigate(\"{probe_url}\");\n"),
+    )
+    .expect("write codec probe init.js");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if child.try_wait().expect("poll child").is_some() {
+            break;
+        }
+        if captured_query.lock().expect("query lock").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
+
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    let report = captured_query
+        .lock()
+        .expect("query lock")
+        .clone()
+        .unwrap_or_else(|| {
+            panic!(
+                "timed out waiting for CEF codec report from {probe_url}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+            )
+        });
+
+    for expected in [
+        "mse_h264_main_aac=true",
+        "mse_h264_high_aac=true",
+        "mse_av1_aac=true",
+        "mse_aac=true",
+        "video_h264_aac=probably",
+        "source_buffer_ok=true",
+    ] {
+        assert!(
+            report.split('&').any(|kv| kv == expected),
+            "expected CEF proprietary codec capability `{expected}` for Twitch playback, got `{report}`\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        );
+    }
+
+    assert!(
+        !stdout.contains("RefCell")
+            && !stderr.contains("RefCell")
+            && !stderr.contains("panicked")
+            && !stderr.contains("FATAL"),
+        "unexpected RefCell/panic/FATAL during CEF codec smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+}

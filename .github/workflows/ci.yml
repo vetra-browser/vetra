@@ -26,10 +26,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Clippy (core & engine)
-        run: cargo clippy -p vetra-core -p vetra-engine --all-targets -- -D warnings
-      - name: Test (core & engine)
-        run: cargo test -p vetra-core -p vetra-engine
+      - name: Clippy (core, engine & download-cef)
+        run: cargo clippy -p vetra-core -p vetra-engine -p download-cef --all-targets -- -D warnings
+      - name: Test (core, engine & download-cef)
+        run: cargo test -p vetra-core -p vetra-engine -p download-cef
 
   windows-build:
     name: Build & Lint (Windows)
@@ -41,8 +41,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (workspace, stub backend)
-        run: cargo clippy -p vetra-core -p vetra-engine -p vetra-ui -p vetra-app --no-default-features --all-targets -- -D warnings
-      - name: Test (core & engine)
-        run: cargo test -p vetra-core -p vetra-engine
+        run: cargo clippy -p vetra-core -p vetra-engine -p download-cef -p vetra-ui -p vetra-app --no-default-features --all-targets -- -D warnings
+      - name: Test (core, engine & download-cef)
+        run: cargo test -p vetra-core -p vetra-engine -p download-cef
       - name: Build desktop shell (stub backend)
         run: cargo build -p vetra-app --no-default-features
