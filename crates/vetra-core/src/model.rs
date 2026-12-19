@@ -1,3 +1,4 @@
+use crate::i18n::Language;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -34,9 +35,13 @@ impl InternalPage {
     }
 
     pub const fn title(self) -> &'static str {
+        self.title_in(Language::English)
+    }
+
+    pub const fn title_in(self, language: Language) -> &'static str {
         match self {
-            Self::Settings => "Настройки",
-            Self::About => "О программе",
+            Self::Settings => language.strings().settings_title,
+            Self::About => language.strings().menu_about,
         }
     }
 }
@@ -71,12 +76,16 @@ pub struct Tab {
 
 impl Tab {
     pub fn new(id: TabId, url: impl Into<String>) -> Self {
+        Self::new_localized(id, url, Language::default())
+    }
+
+    pub fn new_localized(id: TabId, url: impl Into<String>, language: Language) -> Self {
         let raw_url = url.into();
         let (url, title) = if let Some(page) = InternalPage::parse(&raw_url) {
-            (page.url().to_string(), page.title().to_string())
+            (page.url().to_string(), page.title_in(language).to_string())
         } else {
             let title = if raw_url.is_empty() {
-                "New Tab".to_string()
+                language.strings().new_tab.to_string()
             } else {
                 raw_url.clone()
             };
@@ -152,6 +161,7 @@ pub struct BrowserState {
     pub active_tab: Option<TabId>,
     pub discard_policy: DiscardPolicy,
     pub hidden_panels: HashSet<String>,
+    pub language: Language,
 }
 
 impl Default for BrowserState {
@@ -170,13 +180,14 @@ impl BrowserState {
             active_tab: None,
             discard_policy,
             hidden_panels: HashSet::new(),
+            language: Language::default(),
         }
     }
 
     pub fn open_tab(&mut self, url: impl Into<String>, activate: bool) -> TabId {
         let id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
-        let mut tab = Tab::new(id, url);
+        let mut tab = Tab::new_localized(id, url, self.language);
         if activate {
             tab.lifecycle = TabLifecycle::Active;
             tab.last_active_at = Instant::now();
@@ -357,6 +368,19 @@ impl BrowserState {
         !self.hidden_panels.contains(panel)
     }
 
+    pub fn set_language(&mut self, language: Language) {
+        self.language = language;
+        for tab in &mut self.tabs {
+            if let Some(page) = tab.internal_page() {
+                tab.title = page.title_in(language).to_string();
+            } else if tab.url.is_empty()
+                && Language::ALL.iter().any(|l| tab.title == l.strings().new_tab)
+            {
+                tab.title = language.strings().new_tab.to_string();
+            }
+        }
+    }
+
     pub fn live_tab_count(&self) -> usize {
         self.tabs
             .iter()
@@ -443,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn internal_tabs_get_localized_titles_and_are_never_discarded() {
+    fn internal_tabs_default_to_english_titles_and_are_never_discarded() {
         let mut state = BrowserState::new(DiscardPolicy {
             max_live_tabs: 2,
             idle_discard_after: Duration::from_secs(0),
@@ -455,8 +479,8 @@ mod tests {
         let about = state.open_tab(InternalPage::About.url(), true);
         let web2 = state.open_tab("https://b.test", true);
 
-        assert_eq!(state.tab_mut(settings).unwrap().title, "Настройки");
-        assert_eq!(state.tab_mut(about).unwrap().title, "О программе");
+        assert_eq!(state.tab_mut(settings).unwrap().title, "Settings");
+        assert_eq!(state.tab_mut(about).unwrap().title, "About");
         assert_eq!(state.live_tab_count(), 2);
         assert_eq!(state.tab_mut(web1).unwrap().lifecycle, TabLifecycle::Loaded);
         assert_eq!(state.tab_mut(web2).unwrap().lifecycle, TabLifecycle::Active);
@@ -476,5 +500,35 @@ mod tests {
 
         let swept = state.sweep_idle_tabs(Instant::now() + Duration::from_secs(60));
         assert!(swept.is_empty());
+    }
+
+    #[test]
+    fn set_language_retitles_open_internal_and_blank_tabs_without_touching_web_tabs() {
+        let mut state = BrowserState::default();
+        let blank = state.open_tab("", true);
+        let settings = state.open_tab(InternalPage::Settings.url(), true);
+        let about = state.open_tab(InternalPage::About.url(), true);
+        let web = state.open_tab("https://example.com", true);
+        state.tab_mut(web).unwrap().title = "Example Domain".to_string();
+
+        assert_eq!(state.tab_mut(blank).unwrap().title, "New Tab");
+        assert_eq!(state.tab_mut(settings).unwrap().title, "Settings");
+        assert_eq!(state.tab_mut(about).unwrap().title, "About");
+
+        state.set_language(Language::Russian);
+        assert_eq!(state.tab_mut(blank).unwrap().title, "Новая вкладка");
+        assert_eq!(state.tab_mut(settings).unwrap().title, "Настройки");
+        assert_eq!(state.tab_mut(about).unwrap().title, "О программе");
+        assert_eq!(state.tab_mut(web).unwrap().title, "Example Domain");
+
+        let blank_ru = state.open_tab("", true);
+        assert_eq!(state.tab_mut(blank_ru).unwrap().title, "Новая вкладка");
+
+        state.set_language(Language::English);
+        assert_eq!(state.tab_mut(blank).unwrap().title, "New Tab");
+        assert_eq!(state.tab_mut(blank_ru).unwrap().title, "New Tab");
+        assert_eq!(state.tab_mut(settings).unwrap().title, "Settings");
+        assert_eq!(state.tab_mut(about).unwrap().title, "About");
+        assert_eq!(state.tab_mut(web).unwrap().title, "Example Domain");
     }
 }

@@ -1,8 +1,11 @@
+pub mod i18n;
 pub mod model;
 pub mod script;
 pub mod settings;
 pub mod style;
 pub mod text_input;
+
+pub use i18n::{Language, UiStrings};
 
 pub use model::{
     BrowserState, DiscardPolicy, InternalPage, PanelId, SplitDirection, Tab, TabGroup, TabId,

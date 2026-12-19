@@ -1,0 +1,172 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Language {
+    #[default]
+    English,
+    Russian,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiStrings {
+    pub new_tab: &'static str,
+    pub freeze_button: &'static str,
+    pub address_placeholder: &'static str,
+    pub menu_settings: &'static str,
+    pub menu_about: &'static str,
+    pub settings_title: &'static str,
+    pub settings_section_general: &'static str,
+    pub settings_language_title: &'static str,
+    pub settings_language_description: &'static str,
+    pub settings_section_tabs: &'static str,
+    pub settings_auto_hide_tabs_title: &'static str,
+    pub settings_auto_hide_tabs_description: &'static str,
+    pub settings_file_label: &'static str,
+    pub about_subtitle: &'static str,
+    pub about_version_label: &'static str,
+    pub about_engine_label: &'static str,
+    pub about_license_label: &'static str,
+    pub about_profile_label: &'static str,
+    pub stub_viewport_hint: &'static str,
+}
+
+const EN_STRINGS: UiStrings = UiStrings {
+    new_tab: "New Tab",
+    freeze_button: "Freeze",
+    address_placeholder: "Enter URL or search...",
+    menu_settings: "Settings",
+    menu_about: "About",
+    settings_title: "Settings",
+    settings_section_general: "General",
+    settings_language_title: "Language",
+    settings_language_description: "Interface language",
+    settings_section_tabs: "Tabs and panels",
+    settings_auto_hide_tabs_title: "Auto-hide tab bar",
+    settings_auto_hide_tabs_description: "Hides the tab bar when the cursor leaves the top edge of the window",
+    settings_file_label: "Settings file:",
+    about_subtitle: "Native browser built with Rust and GPUI",
+    about_version_label: "Version:",
+    about_engine_label: "Engine:",
+    about_license_label: "License:",
+    about_profile_label: "Profile:",
+    stub_viewport_hint: "(Launch with CEF binaries to render live Chromium)",
+};
+
+const RU_STRINGS: UiStrings = UiStrings {
+    new_tab: "Новая вкладка",
+    freeze_button: "Заморозить",
+    address_placeholder: "Введите адрес или поисковый запрос...",
+    menu_settings: "Настройки",
+    menu_about: "О программе",
+    settings_title: "Настройки",
+    settings_section_general: "Общие",
+    settings_language_title: "Язык",
+    settings_language_description: "Язык интерфейса браузера",
+    settings_section_tabs: "Вкладки и панели",
+    settings_auto_hide_tabs_title: "Автосворачивание панели вкладок",
+    settings_auto_hide_tabs_description: "Скрывает панель вкладок, когда курсор уходит от верхнего края окна",
+    settings_file_label: "Файл настроек:",
+    about_subtitle: "Нативный браузер на Rust и GPUI",
+    about_version_label: "Версия:",
+    about_engine_label: "Движок:",
+    about_license_label: "Лицензия:",
+    about_profile_label: "Профиль:",
+    stub_viewport_hint: "(Запустите с библиотеками CEF для рендеринга Chromium)",
+};
+
+impl Language {
+    pub const ALL: &'static [Self] = &[Self::English, Self::Russian];
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Russian => "ru",
+        }
+    }
+
+    pub const fn autonym(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::Russian => "Русский",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        match trimmed.to_lowercase().as_str() {
+            "en" | "en-us" | "en_us" | "en-gb" | "en_gb" | "english" => Some(Self::English),
+            "ru" | "ru-ru" | "ru_ru" | "russian" | "русский" => Some(Self::Russian),
+            _ => None,
+        }
+    }
+
+    pub const fn strings(self) -> &'static UiStrings {
+        match self {
+            Self::English => &EN_STRINGS,
+            Self::Russian => &RU_STRINGS,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Language;
+
+    #[test]
+    fn defaults_to_english() {
+        assert_eq!(Language::default(), Language::English);
+        assert_eq!(Language::English.code(), "en");
+        assert_eq!(Language::Russian.code(), "ru");
+        assert_eq!(Language::English.autonym(), "English");
+        assert_eq!(Language::Russian.autonym(), "Русский");
+    }
+
+    #[test]
+    fn parses_codes_locales_and_names_case_insensitively() {
+        for raw in ["en", "EN", "en-US", "en_us", "en-GB", "english", " \"en\" "] {
+            assert_eq!(Language::parse(raw), Some(Language::English), "failed on {raw:?}");
+        }
+        for raw in ["ru", "RU", "ru-RU", "ru_ru", "russian", "Русский", " 'ru' "] {
+            assert_eq!(Language::parse(raw), Some(Language::Russian), "failed on {raw:?}");
+        }
+        for invalid in ["", "   ", "de", "fr-FR", "123"] {
+            assert_eq!(Language::parse(invalid), None, "unexpected match for {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn english_strings_contain_no_cyrillic() {
+        let s = Language::English.strings();
+        let fields = [
+            s.new_tab,
+            s.freeze_button,
+            s.address_placeholder,
+            s.menu_settings,
+            s.menu_about,
+            s.settings_title,
+            s.settings_section_general,
+            s.settings_language_title,
+            s.settings_language_description,
+            s.settings_section_tabs,
+            s.settings_auto_hide_tabs_title,
+            s.settings_auto_hide_tabs_description,
+            s.settings_file_label,
+            s.about_subtitle,
+            s.about_version_label,
+            s.about_engine_label,
+            s.about_license_label,
+            s.about_profile_label,
+            s.stub_viewport_hint,
+        ];
+        for field in fields {
+            assert!(!field.is_empty());
+            assert!(
+                !field.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
+                "unexpected Cyrillic in English string: {field:?}"
+            );
+        }
+    }
+}

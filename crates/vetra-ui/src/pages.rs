@@ -1,7 +1,10 @@
-use gpui::{App, ClickEvent, IntoElement, Window, div, prelude::*, px};
+use gpui::{App, ClickEvent, IntoElement, MouseDownEvent, Window, div, prelude::*, px};
+use std::rc::Rc;
+use vetra_core::Language;
 
 use crate::widgets::{
-    Divider, KeyValueRow, SectionHeader, SettingToggleRow, TextLink, UiPalette,
+    Divider, KeyValueRow, SectionHeader, Select, SelectOption, SettingRow, SettingToggleRow,
+    TextLink, UiPalette,
 };
 
 fn page_shell(palette: UiPalette, content: impl IntoElement) -> impl IntoElement {
@@ -27,11 +30,35 @@ fn page_shell(palette: UiPalette, content: impl IntoElement) -> impl IntoElement
 
 pub fn render_settings_page(
     palette: UiPalette,
+    language: Language,
+    language_select_open: bool,
     auto_hide_tabs: bool,
     settings_path: String,
+    on_toggle_language_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_dismiss_language_select: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    on_select_language: impl Fn(&Language, &mut Window, &mut App) + 'static,
     on_toggle_auto_hide: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_open_settings_file: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let s = language.strings();
+    let on_select_language = Rc::new(on_select_language);
+
+    let mut language_control = Select::new("setting-language-select", language_select_open)
+        .palette(palette)
+        .on_toggle(on_toggle_language_select)
+        .on_dismiss(on_dismiss_language_select);
+    for &candidate in Language::ALL {
+        let opt_id = match candidate {
+            Language::English => "setting-lang-en",
+            Language::Russian => "setting-lang-ru",
+        };
+        let cb = on_select_language.clone();
+        language_control = language_control.option(
+            SelectOption::new(opt_id, candidate.autonym(), candidate == language)
+                .on_click(move |_, window, cx| cb(&candidate, window, cx)),
+        );
+    }
+
     let body = div()
         .w_full()
         .flex()
@@ -42,17 +69,27 @@ pub fn render_settings_page(
                 .text_size(px(28.0))
                 .line_height(px(36.0))
                 .text_color(palette.text_strong)
-                .child("Настройки"),
+                .child(s.settings_title),
         )
         .child(Divider::dialog().palette(palette))
-        .child(SectionHeader::new("Вкладки и панели").palette(palette))
+        .child(SectionHeader::new(s.settings_section_general).palette(palette))
+        .child(
+            SettingRow::new(
+                "setting-language",
+                s.settings_language_title,
+                language_control,
+            )
+            .description(s.settings_language_description)
+            .palette(palette),
+        )
+        .child(SectionHeader::new(s.settings_section_tabs).palette(palette))
         .child(
             SettingToggleRow::new(
                 "setting-auto-hide-tabs",
-                "Автосворачивание панели вкладок",
+                s.settings_auto_hide_tabs_title,
                 auto_hide_tabs,
             )
-            .description("Скрывает панель вкладок, когда курсор уходит от верхнего края окна")
+            .description(s.settings_auto_hide_tabs_description)
             .palette(palette)
             .on_click(on_toggle_auto_hide),
         )
@@ -70,7 +107,7 @@ pub fn render_settings_page(
                     div()
                         .flex_shrink_0()
                         .text_color(palette.text_muted)
-                        .child("Файл настроек:"),
+                        .child(s.settings_file_label),
                 )
                 .child(
                     TextLink::new("settings-file-link", settings_path)
@@ -84,12 +121,14 @@ pub fn render_settings_page(
 
 pub fn render_about_page(
     palette: UiPalette,
+    language: Language,
     app_name: String,
     version: String,
     engine_name: String,
     profile_dir: String,
     on_open_profile_dir: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let s = language.strings();
     let body = div()
         .w_full()
         .flex()
@@ -112,7 +151,7 @@ pub fn render_about_page(
                         .text_size(px(15.0))
                         .line_height(px(22.0))
                         .text_color(palette.text_secondary)
-                        .child("Нативный браузер на Rust и GPUI"),
+                        .child(s.about_subtitle),
                 ),
         )
         .child(Divider::dialog().palette(palette))
@@ -122,11 +161,11 @@ pub fn render_about_page(
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
-                .child(KeyValueRow::new("Версия:", version).palette(palette))
-                .child(KeyValueRow::new("Движок:", engine_name).palette(palette))
-                .child(KeyValueRow::new("Лицензия:", "MIT OR Apache-2.0").palette(palette))
+                .child(KeyValueRow::new(s.about_version_label, version).palette(palette))
+                .child(KeyValueRow::new(s.about_engine_label, engine_name).palette(palette))
+                .child(KeyValueRow::new(s.about_license_label, "MIT OR Apache-2.0").palette(palette))
                 .child(
-                    KeyValueRow::new("Профиль:", profile_dir)
+                    KeyValueRow::new(s.about_profile_label, profile_dir)
                         .palette(palette)
                         .link("about-profile-dir-link", on_open_profile_dir),
                 ),

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use vetra_core::model::normalize_url;
 use vetra_core::{
-    AppSettings, BrowserCommand, BrowserEvent, BrowserState, DiscardPolicy, InternalPage,
+    AppSettings, BrowserCommand, BrowserEvent, BrowserState, DiscardPolicy, InternalPage, Language,
     ScriptEngine, StyleSheet, TabId, TabLifecycle, TextInputState, format_shortcut,
     map_key_to_us_qwerty, normalize_shortcut, parse_stylesheet,
 };
@@ -29,7 +29,7 @@ use vetra_engine::{EngineEvent, ViewportRect, WebEngine};
 use crate::dialogs::{MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView};
 use crate::pages::{render_about_page, render_settings_page};
 use crate::style_bridge::{apply_hover, apply_style, resolve_interactive_style};
-use crate::widgets::{IconGlyph, UiPalette, VectorIcon, sync_window_hover_state};
+use crate::widgets::{IconGlyph, SelectState, UiPalette, VectorIcon, sync_window_hover_state};
 
 const APP_NAME: &str = "Vetra";
 const BUILTIN_SHORTCUTS: &[&str] = &["ctrl+t", "ctrl+w", "ctrl+l"];
@@ -362,12 +362,14 @@ struct VetraWindow {
     focus_handle: FocusHandle,
     theme_dirty: Arc<AtomicBool>,
     script_dirty: Arc<AtomicBool>,
+    settings_dirty: Arc<AtomicBool>,
     _watcher: Option<RecommendedWatcher>,
     pointer_near_top: bool,
     expanded_chrome_bottom_y: Rc<RefCell<f32>>,
     window_hwnd: Arc<AtomicUsize>,
     window_scale_bits: Arc<AtomicU32>,
     settings: AppSettings,
+    select_state: SelectState,
     menu_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     menu_popup_opening: bool,
     menu_window: Option<WindowHandle<MenuPopupView>>,
@@ -383,11 +385,14 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let stylesheet = load_stylesheet_file(&config.theme_path);
+        let settings = AppSettings::load_from_file(&config.settings_path);
         let mut state = BrowserState::new(DiscardPolicy {
             max_live_tabs: 3,
             idle_discard_after: Duration::from_secs(120),
             protect_pinned: true,
         });
+        state.set_language(settings.language);
 
         for (idx, url) in config.initial_urls.iter().enumerate() {
             state.open_tab(url.clone(), idx == 0);
@@ -401,8 +406,6 @@ impl VetraWindow {
             .map(|t| t.url.clone())
             .unwrap_or_default();
 
-        let stylesheet = load_stylesheet_file(&config.theme_path);
-        let settings = AppSettings::load_from_file(&config.settings_path);
         apply_initial_auto_hide(&mut state, &settings);
         let mut script_engine = match ScriptEngine::new() {
             Ok(se) => Some(se),
@@ -434,15 +437,25 @@ impl VetraWindow {
 
         let theme_dirty = Arc::new(AtomicBool::new(false));
         let script_dirty = Arc::new(AtomicBool::new(false));
+        let settings_dirty = Arc::new(AtomicBool::new(false));
         let watcher = start_file_watcher(
             config.theme_path.clone(),
             config.script_path.clone(),
+            config.settings_path.clone(),
             theme_dirty.clone(),
             script_dirty.clone(),
+            settings_dirty.clone(),
         );
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.select_state.dismiss() {
+                cx.notify();
+            }
+        })
+        .detach();
 
         let initial_window_title =
             format_window_title(state.active_tab().map(|t| t.title.as_str()));
@@ -501,12 +514,14 @@ impl VetraWindow {
             focus_handle,
             theme_dirty,
             script_dirty,
+            settings_dirty,
             _watcher: watcher,
             pointer_near_top: false,
             expanded_chrome_bottom_y: Rc::new(RefCell::new(DEFAULT_EXPANDED_CHROME_BOTTOM_Y)),
             window_hwnd,
             window_scale_bits,
             settings,
+            select_state: SelectState::new(),
             menu_btn_bounds: Rc::new(RefCell::new(None)),
             menu_popup_opening: false,
             menu_window: None,
@@ -640,6 +655,19 @@ impl VetraWindow {
             needs_redraw = true;
         }
 
+        // 3b. Hot-reload settings.cfg (e.g. edited after revealing via Settings link)
+        if self.settings_dirty.swap(false, Ordering::AcqRel)
+            && let Ok(raw) = std::fs::read_to_string(&self.config.settings_path)
+            && !raw.trim().is_empty()
+        {
+            let loaded = AppSettings::parse(&raw);
+            if loaded != self.settings {
+                self.apply_loaded_settings(loaded, cx);
+                info!("Hot-reloaded settings.cfg");
+                needs_redraw = true;
+            }
+        }
+
         // 4. Periodic idle tab discard sweep (every 5 seconds).
         let now = Instant::now();
         if now.saturating_duration_since(self.last_sweep) >= Duration::from_secs(5) {
@@ -678,6 +706,7 @@ impl VetraWindow {
     }
 
     fn activate_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
+        self.select_state.dismiss();
         let discarded = self.state.activate_tab(id);
         if let Some(tab) = self.state.active_tab() {
             self.address_input.set_text(tab.url.clone());
@@ -726,10 +755,12 @@ impl VetraWindow {
     }
 
     fn navigate_tab_normalized(&mut self, tab_id: TabId, url: String) {
+        self.select_state.dismiss();
         if let Some(page) = InternalPage::parse(&url) {
+            let localized_title = page.title_in(self.settings.language).to_string();
             if let Some(tab) = self.state.tab_mut(tab_id) {
                 tab.url = page.url().to_string();
-                tab.title = page.title().to_string();
+                tab.title = localized_title;
                 tab.is_loading = false;
                 tab.can_go_back = false;
                 tab.can_go_forward = false;
@@ -755,6 +786,45 @@ impl VetraWindow {
         if let Some(active_id) = self.state.active_tab {
             self.navigate_tab_normalized(active_id, url);
         }
+        cx.notify();
+    }
+
+    fn apply_loaded_settings(&mut self, loaded: AppSettings, cx: &mut Context<Self>) {
+        let lang_changed = self.settings.language != loaded.language;
+        let auto_hide_changed = self.settings.auto_hide_tabs != loaded.auto_hide_tabs;
+        self.settings = loaded;
+
+        if lang_changed {
+            let language = self.settings.language;
+            self.state.set_language(language);
+            if let Some(menu) = self.menu_window {
+                let _ = menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+            }
+        }
+
+        if auto_hide_changed {
+            if self.settings.auto_hide_tabs {
+                self.state
+                    .set_panel_visible("tab-bar", self.pointer_near_top);
+            } else {
+                self.state.set_panel_visible("tab-bar", true);
+            }
+        }
+    }
+
+    fn set_language(&mut self, language: Language, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.language == language {
+            return;
+        }
+        self.settings.language = language;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        self.state.set_language(language);
+        if let Some(menu) = self.menu_window {
+            let _ = menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        self.sync_window_title(window);
         cx.notify();
     }
 
@@ -826,6 +896,7 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.select_state.dismiss();
         if let Some(existing) = self.menu_window.take() {
             let was_open = existing
                 .update(cx, |_, win, _| {
@@ -882,6 +953,7 @@ impl VetraWindow {
         self.menu_popup_opening = true;
         cx.notify();
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let language = self.settings.language;
         let open_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
@@ -896,7 +968,9 @@ impl VetraWindow {
                 ..Default::default()
             },
             move |win, cx| {
-                cx.new(|cx| MenuPopupView::new(palette, on_open_settings, on_open_about, win, cx))
+                cx.new(|cx| {
+                    MenuPopupView::new(palette, language, on_open_settings, on_open_about, win, cx)
+                })
             },
         );
 
@@ -946,6 +1020,7 @@ impl VetraWindow {
                     }
                 }
                 BrowserCommand::OpenTab { url } => {
+                    self.select_state.dismiss();
                     let id = self.state.open_tab(normalize_url(&url), true);
                     let discarded = self.state.activate_tab(id);
                     for dead_id in discarded {
@@ -958,6 +1033,7 @@ impl VetraWindow {
                 }
                 BrowserCommand::CloseActiveTab => {
                     if let Some(active) = self.state.active_tab {
+                        self.select_state.dismiss();
                         let _ = self.engine.discard_tab(active);
                         let next = self.state.close_tab(active);
                         if let Some(next_id) = next {
@@ -984,6 +1060,7 @@ impl VetraWindow {
                 }
                 BrowserCommand::ActivateTab { index } => {
                     if let Some(target_id) = self.state.tabs.get(index).map(|t| t.id) {
+                        self.select_state.dismiss();
                         let discarded = self.state.activate_tab(target_id);
                         for dead_id in discarded {
                             let _ = self.engine.discard_tab(dead_id);
@@ -1007,6 +1084,7 @@ impl VetraWindow {
     }
 
     fn focus_address_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_state.dismiss();
         self.address_focused = true;
         self.address_dragging = false;
         self.address_input.select_all();
@@ -1197,6 +1275,11 @@ impl VetraWindow {
             }
         }
 
+        if !ctrl && !alt && key_canonical == "escape" && self.select_state.dismiss() {
+            cx.notify();
+            return;
+        }
+
         if let Some(shortcut) = format_shortcut(ctrl, shift, alt, &ks.key) {
             if event.is_held {
                 return;
@@ -1377,6 +1460,7 @@ impl VetraWindow {
                 }
             }),
         );
+        let strings = self.settings.language.strings();
         let freeze_hover = btn_hover.clone();
         let freeze_btn = apply_style(
             div()
@@ -1394,7 +1478,7 @@ impl VetraWindow {
             this.discard_inactive_tabs(cx);
         }))
         .child(VectorIcon::new(IconGlyph::Snowflake).size(15.0))
-        .child("Freeze");
+        .child(strings.freeze_button);
         let menu_open = self.is_menu_popup_open(cx);
         let menu_classes: &[&str] = if menu_open {
             &["nav-btn", "active"]
@@ -1437,7 +1521,7 @@ impl VetraWindow {
         let text_value = self.address_input.text().to_string();
         let is_placeholder = !focused && text_value.is_empty();
         let display_text: SharedString = if is_placeholder {
-            SharedString::from("Enter URL or search...")
+            SharedString::from(strings.address_placeholder)
         } else {
             SharedString::from(text_value)
         };
@@ -1516,6 +1600,7 @@ impl VetraWindow {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    this.select_state.dismiss();
                     this.focus_handle.focus(window, cx);
                     let _ = this.engine.focus_host();
                     if !this.address_focused {
@@ -1636,11 +1721,33 @@ impl VetraWindow {
                         .unwrap_or_else(|_| self.config.settings_path.clone())
                         .display()
                         .to_string();
+                    let language = self.settings.language;
+                    let language_select_open =
+                        self.select_state.is_open("setting-language-select");
                     let auto_hide_tabs = self.settings.auto_hide_tabs;
                     container.child(page_overlay.child(render_settings_page(
                         palette,
+                        language,
+                        language_select_open,
                         auto_hide_tabs,
                         settings_path,
+                        cx.listener(|this, _, window, cx| {
+                            this.address_focused = false;
+                            this.address_dragging = false;
+                            this.focus_handle.focus(window, cx);
+                            this.select_state.toggle("setting-language-select");
+                            cx.notify();
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            if this.select_state.dismiss() {
+                                cx.notify();
+                            }
+                        }),
+                        cx.listener(|this, &lang, window, cx| {
+                            this.select_state.dismiss();
+                            this.set_language(lang, window, cx);
+                            cx.notify();
+                        }),
                         cx.listener(|this, _, _, cx| {
                             this.set_auto_hide_tabs(!this.settings.auto_hide_tabs, cx);
                         }),
@@ -1654,8 +1761,10 @@ impl VetraWindow {
                         resolve_profile_dir_path(&self.config.theme_path, &self.config.settings_path)
                             .map(|p| p.display().to_string())
                             .unwrap_or_default();
+                    let language = self.settings.language;
                     container.child(page_overlay.child(render_about_page(
                         palette,
+                        language,
                         APP_NAME.to_string(),
                         self.config.app_version.clone(),
                         backend_name.to_string(),
@@ -1672,9 +1781,8 @@ impl VetraWindow {
                 .active_tab()
                 .map(|t| t.url.clone())
                 .unwrap_or_default();
-            let msg = format!(
-                "StubEngine viewport — {url}\n(Launch with CEF binaries to render live Chromium)"
-            );
+            let hint = self.settings.language.strings().stub_viewport_hint;
+            let msg = format!("StubEngine viewport — {url}\n{hint}");
             container = container.child(
                 div()
                     .absolute()
@@ -1795,21 +1903,31 @@ fn load_stylesheet_file(path: &PathBuf) -> StyleSheet {
 fn start_file_watcher(
     theme_path: PathBuf,
     script_path: PathBuf,
+    settings_path: PathBuf,
     theme_dirty: Arc<AtomicBool>,
     script_dirty: Arc<AtomicBool>,
+    settings_dirty: Arc<AtomicBool>,
 ) -> Option<RecommendedWatcher> {
-    let watch_dir = theme_path.parent()?.to_path_buf();
+    let watch_dir = theme_path
+        .parent()
+        .or_else(|| settings_path.parent())?
+        .to_path_buf();
     let theme_name = theme_path.file_name().map(|n| n.to_os_string());
     let script_name = script_path.file_name().map(|n| n.to_os_string());
+    let settings_name = settings_path.file_name().map(|n| n.to_os_string());
 
     let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
         if let Ok(event) = res {
             for p in event.paths {
-                if p.file_name().map(|n| n.to_os_string()) == theme_name {
+                let name = p.file_name().map(|n| n.to_os_string());
+                if name == theme_name {
                     theme_dirty.store(true, Ordering::Release);
                 }
-                if p.file_name().map(|n| n.to_os_string()) == script_name {
+                if name == script_name {
                     script_dirty.store(true, Ordering::Release);
+                }
+                if name == settings_name {
+                    settings_dirty.store(true, Ordering::Release);
                 }
             }
         }
@@ -1842,7 +1960,13 @@ mod tests {
     #[test]
     fn initial_auto_hide_setting_hides_tab_bar_on_startup() {
         let mut hidden_state = BrowserState::new(DiscardPolicy::default());
-        apply_initial_auto_hide(&mut hidden_state, &AppSettings { auto_hide_tabs: true });
+        apply_initial_auto_hide(
+            &mut hidden_state,
+            &AppSettings {
+                auto_hide_tabs: true,
+                ..AppSettings::default()
+            },
+        );
         assert!(
             !hidden_state.is_panel_visible("tab-bar"),
             "expected tab-bar to start hidden when auto_hide_tabs is enabled"
@@ -1850,7 +1974,13 @@ mod tests {
         assert!(hidden_state.is_panel_visible("url-bar"));
 
         let mut visible_state = BrowserState::new(DiscardPolicy::default());
-        apply_initial_auto_hide(&mut visible_state, &AppSettings { auto_hide_tabs: false });
+        apply_initial_auto_hide(
+            &mut visible_state,
+            &AppSettings {
+                auto_hide_tabs: false,
+                ..AppSettings::default()
+            },
+        );
         assert!(visible_state.is_panel_visible("tab-bar"));
     }
 
@@ -2073,6 +2203,7 @@ mod tests {
             &settings_path,
             &AppSettings {
                 auto_hide_tabs: true,
+                ..AppSettings::default()
             },
         );
         assert!(resolved_file.is_absolute());
@@ -2082,6 +2213,7 @@ mod tests {
             AppSettings::load_from_file(&resolved_file),
             AppSettings {
                 auto_hide_tabs: true,
+                ..AppSettings::default()
             }
         );
 
@@ -2092,6 +2224,7 @@ mod tests {
             &settings_path,
             &AppSettings {
                 auto_hide_tabs: true,
+                ..AppSettings::default()
             },
         );
         let raw = std::fs::read_to_string(&preserved).expect("read preserved settings.cfg");

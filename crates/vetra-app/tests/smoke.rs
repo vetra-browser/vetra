@@ -924,9 +924,12 @@ fn opens_settings_and_about_as_tabs_and_hides_cef_child_hwnd() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(cef_visible_initial, "expected initial visible CEF child HWND");
-    let settings_file_created = profile_dir.join("settings.cfg").is_file();
+    let initial_settings_raw = std::fs::read_to_string(profile_dir.join("settings.cfg")).ok();
+    let settings_file_created = initial_settings_raw
+        .as_deref()
+        .is_some_and(|raw| raw.contains("language = en"));
 
-    // 1. Open vetra://settings tab -> CEF child HWND must be hidden and title becomes "Настройки • Vetra".
+    // 1. Open vetra://settings tab -> CEF child HWND must be hidden and title becomes "Settings • Vetra".
     std::fs::write(
         profile_dir.join("init.js"),
         r#"
@@ -942,7 +945,7 @@ vetra.log("smoke-internal-settings");
         let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
         if log.contains("smoke-internal-settings")
             && find_cef_widget_child_hwnd(gpui_hwnd).is_null()
-            && read_window_title(gpui_hwnd) == "Настройки • Vetra"
+            && read_window_title(gpui_hwnd) == "Settings • Vetra"
         {
             settings_ok = true;
             break;
@@ -950,7 +953,7 @@ vetra.log("smoke-internal-settings");
         std::thread::sleep(Duration::from_millis(80));
     }
 
-    // 2. Open vetra://about tab -> CEF child HWND stays hidden and title becomes "О программе • Vetra".
+    // 2. Open vetra://about tab -> CEF child HWND stays hidden and title becomes "About • Vetra".
     std::fs::write(
         profile_dir.join("init.js"),
         r#"
@@ -966,7 +969,7 @@ vetra.log("smoke-internal-about");
         let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
         if log.contains("smoke-internal-about")
             && find_cef_widget_child_hwnd(gpui_hwnd).is_null()
-            && read_window_title(gpui_hwnd) == "О программе • Vetra"
+            && read_window_title(gpui_hwnd) == "About • Vetra"
         {
             about_ok = true;
             break;
@@ -974,7 +977,49 @@ vetra.log("smoke-internal-about");
         std::thread::sleep(Duration::from_millis(80));
     }
 
-    // 3. Switch back to tab 0 (web tab) -> CEF child HWND must become visible again.
+    // 3. Switch language to Russian in settings.cfg -> active About tab and open Settings tab retitle live.
+    std::fs::write(
+        profile_dir.join("settings.cfg"),
+        "language = ru\nauto_hide_tabs = false\n",
+    )
+    .expect("write Russian settings.cfg");
+
+    let mut about_ru_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+            && read_window_title(gpui_hwnd) == "О программе • Vetra"
+        {
+            about_ru_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    std::fs::write(
+        profile_dir.join("init.js"),
+        r#"
+vetra.tabs.activate(2);
+vetra.log("smoke-internal-settings-ru");
+"#,
+    )
+    .expect("write activate settings tab init.js");
+
+    let mut settings_ru_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("smoke-internal-settings-ru")
+            && find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+            && read_window_title(gpui_hwnd) == "Настройки • Vetra"
+        {
+            settings_ru_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    // 4. Switch back to tab 0 (web tab) -> CEF child HWND must become visible again.
     std::fs::write(
         profile_dir.join("init.js"),
         r#"
@@ -1011,15 +1056,23 @@ vetra.log("smoke-internal-back-to-web");
 
     assert!(
         settings_file_created,
-        "expected profile/settings.cfg to exist on initial startup so clicking the link in Settings can reveal it"
+        "expected profile/settings.cfg to exist on initial startup with 'language = en', got {initial_settings_raw:?}"
     );
     assert!(
         settings_ok,
-        "expected vetra://settings tab to hide CEF HWND and set title to 'Настройки • Vetra'\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "expected vetra://settings tab to hide CEF HWND and set title to 'Settings • Vetra'\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         about_ok,
-        "expected vetra://about tab to keep CEF HWND hidden and set title to 'О программе • Vetra'\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "expected vetra://about tab to keep CEF HWND hidden and set title to 'About • Vetra'\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        about_ru_ok,
+        "expected switching language = ru to retitle active About tab to 'О программе • Vetra'\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        settings_ru_ok,
+        "expected already-open Settings tab to retitle to 'Настройки • Vetra' after language switch\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         back_to_web_ok,

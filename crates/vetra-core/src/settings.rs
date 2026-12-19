@@ -1,8 +1,10 @@
+use crate::i18n::Language;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
+    pub language: Language,
     pub auto_hide_tabs: bool,
 }
 
@@ -31,7 +33,11 @@ impl AppSettings {
             if let Some((key, value)) = line.split_once('=') {
                 let key = key.trim();
                 let value = value.trim();
-                if key == "auto_hide_tabs"
+                if key == "language" {
+                    if let Some(lang) = Language::parse(value) {
+                        settings.language = lang;
+                    }
+                } else if key == "auto_hide_tabs"
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.auto_hide_tabs = parsed;
@@ -42,7 +48,11 @@ impl AppSettings {
     }
 
     pub fn serialize(&self) -> String {
-        format!("auto_hide_tabs = {}\n", self.auto_hide_tabs)
+        format!(
+            "language = {}\nauto_hide_tabs = {}\n",
+            self.language.code(),
+            self.auto_hide_tabs
+        )
     }
 }
 
@@ -59,33 +69,45 @@ fn parse_bool(value: &str) -> Result<bool, ()> {
 #[cfg(test)]
 mod tests {
     use super::AppSettings;
+    use crate::i18n::Language;
 
     #[test]
-    fn defaults_to_auto_hide_disabled() {
+    fn defaults_to_english_and_auto_hide_disabled() {
         let settings = AppSettings::default();
+        assert_eq!(settings.language, Language::English);
         assert!(!settings.auto_hide_tabs);
     }
 
     #[test]
     fn round_trips_settings_text() {
-        let enabled = AppSettings {
+        let en_enabled = AppSettings {
+            language: Language::English,
             auto_hide_tabs: true,
         };
-        assert_eq!(AppSettings::parse(&enabled.serialize()), enabled);
+        assert_eq!(AppSettings::parse(&en_enabled.serialize()), en_enabled);
 
-        let disabled = AppSettings {
+        let ru_disabled = AppSettings {
+            language: Language::Russian,
             auto_hide_tabs: false,
         };
-        assert_eq!(AppSettings::parse(&disabled.serialize()), disabled);
+        assert_eq!(AppSettings::parse(&ru_disabled.serialize()), ru_disabled);
     }
 
     #[test]
-    fn parses_comments_whitespace_and_ignores_unknown_keys() {
-        let raw = "\n# Vetra settings\nunknown = 123\n  auto_hide_tabs = TRUE  \n";
-        let settings = AppSettings::parse(raw);
+    fn parses_legacy_files_comments_whitespace_and_ignores_unknown_keys() {
+        let legacy = "\n# Vetra settings\nunknown = 123\n  auto_hide_tabs = TRUE  \n";
+        let settings = AppSettings::parse(legacy);
+        assert_eq!(settings.language, Language::English);
         assert!(settings.auto_hide_tabs);
 
-        let invalid = "auto_hide_tabs = maybe\n";
-        assert!(!AppSettings::parse(invalid).auto_hide_tabs);
+        let ru_raw = "language = RU\nauto_hide_tabs = 0\n";
+        let ru_settings = AppSettings::parse(ru_raw);
+        assert_eq!(ru_settings.language, Language::Russian);
+        assert!(!ru_settings.auto_hide_tabs);
+
+        let invalid = "language = klingon\nauto_hide_tabs = maybe\n";
+        let fallback = AppSettings::parse(invalid);
+        assert_eq!(fallback.language, Language::English);
+        assert!(!fallback.auto_hide_tabs);
     }
 }
