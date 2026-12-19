@@ -1,5 +1,10 @@
 # Vetra — Project Vision & Engineering Rules
 
+## Communication with the User
+
+- The user is a browser user, not a Rust developer, and does not read the codebase.
+- In chat, describe behavior, options, and trade-offs in plain user-visible terms (what happens on screen, what feels different) instead of internal Rust/Win32/CEF identifiers, function names, constants, or jargon (like `scrim`, `main_hwnd`, `on_apply()`, `to_rect`, `SCRIM_SETTLE_HOLD`).
+
 ## Vision & Goals
 
 **Vetra** is a fast, lightweight native desktop browser written from scratch in **Rust** (Windows first, cross-platform architecture from day one, with a platform-independent core reusable on mobile).
@@ -43,7 +48,7 @@ Official `cef-builds.spotifycdn.com` archives compile Chromium with `proprietary
 ## Local Dev Notes (Windows)
 
 - Build/test commands (`cargo check`, `cargo test`, `cargo build`) require MSVC `link.exe` and (on first run) network access for crates / CEF binaries.
-- On this dev machine, `D:\Projects\Vetra\target` is an NTFS junction to `C:\Users\alexw\AppData\Local\cargo-target\Vetra` so Cargo artifacts, `.pdb` linking, and `libcef.dll` live on the NVMe SSD (`C:`) while keeping `target\debug\vetra.exe` at its standard workspace path.
+- On this dev machine, `D:\Projects\Vetra\target` is an NTFS junction to `C:\Users\alexw\AppData\Local\cargo-target\Vetra` so Cargo artifacts, `.pdb` linking, and `libcef.dll` live on the NVMe SSD (`C:`) while keeping `target\debug\vetra.exe` at its standard workspace path. Because the Windows sandbox blocks access to targets outside the workspace and hides desktop processes from `Get-Process`, run Cargo commands that touch `target\` (`cargo build`, `cargo check`, `cargo test`, `cargo clippy`, `cargo run`), commands inspecting `target\`, and `Get-Process vetra` directly with `BypassSandbox: true` instead of failing in the sandbox first; keep read-only workspace commands (`cargo fmt --check`, read-only `git`) inside the sandbox.
 - Use `VETRA_ENGINE=stub` or `--no-default-features` to launch/check the GPUI shell without initializing CEF.
 - Always pass `--workspace` for fast unit-test runs (`cargo test --workspace --lib`) rather than `-p <crate> --lib`: per-package invocations change Cargo feature unification on `gpui`/`tracing` and trigger a ~90s full rebuild of `gpui`.
 - Never kill a user-launched `vetra.exe` process yourself. Before running `cargo build` / `smoke.rs` (or if linking fails with `os error 5` / `LNK1104` on `target\debug\vetra.exe`), check if `vetra.exe` is running and, if so, immediately ask the user to close it via the interactive question prompt (`ask_question`, so the app triggers an audible notification) and wait for confirmation.
@@ -69,3 +74,4 @@ Official `cef-builds.spotifycdn.com` archives compile Chromium with `proprietary
 13. **Verification gate (tiered by scope)**:
    - **Core lifecycle, windowing, engine, or PE resources**: never report a core browser feature or bugfix as done on `cargo build` alone. Every change touching Win32/HWND/GPUI window behavior, binary resources, `WebEngine`/CEF, or tab lifecycle (launch, open tab, switch tab, navigate, freeze/discard, close tab, close last tab, clean window close) must be covered by automated tests (including live `vetra.exe` CEF tests in `crates/vetra-app/tests/smoke.rs`) and pass `cargo test --workspace` with zero panics, zero `RefCell` errors, and zero `FATAL` logs.
    - **Cosmetic, string, style, or pure `vetra-core` tweaks**: for minor text/formatting, CSS bridge, or pure model edits that do not affect Win32/CEF/window lifecycle or PE resources, verify with `cargo test --workspace --lib` (~7s) plus `cargo build` instead of launching the full live CEF `smoke.rs` suite on every tweak.
+14. **Windows fullscreen transition animator (`crates/vetra-ui/src/fullscreen_anim.rs`)**: strictly isolated behind `#[cfg(target_os = "windows")]` (no-op fallback on Linux/macOS). Uses DWM thumbnail `Morph` for `F11` and frosted-glass `ScrimZoom` (off-screen `blur_src_hwnd` -> GPU-scaled/faded `overlay_hwnd` via `DwmRegisterThumbnail`) for HTML5 fullscreen. On exit, captures the live fullscreen frame via `DxgiMonitorDuplicator` (`IDXGIOutputDuplication`, opened after enter and dropped right after exit) to avoid slow GDI `StretchBlt` racing Chromium's exit. The worker thread's `GetMessageW`/`PeekMessageW` MUST pass `null_mut()` (pumping all thread HWNDs, not just `overlay_hwnd`), otherwise Windows' 5-second ghost-window hung-app detector paints dark artifacts over `blur_src_hwnd`/`freeze_hwnd` during repeated toggles. On enter, `on_scrim_opaque` pre-targets the child CEF viewport while the main window is still windowed so Chromium starts resizing in parallel with the morph.
