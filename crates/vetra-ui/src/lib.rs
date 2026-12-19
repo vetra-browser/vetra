@@ -4,14 +4,16 @@ mod style_bridge;
 pub mod widgets;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, FocusHandle, IntoElement, KeyDownEvent, MouseMoveEvent,
-    Pixels, Render, ShapedLine, SharedString, TextAlign, TextRun, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions,
-    bounds, canvas, div, fill, point, prelude::*, px, relative, rgba, size,
+    App, Bounds, ClipboardItem, Context, FocusHandle, Image as GpuiImage, ImageFormat, IntoElement,
+    KeyDownEvent, MouseMoveEvent, Pixels, Render, RenderImage, ShapedLine, SharedString, TextAlign,
+    TextRun, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowId, WindowKind, WindowOptions, bounds, canvas, div, fill, img, point, prelude::*, px,
+    relative, rgba, size,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use raw_window_handle::HasWindowHandle;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -28,7 +30,9 @@ use vetra_engine::{EngineEvent, ViewportRect, WebEngine};
 
 use crate::dialogs::{MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView};
 use crate::pages::{render_about_page, render_settings_page};
-use crate::style_bridge::{apply_hover, apply_style, resolve_interactive_style};
+use crate::style_bridge::{
+    ResolvedInteractiveStyle, apply_hover, apply_style, resolve_interactive_style,
+};
 use crate::widgets::{
     IconGlyph, SelectState, UiLabel, UiPalette, VectorIcon, resolve_optical_baseline_delta,
     sync_window_hover_state,
@@ -38,12 +42,50 @@ const APP_NAME: &str = "Vetra";
 const BUILTIN_SHORTCUTS: &[&str] = &["ctrl+t", "ctrl+w", "ctrl+l"];
 const TOP_EDGE_REVEAL_Y: f32 = 5.0;
 const TOP_EDGE_KEEP_SLOP_Y: f32 = 6.0;
-const DEFAULT_EXPANDED_CHROME_BOTTOM_Y: f32 = 92.0;
+const DEFAULT_EXPANDED_CHROME_BOTTOM_Y: f32 = 80.0;
+const TAB_CONTROL_INNER_HEIGHT_PX: f32 = 18.0;
+const TAB_FAVICON_SIZE_PX: f32 = 16.0;
 const NAV_CONTROL_INNER_HEIGHT_PX: f32 = 22.0;
 const DEFAULT_CHROME_FONT_SIZE_PX: f32 = 16.0;
 
 const fn nav_label_line_height_ratio() -> f32 {
     NAV_CONTROL_INNER_HEIGHT_PX / DEFAULT_CHROME_FONT_SIZE_PX
+}
+
+fn stylesheet_has_base_id_rule(stylesheet: &StyleSheet, id: &str) -> bool {
+    stylesheet.rules.iter().any(|rule| {
+        rule.selectors
+            .iter()
+            .any(|sel| !sel.hover && sel.id.as_deref() == Some(id))
+    })
+}
+
+fn resolve_new_tab_btn_style(stylesheet: &StyleSheet) -> ResolvedInteractiveStyle {
+    let mut resolved = resolve_interactive_style(stylesheet, Some("new-tab-btn"), &["nav-btn"]);
+    if !stylesheet_has_base_id_rule(stylesheet, "new-tab-btn") {
+        let tab_base = stylesheet.resolve(None, &["tab"]);
+        if let Some(tab_pad) = tab_base.padding {
+            resolved.base.padding = Some(vetra_core::style::Edges {
+                top: tab_pad.top,
+                right: tab_pad.top,
+                bottom: tab_pad.bottom,
+                left: tab_pad.bottom,
+            });
+        }
+        if tab_base.border_radius.is_some() {
+            resolved.base.border_radius = tab_base.border_radius;
+        }
+    }
+    resolved
+}
+
+fn decode_favicon_render_image(png_bytes: &[u8], cx: &App) -> Option<Arc<RenderImage>> {
+    if png_bytes.is_empty() {
+        return None;
+    }
+    let image = GpuiImage::from_bytes(ImageFormat::Png, png_bytes.to_vec());
+    let render_image = image.to_image_data(cx.svg_renderer()).ok()?;
+    (render_image.frame_count() > 0).then_some(render_image)
 }
 
 fn address_text_vertical_positions(
@@ -392,6 +434,7 @@ struct VetraWindow {
     menu_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     menu_popup_opening: bool,
     menu_window: Option<WindowHandle<MenuPopupView>>,
+    tab_favicons: HashMap<TabId, Arc<RenderImage>>,
     last_sweep: Instant,
     last_window_title: String,
 }
@@ -544,6 +587,7 @@ impl VetraWindow {
             menu_btn_bounds: Rc::new(RefCell::new(None)),
             menu_popup_opening: false,
             menu_window: None,
+            tab_favicons: HashMap::new(),
             last_sweep: Instant::now(),
             last_window_title: initial_window_title,
         }
@@ -602,14 +646,18 @@ impl VetraWindow {
         for ev in events {
             match ev {
                 EngineEvent::UrlChanged { tab_id, url } => {
+                    let mut origin_changed = false;
                     let updated = if let Some(tab) = self.state.tab_mut(tab_id)
                         && !tab.is_internal()
                     {
-                        tab.url = url.clone();
+                        origin_changed = tab.set_url(url.clone());
                         true
                     } else {
                         false
                     };
+                    if origin_changed {
+                        self.tab_favicons.remove(&tab_id);
+                    }
                     if updated {
                         if self.state.active_tab == Some(tab_id) && !self.address_focused {
                             self.address_input.set_text(url);
@@ -638,6 +686,34 @@ impl VetraWindow {
                         tab.can_go_back = can_go_back;
                         tab.can_go_forward = can_go_forward;
                         needs_redraw = true;
+                    }
+                }
+                EngineEvent::FaviconChanged { tab_id, png_bytes } => {
+                    let is_web_tab = self
+                        .state
+                        .tab_mut(tab_id)
+                        .is_some_and(|tab| !tab.is_internal());
+                    if is_web_tab {
+                        match png_bytes {
+                            Some(bytes) => {
+                                if let Some(render_img) = decode_favicon_render_image(&bytes, cx) {
+                                    if let Some(tab) = self.state.tab_mut(tab_id) {
+                                        tab.favicon_png = Some(Arc::from(bytes));
+                                    }
+                                    self.tab_favicons.insert(tab_id, render_img);
+                                    info!(?tab_id, "Updated tab favicon");
+                                    needs_redraw = true;
+                                }
+                            }
+                            None => {
+                                if let Some(tab) = self.state.tab_mut(tab_id) {
+                                    tab.favicon_png = None;
+                                }
+                                if self.tab_favicons.remove(&tab_id).is_some() {
+                                    needs_redraw = true;
+                                }
+                            }
+                        }
                     }
                 }
                 EngineEvent::HotkeyIntercepted { shortcut } => {
@@ -764,6 +840,7 @@ impl VetraWindow {
     }
 
     fn close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
+        self.tab_favicons.remove(&id);
         let _ = self.engine.discard_tab(id);
         let next = self.state.close_tab(id);
         if let Some(next_id) = next {
@@ -778,18 +855,23 @@ impl VetraWindow {
         if let Some(page) = InternalPage::parse(&url) {
             let localized_title = page.title_in(self.settings.language).to_string();
             if let Some(tab) = self.state.tab_mut(tab_id) {
-                tab.url = page.url().to_string();
+                let _ = tab.set_url(page.url().to_string());
                 tab.title = localized_title;
                 tab.is_loading = false;
                 tab.can_go_back = false;
                 tab.can_go_forward = false;
             }
+            self.tab_favicons.remove(&tab_id);
             let _ = self.engine.discard_tab(tab_id);
             let _ = self.engine.set_active_tab(None);
             let _ = self.engine.focus_host();
         } else {
-            if let Some(tab) = self.state.tab_mut(tab_id) {
-                tab.url = url.clone();
+            let origin_changed = self
+                .state
+                .tab_mut(tab_id)
+                .is_some_and(|tab| tab.set_url(url.clone()));
+            if origin_changed {
+                self.tab_favicons.remove(&tab_id);
             }
             let _ = self.engine.ensure_tab_loaded(tab_id, &url);
             let _ = self.engine.set_active_tab(Some(tab_id));
@@ -1053,6 +1135,7 @@ impl VetraWindow {
                 BrowserCommand::CloseActiveTab => {
                     if let Some(active) = self.state.active_tab {
                         self.select_state.dismiss();
+                        self.tab_favicons.remove(&active);
                         let _ = self.engine.discard_tab(active);
                         let next = self.state.close_tab(active);
                         if let Some(next_id) = next {
@@ -1361,17 +1444,19 @@ impl VetraWindow {
                 &tab_style.base,
             )
             .items_center()
-            .gap_2()
+            .gap(px(6.0))
+            .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX))
             .hover(move |s| apply_hover(s, &hover_decl))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     this.activate_tab(tab_id, cx);
                 }),
-            );
+            )
+            .child(self.render_tab_favicon(tab, is_discarded));
 
             if is_discarded {
-                tab_el = tab_el.child(VectorIcon::new(IconGlyph::Snowflake).size(13.0));
+                tab_el = tab_el.child(VectorIcon::new(IconGlyph::Snowflake).size(12.0));
             }
 
             let tab_el = tab_el
@@ -1385,8 +1470,8 @@ impl VetraWindow {
                         .child(
                             div()
                                 .id(("tab-close", tab_id.0))
-                                .w(px(20.0))
-                                .h(px(20.0))
+                                .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                                .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1395,15 +1480,15 @@ impl VetraWindow {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.close_tab(tab_id, cx);
                                 }))
-                                .child(VectorIcon::new(IconGlyph::Close).size(13.0)),
+                                .child(VectorIcon::new(IconGlyph::Close).size(12.0)),
                         ),
                 );
 
             bar = bar.child(tab_el);
         }
 
-        let btn_decl = self.stylesheet.resolve(None, &["nav-btn"]);
-        let btn_hover = self.stylesheet.resolve_hover(None, &["nav-btn"]);
+        let new_tab_style = resolve_new_tab_btn_style(&self.stylesheet);
+        let btn_hover = new_tab_style.hover;
         let new_tab_btn = apply_style(
             div()
                 .id("new-tab-btn")
@@ -1411,15 +1496,46 @@ impl VetraWindow {
                 .flex()
                 .items_center()
                 .justify_center(),
-            &btn_decl,
+            &new_tab_style.base,
         )
         .hover(move |s| apply_hover(s, &btn_hover))
         .on_click(cx.listener(|this, _, _, cx| {
             this.open_new_tab("https://example.com".to_string(), cx);
         }))
-        .child(nav_icon_slot(IconGlyph::Plus));
+        .child(tab_icon_slot(IconGlyph::Plus));
 
         bar.child(new_tab_btn)
+    }
+
+    fn render_tab_favicon(&self, tab: &vetra_core::Tab, is_discarded: bool) -> gpui::Div {
+        let slot = div()
+            .w(px(TAB_FAVICON_SIZE_PX))
+            .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center();
+
+        match tab.internal_page() {
+            Some(InternalPage::Settings) => {
+                slot.child(VectorIcon::new(IconGlyph::Settings).size(14.0))
+            }
+            Some(InternalPage::About) => slot.child(VectorIcon::new(IconGlyph::Info).size(14.0)),
+            None => {
+                if let Some(render_img) = self.tab_favicons.get(&tab.id).cloned() {
+                    let mut favicon_el = img(render_img)
+                        .w(px(TAB_FAVICON_SIZE_PX))
+                        .h(px(TAB_FAVICON_SIZE_PX))
+                        .flex_shrink_0();
+                    if is_discarded {
+                        favicon_el = favicon_el.opacity(0.55);
+                    }
+                    slot.child(favicon_el)
+                } else {
+                    slot.child(VectorIcon::new(IconGlyph::Globe).size(14.0))
+                }
+            }
+        }
     }
 
     fn render_url_bar(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -1904,6 +2020,17 @@ impl Render for VetraWindow {
     }
 }
 
+fn tab_icon_slot(glyph: IconGlyph) -> gpui::Div {
+    div()
+        .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
+        .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(VectorIcon::new(glyph).size(14.0))
+}
+
 fn nav_icon_slot(glyph: IconGlyph) -> gpui::Div {
     div()
         .w(px(16.0))
@@ -1982,10 +2109,11 @@ fn truncate_title(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_CHROME_FONT_SIZE_PX, NAV_CONTROL_INNER_HEIGHT_PX, TopEdgePointerSample,
-        address_text_vertical_positions, apply_initial_auto_hide, collect_intercepted_shortcuts,
-        format_window_title, nav_label_line_height_ratio, next_top_edge_state,
-        prepare_settings_file_for_reveal, resolve_profile_dir_path,
+        DEFAULT_CHROME_FONT_SIZE_PX, NAV_CONTROL_INNER_HEIGHT_PX, TAB_CONTROL_INNER_HEIGHT_PX,
+        TopEdgePointerSample, address_text_vertical_positions, apply_initial_auto_hide,
+        collect_intercepted_shortcuts, format_window_title, nav_label_line_height_ratio,
+        next_top_edge_state, prepare_settings_file_for_reveal, resolve_new_tab_btn_style,
+        resolve_profile_dir_path,
     };
     use crate::widgets::optical_baseline_delta;
     use gpui::px;
@@ -2325,5 +2453,46 @@ mod tests {
             (f32::from(optical_center_y) - 96.0).abs() < 0.01,
             "expected address input optical text center {optical_center_y:?} to match canvas center 96.0px"
         );
+    }
+
+    #[test]
+    fn tabs_and_new_tab_button_share_compact_outer_height() {
+        let sheet = parse_stylesheet(include_str!("../../../assets/default_theme.css"))
+            .expect("parse default_theme.css");
+        let tab = sheet.resolve(None, &["tab"]);
+        let new_tab_btn = resolve_new_tab_btn_style(&sheet).base;
+
+        let tab_pad = tab.padding.expect("tab padding");
+        let tab_border = tab.border.expect("tab border").width;
+        let btn_pad = new_tab_btn.padding.expect("new-tab-btn padding");
+        let btn_border = new_tab_btn.border.expect("new-tab-btn border").width;
+
+        let tab_outer_h = tab_pad.top + tab_pad.bottom + 2.0 * tab_border + TAB_CONTROL_INNER_HEIGHT_PX;
+        let btn_outer_h = btn_pad.top + btn_pad.bottom + 2.0 * btn_border + TAB_CONTROL_INNER_HEIGHT_PX;
+        let btn_outer_w = btn_pad.left + btn_pad.right + 2.0 * btn_border + TAB_CONTROL_INNER_HEIGHT_PX;
+
+        assert_eq!(tab_outer_h, 28.0);
+        assert_eq!(btn_outer_h, tab_outer_h);
+        assert_eq!(btn_outer_w, 28.0);
+        assert_eq!(tab.font_size, Some(13.0));
+        assert_eq!(new_tab_btn.border_radius, tab.border_radius);
+
+        // Legacy user theme.css without an explicit #new-tab-btn rule must still align with .tab height.
+        let legacy_sheet = parse_stylesheet(
+            r#"
+            .tab { padding: 5px 10px; border-radius: 7px; border: 1px solid #2c3142; }
+            .nav-btn { padding: 8px 14px; border-radius: 4px; border: 1px solid #2d3345; }
+            "#,
+        )
+        .expect("parse legacy css");
+        let legacy_tab = legacy_sheet.resolve(None, &["tab"]);
+        let legacy_btn = resolve_new_tab_btn_style(&legacy_sheet).base;
+        let legacy_tab_pad = legacy_tab.padding.unwrap();
+        let legacy_btn_pad = legacy_btn.padding.unwrap();
+        assert_eq!(
+            legacy_btn_pad.top + legacy_btn_pad.bottom,
+            legacy_tab_pad.top + legacy_tab_pad.bottom
+        );
+        assert_eq!(legacy_btn.border_radius, Some(7.0));
     }
 }

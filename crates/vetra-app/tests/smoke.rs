@@ -1086,3 +1086,195 @@ vetra.log("smoke-internal-back-to-web");
         "unexpected RefCell/panic/FATAL during internal tabs smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn downloads_and_renders_raster_and_svg_favicons_with_404_fallback_in_cef() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    const REAL_ICO_BYTES: &[u8] = include_bytes!("../../../assets/icon.ico");
+    const SAMPLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="5" fill="#3b82f6"/></svg>"##;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+    listener
+        .set_nonblocking(true)
+        .expect("set listener nonblocking");
+    let port = listener.local_addr().expect("local_addr").port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_server = stop.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        while !stop_for_server.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    let (status, content_type, body): (&str, &str, Vec<u8>) = match path {
+                        "/raster" => (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            br#"<!doctype html><html><head><title>Raster Favicon Page</title><link rel="icon" href="/broken-404.png"><link rel="icon" type="image/x-icon" href="/good.ico"></head><body>ok</body></html>"#.to_vec(),
+                        ),
+                        "/good.ico" => ("200 OK", "image/x-icon", REAL_ICO_BYTES.to_vec()),
+                        "/svg" => (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            br#"<!doctype html><html><head><title>SVG Favicon Page</title><link rel="icon" type="image/svg+xml" href="/icon.svg"></head><body>svg</body></html>"#.to_vec(),
+                        ),
+                        "/icon.svg" => ("200 OK", "image/svg+xml", SAMPLE_SVG.to_vec()),
+                        _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+                    };
+
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let work_dir = unique_work_dir("favicons");
+    let profile_dir = work_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+
+    let stdout_path = work_dir.join("stdout.log");
+    let stderr_path = work_dir.join("stderr.log");
+    let stdout_file = File::create(&stdout_path).expect("create stdout.log");
+    let stderr_file = File::create(&stderr_path).expect("create stderr.log");
+
+    let raster_url = format!("http://127.0.0.1:{port}/raster");
+    let svg_url = format!("http://127.0.0.1:{port}/svg");
+
+    let mut child = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn vetra binary");
+    let pid = child.id();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < ready_deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "vetra exited prematurely before GPUI window opened"
+        );
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("GPUI window opened") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    std::thread::sleep(Duration::from_millis(600));
+
+    // 1. Navigate active tab to /raster (first <link> returns 404, second <link> serves /good.png).
+    std::fs::write(
+        profile_dir.join("init.js"),
+        format!(
+            r#"
+vetra.tabs.navigate("{raster_url}");
+vetra.log("smoke-favicon-raster-nav");
+"#
+        ),
+    )
+    .expect("write raster favicon init.js");
+
+    let mut first_favicon_loaded = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "vetra exited prematurely while loading first favicon"
+        );
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("smoke-favicon-raster-nav") && log.contains("Updated tab favicon") {
+            first_favicon_loaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    // Open second tab with SVG favicon and freeze inactive tab 0 to exercise discarded favicon rendering.
+    std::fs::write(
+        profile_dir.join("init.js"),
+        format!(
+            r#"
+vetra.tabs.open("{svg_url}");
+vetra.tabs.discardInactive();
+vetra.log("smoke-favicon-svg-opened");
+"#
+        ),
+    )
+    .expect("write svg favicon init.js");
+
+    let mut second_favicon_loaded = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if child.try_wait().expect("poll child").is_some() {
+            break;
+        }
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("smoke-favicon-svg-opened")
+            && log.matches("Updated tab favicon").count() >= 2
+        {
+            std::thread::sleep(Duration::from_millis(250));
+            second_favicon_loaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
+
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    assert!(
+        first_favicon_loaded,
+        "expected CEF to fall back past 404 icon and load /good.png favicon\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        second_favicon_loaded,
+        "expected CEF to rasterize and deliver /icon.svg favicon on second tab\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("RefCell")
+            && !stderr.contains("RefCell")
+            && !stderr.contains("panicked")
+            && !stderr.contains("FATAL"),
+        "unexpected RefCell/panic/FATAL during CEF favicon smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+}

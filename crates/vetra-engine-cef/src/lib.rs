@@ -1,20 +1,22 @@
 use cef::args::Args;
 use cef::rc::Rc;
 use cef::{
-    App, Browser, BrowserSettings, CefString, Client, CommandLine, DisplayHandler, Frame, ImplApp,
-    ImplBrowser, ImplBrowserHost, ImplClient, ImplCommandLine, ImplDisplayHandler, ImplFrame,
-    ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler, KeyEvent, KeyEventType,
+    App, Browser, BrowserSettings, CefString, CefStringList, Client, CommandLine, DisplayHandler,
+    DownloadImageCallback, Frame, Image, ImplApp, ImplBinaryValue, ImplBrowser, ImplBrowserHost,
+    ImplClient, ImplCommandLine, ImplDisplayHandler, ImplDownloadImageCallback, ImplFrame,
+    ImplImage, ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler, KeyEvent, KeyEventType,
     KeyboardHandler, LifeSpanHandler, LoadHandler, Rect, RuntimeStyle, Settings, WindowInfo,
-    WrapApp, WrapClient, WrapDisplayHandler, WrapKeyboardHandler, WrapLifeSpanHandler,
-    WrapLoadHandler, api_hash, browser_host_create_browser, do_message_loop_work, execute_process,
-    initialize, shutdown, wrap_app, wrap_client, wrap_display_handler, wrap_keyboard_handler,
+    WrapApp, WrapClient, WrapDisplayHandler, WrapDownloadImageCallback, WrapKeyboardHandler,
+    WrapLifeSpanHandler, WrapLoadHandler, api_hash, browser_host_create_browser,
+    do_message_loop_work, execute_process, initialize, shutdown, wrap_app, wrap_client,
+    wrap_display_handler, wrap_download_image_callback, wrap_keyboard_handler,
     wrap_life_span_handler, wrap_load_handler,
 };
 use raw_window_handle::RawWindowHandle;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tracing::{info, warn};
 use vetra_core::TabId;
 use vetra_engine::{EngineError, EngineEvent, ViewportRect, WebEngine};
@@ -74,8 +76,11 @@ enum EngineOp {
 }
 
 struct SharedState {
+    shutting_down: bool,
     browsers: HashMap<TabId, Browser>,
     pending_creates: HashSet<TabId>,
+    pending_navigations: HashMap<TabId, String>,
+    favicon_generations: HashMap<TabId, u64>,
     intercepted_shortcuts: HashSet<String>,
     active_tab: Option<TabId>,
     viewport: ViewportRect,
@@ -96,9 +101,16 @@ wrap_life_span_handler! {
             let Some(browser) = browser else { return };
             let mut state = self.shared.lock().expect("cef state lock");
             let was_expected = state.pending_creates.remove(&self.tab_id);
+            let deferred_url = state.pending_navigations.remove(&self.tab_id);
             state.browsers.insert(self.tab_id, browser.clone());
             if was_expected {
                 state.pending_ops.push(EngineOp::SyncWindows);
+                if let Some(url) = deferred_url {
+                    state.pending_ops.push(EngineOp::Navigate {
+                        tab_id: self.tab_id,
+                        url,
+                    });
+                }
             } else {
                 // Tab was discarded/closed before creation completed; close it cleanly on next tick.
                 state.pending_ops.push(EngineOp::DiscardTab { tab_id: self.tab_id });
@@ -132,6 +144,159 @@ wrap_life_span_handler! {
             let mut state = self.shared.lock().expect("cef state lock");
             state.browsers.remove(&self.tab_id);
             state.pending_creates.remove(&self.tab_id);
+            state.pending_navigations.remove(&self.tab_id);
+            state.favicon_generations.remove(&self.tab_id);
+        }
+    }
+}
+
+const FAVICON_MAX_DOWNLOAD_SIZE_PX: u32 = 32;
+
+/// Reads all strings from a borrowed `&mut CefStringList` without calling `CefStringList::clone()`.
+///
+/// Note: in `cef 158.1`, `CefStringList::clone()` downgrades `BorrowedMut` to `Borrowed`, and
+/// `CefStringList::into_iter()` returns an empty iterator for `Borrowed` lists because it converts
+/// via `From<&mut CefStringList> for *mut _cef_string_list_t`. Re-wrapping the raw `*mut` pointer
+/// preserves `BorrowedMut` (with a no-op `Drop`) so every URL is read cleanly.
+fn collect_cef_string_list(list: &mut CefStringList) -> Vec<String> {
+    let raw: *mut cef::sys::_cef_string_list_t = list.into();
+    if raw.is_null() {
+        return Vec::new();
+    }
+    CefStringList::from(raw).into_iter().collect()
+}
+
+fn normalize_favicon_candidates(urls: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in urls {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn extract_png_from_cef_image(image: &mut Image) -> Option<Vec<u8>> {
+    if image.width() == 0 || image.height() == 0 {
+        return None;
+    }
+    let mut pixel_w = 0;
+    let mut pixel_h = 0;
+    let bin = image
+        .as_png(2.0, 1, Some(&mut pixel_w), Some(&mut pixel_h))
+        .or_else(|| image.as_png(1.0, 1, Some(&mut pixel_w), Some(&mut pixel_h)))?;
+    let size = bin.size();
+    if size == 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; size];
+    let copied = bin.data(Some(&mut bytes), 0);
+    if copied == 0 {
+        return None;
+    }
+    bytes.truncate(copied);
+    Some(bytes)
+}
+
+fn record_downloaded_favicon(
+    shared: &Mutex<SharedState>,
+    tab_id: TabId,
+    generation: u64,
+    png_bytes: Vec<u8>,
+) -> bool {
+    let mut state = shared.lock().expect("cef state lock");
+    if state.shutting_down {
+        return false;
+    }
+    if state.favicon_generations.get(&tab_id) != Some(&generation) {
+        return false;
+    }
+    if !state.browsers.contains_key(&tab_id) && !state.pending_creates.contains(&tab_id) {
+        return false;
+    }
+    state.events.push(EngineEvent::FaviconChanged {
+        tab_id,
+        png_bytes: Some(png_bytes),
+    });
+    true
+}
+
+fn start_next_favicon_download(
+    browser: Option<&mut Browser>,
+    tab_id: TabId,
+    generation: u64,
+    mut candidates: Vec<String>,
+    shared: Weak<Mutex<SharedState>>,
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    let Some(host) = browser.and_then(|b| b.host()) else {
+        return;
+    };
+    let next_url = candidates.remove(0);
+    let cef_url = CefString::from(next_url.as_str());
+    let mut callback = VetraFaviconDownloadCallback::new(tab_id, generation, candidates, shared);
+    host.download_image(
+        Some(&cef_url),
+        1,
+        FAVICON_MAX_DOWNLOAD_SIZE_PX,
+        0,
+        Some(&mut callback),
+    );
+}
+
+wrap_download_image_callback! {
+    struct VetraFaviconDownloadCallback {
+        tab_id: TabId,
+        generation: u64,
+        remaining_urls: Vec<String>,
+        shared: Weak<Mutex<SharedState>>,
+    }
+
+    impl DownloadImageCallback {
+        fn on_download_image_finished(
+            &self,
+            _image_url: Option<&CefString>,
+            _http_status_code: ::std::os::raw::c_int,
+            image: Option<&mut Image>,
+        ) {
+            let Some(shared) = self.shared.upgrade() else {
+                return;
+            };
+            if let Some(png_bytes) = image.and_then(extract_png_from_cef_image) {
+                let _ = record_downloaded_favicon(
+                    &shared,
+                    self.tab_id,
+                    self.generation,
+                    png_bytes,
+                );
+                return;
+            }
+            if self.remaining_urls.is_empty() {
+                return;
+            }
+            let mut browser = {
+                let state = shared.lock().expect("cef state lock");
+                if state.shutting_down
+                    || state.favicon_generations.get(&self.tab_id) != Some(&self.generation)
+                {
+                    return;
+                }
+                state.browsers.get(&self.tab_id).cloned()
+            };
+            start_next_favicon_download(
+                browser.as_mut(),
+                self.tab_id,
+                self.generation,
+                self.remaining_urls.clone(),
+                Arc::downgrade(&shared),
+            );
         }
     }
 }
@@ -168,6 +333,35 @@ wrap_display_handler! {
                     title: title_str,
                 });
             }
+        }
+
+        fn on_favicon_urlchange(
+            &self,
+            browser: Option<&mut Browser>,
+            icon_urls: Option<&mut CefStringList>,
+        ) {
+            let candidates = icon_urls
+                .map(|list| normalize_favicon_candidates(collect_cef_string_list(list)))
+                .unwrap_or_default();
+            if candidates.is_empty() {
+                return;
+            }
+            let generation = {
+                let mut state = self.shared.lock().expect("cef state lock");
+                if state.shutting_down || !state.browsers.contains_key(&self.tab_id) {
+                    return;
+                }
+                let entry = state.favicon_generations.entry(self.tab_id).or_insert(0);
+                *entry = entry.wrapping_add(1);
+                *entry
+            };
+            start_next_favicon_download(
+                browser,
+                self.tab_id,
+                generation,
+                candidates,
+                Arc::downgrade(&self.shared),
+            );
         }
     }
 }
@@ -288,8 +482,11 @@ impl CefEngine {
             initialized: AtomicBool::new(true),
             host_handle: Cell::new(None),
             shared: Arc::new(Mutex::new(SharedState {
+                shutting_down: false,
                 browsers: HashMap::new(),
                 pending_creates: HashSet::new(),
+                pending_navigations: HashMap::new(),
+                favicon_generations: HashMap::new(),
                 intercepted_shortcuts: HashSet::new(),
                 active_tab: None,
                 viewport: ViewportRect::default(),
@@ -385,6 +582,8 @@ impl CefEngine {
         let browser = {
             let mut state = self.shared.lock().expect("cef state lock");
             state.pending_creates.remove(&tab_id);
+            state.pending_navigations.remove(&tab_id);
+            state.favicon_generations.remove(&tab_id);
             state.browsers.remove(&tab_id)
         };
         if let Some(browser) = browser {
@@ -431,13 +630,17 @@ impl CefEngine {
                     }
                 }
                 EngineOp::Navigate { tab_id, url } => {
-                    let browser = self
-                        .shared
-                        .lock()
-                        .expect("cef state lock")
-                        .browsers
-                        .get(&tab_id)
-                        .cloned();
+                    let browser = {
+                        let mut state = self.shared.lock().expect("cef state lock");
+                        if let Some(b) = state.browsers.get(&tab_id).cloned() {
+                            Some(b)
+                        } else {
+                            if state.pending_creates.contains(&tab_id) {
+                                state.pending_navigations.insert(tab_id, url.clone());
+                            }
+                            None
+                        }
+                    };
                     if let Some(browser) = browser
                         && let Some(frame) = browser.main_frame()
                     {
@@ -586,6 +789,7 @@ impl WebEngine for CefEngine {
     fn discard_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
         let mut state = self.shared.lock().expect("cef state lock");
         state.pending_creates.remove(&tab_id);
+        state.pending_navigations.remove(&tab_id);
         state.pending_ops.push(EngineOp::DiscardTab { tab_id });
         Ok(())
     }
@@ -628,8 +832,11 @@ impl WebEngine for CefEngine {
         info!("Shutting down CEF engine");
         let browsers: Vec<Browser> = {
             let mut state = self.shared.lock().expect("cef state lock");
+            state.shutting_down = true;
             state.pending_ops.clear();
             state.pending_creates.clear();
+            state.pending_navigations.clear();
+            state.favicon_generations.clear();
             state.browsers.values().cloned().collect()
         };
         for browser in browsers {
@@ -837,8 +1044,11 @@ mod tests {
 
     fn test_shared_state(shortcuts: &[&str]) -> Mutex<SharedState> {
         Mutex::new(SharedState {
+            shutting_down: false,
             browsers: HashMap::new(),
             pending_creates: HashSet::new(),
+            pending_navigations: HashMap::new(),
+            favicon_generations: HashMap::new(),
             intercepted_shortcuts: shortcuts.iter().map(|s| (*s).to_string()).collect(),
             active_tab: None,
             viewport: ViewportRect::default(),
@@ -922,5 +1132,52 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn normalizes_favicon_candidates_and_rejects_stale_or_discarded_favicon_downloads() {
+        let candidates = normalize_favicon_candidates(vec![
+            "  ".to_string(),
+            "https://site.test/favicon.svg".to_string(),
+            "https://site.test/favicon.svg ".to_string(),
+            "https://site.test/favicon.ico".to_string(),
+        ]);
+        assert_eq!(
+            candidates,
+            vec![
+                "https://site.test/favicon.svg".to_string(),
+                "https://site.test/favicon.ico".to_string(),
+            ]
+        );
+
+        let shared = test_shared_state(&[]);
+        let tab = TabId(7);
+        {
+            let mut st = shared.lock().unwrap();
+            st.pending_creates.insert(tab);
+            st.favicon_generations.insert(tab, 2);
+        }
+
+        // Stale generation 1 from previous navigation must be ignored.
+        assert!(!record_downloaded_favicon(&shared, tab, 1, vec![1, 2, 3]));
+        assert!(shared.lock().unwrap().events.is_empty());
+
+        // Matching generation 2 while tab is live queues FaviconChanged.
+        assert!(record_downloaded_favicon(&shared, tab, 2, vec![8, 9]));
+        assert_eq!(
+            std::mem::take(&mut shared.lock().unwrap().events),
+            vec![EngineEvent::FaviconChanged {
+                tab_id: tab,
+                png_bytes: Some(vec![8, 9]),
+            }]
+        );
+
+        // Once tab is closed/discarded from CEF state, in-flight callbacks are dropped cleanly.
+        {
+            let mut st = shared.lock().unwrap();
+            st.pending_creates.remove(&tab);
+        }
+        assert!(!record_downloaded_favicon(&shared, tab, 2, vec![4, 5]));
+        assert!(shared.lock().unwrap().events.is_empty());
     }
 }

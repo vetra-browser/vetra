@@ -38,6 +38,10 @@ pub enum EngineEvent {
         can_go_back: bool,
         can_go_forward: bool,
     },
+    FaviconChanged {
+        tab_id: TabId,
+        png_bytes: Option<Vec<u8>>,
+    },
     HotkeyIntercepted {
         shortcut: String,
     },

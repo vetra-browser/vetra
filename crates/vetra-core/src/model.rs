@@ -1,6 +1,7 @@
 use crate::i18n::Language;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -70,6 +71,8 @@ pub struct Tab {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub is_loading: bool,
+    #[serde(skip)]
+    pub favicon_png: Option<Arc<[u8]>>,
     #[serde(skip, default = "Instant::now")]
     pub last_active_at: Instant,
 }
@@ -102,6 +105,7 @@ impl Tab {
             can_go_back: false,
             can_go_forward: false,
             is_loading: false,
+            favicon_png: None,
             last_active_at: Instant::now(),
         }
     }
@@ -112,6 +116,20 @@ impl Tab {
 
     pub fn is_internal(&self) -> bool {
         self.internal_page().is_some()
+    }
+
+    /// Updates `self.url`, keeping a cached site `favicon_png` only when staying on the same
+    /// HTTP(S) origin. Returns `true` if the origin changed (clearing any cached `favicon_png`).
+    pub fn set_url(&mut self, new_url: String) -> bool {
+        let same_site = match (url_origin_key(&self.url), url_origin_key(&new_url)) {
+            (Some(prev), Some(next)) => prev == next,
+            _ => false,
+        };
+        self.url = new_url;
+        if !same_site {
+            self.favicon_png = None;
+        }
+        !same_site
     }
 }
 
@@ -407,6 +425,31 @@ pub fn normalize_url(input: &str) -> String {
     format!("https://duckduckgo.com/?q={encoded}")
 }
 
+/// Extracts a normalized `scheme://authority` key for `http://` and `https://` URLs so
+/// same-site SPA / fragment navigations preserve the tab's favicon while cross-origin
+/// or internal (`vetra://`, `about:`, `data:`) navigations clear stale favicons.
+pub fn url_origin_key(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest[..authority_end].trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}://{}",
+        scheme.to_ascii_lowercase(),
+        host_port.to_ascii_lowercase()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,5 +573,58 @@ mod tests {
         assert_eq!(state.tab_mut(settings).unwrap().title, "Settings");
         assert_eq!(state.tab_mut(about).unwrap().title, "About");
         assert_eq!(state.tab_mut(web).unwrap().title, "Example Domain");
+    }
+
+    #[test]
+    fn retains_favicon_across_same_origin_and_discard_but_clears_on_cross_origin() {
+        let mut state = BrowserState::new(DiscardPolicy {
+            max_live_tabs: 1,
+            idle_discard_after: Duration::from_secs(60),
+            protect_pinned: true,
+        });
+        let t1 = state.open_tab("https://github.com/rust-lang/rust", true);
+        let sample_png: Arc<[u8]> = Arc::from([0x89, b'P', b'N', b'G'].as_slice());
+        state.tab_mut(t1).unwrap().favicon_png = Some(sample_png.clone());
+
+        // Same-origin SPA/path/hash navigation preserves favicon.
+        assert!(
+            !state
+                .tab_mut(t1)
+                .unwrap()
+                .set_url("https://GitHub.com/rust-lang/cargo#readme".to_string())
+        );
+        assert_eq!(
+            state.tab_mut(t1).unwrap().favicon_png.as_deref(),
+            Some(sample_png.as_ref())
+        );
+
+        // Discarding tab (LRU or manual freeze) retains cached favicon for inactive tab strip.
+        let _t2 = state.open_tab("https://example.org", true);
+        assert_eq!(
+            state.tab_mut(t1).unwrap().lifecycle,
+            TabLifecycle::Discarded
+        );
+        assert_eq!(
+            state.tab_mut(t1).unwrap().favicon_png.as_deref(),
+            Some(sample_png.as_ref())
+        );
+
+        // Navigating to a different origin or internal page clears stale favicon.
+        assert!(
+            state
+                .tab_mut(t1)
+                .unwrap()
+                .set_url("https://news.ycombinator.com/".to_string())
+        );
+        assert!(state.tab_mut(t1).unwrap().favicon_png.is_none());
+
+        state.tab_mut(t1).unwrap().favicon_png = Some(sample_png);
+        assert!(
+            state
+                .tab_mut(t1)
+                .unwrap()
+                .set_url("vetra://settings".to_string())
+        );
+        assert!(state.tab_mut(t1).unwrap().favicon_png.is_none());
     }
 }
