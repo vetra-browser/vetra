@@ -8,10 +8,11 @@ use vetra_ui::{AppConfig, run_app};
 const DEFAULT_THEME_CSS: &str = include_str!("../../../assets/default_theme.css");
 const DEFAULT_INIT_JS: &str = include_str!("../../../assets/default_init.js");
 
-fn ensure_profile_files(profile_dir: &Path) -> (PathBuf, PathBuf) {
+fn ensure_profile_files(profile_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let _ = std::fs::create_dir_all(profile_dir);
     let theme_path = profile_dir.join("theme.css");
     let script_path = profile_dir.join("init.js");
+    let settings_path = profile_dir.join("settings.cfg");
 
     if !theme_path.exists() {
         let _ = std::fs::write(&theme_path, DEFAULT_THEME_CSS);
@@ -19,7 +20,7 @@ fn ensure_profile_files(profile_dir: &Path) -> (PathBuf, PathBuf) {
     if !script_path.exists() {
         let _ = std::fs::write(&script_path, DEFAULT_INIT_JS);
     }
-    (theme_path, script_path)
+    (theme_path, script_path, settings_path)
 }
 
 fn main() {
@@ -38,13 +39,14 @@ fn main() {
     let profile_dir = std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join("profile");
-    let (theme_path, script_path) = ensure_profile_files(&profile_dir);
+    let (theme_path, script_path, settings_path) = ensure_profile_files(&profile_dir);
 
     let engine: Box<dyn WebEngine> = build_engine(&profile_dir);
     info!(
         backend = engine.backend_name(),
         theme = %theme_path.display(),
         script = %script_path.display(),
+        settings = %settings_path.display(),
         "Starting Vetra MVP v0.1"
     );
 
@@ -53,6 +55,8 @@ fn main() {
         AppConfig {
             theme_path,
             script_path,
+            settings_path,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             initial_urls: vec![
                 "https://example.com".to_string(),
                 "https://www.rust-lang.org".to_string(),

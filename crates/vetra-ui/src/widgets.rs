@@ -1,0 +1,1419 @@
+//! Reusable native GPUI widget kit for Vetra dialogs, menus, and panels.
+//!
+//! Design invariants baked into every interactive primitive:
+//! - Standard OS arrow cursor on desktop controls (never web-style `cursor_pointer`).
+//! - Click activation on `MouseUp` (Left) while stopping `MouseDown` propagation.
+//! - Explicit Flexbox sizing guards (`flex_shrink_0` on fixed controls/icons,
+//!   `flex_1` + `min_w(px(0.0))` on text columns) so long localized strings wrap
+//!   or truncate cleanly without crushing adjacent indicators.
+//! - Crisp DPI-independent vector glyphs via GPUI `PathBuilder` (zero icon-font dependencies).
+
+use gpui::{
+    AnyElement, App, FocusHandle, Hsla, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton,
+    MouseUpEvent, PathBuilder, PathStyle, RenderOnce, SharedString, StrokeOptions, Window, canvas,
+    div, point, prelude::*, px, rgba,
+};
+use vetra_core::StyleSheet;
+use vetra_core::style::Background;
+
+use crate::style_bridge::to_hsla;
+
+pub type ClickHandler = Box<dyn Fn(&MouseUpEvent, &mut Window, &mut App)>;
+pub type KeyDownHandler = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
+
+pub const MENU_POPUP_DEFAULT_WIDTH: f32 = 176.0;
+pub const MENU_POPUP_BORDER_PX: f32 = 1.0;
+pub const MENU_POPUP_PADDING_PX: f32 = 4.0;
+pub const MENU_ITEM_HEIGHT_PX: f32 = 32.0;
+pub const MENU_DIVIDER_MARGIN_Y_PX: f32 = 3.0;
+pub const MENU_DIVIDER_HEIGHT_PX: f32 = 1.0;
+
+/// Exact outer pixel height for a `PopupShell` containing `items` menu rows and `dividers`.
+pub const fn menu_popup_height(items: usize, dividers: usize) -> f32 {
+    2.0 * MENU_POPUP_BORDER_PX
+        + 2.0 * MENU_POPUP_PADDING_PX
+        + (items as f32) * MENU_ITEM_HEIGHT_PX
+        + (dividers as f32) * (2.0 * MENU_DIVIDER_MARGIN_Y_PX + MENU_DIVIDER_HEIGHT_PX)
+}
+
+/// Shared color tokens for dialogs, popups, and reusable widgets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiPalette {
+    pub window_bg: Hsla,
+    pub popup_bg: Hsla,
+    pub popup_border: Hsla,
+    pub popup_item_hover_bg: Hsla,
+    pub card_bg: Hsla,
+    pub card_hover_bg: Hsla,
+    pub card_border: Hsla,
+    pub card_hover_border: Hsla,
+    pub control_bg: Hsla,
+    pub control_hover_bg: Hsla,
+    pub control_border: Hsla,
+    pub accent_bg: Hsla,
+    pub accent_hover_bg: Hsla,
+    pub accent_border: Hsla,
+    pub danger_bg: Hsla,
+    pub danger_hover_bg: Hsla,
+    pub danger_border: Hsla,
+    pub danger_text: Hsla,
+    pub divider: Hsla,
+    pub text_strong: Hsla,
+    pub text_primary: Hsla,
+    pub text_secondary: Hsla,
+    pub text_muted: Hsla,
+    pub text_subtle: Hsla,
+}
+
+impl Default for UiPalette {
+    fn default() -> Self {
+        Self::dark()
+    }
+}
+
+impl UiPalette {
+    pub fn dark() -> Self {
+        Self {
+            window_bg: rgba(0x14171fff).into(),
+            popup_bg: rgba(0x1b1f2aff).into(),
+            popup_border: rgba(0x32394dff).into(),
+            popup_item_hover_bg: rgba(0x2a3142ff).into(),
+            card_bg: rgba(0x1f2431ff).into(),
+            card_hover_bg: rgba(0x262c3cff).into(),
+            card_border: rgba(0x2d3447ff).into(),
+            card_hover_border: rgba(0x3d465eff).into(),
+            control_bg: rgba(0x252b3aff).into(),
+            control_hover_bg: rgba(0x31394eff).into(),
+            control_border: rgba(0x384158ff).into(),
+            accent_bg: rgba(0x3b82f6ff).into(),
+            accent_hover_bg: rgba(0x2563ebff).into(),
+            accent_border: rgba(0x60a5faff).into(),
+            danger_bg: rgba(0x7f1d1dff).into(),
+            danger_hover_bg: rgba(0x991b1bff).into(),
+            danger_border: rgba(0xdc2626ff).into(),
+            danger_text: rgba(0xfca5a5ff).into(),
+            divider: rgba(0x2b3245ff).into(),
+            text_strong: rgba(0xffffffff).into(),
+            text_primary: rgba(0xe6e9f2ff).into(),
+            text_secondary: rgba(0x9ca6baff).into(),
+            text_muted: rgba(0x8892a8ff).into(),
+            text_subtle: rgba(0x737d92ff).into(),
+        }
+    }
+
+    /// Adapts widget tokens to solid colors defined in the user's `theme.css`,
+    /// falling back to `UiPalette::dark()` defaults for unspecified or gradient tokens.
+    pub fn from_stylesheet(sheet: &StyleSheet) -> Self {
+        let mut p = Self::dark();
+
+        let root = sheet.resolve(Some("root"), &[]);
+        if let Some(Background::Solid(bg)) = root.background {
+            p.window_bg = to_hsla(bg);
+        }
+        if let Some(fg) = root.color {
+            p.text_primary = to_hsla(fg);
+        }
+
+        let chrome = sheet.resolve(Some("chrome"), &[]);
+        if let Some(Background::Solid(bg)) = chrome.background {
+            p.popup_bg = to_hsla(bg);
+        }
+        if let Some(border) = chrome.border_bottom.or(chrome.border) {
+            p.popup_border = to_hsla(border.color);
+            p.divider = to_hsla(border.color);
+        }
+
+        let tab = sheet.resolve(None, &["tab"]);
+        if let Some(Background::Solid(bg)) = tab.background {
+            p.card_bg = to_hsla(bg);
+        }
+        if let Some(border) = tab.border {
+            p.card_border = to_hsla(border.color);
+        }
+
+        let tab_hover = sheet.resolve_hover(None, &["tab"]);
+        if let Some(Background::Solid(bg)) = tab_hover.background {
+            p.card_hover_bg = to_hsla(bg);
+            p.popup_item_hover_bg = to_hsla(bg);
+        }
+        if let Some(border_color) = tab_hover.border_color.or(tab_hover.border.map(|b| b.color)) {
+            p.card_hover_border = to_hsla(border_color);
+        }
+
+        let nav_btn = sheet.resolve(None, &["nav-btn"]);
+        if let Some(Background::Solid(bg)) = nav_btn.background {
+            p.control_bg = to_hsla(bg);
+        }
+        if let Some(border) = nav_btn.border {
+            p.control_border = to_hsla(border.color);
+        }
+
+        let nav_hover = sheet.resolve_hover(None, &["nav-btn"]);
+        if let Some(Background::Solid(bg)) = nav_hover.background {
+            p.control_hover_bg = to_hsla(bg);
+        }
+
+        let active_tab = sheet.resolve(None, &["tab", "active"]);
+        if let Some(Background::Solid(bg)) = active_tab.background {
+            p.accent_bg = to_hsla(bg);
+            p.accent_hover_bg = to_hsla(bg);
+        }
+
+        p
+    }
+}
+
+/// Built-in crisp vector glyphs drawn with `PathBuilder`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconGlyph {
+    Check,
+    Close,
+    Menu,
+    ChevronRight,
+}
+
+#[derive(IntoElement)]
+pub struct VectorIcon {
+    glyph: IconGlyph,
+    size_px: f32,
+    stroke_width: f32,
+    color: Hsla,
+}
+
+impl VectorIcon {
+    pub fn new(glyph: IconGlyph) -> Self {
+        Self {
+            glyph,
+            size_px: 14.0,
+            stroke_width: 1.8,
+            color: rgba(0xffffffff).into(),
+        }
+    }
+
+    pub fn size(mut self, size_px: f32) -> Self {
+        self.size_px = size_px;
+        self
+    }
+
+    pub fn stroke_width(mut self, stroke_width: f32) -> Self {
+        self.stroke_width = stroke_width;
+        self
+    }
+
+    pub fn color(mut self, color: impl Into<Hsla>) -> Self {
+        self.color = color.into();
+        self
+    }
+}
+
+impl RenderOnce for VectorIcon {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let glyph = self.glyph;
+        let stroke_width = self.stroke_width;
+        let color = self.color;
+
+        div()
+            .w(px(self.size_px))
+            .h(px(self.size_px))
+            .flex_shrink_0()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let ox = bounds.origin.x;
+                        let oy = bounds.origin.y;
+                        let w = bounds.size.width;
+                        let h = bounds.size.height;
+
+                        let make_builder = || {
+                            PathBuilder::stroke(px(stroke_width)).with_style(PathStyle::Stroke(
+                                StrokeOptions {
+                                    line_width: stroke_width,
+                                    line_cap: LineCap::Round,
+                                    line_join: LineJoin::Round,
+                                    ..Default::default()
+                                },
+                            ))
+                        };
+
+                        match glyph {
+                            IconGlyph::Check => {
+                                let mut b = make_builder();
+                                b.move_to(point(ox + w * 0.20, oy + h * 0.52));
+                                b.line_to(point(ox + w * 0.42, oy + h * 0.74));
+                                b.line_to(point(ox + w * 0.80, oy + h * 0.26));
+                                if let Ok(path) = b.build() {
+                                    window.paint_path(path, color);
+                                }
+                            }
+                            IconGlyph::Close => {
+                                let mut b1 = make_builder();
+                                b1.move_to(point(ox + w * 0.24, oy + h * 0.24));
+                                b1.line_to(point(ox + w * 0.76, oy + h * 0.76));
+                                if let Ok(path) = b1.build() {
+                                    window.paint_path(path, color);
+                                }
+                                let mut b2 = make_builder();
+                                b2.move_to(point(ox + w * 0.76, oy + h * 0.24));
+                                b2.line_to(point(ox + w * 0.24, oy + h * 0.76));
+                                if let Ok(path) = b2.build() {
+                                    window.paint_path(path, color);
+                                }
+                            }
+                            IconGlyph::Menu => {
+                                for y_ratio in [0.26_f32, 0.50, 0.74] {
+                                    let mut b = make_builder();
+                                    b.move_to(point(ox + w * 0.18, oy + h * y_ratio));
+                                    b.line_to(point(ox + w * 0.82, oy + h * y_ratio));
+                                    if let Ok(path) = b.build() {
+                                        window.paint_path(path, color);
+                                    }
+                                }
+                            }
+                            IconGlyph::ChevronRight => {
+                                let mut b = make_builder();
+                                b.move_to(point(ox + w * 0.36, oy + h * 0.22));
+                                b.line_to(point(ox + w * 0.64, oy + h * 0.50));
+                                b.line_to(point(ox + w * 0.36, oy + h * 0.78));
+                                if let Ok(path) = b.build() {
+                                    window.paint_path(path, color);
+                                }
+                            }
+                        }
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonVariant {
+    Secondary,
+    Primary,
+    Ghost,
+    Danger,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonSize {
+    Sm,
+    Md,
+}
+
+#[derive(IntoElement)]
+pub struct Button {
+    label: SharedString,
+    icon: Option<IconGlyph>,
+    variant: ButtonVariant,
+    size: ButtonSize,
+    disabled: bool,
+    palette: UiPalette,
+    on_click: Option<ClickHandler>,
+}
+
+impl Button {
+    pub fn new(label: impl Into<SharedString>) -> Self {
+        Self {
+            label: label.into(),
+            icon: None,
+            variant: ButtonVariant::Secondary,
+            size: ButtonSize::Md,
+            disabled: false,
+            palette: UiPalette::default(),
+            on_click: None,
+        }
+    }
+
+    pub fn variant(mut self, variant: ButtonVariant) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    pub fn primary(mut self) -> Self {
+        self.variant = ButtonVariant::Primary;
+        self
+    }
+
+    pub fn ghost(mut self) -> Self {
+        self.variant = ButtonVariant::Ghost;
+        self
+    }
+
+    pub fn danger(mut self) -> Self {
+        self.variant = ButtonVariant::Danger;
+        self
+    }
+
+    pub fn size(mut self, size: ButtonSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub fn icon(mut self, icon: IconGlyph) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Button {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let (px_val, py_val, text_px, radius_px) = match self.size {
+            ButtonSize::Sm => (10.0, 4.0, 12.0, 5.0),
+            ButtonSize::Md => (14.0, 6.0, 13.0, 6.0),
+        };
+
+        let (bg, hover_bg, border, fg, hover_fg) = match self.variant {
+            ButtonVariant::Secondary => (
+                Some(p.control_bg),
+                p.control_hover_bg,
+                Some(p.control_border),
+                p.text_primary,
+                p.text_strong,
+            ),
+            ButtonVariant::Primary => (
+                Some(p.accent_bg),
+                p.accent_hover_bg,
+                Some(p.accent_border),
+                p.text_strong,
+                p.text_strong,
+            ),
+            ButtonVariant::Ghost => (
+                None,
+                p.control_hover_bg,
+                None,
+                p.text_primary,
+                p.text_strong,
+            ),
+            ButtonVariant::Danger => (
+                Some(p.danger_bg),
+                p.danger_hover_bg,
+                Some(p.danger_border),
+                p.text_strong,
+                p.text_strong,
+            ),
+        };
+
+        let mut el = div()
+            .px(px(px_val))
+            .py(px(py_val))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .rounded(px(radius_px))
+            .text_size(px(text_px))
+            .line_height(px(text_px + 5.0))
+            .text_color(fg);
+
+        if let Some(bg_color) = bg {
+            el = el.bg(bg_color);
+        }
+        if let Some(border_color) = border {
+            el = el.border_1().border_color(border_color);
+        }
+
+        if let Some(glyph) = self.icon {
+            el = el.child(VectorIcon::new(glyph).size(text_px).color(fg));
+        }
+        el = el.child(self.label);
+
+        if self.disabled {
+            el.opacity(0.45)
+        } else {
+            el = el
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                });
+            if let Some(handler) = self.on_click {
+                el = el.on_mouse_up(MouseButton::Left, handler);
+            }
+            el
+        }
+    }
+}
+
+#[derive(IntoElement)]
+pub struct IconButton {
+    glyph: IconGlyph,
+    box_size_px: f32,
+    icon_size_px: f32,
+    ghost: bool,
+    disabled: bool,
+    palette: UiPalette,
+    on_click: Option<ClickHandler>,
+}
+
+impl IconButton {
+    pub fn new(glyph: IconGlyph) -> Self {
+        Self {
+            glyph,
+            box_size_px: 28.0,
+            icon_size_px: 14.0,
+            ghost: false,
+            disabled: false,
+            palette: UiPalette::default(),
+            on_click: None,
+        }
+    }
+
+    pub fn box_size(mut self, box_size_px: f32) -> Self {
+        self.box_size_px = box_size_px;
+        self
+    }
+
+    pub fn icon_size(mut self, icon_size_px: f32) -> Self {
+        self.icon_size_px = icon_size_px;
+        self
+    }
+
+    pub fn ghost(mut self) -> Self {
+        self.ghost = true;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for IconButton {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let mut el = div()
+            .w(px(self.box_size_px))
+            .h(px(self.box_size_px))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .child(
+                VectorIcon::new(self.glyph)
+                    .size(self.icon_size_px)
+                    .color(p.text_primary),
+            );
+
+        if !self.ghost {
+            el = el.bg(p.control_bg).border_1().border_color(p.control_border);
+        }
+
+        if self.disabled {
+            el.opacity(0.45)
+        } else {
+            let hover_bg = p.control_hover_bg;
+            el = el
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                });
+            if let Some(handler) = self.on_click {
+                el = el.on_mouse_up(MouseButton::Left, handler);
+            }
+            el
+        }
+    }
+}
+
+#[derive(IntoElement)]
+pub struct Checkbox {
+    checked: bool,
+    disabled: bool,
+    palette: UiPalette,
+    on_click: Option<ClickHandler>,
+}
+
+impl Checkbox {
+    pub fn new(checked: bool) -> Self {
+        Self {
+            checked,
+            disabled: false,
+            palette: UiPalette::default(),
+            on_click: None,
+        }
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Checkbox {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let bg = if self.checked {
+            p.accent_bg
+        } else {
+            p.control_bg
+        };
+        let border = if self.checked {
+            p.accent_border
+        } else {
+            p.control_border
+        };
+
+        let mut el = div()
+            .w(px(18.0))
+            .h(px(18.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .bg(bg)
+            .border_1()
+            .border_color(border);
+
+        if self.checked {
+            el = el.child(
+                VectorIcon::new(IconGlyph::Check)
+                    .size(14.0)
+                    .stroke_width(2.0)
+                    .color(p.text_strong),
+            );
+        }
+
+        if self.disabled {
+            el.opacity(0.45)
+        } else if let Some(handler) = self.on_click {
+            el.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_up(MouseButton::Left, handler)
+        } else {
+            el
+        }
+    }
+}
+
+#[derive(IntoElement)]
+pub struct Switch {
+    checked: bool,
+    disabled: bool,
+    palette: UiPalette,
+    on_click: Option<ClickHandler>,
+}
+
+impl Switch {
+    pub fn new(checked: bool) -> Self {
+        Self {
+            checked,
+            disabled: false,
+            palette: UiPalette::default(),
+            on_click: None,
+        }
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Switch {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let track_bg = if self.checked {
+            p.accent_bg
+        } else {
+            p.control_bg
+        };
+        let track_border = if self.checked {
+            p.accent_border
+        } else {
+            p.control_border
+        };
+
+        let thumb = div()
+            .w(px(12.0))
+            .h(px(12.0))
+            .flex_shrink_0()
+            .rounded(px(99.0))
+            .bg(p.text_strong);
+
+        let mut el = div()
+            .w(px(32.0))
+            .h(px(18.0))
+            .px(px(2.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .rounded(px(99.0))
+            .bg(track_bg)
+            .border_1()
+            .border_color(track_border);
+
+        el = if self.checked {
+            el.justify_end()
+        } else {
+            el.justify_start()
+        };
+        el = el.child(thumb);
+
+        if self.disabled {
+            el.opacity(0.45)
+        } else if let Some(handler) = self.on_click {
+            el.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_up(MouseButton::Left, handler)
+        } else {
+            el
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToggleKind {
+    Checkbox,
+    Switch,
+}
+
+#[derive(IntoElement)]
+pub struct SettingToggleRow {
+    title: SharedString,
+    description: Option<SharedString>,
+    checked: bool,
+    kind: ToggleKind,
+    disabled: bool,
+    palette: UiPalette,
+    on_click: Option<ClickHandler>,
+}
+
+impl SettingToggleRow {
+    pub fn new(title: impl Into<SharedString>, checked: bool) -> Self {
+        Self {
+            title: title.into(),
+            description: None,
+            checked,
+            kind: ToggleKind::Checkbox,
+            disabled: false,
+            palette: UiPalette::default(),
+            on_click: None,
+        }
+    }
+
+    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    pub fn kind(mut self, kind: ToggleKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn as_switch(mut self) -> Self {
+        self.kind = ToggleKind::Switch;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for SettingToggleRow {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+
+        let indicator: AnyElement = match self.kind {
+            ToggleKind::Checkbox => Checkbox::new(self.checked)
+                .palette(p)
+                .into_any_element(),
+            ToggleKind::Switch => Switch::new(self.checked)
+                .palette(p)
+                .into_any_element(),
+        };
+
+        let mut text_col = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .text_color(p.text_strong)
+                    .child(self.title),
+            );
+
+        if let Some(desc) = self.description {
+            text_col = text_col.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(p.text_secondary)
+                    .child(desc),
+            );
+        }
+
+        let mut row = div()
+            .w_full()
+            .p(px(12.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .rounded(px(8.0))
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(p.card_border);
+
+        row = match self.kind {
+            ToggleKind::Checkbox => row.child(indicator).child(text_col),
+            ToggleKind::Switch => row.child(text_col).child(indicator),
+        };
+
+        if self.disabled {
+            row.opacity(0.45)
+        } else {
+            let hover_bg = p.card_hover_bg;
+            let hover_border = p.card_hover_border;
+            row = row
+                .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                });
+            if let Some(handler) = self.on_click {
+                row = row.on_mouse_up(MouseButton::Left, handler);
+            }
+            row
+        }
+    }
+}
+
+#[derive(IntoElement)]
+pub struct MenuItem {
+    label: SharedString,
+    hint: Option<SharedString>,
+    icon: Option<IconGlyph>,
+    danger: bool,
+    disabled: bool,
+    palette: UiPalette,
+    on_click: Option<ClickHandler>,
+}
+
+impl MenuItem {
+    pub fn new(label: impl Into<SharedString>) -> Self {
+        Self {
+            label: label.into(),
+            hint: None,
+            icon: None,
+            danger: false,
+            disabled: false,
+            palette: UiPalette::default(),
+            on_click: None,
+        }
+    }
+
+    pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub fn icon(mut self, icon: IconGlyph) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for MenuItem {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let fg = if self.danger {
+            p.danger_text
+        } else {
+            p.text_primary
+        };
+        let hover_bg = if self.danger {
+            p.danger_bg
+        } else {
+            p.popup_item_hover_bg
+        };
+        let hover_fg = p.text_strong;
+
+        let mut row = div()
+            .w_full()
+            .h(px(MENU_ITEM_HEIGHT_PX))
+            .px(px(10.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(5.0))
+            .text_size(px(13.0))
+            .line_height(px(18.0))
+            .text_color(fg);
+
+        if let Some(glyph) = self.icon {
+            row = row.child(VectorIcon::new(glyph).size(13.0).color(fg));
+        }
+
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .child(self.label),
+        );
+
+        if let Some(hint) = self.hint {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .text_color(p.text_subtle)
+                    .child(hint),
+            );
+        }
+
+        if self.disabled {
+            row.opacity(0.45)
+        } else {
+            row = row
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                });
+            if let Some(handler) = self.on_click {
+                row = row.on_mouse_up(MouseButton::Left, handler);
+            }
+            row
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DividerScope {
+    Dialog,
+    Menu,
+}
+
+#[derive(IntoElement)]
+pub struct Divider {
+    scope: DividerScope,
+    palette: UiPalette,
+}
+
+impl Divider {
+    pub fn dialog() -> Self {
+        Self {
+            scope: DividerScope::Dialog,
+            palette: UiPalette::default(),
+        }
+    }
+
+    pub fn menu() -> Self {
+        Self {
+            scope: DividerScope::Menu,
+            palette: UiPalette::default(),
+        }
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+}
+
+impl RenderOnce for Divider {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        match self.scope {
+            DividerScope::Dialog => div()
+                .w_full()
+                .h(px(1.0))
+                .flex_shrink_0()
+                .bg(self.palette.divider),
+            DividerScope::Menu => div()
+                .mx(px(6.0))
+                .my(px(MENU_DIVIDER_MARGIN_Y_PX))
+                .h(px(MENU_DIVIDER_HEIGHT_PX))
+                .flex_shrink_0()
+                .bg(self.palette.divider),
+        }
+    }
+}
+
+#[derive(IntoElement)]
+pub struct SectionHeader {
+    title: SharedString,
+    palette: UiPalette,
+}
+
+impl SectionHeader {
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        Self {
+            title: title.into(),
+            palette: UiPalette::default(),
+        }
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+}
+
+impl RenderOnce for SectionHeader {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        div()
+            .text_size(px(12.0))
+            .text_color(self.palette.text_muted)
+            .child(self.title)
+    }
+}
+
+#[derive(IntoElement)]
+pub struct KeyValueRow {
+    label: SharedString,
+    value: SharedString,
+    label_width_px: f32,
+    palette: UiPalette,
+}
+
+impl KeyValueRow {
+    pub fn new(label: impl Into<SharedString>, value: impl Into<SharedString>) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into(),
+            label_width_px: 90.0,
+            palette: UiPalette::default(),
+        }
+    }
+
+    pub fn label_width(mut self, label_width_px: f32) -> Self {
+        self.label_width_px = label_width_px;
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+}
+
+impl RenderOnce for KeyValueRow {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .gap(px(8.0))
+            .text_size(px(13.0))
+            .child(
+                div()
+                    .w(px(self.label_width_px))
+                    .flex_shrink_0()
+                    .text_color(p.text_muted)
+                    .child(self.label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_color(p.text_primary)
+                    .child(self.value),
+            )
+    }
+}
+
+#[derive(IntoElement)]
+pub struct CaptionText {
+    text: SharedString,
+    palette: UiPalette,
+}
+
+impl CaptionText {
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            palette: UiPalette::default(),
+        }
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+}
+
+impl RenderOnce for CaptionText {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        div()
+            .w_full()
+            .text_size(px(11.0))
+            .text_color(self.palette.text_subtle)
+            .child(self.text)
+    }
+}
+
+/// Framed outer container for `WindowKind::PopUp` menus.
+#[derive(IntoElement)]
+pub struct PopupShell {
+    focus_handle: FocusHandle,
+    close_on_escape: bool,
+    palette: UiPalette,
+    on_key_down: Option<KeyDownHandler>,
+    children: Vec<AnyElement>,
+}
+
+impl PopupShell {
+    pub fn new(focus_handle: FocusHandle) -> Self {
+        Self {
+            focus_handle,
+            close_on_escape: true,
+            palette: UiPalette::default(),
+            on_key_down: None,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn close_on_escape(mut self, enabled: bool) -> Self {
+        self.close_on_escape = enabled;
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn on_key_down(
+        mut self,
+        handler: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_key_down = Some(Box::new(handler));
+        self
+    }
+
+    pub fn child(mut self, child: impl IntoElement) -> Self {
+        self.children.push(child.into_any_element());
+        self
+    }
+}
+
+impl RenderOnce for PopupShell {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let close_on_escape = self.close_on_escape;
+        let extra_handler = self.on_key_down;
+
+        div()
+            .size_full()
+            .p(px(MENU_POPUP_PADDING_PX))
+            .flex()
+            .flex_col()
+            .bg(p.popup_bg)
+            .border_1()
+            .border_color(p.popup_border)
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .on_key_down(move |event, window, cx| {
+                if close_on_escape && event.keystroke.key.eq_ignore_ascii_case("escape") {
+                    window.remove_window();
+                    return;
+                }
+                if let Some(ref handler) = extra_handler {
+                    handler(event, window, cx);
+                }
+            })
+            .children(self.children)
+    }
+}
+
+/// Framed full-window container for modal/utility dialogs ("Настройки", "О программе", etc.).
+#[derive(IntoElement)]
+pub struct DialogShell {
+    focus_handle: FocusHandle,
+    title: SharedString,
+    subtitle: Option<SharedString>,
+    title_size_px: f32,
+    body_gap_px: f32,
+    close_on_escape: bool,
+    palette: UiPalette,
+    on_key_down: Option<KeyDownHandler>,
+    body: Vec<AnyElement>,
+    footer: Vec<AnyElement>,
+}
+
+impl DialogShell {
+    pub fn new(focus_handle: FocusHandle, title: impl Into<SharedString>) -> Self {
+        Self {
+            focus_handle,
+            title: title.into(),
+            subtitle: None,
+            title_size_px: 18.0,
+            body_gap_px: 14.0,
+            close_on_escape: true,
+            palette: UiPalette::default(),
+            on_key_down: None,
+            body: Vec::new(),
+            footer: Vec::new(),
+        }
+    }
+
+    pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    pub fn title_size(mut self, title_size_px: f32) -> Self {
+        self.title_size_px = title_size_px;
+        self
+    }
+
+    pub fn body_gap(mut self, body_gap_px: f32) -> Self {
+        self.body_gap_px = body_gap_px;
+        self
+    }
+
+    pub fn close_on_escape(mut self, enabled: bool) -> Self {
+        self.close_on_escape = enabled;
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn on_key_down(
+        mut self,
+        handler: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_key_down = Some(Box::new(handler));
+        self
+    }
+
+    pub fn child(mut self, child: impl IntoElement) -> Self {
+        self.body.push(child.into_any_element());
+        self
+    }
+
+    pub fn footer_action(mut self, action: impl IntoElement) -> Self {
+        self.footer.push(action.into_any_element());
+        self
+    }
+}
+
+impl RenderOnce for DialogShell {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let close_on_escape = self.close_on_escape;
+        let extra_handler = self.on_key_down;
+
+        let header = if let Some(subtitle) = self.subtitle {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(self.title_size_px))
+                        .text_color(p.text_strong)
+                        .child(self.title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(p.text_secondary)
+                        .child(subtitle),
+                )
+        } else {
+            div()
+                .text_size(px(self.title_size_px))
+                .text_color(p.text_strong)
+                .child(self.title)
+        };
+
+        let mut root = div()
+            .size_full()
+            .p(px(20.0))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .bg(p.window_bg)
+            .text_color(p.text_primary)
+            .track_focus(&self.focus_handle)
+            .on_key_down(move |event, window, cx| {
+                if close_on_escape && event.keystroke.key.eq_ignore_ascii_case("escape") {
+                    window.remove_window();
+                    return;
+                }
+                if let Some(ref handler) = extra_handler {
+                    handler(event, window, cx);
+                }
+            })
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(self.body_gap_px))
+                    .child(header)
+                    .children(self.body),
+            );
+
+        if !self.footer.is_empty() {
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .children(self.footer),
+            );
+        }
+
+        root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vetra_core::parse_stylesheet;
+
+    #[test]
+    fn computes_exact_menu_popup_pixel_height() {
+        assert_eq!(menu_popup_height(2, 1), 81.0);
+        assert_eq!(menu_popup_height(3, 1), 113.0);
+        assert_eq!(menu_popup_height(1, 0), 42.0);
+    }
+
+    #[test]
+    fn palette_inherits_solid_colors_from_stylesheet_and_keeps_accent_for_gradients() {
+        let css = r#"
+            #root {
+                background: #101218;
+                color: #eef2ff;
+            }
+            .nav-btn {
+                background: #222836;
+                border: 1px solid #333c52;
+            }
+            .nav-btn:hover {
+                background: #2f384d;
+            }
+            .tab.active {
+                background: linear-gradient(135deg, #334066 0%, #273252 100%);
+            }
+        "#;
+        let sheet = parse_stylesheet(css).expect("valid stylesheet");
+        let palette = UiPalette::from_stylesheet(&sheet);
+
+        assert_eq!(palette.window_bg, Hsla::from(rgba(0x101218ff)));
+        assert_eq!(palette.text_primary, Hsla::from(rgba(0xeef2ffff)));
+        assert_eq!(palette.control_bg, Hsla::from(rgba(0x222836ff)));
+        assert_eq!(palette.control_border, Hsla::from(rgba(0x333c52ff)));
+        assert_eq!(palette.control_hover_bg, Hsla::from(rgba(0x2f384dff)));
+        // Gradient active tab keeps crisp blue accent for checkboxes/primary buttons
+        assert_eq!(palette.accent_bg, UiPalette::dark().accent_bg);
+    }
+}

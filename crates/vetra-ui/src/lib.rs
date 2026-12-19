@@ -1,9 +1,12 @@
+mod dialogs;
 mod style_bridge;
+pub mod widgets;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, FocusHandle, IntoElement, KeyDownEvent, MouseMoveEvent,
-    Render, ShapedLine, SharedString, TextAlign, TextRun, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, bounds, canvas, div, fill, point, prelude::*, px, rgba, size,
+    Pixels, Render, ShapedLine, SharedString, TextAlign, TextRun, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions,
+    bounds, canvas, div, fill, point, prelude::*, px, rgba, size,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use raw_window_handle::HasWindowHandle;
@@ -16,13 +19,17 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use vetra_core::model::normalize_url;
 use vetra_core::{
-    BrowserCommand, BrowserEvent, BrowserState, DiscardPolicy, ScriptEngine, StyleSheet, TabId,
-    TabLifecycle, TextInputState, format_shortcut, map_key_to_us_qwerty, normalize_shortcut,
-    parse_stylesheet,
+    AppSettings, BrowserCommand, BrowserEvent, BrowserState, DiscardPolicy, ScriptEngine,
+    StyleSheet, TabId, TabLifecycle, TextInputState, format_shortcut, map_key_to_us_qwerty,
+    normalize_shortcut, parse_stylesheet,
 };
 use vetra_engine::{EngineEvent, ViewportRect, WebEngine};
 
+use crate::dialogs::{
+    AboutView, MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView, SettingsView,
+};
 use crate::style_bridge::{apply_hover, apply_style};
+use crate::widgets::UiPalette;
 
 const APP_NAME: &str = "Vetra";
 const BUILTIN_SHORTCUTS: &[&str] = &["ctrl+t", "ctrl+w", "ctrl+l"];
@@ -56,7 +63,15 @@ fn format_window_title(active_tab_title: Option<&str>) -> String {
 pub struct AppConfig {
     pub theme_path: PathBuf,
     pub script_path: PathBuf,
+    pub settings_path: PathBuf,
+    pub app_version: String,
     pub initial_urls: Vec<String>,
+}
+
+fn centered_bounds(parent: Bounds<Pixels>, width: f32, height: f32) -> Bounds<Pixels> {
+    let x = parent.origin.x + ((parent.size.width - px(width)) * 0.5).max(px(0.0));
+    let y = parent.origin.y + ((parent.size.height - px(height)) * 0.5).max(px(0.0));
+    bounds(point(x, y), size(px(width), px(height)))
 }
 
 pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
@@ -78,12 +93,25 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         let cfg = AppConfig {
             theme_path: config.theme_path.clone(),
             script_path: config.script_path.clone(),
+            settings_path: config.settings_path.clone(),
+            app_version: config.app_version.clone(),
             initial_urls: config.initial_urls.clone(),
         };
+        let main_window_id: Rc<RefCell<Option<WindowId>>> = Rc::new(RefCell::new(None));
+        let main_window_id_for_close = main_window_id.clone();
+        let main_window_id_for_open = main_window_id.clone();
 
-        cx.on_window_closed(move |cx, _window_id| {
+        cx.on_window_closed(move |cx, window_id| {
+            let is_main = *main_window_id_for_close.borrow() == Some(window_id);
+            if is_main {
+                for handle in cx.windows() {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                }
+            }
             info!(remaining = cx.windows().len(), "GPUI window closed");
-            if cx.windows().is_empty() {
+            if is_main || cx.windows().is_empty() {
                 quitting_for_close.store(true, Ordering::Release);
                 cx.quit();
             }
@@ -108,7 +136,10 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             },
         );
         cx.spawn(async move |_cx| match open_task.await {
-            Ok(_) => info!("GPUI window opened"),
+            Ok(handle) => {
+                *main_window_id_for_open.borrow_mut() = Some(handle.window_id());
+                info!("GPUI window opened");
+            }
             Err(err) => tracing::error!(%err, "Failed to open GPUI window"),
         })
         .detach();
@@ -136,6 +167,11 @@ struct VetraWindow {
     script_dirty: Arc<AtomicBool>,
     _watcher: Option<RecommendedWatcher>,
     pointer_near_top: bool,
+    settings: AppSettings,
+    menu_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    menu_window: Option<WindowHandle<MenuPopupView>>,
+    settings_window: Option<WindowHandle<SettingsView>>,
+    about_window: Option<WindowHandle<AboutView>>,
     last_sweep: Instant,
     last_window_title: String,
 }
@@ -167,6 +203,7 @@ impl VetraWindow {
             .unwrap_or_default();
 
         let stylesheet = load_stylesheet_file(&config.theme_path);
+        let settings = AppSettings::load_from_file(&config.settings_path);
         let mut script_engine = match ScriptEngine::new() {
             Ok(se) => Some(se),
             Err(err) => {
@@ -258,6 +295,11 @@ impl VetraWindow {
             script_dirty,
             _watcher: watcher,
             pointer_near_top: false,
+            settings,
+            menu_btn_bounds: Rc::new(RefCell::new(None)),
+            menu_window: None,
+            settings_window: None,
+            about_window: None,
             last_sweep: Instant::now(),
             last_window_title: initial_window_title,
         }
@@ -318,6 +360,7 @@ impl VetraWindow {
         // 2. Hot-reload theme.css
         if self.theme_dirty.swap(false, Ordering::AcqRel) {
             self.stylesheet = load_stylesheet_file(&self.config.theme_path);
+            self.sync_dialog_palettes(cx);
             info!("Hot-reloaded theme.css");
             needs_redraw = true;
         }
@@ -417,6 +460,239 @@ impl VetraWindow {
             let _ = self.engine.navigate(active_id, &url);
         }
         cx.notify();
+    }
+
+    fn set_auto_hide_tabs(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.auto_hide_tabs = enabled;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        if enabled {
+            self.state
+                .set_panel_visible("tab-bar", self.pointer_near_top);
+        } else {
+            self.state.set_panel_visible("tab-bar", true);
+        }
+        cx.notify();
+    }
+
+    fn toggle_menu_popup(
+        &mut self,
+        fallback_y: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = self.menu_window.take() {
+            let was_open = existing
+                .update(cx, |_, win, _| {
+                    win.remove_window();
+                })
+                .is_ok();
+            if was_open {
+                return;
+            }
+        }
+
+        let parent_bounds = window.bounds();
+        let popup_w = MENU_POPUP_WIDTH;
+        let popup_h = MENU_POPUP_HEIGHT;
+        let (popup_x, popup_y) = if let Some(btn_bounds) = *self.menu_btn_bounds.borrow() {
+            let right_edge = btn_bounds.origin.x + btn_bounds.size.width;
+            let x = parent_bounds.origin.x + (right_edge - px(popup_w)).max(px(4.0));
+            let y = parent_bounds.origin.y + btn_bounds.origin.y + btn_bounds.size.height + px(4.0);
+            (x, y)
+        } else {
+            (
+                parent_bounds.origin.x + parent_bounds.size.width - px(popup_w + 8.0),
+                parent_bounds.origin.y + fallback_y + px(20.0),
+            )
+        };
+        let popup_bounds = bounds(point(popup_x, popup_y), size(px(popup_w), px(popup_h)));
+
+        let weak_for_settings = cx.entity().downgrade();
+        let on_open_settings = Rc::new(move |app: &mut App| {
+            let weak = weak_for_settings.clone();
+            app.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.menu_window = None;
+                    this.open_settings_window(parent_bounds, cx);
+                });
+            })
+            .detach();
+        });
+
+        let weak_for_about = cx.entity().downgrade();
+        let on_open_about = Rc::new(move |app: &mut App| {
+            let weak = weak_for_about.clone();
+            app.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.menu_window = None;
+                    this.open_about_window(parent_bounds, cx);
+                });
+            })
+            .detach();
+        });
+
+        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
+                titlebar: None,
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                app_id: Some("vetra-menu".to_string()),
+                ..Default::default()
+            },
+            move |win, cx| {
+                cx.new(|cx| MenuPopupView::new(palette, on_open_settings, on_open_about, win, cx))
+            },
+        );
+
+        cx.spawn(async move |this, cx| match open_task.await {
+            Ok(handle) => {
+                let _ = this.update(cx, |view, _| {
+                    view.menu_window = Some(handle);
+                });
+            }
+            Err(err) => warn!(%err, "Failed to open menu popup"),
+        })
+        .detach();
+    }
+
+    fn open_settings_window(&mut self, parent_bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        if let Some(existing) = self.settings_window {
+            let alive = existing
+                .update(cx, |_, win, _| {
+                    win.activate_window();
+                })
+                .is_ok();
+            if alive {
+                return;
+            }
+            self.settings_window = None;
+        }
+
+        let auto_hide_tabs = self.settings.auto_hide_tabs;
+        let settings_path = self.config.settings_path.display().to_string();
+        let weak_self = cx.entity().downgrade();
+        let on_toggle = Rc::new(move |enabled: bool, app: &mut App| {
+            let _ = weak_self.update(app, |this, cx| {
+                this.set_auto_hide_tabs(enabled, cx);
+            });
+        });
+
+        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let win_bounds = centered_bounds(parent_bounds, 460.0, 260.0);
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from("Настройки • Vetra")),
+                    ..Default::default()
+                }),
+                focus: true,
+                show: true,
+                is_resizable: false,
+                is_minimizable: false,
+                app_id: Some("vetra-settings".to_string()),
+                ..Default::default()
+            },
+            move |win, cx| {
+                cx.new(|cx| {
+                    SettingsView::new(palette, auto_hide_tabs, settings_path, on_toggle, win, cx)
+                })
+            },
+        );
+
+        cx.spawn(async move |this, cx| match open_task.await {
+            Ok(handle) => {
+                let _ = this.update(cx, |view, _| {
+                    view.settings_window = Some(handle);
+                });
+            }
+            Err(err) => warn!(%err, "Failed to open settings window"),
+        })
+        .detach();
+    }
+
+    fn open_about_window(&mut self, parent_bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        if let Some(existing) = self.about_window {
+            let alive = existing
+                .update(cx, |_, win, _| {
+                    win.activate_window();
+                })
+                .is_ok();
+            if alive {
+                return;
+            }
+            self.about_window = None;
+        }
+
+        let app_name = APP_NAME.to_string();
+        let version = self.config.app_version.clone();
+        let engine_name = self.engine.backend_name().to_string();
+        let profile_dir = self
+            .config
+            .theme_path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+
+        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let win_bounds = centered_bounds(parent_bounds, 440.0, 260.0);
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from("О программе • Vetra")),
+                    ..Default::default()
+                }),
+                focus: true,
+                show: true,
+                is_resizable: false,
+                is_minimizable: false,
+                app_id: Some("vetra-about".to_string()),
+                ..Default::default()
+            },
+            move |win, cx| {
+                cx.new(|cx| {
+                    AboutView::new(palette, app_name, version, engine_name, profile_dir, win, cx)
+                })
+            },
+        );
+
+        cx.spawn(async move |this, cx| match open_task.await {
+            Ok(handle) => {
+                let _ = this.update(cx, |view, _| {
+                    view.about_window = Some(handle);
+                });
+            }
+            Err(err) => warn!(%err, "Failed to open about window"),
+        })
+        .detach();
+    }
+
+    fn sync_dialog_palettes(&self, cx: &mut Context<Self>) {
+        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        if let Some(menu) = self.menu_window {
+            let _ = menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
+        if let Some(settings) = self.settings_window {
+            let _ = settings.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
+        if let Some(about) = self.about_window {
+            let _ = about.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
     }
 
     fn discard_inactive_tabs(&mut self, cx: &mut Context<Self>) {
@@ -714,10 +990,18 @@ impl VetraWindow {
         let near_top = f32::from(event.position.y) <= 44.0;
         if near_top != self.pointer_near_top {
             self.pointer_near_top = near_top;
+            let mut changed = false;
+            if self.settings.auto_hide_tabs {
+                self.state.set_panel_visible("tab-bar", near_top);
+                changed = true;
+            }
             if let Some(ref mut se) = self.script_engine
                 && let Ok(cmds) = se.emit_event(BrowserEvent::PointerTopEdge(near_top))
             {
                 self.apply_script_commands(cmds);
+                changed = true;
+            }
+            if changed {
                 cx.notify();
             }
         }
@@ -842,6 +1126,27 @@ impl VetraWindow {
                 this.discard_inactive_tabs(cx);
             }),
         );
+        let menu_hover = btn_hover.clone();
+        let menu_bounds_slot = self.menu_btn_bounds.clone();
+        let menu_bounds_probe = canvas(
+            move |bounds, _window, _cx| {
+                *menu_bounds_slot.borrow_mut() = Some(bounds);
+            },
+            |_bounds, (), _window, _cx| {},
+        )
+        .absolute()
+        .inset_0();
+        let menu_btn = apply_style(div(), &btn_decl)
+            .relative()
+            .hover(move |s| apply_hover(s, &menu_hover))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    this.toggle_menu_popup(event.position.y, window, cx);
+                }),
+            )
+            .child(menu_bounds_probe)
+            .child("☰");
 
         let focused = self.address_focused;
         let text_value = self.address_input.text().to_string();
@@ -961,6 +1266,7 @@ impl VetraWindow {
             .child(reload_btn)
             .child(addr_box)
             .child(freeze_btn)
+            .child(menu_btn)
     }
 
     fn render_viewport_slot(&self) -> impl IntoElement {
