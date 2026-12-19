@@ -1,6 +1,7 @@
 pub mod i18n;
 pub mod model;
 pub mod script;
+pub mod session;
 pub mod settings;
 pub mod style;
 pub mod text_input;
@@ -12,9 +13,10 @@ pub use model::{
     TabLifecycle,
 };
 pub use script::{
-    BrowserCommand, BrowserEvent, ScriptEngine, ScriptError, format_shortcut,
-    map_key_to_us_qwerty, normalize_shortcut,
+    BrowserCommand, BrowserEvent, ScriptEngine, ScriptError, format_shortcut, map_key_to_us_qwerty,
+    normalize_shortcut,
 };
+pub use session::{SavedSession, SavedTab};
 pub use settings::AppSettings;
 pub use style::{
     Color, ColorStop, DisplayMode, Edges, FlexDirection, Length, LinearGradient, Selector,

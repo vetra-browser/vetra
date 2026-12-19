@@ -18,6 +18,8 @@ pub struct UiStrings {
     pub settings_section_general: &'static str,
     pub settings_language_title: &'static str,
     pub settings_language_description: &'static str,
+    pub settings_restore_tabs_title: &'static str,
+    pub settings_restore_tabs_description: &'static str,
     pub settings_section_tabs: &'static str,
     pub settings_auto_hide_tabs_title: &'static str,
     pub settings_auto_hide_tabs_description: &'static str,
@@ -40,6 +42,8 @@ const EN_STRINGS: UiStrings = UiStrings {
     settings_section_general: "General",
     settings_language_title: "Language",
     settings_language_description: "Interface language",
+    settings_restore_tabs_title: "Open previous tabs on startup",
+    settings_restore_tabs_description: "Restore tabs from the previous session when launching the browser",
     settings_section_tabs: "Tabs and panels",
     settings_auto_hide_tabs_title: "Auto-hide tab bar",
     settings_auto_hide_tabs_description: "Hides the tab bar when the cursor leaves the top edge of the window",
@@ -62,6 +66,8 @@ const RU_STRINGS: UiStrings = UiStrings {
     settings_section_general: "Общие",
     settings_language_title: "Язык",
     settings_language_description: "Язык интерфейса браузера",
+    settings_restore_tabs_title: "Открывать предыдущие вкладки при запуске",
+    settings_restore_tabs_description: "Восстанавливает открытые вкладки прошлой сессии при старте браузера",
     settings_section_tabs: "Вкладки и панели",
     settings_auto_hide_tabs_title: "Автосворачивание панели вкладок",
     settings_auto_hide_tabs_description: "Скрывает панель вкладок, когда курсор уходит от верхнего края окна",
@@ -127,13 +133,25 @@ mod tests {
     #[test]
     fn parses_codes_locales_and_names_case_insensitively() {
         for raw in ["en", "EN", "en-US", "en_us", "en-GB", "english", " \"en\" "] {
-            assert_eq!(Language::parse(raw), Some(Language::English), "failed on {raw:?}");
+            assert_eq!(
+                Language::parse(raw),
+                Some(Language::English),
+                "failed on {raw:?}"
+            );
         }
         for raw in ["ru", "RU", "ru-RU", "ru_ru", "russian", "Русский", " 'ru' "] {
-            assert_eq!(Language::parse(raw), Some(Language::Russian), "failed on {raw:?}");
+            assert_eq!(
+                Language::parse(raw),
+                Some(Language::Russian),
+                "failed on {raw:?}"
+            );
         }
         for invalid in ["", "   ", "de", "fr-FR", "123"] {
-            assert_eq!(Language::parse(invalid), None, "unexpected match for {invalid:?}");
+            assert_eq!(
+                Language::parse(invalid),
+                None,
+                "unexpected match for {invalid:?}"
+            );
         }
     }
 
@@ -150,6 +168,8 @@ mod tests {
             s.settings_section_general,
             s.settings_language_title,
             s.settings_language_description,
+            s.settings_restore_tabs_title,
+            s.settings_restore_tabs_description,
             s.settings_section_tabs,
             s.settings_auto_hide_tabs_title,
             s.settings_auto_hide_tabs_description,
@@ -164,7 +184,9 @@ mod tests {
         for field in fields {
             assert!(!field.is_empty());
             assert!(
-                !field.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
+                !field
+                    .chars()
+                    .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
                 "unexpected Cyrillic in English string: {field:?}"
             );
         }

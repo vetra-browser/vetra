@@ -1,0 +1,232 @@
+use crate::model::BrowserState;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTab {
+    pub url: String,
+    pub title: String,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSession {
+    pub tabs: Vec<SavedTab>,
+    pub active_index: usize,
+}
+
+impl SavedSession {
+    pub fn from_browser_state(state: &BrowserState) -> Self {
+        let tabs: Vec<SavedTab> = state
+            .tabs
+            .iter()
+            .map(|tab| SavedTab {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                pinned: tab.pinned,
+            })
+            .collect();
+        let active_index = state
+            .active_tab
+            .and_then(|active_id| state.tabs.iter().position(|t| t.id == active_id))
+            .unwrap_or(0)
+            .min(tabs.len().saturating_sub(1));
+        Self { tabs, active_index }
+    }
+
+    pub fn load_from_file(path: &Path) -> Option<Self> {
+        let content = std::fs::read_to_string(path).ok()?;
+        let parsed = Self::parse(&content);
+        if parsed.tabs.is_empty() {
+            None
+        } else {
+            Some(parsed)
+        }
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let serialized = self.serialize();
+        let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(name) => format!("{name}.tmp"),
+            None => "session.cfg.tmp".to_string(),
+        };
+        let tmp_path = path.with_file_name(tmp_name);
+        if std::fs::write(&tmp_path, &serialized).is_ok() {
+            if std::fs::rename(&tmp_path, path).is_ok() {
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        std::fs::write(path, serialized)
+    }
+
+    pub fn parse(content: &str) -> Self {
+        let mut tabs = Vec::new();
+        let mut active_index = 0usize;
+
+        for raw_line in content.lines() {
+            let trimmed_start = raw_line.trim_start();
+            if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+                continue;
+            }
+            let Some((raw_key, raw_val)) = trimmed_start.split_once('=') else {
+                continue;
+            };
+            let key = raw_key.trim();
+            if key == "active_index" {
+                if let Ok(parsed) = raw_val.trim().parse::<usize>() {
+                    active_index = parsed;
+                }
+            } else if key == "tab" {
+                let rest = raw_val.strip_prefix(' ').unwrap_or(raw_val);
+                let mut parts = rest.splitn(3, '\t');
+                let (Some(pinned_raw), Some(url_raw), Some(title_raw)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                let pinned_trimmed = pinned_raw.trim();
+                let pinned = pinned_trimmed == "1" || pinned_trimmed.eq_ignore_ascii_case("true");
+                tabs.push(SavedTab {
+                    url: unescape_field(url_raw),
+                    title: unescape_field(title_raw),
+                    pinned,
+                });
+            }
+        }
+
+        active_index = active_index.min(tabs.len().saturating_sub(1));
+        Self { tabs, active_index }
+    }
+
+    pub fn serialize(&self) -> String {
+        let clamped_active = self.active_index.min(self.tabs.len().saturating_sub(1));
+        let mut out = format!("active_index = {clamped_active}\n");
+        for tab in &self.tabs {
+            let pinned = u8::from(tab.pinned);
+            let url = escape_field(&tab.url);
+            let title = escape_field(&tab.title);
+            out.push_str(&format!("tab = {pinned}\t{url}\t{title}\n"));
+        }
+        out
+    }
+}
+
+fn escape_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_field(escaped: &str) -> String {
+    let mut out = String::with_capacity(escaped.len());
+    let mut chars = escaped.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SavedSession, SavedTab};
+    use crate::model::{BrowserState, InternalPage};
+
+    #[test]
+    fn captures_browser_state_and_round_trips_escaped_session_text() {
+        let mut state = BrowserState::default();
+        let t1 = state.open_tab("https://example.com/a?x=1&y=2", true);
+        state.tab_mut(t1).unwrap().title = "Title\twith\ttabs\nand\\slashes = #1".to_string();
+        state.tab_mut(t1).unwrap().pinned = true;
+
+        let t2 = state.open_tab(InternalPage::Settings.url(), true);
+        let _t3 = state.open_tab("", false);
+        state.activate_tab(t2);
+
+        let snapshot = SavedSession::from_browser_state(&state);
+        assert_eq!(snapshot.active_index, 1);
+        assert_eq!(
+            snapshot.tabs,
+            vec![
+                SavedTab {
+                    url: "https://example.com/a?x=1&y=2".to_string(),
+                    title: "Title\twith\ttabs\nand\\slashes = #1".to_string(),
+                    pinned: true,
+                },
+                SavedTab {
+                    url: "vetra://settings".to_string(),
+                    title: "Settings".to_string(),
+                    pinned: false,
+                },
+                SavedTab {
+                    url: String::new(),
+                    title: "New Tab".to_string(),
+                    pinned: false,
+                },
+            ]
+        );
+
+        let serialized = snapshot.serialize();
+        let parsed = SavedSession::parse(&serialized);
+        assert_eq!(parsed, snapshot);
+    }
+
+    #[test]
+    fn clamps_out_of_range_active_index_and_persists_to_disk() {
+        let parsed = SavedSession::parse(
+            "# comment\nactive_index = 99\ntab = 0\thttps://a.test\tAlpha\ntab = 1\thttps://b.test\tBeta\n",
+        );
+        assert_eq!(parsed.active_index, 1);
+        assert_eq!(parsed.tabs.len(), 2);
+        assert!(!parsed.tabs[0].pinned);
+        assert!(parsed.tabs[1].pinned);
+
+        let unique = format!(
+            "vetra-session-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let session_path = dir.join("session.cfg");
+        assert!(SavedSession::load_from_file(&session_path).is_none());
+
+        parsed
+            .save_to_file(&session_path)
+            .expect("save session.cfg");
+        let loaded = SavedSession::load_from_file(&session_path).expect("load session.cfg");
+        assert_eq!(loaded, parsed);
+        assert!(!dir.join("session.cfg.tmp").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

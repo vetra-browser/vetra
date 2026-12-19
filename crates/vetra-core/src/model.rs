@@ -1,4 +1,5 @@
 use crate::i18n::Language;
+use crate::session::SavedSession;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -392,7 +393,9 @@ impl BrowserState {
             if let Some(page) = tab.internal_page() {
                 tab.title = page.title_in(language).to_string();
             } else if tab.url.is_empty()
-                && Language::ALL.iter().any(|l| tab.title == l.strings().new_tab)
+                && Language::ALL
+                    .iter()
+                    .any(|l| tab.title == l.strings().new_tab)
             {
                 tab.title = language.strings().new_tab.to_string();
             }
@@ -404,6 +407,48 @@ impl BrowserState {
             .iter()
             .filter(|t| !t.is_internal() && t.lifecycle != TabLifecycle::Discarded)
             .count()
+    }
+
+    pub fn restore_session(&mut self, session: &SavedSession) -> bool {
+        if session.tabs.is_empty() {
+            return false;
+        }
+        self.tabs.clear();
+        self.active_tab = None;
+
+        let target_idx = session.active_index.min(session.tabs.len() - 1);
+        let mut target_id = None;
+
+        for (idx, saved) in session.tabs.iter().enumerate() {
+            let id = TabId(self.next_tab_id);
+            self.next_tab_id += 1;
+            let mut tab = Tab::new_localized(id, saved.url.clone(), self.language);
+            tab.pinned = saved.pinned;
+            if tab.internal_page().is_none() {
+                let is_blank_default = tab.url.is_empty()
+                    && (saved.title.is_empty()
+                        || Language::ALL
+                            .iter()
+                            .any(|l| saved.title == l.strings().new_tab));
+                if !is_blank_default && !saved.title.is_empty() {
+                    tab.title = saved.title.clone();
+                }
+            }
+            tab.lifecycle = if tab.is_internal() {
+                TabLifecycle::Loaded
+            } else {
+                TabLifecycle::Discarded
+            };
+            if idx == target_idx {
+                target_id = Some(id);
+            }
+            self.tabs.push(tab);
+        }
+
+        if let Some(active_id) = target_id {
+            self.activate_tab(active_id);
+        }
+        true
     }
 }
 
@@ -531,7 +576,10 @@ mod tests {
             state.tab_mut(settings).unwrap().lifecycle,
             TabLifecycle::Loaded
         );
-        assert_eq!(state.tab_mut(about).unwrap().lifecycle, TabLifecycle::Loaded);
+        assert_eq!(
+            state.tab_mut(about).unwrap().lifecycle,
+            TabLifecycle::Loaded
+        );
 
         let discarded = state.discard_all_inactive();
         assert_eq!(discarded, vec![web1]);
@@ -539,7 +587,10 @@ mod tests {
             state.tab_mut(settings).unwrap().lifecycle,
             TabLifecycle::Loaded
         );
-        assert_eq!(state.tab_mut(about).unwrap().lifecycle, TabLifecycle::Loaded);
+        assert_eq!(
+            state.tab_mut(about).unwrap().lifecycle,
+            TabLifecycle::Loaded
+        );
 
         let swept = state.sweep_idle_tabs(Instant::now() + Duration::from_secs(60));
         assert!(swept.is_empty());
@@ -626,5 +677,57 @@ mod tests {
                 .set_url("vetra://settings".to_string())
         );
         assert!(state.tab_mut(t1).unwrap().favicon_png.is_none());
+    }
+
+    #[test]
+    fn restore_session_preserves_order_titles_pinned_and_keeps_inactive_web_tabs_discarded() {
+        use crate::session::{SavedSession, SavedTab};
+
+        let mut empty_state = BrowserState::default();
+        assert!(!empty_state.restore_session(&SavedSession::default()));
+        assert!(empty_state.tabs.is_empty());
+
+        let saved = SavedSession {
+            active_index: 1,
+            tabs: vec![
+                SavedTab {
+                    url: "https://rust-lang.org".to_string(),
+                    title: "Rust Programming Language".to_string(),
+                    pinned: true,
+                },
+                SavedTab {
+                    url: "https://docs.rs/gpui".to_string(),
+                    title: "gpui - Rust".to_string(),
+                    pinned: false,
+                },
+                SavedTab {
+                    url: "vetra://settings".to_string(),
+                    title: "Settings".to_string(),
+                    pinned: false,
+                },
+            ],
+        };
+
+        let mut state = BrowserState::default();
+        state.set_language(Language::Russian);
+        assert!(state.restore_session(&saved));
+        assert_eq!(state.tabs.len(), 3);
+
+        assert_eq!(state.tabs[0].url, "https://rust-lang.org");
+        assert_eq!(state.tabs[0].title, "Rust Programming Language");
+        assert!(state.tabs[0].pinned);
+        assert_eq!(state.tabs[0].lifecycle, TabLifecycle::Discarded);
+
+        assert_eq!(state.tabs[1].url, "https://docs.rs/gpui");
+        assert_eq!(state.tabs[1].title, "gpui - Rust");
+        assert!(!state.tabs[1].pinned);
+        assert_eq!(state.tabs[1].lifecycle, TabLifecycle::Active);
+        assert_eq!(state.active_tab, Some(state.tabs[1].id));
+
+        assert_eq!(state.tabs[2].url, "vetra://settings");
+        assert_eq!(state.tabs[2].title, "Настройки");
+        assert_eq!(state.tabs[2].lifecycle, TabLifecycle::Loaded);
+
+        assert_eq!(state.live_tab_count(), 1);
     }
 }
