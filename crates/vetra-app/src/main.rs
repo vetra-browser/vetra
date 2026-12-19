@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 #[cfg(feature = "cef")]
 use tracing::warn;
+use vetra_core::AppSettings;
 use vetra_engine::{StubEngine, WebEngine};
 use vetra_ui::{AppConfig, run_app};
 
@@ -19,6 +20,9 @@ fn ensure_profile_files(profile_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     }
     if !script_path.exists() {
         let _ = std::fs::write(&script_path, DEFAULT_INIT_JS);
+    }
+    if !settings_path.exists() {
+        let _ = AppSettings::default().save_to_file(&settings_path);
     }
     (theme_path, script_path, settings_path)
 }

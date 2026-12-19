@@ -924,6 +924,7 @@ fn opens_settings_and_about_as_tabs_and_hides_cef_child_hwnd() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(cef_visible_initial, "expected initial visible CEF child HWND");
+    let settings_file_created = profile_dir.join("settings.cfg").is_file();
 
     // 1. Open vetra://settings tab -> CEF child HWND must be hidden and title becomes "Настройки • Vetra".
     std::fs::write(
@@ -1008,6 +1009,10 @@ vetra.log("smoke-internal-back-to-web");
     let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&work_dir);
 
+    assert!(
+        settings_file_created,
+        "expected profile/settings.cfg to exist on initial startup so clicking the link in Settings can reveal it"
+    );
     assert!(
         settings_ok,
         "expected vetra://settings tab to hide CEF HWND and set title to 'Настройки • Vetra'\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"

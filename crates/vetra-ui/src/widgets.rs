@@ -1,7 +1,8 @@
 //! Reusable native GPUI widget kit for Vetra dialogs, menus, and panels.
 //!
 //! Design invariants baked into every interactive primitive:
-//! - Standard OS arrow cursor on desktop controls (never web-style `cursor_pointer`).
+//! - Standard OS arrow cursor on desktop controls (buttons, toggles, menu items),
+//!   with pointing-hand cursor reserved for explicit hyperlinks (`TextLink`).
 //! - Stable `ElementId` (`Stateful<Div>`) on every interactive control so GPUI tracks
 //!   `hover_state` (instant hover repaint on enter/leave) and enforces press+release
 //!   `on_click` semantics (dragging from one control to another never misfires).
@@ -96,6 +97,8 @@ pub struct UiPalette {
     pub text_secondary: Hsla,
     pub text_muted: Hsla,
     pub text_subtle: Hsla,
+    pub link: Hsla,
+    pub link_hover: Hsla,
 }
 
 impl Default for UiPalette {
@@ -131,6 +134,8 @@ impl UiPalette {
             text_secondary: rgba(0x9ca6baff).into(),
             text_muted: rgba(0x8892a8ff).into(),
             text_subtle: rgba(0x737d92ff).into(),
+            link: rgba(0x60a5faff).into(),
+            link_hover: rgba(0x93c5fdff).into(),
         }
     }
 
@@ -190,6 +195,11 @@ impl UiPalette {
         if let Some(Background::Solid(bg)) = active_tab.background {
             p.accent_bg = to_hsla(bg);
             p.accent_hover_bg = to_hsla(bg);
+        }
+
+        if p.window_bg.l > 0.55 {
+            p.link = rgba(0x2563ebff).into();
+            p.link_hover = rgba(0x1d4ed8ff).into();
         }
 
         p
@@ -637,13 +647,13 @@ impl RenderOnce for Checkbox {
 
         let mut el = div()
             .id(self.id)
-            .w(px(18.0))
-            .h(px(18.0))
+            .w(px(20.0))
+            .h(px(20.0))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(4.0))
+            .rounded(px(5.0))
             .bg(bg)
             .border_1()
             .border_color(border);
@@ -651,7 +661,7 @@ impl RenderOnce for Checkbox {
         if self.checked {
             el = el.child(
                 VectorIcon::new(IconGlyph::Check)
-                    .size(14.0)
+                    .size(15.0)
                     .stroke_width(2.0)
                     .color(p.text_strong),
             );
@@ -721,16 +731,16 @@ impl RenderOnce for Switch {
         };
 
         let thumb = div()
-            .w(px(12.0))
-            .h(px(12.0))
+            .w(px(14.0))
+            .h(px(14.0))
             .flex_shrink_0()
             .rounded(px(99.0))
             .bg(p.text_strong);
 
         let mut el = div()
             .id(self.id)
-            .w(px(32.0))
-            .h(px(18.0))
+            .w(px(36.0))
+            .h(px(20.0))
             .px(px(2.0))
             .flex_shrink_0()
             .flex()
@@ -842,10 +852,11 @@ impl RenderOnce for SettingToggleRow {
             .min_w(px(0.0))
             .flex()
             .flex_col()
-            .gap(px(3.0))
+            .gap(px(4.0))
             .child(
                 div()
-                    .text_size(px(14.0))
+                    .text_size(px(16.0))
+                    .line_height(px(22.0))
                     .text_color(p.text_strong)
                     .child(self.title),
             );
@@ -853,7 +864,8 @@ impl RenderOnce for SettingToggleRow {
         if let Some(desc) = self.description {
             text_col = text_col.child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
                     .text_color(p.text_secondary)
                     .child(desc),
             );
@@ -862,12 +874,13 @@ impl RenderOnce for SettingToggleRow {
         let mut row = div()
             .id(self.id)
             .w_full()
-            .p(px(12.0))
+            .px(px(16.0))
+            .py(px(14.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(12.0))
-            .rounded(px(8.0))
+            .gap(px(14.0))
+            .rounded(px(10.0))
             .bg(p.card_bg)
             .border_1()
             .border_color(p.card_border);
@@ -1089,9 +1102,72 @@ impl SectionHeader {
 impl RenderOnce for SectionHeader {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         div()
-            .text_size(px(12.0))
-            .text_color(self.palette.text_muted)
+            .text_size(px(15.0))
+            .line_height(px(22.0))
+            .text_color(self.palette.text_secondary)
             .child(self.title)
+    }
+}
+
+#[derive(IntoElement)]
+pub struct TextLink {
+    id: ElementId,
+    label: SharedString,
+    text_size_px: Option<f32>,
+    palette: UiPalette,
+    on_click: Option<ClickHandler>,
+}
+
+impl TextLink {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            text_size_px: None,
+            palette: UiPalette::default(),
+            on_click: None,
+        }
+    }
+
+    pub fn text_size(mut self, text_size_px: f32) -> Self {
+        self.text_size_px = Some(text_size_px);
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for TextLink {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let hover_fg = p.link_hover;
+        let mut el = div()
+            .id(self.id)
+            .min_w(px(0.0))
+            .cursor_pointer()
+            .text_color(p.link)
+            .underline()
+            .hover(move |s| s.text_color(hover_fg));
+
+        if let Some(sz) = self.text_size_px {
+            el = el.text_size(px(sz));
+        }
+        if let Some(handler) = self.on_click {
+            el = el.on_click(handler);
+        }
+
+        el.child(self.label)
     }
 }
 
@@ -1101,6 +1177,7 @@ pub struct KeyValueRow {
     value: SharedString,
     label_width_px: f32,
     palette: UiPalette,
+    link: Option<(ElementId, ClickHandler)>,
 }
 
 impl KeyValueRow {
@@ -1108,8 +1185,9 @@ impl KeyValueRow {
         Self {
             label: label.into(),
             value: value.into(),
-            label_width_px: 90.0,
+            label_width_px: 108.0,
             palette: UiPalette::default(),
+            link: None,
         }
     }
 
@@ -1122,17 +1200,54 @@ impl KeyValueRow {
         self.palette = palette;
         self
     }
+
+    pub fn link(
+        mut self,
+        id: impl Into<ElementId>,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.link = Some((id.into(), Box::new(handler)));
+        self
+    }
 }
 
 impl RenderOnce for KeyValueRow {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let p = self.palette;
+        let value_el: AnyElement = if let Some((id, handler)) = self.link
+            && !self.value.is_empty()
+        {
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .child(
+                    TextLink {
+                        id,
+                        label: self.value,
+                        text_size_px: None,
+                        palette: p,
+                        on_click: Some(handler),
+                    },
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_color(p.text_primary)
+                .child(self.value)
+                .into_any_element()
+        };
+
         div()
             .w_full()
             .flex()
             .flex_row()
-            .gap(px(8.0))
-            .text_size(px(13.0))
+            .gap(px(10.0))
+            .text_size(px(15.0))
+            .line_height(px(22.0))
             .child(
                 div()
                     .w(px(self.label_width_px))
@@ -1140,13 +1255,7 @@ impl RenderOnce for KeyValueRow {
                     .text_color(p.text_muted)
                     .child(self.label),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_color(p.text_primary)
-                    .child(self.value),
-            )
+            .child(value_el)
     }
 }
 
@@ -1174,8 +1283,9 @@ impl RenderOnce for CaptionText {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         div()
             .w_full()
-            .text_size(px(11.0))
-            .text_color(self.palette.text_subtle)
+            .text_size(px(14.0))
+            .line_height(px(20.0))
+            .text_color(self.palette.text_muted)
             .child(self.text)
     }
 }
@@ -1446,5 +1556,12 @@ mod tests {
         assert_eq!(palette.control_hover_bg, Hsla::from(rgba(0x2f384dff)));
         // Gradient active tab keeps crisp blue accent for checkboxes/primary buttons
         assert_eq!(palette.accent_bg, UiPalette::dark().accent_bg);
+        assert_eq!(palette.link, UiPalette::dark().link);
+
+        let light_sheet =
+            parse_stylesheet("#root { background: #f8fafc; color: #0f172a; }").expect("light css");
+        let light_palette = UiPalette::from_stylesheet(&light_sheet);
+        assert_eq!(light_palette.link, Hsla::from(rgba(0x2563ebff)));
+        assert_eq!(light_palette.link_hover, Hsla::from(rgba(0x1d4ed8ff)));
     }
 }

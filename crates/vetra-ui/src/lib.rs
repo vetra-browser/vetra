@@ -12,7 +12,7 @@ use gpui::{
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use raw_window_handle::HasWindowHandle;
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -49,6 +49,23 @@ enum TopEdgePointerSample {
         y: f32,
         client_width: f32,
     },
+}
+
+fn prepare_settings_file_for_reveal(path: &Path, settings: &AppSettings) -> PathBuf {
+    if !path.exists()
+        && let Err(err) = settings.save_to_file(path)
+    {
+        warn!(%err, path = %path.display(), "Failed to materialize settings file before reveal");
+    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn resolve_profile_dir_path(theme_path: &Path, settings_path: &Path) -> Option<PathBuf> {
+    theme_path
+        .parent()
+        .or_else(|| settings_path.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|dir| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()))
 }
 
 fn apply_initial_auto_hide(state: &mut BrowserState, settings: &AppSettings) {
@@ -753,6 +770,24 @@ impl VetraWindow {
             self.state.set_panel_visible("tab-bar", true);
         }
         cx.notify();
+    }
+
+    fn reveal_settings_file(&self, cx: &mut App) {
+        let resolved = prepare_settings_file_for_reveal(&self.config.settings_path, &self.settings);
+        if resolved.exists() {
+            cx.reveal_path(&resolved);
+        } else if let Some(parent) = resolved.parent() {
+            cx.open_with_system(parent);
+        }
+    }
+
+    fn open_profile_directory(&self, cx: &mut App) {
+        if let Some(dir) =
+            resolve_profile_dir_path(&self.config.theme_path, &self.config.settings_path)
+        {
+            let _ = std::fs::create_dir_all(&dir);
+            cx.open_with_system(&dir);
+        }
     }
 
     fn is_menu_popup_open(&self, cx: &App) -> bool {
@@ -1552,7 +1587,10 @@ impl VetraWindow {
 
             container = match page {
                 InternalPage::Settings => {
-                    let settings_path = self.config.settings_path.display().to_string();
+                    let settings_path = std::path::absolute(&self.config.settings_path)
+                        .unwrap_or_else(|_| self.config.settings_path.clone())
+                        .display()
+                        .to_string();
                     let auto_hide_tabs = self.settings.auto_hide_tabs;
                     container.child(page_overlay.child(render_settings_page(
                         palette,
@@ -1561,21 +1599,25 @@ impl VetraWindow {
                         cx.listener(|this, _, _, cx| {
                             this.set_auto_hide_tabs(!this.settings.auto_hide_tabs, cx);
                         }),
+                        cx.listener(|this, _, _, cx| {
+                            this.reveal_settings_file(cx);
+                        }),
                     )))
                 }
                 InternalPage::About => {
-                    let profile_dir = self
-                        .config
-                        .theme_path
-                        .parent()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default();
+                    let profile_dir =
+                        resolve_profile_dir_path(&self.config.theme_path, &self.config.settings_path)
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
                     container.child(page_overlay.child(render_about_page(
                         palette,
                         APP_NAME.to_string(),
                         self.config.app_version.clone(),
                         backend_name.to_string(),
                         profile_dir,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_profile_directory(cx);
+                        }),
                     )))
                 }
             };
@@ -1736,7 +1778,8 @@ fn truncate_title(s: &str, max_chars: usize) -> String {
 mod tests {
     use super::{
         TopEdgePointerSample, apply_initial_auto_hide, collect_intercepted_shortcuts,
-        format_window_title, next_top_edge_state,
+        format_window_title, next_top_edge_state, prepare_settings_file_for_reveal,
+        resolve_profile_dir_path,
     };
     use vetra_core::{AppSettings, BrowserState, DiscardPolicy, ScriptEngine, parse_stylesheet};
 
@@ -1954,5 +1997,57 @@ mod tests {
                 "did not expect {removed} in default intercepted shortcuts {shortcuts:?}"
             );
         }
+    }
+
+    #[test]
+    fn prepares_missing_settings_file_and_resolves_clean_absolute_paths() {
+        let unique = format!(
+            "vetra-ui-path-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique).join("profile");
+        let theme_path = dir.join("theme.css");
+        let settings_path = dir.join("settings.cfg");
+
+        let resolved_file = prepare_settings_file_for_reveal(
+            &settings_path,
+            &AppSettings {
+                auto_hide_tabs: true,
+            },
+        );
+        assert!(resolved_file.is_absolute());
+        assert!(!resolved_file.to_string_lossy().starts_with(r"\\?\"));
+        assert!(resolved_file.exists());
+        assert_eq!(
+            AppSettings::load_from_file(&resolved_file),
+            AppSettings {
+                auto_hide_tabs: true,
+            }
+        );
+
+        // Must not overwrite an existing user-edited settings.cfg
+        std::fs::write(&resolved_file, "# user comment\nauto_hide_tabs = false\n")
+            .expect("write custom settings.cfg");
+        let preserved = prepare_settings_file_for_reveal(
+            &settings_path,
+            &AppSettings {
+                auto_hide_tabs: true,
+            },
+        );
+        let raw = std::fs::read_to_string(&preserved).expect("read preserved settings.cfg");
+        assert!(raw.contains("# user comment"));
+        assert!(!AppSettings::parse(&raw).auto_hide_tabs);
+
+        let resolved_dir =
+            resolve_profile_dir_path(&theme_path, &settings_path).expect("profile dir");
+        assert!(resolved_dir.is_absolute());
+        assert!(!resolved_dir.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(resolved_dir, dir);
+
+        let _ = std::fs::remove_dir_all(dir.parent().expect("temp root"));
     }
 }
