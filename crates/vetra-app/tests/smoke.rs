@@ -679,7 +679,8 @@ fn find_cef_widget_child_hwnd(
 #[test]
 fn intercepts_hotkey_right_after_launch_when_cef_child_hwnd_receives_key_event() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, PostMessageW, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        GetClassNameW, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NULL,
     };
 
     let bin = env!("CARGO_BIN_EXE_vetra");
@@ -772,8 +773,20 @@ vetra.bind("F9", () => {
             FOCUS_CLICK_LPARAM,
         );
         let _ = PostMessageW(target_hwnd, WM_LBUTTONUP, 0, FOCUS_CLICK_LPARAM);
+        // Drain the target HWND's message queue so Aura actually processes the focus click
+        // before we post F9 (prevents races under parallel CEF smoke-test load).
+        let mut _sync_res = 0usize;
+        let _ = SendMessageTimeoutW(
+            target_hwnd,
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG,
+            2000,
+            &mut _sync_res,
+        );
     }
-    std::thread::sleep(Duration::from_millis(40));
+    std::thread::sleep(Duration::from_millis(120));
     let target_hwnd = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
     unsafe {
         assert!(
