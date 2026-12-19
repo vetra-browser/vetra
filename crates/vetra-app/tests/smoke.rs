@@ -80,9 +80,7 @@ fn read_window_title(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
 
 #[cfg(target_os = "windows")]
 fn assert_live_gpui_window_has_icon_and_title(target_pid: u32) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW};
 
     let hwnd = find_live_gpui_window_hwnd(target_pid);
     let (hicon_large, hicon_small) = unsafe {
@@ -252,7 +250,10 @@ fn embeds_version_info_app_name_in_binary() {
     };
 
     fn wide_nul(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     let bin = env!("CARGO_BIN_EXE_vetra");
@@ -288,11 +289,13 @@ fn embeds_version_info_app_name_in_binary() {
                 found != 0 && !value_ptr.is_null() && value_len > 0,
                 "missing {field} in vetra.exe VS_VERSION_INFO"
             );
-            let slice =
-                std::slice::from_raw_parts(value_ptr.cast::<u16>(), value_len as usize);
+            let slice = std::slice::from_raw_parts(value_ptr.cast::<u16>(), value_len as usize);
             let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
             let actual = String::from_utf16_lossy(&slice[..end]);
-            assert_eq!(actual, expected, "unexpected {field} in vetra.exe VS_VERSION_INFO");
+            assert_eq!(
+                actual, expected,
+                "unexpected {field} in vetra.exe VS_VERSION_INFO"
+            );
         }
     }
 }
@@ -955,7 +958,10 @@ fn opens_settings_and_about_as_tabs_and_hides_cef_child_hwnd() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(cef_visible_initial, "expected initial visible CEF child HWND");
+    assert!(
+        cef_visible_initial,
+        "expected initial visible CEF child HWND"
+    );
     let initial_settings_raw = std::fs::read_to_string(profile_dir.join("settings.cfg")).ok();
     let settings_file_created = initial_settings_raw
         .as_deref()
@@ -1670,7 +1676,12 @@ document.addEventListener('fullscreenchange', () => {
     if restored_windowed {
         let esc_enter_cef = find_cef_widget_child_hwnd(gpui_hwnd);
         unsafe {
-            let _ = PostMessageW(esc_enter_cef, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, click_lparam);
+            let _ = PostMessageW(
+                esc_enter_cef,
+                WM_LBUTTONDOWN,
+                MK_LBUTTON_WPARAM,
+                click_lparam,
+            );
             let _ = PostMessageW(esc_enter_cef, WM_LBUTTONUP, 0, click_lparam);
         }
         let esc_enter_deadline = Instant::now() + Duration::from_secs(5);
@@ -1822,4 +1833,400 @@ document.addEventListener('fullscreenchange', () => {
             && !stderr.contains("FATAL"),
         "unexpected RefCell/panic/FATAL during CEF fullscreen smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn restores_previous_tabs_on_startup_by_default_and_skips_when_disabled_in_cef() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local session test server");
+    listener
+        .set_nonblocking(true)
+        .expect("set listener nonblocking");
+    let port = listener.local_addr().expect("local_addr").port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_server = stop.clone();
+    let alpha_hits = Arc::new(AtomicUsize::new(0));
+    let alpha_hits_srv = alpha_hits.clone();
+    let beta_hits = Arc::new(AtomicUsize::new(0));
+    let beta_hits_srv = beta_hits.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        while !stop_for_server.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    let (status, body): (&str, &[u8]) = match path {
+                        "/alpha" => {
+                            alpha_hits_srv.fetch_add(1, Ordering::AcqRel);
+                            (
+                                "200 OK",
+                                b"<!doctype html><html><head><title>Session Alpha Title</title></head><body>alpha</body></html>",
+                            )
+                        }
+                        "/beta" => {
+                            beta_hits_srv.fetch_add(1, Ordering::AcqRel);
+                            (
+                                "200 OK",
+                                b"<!doctype html><html><head><title>Session Beta Title</title></head><body>beta</body></html>",
+                            )
+                        }
+                        _ => ("404 Not Found", b"not found"),
+                    };
+
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let work_dir = unique_work_dir("restore-session");
+    let profile_dir = work_dir.join("profile");
+
+    let grace_close_or_kill =
+        |child: &mut std::process::Child, hwnd: windows_sys::Win32::Foundation::HWND| -> bool {
+            let pid = child.id();
+            if !hwnd.is_null() {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let mut clean = false;
+            while Instant::now() < deadline {
+                if child.try_wait().expect("poll exit").is_some() {
+                    clean = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            if !clean {
+                let _ = Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+            clean
+        };
+
+    // --- Launch 1: default settings (`restore_previous_tabs = true`), seed custom tabs & close cleanly ---
+    let stdout1_path = work_dir.join("stdout1.log");
+    let stderr1_path = work_dir.join("stderr1.log");
+    let mut child1 = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .stdout(Stdio::from(File::create(&stdout1_path).expect("stdout1")))
+        .stderr(Stdio::from(File::create(&stderr1_path).expect("stderr1")))
+        .spawn()
+        .expect("spawn launch 1");
+    let pid1 = child1.id();
+
+    let mut hwnd1 = std::ptr::null_mut();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        assert!(
+            child1.try_wait().expect("poll 1").is_none(),
+            "launch 1 exited early"
+        );
+        let log = std::fs::read_to_string(&stdout1_path).unwrap_or_default();
+        if log.contains("GPUI window opened") {
+            let candidate = find_live_gpui_window_hwnd(pid1);
+            if !candidate.is_null() {
+                hwnd1 = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(!hwnd1.is_null(), "expected GPUI HWND on launch 1");
+
+    let initial_settings =
+        std::fs::read_to_string(profile_dir.join("settings.cfg")).unwrap_or_default();
+    let default_enabled = initial_settings.contains("restore_previous_tabs = true");
+
+    std::fs::write(
+        profile_dir.join("init.js"),
+        format!(
+            r#"
+vetra.tabs.navigate("http://127.0.0.1:{port}/alpha");
+vetra.tabs.open("http://127.0.0.1:{port}/beta");
+vetra.tabs.open("vetra://about");
+vetra.tabs.activate(2);
+vetra.log("smoke-session-seeded");
+"#
+        ),
+    )
+    .expect("write seed init.js");
+
+    let mut seeded_beta_title = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        let log = std::fs::read_to_string(&stdout1_path).unwrap_or_default();
+        if log.contains("smoke-session-seeded")
+            && alpha_hits.load(Ordering::Acquire) >= 1
+            && read_window_title(hwnd1) == "Session Beta Title • Vetra"
+        {
+            seeded_beta_title = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    // Clear init.js before restarting so Launch 2 does not execute tab commands from init.js.
+    std::fs::write(profile_dir.join("init.js"), "// clean startup\n").expect("reset init.js");
+    std::thread::sleep(Duration::from_millis(150));
+    let clean1 = grace_close_or_kill(&mut child1, hwnd1);
+    let saved_session_raw =
+        std::fs::read_to_string(profile_dir.join("session.cfg")).unwrap_or_default();
+
+    // --- Launch 2: verify previous active tab, lazy-discarded background tab, and internal tab restore ---
+    let alpha_before_2 = alpha_hits.load(Ordering::Acquire);
+    let beta_before_2 = beta_hits.load(Ordering::Acquire);
+
+    let stdout2_path = work_dir.join("stdout2.log");
+    let stderr2_path = work_dir.join("stderr2.log");
+    let mut child2 = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .stdout(Stdio::from(File::create(&stdout2_path).expect("stdout2")))
+        .stderr(Stdio::from(File::create(&stderr2_path).expect("stderr2")))
+        .spawn()
+        .expect("spawn launch 2");
+    let pid2 = child2.id();
+
+    let mut hwnd2 = std::ptr::null_mut();
+    let mut restored_active_beta = false;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        assert!(
+            child2.try_wait().expect("poll 2").is_none(),
+            "launch 2 exited early"
+        );
+        let log = std::fs::read_to_string(&stdout2_path).unwrap_or_default();
+        if log.contains("GPUI window opened") {
+            let candidate = find_live_gpui_window_hwnd(pid2);
+            if !candidate.is_null() {
+                hwnd2 = candidate;
+                if beta_hits.load(Ordering::Acquire) > beta_before_2
+                    && read_window_title(hwnd2) == "Session Beta Title • Vetra"
+                {
+                    restored_active_beta = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    // Background tab 0 (/alpha) must stay discarded (0 network hits) until explicitly activated.
+    let alpha_stayed_discarded_on_boot = alpha_hits.load(Ordering::Acquire) == alpha_before_2;
+
+    // Activate restored tab 0 (/alpha) and verify it loads on demand; then activate restored tab 3 (vetra://about).
+    std::fs::write(
+        profile_dir.join("init.js"),
+        r#"
+vetra.tabs.activate(0);
+vetra.log("smoke-restored-tab0");
+"#,
+    )
+    .expect("activate tab 0");
+
+    let mut restored_tab0_alpha = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        let log = std::fs::read_to_string(&stdout2_path).unwrap_or_default();
+        if log.contains("smoke-restored-tab0")
+            && alpha_hits.load(Ordering::Acquire) > alpha_before_2
+            && read_window_title(hwnd2) == "Session Alpha Title • Vetra"
+        {
+            restored_tab0_alpha = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    std::fs::write(
+        profile_dir.join("init.js"),
+        r#"
+vetra.tabs.activate(3);
+vetra.log("smoke-restored-tab3");
+"#,
+    )
+    .expect("activate tab 3");
+
+    let mut restored_tab3_about = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let log = std::fs::read_to_string(&stdout2_path).unwrap_or_default();
+        if log.contains("smoke-restored-tab3") && read_window_title(hwnd2) == "About • Vetra" {
+            restored_tab3_about = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    std::fs::write(profile_dir.join("init.js"), "// clean startup\n").expect("reset init.js 2");
+    let clean2 = grace_close_or_kill(&mut child2, hwnd2);
+
+    // --- Launch 3: disable `restore_previous_tabs = false` and verify session.cfg is ignored ---
+    std::fs::write(
+        profile_dir.join("settings.cfg"),
+        "language = en\nauto_hide_tabs = false\nrestore_previous_tabs = false\n",
+    )
+    .expect("write restore_previous_tabs = false");
+
+    let alpha_before_3 = alpha_hits.load(Ordering::Acquire);
+    let beta_before_3 = beta_hits.load(Ordering::Acquire);
+
+    let stdout3_path = work_dir.join("stdout3.log");
+    let stderr3_path = work_dir.join("stderr3.log");
+    let mut child3 = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .stdout(Stdio::from(File::create(&stdout3_path).expect("stdout3")))
+        .stderr(Stdio::from(File::create(&stderr3_path).expect("stderr3")))
+        .spawn()
+        .expect("spawn launch 3");
+    let pid3 = child3.id();
+
+    let mut hwnd3 = std::ptr::null_mut();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        assert!(
+            child3.try_wait().expect("poll 3").is_none(),
+            "launch 3 exited early"
+        );
+        let log = std::fs::read_to_string(&stdout3_path).unwrap_or_default();
+        if log.contains("GPUI window opened") {
+            let candidate = find_live_gpui_window_hwnd(pid3);
+            if !candidate.is_null() {
+                hwnd3 = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    // Try activating index 3 (which existed only in the 4-tab saved session).
+    std::fs::write(
+        profile_dir.join("init.js"),
+        r#"
+vetra.tabs.activate(3);
+vetra.log("smoke-disabled-restore-checked");
+"#,
+    )
+    .expect("probe index 3");
+
+    let mut disabled_probe_ran = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let log = std::fs::read_to_string(&stdout3_path).unwrap_or_default();
+        if log.contains("smoke-disabled-restore-checked") {
+            disabled_probe_ran = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let title3 = if hwnd3.is_null() {
+        String::new()
+    } else {
+        read_window_title(hwnd3)
+    };
+    let no_saved_hits_on_launch3 = alpha_hits.load(Ordering::Acquire) == alpha_before_3
+        && beta_hits.load(Ordering::Acquire) == beta_before_3;
+    let clean3 = grace_close_or_kill(&mut child3, hwnd3);
+
+    stop.store(true, Ordering::Release);
+    let _ = server_thread.join();
+
+    let stdout1 = std::fs::read_to_string(&stdout1_path).unwrap_or_default();
+    let stderr1 = std::fs::read_to_string(&stderr1_path).unwrap_or_default();
+    let stdout2 = std::fs::read_to_string(&stdout2_path).unwrap_or_default();
+    let stderr2 = std::fs::read_to_string(&stderr2_path).unwrap_or_default();
+    let stdout3 = std::fs::read_to_string(&stdout3_path).unwrap_or_default();
+    let stderr3 = std::fs::read_to_string(&stderr3_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    assert!(
+        default_enabled,
+        "expected default settings.cfg to contain 'restore_previous_tabs = true', got:\n{initial_settings}"
+    );
+    assert!(
+        seeded_beta_title && clean1,
+        "launch 1 failed to seed session or close cleanly (seeded={seeded_beta_title}, clean1={clean1})\nSESSION:\n{saved_session_raw}\nSTDOUT1:\n{stdout1}\nSTDERR1:\n{stderr1}"
+    );
+    assert!(
+        saved_session_raw.contains("active_index = 2")
+            && saved_session_raw.contains("/alpha")
+            && saved_session_raw.contains("/beta")
+            && saved_session_raw.contains("vetra://about"),
+        "expected session.cfg to persist all tabs and active_index = 2, got:\n{saved_session_raw}"
+    );
+    assert!(
+        restored_active_beta
+            && alpha_stayed_discarded_on_boot
+            && restored_tab0_alpha
+            && restored_tab3_about
+            && clean2,
+        "launch 2 restore checks failed (active_beta={restored_active_beta}, alpha_lazy={alpha_stayed_discarded_on_boot}, tab0={restored_tab0_alpha}, tab3_about={restored_tab3_about}, clean2={clean2})\nSTDOUT2:\n{stdout2}\nSTDERR2:\n{stderr2}"
+    );
+    assert!(
+        disabled_probe_ran
+            && no_saved_hits_on_launch3
+            && title3 != "About • Vetra"
+            && title3 != "Session Alpha Title • Vetra"
+            && title3 != "Session Beta Title • Vetra"
+            && clean3,
+        "launch 3 with restore_previous_tabs=false should ignore saved session (probe={disabled_probe_ran}, no_hits={no_saved_hits_on_launch3}, title3={title3:?}, clean3={clean3})\nSTDOUT3:\n{stdout3}\nSTDERR3:\n{stderr3}"
+    );
+    for (idx, (out, err)) in [
+        (&stdout1, &stderr1),
+        (&stdout2, &stderr2),
+        (&stdout3, &stderr3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            !out.contains("RefCell")
+                && !err.contains("RefCell")
+                && !err.contains("panicked")
+                && !err.contains("FATAL"),
+            "unexpected RefCell/panic/FATAL on launch #{}\nSTDOUT:\n{out}\nSTDERR:\n{err}",
+            idx + 1
+        );
+    }
 }

@@ -28,18 +28,32 @@ fn page_shell(palette: UiPalette, content: impl IntoElement) -> impl IntoElement
         )
 }
 
+pub struct SettingsPageData {
+    pub palette: UiPalette,
+    pub language: Language,
+    pub language_select_open: bool,
+    pub restore_previous_tabs: bool,
+    pub auto_hide_tabs: bool,
+    pub settings_path: String,
+}
+
 pub fn render_settings_page(
-    palette: UiPalette,
-    language: Language,
-    language_select_open: bool,
-    auto_hide_tabs: bool,
-    settings_path: String,
+    data: SettingsPageData,
     on_toggle_language_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_dismiss_language_select: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     on_select_language: impl Fn(&Language, &mut Window, &mut App) + 'static,
+    on_toggle_restore_tabs: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_toggle_auto_hide: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_open_settings_file: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let SettingsPageData {
+        palette,
+        language,
+        language_select_open,
+        restore_previous_tabs,
+        auto_hide_tabs,
+        settings_path,
+    } = data;
     let s = language.strings();
     let on_select_language = Rc::new(on_select_language);
 
@@ -81,6 +95,16 @@ pub fn render_settings_page(
             )
             .description(s.settings_language_description)
             .palette(palette),
+        )
+        .child(
+            SettingToggleRow::new(
+                "setting-restore-previous-tabs",
+                s.settings_restore_tabs_title,
+                restore_previous_tabs,
+            )
+            .description(s.settings_restore_tabs_description)
+            .palette(palette)
+            .on_click(on_toggle_restore_tabs),
         )
         .child(SectionHeader::new(s.settings_section_tabs).palette(palette))
         .child(
@@ -163,7 +187,9 @@ pub fn render_about_page(
                 .gap(px(10.0))
                 .child(KeyValueRow::new(s.about_version_label, version).palette(palette))
                 .child(KeyValueRow::new(s.about_engine_label, engine_name).palette(palette))
-                .child(KeyValueRow::new(s.about_license_label, "MIT OR Apache-2.0").palette(palette))
+                .child(
+                    KeyValueRow::new(s.about_license_label, "MIT OR Apache-2.0").palette(palette),
+                )
                 .child(
                     KeyValueRow::new(s.about_profile_label, profile_dir)
                         .palette(palette)

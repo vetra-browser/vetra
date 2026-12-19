@@ -9,11 +9,12 @@ use vetra_ui::{AppConfig, run_app};
 const DEFAULT_THEME_CSS: &str = include_str!("../../../assets/default_theme.css");
 const DEFAULT_INIT_JS: &str = include_str!("../../../assets/default_init.js");
 
-fn ensure_profile_files(profile_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+fn ensure_profile_files(profile_dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let _ = std::fs::create_dir_all(profile_dir);
     let theme_path = profile_dir.join("theme.css");
     let script_path = profile_dir.join("init.js");
     let settings_path = profile_dir.join("settings.cfg");
+    let session_path = profile_dir.join("session.cfg");
 
     if !theme_path.exists() {
         let _ = std::fs::write(&theme_path, DEFAULT_THEME_CSS);
@@ -24,7 +25,7 @@ fn ensure_profile_files(profile_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     if !settings_path.exists() {
         let _ = AppSettings::default().save_to_file(&settings_path);
     }
-    (theme_path, script_path, settings_path)
+    (theme_path, script_path, settings_path, session_path)
 }
 
 fn main() {
@@ -43,7 +44,7 @@ fn main() {
     let profile_dir = std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join("profile");
-    let (theme_path, script_path, settings_path) = ensure_profile_files(&profile_dir);
+    let (theme_path, script_path, settings_path, session_path) = ensure_profile_files(&profile_dir);
 
     let engine: Box<dyn WebEngine> = build_engine(&profile_dir);
     info!(
@@ -51,6 +52,7 @@ fn main() {
         theme = %theme_path.display(),
         script = %script_path.display(),
         settings = %settings_path.display(),
+        session = %session_path.display(),
         "Starting Vetra MVP v0.1"
     );
 
@@ -60,6 +62,7 @@ fn main() {
             theme_path,
             script_path,
             settings_path,
+            session_path,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             initial_urls: vec![
                 "https://example.com".to_string(),

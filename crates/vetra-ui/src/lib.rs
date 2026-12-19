@@ -24,13 +24,13 @@ use tracing::{info, warn};
 use vetra_core::model::normalize_url;
 use vetra_core::{
     AppSettings, BrowserCommand, BrowserEvent, BrowserState, DiscardPolicy, InternalPage, Language,
-    ScriptEngine, StyleSheet, TabId, TabLifecycle, TextInputState, format_shortcut,
+    SavedSession, ScriptEngine, StyleSheet, TabId, TabLifecycle, TextInputState, format_shortcut,
     map_key_to_us_qwerty, normalize_shortcut, parse_stylesheet,
 };
 use vetra_engine::{EngineEvent, PumpWakeSignal, ViewportRect, WebEngine};
 
 use crate::dialogs::{MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView};
-use crate::pages::{render_about_page, render_settings_page};
+use crate::pages::{SettingsPageData, render_about_page, render_settings_page};
 use crate::style_bridge::{
     ResolvedInteractiveStyle, apply_hover, apply_style, resolve_interactive_style,
 };
@@ -49,6 +49,7 @@ const TAB_FAVICON_SIZE_PX: f32 = 16.0;
 const TAB_SPINNER_PERIOD_MS: u64 = 800;
 const NAV_CONTROL_INNER_HEIGHT_PX: f32 = 22.0;
 const DEFAULT_CHROME_FONT_SIZE_PX: f32 = 16.0;
+const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_millis(200);
 
 const fn nav_label_line_height_ratio() -> f32 {
     NAV_CONTROL_INNER_HEIGHT_PX / DEFAULT_CHROME_FONT_SIZE_PX
@@ -166,6 +167,35 @@ fn resolve_profile_dir_path(theme_path: &Path, settings_path: &Path) -> Option<P
 fn apply_initial_auto_hide(state: &mut BrowserState, settings: &AppSettings) {
     if settings.auto_hide_tabs {
         state.set_panel_visible("tab-bar", false);
+    }
+}
+
+fn populate_initial_tabs(
+    state: &mut BrowserState,
+    settings: &AppSettings,
+    session_path: &Path,
+    initial_urls: &[String],
+) {
+    if settings.restore_previous_tabs
+        && let Some(saved) = SavedSession::load_from_file(session_path)
+        && state.restore_session(&saved)
+    {
+        return;
+    }
+    for (idx, url) in initial_urls.iter().enumerate() {
+        state.open_tab(url.clone(), idx == 0);
+    }
+    if state.tabs.is_empty() {
+        state.open_tab("https://example.com", true);
+    }
+}
+
+fn flush_unsaved_session_slot(slot: &Mutex<Option<SavedSession>>, path: &Path) {
+    let pending = slot.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(session) = pending
+        && let Err(err) = session.save_to_file(path)
+    {
+        warn!(%err, path = %path.display(), "Failed to flush session on shutdown");
     }
 }
 
@@ -884,6 +914,7 @@ pub struct AppConfig {
     pub theme_path: PathBuf,
     pub script_path: PathBuf,
     pub settings_path: PathBuf,
+    pub session_path: PathBuf,
     pub app_version: String,
     pub initial_urls: Vec<String>,
 }
@@ -895,6 +926,9 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     let engine_for_app = engine_rc.clone();
     let quitting = Arc::new(AtomicBool::new(false));
     let quitting_for_app = quitting.clone();
+    let unsaved_session: Arc<Mutex<Option<SavedSession>>> = Arc::new(Mutex::new(None));
+    let unsaved_for_app = unsaved_session.clone();
+    let session_path_after_run = config.session_path.clone();
 
     gpui_platform::application().run(move |cx: &mut App| {
         let background_test = is_background_test_mode();
@@ -912,10 +946,14 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         let engine_for_window = engine_for_app.clone();
         let quitting_for_window = quitting_for_app.clone();
         let quitting_for_close = quitting_for_app.clone();
+        let unsaved_for_window = unsaved_for_app.clone();
+        let unsaved_for_close = unsaved_for_app.clone();
+        let session_path_for_close = config.session_path.clone();
         let cfg = AppConfig {
             theme_path: config.theme_path.clone(),
             script_path: config.script_path.clone(),
             settings_path: config.settings_path.clone(),
+            session_path: config.session_path.clone(),
             app_version: config.app_version.clone(),
             initial_urls: config.initial_urls.clone(),
         };
@@ -926,6 +964,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         cx.on_window_closed(move |cx, window_id| {
             let is_main = *main_window_id_for_close.borrow() == Some(window_id);
             if is_main {
+                flush_unsaved_session_slot(&unsaved_for_close, &session_path_for_close);
                 for handle in cx.windows() {
                     let _ = handle.update(cx, |_, window, _| {
                         window.remove_window();
@@ -934,6 +973,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             }
             info!(remaining = cx.windows().len(), "GPUI window closed");
             if is_main || cx.windows().is_empty() {
+                flush_unsaved_session_slot(&unsaved_for_close, &session_path_for_close);
                 quitting_for_close.store(true, Ordering::Release);
                 cx.quit();
             }
@@ -955,7 +995,14 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             },
             move |window, cx| {
                 cx.new(|cx| {
-                    VetraWindow::new(engine_for_window, quitting_for_window, cfg, window, cx)
+                    VetraWindow::new(
+                        engine_for_window,
+                        quitting_for_window,
+                        unsaved_for_window,
+                        cfg,
+                        window,
+                        cx,
+                    )
                 })
             },
         );
@@ -978,6 +1025,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         }
     });
 
+    flush_unsaved_session_slot(&unsaved_session, &session_path_after_run);
     engine_rc.shutdown();
 }
 
@@ -1013,6 +1061,10 @@ struct VetraWindow {
     applied_window_fullscreen: bool,
     viewport_guard: Rc<RefCell<ViewportTransitionGuard>>,
     background_test_saved_window: Arc<Mutex<Option<SavedWin32Placement>>>,
+    last_saved_session: SavedSession,
+    pending_session: SavedSession,
+    session_dirty_since: Option<Instant>,
+    unsaved_session: Arc<Mutex<Option<SavedSession>>>,
     last_sweep: Instant,
     last_window_title: String,
 }
@@ -1021,6 +1073,7 @@ impl VetraWindow {
     fn new(
         engine_rc: Rc<dyn WebEngine>,
         quitting: Arc<AtomicBool>,
+        unsaved_session: Arc<Mutex<Option<SavedSession>>>,
         config: AppConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1033,13 +1086,23 @@ impl VetraWindow {
             protect_pinned: true,
         });
         state.set_language(settings.language);
-
-        for (idx, url) in config.initial_urls.iter().enumerate() {
-            state.open_tab(url.clone(), idx == 0);
-        }
-        if state.tabs.is_empty() {
-            state.open_tab("https://example.com", true);
-        }
+        let existing_disk_session =
+            SavedSession::load_from_file(&config.session_path).unwrap_or_default();
+        populate_initial_tabs(
+            &mut state,
+            &settings,
+            &config.session_path,
+            &config.initial_urls,
+        );
+        let initial_session = SavedSession::from_browser_state(&state);
+        let session_dirty_since = if initial_session != existing_disk_session {
+            if let Ok(mut guard) = unsaved_session.lock() {
+                *guard = Some(initial_session.clone());
+            }
+            Some(Instant::now())
+        } else {
+            None
+        };
 
         let initial_addr = state
             .active_tab()
@@ -1201,6 +1264,10 @@ impl VetraWindow {
             applied_window_fullscreen: false,
             viewport_guard,
             background_test_saved_window: Arc::new(Mutex::new(None)),
+            last_saved_session: existing_disk_session,
+            pending_session: initial_session,
+            session_dirty_since,
+            unsaved_session,
             last_sweep: Instant::now(),
             last_window_title: initial_window_title,
         }
@@ -1376,7 +1443,8 @@ impl VetraWindow {
                     }
                 }
                 EngineEvent::TitleChanged { tab_id, title } => {
-                    if let Some(tab) = self.state.tab_mut(tab_id)
+                    if !title.is_empty()
+                        && let Some(tab) = self.state.tab_mut(tab_id)
                         && !tab.is_internal()
                     {
                         tab.title = title;
@@ -1524,9 +1592,51 @@ impl VetraWindow {
             needs_redraw = true;
         }
         self.sync_window_title(window);
+        self.sync_session_persistence(now, false);
 
         if needs_redraw {
             cx.notify();
+        }
+    }
+
+    fn sync_session_persistence(&mut self, now: Instant, force: bool) {
+        let current = SavedSession::from_browser_state(&self.state);
+        if current != self.pending_session {
+            self.pending_session = current.clone();
+            if current == self.last_saved_session {
+                self.session_dirty_since = None;
+                if let Ok(mut guard) = self.unsaved_session.lock() {
+                    *guard = None;
+                }
+            } else {
+                self.session_dirty_since.get_or_insert(now);
+                if let Ok(mut guard) = self.unsaved_session.lock() {
+                    *guard = Some(current);
+                }
+            }
+        }
+
+        if let Some(since) = self.session_dirty_since
+            && (force || now.saturating_duration_since(since) >= SESSION_SAVE_DEBOUNCE)
+        {
+            self.session_dirty_since = None;
+            if let Ok(mut guard) = self.unsaved_session.lock() {
+                *guard = None;
+            }
+            if self.pending_session != self.last_saved_session {
+                match self.pending_session.save_to_file(&self.config.session_path) {
+                    Ok(()) => {
+                        self.last_saved_session = self.pending_session.clone();
+                    }
+                    Err(err) => {
+                        warn!(
+                            %err,
+                            path = %self.config.session_path.display(),
+                            "Failed to save session"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1565,6 +1675,7 @@ impl VetraWindow {
         {
             self.apply_script_commands(cmds);
         }
+        self.sync_session_persistence(Instant::now(), false);
         cx.notify();
     }
 
@@ -1637,12 +1748,15 @@ impl VetraWindow {
         if let Some(active_id) = self.state.active_tab {
             self.navigate_tab_normalized(active_id, url);
         }
+        self.sync_session_persistence(Instant::now(), false);
         cx.notify();
     }
 
     fn apply_loaded_settings(&mut self, loaded: AppSettings, cx: &mut Context<Self>) {
         let lang_changed = self.settings.language != loaded.language;
         let auto_hide_changed = self.settings.auto_hide_tabs != loaded.auto_hide_tabs;
+        let restore_turned_on =
+            !self.settings.restore_previous_tabs && loaded.restore_previous_tabs;
         self.settings = loaded;
 
         if lang_changed {
@@ -1661,6 +1775,10 @@ impl VetraWindow {
                 self.state.set_panel_visible("tab-bar", true);
             }
         }
+
+        if restore_turned_on {
+            self.sync_session_persistence(Instant::now(), true);
+        }
     }
 
     fn set_language(&mut self, language: Language, window: &mut Window, cx: &mut Context<Self>) {
@@ -1676,6 +1794,21 @@ impl VetraWindow {
             let _ = menu.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
         self.sync_window_title(window);
+        self.sync_session_persistence(Instant::now(), false);
+        cx.notify();
+    }
+
+    fn set_restore_previous_tabs(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.restore_previous_tabs == enabled {
+            return;
+        }
+        self.settings.restore_previous_tabs = enabled;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        if enabled {
+            self.sync_session_persistence(Instant::now(), true);
+        }
         cx.notify();
     }
 
@@ -1930,6 +2063,7 @@ impl VetraWindow {
             }
         }
         self.reconcile_content_fullscreen_with_active_tab();
+        self.sync_session_persistence(Instant::now(), false);
     }
 
     fn sync_intercepted_shortcuts(&self) {
@@ -2677,15 +2811,16 @@ impl VetraWindow {
                         .unwrap_or_else(|_| self.config.settings_path.clone())
                         .display()
                         .to_string();
-                    let language = self.settings.language;
-                    let language_select_open = self.select_state.is_open("setting-language-select");
-                    let auto_hide_tabs = self.settings.auto_hide_tabs;
-                    container.child(page_overlay.child(render_settings_page(
+                    let page_data = SettingsPageData {
                         palette,
-                        language,
-                        language_select_open,
-                        auto_hide_tabs,
+                        language: self.settings.language,
+                        language_select_open: self.select_state.is_open("setting-language-select"),
+                        restore_previous_tabs: self.settings.restore_previous_tabs,
+                        auto_hide_tabs: self.settings.auto_hide_tabs,
                         settings_path,
+                    };
+                    container.child(page_overlay.child(render_settings_page(
+                        page_data,
                         cx.listener(|this, _, window, cx| {
                             this.address_focused = false;
                             this.address_dragging = false;
@@ -2702,6 +2837,12 @@ impl VetraWindow {
                             this.select_state.dismiss();
                             this.set_language(lang, window, cx);
                             cx.notify();
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.set_restore_previous_tabs(
+                                !this.settings.restore_previous_tabs,
+                                cx,
+                            );
                         }),
                         cx.listener(|this, _, _, cx| {
                             this.set_auto_hide_tabs(!this.settings.auto_hide_tabs, cx);
@@ -2841,6 +2982,12 @@ impl Render for VetraWindow {
     }
 }
 
+impl Drop for VetraWindow {
+    fn drop(&mut self) {
+        self.sync_session_persistence(Instant::now(), true);
+    }
+}
+
 fn tab_icon_slot(glyph: IconGlyph) -> gpui::Div {
     div()
         .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
@@ -2934,9 +3081,9 @@ mod tests {
         NAV_CONTROL_INNER_HEIGHT_PX, TAB_CONTROL_INNER_HEIGHT_PX, TabLeadingVisual,
         TopEdgePointerSample, ViewportTransitionGuard, address_text_vertical_positions,
         apply_initial_auto_hide, collect_intercepted_shortcuts, format_window_title,
-        nav_label_line_height_ratio, next_top_edge_state, prepare_settings_file_for_reveal,
-        resolve_new_tab_btn_style, resolve_profile_dir_path, resolve_tab_leading_visual,
-        tab_css_classes,
+        nav_label_line_height_ratio, next_top_edge_state, populate_initial_tabs,
+        prepare_settings_file_for_reveal, resolve_new_tab_btn_style, resolve_profile_dir_path,
+        resolve_tab_leading_visual, tab_css_classes,
     };
     use crate::widgets::{IconGlyph, optical_baseline_delta};
     use gpui::px;
@@ -3575,5 +3722,89 @@ mod tests {
             guard.filter_canvas_viewport(windowed_win, collapsed_vp, t1 + Duration::from_millis(5)),
             Some(collapsed_vp)
         );
+    }
+
+    #[test]
+    fn startup_restores_previous_tabs_by_default_and_skips_when_disabled() {
+        use vetra_core::{SavedSession, SavedTab};
+
+        let unique = format!(
+            "vetra-ui-startup-tabs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let session_path = dir.join("session.cfg");
+        let defaults = vec![
+            "https://example.com".to_string(),
+            "https://www.rust-lang.org".to_string(),
+        ];
+
+        // 1. Default settings (restore enabled) with missing session.cfg falls back to initial_urls.
+        let mut first_boot = BrowserState::default();
+        populate_initial_tabs(
+            &mut first_boot,
+            &AppSettings::default(),
+            &session_path,
+            &defaults,
+        );
+        assert_eq!(first_boot.tabs.len(), 2);
+        assert_eq!(first_boot.tabs[0].url, "https://example.com");
+        assert_eq!(first_boot.active_tab, Some(first_boot.tabs[0].id));
+
+        // 2. Save a custom session and verify default settings restore it on next startup.
+        let saved = SavedSession {
+            active_index: 1,
+            tabs: vec![
+                SavedTab {
+                    url: "https://first.test/one".to_string(),
+                    title: "First One".to_string(),
+                    pinned: true,
+                },
+                SavedTab {
+                    url: "https://second.test/two".to_string(),
+                    title: "Second Two".to_string(),
+                    pinned: false,
+                },
+            ],
+        };
+        saved
+            .save_to_file(&session_path)
+            .expect("write session.cfg");
+
+        let mut restored_state = BrowserState::default();
+        populate_initial_tabs(
+            &mut restored_state,
+            &AppSettings::default(),
+            &session_path,
+            &defaults,
+        );
+        assert_eq!(restored_state.tabs.len(), 2);
+        assert_eq!(restored_state.tabs[0].url, "https://first.test/one");
+        assert_eq!(restored_state.tabs[0].title, "First One");
+        assert!(restored_state.tabs[0].pinned);
+        assert_eq!(restored_state.tabs[1].url, "https://second.test/two");
+        assert_eq!(restored_state.active_tab, Some(restored_state.tabs[1].id));
+
+        // 3. Disabling `restore_previous_tabs` opens `initial_urls` even when session.cfg exists.
+        let mut disabled_state = BrowserState::default();
+        populate_initial_tabs(
+            &mut disabled_state,
+            &AppSettings {
+                restore_previous_tabs: false,
+                ..AppSettings::default()
+            },
+            &session_path,
+            &defaults,
+        );
+        assert_eq!(disabled_state.tabs.len(), 2);
+        assert_eq!(disabled_state.tabs[0].url, "https://example.com");
+        assert_eq!(disabled_state.tabs[1].url, "https://www.rust-lang.org");
+        assert_eq!(disabled_state.active_tab, Some(disabled_state.tabs[0].id));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
