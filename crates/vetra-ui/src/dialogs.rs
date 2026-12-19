@@ -62,7 +62,7 @@ impl Render for MenuPopupView {
         PopupShell::new(self.focus_handle.clone())
             .palette(p)
             .child(
-                MenuItem::new("Настройки")
+                MenuItem::new("menu-settings", "Настройки")
                     .palette(p)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.was_active = false;
@@ -72,7 +72,7 @@ impl Render for MenuPopupView {
             )
             .child(Divider::menu().palette(p))
             .child(
-                MenuItem::new("О программе")
+                MenuItem::new("menu-about", "О программе")
                     .palette(p)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.was_active = false;
@@ -133,18 +133,22 @@ impl Render for SettingsView {
             .palette(p)
             .child(SectionHeader::new("Вкладки и панели").palette(p))
             .child(
-                SettingToggleRow::new("Автосворачивание панели вкладок", self.auto_hide_tabs)
-                    .description(
-                        "Скрывает панель вкладок, когда курсор уходит от верхнего края окна",
-                    )
-                    .palette(p)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_auto_hide(cx);
-                    })),
+                SettingToggleRow::new(
+                    "setting-auto-hide-tabs",
+                    "Автосворачивание панели вкладок",
+                    self.auto_hide_tabs,
+                )
+                .description(
+                    "Скрывает панель вкладок, когда курсор уходит от верхнего края окна",
+                )
+                .palette(p)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_auto_hide(cx);
+                })),
             )
             .child(CaptionText::new(format!("Файл настроек: {}", self.settings_path)).palette(p))
             .footer_action(
-                Button::new("Закрыть")
+                Button::new("settings-close-btn", "Закрыть")
                     .palette(p)
                     .on_click(|_, window, _| window.remove_window()),
             )
@@ -210,7 +214,7 @@ impl Render for AboutView {
                     .child(KeyValueRow::new("Профиль:", self.profile_dir.clone()).palette(p)),
             )
             .footer_action(
-                Button::new("Закрыть")
+                Button::new("about-close-btn", "Закрыть")
                     .palette(p)
                     .on_click(|_, window, _| window.remove_window()),
             )

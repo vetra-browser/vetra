@@ -1237,10 +1237,9 @@ impl VetraWindow {
                 truncate_title(&tab.title, 28)
             };
 
-            let tab_el = apply_style(div(), &decl)
+            let tab_el = apply_style(div().id(("tab", tab_id.0)), &decl)
                 .items_center()
                 .gap_2()
-                .cursor_pointer()
                 .hover(move |s| apply_hover(s, &hover_decl))
                 .on_mouse_down(
                     gpui::MouseButton::Left,
@@ -1251,16 +1250,20 @@ impl VetraWindow {
                 .child(SharedString::from(label))
                 .child(
                     div()
-                        .px_1()
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close_tab(tab_id, cx);
-                            }),
-                        )
-                        .child("×"),
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .id(("tab-close", tab_id.0))
+                                .px_1()
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(rgba(0xffffff22)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_tab(tab_id, cx);
+                                }))
+                                .child("×"),
+                        ),
                 );
 
             bar = bar.child(tab_el);
@@ -1268,15 +1271,11 @@ impl VetraWindow {
 
         let btn_decl = self.stylesheet.resolve(None, &["nav-btn"]);
         let btn_hover = self.stylesheet.resolve_hover(None, &["nav-btn"]);
-        let new_tab_btn = apply_style(div(), &btn_decl)
-            .cursor_pointer()
+        let new_tab_btn = apply_style(div().id("new-tab-btn"), &btn_decl)
             .hover(move |s| apply_hover(s, &btn_hover))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.open_new_tab("https://example.com".to_string(), cx);
-                }),
-            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_new_tab("https://example.com".to_string(), cx);
+            }))
             .child("+");
 
         bar.child(new_tab_btn)
@@ -1290,19 +1289,16 @@ impl VetraWindow {
         let input_hover = self.stylesheet.resolve_hover(Some("address-input"), &[]);
 
         type NavAction = Box<dyn Fn(&mut VetraWindow, &mut Context<VetraWindow>)>;
-        let make_btn = |label: &'static str, on_click: NavAction| {
+        let make_btn = |id: &'static str, label: &'static str, on_click: NavAction| {
             let h = btn_hover.clone();
-            apply_style(div(), &btn_decl)
-                .cursor_pointer()
+            apply_style(div().id(id), &btn_decl)
                 .hover(move |s| apply_hover(s, &h))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| on_click(this, cx)),
-                )
+                .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
                 .child(label)
         };
 
         let back_btn = make_btn(
+            "nav-back",
             "←",
             Box::new(|this, _| {
                 if let Some(id) = this.state.active_tab {
@@ -1311,6 +1307,7 @@ impl VetraWindow {
             }),
         );
         let fwd_btn = make_btn(
+            "nav-forward",
             "→",
             Box::new(|this, _| {
                 if let Some(id) = this.state.active_tab {
@@ -1319,6 +1316,7 @@ impl VetraWindow {
             }),
         );
         let reload_btn = make_btn(
+            "nav-reload",
             "↻",
             Box::new(|this, _| {
                 if let Some(id) = this.state.active_tab {
@@ -1327,6 +1325,7 @@ impl VetraWindow {
             }),
         );
         let freeze_btn = make_btn(
+            "nav-freeze",
             "💤 Freeze",
             Box::new(|this, cx| {
                 this.discard_inactive_tabs(cx);
@@ -1342,7 +1341,7 @@ impl VetraWindow {
         )
         .absolute()
         .inset_0();
-        let menu_btn = apply_style(div(), &btn_decl)
+        let menu_btn = apply_style(div().id("nav-menu"), &btn_decl)
             .relative()
             .hover(move |s| apply_hover(s, &menu_hover))
             .on_mouse_down(
@@ -1428,7 +1427,7 @@ impl VetraWindow {
         .w_full()
         .h(px(22.0));
 
-        let mut addr_box = apply_style(div(), &input_decl)
+        let mut addr_box = apply_style(div().id("address-input"), &input_decl)
             .flex_1()
             .min_w_0()
             .overflow_hidden()

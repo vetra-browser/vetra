@@ -2,23 +2,25 @@
 //!
 //! Design invariants baked into every interactive primitive:
 //! - Standard OS arrow cursor on desktop controls (never web-style `cursor_pointer`).
-//! - Click activation on `MouseUp` (Left) while stopping `MouseDown` propagation.
+//! - Stable `ElementId` (`Stateful<Div>`) on every interactive control so GPUI tracks
+//!   `hover_state` (instant hover repaint on enter/leave) and enforces press+release
+//!   `on_click` semantics (dragging from one control to another never misfires).
 //! - Explicit Flexbox sizing guards (`flex_shrink_0` on fixed controls/icons,
 //!   `flex_1` + `min_w(px(0.0))` on text columns) so long localized strings wrap
 //!   or truncate cleanly without crushing adjacent indicators.
 //! - Crisp DPI-independent vector glyphs via GPUI `PathBuilder` (zero icon-font dependencies).
 
 use gpui::{
-    AnyElement, App, FocusHandle, Hsla, IntoElement, KeyDownEvent, LineCap, LineJoin, MouseButton,
-    MouseUpEvent, PathBuilder, PathStyle, RenderOnce, SharedString, StrokeOptions, Window, canvas,
-    div, point, prelude::*, px, rgba,
+    AnyElement, App, ClickEvent, ElementId, FocusHandle, Hsla, IntoElement, KeyDownEvent, LineCap,
+    LineJoin, PathBuilder, PathStyle, RenderOnce, SharedString, StrokeOptions, Window, canvas, div,
+    point, prelude::*, px, rgba,
 };
 use vetra_core::StyleSheet;
 use vetra_core::style::Background;
 
 use crate::style_bridge::to_hsla;
 
-pub type ClickHandler = Box<dyn Fn(&MouseUpEvent, &mut Window, &mut App)>;
+pub type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub type KeyDownHandler = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
 
 pub const MENU_POPUP_DEFAULT_WIDTH: f32 = 176.0;
@@ -303,6 +305,7 @@ pub enum ButtonSize {
 
 #[derive(IntoElement)]
 pub struct Button {
+    id: ElementId,
     label: SharedString,
     icon: Option<IconGlyph>,
     variant: ButtonVariant,
@@ -313,8 +316,9 @@ pub struct Button {
 }
 
 impl Button {
-    pub fn new(label: impl Into<SharedString>) -> Self {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
         Self {
+            id: id.into(),
             label: label.into(),
             icon: None,
             variant: ButtonVariant::Secondary,
@@ -367,7 +371,7 @@ impl Button {
 
     pub fn on_click(
         mut self,
-        handler: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_click = Some(Box::new(handler));
         self
@@ -414,6 +418,7 @@ impl RenderOnce for Button {
         };
 
         let mut el = div()
+            .id(self.id)
             .px(px(px_val))
             .py(px(py_val))
             .flex_shrink_0()
@@ -442,13 +447,9 @@ impl RenderOnce for Button {
         if self.disabled {
             el.opacity(0.45)
         } else {
-            el = el
-                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                });
+            el = el.hover(move |s| s.bg(hover_bg).text_color(hover_fg));
             if let Some(handler) = self.on_click {
-                el = el.on_mouse_up(MouseButton::Left, handler);
+                el = el.on_click(handler);
             }
             el
         }
@@ -457,6 +458,7 @@ impl RenderOnce for Button {
 
 #[derive(IntoElement)]
 pub struct IconButton {
+    id: ElementId,
     glyph: IconGlyph,
     box_size_px: f32,
     icon_size_px: f32,
@@ -467,8 +469,9 @@ pub struct IconButton {
 }
 
 impl IconButton {
-    pub fn new(glyph: IconGlyph) -> Self {
+    pub fn new(id: impl Into<ElementId>, glyph: IconGlyph) -> Self {
         Self {
+            id: id.into(),
             glyph,
             box_size_px: 28.0,
             icon_size_px: 14.0,
@@ -506,7 +509,7 @@ impl IconButton {
 
     pub fn on_click(
         mut self,
-        handler: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_click = Some(Box::new(handler));
         self
@@ -517,6 +520,7 @@ impl RenderOnce for IconButton {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let p = self.palette;
         let mut el = div()
+            .id(self.id)
             .w(px(self.box_size_px))
             .h(px(self.box_size_px))
             .flex_shrink_0()
@@ -538,13 +542,9 @@ impl RenderOnce for IconButton {
             el.opacity(0.45)
         } else {
             let hover_bg = p.control_hover_bg;
-            el = el
-                .hover(move |s| s.bg(hover_bg))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                });
+            el = el.hover(move |s| s.bg(hover_bg));
             if let Some(handler) = self.on_click {
-                el = el.on_mouse_up(MouseButton::Left, handler);
+                el = el.on_click(handler);
             }
             el
         }
@@ -553,6 +553,7 @@ impl RenderOnce for IconButton {
 
 #[derive(IntoElement)]
 pub struct Checkbox {
+    id: ElementId,
     checked: bool,
     disabled: bool,
     palette: UiPalette,
@@ -560,8 +561,9 @@ pub struct Checkbox {
 }
 
 impl Checkbox {
-    pub fn new(checked: bool) -> Self {
+    pub fn new(id: impl Into<ElementId>, checked: bool) -> Self {
         Self {
+            id: id.into(),
             checked,
             disabled: false,
             palette: UiPalette::default(),
@@ -581,7 +583,7 @@ impl Checkbox {
 
     pub fn on_click(
         mut self,
-        handler: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_click = Some(Box::new(handler));
         self
@@ -603,6 +605,7 @@ impl RenderOnce for Checkbox {
         };
 
         let mut el = div()
+            .id(self.id)
             .w(px(18.0))
             .h(px(18.0))
             .flex_shrink_0()
@@ -626,10 +629,7 @@ impl RenderOnce for Checkbox {
         if self.disabled {
             el.opacity(0.45)
         } else if let Some(handler) = self.on_click {
-            el.on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_mouse_up(MouseButton::Left, handler)
+            el.on_click(handler)
         } else {
             el
         }
@@ -638,6 +638,7 @@ impl RenderOnce for Checkbox {
 
 #[derive(IntoElement)]
 pub struct Switch {
+    id: ElementId,
     checked: bool,
     disabled: bool,
     palette: UiPalette,
@@ -645,8 +646,9 @@ pub struct Switch {
 }
 
 impl Switch {
-    pub fn new(checked: bool) -> Self {
+    pub fn new(id: impl Into<ElementId>, checked: bool) -> Self {
         Self {
+            id: id.into(),
             checked,
             disabled: false,
             palette: UiPalette::default(),
@@ -666,7 +668,7 @@ impl Switch {
 
     pub fn on_click(
         mut self,
-        handler: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_click = Some(Box::new(handler));
         self
@@ -695,6 +697,7 @@ impl RenderOnce for Switch {
             .bg(p.text_strong);
 
         let mut el = div()
+            .id(self.id)
             .w(px(32.0))
             .h(px(18.0))
             .px(px(2.0))
@@ -717,10 +720,7 @@ impl RenderOnce for Switch {
         if self.disabled {
             el.opacity(0.45)
         } else if let Some(handler) = self.on_click {
-            el.on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_mouse_up(MouseButton::Left, handler)
+            el.on_click(handler)
         } else {
             el
         }
@@ -735,6 +735,7 @@ pub enum ToggleKind {
 
 #[derive(IntoElement)]
 pub struct SettingToggleRow {
+    id: ElementId,
     title: SharedString,
     description: Option<SharedString>,
     checked: bool,
@@ -745,8 +746,9 @@ pub struct SettingToggleRow {
 }
 
 impl SettingToggleRow {
-    pub fn new(title: impl Into<SharedString>, checked: bool) -> Self {
+    pub fn new(id: impl Into<ElementId>, title: impl Into<SharedString>, checked: bool) -> Self {
         Self {
+            id: id.into(),
             title: title.into(),
             description: None,
             checked,
@@ -784,7 +786,7 @@ impl SettingToggleRow {
 
     pub fn on_click(
         mut self,
-        handler: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_click = Some(Box::new(handler));
         self
@@ -796,10 +798,10 @@ impl RenderOnce for SettingToggleRow {
         let p = self.palette;
 
         let indicator: AnyElement = match self.kind {
-            ToggleKind::Checkbox => Checkbox::new(self.checked)
+            ToggleKind::Checkbox => Checkbox::new("toggle-indicator", self.checked)
                 .palette(p)
                 .into_any_element(),
-            ToggleKind::Switch => Switch::new(self.checked)
+            ToggleKind::Switch => Switch::new("toggle-indicator", self.checked)
                 .palette(p)
                 .into_any_element(),
         };
@@ -827,6 +829,7 @@ impl RenderOnce for SettingToggleRow {
         }
 
         let mut row = div()
+            .id(self.id)
             .w_full()
             .p(px(12.0))
             .flex()
@@ -848,13 +851,9 @@ impl RenderOnce for SettingToggleRow {
         } else {
             let hover_bg = p.card_hover_bg;
             let hover_border = p.card_hover_border;
-            row = row
-                .hover(move |s| s.bg(hover_bg).border_color(hover_border))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                });
+            row = row.hover(move |s| s.bg(hover_bg).border_color(hover_border));
             if let Some(handler) = self.on_click {
-                row = row.on_mouse_up(MouseButton::Left, handler);
+                row = row.on_click(handler);
             }
             row
         }
@@ -863,6 +862,7 @@ impl RenderOnce for SettingToggleRow {
 
 #[derive(IntoElement)]
 pub struct MenuItem {
+    id: ElementId,
     label: SharedString,
     hint: Option<SharedString>,
     icon: Option<IconGlyph>,
@@ -873,8 +873,9 @@ pub struct MenuItem {
 }
 
 impl MenuItem {
-    pub fn new(label: impl Into<SharedString>) -> Self {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
         Self {
+            id: id.into(),
             label: label.into(),
             hint: None,
             icon: None,
@@ -912,7 +913,7 @@ impl MenuItem {
 
     pub fn on_click(
         mut self,
-        handler: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_click = Some(Box::new(handler));
         self
@@ -935,6 +936,7 @@ impl RenderOnce for MenuItem {
         let hover_fg = p.text_strong;
 
         let mut row = div()
+            .id(self.id)
             .w_full()
             .h(px(MENU_ITEM_HEIGHT_PX))
             .px(px(10.0))
@@ -973,13 +975,9 @@ impl RenderOnce for MenuItem {
         if self.disabled {
             row.opacity(0.45)
         } else {
-            row = row
-                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                });
+            row = row.hover(move |s| s.bg(hover_bg).text_color(hover_fg));
             if let Some(handler) = self.on_click {
-                row = row.on_mouse_up(MouseButton::Left, handler);
+                row = row.on_click(handler);
             }
             row
         }
