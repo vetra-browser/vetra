@@ -4,8 +4,9 @@
 //! `proprietary_codecs=false`, stripping H.264 (`avc1`), AAC (`mp4a`), and HEVC (`hvc1`/`hev1`)
 //! support at compile time and breaking MSE playback on sites like Twitch (`Error #4000`).
 //!
-//! By default, this crate resolves audited minimal CEF distributions built with
-//! `proprietary_codecs=true` and `ffmpeg_branding="Chrome"` against git-pinned SHA-256 checksums
+//! By default, this crate resolves audited patent-clean minimal CEF distributions built with
+//! `proprietary_codecs=true` and `ffmpeg_branding="Chromium"` (OS media decoders on Windows/macOS
+//! and swappable component `libffmpeg.so` on Linux) against git-pinned SHA-256 checksums
 //! (`PINNED_CEF_RELEASES`), refusing unpinned CEF upgrades until audited per `AGENTS.md`, and
 //! caches verified `.tar.bz2` archives in the user's local OS cache directory
 //! (`%LOCALAPPDATA%\Vetra\cef-cache` on Windows).
@@ -36,9 +37,9 @@ const USER_AGENT: &str = "vetra-download-cef/3.0.1";
 const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 const CACHED_GITHUB_INDEX_FILE: &str = "cef-builds-index.json";
 
-/// Default first-party GitHub `<owner>/<repo>` hosting Vetra's official minimal CEF
+/// Default first-party GitHub `<owner>/<repo>` hosting Vetra's official patent-clean minimal CEF
 /// distributions built from upstream `chromiumembedded/cef` with `proprietary_codecs=true`,
-/// `ffmpeg_branding="Chrome"`, and GitHub SLSA build provenance attestations.
+/// `ffmpeg_branding="Chromium"`, and GitHub SLSA build provenance attestations.
 ///
 /// Can be overridden via `VETRA_CEF_GITHUB_REPO=<owner>/<repo>` at build time for testing.
 pub const DEFAULT_CEF_GITHUB_REPO: &str = "vetra-browser/cef-builds";
@@ -60,8 +61,10 @@ pub struct PinnedCefAsset {
 pub struct PinnedCefRelease {
     /// Short CEF version prefix matched against `cef-dll-sys` build metadata (e.g. `"158.0.7"`).
     pub short_version: &'static str,
-    /// Full upstream CEF release tag (e.g. `"158.0.7+g8900448+chromium-158.0.8127.108"`).
+    /// Full upstream CEF version stem used in archive filenames (e.g. `"158.0.7+g8900448+chromium-158.0.8127.108"`).
     pub full_version: &'static str,
+    /// GitHub Release tag hosting the assets (equals `full_version` for revision 1, or `<full_version>-r<N>` for patch rebuilds).
+    pub release_tag: &'static str,
     /// Public CI build provenance audited before pinning this release.
     pub audited_ci_run: &'static str,
     pub assets: &'static [PinnedCefAsset],
@@ -75,6 +78,7 @@ pub struct PinnedCefRelease {
 pub const PINNED_CEF_RELEASES: &[PinnedCefRelease] = &[PinnedCefRelease {
     short_version: "158.0.7",
     full_version: "158.0.7+g8900448+chromium-158.0.8127.108",
+    release_tag: "158.0.7+g8900448+chromium-158.0.8127.108",
     audited_ci_run: "https://github.com/vetra-browser/cef-builds/actions/runs/50496134964 (commit b7b51f2)",
     assets: &[
         PinnedCefAsset {
@@ -474,11 +478,20 @@ pub struct CefIndex {
 #[derive(Deserialize)]
 struct GithubRelease {
     #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
     prerelease: bool,
     #[serde(default)]
     draft: bool,
     #[serde(default)]
     assets: Vec<GithubReleaseAsset>,
+}
+
+fn parse_release_tag_revision(tag_name: &str) -> u32 {
+    tag_name
+        .rsplit_once("-r")
+        .and_then(|(_, rev)| rev.parse::<u32>().ok())
+        .unwrap_or(1)
 }
 
 #[derive(Deserialize)]
@@ -540,6 +553,10 @@ impl CefIndex {
     /// avoiding unauthenticated `api.github.com` rate limits and rejecting any unpinned
     /// CEF upgrade until audited.
     pub fn from_pinned_releases(github_repo: &str) -> Self {
+        Self::from_pinned_releases_slice(github_repo, PINNED_CEF_RELEASES)
+    }
+
+    fn from_pinned_releases_slice(github_repo: &str, releases: &[PinnedCefRelease]) -> Self {
         let mut index = Self {
             macosarm64: CefPlatform::pinned_empty(),
             macosx64: CefPlatform::pinned_empty(),
@@ -551,7 +568,7 @@ impl CefIndex {
             linuxarm: CefPlatform::pinned_empty(),
         };
 
-        for release in PINNED_CEF_RELEASES {
+        for release in releases {
             for asset in release.assets {
                 let target_platform = match asset.platform {
                     "macosarm64" => &mut index.macosarm64,
@@ -568,11 +585,8 @@ impl CefIndex {
                     "cef_binary_{}_{}_minimal.tar.bz2",
                     release.full_version, asset.platform
                 );
-                let download_url = github_release_asset_download_url(
-                    github_repo,
-                    release.full_version,
-                    &file_name,
-                );
+                let download_url =
+                    github_release_asset_download_url(github_repo, release.release_tag, &file_name);
                 target_platform.versions.push(CefVersion {
                     channel: Channel::Stable,
                     cef_version: release.full_version.to_string(),
@@ -636,11 +650,12 @@ impl CefIndex {
 
     fn from_github_releases(releases: &[GithubRelease], allow_sidecar_fetch: bool) -> Result<Self> {
         let mut index = Self::default();
+        let mut ordered: Vec<&GithubRelease> = releases.iter().filter(|r| !r.draft).collect();
+        ordered.sort_by(|a, b| {
+            parse_release_tag_revision(&b.tag_name).cmp(&parse_release_tag_revision(&a.tag_name))
+        });
 
-        for release in releases {
-            if release.draft {
-                continue;
-            }
+        for release in ordered {
             let channel = if release.prerelease {
                 Channel::Beta
             } else {
@@ -1385,6 +1400,7 @@ mod tests {
     #[test]
     fn rejects_github_release_asset_without_sha256_checksum() {
         let releases = vec![GithubRelease {
+            tag_name: "158.0.7+g8900448+chromium-158.0.8127.108".to_string(),
             prerelease: false,
             draft: false,
             assets: vec![GithubReleaseAsset {
@@ -1406,11 +1422,22 @@ mod tests {
         let cef_dir = dir.join("cef_windows_x86_64");
         fs_err::create_dir_all(&cef_dir).unwrap();
 
+        let pinned = &PINNED_CEF_RELEASES[0];
+        let pinned_win64_sha = pinned
+            .assets
+            .iter()
+            .find(|a| a.platform == "windows64")
+            .expect("pinned windows64 asset")
+            .sha256;
+        let crate_ver = format!("158.1.1+{}", pinned.short_version);
+
         // Stock Spotify archive.json lacks `proprietary_codecs: true`.
         let stock = CefFile {
             file_type: "minimal".to_string(),
-            name: "cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_windows64_minimal.tar.bz2"
-                .to_string(),
+            name: format!(
+                "cef_binary_{}_windows64_minimal.tar.bz2",
+                pinned.full_version
+            ),
             sha1: "2b5634cb982bdac9463a161e009240fcb2601726".to_string(),
             sha256: None,
             download_url: None,
@@ -1418,13 +1445,9 @@ mod tests {
         };
         stock.write_archive_json(&cef_dir).unwrap();
 
-        let err = check_archive_json_with_policy(
-            "158.1.1+158.0.7",
-            &cef_dir.to_string_lossy(),
-            true,
-            true,
-        )
-        .unwrap_err();
+        let err =
+            check_archive_json_with_policy(&crate_ver, &cef_dir.to_string_lossy(), true, true)
+                .unwrap_err();
         assert!(matches!(err, Error::MissingProprietaryCodecs(_)));
 
         evict_stale_extraction_if_needed(&cef_dir, true);
@@ -1443,13 +1466,9 @@ mod tests {
             ..stock.clone()
         };
         tampered_codecs.write_archive_json(&cef_dir).unwrap();
-        let mismatch_err = check_archive_json_with_policy(
-            "158.1.1+158.0.7",
-            &cef_dir.to_string_lossy(),
-            true,
-            true,
-        )
-        .unwrap_err();
+        let mismatch_err =
+            check_archive_json_with_policy(&crate_ver, &cef_dir.to_string_lossy(), true, true)
+                .unwrap_err();
         assert!(matches!(mismatch_err, Error::PinnedHashMismatch { .. }));
         evict_stale_extraction_if_needed(&cef_dir, true);
         assert!(
@@ -1461,15 +1480,12 @@ mod tests {
         fs_err::create_dir_all(&cef_dir).unwrap();
         let codecs = CefFile {
             proprietary_codecs: Some(true),
-            sha256: Some(
-                "3919b9797126dd01faf249ed4e0221e40cad631f99ea4fed90940b7e5bd46fa5".to_string(),
-            ),
+            sha256: Some(pinned_win64_sha.to_string()),
             ..stock
         };
         codecs.write_archive_json(&cef_dir).unwrap();
 
-        check_archive_json_with_policy("158.1.1+158.0.7", &cef_dir.to_string_lossy(), true, true)
-            .unwrap();
+        check_archive_json_with_policy(&crate_ver, &cef_dir.to_string_lossy(), true, true).unwrap();
         evict_stale_extraction_if_needed(&cef_dir, true);
         assert!(
             cef_dir.exists(),
@@ -1478,7 +1494,7 @@ mod tests {
 
         // Bumping CEF to a new version without updating PINNED_CEF_RELEASES fails with UnpinnedCefVersion.
         let unpinned_err = check_archive_json_with_policy(
-            "159.0.0+159.0.1",
+            "999.0.0+999.0.1",
             &cef_dir.to_string_lossy(),
             true,
             true,
@@ -1491,47 +1507,33 @@ mod tests {
 
     #[test]
     fn pinned_index_resolves_all_six_platforms_offline_and_blocks_unpinned_upgrades() {
+        let pinned = &PINNED_CEF_RELEASES[0];
+        let encoded_tag = pinned.release_tag.replace('+', "%2B");
+        let expected_prefix =
+            format!("https://github.com/custom-org/cef-builds/releases/download/{encoded_tag}/");
         let index = CefIndex::from_pinned_releases("custom-org/cef-builds");
-        for (target, expected_platform, expected_sha) in [
-            (
-                "x86_64-pc-windows-msvc",
-                "windows64",
-                "3919b9797126dd01faf249ed4e0221e40cad631f99ea4fed90940b7e5bd46fa5",
-            ),
-            (
-                "aarch64-pc-windows-msvc",
-                "windowsarm64",
-                "72e6096b14e1945542babc2713e32bf2cfd338359088790106dc001a556168a1",
-            ),
-            (
-                "x86_64-unknown-linux-gnu",
-                "linux64",
-                "6abc245f3dc8447f23cd460c566b877dd4992a11cfa91c41574ddc843d9feb3a",
-            ),
-            (
-                "aarch64-unknown-linux-gnu",
-                "linuxarm64",
-                "e1d5d280f27f2cf52eb59143d24d5436e9c29c0a19e5e70f2578c3353e81de41",
-            ),
-            (
-                "aarch64-apple-darwin",
-                "macosarm64",
-                "76b5c8eddac436f50df4c22b43f6511ea6f36198d0ae6ef6697c6a7e59d49090",
-            ),
-            (
-                "x86_64-apple-darwin",
-                "macosx64",
-                "ce696ea3681d4253fe068a898f6f735bdb94b01457a24b5b79d9307e962a6ad0",
-            ),
+        for (target, expected_platform) in [
+            ("x86_64-pc-windows-msvc", "windows64"),
+            ("aarch64-pc-windows-msvc", "windowsarm64"),
+            ("x86_64-unknown-linux-gnu", "linux64"),
+            ("aarch64-unknown-linux-gnu", "linuxarm64"),
+            ("aarch64-apple-darwin", "macosarm64"),
+            ("x86_64-apple-darwin", "macosx64"),
         ] {
+            let expected_sha = pinned
+                .assets
+                .iter()
+                .find(|a| a.platform == expected_platform)
+                .unwrap_or_else(|| panic!("missing pinned asset for {expected_platform}"))
+                .sha256;
             let platform = index.platform(target).unwrap();
-            let ver = platform.version("158.0.7").unwrap();
+            let ver = platform.version(pinned.short_version).unwrap();
             let minimal = ver.minimal().unwrap();
             assert_eq!(minimal.sha256.as_deref(), Some(expected_sha));
             assert_eq!(minimal.proprietary_codecs, Some(true));
             let url = minimal.download_url.as_deref().unwrap();
             assert!(
-                url.starts_with("https://github.com/custom-org/cef-builds/releases/download/158.0.7%2Bg8900448%2Bchromium-158.0.8127.108/"),
+                url.starts_with(&expected_prefix),
                 "unexpected download url: {url}"
             );
             assert!(
@@ -1543,13 +1545,48 @@ mod tests {
                 "literal '+' must be percent-encoded in GitHub release URLs: {url}"
             );
 
-            let upgrade_err = platform.version("159.0.1").unwrap_err();
+            let upgrade_err = platform.version("999.0.1").unwrap_err();
             assert!(matches!(upgrade_err, Error::UnpinnedCefVersion(_)));
             assert!(
                 upgrade_err.to_string().contains("AGENTS.md"),
                 "error message must remind developer of AGENTS.md audit checklist: {upgrade_err}"
             );
         }
+    }
+
+    #[test]
+    fn pinned_release_tag_supports_revision_suffix_for_patch_rebuilds() {
+        const SAMPLE_REVISED: &[PinnedCefRelease] = &[PinnedCefRelease {
+            short_version: "158.0.7",
+            full_version: "158.0.7+g8900448+chromium-158.0.8127.108",
+            release_tag: "158.0.7+g8900448+chromium-158.0.8127.108-r2",
+            audited_ci_run: "https://github.com/vetra-browser/cef-builds/actions/runs/1",
+            assets: &[PinnedCefAsset {
+                platform: "linux64",
+                sha256: "1111111111111111111111111111111111111111111111111111111111111111",
+            }],
+        }];
+        let index =
+            CefIndex::from_pinned_releases_slice("vetra-browser/cef-builds", SAMPLE_REVISED);
+        let minimal = index
+            .platform("x86_64-unknown-linux-gnu")
+            .unwrap()
+            .version("158.0.7")
+            .unwrap()
+            .minimal()
+            .unwrap();
+        assert_eq!(
+            minimal.name,
+            "cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal.tar.bz2"
+        );
+        assert_eq!(
+            minimal.download_url.as_deref(),
+            Some(
+                "https://github.com/vetra-browser/cef-builds/releases/download/\
+                 158.0.7%2Bg8900448%2Bchromium-158.0.8127.108-r2/\
+                 cef_binary_158.0.7%2Bg8900448%2Bchromium-158.0.8127.108_linux64_minimal.tar.bz2"
+            )
+        );
     }
 
     #[test]

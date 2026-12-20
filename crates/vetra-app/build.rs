@@ -4,7 +4,13 @@ fn main() {
     println!("cargo:rerun-if-changed=vetra.rc");
     println!("cargo:rerun-if-changed=../../assets/icon.ico");
 
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS");
+    if target_os.as_deref() == Ok("linux") {
+        // Resolve libcef.so and component libffmpeg.so sitting next to the vetra binary.
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+    }
+
+    if target_os.as_deref() == Ok("windows") {
         let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR must be set by Cargo");
         let major: u16 = std::env::var("CARGO_PKG_VERSION_MAJOR")
             .ok()

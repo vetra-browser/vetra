@@ -1,3 +1,6 @@
+pub mod linux_ffmpeg;
+pub use linux_ffmpeg::ensure_linux_system_ffmpeg;
+
 use cef::args::Args;
 use cef::rc::Rc;
 use cef::{

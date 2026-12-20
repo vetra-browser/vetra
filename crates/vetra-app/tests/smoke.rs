@@ -2662,6 +2662,7 @@ fn supports_proprietary_media_codecs_for_twitch_playback_in_cef() {
     mse_hevc_aac: MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6.L123.B0, mp4a.40.2"'),
     video_h264_aac: document.getElementById('v').canPlayType('video/mp4; codecs="avc1.42E01E, mp4a.40.2"') || 'none',
     source_buffer_ok: false,
+    aac_decode_ok: false,
   };
   try {
     const ms = new MediaSource();
@@ -2679,6 +2680,36 @@ fn supports_proprietary_media_codecs_for_twitch_playback_in_cef() {
     result.source_buffer_ok = true;
   } catch (_err) {
     result.source_buffer_ok = false;
+  }
+  try {
+    let decodedFrames = 0;
+    const decoder = new AudioDecoder({
+      output: (audioData) => {
+        decodedFrames += audioData.numberOfFrames;
+        audioData.close();
+      },
+      error: () => {},
+    });
+    decoder.configure({
+      codec: 'mp4a.40.2',
+      sampleRate: 48000,
+      numberOfChannels: 2,
+      description: new Uint8Array([0x11, 0x90]),
+    });
+    const silentAac = new Uint8Array([0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]);
+    for (let i = 0; i < 3; i++) {
+      decoder.decode(new EncodedAudioChunk({
+        type: 'key',
+        timestamp: i * 21333,
+        duration: 21333,
+        data: silentAac,
+      }));
+    }
+    await decoder.flush();
+    decoder.close();
+    result.aac_decode_ok = decodedFrames > 0;
+  } catch (_err) {
+    result.aac_decode_ok = false;
   }
   await fetch('/report?' + new URLSearchParams(result).toString());
 })();
@@ -2821,6 +2852,7 @@ fn supports_proprietary_media_codecs_for_twitch_playback_in_cef() {
         "mse_aac=true",
         "video_h264_aac=probably",
         "source_buffer_ok=true",
+        "aac_decode_ok=true",
     ] {
         assert!(
             report.split('&').any(|kv| kv == expected),

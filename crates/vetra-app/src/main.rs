@@ -1,6 +1,8 @@
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(all(feature = "cef", target_os = "linux"))]
+use tracing::debug;
 use tracing::info;
 #[cfg(feature = "cef")]
 use tracing::warn;
@@ -33,6 +35,9 @@ fn ensure_profile_files(profile_dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathB
 }
 
 fn main() {
+    #[cfg(all(feature = "cef", target_os = "linux"))]
+    vetra_engine_cef::ensure_linux_system_ffmpeg();
+
     #[cfg(feature = "cef")]
     if let Some(exit_code) = vetra_engine_cef::try_execute_subprocess() {
         std::process::exit(exit_code);
@@ -44,6 +49,13 @@ fn main() {
     let (theme_path, script_path, settings_path, session_path) = ensure_profile_files(&profile_dir);
     let log_path = profile_dir.join("vetra.log");
     init_logging(&log_path);
+
+    #[cfg(all(feature = "cef", target_os = "linux"))]
+    if let Ok(active_ffmpeg) =
+        std::env::var(vetra_engine_cef::linux_ffmpeg::ENV_ACTIVE_SYSTEM_FFMPEG)
+    {
+        debug!(path = %active_ffmpeg, "Activated compatible system libffmpeg.so for H.264/AAC decoding");
+    }
 
     let engine: Box<dyn WebEngine> = build_engine(&profile_dir);
     info!(
