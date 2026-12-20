@@ -1,10 +1,25 @@
 use std::fs::File;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Mutex as StdMutex, MutexGuard,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static WORK_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Serializes tests that spawn a live `vetra.exe` window + Chromium/DXGI instance so plain
+/// `cargo test --workspace` (default multi-threaded harness) never stampedes 12x `libcef.dll`
+/// processes or races fullscreen DXGI output duplication and Win32 window/focus state, while
+/// keeping unit tests and static PE resource checks parallel.
+static LIVE_SMOKE_LOCK: StdMutex<()> = StdMutex::new(());
+
+fn lock_live_smoke() -> MutexGuard<'static, ()> {
+    LIVE_SMOKE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn unique_work_dir(label: &str) -> PathBuf {
     let seq = WORK_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -155,6 +170,7 @@ fn run_smoke_ext(
     ready_markers: &[&str],
     check_window_icon: bool,
 ) -> (bool, String, String) {
+    let _live_guard = lock_live_smoke();
     let bin = env!("CARGO_BIN_EXE_vetra");
     let work_dir = unique_work_dir(engine);
 
@@ -390,6 +406,7 @@ fn launches_with_cef_engine_without_panics_or_extension_errors() {
 #[cfg(feature = "cef")]
 #[test]
 fn closes_tab_with_cef_engine_without_crash_or_hang() {
+    let _live_guard = lock_live_smoke();
     let bin = env!("CARGO_BIN_EXE_vetra");
     let work_dir = unique_work_dir("close");
 
@@ -495,6 +512,7 @@ vetra.log("smoke-close-ok");
 #[cfg(feature = "cef")]
 #[test]
 fn full_tab_lifecycle_and_clean_exit_with_cef() {
+    let _live_guard = lock_live_smoke();
     let bin = env!("CARGO_BIN_EXE_vetra");
     let work_dir = unique_work_dir("lifecycle");
 
@@ -678,6 +696,7 @@ fn find_cef_widget_child_hwnd(
 #[cfg(all(feature = "cef", target_os = "windows"))]
 #[test]
 fn intercepts_hotkey_right_after_launch_when_cef_child_hwnd_receives_key_event() {
+    let _live_guard = lock_live_smoke();
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_KEYDOWN, WM_KEYUP,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NULL,
@@ -846,6 +865,7 @@ vetra.bind("F9", () => {
 #[cfg(all(feature = "cef", target_os = "windows"))]
 #[test]
 fn starts_with_tab_bar_hidden_when_auto_hide_enabled_in_settings() {
+    let _live_guard = lock_live_smoke();
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
@@ -980,6 +1000,7 @@ vetra.log("smoke-autohide-expanded");
 #[cfg(all(feature = "cef", target_os = "windows"))]
 #[test]
 fn opens_settings_and_about_as_tabs_and_hides_cef_child_hwnd() {
+    let _live_guard = lock_live_smoke();
     let bin = env!("CARGO_BIN_EXE_vetra");
     let work_dir = unique_work_dir("internal-tabs");
     let profile_dir = work_dir.join("profile");
@@ -1189,6 +1210,7 @@ vetra.log("smoke-internal-back-to-web");
 #[cfg(all(feature = "cef", target_os = "windows"))]
 #[test]
 fn downloads_and_renders_raster_and_svg_favicons_with_404_fallback_in_cef() {
+    let _live_guard = lock_live_smoke();
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
@@ -1414,6 +1436,7 @@ vetra.log("smoke-favicon-svg-opened");
 #[cfg(all(feature = "cef", target_os = "windows"))]
 #[test]
 fn expands_window_and_cef_viewport_to_full_monitor_on_html5_fullscreen() {
+    let _live_guard = lock_live_smoke();
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
@@ -2097,6 +2120,7 @@ document.addEventListener('fullscreenchange', () => {
 #[cfg(all(feature = "cef", target_os = "windows"))]
 #[test]
 fn restores_previous_tabs_on_startup_by_default_and_skips_when_disabled_in_cef() {
+    let _live_guard = lock_live_smoke();
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
@@ -2493,6 +2517,7 @@ vetra.log("smoke-disabled-restore-checked");
 #[cfg(all(feature = "cef", target_os = "windows"))]
 #[test]
 fn supports_proprietary_media_codecs_for_twitch_playback_in_cef() {
+    let _live_guard = lock_live_smoke();
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
@@ -2689,6 +2714,7 @@ fn supports_proprietary_media_codecs_for_twitch_playback_in_cef() {
 #[cfg(target_os = "windows")]
 #[test]
 fn persists_and_restores_window_position_size_and_maximized_state_on_close() {
+    let _live_guard = lock_live_smoke();
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
