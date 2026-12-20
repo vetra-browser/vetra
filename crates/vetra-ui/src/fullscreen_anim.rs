@@ -2664,11 +2664,11 @@ mod tests {
         let w = 16;
         let h = 12;
         let mut solid = vec![0u8; w * h * 4];
-        for px in solid.chunks_exact_mut(4) {
-            px.copy_from_slice(&[0x33, 0x66, 0x99, 0x00]);
+        for px in solid.as_chunks_mut::<4>().0 {
+            *px = [0x33, 0x66, 0x99, 0x00];
         }
         box_blur_bgra_in_place(&mut solid, w, h, 3, 3);
-        for px in solid.chunks_exact(4) {
+        for px in solid.as_chunks::<4>().0 {
             assert_eq!(px, &[0x33, 0x66, 0x99, 0xFF]);
         }
 
@@ -2838,7 +2838,7 @@ mod tests {
             "DXGI capture should be fast (<25ms), got {elapsed_ms:.2}ms"
         );
         assert!(
-            buf.chunks_exact(4).all(|px| px[3] == 255),
+            buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
             "all captured BGRA pixels should be opaque"
         );
     }

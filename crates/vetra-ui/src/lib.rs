@@ -2304,7 +2304,7 @@ impl VetraWindow {
                     .spawn(async move { scrim_opaque_rx.recv() })
                     .await;
                 if opaque_res.is_ok() {
-                    let _ = cx.update(|app| {
+                    cx.update(|app| {
                         let _ = main_window_handle.update(app, |this, win, cx| {
                             if this.fullscreen_transition_generation != generation
                                 || this.fullscreen_viewport_pretargeted
@@ -2323,7 +2323,7 @@ impl VetraWindow {
                 .spawn(async move { apply_rx.recv() })
                 .await;
             if apply_res.is_ok() {
-                let _ = cx.update(|app| {
+                cx.update(|app| {
                     let _ = main_window_handle.update(app, |this, win, cx| {
                         if this.fullscreen_transition_generation != generation {
                             return;
@@ -2340,7 +2340,7 @@ impl VetraWindow {
                 .spawn(async move { done_rx.recv() })
                 .await;
             if done_res.is_ok() {
-                let _ = cx.update(|app| {
+                cx.update(|app| {
                     let _ = main_window_handle.update(app, |this, win, cx| {
                         if this.fullscreen_transition_generation != generation {
                             return;

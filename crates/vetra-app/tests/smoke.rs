@@ -306,7 +306,14 @@ fn embeds_app_icon_resources_in_binary() {
         );
 
         for size in [16, 24, 32, 48, 64, 256] {
-            let hicon = LoadImageW(hmod, 1usize as *const u16, IMAGE_ICON, size, size, 0);
+            let hicon = LoadImageW(
+                hmod,
+                std::ptr::without_provenance::<u16>(1),
+                IMAGE_ICON,
+                size,
+                size,
+                0,
+            );
             assert!(
                 !hicon.is_null(),
                 "missing embedded icon resource ID 1 at {size}x{size} in vetra.exe"
@@ -318,7 +325,7 @@ fn embeds_app_icon_resources_in_binary() {
         // and verify frameless transparency outside the V silhouette + opaque blue crest inside.
         let mut found_32 = false;
         for icon_id in 1usize..=16 {
-            let hres = FindResourceW(hmod, icon_id as *const u16, RT_ICON);
+            let hres = FindResourceW(hmod, std::ptr::without_provenance::<u16>(icon_id), RT_ICON);
             if hres.is_null() {
                 continue;
             }

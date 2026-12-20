@@ -3029,7 +3029,7 @@ mod tests {
                 .as_bytes(0)
                 .unwrap_or_else(|| panic!("missing frame bytes for {glyph:?}"));
             assert!(
-                bytes.chunks_exact(4).any(|bgra| bgra[3] > 0),
+                bytes.as_chunks::<4>().0.iter().any(|bgra| bgra[3] > 0),
                 "rasterized icon {glyph:?} had no visible alpha pixels"
             );
         }
