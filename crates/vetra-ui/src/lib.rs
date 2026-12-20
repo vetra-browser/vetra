@@ -46,7 +46,8 @@ use crate::motion::{
     is_fullscreen_top_center_trigger, lerp_hsla, lerp_optional_hsla, m3_emphasized_decelerate,
 };
 use crate::pages::{
-    SettingsPageActions, SettingsPageData, render_about_page, render_settings_page,
+    APP_AUTHOR_LABEL, APP_AUTHOR_URL, AboutPageActions, AboutPageData, SettingsPageActions,
+    SettingsPageData, render_about_page, render_settings_page,
 };
 use crate::style_bridge::{
     ResolvedInteractiveStyle, apply_animated_interactive_style, apply_style,
@@ -4502,18 +4503,36 @@ impl VetraWindow {
                     )
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
-                    let language = self.settings.language;
-                    container.child(page_overlay.child(render_about_page(
+                    let engine_info = self.engine.build_info();
+                    let on_open_engine_source_url =
+                        engine_info
+                            .source_url
+                            .map(|source_url| -> widgets::ClickHandler {
+                                Box::new(cx.listener(move |this, _, _, cx| {
+                                    this.open_new_tab(source_url.clone(), cx);
+                                }))
+                            });
+                    let about_data = AboutPageData {
                         palette,
-                        language,
-                        APP_NAME.to_string(),
-                        self.config.app_version.clone(),
-                        backend_name.to_string(),
+                        language: self.settings.language,
+                        app_name: APP_NAME.to_string(),
+                        version: self.config.app_version.clone(),
+                        author_label: APP_AUTHOR_LABEL.to_string(),
+                        engine_display: engine_info.display_name,
+                        engine_source_label: engine_info.source_label,
                         profile_dir,
-                        cx.listener(|this, _, _, cx| {
+                    };
+                    let about_actions = AboutPageActions {
+                        on_open_author_url: Box::new(cx.listener(|this, _, _, cx| {
+                            this.open_new_tab(APP_AUTHOR_URL.to_string(), cx);
+                        })),
+                        on_open_engine_source_url,
+                        on_open_profile_dir: Box::new(cx.listener(|this, _, _, cx| {
                             this.open_profile_directory(cx);
-                        }),
-                    )))
+                        })),
+                    };
+                    container
+                        .child(page_overlay.child(render_about_page(about_data, about_actions)))
                 }
             };
         } else if backend_name == "stub" {

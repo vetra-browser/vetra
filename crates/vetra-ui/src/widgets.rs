@@ -12,13 +12,14 @@
 //! - Crisp DPI-independent vector icons via GPUI `Window::paint_svg` (zero icon-font dependencies).
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, Element, ElementId, FocusHandle,
-    GlobalElementId, Hsla, InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Modifiers,
-    MouseDownEvent, MouseMoveEvent, Pixels, PlatformInput, Point, RenderOnce, SharedString,
-    TextLayout, TransformationMatrix, Window, anchored, canvas, deferred, div, point, prelude::*,
-    px, rgba,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, DevicePixels, Element, ElementId,
+    FocusHandle, GlobalElementId, Hsla, InspectorElementId, IntoElement, KeyDownEvent, LayoutId,
+    Modifiers, MouseDownEvent, MouseMoveEvent, Pixels, PlatformInput, Point, RenderImage,
+    RenderOnce, SharedString, SvgRenderer, SvgSize, TextLayout, TransformationMatrix, Window,
+    anchored, canvas, deferred, div, img, point, prelude::*, px, rgba, size,
 };
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use vetra_core::StyleSheet;
 use vetra_core::style::Background;
 
@@ -378,6 +379,82 @@ impl RenderOnce for VectorIcon {
                 )
                 .size_full(),
             )
+    }
+}
+
+pub const ABOUT_APP_ICON_SIZE_PX: f32 = 64.0;
+const APP_ICON_SVG: &[u8] = include_bytes!("../../../assets/icon.svg");
+const MAX_CACHED_APP_ICON_SCALES: usize = 8;
+
+/// Crisp DPI-aware full-color brand icon rasterized at exact device-pixel dimensions from `assets/icon.svg`.
+#[derive(IntoElement)]
+pub struct AppIcon {
+    size_px: f32,
+}
+
+impl AppIcon {
+    pub const fn new(size_px: f32) -> Self {
+        Self { size_px }
+    }
+
+    pub const fn size_px(&self) -> f32 {
+        self.size_px
+    }
+
+    pub fn rasterize(
+        &self,
+        scale_factor: f32,
+        svg_renderer: &SvgRenderer,
+    ) -> Option<Arc<RenderImage>> {
+        static CACHE: OnceLock<Mutex<HashMap<i32, Arc<RenderImage>>>> = OnceLock::new();
+
+        if !self.size_px.is_finite() || self.size_px <= 0.0 {
+            return None;
+        }
+        let safe_scale = if scale_factor.is_finite() {
+            scale_factor.max(0.25)
+        } else {
+            1.0
+        };
+        let device_px = (self.size_px * safe_scale).round().clamp(1.0, 2048.0) as i32;
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+        if let Ok(guard) = cache.lock()
+            && let Some(existing) = guard.get(&device_px)
+        {
+            return Some(Arc::clone(existing));
+        }
+
+        let parsed = svg_renderer.parse_svg(APP_ICON_SVG).ok()?;
+        let target_size =
+            SvgSize::ExactSize(size(DevicePixels(device_px), DevicePixels(device_px)));
+        let rendered = svg_renderer.render_parsed(&parsed, target_size).ok()?;
+
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= MAX_CACHED_APP_ICON_SCALES && !guard.contains_key(&device_px) {
+                guard.clear();
+            }
+            let entry = guard
+                .entry(device_px)
+                .or_insert_with(|| Arc::clone(&rendered));
+            return Some(Arc::clone(entry));
+        }
+
+        Some(rendered)
+    }
+}
+
+impl RenderOnce for AppIcon {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let render_img = self.rasterize(window.scale_factor(), &cx.svg_renderer());
+        let size_px = self.size_px;
+        div()
+            .w(px(size_px))
+            .h(px(size_px))
+            .flex_shrink_0()
+            .when_some(render_img, |slot, image| {
+                slot.child(img(image).w(px(size_px)).h(px(size_px)).flex_shrink_0())
+            })
     }
 }
 
@@ -2486,5 +2563,60 @@ mod tests {
                 "expected right edge to rotate clockwise to bottom edge at scale {scale}, got ({qx}, {qy})"
             );
         }
+    }
+
+    #[test]
+    fn app_icon_rasterizes_full_color_frameless_gradient_at_exact_dpi_and_caches_frames() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let icon = AppIcon::new(ABOUT_APP_ICON_SIZE_PX);
+        assert_eq!(icon.size_px(), 64.0);
+
+        for (scale, expected_phys) in [(1.0_f32, 64_i32), (1.25, 80), (1.5, 96), (2.0, 128)] {
+            let rendered = icon
+                .rasterize(scale, &renderer)
+                .unwrap_or_else(|| panic!("expected AppIcon frame at scale {scale}"));
+            let frame_size = rendered.size(0);
+            assert_eq!(
+                (i32::from(frame_size.width), i32::from(frame_size.height)),
+                (expected_phys, expected_phys),
+                "expected exact {expected_phys}x{expected_phys} physical pixels at scale {scale}"
+            );
+
+            let bytes = rendered
+                .as_bytes(0)
+                .expect("expected BGRA pixel buffer for AppIcon");
+            // Top-left corner of the frameless icon must remain transparent.
+            let corner = &bytes[0..4];
+            assert_eq!(
+                corner[3], 0,
+                "expected transparent corner pixel on frameless AppIcon, got BGRA={corner:?}"
+            );
+
+            // Spiral ribbon pixels must carry full-color blue gradients (B > G > R, alpha > 0),
+            // rather than a monochrome mask.
+            let has_blue_gradient_pixel =
+                bytes.as_chunks::<4>().0.iter().any(|bgra| {
+                    bgra[3] > 200 && bgra[0] > bgra[1] && bgra[1] > bgra[2] && bgra[2] > 0
+                });
+            assert!(
+                has_blue_gradient_pixel,
+                "expected full-color blue gradient pixels (B > G > R > 0) at scale {scale}"
+            );
+
+            let cached = icon
+                .rasterize(scale, &renderer)
+                .expect("expected cached AppIcon frame");
+            assert!(
+                Arc::ptr_eq(&rendered, &cached),
+                "expected repeated rasterize at scale {scale} to reuse cached RenderImage"
+            );
+        }
+
+        let dpr1 = icon.rasterize(1.0, &renderer).unwrap();
+        let dpr2 = icon.rasterize(2.0, &renderer).unwrap();
+        assert!(
+            !Arc::ptr_eq(&dpr1, &dpr2),
+            "expected distinct cached RenderImages for 1x and 2x DPI scales"
+        );
     }
 }

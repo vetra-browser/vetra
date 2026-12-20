@@ -1,14 +1,13 @@
 use gpui::{
-    Animation, AnimationExt, App, ClickEvent, IntoElement, MouseDownEvent, Window, div, prelude::*,
-    px,
+    Animation, AnimationExt, App, IntoElement, MouseDownEvent, Window, div, prelude::*, px,
 };
 use std::rc::Rc;
 use vetra_core::Language;
 
 use crate::motion::{PAGE_ENTER_DURATION, m3_emphasized_decelerate};
 use crate::widgets::{
-    ClickHandler, Divider, KeyValueRow, SectionHeader, Select, SelectOption, SettingRow,
-    SettingToggleRow, TextLink, UiPalette,
+    ABOUT_APP_ICON_SIZE_PX, AppIcon, ClickHandler, Divider, KeyValueRow, SectionHeader, Select,
+    SelectOption, SettingRow, SettingToggleRow, TextLink, UiPalette,
 };
 
 pub type SelectDismissHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
@@ -184,16 +183,133 @@ pub fn render_settings_page(
     page_shell("page-enter-settings", palette, body)
 }
 
-pub fn render_about_page(
-    palette: UiPalette,
-    language: Language,
-    app_name: String,
-    version: String,
-    engine_name: String,
-    profile_dir: String,
-    on_open_profile_dir: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+pub const APP_AUTHOR_LABEL: &str = "Alexander Popov (AlexWayfer)";
+pub const APP_AUTHOR_URL: &str = "https://github.com/AlexWayfer";
+pub const ABOUT_KEY_VALUE_LABEL_WIDTH_PX: f32 = 132.0;
+
+pub struct AboutPageData {
+    pub palette: UiPalette,
+    pub language: Language,
+    pub app_name: String,
+    pub version: String,
+    pub author_label: String,
+    pub engine_display: String,
+    pub engine_source_label: Option<String>,
+    pub profile_dir: String,
+}
+
+pub struct AboutPageActions {
+    pub on_open_author_url: ClickHandler,
+    pub on_open_engine_source_url: Option<ClickHandler>,
+    pub on_open_profile_dir: ClickHandler,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AboutRowAction {
+    None,
+    AuthorUrl,
+    EngineSourceUrl,
+    ProfileDir,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AboutRowSpec {
+    label: &'static str,
+    value: String,
+    action: AboutRowAction,
+}
+
+fn about_page_row_specs(data: &AboutPageData) -> Vec<AboutRowSpec> {
+    let s = data.language.strings();
+    let mut rows = vec![
+        AboutRowSpec {
+            label: s.about_version_label,
+            value: data.version.clone(),
+            action: AboutRowAction::None,
+        },
+        AboutRowSpec {
+            label: s.about_author_label,
+            value: data.author_label.clone(),
+            action: AboutRowAction::AuthorUrl,
+        },
+        AboutRowSpec {
+            label: s.about_engine_label,
+            value: data.engine_display.clone(),
+            action: AboutRowAction::None,
+        },
+    ];
+    if let Some(ref source_label) = data.engine_source_label
+        && !source_label.is_empty()
+    {
+        rows.push(AboutRowSpec {
+            label: s.about_engine_source_label,
+            value: source_label.clone(),
+            action: AboutRowAction::EngineSourceUrl,
+        });
+    }
+    rows.push(AboutRowSpec {
+        label: s.about_license_label,
+        value: "MIT OR Apache-2.0".to_string(),
+        action: AboutRowAction::None,
+    });
+    rows.push(AboutRowSpec {
+        label: s.about_profile_label,
+        value: data.profile_dir.clone(),
+        action: AboutRowAction::ProfileDir,
+    });
+    rows
+}
+
+pub fn render_about_page(data: AboutPageData, actions: AboutPageActions) -> impl IntoElement {
+    let row_specs = about_page_row_specs(&data);
+    let AboutPageData {
+        palette,
+        language,
+        app_name,
+        ..
+    } = data;
+    let AboutPageActions {
+        on_open_author_url,
+        on_open_engine_source_url,
+        on_open_profile_dir,
+    } = actions;
+    let mut on_author = Some(on_open_author_url);
+    let mut on_engine_source = on_open_engine_source_url;
+    let mut on_profile = Some(on_open_profile_dir);
     let s = language.strings();
+
+    let mut rows_col = div().w_full().flex().flex_col().gap(px(10.0));
+    for spec in row_specs {
+        let base_row = KeyValueRow::new(spec.label, spec.value)
+            .label_width(ABOUT_KEY_VALUE_LABEL_WIDTH_PX)
+            .palette(palette);
+        let row = match spec.action {
+            AboutRowAction::None => base_row,
+            AboutRowAction::AuthorUrl => {
+                if let Some(cb) = on_author.take() {
+                    base_row.link("about-author-link", cb)
+                } else {
+                    base_row
+                }
+            }
+            AboutRowAction::EngineSourceUrl => {
+                if let Some(cb) = on_engine_source.take() {
+                    base_row.link("about-engine-source-link", cb)
+                } else {
+                    base_row
+                }
+            }
+            AboutRowAction::ProfileDir => {
+                if let Some(cb) = on_profile.take() {
+                    base_row.link("about-profile-dir-link", cb)
+                } else {
+                    base_row
+                }
+            }
+        };
+        rows_col = rows_col.child(row);
+    }
+
     let body = div()
         .w_full()
         .flex()
@@ -201,42 +317,147 @@ pub fn render_about_page(
         .gap(px(16.0))
         .child(
             div()
+                .w_full()
                 .flex()
-                .flex_col()
-                .gap(px(4.0))
+                .flex_row()
+                .items_center()
+                .gap(px(16.0))
+                .when_some(about_header_app_icon(), |row, icon| row.child(icon))
                 .child(
                     div()
-                        .text_size(px(28.0))
-                        .line_height(px(36.0))
-                        .text_color(palette.text_strong)
-                        .child(app_name),
-                )
-                .child(
-                    div()
-                        .text_size(px(15.0))
-                        .line_height(px(22.0))
-                        .text_color(palette.text_secondary)
-                        .child(s.about_subtitle),
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(28.0))
+                                .line_height(px(36.0))
+                                .text_color(palette.text_strong)
+                                .child(app_name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .line_height(px(22.0))
+                                .text_color(palette.text_secondary)
+                                .child(s.about_subtitle),
+                        ),
                 ),
         )
         .child(Divider::dialog().palette(palette))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(KeyValueRow::new(s.about_version_label, version).palette(palette))
-                .child(KeyValueRow::new(s.about_engine_label, engine_name).palette(palette))
-                .child(
-                    KeyValueRow::new(s.about_license_label, "MIT OR Apache-2.0").palette(palette),
-                )
-                .child(
-                    KeyValueRow::new(s.about_profile_label, profile_dir)
-                        .palette(palette)
-                        .link("about-profile-dir-link", on_open_profile_dir),
-                ),
-        );
+        .child(rows_col);
 
     page_shell("page-enter-about", palette, body)
+}
+
+fn about_header_app_icon() -> Option<AppIcon> {
+    Some(AppIcon::new(ABOUT_APP_ICON_SIZE_PX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::SvgRenderer;
+    use std::sync::Arc;
+
+    #[test]
+    fn about_page_header_includes_app_icon_matched_to_heading_block() {
+        let icon = about_header_app_icon()
+            .expect("expected About page header to include the application icon");
+        // Heading block height is 36px title + 4px gap + 22px subtitle = 62px, paired with a 64px icon slot.
+        assert_eq!(icon.size_px(), 64.0);
+
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let image = icon
+            .rasterize(1.0, &renderer)
+            .expect("expected About page header icon to rasterize cleanly");
+        assert_eq!(i32::from(image.size(0).width), 64);
+        assert_eq!(i32::from(image.size(0).height), 64);
+
+        for lang in Language::ALL {
+            let _element = render_about_page(
+                AboutPageData {
+                    palette: UiPalette::dark(),
+                    language: *lang,
+                    app_name: "Vetra".to_string(),
+                    version: "0.1.0".to_string(),
+                    author_label: APP_AUTHOR_LABEL.to_string(),
+                    engine_display: "CEF 158.0.7+g8900448 (Chromium 158.0.8127.108)".to_string(),
+                    engine_source_label: Some("github.com/anomalyco/cef-builds".to_string()),
+                    profile_dir: "D:\\Projects\\Vetra\\profile".to_string(),
+                },
+                AboutPageActions {
+                    on_open_author_url: Box::new(|_, _, _| {}),
+                    on_open_engine_source_url: Some(Box::new(|_, _, _| {})),
+                    on_open_profile_dir: Box::new(|_, _, _| {}),
+                },
+            )
+            .into_any_element();
+        }
+    }
+
+    #[test]
+    fn about_page_rows_include_version_author_cef_version_cef_source_license_and_profile() {
+        let ru_data = AboutPageData {
+            palette: UiPalette::dark(),
+            language: Language::Russian,
+            app_name: "Vetra".to_string(),
+            version: "0.1.0".to_string(),
+            author_label: APP_AUTHOR_LABEL.to_string(),
+            engine_display: "CEF 158.0.7+g8900448 (Chromium 158.0.8127.108)".to_string(),
+            engine_source_label: Some("github.com/anomalyco/cef-builds".to_string()),
+            profile_dir: "D:\\Projects\\Vetra\\profile".to_string(),
+        };
+        let ru_rows = about_page_row_specs(&ru_data);
+        assert_eq!(
+            ru_rows,
+            vec![
+                AboutRowSpec {
+                    label: "Версия:",
+                    value: "0.1.0".to_string(),
+                    action: AboutRowAction::None,
+                },
+                AboutRowSpec {
+                    label: "Автор:",
+                    value: "Alexander Popov (AlexWayfer)".to_string(),
+                    action: AboutRowAction::AuthorUrl,
+                },
+                AboutRowSpec {
+                    label: "Движок:",
+                    value: "CEF 158.0.7+g8900448 (Chromium 158.0.8127.108)".to_string(),
+                    action: AboutRowAction::None,
+                },
+                AboutRowSpec {
+                    label: "Источник CEF:",
+                    value: "github.com/anomalyco/cef-builds".to_string(),
+                    action: AboutRowAction::EngineSourceUrl,
+                },
+                AboutRowSpec {
+                    label: "Лицензия:",
+                    value: "MIT OR Apache-2.0".to_string(),
+                    action: AboutRowAction::None,
+                },
+                AboutRowSpec {
+                    label: "Профиль:",
+                    value: "D:\\Projects\\Vetra\\profile".to_string(),
+                    action: AboutRowAction::ProfileDir,
+                },
+            ]
+        );
+
+        // Stub engine without an external CEF source cleanly omits the CEF source row.
+        let stub_data = AboutPageData {
+            language: Language::English,
+            engine_display: "stub".to_string(),
+            engine_source_label: None,
+            ..ru_data
+        };
+        let en_rows = about_page_row_specs(&stub_data);
+        assert_eq!(en_rows.len(), 5);
+        assert_eq!(en_rows[1].label, "Author:");
+        assert_eq!(en_rows[1].action, AboutRowAction::AuthorUrl);
+        assert!(en_rows.iter().all(|r| r.label != "CEF source:"));
+    }
 }
