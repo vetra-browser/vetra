@@ -11,7 +11,7 @@ name = "download_cef"
 path = "src/lib.rs"
 
 [dependencies]
-bzip2 = "0.6"
+bzip2 = "0.6.1"
 clap = { version = "4", features = ["derive"] }
 fs-err = "3.2"
 indicatif = "0.18"
