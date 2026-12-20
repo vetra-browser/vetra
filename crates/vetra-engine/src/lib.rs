@@ -248,6 +248,13 @@ pub enum EngineEvent {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineBuildInfo {
+    pub display_name: String,
+    pub source_label: Option<String>,
+    pub source_url: Option<String>,
+}
+
 /// Platform- and engine-agnostic contract between Vetra UI/core and any
 /// rendering backend (CEF/Blink, Servo, WebView2, etc.).
 ///
@@ -256,6 +263,14 @@ pub enum EngineEvent {
 /// `RefCell` borrow.
 pub trait WebEngine {
     fn backend_name(&self) -> &'static str;
+
+    fn build_info(&self) -> EngineBuildInfo {
+        EngineBuildInfo {
+            display_name: self.backend_name().to_string(),
+            source_label: None,
+            source_url: None,
+        }
+    }
 
     /// Attaches the engine to the host window (e.g. Win32 HWND on Windows).
     fn attach_host(

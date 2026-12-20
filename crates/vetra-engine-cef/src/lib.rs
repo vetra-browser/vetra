@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tracing::{info, warn};
 use vetra_core::TabId;
-use vetra_engine::{EngineError, EngineEvent, PumpWakeSignal, ViewportRect, WebEngine};
+use vetra_engine::{
+    EngineBuildInfo, EngineError, EngineEvent, PumpWakeSignal, ViewportRect, WebEngine,
+};
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetFocus};
@@ -1163,9 +1165,34 @@ impl CefEngine {
     }
 }
 
+pub const CEF_FULL_VERSION: &str = env!("VETRA_CEF_FULL_VERSION");
+pub const CEF_SOURCE_REPO: &str = env!("VETRA_CEF_SOURCE_REPO");
+
+pub fn format_cef_display_name(full_version: &str) -> String {
+    match full_version.split_once("+chromium-") {
+        Some((cef_ver, chromium_ver)) if !cef_ver.is_empty() && !chromium_ver.is_empty() => {
+            format!("CEF {cef_ver} (Chromium {chromium_ver})")
+        }
+        _ => format!("CEF {full_version}"),
+    }
+}
+
+pub fn cef_build_info() -> EngineBuildInfo {
+    let repo = CEF_SOURCE_REPO.trim().trim_matches('/');
+    EngineBuildInfo {
+        display_name: format_cef_display_name(CEF_FULL_VERSION),
+        source_label: Some(format!("github.com/{repo}")),
+        source_url: Some(format!("https://github.com/{repo}")),
+    }
+}
+
 impl WebEngine for CefEngine {
     fn backend_name(&self) -> &'static str {
         "cef"
+    }
+
+    fn build_info(&self) -> EngineBuildInfo {
+        cef_build_info()
     }
 
     fn attach_host(
@@ -2038,5 +2065,29 @@ mod tests {
         shared.lock().unwrap().pending_creates.remove(&tab);
         assert!(!record_fullscreen_mode_change(&shared, tab, true));
         assert!(shared.lock().unwrap().events.is_empty());
+    }
+
+    #[test]
+    fn cef_build_info_exposes_pinned_cef_and_chromium_versions_and_audited_source_repo() {
+        assert_eq!(
+            format_cef_display_name("158.0.7+g8900448+chromium-158.0.8127.108"),
+            "CEF 158.0.7+g8900448 (Chromium 158.0.8127.108)"
+        );
+        assert_eq!(format_cef_display_name("158.0.7"), "CEF 158.0.7");
+
+        let info = cef_build_info();
+        assert!(
+            info.display_name.starts_with("CEF ") && info.display_name.contains("(Chromium "),
+            "expected formatted CEF + Chromium version, got {:?}",
+            info.display_name
+        );
+        assert_eq!(
+            info.source_label.as_deref(),
+            Some("github.com/anomalyco/cef-builds")
+        );
+        assert_eq!(
+            info.source_url.as_deref(),
+            Some("https://github.com/anomalyco/cef-builds")
+        );
     }
 }

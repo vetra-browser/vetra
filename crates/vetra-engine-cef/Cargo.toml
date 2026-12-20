@@ -3,6 +3,7 @@ name = "vetra-engine-cef"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "build.rs"
 
 [dependencies]
 cef = { workspace = true, default-features = false, features = ["resources"] }
