@@ -31,6 +31,15 @@
 - **Pre-releases / betas**: allowed when justified, **only after asking and confirming with the user**.
 - Keep crate versions aligned across the workspace via `[workspace.dependencies]` in the root `Cargo.toml`.
 
+### Third-Party Licenses & Attribution Maintenance (`vetra://credits`)
+
+Whenever adding, updating, replacing, or removing any Cargo dependency, engine binary, icon set, font, or bundled asset, keep the in-app licenses page (`vetra://credits`, linked from `vetra://about`) accurate and compliant:
+1. **License & `NOTICE` audit before adopting or upgrading**: verify the dependency's SPDX license and upstream `LICENSE*` / `NOTICE` files. Reject incompatible copyleft dependencies (such as GPL/AGPL, or statically linked LGPL) unless explicitly reviewed and approved by the user.
+2. **Auto-collected crate inventory (`crates/vetra-ui/build.rs`)**: `THIRD_PARTY_CRATES` is regenerated at build time from `Cargo.lock` and workspace `Cargo.toml` manifests (runtime dependencies of `vetra-app` for the target OS, excluding workspace crates, proc-macros, and build/dev-only dependencies). When adding a new workspace crate or changing `Cargo.toml` dependency sections, verify `cargo test --workspace --lib` still collects the exact runtime set cleanly.
+3. **Curated components, assets & full license texts (`crates/vetra-ui/src/credits_data.rs`)**:
+   - Add, update, or remove top-level cards in `build_featured_components` (and matching expectations in `credits_data::tests`) whenever a core subsystem, rendering/scripting/UI library, icon set, font, or non-Cargo asset is added, replaced, or removed, or when an existing component's license, copyright notice, or upstream/build URL changes.
+   - Ensure every SPDX license identifier present across `THIRD_PARTY_CRATES` has its full standard text in `STANDARD_LICENSE_TEXTS`, and surface any required Apache-2.0 `NOTICE` or MPL-2.0 §3.2 source-URL notice.
+
 ### CEF Upgrade & Checksum Pinning Procedure
 
 Official `cef-builds.spotifycdn.com` archives compile Chromium with `proprietary_codecs=false` (stripping H.264/AAC/HEVC and breaking Twitch with `Error #4000`). Vetra overrides `download-cef` via `[patch.crates-io]` (`crates/download-cef`) to pull audited minimal CEF distributions built with `proprietary_codecs=true` and `ffmpeg_branding="Chrome"`, verified offline against git-pinned SHA-256 checksums (`PINNED_CEF_RELEASES` in `crates/download-cef/src/lib.rs`).
