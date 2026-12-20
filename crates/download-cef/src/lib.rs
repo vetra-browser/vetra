@@ -36,15 +36,16 @@ const USER_AGENT: &str = "vetra-download-cef/3.0.1";
 const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 const CACHED_GITHUB_INDEX_FILE: &str = "cef-builds-index.json";
 
-/// Default GitHub `<owner>/<repo>` hosting audited minimal CEF distributions built from
-/// upstream `chromiumembedded/cef` with `proprietary_codecs=true` and `ffmpeg_branding="Chrome"`.
+/// Default first-party GitHub `<owner>/<repo>` hosting Vetra's official minimal CEF
+/// distributions built from upstream `chromiumembedded/cef` with `proprietary_codecs=true`,
+/// `ffmpeg_branding="Chrome"`, and GitHub SLSA build provenance attestations.
 ///
 /// Can be overridden via `VETRA_CEF_GITHUB_REPO=<owner>/<repo>` at build time for testing.
-pub const DEFAULT_CEF_GITHUB_REPO: &str = "anomalyco/cef-builds";
+pub const DEFAULT_CEF_GITHUB_REPO: &str = "vetra-browser/cef-builds";
 
 /// Default GitHub Releases API endpoint corresponding to [`DEFAULT_CEF_GITHUB_REPO`].
 pub const DEFAULT_CDN_URL: &str =
-    "https://api.github.com/repos/anomalyco/cef-builds/releases?per_page=30";
+    "https://api.github.com/repos/vetra-browser/cef-builds/releases?per_page=30";
 
 /// Upstream patent-free Spotify CDN URL (retained for explicit `CEF_DOWNLOAD_URL` overrides).
 pub const SPOTIFY_CDN_URL: &str = "https://cef-builds.spotifycdn.com";
@@ -74,31 +75,31 @@ pub struct PinnedCefRelease {
 pub const PINNED_CEF_RELEASES: &[PinnedCefRelease] = &[PinnedCefRelease {
     short_version: "158.0.7",
     full_version: "158.0.7+g8900448+chromium-158.0.8127.108",
-    audited_ci_run: "https://github.com/anomalyco/cef-builds/releases/tag/158.0.7%2Bg8900448%2Bchromium-158.0.8127.108",
+    audited_ci_run: "https://github.com/vetra-browser/cef-builds/actions/runs/50496134964 (commit b7b51f2)",
     assets: &[
         PinnedCefAsset {
             platform: "windows64",
-            sha256: "c489f316efc1eab60e2d3c7b5af6b6431d1216581d21dfd0e54ff6e6248e32a7",
+            sha256: "3919b9797126dd01faf249ed4e0221e40cad631f99ea4fed90940b7e5bd46fa5",
         },
         PinnedCefAsset {
             platform: "windowsarm64",
-            sha256: "1ed0a123ae09c412bc4928e10ed6af93694dcd0a48099d6b7ba9214a3d73708e",
+            sha256: "72e6096b14e1945542babc2713e32bf2cfd338359088790106dc001a556168a1",
         },
         PinnedCefAsset {
             platform: "linux64",
-            sha256: "660cb52d5e8436c417173f503ef0ad0ebbb68bac2bd95da28665da672d2d6ff8",
+            sha256: "6abc245f3dc8447f23cd460c566b877dd4992a11cfa91c41574ddc843d9feb3a",
         },
         PinnedCefAsset {
             platform: "linuxarm64",
-            sha256: "becf50f97fd538018ef78ff1e33b6dd9e722b2fcb2f36456a065bed683e1b5e1",
+            sha256: "e1d5d280f27f2cf52eb59143d24d5436e9c29c0a19e5e70f2578c3353e81de41",
         },
         PinnedCefAsset {
             platform: "macosarm64",
-            sha256: "cdf694e055f7158de553ce39f71d65f69cba7f315092114ae72fa6dba66a72da",
+            sha256: "76b5c8eddac436f50df4c22b43f6511ea6f36198d0ae6ef6697c6a7e59d49090",
         },
         PinnedCefAsset {
             platform: "macosx64",
-            sha256: "6298cc61ccd8778ab3a9ac5e7b7727ccb4db05133f3f3fe7aff8c48c80e51b87",
+            sha256: "ce696ea3681d4253fe068a898f6f735bdb94b01457a24b5b79d9307e962a6ad0",
         },
     ],
 }];
@@ -1339,12 +1340,12 @@ mod tests {
                     {
                         "name": "cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_windows64_minimal.tar.bz2",
                         "browser_download_url": "https://example.invalid/cef_win64.tar.bz2",
-                        "digest": "sha256:C489F316EFC1EAB60E2D3C7B5AF6B6431D1216581D21DFD0E54FF6E6248E32A7"
+                        "digest": "sha256:3919B9797126DD01FAF249ED4E0221E40CAD631F99EA4FED90940B7E5BD46FA5"
                     },
                     {
                         "name": "cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linux64_minimal.tar.bz2",
                         "browser_download_url": "https://example.invalid/cef_linux64.tar.bz2",
-                        "digest": "sha256:660cb52d5e8436c417173f503ef0ad0ebbb68bac2bd95da28665da672d2d6ff8"
+                        "digest": "sha256:6abc245f3dc8447f23cd460c566b877dd4992a11cfa91c41574ddc843d9feb3a"
                     }
                 ]
             }
@@ -1365,7 +1366,7 @@ mod tests {
         );
         assert_eq!(
             minimal.sha256.as_deref(),
-            Some("c489f316efc1eab60e2d3c7b5af6b6431d1216581d21dfd0e54ff6e6248e32a7")
+            Some("3919b9797126dd01faf249ed4e0221e40cad631f99ea4fed90940b7e5bd46fa5")
         );
         assert_eq!(
             minimal.download_url.as_deref(),
@@ -1461,7 +1462,7 @@ mod tests {
         let codecs = CefFile {
             proprietary_codecs: Some(true),
             sha256: Some(
-                "c489f316efc1eab60e2d3c7b5af6b6431d1216581d21dfd0e54ff6e6248e32a7".to_string(),
+                "3919b9797126dd01faf249ed4e0221e40cad631f99ea4fed90940b7e5bd46fa5".to_string(),
             ),
             ..stock
         };
@@ -1495,32 +1496,32 @@ mod tests {
             (
                 "x86_64-pc-windows-msvc",
                 "windows64",
-                "c489f316efc1eab60e2d3c7b5af6b6431d1216581d21dfd0e54ff6e6248e32a7",
+                "3919b9797126dd01faf249ed4e0221e40cad631f99ea4fed90940b7e5bd46fa5",
             ),
             (
                 "aarch64-pc-windows-msvc",
                 "windowsarm64",
-                "1ed0a123ae09c412bc4928e10ed6af93694dcd0a48099d6b7ba9214a3d73708e",
+                "72e6096b14e1945542babc2713e32bf2cfd338359088790106dc001a556168a1",
             ),
             (
                 "x86_64-unknown-linux-gnu",
                 "linux64",
-                "660cb52d5e8436c417173f503ef0ad0ebbb68bac2bd95da28665da672d2d6ff8",
+                "6abc245f3dc8447f23cd460c566b877dd4992a11cfa91c41574ddc843d9feb3a",
             ),
             (
                 "aarch64-unknown-linux-gnu",
                 "linuxarm64",
-                "becf50f97fd538018ef78ff1e33b6dd9e722b2fcb2f36456a065bed683e1b5e1",
+                "e1d5d280f27f2cf52eb59143d24d5436e9c29c0a19e5e70f2578c3353e81de41",
             ),
             (
                 "aarch64-apple-darwin",
                 "macosarm64",
-                "cdf694e055f7158de553ce39f71d65f69cba7f315092114ae72fa6dba66a72da",
+                "76b5c8eddac436f50df4c22b43f6511ea6f36198d0ae6ef6697c6a7e59d49090",
             ),
             (
                 "x86_64-apple-darwin",
                 "macosx64",
-                "6298cc61ccd8778ab3a9ac5e7b7727ccb4db05133f3f3fe7aff8c48c80e51b87",
+                "ce696ea3681d4253fe068a898f6f735bdb94b01457a24b5b79d9307e962a6ad0",
             ),
         ] {
             let platform = index.platform(target).unwrap();

@@ -872,9 +872,11 @@ mod tests {
                         scroll_handle: ScrollHandle::new(),
                         engine_display: "CEF 158.0.7+g8900448 (Chromium 158.0.8127.108)"
                             .to_string(),
-                        engine_source_label: Some("github.com/anomalyco/cef-builds".to_string()),
+                        engine_source_label: Some(
+                            "github.com/vetra-browser/cef-builds".to_string(),
+                        ),
                         engine_source_url: Some(
-                            "https://github.com/anomalyco/cef-builds".to_string(),
+                            "https://github.com/vetra-browser/cef-builds".to_string(),
                         ),
                         has_live_cef_pages: true,
                         expanded_ids: current_expanded,

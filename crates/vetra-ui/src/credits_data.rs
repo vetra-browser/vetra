@@ -633,8 +633,8 @@ mod tests {
         let components = build_featured_components(
             Language::Russian,
             "CEF 158.0.7+g8900448 (Chromium 158.0.8127.108)",
-            Some("github.com/anomalyco/cef-builds"),
-            Some("https://github.com/anomalyco/cef-builds"),
+            Some("github.com/vetra-browser/cef-builds"),
+            Some("https://github.com/vetra-browser/cef-builds"),
             true,
         );
         let ids: Vec<&str> = components.iter().map(|c| c.id).collect();
@@ -658,7 +658,7 @@ mod tests {
         assert!(cef.title.contains("CEF 158.0.7+g8900448"));
         assert!(cef.license_text.contains("Marshall A. Greenblatt"));
         let cef_urls: Vec<&str> = cef.links.iter().map(|l| l.target_url.as_str()).collect();
-        assert!(cef_urls.contains(&"https://github.com/anomalyco/cef-builds"));
+        assert!(cef_urls.contains(&"https://github.com/vetra-browser/cef-builds"));
         assert!(cef_urls.contains(&"https://github.com/chromiumembedded/cef"));
         assert!(cef_urls.contains(&"chrome://license"));
         assert!(cef_urls.contains(&"chrome://credits"));

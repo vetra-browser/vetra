@@ -2083,11 +2083,11 @@ mod tests {
         );
         assert_eq!(
             info.source_label.as_deref(),
-            Some("github.com/anomalyco/cef-builds")
+            Some("github.com/vetra-browser/cef-builds")
         );
         assert_eq!(
             info.source_url.as_deref(),
-            Some("https://github.com/anomalyco/cef-builds")
+            Some("https://github.com/vetra-browser/cef-builds")
         );
     }
 }
