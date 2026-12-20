@@ -1,0 +1,88 @@
+name: Update CEF
+
+on:
+  schedule:
+    - cron: "15 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: update-cef-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    name: Audit & pin latest CEF build
+    runs-on: ubuntu-latest
+    outputs:
+      updated: ${{ steps.audit.outputs.updated }}
+      branch: ${{ steps.audit.outputs.branch }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Run updater unit tests
+        run: python3 -m unittest discover -s scripts -p "test_*.py"
+
+      - name: Check crates.io & vetra-browser/cef-builds with SLSA verification
+        id: audit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/update_cef.py --github-output "$GITHUB_OUTPUT"
+
+      - name: Format & verify download-cef tests
+        if: steps.audit.outputs.updated == 'true'
+        run: |
+          cargo fmt --all -- --check
+          cargo test -p download-cef
+
+      - name: Commit, push & open Pull Request
+        if: steps.audit.outputs.updated == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.audit.outputs.branch }}
+          CRATE_VER: ${{ steps.audit.outputs.cef_crate_version }}
+          SHORT_VER: ${{ steps.audit.outputs.short_version }}
+          REL_TAG: ${{ steps.audit.outputs.release_tag }}
+          CI_RUN: ${{ steps.audit.outputs.audited_ci_run }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add Cargo.toml Cargo.lock crates/download-cef/src/lib.rs
+          git commit -m "build(cef): update pinned CEF to $REL_TAG ($CRATE_VER)"
+          git push --force-with-lease origin "$BRANCH"
+
+          existing_pr="$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')"
+          body="Automated SLSA-verified CEF update from \`vetra-browser/cef-builds\`:
+
+          - **\`cef\` crate**: \`$CRATE_VER\`
+          - **CEF release tag**: \`$REL_TAG\`
+          - **Audited CI provenance**: $CI_RUN
+          - **Verified**: GitHub SLSA build provenance (\`gh attestation verify\`) and patent-clean \`ffmpeg_branding=\"Chromium\"\` across all 6 platforms."
+
+          if [[ -n "$existing_pr" ]]; then
+            gh pr edit "$existing_pr" \
+              --title "build(cef): update pinned CEF to $REL_TAG" \
+              --body "$body"
+          else
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "build(cef): update pinned CEF to $REL_TAG" \
+              --body "$body"
+          fi
+
+  verify-ci:
+    name: CI on updated CEF branch
+    needs: update
+    if: needs.update.outputs.updated == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      checkout_ref: ${{ needs.update.outputs.branch }}

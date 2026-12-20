@@ -1,0 +1,41 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "enabledManagers": [
+    "cargo",
+    "github-actions"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "rangeStrategy": "bump",
+  "ignoreDeps": [
+    "cef",
+    "cef-dll-sys"
+  ],
+  "packageRules": [
+    {
+      "description": "Keep GPUI workspace crates aligned in a single PR",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "gpui",
+        "gpui_platform"
+      ],
+      "groupName": "GPUI"
+    },
+    {
+      "description": "Batch GitHub Actions updates weekly",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "GitHub Actions",
+      "schedule": [
+        "before 6am on monday"
+      ]
+    }
+  ]
+}

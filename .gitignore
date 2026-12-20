@@ -9,6 +9,7 @@
 # Logs & temp files
 *.log
 *.tmp
+__pycache__/
 
 # OS & editor files
 .DS_Store

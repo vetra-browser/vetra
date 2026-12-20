@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      checkout_ref:
+        description: "Optional Git ref/branch to verify when called from update-cef.yml"
+        required: false
+        type: string
+        default: ""
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -20,12 +27,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Validate CEF updater unit tests
+        run: python3 -m unittest discover -s scripts -p "test_*.py"
       - name: Clippy (core, engine & download-cef)
         run: cargo clippy -p vetra-core -p vetra-engine -p download-cef --all-targets -- -D warnings
       - name: Test (core, engine & download-cef)
@@ -36,13 +47,24 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Cache verified CEF archive
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/Vetra/cef-cache
+          key: vetra-cef-win64-${{ hashFiles('crates/download-cef/src/lib.rs') }}
       - uses: Swatinem/rust-cache@v2
+      - name: Clippy (full workspace, CEF backend)
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (workspace, stub backend)
         run: cargo clippy -p vetra-core -p vetra-engine -p download-cef -p vetra-ui -p vetra-app --no-default-features --all-targets -- -D warnings
-      - name: Test (core, engine & download-cef)
-        run: cargo test -p vetra-core -p vetra-engine -p download-cef
-      - name: Build desktop shell (stub backend)
-        run: cargo build -p vetra-app --no-default-features
+      - name: Unit tests (full workspace)
+        run: cargo test --workspace --lib
+      - name: Integration tests (download-cef)
+        run: cargo test -p download-cef
+      - name: Build desktop browser (CEF backend)
+        run: cargo build --workspace
