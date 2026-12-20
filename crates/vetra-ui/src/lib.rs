@@ -1,3 +1,4 @@
+mod credits_data;
 mod dialogs;
 mod fullscreen_anim;
 pub mod motion;
@@ -8,9 +9,9 @@ pub mod widgets;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Hsla,
     Image as GpuiImage, ImageFormat, IntoElement, KeyDownEvent, MouseMoveEvent, Pixels, Render,
-    RenderImage, ShapedLine, SharedString, TextAlign, TextRun, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions,
-    bounds, canvas, div, fill, img, point, prelude::*, px, relative, rgba, size,
+    RenderImage, ScrollHandle, ShapedLine, SharedString, TextAlign, TextRun, TitlebarOptions,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowId, WindowKind,
+    WindowOptions, bounds, canvas, div, fill, img, point, prelude::*, px, relative, rgba, size,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use raw_window_handle::HasWindowHandle;
@@ -46,8 +47,9 @@ use crate::motion::{
     is_fullscreen_top_center_trigger, lerp_hsla, lerp_optional_hsla, m3_emphasized_decelerate,
 };
 use crate::pages::{
-    APP_AUTHOR_LABEL, APP_AUTHOR_URL, AboutPageActions, AboutPageData, SettingsPageActions,
-    SettingsPageData, render_about_page, render_settings_page,
+    APP_AUTHOR_LABEL, APP_AUTHOR_URL, AboutPageActions, AboutPageData, CreditsPageActions,
+    CreditsPageData, SettingsPageActions, SettingsPageData, render_about_page, render_credits_page,
+    render_settings_page,
 };
 use crate::style_bridge::{
     ResolvedInteractiveStyle, apply_animated_interactive_style, apply_style,
@@ -129,6 +131,7 @@ fn resolve_tab_leading_visual(
     match tab.internal_page() {
         Some(InternalPage::Settings) => TabLeadingVisual::Internal(IconGlyph::Settings),
         Some(InternalPage::About) => TabLeadingVisual::Internal(IconGlyph::Info),
+        Some(InternalPage::Credits) => TabLeadingVisual::Internal(IconGlyph::FileText),
         None => {
             if tab.lifecycle != TabLifecycle::Discarded && tab.is_loading {
                 TabLeadingVisual::LoadingSpinner
@@ -1794,6 +1797,10 @@ struct VetraWindow {
     window_scale_bits: Arc<AtomicU32>,
     settings: AppSettings,
     select_state: SelectState,
+    settings_scroll: ScrollHandle,
+    about_scroll: ScrollHandle,
+    credits_scroll: ScrollHandle,
+    credits_expanded: HashSet<String>,
     menu_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     menu_popup_opening: bool,
     menu_window: Option<WindowHandle<MenuPopupView>>,
@@ -2051,6 +2058,10 @@ impl VetraWindow {
             window_scale_bits,
             settings,
             select_state: SelectState::new(),
+            settings_scroll: ScrollHandle::new(),
+            about_scroll: ScrollHandle::new(),
+            credits_scroll: ScrollHandle::new(),
+            credits_expanded: HashSet::new(),
             menu_btn_bounds: Rc::new(RefCell::new(None)),
             menu_popup_opening: false,
             menu_window: None,
@@ -4453,6 +4464,7 @@ impl VetraWindow {
                     let page_data = SettingsPageData {
                         palette,
                         language: self.settings.language,
+                        scroll_handle: self.settings_scroll.clone(),
                         language_select_open: self.select_state.is_open("setting-language-select"),
                         animations: self.settings.animations,
                         restore_previous_tabs: self.settings.restore_previous_tabs,
@@ -4504,35 +4516,56 @@ impl VetraWindow {
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
                     let engine_info = self.engine.build_info();
-                    let on_open_engine_source_url =
-                        engine_info
-                            .source_url
-                            .map(|source_url| -> widgets::ClickHandler {
-                                Box::new(cx.listener(move |this, _, _, cx| {
-                                    this.open_new_tab(source_url.clone(), cx);
-                                }))
-                            });
                     let about_data = AboutPageData {
                         palette,
                         language: self.settings.language,
+                        scroll_handle: self.about_scroll.clone(),
                         app_name: APP_NAME.to_string(),
                         version: self.config.app_version.clone(),
                         author_label: APP_AUTHOR_LABEL.to_string(),
                         engine_display: engine_info.display_name,
-                        engine_source_label: engine_info.source_label,
                         profile_dir,
                     };
                     let about_actions = AboutPageActions {
                         on_open_author_url: Box::new(cx.listener(|this, _, _, cx| {
                             this.open_new_tab(APP_AUTHOR_URL.to_string(), cx);
                         })),
-                        on_open_engine_source_url,
                         on_open_profile_dir: Box::new(cx.listener(|this, _, _, cx| {
                             this.open_profile_directory(cx);
+                        })),
+                        on_open_credits: Box::new(cx.listener(|this, _, _, cx| {
+                            this.open_internal_tab(InternalPage::Credits, cx);
                         })),
                     };
                     container
                         .child(page_overlay.child(render_about_page(about_data, about_actions)))
+                }
+                InternalPage::Credits => {
+                    let engine_info = self.engine.build_info();
+                    let credits_data = CreditsPageData {
+                        palette,
+                        language: self.settings.language,
+                        scroll_handle: self.credits_scroll.clone(),
+                        engine_display: engine_info.display_name,
+                        engine_source_label: engine_info.source_label,
+                        engine_source_url: engine_info.source_url,
+                        has_live_cef_pages: backend_name == "cef",
+                        expanded_ids: self.credits_expanded.clone(),
+                    };
+                    let credits_actions = CreditsPageActions {
+                        on_open_url: Rc::new(cx.listener(|this, url: &str, _, cx| {
+                            this.open_new_tab(url.to_string(), cx);
+                        })),
+                        on_toggle_section: Rc::new(cx.listener(|this, section_id: &str, _, cx| {
+                            if !this.credits_expanded.remove(section_id) {
+                                this.credits_expanded.insert(section_id.to_string());
+                            }
+                            cx.notify();
+                        })),
+                    };
+                    container.child(
+                        page_overlay.child(render_credits_page(credits_data, credits_actions)),
+                    )
                 }
             };
         } else if backend_name == "stub" {
@@ -5323,6 +5356,15 @@ mod tests {
             TabLeadingVisual::Internal(IconGlyph::Settings)
         );
         assert_eq!(tab_css_classes(&settings_tab, true), vec!["tab", "active"]);
+
+        let mut credits_tab = Tab::new(TabId(3), "vetra://credits");
+        credits_tab.lifecycle = TabLifecycle::Active;
+        credits_tab.is_loading = true;
+        assert_eq!(
+            resolve_tab_leading_visual(&credits_tab, false),
+            TabLeadingVisual::Internal(IconGlyph::FileText)
+        );
+        assert_eq!(tab_css_classes(&credits_tab, true), vec!["tab", "active"]);
     }
 
     #[test]

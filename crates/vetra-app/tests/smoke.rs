@@ -1160,17 +1160,64 @@ vetra.log("smoke-internal-about");
         std::thread::sleep(Duration::from_millis(80));
     }
 
-    // 3. Switch language to Russian in settings.cfg -> active About tab and open Settings tab retitle live.
+    // 2b. Open vetra://credits tab -> CEF child HWND stays hidden and title becomes "Licenses • Vetra".
+    std::fs::write(
+        profile_dir.join("init.js"),
+        r#"
+vetra.tabs.open("vetra://credits");
+vetra.log("smoke-internal-credits");
+"#,
+    )
+    .expect("write credits tab init.js");
+
+    let mut credits_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("smoke-internal-credits")
+            && find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+            && read_window_title(gpui_hwnd) == "Licenses • Vetra"
+        {
+            credits_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    // 3. Switch language to Russian in settings.cfg -> active Credits tab, About tab, and Settings tab retitle live.
     std::fs::write(
         profile_dir.join("settings.cfg"),
         "language = ru\nauto_hide_tabs = false\n",
     )
     .expect("write Russian settings.cfg");
 
-    let mut about_ru_ok = false;
+    let mut credits_ru_ok = false;
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
         if find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+            && read_window_title(gpui_hwnd) == "Лицензии • Vetra"
+        {
+            credits_ru_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    std::fs::write(
+        profile_dir.join("init.js"),
+        r#"
+vetra.tabs.activate(3);
+vetra.log("smoke-internal-about-ru");
+"#,
+    )
+    .expect("write activate about tab init.js");
+
+    let mut about_ru_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("smoke-internal-about-ru")
+            && find_cef_widget_child_hwnd(gpui_hwnd).is_null()
             && read_window_title(gpui_hwnd) == "О программе • Vetra"
         {
             about_ru_ok = true;
@@ -1202,22 +1249,23 @@ vetra.log("smoke-internal-settings-ru");
         std::thread::sleep(Duration::from_millis(80));
     }
 
-    // 4. Switch back to tab 0 (web tab) -> CEF child HWND must become visible again.
+    // 4. Open built-in Chromium credits (`chrome://credits`) -> CEF child HWND must become visible and render Credits.
     std::fs::write(
         profile_dir.join("init.js"),
         r#"
-vetra.tabs.activate(0);
-vetra.log("smoke-internal-back-to-web");
+vetra.tabs.open("chrome://credits");
+vetra.log("smoke-internal-chrome-credits");
 "#,
     )
-    .expect("write back-to-web init.js");
+    .expect("write chrome://credits init.js");
 
     let mut back_to_web_ok = false;
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
         let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
-        if log.contains("smoke-internal-back-to-web")
+        if log.contains("smoke-internal-chrome-credits")
             && !find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+            && read_window_title(gpui_hwnd) == "Credits • Vetra"
         {
             back_to_web_ok = true;
             break;
@@ -1250,8 +1298,16 @@ vetra.log("smoke-internal-back-to-web");
         "expected vetra://about tab to keep CEF HWND hidden and set title to 'About • Vetra'\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
+        credits_ok,
+        "expected vetra://credits tab to keep CEF HWND hidden and set title to 'Licenses • Vetra'\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        credits_ru_ok,
+        "expected switching language = ru to retitle active Credits tab to 'Лицензии • Vetra'\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
         about_ru_ok,
-        "expected switching language = ru to retitle active About tab to 'О программе • Vetra'\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "expected already-open About tab to retitle to 'О программе • Vetra' after language switch\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         settings_ru_ok,
@@ -1259,7 +1315,7 @@ vetra.log("smoke-internal-back-to-web");
     );
     assert!(
         back_to_web_ok,
-        "expected switching back to web tab 0 to show CEF child HWND again\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "expected opening chrome://credits to show CEF child HWND and render 'Credits • Vetra'\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         !stdout.contains("RefCell")

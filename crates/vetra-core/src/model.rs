@@ -15,6 +15,7 @@ pub struct GroupId(pub u64);
 pub enum InternalPage {
     Settings,
     About,
+    Credits,
 }
 
 impl InternalPage {
@@ -24,6 +25,10 @@ impl InternalPage {
             Some(Self::Settings)
         } else if trimmed.eq_ignore_ascii_case("vetra://about") {
             Some(Self::About)
+        } else if trimmed.eq_ignore_ascii_case("vetra://credits")
+            || trimmed.eq_ignore_ascii_case("vetra://licenses")
+        {
+            Some(Self::Credits)
         } else {
             None
         }
@@ -33,6 +38,7 @@ impl InternalPage {
         match self {
             Self::Settings => "vetra://settings",
             Self::About => "vetra://about",
+            Self::Credits => "vetra://credits",
         }
     }
 
@@ -44,6 +50,7 @@ impl InternalPage {
         match self {
             Self::Settings => language.strings().settings_title,
             Self::About => language.strings().menu_about,
+            Self::Credits => language.strings().credits_tab_title,
         }
     }
 }
@@ -552,6 +559,43 @@ mod tests {
         );
         assert_eq!(normalize_url("VETRA://Settings/"), "vetra://settings");
         assert_eq!(normalize_url("vetra://about"), "vetra://about");
+        assert_eq!(normalize_url("VETRA://Credits/"), "vetra://credits");
+        assert_eq!(normalize_url("VETRA://Licenses/"), "vetra://credits");
+    }
+
+    #[test]
+    fn credits_internal_page_parses_aliases_retitles_on_language_switch_and_never_discards() {
+        assert_eq!(
+            InternalPage::parse("vetra://credits"),
+            Some(InternalPage::Credits)
+        );
+        assert_eq!(
+            InternalPage::parse("VETRA://Licenses/"),
+            Some(InternalPage::Credits)
+        );
+
+        let mut state = BrowserState::new(DiscardPolicy {
+            max_live_tabs: 1,
+            idle_discard_after: Duration::from_secs(0),
+            protect_pinned: true,
+        });
+        let credits = state.open_tab("vetra://licenses/", true);
+        let web = state.open_tab("https://example.com", true);
+
+        assert_eq!(state.tab_mut(credits).unwrap().url, "vetra://credits");
+        assert_eq!(state.tab_mut(credits).unwrap().title, "Licenses");
+        assert_eq!(state.live_tab_count(), 1);
+
+        let discarded = state.discard_all_inactive();
+        assert!(discarded.is_empty());
+        assert_eq!(
+            state.tab_mut(credits).unwrap().lifecycle,
+            TabLifecycle::Loaded
+        );
+        assert_eq!(state.tab_mut(web).unwrap().lifecycle, TabLifecycle::Active);
+
+        state.set_language(Language::Russian);
+        assert_eq!(state.tab_mut(credits).unwrap().title, "Лицензии");
     }
 
     #[test]

@@ -1,51 +1,78 @@
 use gpui::{
-    Animation, AnimationExt, App, IntoElement, MouseDownEvent, Window, div, prelude::*, px,
+    Animation, AnimationExt, App, IntoElement, MouseDownEvent, ScrollHandle, SharedString, Window,
+    div, prelude::*, px,
 };
+use std::collections::HashSet;
 use std::rc::Rc;
 use vetra_core::Language;
 
-use crate::motion::{PAGE_ENTER_DURATION, m3_emphasized_decelerate};
+use crate::credits_data::{
+    FeaturedComponentSpec, STANDARD_LICENSE_TEXTS, THIRD_PARTY_CRATES, build_featured_components,
+};
+use crate::motion::{
+    InteractiveMotion, PAGE_ENTER_DURATION, POPUP_ENTER_DURATION, apply_press_tint, lerp_hsla,
+    m3_emphasized_decelerate, spatial_fast_spring,
+};
 use crate::widgets::{
-    ABOUT_APP_ICON_SIZE_PX, AppIcon, ClickHandler, Divider, KeyValueRow, SectionHeader, Select,
-    SelectOption, SettingRow, SettingToggleRow, TextLink, UiPalette,
+    ABOUT_APP_ICON_SIZE_PX, AppIcon, ClickHandler, DisclosureCard, Divider, IconGlyph, KeyValueRow,
+    LicenseNoticeBox, SectionHeader, Select, SelectOption, SettingRow, SettingToggleRow, TextLink,
+    UiPalette, VectorIcon, VerticalScrollbar,
 };
 
 pub type SelectDismissHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
 pub type LanguageSelectHandler = Rc<dyn Fn(&Language, &mut Window, &mut App)>;
+pub type OpenUrlHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+pub type ToggleSectionHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 fn page_shell(
+    scroll_id: &'static str,
+    scrollbar_id: &'static str,
+    scroll_handle: ScrollHandle,
     anim_id: &'static str,
     palette: UiPalette,
     content: impl IntoElement,
 ) -> impl IntoElement {
     div()
+        .relative()
         .size_full()
         .bg(palette.window_bg)
         .text_color(palette.text_primary)
-        .flex()
-        .justify_center()
-        .overflow_hidden()
         .child(
             div()
-                .w_full()
-                .max_w(px(760.0))
-                .px(px(36.0))
-                .py(px(32.0))
+                .id(scroll_id)
+                .size_full()
                 .flex()
                 .flex_col()
-                .gap(px(18.0))
-                .child(content)
-                .with_animation(
-                    anim_id,
-                    Animation::new(PAGE_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
-                    |el, t| el.opacity(t).mt(px(8.0 * (1.0 - t))),
+                .items_center()
+                .overflow_y_scroll()
+                .track_scroll(&scroll_handle)
+                .on_scroll(|_, window, _| window.refresh())
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(760.0))
+                        .flex_shrink_0()
+                        .px(px(36.0))
+                        .py(px(32.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(18.0))
+                        .child(content)
+                        .with_animation(
+                            anim_id,
+                            Animation::new(PAGE_ENTER_DURATION)
+                                .with_easing(m3_emphasized_decelerate),
+                            |el, t| el.opacity(t).mt(px(8.0 * (1.0 - t))),
+                        ),
                 ),
         )
+        .child(VerticalScrollbar::new(scrollbar_id, scroll_handle).palette(palette))
 }
 
 pub struct SettingsPageData {
     pub palette: UiPalette,
     pub language: Language,
+    pub scroll_handle: ScrollHandle,
     pub language_select_open: bool,
     pub animations: bool,
     pub restore_previous_tabs: bool,
@@ -70,6 +97,7 @@ pub fn render_settings_page(
     let SettingsPageData {
         palette,
         language,
+        scroll_handle,
         language_select_open,
         animations,
         restore_previous_tabs,
@@ -180,7 +208,14 @@ pub fn render_settings_page(
                 ),
         );
 
-    page_shell("page-enter-settings", palette, body)
+    page_shell(
+        "page-scroll-settings",
+        "page-scrollbar-settings",
+        scroll_handle,
+        "page-enter-settings",
+        palette,
+        body,
+    )
 }
 
 pub const APP_AUTHOR_LABEL: &str = "Alexander Popov (AlexWayfer)";
@@ -190,25 +225,24 @@ pub const ABOUT_KEY_VALUE_LABEL_WIDTH_PX: f32 = 132.0;
 pub struct AboutPageData {
     pub palette: UiPalette,
     pub language: Language,
+    pub scroll_handle: ScrollHandle,
     pub app_name: String,
     pub version: String,
     pub author_label: String,
     pub engine_display: String,
-    pub engine_source_label: Option<String>,
     pub profile_dir: String,
 }
 
 pub struct AboutPageActions {
     pub on_open_author_url: ClickHandler,
-    pub on_open_engine_source_url: Option<ClickHandler>,
     pub on_open_profile_dir: ClickHandler,
+    pub on_open_credits: ClickHandler,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AboutRowAction {
     None,
     AuthorUrl,
-    EngineSourceUrl,
     ProfileDir,
 }
 
@@ -221,7 +255,7 @@ struct AboutRowSpec {
 
 fn about_page_row_specs(data: &AboutPageData) -> Vec<AboutRowSpec> {
     let s = data.language.strings();
-    let mut rows = vec![
+    vec![
         AboutRowSpec {
             label: s.about_version_label,
             value: data.version.clone(),
@@ -237,27 +271,17 @@ fn about_page_row_specs(data: &AboutPageData) -> Vec<AboutRowSpec> {
             value: data.engine_display.clone(),
             action: AboutRowAction::None,
         },
-    ];
-    if let Some(ref source_label) = data.engine_source_label
-        && !source_label.is_empty()
-    {
-        rows.push(AboutRowSpec {
-            label: s.about_engine_source_label,
-            value: source_label.clone(),
-            action: AboutRowAction::EngineSourceUrl,
-        });
-    }
-    rows.push(AboutRowSpec {
-        label: s.about_license_label,
-        value: "MIT OR Apache-2.0".to_string(),
-        action: AboutRowAction::None,
-    });
-    rows.push(AboutRowSpec {
-        label: s.about_profile_label,
-        value: data.profile_dir.clone(),
-        action: AboutRowAction::ProfileDir,
-    });
-    rows
+        AboutRowSpec {
+            label: s.about_license_label,
+            value: "MIT OR Apache-2.0".to_string(),
+            action: AboutRowAction::None,
+        },
+        AboutRowSpec {
+            label: s.about_profile_label,
+            value: data.profile_dir.clone(),
+            action: AboutRowAction::ProfileDir,
+        },
+    ]
 }
 
 pub fn render_about_page(data: AboutPageData, actions: AboutPageActions) -> impl IntoElement {
@@ -265,16 +289,16 @@ pub fn render_about_page(data: AboutPageData, actions: AboutPageActions) -> impl
     let AboutPageData {
         palette,
         language,
+        scroll_handle,
         app_name,
         ..
     } = data;
     let AboutPageActions {
         on_open_author_url,
-        on_open_engine_source_url,
         on_open_profile_dir,
+        on_open_credits,
     } = actions;
     let mut on_author = Some(on_open_author_url);
-    let mut on_engine_source = on_open_engine_source_url;
     let mut on_profile = Some(on_open_profile_dir);
     let s = language.strings();
 
@@ -288,13 +312,6 @@ pub fn render_about_page(data: AboutPageData, actions: AboutPageActions) -> impl
             AboutRowAction::AuthorUrl => {
                 if let Some(cb) = on_author.take() {
                     base_row.link("about-author-link", cb)
-                } else {
-                    base_row
-                }
-            }
-            AboutRowAction::EngineSourceUrl => {
-                if let Some(cb) = on_engine_source.take() {
-                    base_row.link("about-engine-source-link", cb)
                 } else {
                     base_row
                 }
@@ -347,13 +364,406 @@ pub fn render_about_page(data: AboutPageData, actions: AboutPageActions) -> impl
                 ),
         )
         .child(Divider::dialog().palette(palette))
-        .child(rows_col);
+        .child(rows_col)
+        .child(Divider::dialog().palette(palette))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .text_size(px(15.0))
+                .line_height(px(22.0))
+                .child(
+                    TextLink::new("about-credits-link", s.about_credits_link)
+                        .palette(palette)
+                        .on_click(on_open_credits),
+                ),
+        );
 
-    page_shell("page-enter-about", palette, body)
+    page_shell(
+        "page-scroll-about",
+        "page-scrollbar-about",
+        scroll_handle,
+        "page-enter-about",
+        palette,
+        body,
+    )
 }
 
 fn about_header_app_icon() -> Option<AppIcon> {
     Some(AppIcon::new(ABOUT_APP_ICON_SIZE_PX))
+}
+
+pub struct CreditsPageData {
+    pub palette: UiPalette,
+    pub language: Language,
+    pub scroll_handle: ScrollHandle,
+    pub engine_display: String,
+    pub engine_source_label: Option<String>,
+    pub engine_source_url: Option<String>,
+    pub has_live_cef_pages: bool,
+    pub expanded_ids: HashSet<String>,
+}
+
+pub struct CreditsPageActions {
+    pub on_open_url: OpenUrlHandler,
+    pub on_toggle_section: ToggleSectionHandler,
+}
+
+fn render_featured_component_card(
+    spec: FeaturedComponentSpec,
+    expanded: bool,
+    show_license_label: &'static str,
+    palette: UiPalette,
+    on_open_url: &OpenUrlHandler,
+    on_toggle_section: &ToggleSectionHandler,
+) -> impl IntoElement {
+    let toggle_key = format!("featured-{}", spec.id);
+    let toggle_btn_id = SharedString::from(format!("credits-toggle-{}", spec.id));
+    let reveal_anim_id = SharedString::from(format!("credits-reveal-{}", spec.id));
+
+    let mut links_row = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(16.0))
+        .gap_y(px(6.0))
+        .text_size(px(14.0))
+        .line_height(px(20.0));
+
+    for link in spec.links {
+        let target_url = link.target_url;
+        let open_cb = on_open_url.clone();
+        let link_el = TextLink::new(link.id, link.label)
+            .palette(palette)
+            .on_click(move |_, window, cx| open_cb(&target_url, window, cx));
+
+        if let Some(prefix) = link.prefix {
+            links_row = links_row.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(palette.text_muted)
+                            .child(prefix),
+                    )
+                    .child(link_el),
+            );
+        } else {
+            links_row = links_row.child(link_el);
+        }
+    }
+
+    let toggle_cb = on_toggle_section.clone();
+    let toggle_key_for_click = toggle_key;
+    let toggle_btn_id_inner = toggle_btn_id.clone();
+    let license_toggle = InteractiveMotion::new(toggle_btn_id, move |frame| {
+        let cur_bg = apply_press_tint(
+            lerp_hsla(palette.control_bg, palette.control_hover_bg, frame.hover),
+            frame.press,
+        );
+        let cur_border = lerp_hsla(
+            palette.control_border,
+            palette.card_hover_border,
+            frame.hover.max(frame.active * 0.5),
+        );
+        let cur_fg = lerp_hsla(palette.text_secondary, palette.text_strong, frame.hover);
+        let chevron_angle = frame.active * std::f32::consts::PI;
+
+        div()
+            .id(toggle_btn_id_inner)
+            .px(px(10.0))
+            .py(px(4.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .rounded(px(6.0))
+            .bg(cur_bg)
+            .border_1()
+            .border_color(cur_border)
+            .text_size(px(14.0))
+            .line_height(px(20.0))
+            .text_color(cur_fg)
+            .child(show_license_label)
+            .child(
+                VectorIcon::new(IconGlyph::ChevronDown)
+                    .size(14.0)
+                    .color(cur_fg)
+                    .rotate(chevron_angle),
+            )
+            .on_click(move |_, window, cx| toggle_cb(&toggle_key_for_click, window, cx))
+    })
+    .active(expanded)
+    .active_spring(Some(spatial_fast_spring()));
+
+    let mut card = div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(14.0))
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .rounded(px(10.0))
+        .bg(palette.card_bg)
+        .border_1()
+        .border_color(if expanded {
+            palette.card_hover_border
+        } else {
+            palette.card_border
+        })
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(16.0))
+                        .line_height(px(22.0))
+                        .text_color(palette.text_strong)
+                        .child(spec.title),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(9.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(palette.control_bg)
+                        .border_1()
+                        .border_color(palette.control_border)
+                        .text_size(px(14.0))
+                        .line_height(px(20.0))
+                        .text_color(palette.text_secondary)
+                        .child(spec.license_badge),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(14.0))
+                .line_height(px(20.0))
+                .text_color(palette.text_secondary)
+                .child(spec.description),
+        )
+        .child(links_row);
+
+    if let Some(note) = spec.note {
+        card = card.child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(14.0))
+                .line_height(px(20.0))
+                .text_color(palette.text_muted)
+                .child(note),
+        );
+    }
+
+    card = card.child(div().w_full().flex().flex_row().child(license_toggle));
+
+    if expanded {
+        card = card.child(
+            div()
+                .w_full()
+                .child(LicenseNoticeBox::new(spec.license_text).palette(palette))
+                .with_animation(
+                    reveal_anim_id,
+                    Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
+                    |el, t| el.opacity(t).mt(px(-4.0 * (1.0 - t))),
+                ),
+        );
+    }
+
+    card
+}
+
+pub fn render_credits_page(data: CreditsPageData, actions: CreditsPageActions) -> impl IntoElement {
+    let CreditsPageData {
+        palette,
+        language,
+        scroll_handle,
+        engine_display,
+        engine_source_label,
+        engine_source_url,
+        has_live_cef_pages,
+        expanded_ids,
+    } = data;
+    let CreditsPageActions {
+        on_open_url,
+        on_toggle_section,
+    } = actions;
+    let s = language.strings();
+
+    let featured = build_featured_components(
+        language,
+        &engine_display,
+        engine_source_label.as_deref(),
+        engine_source_url.as_deref(),
+        has_live_cef_pages,
+    );
+
+    let mut featured_col = div().w_full().flex().flex_col().gap(px(12.0));
+    for spec in featured {
+        let is_open = expanded_ids.contains(&format!("featured-{}", spec.id));
+        featured_col = featured_col.child(render_featured_component_card(
+            spec,
+            is_open,
+            s.credits_show_license,
+            palette,
+            &on_open_url,
+            &on_toggle_section,
+        ));
+    }
+
+    let all_crates_open = expanded_ids.contains("spoiler-all-crates");
+    let toggle_crates_cb = on_toggle_section.clone();
+    let all_crates_badge = THIRD_PARTY_CRATES.len().to_string();
+    let mut all_crates_card = DisclosureCard::new(
+        "credits-spoiler-all-crates",
+        s.credits_all_rust_crates_prefix,
+        all_crates_open,
+    )
+    .badge(all_crates_badge)
+    .palette(palette)
+    .on_toggle(move |_, window, cx| toggle_crates_cb("spoiler-all-crates", window, cx));
+
+    if all_crates_open {
+        let mut crates_list = div().w_full().flex().flex_col().gap(px(10.0));
+        for (idx, pkg) in THIRD_PARTY_CRATES.iter().enumerate() {
+            if idx > 0 {
+                crates_list = crates_list.child(Divider::dialog().palette(palette));
+            }
+            let open_cb = on_open_url.clone();
+            let pkg_url = pkg.url;
+            let link_id = SharedString::from(format!("crate-link-{idx}"));
+            let label = format!("{} {}", pkg.name, pkg.version);
+
+            let mut item = div().w_full().flex().flex_col().gap(px(4.0)).child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
+                    .child(
+                        TextLink::new(link_id, label)
+                            .palette(palette)
+                            .on_click(move |_, window, cx| open_cb(pkg_url, window, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(palette.text_secondary)
+                            .child(pkg.license),
+                    ),
+            );
+
+            if !pkg.notice.is_empty() {
+                item = item.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .text_size(px(14.0))
+                        .line_height(px(20.0))
+                        .text_color(palette.text_muted)
+                        .child(pkg.notice),
+                );
+            }
+            crates_list = crates_list.child(item);
+        }
+        all_crates_card = all_crates_card.body(crates_list);
+    }
+
+    let std_licenses_open = expanded_ids.contains("spoiler-standard-licenses");
+    let toggle_std_cb = on_toggle_section.clone();
+    let mut std_licenses_card = DisclosureCard::new(
+        "credits-spoiler-standard-licenses",
+        s.credits_standard_licenses_title,
+        std_licenses_open,
+    )
+    .badge(STANDARD_LICENSE_TEXTS.len().to_string())
+    .palette(palette)
+    .on_toggle(move |_, window, cx| toggle_std_cb("spoiler-standard-licenses", window, cx));
+
+    if std_licenses_open {
+        let mut std_col = div().w_full().flex().flex_col().gap(px(10.0));
+        for lic in STANDARD_LICENSE_TEXTS {
+            let section_key = format!("std-lic-{}", lic.id);
+            let sub_open = expanded_ids.contains(&section_key);
+            let sub_toggle = on_toggle_section.clone();
+            let card_id = SharedString::from(format!("credits-std-lic-{}", lic.id));
+            let mut sub_card = DisclosureCard::new(card_id, lic.title, sub_open)
+                .palette(palette)
+                .on_toggle(move |_, window, cx| sub_toggle(&section_key, window, cx));
+            if sub_open {
+                sub_card = sub_card.body(LicenseNoticeBox::new(lic.text).palette(palette));
+            }
+            std_col = std_col.child(sub_card);
+        }
+        std_licenses_card = std_licenses_card.body(std_col);
+    }
+
+    let body = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(16.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(28.0))
+                        .line_height(px(36.0))
+                        .text_color(palette.text_strong)
+                        .child(s.credits_title),
+                )
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .line_height(px(22.0))
+                        .text_color(palette.text_secondary)
+                        .child(s.credits_subtitle),
+                ),
+        )
+        .child(Divider::dialog().palette(palette))
+        .child(SectionHeader::new(s.credits_section_core).palette(palette))
+        .child(featured_col)
+        .child(SectionHeader::new(s.credits_section_all_libraries).palette(palette))
+        .child(all_crates_card)
+        .child(std_licenses_card);
+
+    page_shell(
+        "page-scroll-credits",
+        "page-scrollbar-credits",
+        scroll_handle,
+        "page-enter-credits",
+        palette,
+        body,
+    )
 }
 
 #[cfg(test)]
@@ -381,17 +791,17 @@ mod tests {
                 AboutPageData {
                     palette: UiPalette::dark(),
                     language: *lang,
+                    scroll_handle: ScrollHandle::new(),
                     app_name: "Vetra".to_string(),
                     version: "0.1.0".to_string(),
                     author_label: APP_AUTHOR_LABEL.to_string(),
                     engine_display: "CEF 158.0.7+g8900448 (Chromium 158.0.8127.108)".to_string(),
-                    engine_source_label: Some("github.com/anomalyco/cef-builds".to_string()),
                     profile_dir: "D:\\Projects\\Vetra\\profile".to_string(),
                 },
                 AboutPageActions {
                     on_open_author_url: Box::new(|_, _, _| {}),
-                    on_open_engine_source_url: Some(Box::new(|_, _, _| {})),
                     on_open_profile_dir: Box::new(|_, _, _| {}),
+                    on_open_credits: Box::new(|_, _, _| {}),
                 },
             )
             .into_any_element();
@@ -399,15 +809,16 @@ mod tests {
     }
 
     #[test]
-    fn about_page_rows_include_version_author_cef_version_cef_source_license_and_profile() {
+    fn about_page_rows_include_version_author_engine_license_profile_and_move_cef_source_to_credits()
+     {
         let ru_data = AboutPageData {
             palette: UiPalette::dark(),
             language: Language::Russian,
+            scroll_handle: ScrollHandle::new(),
             app_name: "Vetra".to_string(),
             version: "0.1.0".to_string(),
             author_label: APP_AUTHOR_LABEL.to_string(),
             engine_display: "CEF 158.0.7+g8900448 (Chromium 158.0.8127.108)".to_string(),
-            engine_source_label: Some("github.com/anomalyco/cef-builds".to_string()),
             profile_dir: "D:\\Projects\\Vetra\\profile".to_string(),
         };
         let ru_rows = about_page_row_specs(&ru_data);
@@ -430,11 +841,6 @@ mod tests {
                     action: AboutRowAction::None,
                 },
                 AboutRowSpec {
-                    label: "Источник CEF:",
-                    value: "github.com/anomalyco/cef-builds".to_string(),
-                    action: AboutRowAction::EngineSourceUrl,
-                },
-                AboutRowSpec {
                     label: "Лицензия:",
                     value: "MIT OR Apache-2.0".to_string(),
                     action: AboutRowAction::None,
@@ -446,18 +852,40 @@ mod tests {
                 },
             ]
         );
+    }
 
-        // Stub engine without an external CEF source cleanly omits the CEF source row.
-        let stub_data = AboutPageData {
-            language: Language::English,
-            engine_display: "stub".to_string(),
-            engine_source_label: None,
-            ..ru_data
-        };
-        let en_rows = about_page_row_specs(&stub_data);
-        assert_eq!(en_rows.len(), 5);
-        assert_eq!(en_rows[1].label, "Author:");
-        assert_eq!(en_rows[1].action, AboutRowAction::AuthorUrl);
-        assert!(en_rows.iter().all(|r| r.label != "CEF source:"));
+    #[test]
+    fn credits_page_renders_collapsed_and_expanded_sections_across_all_languages() {
+        let mut expanded = HashSet::new();
+        expanded.insert("featured-cef".to_string());
+        expanded.insert("featured-lucide".to_string());
+        expanded.insert("spoiler-all-crates".to_string());
+        expanded.insert("spoiler-standard-licenses".to_string());
+        expanded.insert("std-lic-mit".to_string());
+
+        for lang in Language::ALL {
+            for current_expanded in [HashSet::new(), expanded.clone()] {
+                let _element = render_credits_page(
+                    CreditsPageData {
+                        palette: UiPalette::dark(),
+                        language: *lang,
+                        scroll_handle: ScrollHandle::new(),
+                        engine_display: "CEF 158.0.7+g8900448 (Chromium 158.0.8127.108)"
+                            .to_string(),
+                        engine_source_label: Some("github.com/anomalyco/cef-builds".to_string()),
+                        engine_source_url: Some(
+                            "https://github.com/anomalyco/cef-builds".to_string(),
+                        ),
+                        has_live_cef_pages: true,
+                        expanded_ids: current_expanded,
+                    },
+                    CreditsPageActions {
+                        on_open_url: Rc::new(|_, _, _| {}),
+                        on_toggle_section: Rc::new(|_, _, _| {}),
+                    },
+                )
+                .into_any_element();
+            }
+        }
     }
 }

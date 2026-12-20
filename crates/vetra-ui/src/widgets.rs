@@ -12,20 +12,26 @@
 //! - Crisp DPI-independent vector icons via GPUI `Window::paint_svg` (zero icon-font dependencies).
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, DevicePixels, Element, ElementId,
-    FocusHandle, GlobalElementId, Hsla, InspectorElementId, IntoElement, KeyDownEvent, LayoutId,
-    Modifiers, MouseDownEvent, MouseMoveEvent, Pixels, PlatformInput, Point, RenderImage,
-    RenderOnce, SharedString, SvgRenderer, SvgSize, TextLayout, TransformationMatrix, Window,
-    anchored, canvas, deferred, div, img, point, prelude::*, px, rgba, size,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, Corners, DevicePixels,
+    DispatchPhase, Element, ElementId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, RenderImage,
+    RenderOnce, ScrollHandle, SharedString, Size, SpringState, Style, SvgRenderer, SvgSize,
+    TextLayout, TransformationMatrix, Window, anchored, bounds, canvas, deferred, div, fill, img,
+    point, prelude::*, px, relative, rgba, size,
 };
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 use vetra_core::StyleSheet;
 use vetra_core::style::Background;
 
 use crate::motion::{
-    InteractiveMotion, PAGE_ENTER_DURATION, POPUP_ENTER_DURATION, apply_press_tint, lerp_hsla,
-    lerp_optional_hsla, m3_emphasized_decelerate, spatial_fast_spring,
+    InteractiveMotion, PAGE_ENTER_DURATION, POPUP_ENTER_DURATION, SPRING_SETTLE_EPSILON,
+    apply_press_tint, effects_fast_spring, lerp_hsla, lerp_optional_hsla, m3_emphasized_decelerate,
+    spatial_fast_spring,
 };
 use crate::style_bridge::to_hsla;
 
@@ -247,6 +253,7 @@ pub enum IconGlyph {
     ChevronRight,
     ChevronDown,
     ChevronUp,
+    FileText,
 }
 
 impl IconGlyph {
@@ -266,6 +273,7 @@ impl IconGlyph {
         Self::ChevronRight,
         Self::ChevronDown,
         Self::ChevronUp,
+        Self::FileText,
     ];
 
     pub const fn cache_key(self) -> &'static str {
@@ -285,6 +293,7 @@ impl IconGlyph {
             Self::ChevronRight => "vetra://icons/chevron-right.svg",
             Self::ChevronDown => "vetra://icons/chevron-down.svg",
             Self::ChevronUp => "vetra://icons/chevron-up.svg",
+            Self::FileText => "vetra://icons/file-text.svg",
         }
     }
 
@@ -305,6 +314,7 @@ impl IconGlyph {
             Self::ChevronRight => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"##,
             Self::ChevronDown => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"##,
             Self::ChevronUp => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>"##,
+            Self::FileText => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>"##,
         }
     }
 }
@@ -2352,6 +2362,552 @@ impl RenderOnce for DialogShell {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollbarThumbMetrics {
+    pub thumb_top_offset_px: f32,
+    pub thumb_height_px: f32,
+    pub travel_px: f32,
+}
+
+pub fn compute_scrollbar_thumb(
+    viewport_height_px: f32,
+    max_scroll_px: f32,
+    current_scroll_px: f32,
+    track_pad_px: f32,
+) -> Option<ScrollbarThumbMetrics> {
+    if max_scroll_px <= 0.5 || viewport_height_px <= track_pad_px * 2.0 + 8.0 {
+        return None;
+    }
+    let track_h = (viewport_height_px - track_pad_px * 2.0).max(1.0);
+    let content_h = viewport_height_px + max_scroll_px;
+    let min_thumb_h = 32.0_f32.min(track_h);
+    let thumb_height_px = ((viewport_height_px / content_h) * track_h).clamp(min_thumb_h, track_h);
+    let travel_px = (track_h - thumb_height_px).max(0.0);
+    let progress = (-current_scroll_px / max_scroll_px).clamp(0.0, 1.0);
+    let thumb_top_offset_px = track_pad_px + travel_px * progress;
+    Some(ScrollbarThumbMetrics {
+        thumb_top_offset_px,
+        thumb_height_px,
+        travel_px,
+    })
+}
+
+const SCROLLBAR_STRIP_WIDTH_PX: f32 = 14.0;
+const SCROLLBAR_TRACK_PAD_PX: f32 = 4.0;
+
+#[derive(Clone, Copy, Default)]
+struct ScrollbarInteractionFlags {
+    hovered: bool,
+    drag_anchor: Option<(f32, f32)>,
+}
+
+struct ScrollbarElementState {
+    flags: Rc<Cell<ScrollbarInteractionFlags>>,
+    emph_spring: SpringState,
+    updated_at: Instant,
+}
+
+struct VerticalScrollbarTrack {
+    id: ElementId,
+    scroll_handle: ScrollHandle,
+    palette: UiPalette,
+}
+
+struct ScrollbarLayoutState {
+    flags: Rc<Cell<ScrollbarInteractionFlags>>,
+    emph: f32,
+}
+
+struct ScrollbarPrepaintState {
+    hitbox: Option<Hitbox>,
+    metrics: Option<ScrollbarThumbMetrics>,
+    max_scroll_px: f32,
+}
+
+impl Element for VerticalScrollbarTrack {
+    type RequestLayoutState = ScrollbarLayoutState;
+    type PrepaintState = ScrollbarPrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let reduce_motion = cx.reduce_motion();
+        window.with_element_state(
+            global_id.expect("VerticalScrollbarTrack has ElementId"),
+            |state, window| {
+                let now = Instant::now();
+                let mut state = state.unwrap_or_else(|| ScrollbarElementState {
+                    flags: Rc::new(Cell::new(ScrollbarInteractionFlags::default())),
+                    emph_spring: SpringState::default(),
+                    updated_at: now,
+                });
+                let flags = state.flags.get();
+                let target = if flags.hovered || flags.drag_anchor.is_some() {
+                    1.0
+                } else {
+                    0.0
+                };
+                let dt = now
+                    .saturating_duration_since(state.updated_at)
+                    .as_secs_f32()
+                    .min(0.1);
+                state.updated_at = now;
+
+                let settled = if reduce_motion {
+                    state.emph_spring = SpringState {
+                        position: target,
+                        velocity: 0.0,
+                    };
+                    true
+                } else {
+                    let cfg = effects_fast_spring();
+                    if dt > 0.0 {
+                        state.emph_spring = cfg.step(state.emph_spring, target, dt);
+                    }
+                    if cfg.is_settled(state.emph_spring, target, SPRING_SETTLE_EPSILON) {
+                        state.emph_spring = SpringState {
+                            position: target,
+                            velocity: 0.0,
+                        };
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                if !settled {
+                    window.request_animation_frame();
+                }
+
+                let style = Style {
+                    size: Size {
+                        width: relative(1.0).into(),
+                        height: relative(1.0).into(),
+                    },
+                    ..Default::default()
+                };
+                let layout_id = window.request_layout(style, [], cx);
+                (
+                    (
+                        layout_id,
+                        ScrollbarLayoutState {
+                            flags: state.flags.clone(),
+                            emph: state.emph_spring.position.clamp(0.0, 1.0),
+                        },
+                    ),
+                    state,
+                )
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _layout_state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        let view_h = f32::from(bounds.size.height);
+        let max_scroll_px = f32::from(self.scroll_handle.max_offset().y);
+        let cur_scroll_px = f32::from(self.scroll_handle.offset().y);
+        let metrics =
+            compute_scrollbar_thumb(view_h, max_scroll_px, cur_scroll_px, SCROLLBAR_TRACK_PAD_PX);
+        let hitbox = metrics
+            .is_some()
+            .then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal));
+        ScrollbarPrepaintState {
+            hitbox,
+            metrics,
+            max_scroll_px,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout_state: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let (Some(hitbox), Some(metrics)) = (prepaint.hitbox.clone(), prepaint.metrics) else {
+            let mut cur = layout_state.flags.get();
+            if cur.hovered || cur.drag_anchor.is_some() {
+                cur.hovered = false;
+                cur.drag_anchor = None;
+                layout_state.flags.set(cur);
+            }
+            return;
+        };
+
+        let p = self.palette;
+        let emph = layout_state.emph;
+        let thumb_w = 5.0 + 2.5 * emph;
+        let right_inset = 3.0;
+        let thumb_x =
+            f32::from(bounds.origin.x) + f32::from(bounds.size.width) - right_inset - thumb_w;
+        let thumb_y = f32::from(bounds.origin.y) + metrics.thumb_top_offset_px;
+        let thumb_bounds = bounds_from_xywh(thumb_x, thumb_y, thumb_w, metrics.thumb_height_px);
+        let thumb_color = lerp_hsla(
+            p.text_subtle.opacity(0.45),
+            p.text_secondary.opacity(0.82),
+            emph,
+        );
+        window.paint_quad(
+            fill(thumb_bounds, thumb_color).corner_radii(Corners::all(px(thumb_w * 0.5))),
+        );
+
+        let current_view = window.current_view();
+        let max_scroll_px = prepaint.max_scroll_px;
+        let origin_y = f32::from(bounds.origin.y);
+
+        let hb_move = hitbox.clone();
+        let flags_move = layout_state.flags.clone();
+        let handle_move = self.scroll_handle.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture {
+                let hovered = hb_move.is_hovered(window);
+                let mut cur = flags_move.get();
+                let mut changed = false;
+                if cur.hovered != hovered {
+                    cur.hovered = hovered;
+                    changed = true;
+                }
+                if let Some((grab_y, start_scroll)) = cur.drag_anchor
+                    && metrics.travel_px > 0.0
+                {
+                    let delta_y = f32::from(event.position.y) - grab_y;
+                    let next_scroll = (start_scroll
+                        + (delta_y / metrics.travel_px) * max_scroll_px)
+                        .clamp(0.0, max_scroll_px);
+                    handle_move.set_offset(point(px(0.0), px(-next_scroll)));
+                    changed = true;
+                }
+                if changed {
+                    flags_move.set(cur);
+                    cx.notify(current_view);
+                }
+            }
+        });
+
+        let hb_down = hitbox.clone();
+        let flags_down = layout_state.flags.clone();
+        let handle_down = self.scroll_handle.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble
+                && event.button == MouseButton::Left
+                && hb_down.is_hovered(window)
+            {
+                cx.stop_propagation();
+                let mouse_y = f32::from(event.position.y);
+                let thumb_top = origin_y + metrics.thumb_top_offset_px;
+                let thumb_bottom = thumb_top + metrics.thumb_height_px;
+                let start_scroll = if mouse_y >= thumb_top && mouse_y <= thumb_bottom {
+                    (-f32::from(handle_down.offset().y)).clamp(0.0, max_scroll_px)
+                } else if metrics.travel_px > 0.0 {
+                    let target_top =
+                        mouse_y - origin_y - SCROLLBAR_TRACK_PAD_PX - metrics.thumb_height_px * 0.5;
+                    let ratio = (target_top / metrics.travel_px).clamp(0.0, 1.0);
+                    let jumped = ratio * max_scroll_px;
+                    handle_down.set_offset(point(px(0.0), px(-jumped)));
+                    jumped
+                } else {
+                    0.0
+                };
+                let mut cur = flags_down.get();
+                cur.hovered = true;
+                cur.drag_anchor = Some((mouse_y, start_scroll));
+                flags_down.set(cur);
+                cx.notify(current_view);
+            }
+        });
+
+        let hb_up = hitbox;
+        let flags_up = layout_state.flags.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                let hovered = hb_up.is_hovered(window);
+                let mut cur = flags_up.get();
+                if cur.drag_anchor.is_some() || cur.hovered != hovered {
+                    cur.drag_anchor = None;
+                    cur.hovered = hovered;
+                    flags_up.set(cur);
+                    cx.notify(current_view);
+                }
+            }
+        });
+    }
+}
+
+fn bounds_from_xywh(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+    bounds(point(px(x), px(y)), size(px(w), px(h)))
+}
+
+#[derive(IntoElement)]
+pub struct VerticalScrollbar {
+    id: ElementId,
+    scroll_handle: ScrollHandle,
+    palette: UiPalette,
+}
+
+impl VerticalScrollbar {
+    pub fn new(id: impl Into<ElementId>, scroll_handle: ScrollHandle) -> Self {
+        Self {
+            id: id.into(),
+            scroll_handle,
+            palette: UiPalette::default(),
+        }
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+}
+
+impl RenderOnce for VerticalScrollbar {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .w(px(SCROLLBAR_STRIP_WIDTH_PX))
+            .child(VerticalScrollbarTrack {
+                id: self.id,
+                scroll_handle: self.scroll_handle,
+                palette: self.palette,
+            })
+    }
+}
+
+#[derive(IntoElement)]
+pub struct LicenseNoticeBox {
+    text: SharedString,
+    palette: UiPalette,
+}
+
+impl LicenseNoticeBox {
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            palette: UiPalette::default(),
+        }
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+}
+
+impl RenderOnce for LicenseNoticeBox {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let paragraphs: Vec<AnyElement> = self
+            .text
+            .split("\n\n")
+            .map(str::trim_end)
+            .filter(|para| !para.is_empty())
+            .map(|para| {
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .child(SharedString::from(para.to_string()))
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .w_full()
+            .px(px(14.0))
+            .py(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .rounded(px(8.0))
+            .bg(p.window_bg)
+            .border_1()
+            .border_color(p.divider)
+            .text_size(px(14.0))
+            .line_height(px(20.0))
+            .text_color(p.text_secondary)
+            .children(paragraphs)
+    }
+}
+
+#[derive(IntoElement)]
+pub struct DisclosureCard {
+    id: ElementId,
+    title: SharedString,
+    badge: Option<SharedString>,
+    expanded: bool,
+    palette: UiPalette,
+    on_toggle: Option<ClickHandler>,
+    body: Option<AnyElement>,
+}
+
+impl DisclosureCard {
+    pub fn new(id: impl Into<ElementId>, title: impl Into<SharedString>, expanded: bool) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            badge: None,
+            expanded,
+            palette: UiPalette::default(),
+            on_toggle: None,
+            body: None,
+        }
+    }
+
+    pub fn badge(mut self, badge: impl Into<SharedString>) -> Self {
+        self.badge = Some(badge.into());
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn on_toggle(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_toggle = Some(Box::new(handler));
+        self
+    }
+
+    pub fn body(mut self, body: impl IntoElement) -> Self {
+        self.body = Some(body.into_any_element());
+        self
+    }
+}
+
+impl RenderOnce for DisclosureCard {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let base_id = self.id;
+        let header_id =
+            ElementId::NamedChild(Arc::new(base_id.clone()), SharedString::from("header"));
+        let reveal_id =
+            ElementId::NamedChild(Arc::new(base_id.clone()), SharedString::from("reveal"));
+        let expanded = self.expanded;
+        let title = self.title;
+        let badge = self.badge;
+        let on_toggle = self.on_toggle;
+
+        let header = InteractiveMotion::new(header_id.clone(), move |frame| {
+            let emph = frame.hover.max(frame.active * 0.35);
+            let header_bg = apply_press_tint(
+                lerp_hsla(p.card_bg, p.card_hover_bg, emph),
+                frame.press * 0.65,
+            );
+            let chevron_color = lerp_hsla(p.text_secondary, p.text_strong, frame.hover);
+            let chevron_angle = frame.active * std::f32::consts::PI;
+
+            let mut row = div()
+                .id(header_id)
+                .w_full()
+                .px(px(16.0))
+                .py(px(13.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .bg(header_bg)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(15.0))
+                        .line_height(px(22.0))
+                        .text_color(p.text_strong)
+                        .child(title),
+                );
+
+            if let Some(badge_str) = badge {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(p.control_bg)
+                        .border_1()
+                        .border_color(p.control_border)
+                        .text_size(px(14.0))
+                        .line_height(px(20.0))
+                        .text_color(p.text_secondary)
+                        .child(badge_str),
+                );
+            }
+
+            row = row.child(
+                VectorIcon::new(IconGlyph::ChevronDown)
+                    .size(16.0)
+                    .color(chevron_color)
+                    .rotate(chevron_angle),
+            );
+
+            if let Some(handler) = on_toggle {
+                row = row.on_click(handler);
+            }
+            row
+        })
+        .active(expanded)
+        .active_spring(Some(spatial_fast_spring()));
+
+        let border_color = if expanded {
+            p.card_hover_border
+        } else {
+            p.card_border
+        };
+
+        let mut card = div()
+            .id(base_id)
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded(px(10.0))
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(border_color)
+            .overflow_hidden()
+            .child(header);
+
+        if expanded && let Some(body_el) = self.body {
+            card = card.child(Divider::dialog().palette(p)).child(
+                div().w_full().p(px(16.0)).child(body_el).with_animation(
+                    reveal_id,
+                    Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
+                    |el, t| el.opacity(t).mt(px(-4.0 * (1.0 - t))),
+                ),
+            );
+        }
+
+        card
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2618,5 +3174,24 @@ mod tests {
             !Arc::ptr_eq(&dpr1, &dpr2),
             "expected distinct cached RenderImages for 1x and 2x DPI scales"
         );
+    }
+
+    #[test]
+    fn scrollbar_thumb_hides_when_content_fits_and_tracks_top_mid_bottom_offsets() {
+        assert_eq!(compute_scrollbar_thumb(600.0, 0.0, 0.0, 4.0), None);
+        assert_eq!(compute_scrollbar_thumb(600.0, 0.3, 0.0, 4.0), None);
+
+        // Viewport 600px, max_scroll 600px -> total content 1200px, track = 592px -> thumb = 296px, travel = 296px.
+        let top = compute_scrollbar_thumb(600.0, 600.0, 0.0, 4.0)
+            .expect("expected thumb when content overflows");
+        assert!((top.thumb_height_px - 296.0).abs() < 0.01);
+        assert!((top.travel_px - 296.0).abs() < 0.01);
+        assert!((top.thumb_top_offset_px - 4.0).abs() < 0.01);
+
+        let mid = compute_scrollbar_thumb(600.0, 600.0, -300.0, 4.0).unwrap();
+        assert!((mid.thumb_top_offset_px - 152.0).abs() < 0.01);
+
+        let bot = compute_scrollbar_thumb(600.0, 600.0, -600.0, 4.0).unwrap();
+        assert!((bot.thumb_top_offset_px - 300.0).abs() < 0.01);
     }
 }
