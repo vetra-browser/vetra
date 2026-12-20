@@ -1,11 +1,18 @@
 #!/usr/bin/env node
 /**
- * Generates Vetra's master vector icon (`assets/icon.svg`) and multi-resolution
- * Windows icon (`assets/icon.ico`: 16, 24, 32, 48, 64 px 32-bpp ARGB DIB frames
- * + 256 px PNG frame) with zero external dependencies.
+ * Generates Vetra's master vector icons and multi-resolution Windows `.ico` files
+ * (16, 24, 32, 48, 64 px 32-bpp ARGB DIB frames + 256 px PNG frame) with zero
+ * external dependencies.
+ *
+ * Always writes both named variants:
+ *   - `assets/icon-framed.{svg,ico}`    (original dark graphite squircle tile)
+ *   - `assets/icon-frameless.{svg,ico}` (open-V 3D spiral silhouette without background)
+ * and copies the active variant to `assets/icon.{svg,ico}`.
  *
  * Usage:
- *   node scripts\generate-icon.mjs
+ *   node scripts\generate-icon.mjs              # defaults to --frameless
+ *   node scripts\generate-icon.mjs --frameless  # activate frameless icon
+ *   node scripts\generate-icon.mjs --framed     # activate original framed icon
  */
 
 import fs from 'node:fs';
@@ -18,6 +25,10 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const ASSETS_DIR = path.join(ROOT_DIR, 'assets');
 const SVG_PATH = path.join(ASSETS_DIR, 'icon.svg');
 const ICO_PATH = path.join(ASSETS_DIR, 'icon.ico');
+const FRAMED_SVG_PATH = path.join(ASSETS_DIR, 'icon-framed.svg');
+const FRAMED_ICO_PATH = path.join(ASSETS_DIR, 'icon-framed.ico');
+const FRAMELESS_SVG_PATH = path.join(ASSETS_DIR, 'icon-frameless.svg');
+const FRAMELESS_ICO_PATH = path.join(ASSETS_DIR, 'icon-frameless.ico');
 
 // ---------------------------------------------------------------------------
 // Exact vector geometry (256x256 master grid)
@@ -38,7 +49,7 @@ const C2A = [r1(P2A[0] + K_FILLET * (82 - P2A[0])), r1(P2A[1] + K_FILLET * (49 -
 const P2B = [r1(82 + 0.4116 * D_TOP), r1(49 + 0.9114 * D_TOP)];
 const C2B = [r1(P2B[0] + K_FILLET * (82 - P2B[0])), r1(P2B[1] + K_FILLET * (49 - P2B[1]))];
 
-function generateSvg() {
+function crestPaths() {
   const turn1D =
     `M ${P1A[0]} ${P1A[1]} ` +
     `C ${C1A[0]} ${C1A[1]}, ${C1B[0]} ${C1B[1]}, ${P1B[0]} ${P1B[1]} ` +
@@ -61,6 +72,11 @@ function generateSvg() {
     `C 158 171, 149 184, 142 192 ` +
     `C 134 201, 121 201, ${xL(185)} 185 Z`;
 
+  return { turn1D, turn2D, turn3D };
+}
+
+function generateFramedSvg() {
+  const { turn1D, turn2D, turn3D } = crestPaths();
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <defs>
     <linearGradient id="tile-bg" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -117,6 +133,69 @@ function generateSvg() {
 `;
 }
 
+const FRAMELESS_SCALE = 1.36;
+const FRAMELESS_CX = 133.1;
+const FRAMELESS_CY = 123.8;
+
+function framelessCrestPaths() {
+  const { turn1D } = crestPaths();
+  const turn2D =
+    `M ${xL(124)} 124 ` +
+    `C 106 140, 148 134, 185 109.5 ` +
+    `C 170.5 136.5, 149 156, 126 160 ` +
+    `C 108 162, 95 154, ${xL(144)} 144 Z`;
+
+  const turn3D =
+    `M ${xL(162)} 162 ` +
+    `C 118 174, 142 170, 161.5 155 ` +
+    `C 153 171, 147 183, 142 192 ` +
+    `C 134 201, 121 201, ${xL(185)} 185 Z`;
+
+  return { turn1D, turn2D, turn3D };
+}
+
+function generateFramelessSvg() {
+  const { turn1D, turn2D, turn3D } = framelessCrestPaths();
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="vortex-back-1" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2a4ba6"/>
+      <stop offset="100%" stop-color="#4571e3"/>
+    </linearGradient>
+    <linearGradient id="vortex-back-2" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#244194"/>
+      <stop offset="100%" stop-color="#3d65cf"/>
+    </linearGradient>
+    <linearGradient id="vortex-turn-1" x1="0%" y1="20%" x2="100%" y2="5%">
+      <stop offset="0%" stop-color="#4472e6"/>
+      <stop offset="45%" stop-color="#689cff"/>
+      <stop offset="82%" stop-color="#87b8ff"/>
+      <stop offset="100%" stop-color="#9ec8ff"/>
+    </linearGradient>
+    <linearGradient id="vortex-turn-2" x1="0%" y1="30%" x2="100%" y2="10%">
+      <stop offset="0%" stop-color="#3c67d6"/>
+      <stop offset="48%" stop-color="#6295fc"/>
+      <stop offset="100%" stop-color="#95c1ff"/>
+    </linearGradient>
+    <linearGradient id="vortex-turn-3" x1="0%" y1="30%" x2="100%" y2="20%">
+      <stop offset="0%" stop-color="#355cc7"/>
+      <stop offset="50%" stop-color="#5a8df7"/>
+      <stop offset="100%" stop-color="#8cb9ff"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Open-V 3D spiral ribbon silhouette (+36% larger, dual-theme balanced contrast) -->
+  <g transform="translate(128 128) scale(${FRAMELESS_SCALE}) translate(-${FRAMELESS_CX} -${FRAMELESS_CY})">
+    <path d="M 192 74 C 158 86, 114 100, 82 118 L 92 135 C 122 116, 156 102, 182 90 Z" fill="url(#vortex-back-1)" fill-opacity="0.96"/>
+    <path d="M 166 123 C 142 133, 116 144, 98 158 L 107 172 C 126 158, 143 147, 158 139 Z" fill="url(#vortex-back-2)" fill-opacity="0.96"/>
+    <path d="${turn3D}" fill="url(#vortex-turn-3)"/>
+    <path d="${turn2D}" fill="url(#vortex-turn-2)"/>
+    <path d="${turn1D}" fill="url(#vortex-turn-1)"/>
+  </g>
+</svg>
+`;
+}
+
 // ---------------------------------------------------------------------------
 // Analytical SDF / supersampled vector rasterizer
 // ---------------------------------------------------------------------------
@@ -126,6 +205,19 @@ const mixColor = (c1, c2, t) => [lerp(c1[0], c2[0], t), lerp(c1[1], c2[1], t), l
 const blendOver = (dst, src, a) => {
   const ca = clamp(a);
   return [dst[0] * (1 - ca) + src[0] * ca, dst[1] * (1 - ca) + src[1] * ca, dst[2] * (1 - ca) + src[2] * ca];
+};
+const compositeOver = (dstRGBA, srcRGB, srcA) => {
+  const sa = clamp(srcA);
+  if (sa <= 0) return dstRGBA;
+  const da = dstRGBA[3];
+  const outA = sa + da * (1 - sa);
+  if (outA <= 1e-6) return [0, 0, 0, 0];
+  return [
+    (srcRGB[0] * sa + dstRGBA[0] * da * (1 - sa)) / outA,
+    (srcRGB[1] * sa + dstRGBA[1] * da * (1 - sa)) / outA,
+    (srcRGB[2] * sa + dstRGBA[2] * da * (1 - sa)) / outA,
+    outA,
+  ];
 };
 function hex(h) {
   const n = parseInt(h.slice(1), 16);
@@ -252,12 +344,41 @@ const BB_T1 = polyBBox(POLY_TURN1);
 const BB_T2 = polyBBox(POLY_TURN2);
 const BB_T3 = polyBBox(POLY_TURN3);
 
+// Frameless variant aligns middle & bottom turns strictly along the right V-cone tangent
+const FL_POLY_BACK2 = evalBezierChain([
+  [[166, 123], [142, 133], [116, 144], [98, 158], 20],
+  [[98, 158], [101, 163], [104, 168], [107, 172], 8],
+  [[107, 172], [126, 158], [143, 147], [158, 139], 20],
+  [[158, 139], [160.8, 133.4], [163.6, 127.8], [166, 123], 8],
+]);
+const FL_POLY_TURN2 = evalBezierChain([
+  [[xL(124), 124], [106, 140], [148, 134], [185, 109.5], 24],
+  [[185, 109.5], [170.5, 136.5], [149, 156], [126, 160], 24],
+  [[126, 160], [108, 162], [95, 154], [xL(144), 144], 18],
+  [[xL(144), 144], [xL(137), 137], [xL(131), 131], [xL(124), 124], 8],
+]);
+const FL_POLY_TURN3 = evalBezierChain([
+  [[xL(162), 162], [118, 174], [142, 170], [161.5, 155], 20],
+  [[161.5, 155], [153, 171], [147, 183], [142, 192], 18],
+  [[142, 192], [134, 201], [121, 201], [xL(185), 185], 20],
+  [[xL(185), 185], [xL(177), 177], [xL(170), 170], [xL(162), 162], 12],
+]);
+const FL_BB_B2 = polyBBox(FL_POLY_BACK2);
+const FL_BB_T2 = polyBBox(FL_POLY_TURN2);
+const FL_BB_T3 = polyBBox(FL_POLY_TURN3);
+
 const STOPS_RIM = [[0, hex('#1b2440')], [0.5, hex('#2a3761')], [1, hex('#1b2440')]];
 const STOPS_T1 = [[0, hex('#5875c4')], [0.45, hex('#86a9fa')], [0.82, hex('#d4e5ff')], [1, hex('#f6f9ff')]];
 const STOPS_T2 = [[0, hex('#4f6ab8')], [0.48, hex('#88abfc')], [1, hex('#f0f6ff')]];
 const STOPS_T3 = [[0, hex('#4862ad')], [0.52, hex('#84a8fa')], [1, hex('#eaf2ff')]];
 
-function sampleMaster(px, py, aaWidth = 1.0) {
+const FL_STOPS_B1 = [[0, hex('#2a4ba6')], [1, hex('#4571e3')]];
+const FL_STOPS_B2 = [[0, hex('#244194')], [1, hex('#3d65cf')]];
+const FL_STOPS_T1 = [[0, hex('#4472e6')], [0.45, hex('#689cff')], [0.82, hex('#87b8ff')], [1, hex('#9ec8ff')]];
+const FL_STOPS_T2 = [[0, hex('#3c67d6')], [0.48, hex('#6295fc')], [1, hex('#95c1ff')]];
+const FL_STOPS_T3 = [[0, hex('#355cc7')], [0.50, hex('#5a8df7')], [1, hex('#8cb9ff')]];
+
+function sampleFramedMaster(px, py, aaWidth = 1.0) {
   const halfAA = aaWidth * 0.5;
   const cov = (sd) => clamp(0.5 - sd / aaWidth);
 
@@ -295,7 +416,34 @@ function sampleMaster(px, py, aaWidth = 1.0) {
   return [col[0], col[1], col[2], tileAlpha];
 }
 
-function renderMaster(size = 512, ss = 4) {
+function sampleFramelessMaster(px, py, aaWidth = 1.0) {
+  const sx = (px - 128) / FRAMELESS_SCALE + FRAMELESS_CX;
+  const sy = (py - 128) / FRAMELESS_SCALE + FRAMELESS_CY;
+  const aa = aaWidth / FRAMELESS_SCALE;
+  const halfAA = aa * 0.5;
+  const cov = (sd) => clamp(0.5 - sd / aa);
+
+  let out = [0, 0, 0, 0];
+
+  const dB1 = sdPolygon(sx, sy, POLY_BACK1, BB_B1);
+  if (dB1 < halfAA + 0.5) out = compositeOver(out, linGrad(sx, sy, BB_B1, 0, 1, 1, 0, FL_STOPS_B1), cov(dB1) * 0.96);
+
+  const dB2 = sdPolygon(sx, sy, FL_POLY_BACK2, FL_BB_B2);
+  if (dB2 < halfAA + 0.5) out = compositeOver(out, linGrad(sx, sy, FL_BB_B2, 0, 1, 1, 0, FL_STOPS_B2), cov(dB2) * 0.96);
+
+  const dT3 = sdPolygon(sx, sy, FL_POLY_TURN3, FL_BB_T3);
+  if (dT3 < halfAA + 0.5) out = compositeOver(out, linGrad(sx, sy, FL_BB_T3, 0, 0.3, 1, 0.2, FL_STOPS_T3), cov(dT3));
+
+  const dT2 = sdPolygon(sx, sy, FL_POLY_TURN2, FL_BB_T2);
+  if (dT2 < halfAA + 0.5) out = compositeOver(out, linGrad(sx, sy, FL_BB_T2, 0, 0.3, 1, 0.1, FL_STOPS_T2), cov(dT2));
+
+  const dT1 = sdPolygon(sx, sy, POLY_TURN1, BB_T1);
+  if (dT1 < halfAA + 0.5) out = compositeOver(out, linGrad(sx, sy, BB_T1, 0, 0.2, 1, 0.05, FL_STOPS_T1), cov(dT1));
+
+  return out;
+}
+
+function renderMaster(sampler, size = 512, ss = 4) {
   const out = new Float64Array(size * size * 4);
   const scale = 256 / size;
   const subPixelSize = scale / ss;
@@ -306,7 +454,7 @@ function renderMaster(size = 512, ss = 4) {
       for (let sy = 0; sy < ss; sy++) {
         const py = (y + (sy + 0.5) / ss) * scale;
         for (let sx = 0; sx < ss; sx++) {
-          const s = sampleMaster((x + (sx + 0.5) / ss) * scale, py, subPixelSize);
+          const s = sampler((x + (sx + 0.5) / ss) * scale, py, subPixelSize);
           r += s[0] * s[3];
           g += s[1] * s[3];
           b += s[2] * s[3];
@@ -479,19 +627,34 @@ function encodeIco(frames) {
 // ---------------------------------------------------------------------------
 fs.mkdirSync(ASSETS_DIR, { recursive: true });
 
-const svgContent = generateSvg();
-fs.writeFileSync(SVG_PATH, svgContent, 'utf8');
-
-// Render 512x512 4x4-supersampled premultiplied float master (64 samples per 256px pixel!)
-const master512 = renderMaster(512, 4);
+const activeMode = process.argv.includes('--framed') ? 'framed' : 'frameless';
 const sizes = [16, 24, 32, 48, 64, 256];
-const frames = sizes.map((size) => ({
-  size,
-  rgba: downsampleFromMaster(master512, 512, size),
-}));
 
-const icoBuffer = encodeIco(frames);
-fs.writeFileSync(ICO_PATH, icoBuffer);
+function buildIcoFromSampler(sampler) {
+  // Render 512x512 4x4-supersampled premultiplied float master (64 samples per 256px pixel!)
+  const master512 = renderMaster(sampler, 512, 4);
+  const frames = sizes.map((size) => ({
+    size,
+    rgba: downsampleFromMaster(master512, 512, size),
+  }));
+  return encodeIco(frames);
+}
 
-console.log(`Wrote ${path.relative(ROOT_DIR, SVG_PATH)} (${Buffer.byteLength(svgContent)} B)`);
-console.log(`Wrote ${path.relative(ROOT_DIR, ICO_PATH)} (${icoBuffer.length} B; frames: ${sizes.join(', ')} px)`);
+const framedSvg = generateFramedSvg();
+const framedIco = buildIcoFromSampler(sampleFramedMaster);
+fs.writeFileSync(FRAMED_SVG_PATH, framedSvg, 'utf8');
+fs.writeFileSync(FRAMED_ICO_PATH, framedIco);
+
+const framelessSvg = generateFramelessSvg();
+const framelessIco = buildIcoFromSampler(sampleFramelessMaster);
+fs.writeFileSync(FRAMELESS_SVG_PATH, framelessSvg, 'utf8');
+fs.writeFileSync(FRAMELESS_ICO_PATH, framelessIco);
+
+const activeSvg = activeMode === 'framed' ? framedSvg : framelessSvg;
+const activeIco = activeMode === 'framed' ? framedIco : framelessIco;
+fs.writeFileSync(SVG_PATH, activeSvg, 'utf8');
+fs.writeFileSync(ICO_PATH, activeIco);
+
+console.log(`Saved ${path.relative(ROOT_DIR, FRAMED_SVG_PATH)} & ${path.relative(ROOT_DIR, FRAMED_ICO_PATH)} (${framedIco.length} B)`);
+console.log(`Saved ${path.relative(ROOT_DIR, FRAMELESS_SVG_PATH)} & ${path.relative(ROOT_DIR, FRAMELESS_ICO_PATH)} (${framelessIco.length} B)`);
+console.log(`Activated [${activeMode}] -> ${path.relative(ROOT_DIR, SVG_PATH)} (${Buffer.byteLength(activeSvg)} B) & ${path.relative(ROOT_DIR, ICO_PATH)} (${activeIco.length} B; frames: ${sizes.join(', ')} px)`);

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="vortex-back-1" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2a4ba6"/>
+      <stop offset="100%" stop-color="#4571e3"/>
+    </linearGradient>
+    <linearGradient id="vortex-back-2" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#244194"/>
+      <stop offset="100%" stop-color="#3d65cf"/>
+    </linearGradient>
+    <linearGradient id="vortex-turn-1" x1="0%" y1="20%" x2="100%" y2="5%">
+      <stop offset="0%" stop-color="#4472e6"/>
+      <stop offset="45%" stop-color="#689cff"/>
+      <stop offset="82%" stop-color="#87b8ff"/>
+      <stop offset="100%" stop-color="#9ec8ff"/>
+    </linearGradient>
+    <linearGradient id="vortex-turn-2" x1="0%" y1="30%" x2="100%" y2="10%">
+      <stop offset="0%" stop-color="#3c67d6"/>
+      <stop offset="48%" stop-color="#6295fc"/>
+      <stop offset="100%" stop-color="#95c1ff"/>
+    </linearGradient>
+    <linearGradient id="vortex-turn-3" x1="0%" y1="30%" x2="100%" y2="20%">
+      <stop offset="0%" stop-color="#355cc7"/>
+      <stop offset="50%" stop-color="#5a8df7"/>
+      <stop offset="100%" stop-color="#8cb9ff"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Open-V 3D spiral ribbon silhouette (+36% larger, dual-theme balanced contrast) -->
+  <g transform="translate(128 128) scale(1.36) translate(-133.1 -123.8)">
+    <path d="M 192 74 C 158 86, 114 100, 82 118 L 92 135 C 122 116, 156 102, 182 90 Z" fill="url(#vortex-back-1)" fill-opacity="0.96"/>
+    <path d="M 166 123 C 142 133, 116 144, 98 158 L 107 172 C 126 158, 143 147, 158 139 Z" fill="url(#vortex-back-2)" fill-opacity="0.96"/>
+    <path d="M 102.1 162 C 118 174, 142 170, 161.5 155 C 153 171, 147 183, 142 192 C 134 201, 121 201, 114 185 Z" fill="url(#vortex-turn-3)"/>
+    <path d="M 82.3 124 C 106 140, 148 134, 185 109.5 C 170.5 136.5, 149 156, 126 160 C 108 162, 95 154, 92.7 144 Z" fill="url(#vortex-turn-2)"/>
+    <path d="M 51.3 64.4 C 49.4 60.7, 50.9 57.2, 55 56.2 L 75 50.8 C 79.1 49.8, 83.3 51.8, 85 55.6 C 96 80, 110 96, 128 97 C 152 98, 184 76, 216 50 C 202 86, 174 116, 138 123 C 110 128, 88 120, 73 106 Z" fill="url(#vortex-turn-1)"/>
+  </g>
+</svg>
