@@ -2736,8 +2736,14 @@ mod tests {
     #[test]
     fn dxgi_duplicator_captures_primary_monitor_when_desktop_is_available() {
         use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Graphics::Dwm::DwmFlush;
         use windows_sys::Win32::Graphics::Gdi::{
             GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, LWA_ALPHA, SW_SHOWNOACTIVATE,
+            SetLayeredWindowAttributes, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         };
 
         let mon_rect = unsafe {
@@ -2761,7 +2767,58 @@ mod tests {
         };
         let w = win32_impl::SCRIM_BLUR_WIDTH as usize;
         let h = win32_impl::SCRIM_BLUR_HEIGHT as usize;
-        let _ = dupl.prime(w, h);
+        if !dupl.prime(w, h) {
+            // `IDXGIOutputDuplication` emits no frame while the desktop is completely motionless.
+            // Nudge DWM composition with a 1x1 alpha=1 click-through tool window so `prime()`
+            // deterministically receives a real frame even on an idle monitor.
+            let static_cls: [u16; 7] = [
+                b'S' as u16,
+                b'T' as u16,
+                b'A' as u16,
+                b'T' as u16,
+                b'I' as u16,
+                b'C' as u16,
+                0,
+            ];
+            let empty_title: [u16; 1] = [0];
+            let nudge_hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_TOPMOST,
+                    static_cls.as_ptr(),
+                    empty_title.as_ptr(),
+                    WS_POPUP,
+                    mon_rect.left,
+                    mon_rect.top,
+                    1,
+                    1,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            if !nudge_hwnd.is_null() {
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(nudge_hwnd, 0, 1, LWA_ALPHA);
+                    let _ = ShowWindow(nudge_hwnd, SW_SHOWNOACTIVATE);
+                    let _ = DwmFlush();
+                }
+            }
+            let primed = dupl.prime(w, h);
+            if !nudge_hwnd.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(nudge_hwnd);
+                }
+            }
+            assert!(
+                primed,
+                "expected DXGI duplicator prime() to receive a frame after DWM composition nudge"
+            );
+        }
         let mut buf = vec![0u8; w * h * 4];
         let full = PhysicalRect {
             left: 0,
