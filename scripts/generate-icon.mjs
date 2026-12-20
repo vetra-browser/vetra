@@ -138,7 +138,15 @@ const FRAMELESS_CX = 133.1;
 const FRAMELESS_CY = 123.8;
 
 function framelessCrestPaths() {
-  const { turn1D } = crestPaths();
+  const turn1D =
+    'M 51.5 64.8 ' +
+    'C 46.7 55.5, 50.2 51.5, 58.5 51.5 ' +
+    'C 73.5 51.5, 85.5 56.7, 90.2 67.2 ' +
+    'C 99.2 87.1, 110 96, 128 97 ' +
+    'C 152 98, 184 76, 216 50 ' +
+    'C 202 86, 174 116, 138 123 ' +
+    'C 120.6 126.1, 105.6 124.2, 93.1 119 ' +
+    'C 82.9 114.7, 71.1 102.5, 65.2 91 Z';
   const turn2D =
     `M ${xL(124)} 124 ` +
     `C 106 140, 148 134, 185 109.5 ` +
@@ -344,12 +352,22 @@ const BB_T1 = polyBBox(POLY_TURN1);
 const BB_T2 = polyBBox(POLY_TURN2);
 const BB_T3 = polyBBox(POLY_TURN3);
 
-// Frameless variant aligns middle & bottom turns strictly along the right V-cone tangent
+// Frameless variant softens top-left & bottom-left corners of turn 1 and aligns middle & bottom turns strictly along the right V-cone tangent
 const FL_POLY_BACK2 = evalBezierChain([
   [[166, 123], [142, 133], [116, 144], [98, 158], 20],
   [[98, 158], [101, 163], [104, 168], [107, 172], 8],
   [[107, 172], [126, 158], [143, 147], [158, 139], 20],
   [[158, 139], [160.8, 133.4], [163.6, 127.8], [166, 123], 8],
+]);
+const FL_POLY_TURN1 = evalBezierChain([
+  [[51.5, 64.8], [46.7, 55.5], [50.2, 51.5], [58.5, 51.5], 16],
+  [[58.5, 51.5], [73.5, 51.5], [85.5, 56.7], [90.2, 67.2], 18],
+  [[90.2, 67.2], [99.2, 87.1], [110, 96], [128, 97], 24],
+  [[128, 97], [152, 98], [184, 76], [216, 50], 26],
+  [[216, 50], [202, 86], [174, 116], [138, 123], 26],
+  [[138, 123], [120.6, 126.1], [105.6, 124.2], [93.1, 119], 16],
+  [[93.1, 119], [82.9, 114.7], [71.1, 102.5], [65.2, 91], 18],
+  [[65.2, 91], [60.6, 82.3], [56.1, 73.5], [51.5, 64.8], 12],
 ]);
 const FL_POLY_TURN2 = evalBezierChain([
   [[xL(124), 124], [106, 140], [148, 134], [185, 109.5], 24],
@@ -364,6 +382,7 @@ const FL_POLY_TURN3 = evalBezierChain([
   [[xL(185), 185], [xL(177), 177], [xL(170), 170], [xL(162), 162], 12],
 ]);
 const FL_BB_B2 = polyBBox(FL_POLY_BACK2);
+const FL_BB_T1 = polyBBox(FL_POLY_TURN1);
 const FL_BB_T2 = polyBBox(FL_POLY_TURN2);
 const FL_BB_T3 = polyBBox(FL_POLY_TURN3);
 
@@ -437,8 +456,8 @@ function sampleFramelessMaster(px, py, aaWidth = 1.0) {
   const dT2 = sdPolygon(sx, sy, FL_POLY_TURN2, FL_BB_T2);
   if (dT2 < halfAA + 0.5) out = compositeOver(out, linGrad(sx, sy, FL_BB_T2, 0, 0.3, 1, 0.1, FL_STOPS_T2), cov(dT2));
 
-  const dT1 = sdPolygon(sx, sy, POLY_TURN1, BB_T1);
-  if (dT1 < halfAA + 0.5) out = compositeOver(out, linGrad(sx, sy, BB_T1, 0, 0.2, 1, 0.05, FL_STOPS_T1), cov(dT1));
+  const dT1 = sdPolygon(sx, sy, FL_POLY_TURN1, FL_BB_T1);
+  if (dT1 < halfAA + 0.5) out = compositeOver(out, linGrad(sx, sy, FL_BB_T1, 0, 0.2, 1, 0.05, FL_STOPS_T1), cov(dT1));
 
   return out;
 }
