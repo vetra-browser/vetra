@@ -1,6 +1,397 @@
+use std::path::Path;
+
 use cssparser::{CowRcStr, ParseError, Parser, SourcePosition, Token};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub const DEFAULT_THEME_CSS: &str = include_str!("../../../assets/default_theme.css");
+
+const USER_THEME_HEADER_PREFIX: &str = "/* Vetra user theme overrides";
+const USER_THEME_HEADER: &str = "\
+/* Vetra user theme overrides — edit live with hot-reload.\n\
+ * The built-in default theme is always active and updates automatically with the browser.\n\
+ * Write custom rules here or uncomment any block below to override specific properties.\n\
+ */\n";
+const USER_THEME_REFERENCE_DIVIDER: &str =
+    "/* --- Built-in default theme reference (commented out) --- */";
+const LEGACY_SEEDED_THEME_PREFIX: &str = "/* Vetra default theme";
+
+const LEGACY_DEFAULT_THEME_V1: &str = "\
+/* Vetra default theme — edit live with hot-reload */
+
+#root {
+    display: flex;
+    flex-direction: column;
+    background: #14161c;
+    color: #e6e9f2;
+}
+
+#chrome {
+    display: flex;
+    flex-direction: column;
+    background: linear-gradient(180deg, #1b1e28 0%, #161922 100%);
+    border-bottom: 1px solid #2b3040;
+}
+
+#tab-bar {
+    display: flex;
+    flex-direction: row;
+    gap: 6px;
+    padding: 6px 8px 4px 8px;
+    order: 1;
+}
+
+#url-bar {
+    display: flex;
+    flex-direction: row;
+    gap: 8px;
+    padding: 4px 8px 6px 8px;
+    order: 2;
+}
+
+.tab {
+    display: flex;
+    flex-direction: row;
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: #202430;
+    color: #b4bccd;
+    border: 1px solid #2c3142;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.tab:hover {
+    background: #2a3040;
+    color: #eef2ff;
+}
+
+.tab.active {
+    background: linear-gradient(135deg, #334066 0%, #273252 100%);
+    color: #ffffff;
+    border: 1px solid #4e64a3;
+}
+
+.tab.discarded {
+    background: #191c24;
+    color: #6b7285;
+    border: 1px solid #232734;
+}
+
+.nav-btn {
+    padding: 5px 10px;
+    border-radius: 6px;
+    background: #202430;
+    color: #cbd2e1;
+    border: 1px solid #2d3345;
+    transition: background 120ms ease;
+}
+
+.nav-btn:hover {
+    background: #2e3548;
+    color: #ffffff;
+}
+
+#address-input {
+    padding: 5px 12px;
+    border-radius: 7px;
+    background: #11131a;
+    color: #f0f3fa;
+    border: 1px solid #30374c;
+}
+
+#address-input:hover {
+    border: 1px solid #4c5a82;
+}
+
+#status-bar {
+    display: flex;
+    flex-direction: row;
+    padding: 3px 10px;
+    background: #14161c;
+    color: #828ca3;
+    border-top: 1px solid #252a38;
+}
+";
+
+const LEGACY_DEFAULT_THEME_V2: &str = "\
+/* Vetra default theme — edit live with hot-reload */
+
+#root {
+    display: flex;
+    flex-direction: column;
+    background: #14161c;
+    color: #e6e9f2;
+}
+
+#chrome {
+    display: flex;
+    flex-direction: column;
+    background: linear-gradient(180deg, #1b1e28 0%, #161922 100%);
+    border-bottom: 1px solid #2b3040;
+}
+
+#tab-bar {
+    display: flex;
+    flex-direction: row;
+    gap: 6px;
+    padding: 6px 8px 4px 8px;
+    order: 1;
+}
+
+#url-bar {
+    display: flex;
+    flex-direction: row;
+    gap: 8px;
+    padding: 4px 8px 6px 8px;
+    order: 2;
+}
+
+.tab {
+    display: flex;
+    flex-direction: row;
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: #202430;
+    color: #b4bccd;
+    border: 1px solid #2c3142;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.tab:hover {
+    background: #2a3040;
+    color: #eef2ff;
+}
+
+.tab.active {
+    background: linear-gradient(135deg, #334066 0%, #273252 100%);
+    color: #ffffff;
+    border: 1px solid #4e64a3;
+}
+
+.tab.discarded {
+    background: #191c24;
+    color: #6b7285;
+    border: 1px solid #232734;
+}
+
+.nav-btn {
+    padding: 5px 10px;
+    border-radius: 6px;
+    background: #202430;
+    color: #cbd2e1;
+    border: 1px solid #2d3345;
+    transition: background 120ms ease;
+}
+
+.nav-btn:hover {
+    background: #2e3548;
+    color: #ffffff;
+}
+
+#address-input {
+    padding: 5px 12px;
+    border-radius: 7px;
+    background: #11131a;
+    color: #f0f3fa;
+    border: 1px solid #30374c;
+}
+
+#address-input:hover {
+    border: 1px solid #4c5a82;
+}
+";
+
+const LEGACY_DEFAULT_THEME_V3: &str = "\
+/* Vetra default theme — edit live with hot-reload */
+
+#root {
+    display: flex;
+    flex-direction: column;
+    background: #14161c;
+    color: #e6e9f2;
+}
+
+#chrome {
+    display: flex;
+    flex-direction: column;
+    background: linear-gradient(180deg, #1b1e28 0%, #161922 100%);
+    border-bottom: 1px solid #2b3040;
+}
+
+#tab-bar {
+    display: flex;
+    flex-direction: row;
+    gap: 6px;
+    padding: 6px 8px 4px 8px;
+    order: 1;
+}
+
+#url-bar {
+    display: flex;
+    flex-direction: row;
+    gap: 8px;
+    padding: 4px 8px 6px 8px;
+    order: 2;
+}
+
+.tab {
+    display: flex;
+    flex-direction: row;
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: #202430;
+    color: #b4bccd;
+    border: 1px solid #2c3142;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.tab:hover {
+    background: #2a3040;
+    color: #eef2ff;
+}
+
+.tab.discarded {
+    background: #191c24;
+    color: #6b7285;
+    border: 1px solid #232734;
+}
+
+.nav-btn {
+    padding: 5px 10px;
+    border-radius: 6px;
+    background: #202430;
+    color: #cbd2e1;
+    border: 1px solid #2d3345;
+    transition: background 120ms ease;
+}
+
+.nav-btn:hover {
+    background: #2e3548;
+    color: #ffffff;
+}
+
+/* Shared active state for tabs, nav buttons, and toggleable chrome controls */
+.active {
+    background: linear-gradient(135deg, #334066 0%, #273252 100%);
+    color: #ffffff;
+    border: 1px solid #4e64a3;
+}
+
+#address-input {
+    padding: 5px 12px;
+    border-radius: 7px;
+    background: #11131a;
+    color: #f0f3fa;
+    border: 1px solid #30374c;
+}
+
+#address-input:hover {
+    border: 1px solid #4c5a82;
+}
+";
+
+const LEGACY_DEFAULT_THEME_V4: &str = "\
+/* Vetra default theme — edit live with hot-reload */
+
+#root {
+    display: flex;
+    flex-direction: column;
+    background: #14161c;
+    color: #e6e9f2;
+}
+
+#chrome {
+    display: flex;
+    flex-direction: column;
+    background: linear-gradient(180deg, #1b1e28 0%, #161922 100%);
+    border-bottom: 1px solid #2b3040;
+}
+
+#tab-bar {
+    display: flex;
+    flex-direction: row;
+    gap: 6px;
+    padding: 4px 8px 3px 8px;
+    order: 1;
+}
+
+#url-bar {
+    display: flex;
+    flex-direction: row;
+    gap: 8px;
+    padding: 4px 8px 6px 8px;
+    order: 2;
+}
+
+.tab {
+    display: flex;
+    flex-direction: row;
+    padding: 4px 6px 4px 9px;
+    border-radius: 6px;
+    font-size: 13px;
+    background: #202430;
+    color: #b4bccd;
+    border: 1px solid #2c3142;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+#new-tab-btn {
+    padding: 4px;
+    border-radius: 6px;
+}
+
+.tab:hover {
+    background: #2a3040;
+    color: #eef2ff;
+}
+
+.tab.discarded {
+    background: #191c24;
+    color: #6b7285;
+    border: 1px solid #232734;
+}
+
+.nav-btn {
+    padding: 5px 10px;
+    border-radius: 6px;
+    background: #202430;
+    color: #cbd2e1;
+    border: 1px solid #2d3345;
+    transition: background 120ms ease;
+}
+
+.nav-btn:hover {
+    background: #2e3548;
+    color: #ffffff;
+}
+
+/* Shared active state for tabs, nav buttons, and toggleable chrome controls */
+.active {
+    background: linear-gradient(135deg, #334066 0%, #273252 100%);
+    color: #ffffff;
+    border: 1px solid #4e64a3;
+}
+
+#address-input {
+    padding: 5px 12px;
+    border-radius: 7px;
+    background: #11131a;
+    color: #f0f3fa;
+    border: 1px solid #30374c;
+}
+
+#address-input:hover {
+    border: 1px solid #4c5a82;
+}
+";
+
+const LEGACY_DEFAULT_THEMES: &[&str] = &[
+    LEGACY_DEFAULT_THEME_V1,
+    LEGACY_DEFAULT_THEME_V2,
+    LEGACY_DEFAULT_THEME_V3,
+    LEGACY_DEFAULT_THEME_V4,
+    DEFAULT_THEME_CSS,
+];
 
 #[derive(Debug, Error)]
 pub enum StyleError {
@@ -185,6 +576,11 @@ impl StyleDeclaration {
         }
         if other.border.is_some() {
             self.border = other.border;
+            self.border_top = None;
+            self.border_right = None;
+            self.border_bottom = None;
+            self.border_left = None;
+            self.border_color = None;
         }
         if other.border_top.is_some() {
             self.border_top = other.border_top;
@@ -263,6 +659,19 @@ pub struct Selector {
 }
 
 impl Selector {
+    pub fn canonical_classes(&self) -> Vec<&str> {
+        let mut cls: Vec<&str> = self.classes.iter().map(String::as_str).collect();
+        cls.sort_unstable();
+        cls.dedup();
+        cls
+    }
+
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.hover == other.hover
+            && self.id == other.id
+            && self.canonical_classes() == other.canonical_classes()
+    }
+
     pub fn specificity(&self) -> (u8, u8, u8) {
         let id_score = if self.id.is_some() { 1 } else { 0 };
         let class_score = self.classes.len() as u8 + if self.hover { 1 } else { 0 };
@@ -299,6 +708,90 @@ pub struct StyleSheet {
 }
 
 impl StyleSheet {
+    /// Returns the built-in standard browser theme compiled from `assets/default_theme.css`.
+    pub fn default_theme() -> Self {
+        parse_stylesheet(DEFAULT_THEME_CSS).unwrap_or_default()
+    }
+
+    /// Layers user `theme.css` overrides on top of this base stylesheet while preserving
+    /// relative state-rule ordering (so overriding `.tab` does not clobber `.active` highlights,
+    /// and overriding `.tab` vertical padding/radius keeps `#new-tab-btn` aligned unless
+    /// `#new-tab-btn` itself was explicitly overridden).
+    pub fn with_overrides(&self, overrides: &StyleSheet) -> Self {
+        let mut slots = expand_single_selector_slots(self);
+        let tab_sel = Selector {
+            id: None,
+            classes: vec!["tab".to_string()],
+            hover: false,
+        };
+        let new_tab_sel = Selector {
+            id: Some("new-tab-btn".to_string()),
+            classes: Vec::new(),
+            hover: false,
+        };
+
+        let mut user_tab_padding = None;
+        let mut user_tab_radius = None;
+        let mut user_set_new_tab_padding = false;
+        let mut user_set_new_tab_radius = false;
+
+        for rule in &overrides.rules {
+            for sel in &rule.selectors {
+                if sel.same_target(&tab_sel) {
+                    if rule.declarations.padding.is_some() {
+                        user_tab_padding = rule.declarations.padding;
+                    }
+                    if rule.declarations.border_radius.is_some() {
+                        user_tab_radius = rule.declarations.border_radius;
+                    }
+                }
+                if sel.same_target(&new_tab_sel) {
+                    if rule.declarations.padding.is_some() {
+                        user_set_new_tab_padding = true;
+                    }
+                    if rule.declarations.border_radius.is_some() {
+                        user_set_new_tab_radius = true;
+                    }
+                }
+
+                if let Some((_, existing_decl)) = slots.iter_mut().find(|(s, _)| s.same_target(sel))
+                {
+                    existing_decl.merge_from(&rule.declarations);
+                } else {
+                    slots.push((sel.clone(), rule.declarations.clone()));
+                }
+            }
+        }
+
+        if let Some((_, plus_decl)) = slots.iter_mut().find(|(s, _)| s.same_target(&new_tab_sel)) {
+            if let Some(tab_pad) = user_tab_padding
+                && !user_set_new_tab_padding
+            {
+                plus_decl.padding = Some(Edges {
+                    top: tab_pad.top,
+                    right: tab_pad.top,
+                    bottom: tab_pad.bottom,
+                    left: tab_pad.bottom,
+                });
+            }
+            if let Some(tab_rad) = user_tab_radius
+                && !user_set_new_tab_radius
+            {
+                plus_decl.border_radius = Some(tab_rad);
+            }
+        }
+
+        Self {
+            rules: slots
+                .into_iter()
+                .map(|(sel, declarations)| StyleRule {
+                    selectors: vec![sel],
+                    declarations,
+                })
+                .collect(),
+        }
+    }
+
     /// Resolves base (non-hover) style for an element with optional `#id` and `.class` list.
     pub fn resolve(&self, id: Option<&str>, classes: &[&str]) -> StyleDeclaration {
         self.resolve_for_state(id, classes, false)
@@ -710,14 +1203,29 @@ fn split_color_and_percent(s: &str) -> (&str, Option<f32>) {
 }
 
 fn parse_border(s: &str) -> Option<BorderSide> {
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(BorderSide {
+            width: 0.0,
+            color: Color::rgba(0, 0, 0, 0),
+        });
+    }
     let mut width = 1.0_f32;
+    let mut saw_width = false;
     let mut color = None;
-    for part in s.split_whitespace() {
+    for part in trimmed.split_whitespace() {
         if let Some(px) = parse_px(part) {
             width = px;
+            saw_width = true;
         } else if let Some(c) = parse_color(part) {
             color = Some(c);
         }
+    }
+    if saw_width && width == 0.0 && color.is_none() {
+        return Some(BorderSide {
+            width: 0.0,
+            color: Color::rgba(0, 0, 0, 0),
+        });
     }
     Some(BorderSide {
         width,
@@ -888,6 +1396,507 @@ fn parse_hex_color(hex: &str) -> Option<Color> {
 #[allow(dead_code)]
 fn _unused_cow(_: CowRcStr<'_>) {}
 
+/// Parses user override CSS and layers it on top of `StyleSheet::default_theme()`.
+pub fn parse_theme_with_defaults(user_css: &str) -> Result<StyleSheet, StyleError> {
+    let overrides = parse_stylesheet(user_css)?;
+    Ok(StyleSheet::default_theme().with_overrides(&overrides))
+}
+
+/// Builds the default `profile/theme.css` template containing no active rules and a
+/// per-block commented cheat-sheet generated directly from `DEFAULT_THEME_CSS`.
+pub fn default_user_theme_template() -> String {
+    format!(
+        "{USER_THEME_HEADER}\n{}",
+        build_commented_reference_section()
+    )
+}
+
+/// Seeds a missing `profile/theme.css`, refreshes an untouched reference block, or migrates
+/// a legacy full-dump `profile/theme.css` (from older builds that copied `default_theme.css`
+/// verbatim into the profile) into an overrides-only file preserving any real user edits.
+///
+/// Returns `Some(new_contents)` when `theme.css` on disk should be written/updated, or `None`
+/// when the existing file on disk is already current and must be left untouched.
+pub fn migrate_or_seed_user_theme_css(existing: Option<&str>) -> Option<String> {
+    let Some(raw) = existing else {
+        return Some(default_user_theme_template());
+    };
+
+    let without_bom = raw.trim_start_matches('\u{feff}');
+    let normalized = without_bom.replace("\r\n", "\n");
+    let trimmed_start = normalized.trim_start();
+
+    if trimmed_start.starts_with(USER_THEME_HEADER_PREFIX) {
+        if let Some(div_idx) = normalized.find(USER_THEME_REFERENCE_DIVIDER) {
+            let above = &normalized[..div_idx];
+            let below = &normalized[div_idx + USER_THEME_REFERENCE_DIVIDER.len()..];
+            if let Ok(parsed_below) = parse_stylesheet(below)
+                && parsed_below.rules.is_empty()
+            {
+                let refreshed = format!("{above}{}", build_commented_reference_section());
+                if refreshed != normalized {
+                    return Some(refreshed);
+                }
+            }
+        }
+        return None;
+    }
+
+    if !trimmed_start.starts_with(LEGACY_SEEDED_THEME_PREFIX) {
+        return None;
+    }
+
+    if LEGACY_DEFAULT_THEMES
+        .iter()
+        .any(|legacy| legacy.trim() == normalized.trim())
+    {
+        return Some(default_user_theme_template());
+    }
+
+    let user_sheet = parse_stylesheet(&normalized).ok()?;
+    let mut best: Option<(usize, Vec<StyleRule>)> = None;
+
+    for legacy_css in LEGACY_DEFAULT_THEMES {
+        let Ok(base_sheet) = parse_stylesheet(legacy_css) else {
+            continue;
+        };
+        let (distance, diff_rules) = diff_legacy_stylesheet(&base_sheet, &user_sheet);
+        let replace = match &best {
+            None => true,
+            Some((best_dist, _)) => distance < *best_dist,
+        };
+        if replace {
+            best = Some((distance, diff_rules));
+        }
+    }
+
+    let (_, diff_rules) = best?;
+    if diff_rules.is_empty() {
+        return Some(default_user_theme_template());
+    }
+
+    let formatted_overrides = format_style_rules(&diff_rules);
+    Some(format!(
+        "{USER_THEME_HEADER}\n{formatted_overrides}\n\n{}",
+        build_commented_reference_section()
+    ))
+}
+
+/// Ensures `path` exists as a modern overrides-only `theme.css` (migrating legacy seeded copies
+/// in place when needed). Returns `Ok(true)` if the file was created or updated.
+pub fn ensure_user_theme_file(path: &Path) -> std::io::Result<bool> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(contents) => Some(contents),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    if let Some(updated) = migrate_or_seed_user_theme_css(existing.as_deref()) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, updated)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn build_commented_reference_section() -> String {
+    let mut out = String::from(USER_THEME_REFERENCE_DIVIDER);
+    out.push('\n');
+
+    let mut in_rule = false;
+    let mut current_rule = String::new();
+    for (line_idx, raw_line) in DEFAULT_THEME_CSS.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if line_idx == 0 && trimmed.starts_with(LEGACY_SEEDED_THEME_PREFIX) {
+            continue;
+        }
+        if !in_rule {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("/*") && trimmed.ends_with("*/") {
+                out.push('\n');
+                out.push_str(trimmed);
+                continue;
+            }
+            in_rule = true;
+            current_rule.clear();
+            current_rule.push_str(raw_line.trim_end());
+            current_rule.push('\n');
+            if trimmed.ends_with('}') {
+                out.push_str("\n/*\n");
+                out.push_str(&current_rule);
+                out.push_str("*/\n");
+                in_rule = false;
+            }
+        } else {
+            current_rule.push_str(raw_line.trim_end());
+            current_rule.push('\n');
+            if trimmed.ends_with('}') {
+                out.push_str("\n/*\n");
+                out.push_str(&current_rule);
+                out.push_str("*/\n");
+                in_rule = false;
+            }
+        }
+    }
+
+    if in_rule && !current_rule.trim().is_empty() {
+        out.push_str("\n/*\n");
+        out.push_str(&current_rule);
+        out.push_str("*/\n");
+    }
+
+    out
+}
+
+fn expand_single_selector_slots(sheet: &StyleSheet) -> Vec<(Selector, StyleDeclaration)> {
+    let mut slots: Vec<(Selector, StyleDeclaration)> = Vec::new();
+    for rule in &sheet.rules {
+        for sel in &rule.selectors {
+            if let Some((_, existing)) = slots.iter_mut().find(|(s, _)| s.same_target(sel)) {
+                existing.merge_from(&rule.declarations);
+            } else {
+                slots.push((sel.clone(), rule.declarations.clone()));
+            }
+        }
+    }
+    slots
+}
+
+fn diff_legacy_stylesheet(
+    base_sheet: &StyleSheet,
+    user_sheet: &StyleSheet,
+) -> (usize, Vec<StyleRule>) {
+    let base_slots = expand_single_selector_slots(base_sheet);
+    let user_slots = expand_single_selector_slots(user_sheet);
+
+    let mut distance = 0usize;
+    let mut rules = Vec::new();
+
+    for (base_sel, _) in &base_slots {
+        if !user_slots.iter().any(|(s, _)| s.same_target(base_sel)) {
+            distance += 1;
+        }
+    }
+
+    for (user_sel, user_decl) in &user_slots {
+        if let Some((_, base_decl)) = base_slots.iter().find(|(s, _)| s.same_target(user_sel)) {
+            let (prop_diffs, diff_decl) = diff_declaration(base_decl, user_decl);
+            distance += prop_diffs;
+            if diff_decl != StyleDeclaration::default() {
+                rules.push(StyleRule {
+                    selectors: vec![user_sel.clone()],
+                    declarations: diff_decl,
+                });
+            }
+        } else {
+            let (prop_count, _) = diff_declaration(&StyleDeclaration::default(), user_decl);
+            distance += prop_count.max(1);
+            if *user_decl != StyleDeclaration::default() {
+                rules.push(StyleRule {
+                    selectors: vec![user_sel.clone()],
+                    declarations: user_decl.clone(),
+                });
+            }
+        }
+    }
+
+    (distance, rules)
+}
+
+fn diff_declaration(base: &StyleDeclaration, user: &StyleDeclaration) -> (usize, StyleDeclaration) {
+    let mut count = 0usize;
+    let mut out = StyleDeclaration::default();
+
+    macro_rules! diff_opt {
+        ($field:ident) => {
+            if user.$field != base.$field {
+                count += 1;
+                if user.$field.is_some() {
+                    out.$field = user.$field.clone();
+                }
+            }
+        };
+    }
+
+    diff_opt!(display);
+    diff_opt!(flex_direction);
+    diff_opt!(gap);
+    diff_opt!(width);
+    diff_opt!(height);
+    diff_opt!(min_width);
+    diff_opt!(max_width);
+    diff_opt!(min_height);
+    diff_opt!(max_height);
+    diff_opt!(padding);
+    diff_opt!(margin);
+
+    if user.background != base.background {
+        count += 1;
+        out.background = match (&user.background, &base.background) {
+            (Some(bg), _) => Some(bg.clone()),
+            (None, Some(_)) => Some(Background::Solid(Color::rgba(0, 0, 0, 0))),
+            (None, None) => None,
+        };
+    }
+
+    diff_opt!(color);
+
+    if user.border != base.border {
+        count += 1;
+        out.border = match (user.border, base.border) {
+            (Some(b), _) => Some(b),
+            (None, Some(_)) => Some(BorderSide {
+                width: 0.0,
+                color: Color::rgba(0, 0, 0, 0),
+            }),
+            (None, None) => None,
+        };
+    }
+
+    diff_opt!(border_top);
+    diff_opt!(border_right);
+    diff_opt!(border_bottom);
+    diff_opt!(border_left);
+    diff_opt!(border_color);
+    diff_opt!(border_radius);
+    diff_opt!(order);
+    diff_opt!(opacity);
+    diff_opt!(font_size);
+
+    if user.transitions != base.transitions {
+        count += 1;
+        if !user.transitions.is_empty() {
+            out.transitions = user.transitions.clone();
+        } else if !base.transitions.is_empty() {
+            out.transitions = vec![TransitionSpec {
+                property: "none".to_string(),
+                duration_ms: 0,
+                easing: "linear".to_string(),
+            }];
+        }
+    }
+
+    (count, out)
+}
+
+fn format_style_rules(rules: &[StyleRule]) -> String {
+    let mut blocks = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let selectors = rule
+            .selectors
+            .iter()
+            .map(format_selector)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let lines = format_declaration_lines(&rule.declarations);
+        if selectors.is_empty() || lines.is_empty() {
+            continue;
+        }
+        let mut block = format!("{selectors} {{\n");
+        for line in lines {
+            block.push_str("    ");
+            block.push_str(&line);
+            block.push('\n');
+        }
+        block.push('}');
+        blocks.push(block);
+    }
+    blocks.join("\n\n")
+}
+
+fn format_selector(sel: &Selector) -> String {
+    let mut out = String::new();
+    if let Some(ref id) = sel.id {
+        out.push('#');
+        out.push_str(id);
+    }
+    for cls in &sel.classes {
+        out.push('.');
+        out.push_str(cls);
+    }
+    if sel.hover {
+        out.push_str(":hover");
+    }
+    out
+}
+
+fn format_declaration_lines(d: &StyleDeclaration) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(mode) = d.display {
+        let s = match mode {
+            DisplayMode::Flex => "flex",
+            DisplayMode::Grid => "grid",
+            DisplayMode::None => "none",
+        };
+        lines.push(format!("display: {s};"));
+    }
+    if let Some(dir) = d.flex_direction {
+        let s = match dir {
+            FlexDirection::Row => "row",
+            FlexDirection::Column => "column",
+            FlexDirection::RowReverse => "row-reverse",
+            FlexDirection::ColumnReverse => "column-reverse",
+        };
+        lines.push(format!("flex-direction: {s};"));
+    }
+    if let Some(v) = d.gap {
+        lines.push(format!("gap: {}px;", format_num(v)));
+    }
+    if let Some(v) = d.width {
+        lines.push(format!("width: {};", format_length(v)));
+    }
+    if let Some(v) = d.height {
+        lines.push(format!("height: {};", format_length(v)));
+    }
+    if let Some(v) = d.min_width {
+        lines.push(format!("min-width: {};", format_length(v)));
+    }
+    if let Some(v) = d.max_width {
+        lines.push(format!("max-width: {};", format_length(v)));
+    }
+    if let Some(v) = d.min_height {
+        lines.push(format!("min-height: {};", format_length(v)));
+    }
+    if let Some(v) = d.max_height {
+        lines.push(format!("max-height: {};", format_length(v)));
+    }
+    if let Some(e) = d.padding {
+        lines.push(format!("padding: {};", format_edges(e)));
+    }
+    if let Some(e) = d.margin {
+        lines.push(format!("margin: {};", format_edges(e)));
+    }
+    if let Some(ref bg) = d.background {
+        lines.push(format!("background: {};", format_background(bg)));
+    }
+    if let Some(c) = d.color {
+        lines.push(format!("color: {};", format_color(c)));
+    }
+    if let Some(b) = d.border {
+        lines.push(format!("border: {};", format_border(b)));
+    }
+    if let Some(b) = d.border_top {
+        lines.push(format!("border-top: {};", format_border(b)));
+    }
+    if let Some(b) = d.border_right {
+        lines.push(format!("border-right: {};", format_border(b)));
+    }
+    if let Some(b) = d.border_bottom {
+        lines.push(format!("border-bottom: {};", format_border(b)));
+    }
+    if let Some(b) = d.border_left {
+        lines.push(format!("border-left: {};", format_border(b)));
+    }
+    if let Some(c) = d.border_color {
+        lines.push(format!("border-color: {};", format_color(c)));
+    }
+    if let Some(r) = d.border_radius {
+        lines.push(format!("border-radius: {}px;", format_num(r)));
+    }
+    if let Some(o) = d.order {
+        lines.push(format!("order: {o};"));
+    }
+    if let Some(op) = d.opacity {
+        lines.push(format!("opacity: {};", format_num(op)));
+    }
+    if let Some(fs) = d.font_size {
+        lines.push(format!("font-size: {}px;", format_num(fs)));
+    }
+    if !d.transitions.is_empty() {
+        let joined = d
+            .transitions
+            .iter()
+            .map(|t| {
+                if t.is_none() {
+                    "none".to_string()
+                } else {
+                    format!("{} {}ms {}", t.property, t.duration_ms, t.easing)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("transition: {joined};"));
+    }
+    lines
+}
+
+fn format_num(v: f32) -> String {
+    if (v - v.round()).abs() < 1e-4 {
+        format!("{}", v.round() as i32)
+    } else {
+        format!("{v}")
+    }
+}
+
+fn format_length(len: Length) -> String {
+    match len {
+        Length::Px(v) => format!("{}px", format_num(v)),
+        Length::Percent(p) => format!("{}%", format_num(p)),
+        Length::Auto => "auto".to_string(),
+    }
+}
+
+fn format_edges(e: Edges) -> String {
+    if (e.top - e.right).abs() < 1e-4
+        && (e.top - e.bottom).abs() < 1e-4
+        && (e.top - e.left).abs() < 1e-4
+    {
+        format!("{}px", format_num(e.top))
+    } else if (e.top - e.bottom).abs() < 1e-4 && (e.right - e.left).abs() < 1e-4 {
+        format!("{}px {}px", format_num(e.top), format_num(e.right))
+    } else {
+        format!(
+            "{}px {}px {}px {}px",
+            format_num(e.top),
+            format_num(e.right),
+            format_num(e.bottom),
+            format_num(e.left)
+        )
+    }
+}
+
+fn format_color(c: Color) -> String {
+    if c.a == 0 && c.r == 0 && c.g == 0 && c.b == 0 {
+        "transparent".to_string()
+    } else if c.a == 255 {
+        format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
+    } else {
+        format!("#{:02x}{:02x}{:02x}{:02x}", c.r, c.g, c.b, c.a)
+    }
+}
+
+fn format_background(bg: &Background) -> String {
+    match bg {
+        Background::Solid(c) => format_color(*c),
+        Background::LinearGradient(g) => {
+            let stops = g
+                .stops
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{} {}%",
+                        format_color(s.color),
+                        format_num(s.position * 100.0)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("linear-gradient({}deg, {stops})", format_num(g.angle_deg))
+        }
+    }
+}
+
+fn format_border(b: BorderSide) -> String {
+    if b.width == 0.0 && b.color == Color::rgba(0, 0, 0, 0) {
+        "none".to_string()
+    } else {
+        format!("{}px solid {}", format_num(b.width), format_color(b.color))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -990,5 +1999,204 @@ mod tests {
                 .expect("none spec returned so caller knows transition is disabled")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn default_user_theme_template_has_no_active_rules_and_layers_on_default_theme() {
+        let tmpl = default_user_theme_template();
+        let parsed_raw = parse_stylesheet(&tmpl).expect("template must parse cleanly as CSS");
+        assert!(
+            parsed_raw.rules.is_empty(),
+            "fresh user theme template must have 0 active rules, got {:?}",
+            parsed_raw.rules
+        );
+
+        let effective = parse_theme_with_defaults(&tmpl).expect("layered default theme");
+        assert_eq!(effective, StyleSheet::default_theme());
+    }
+
+    #[test]
+    fn theme_cascade_merges_overrides_without_clobbering_active_state_or_border_none() {
+        let sheet = parse_theme_with_defaults(
+            r#"
+            .tab {
+                background: #101520;
+                border: none;
+            }
+            "#,
+        )
+        .expect("parse overrides");
+
+        let inactive_tab = sheet.resolve(None, &["tab"]);
+        assert_eq!(
+            inactive_tab.background,
+            Some(Background::Solid(Color::rgb(0x10, 0x15, 0x20)))
+        );
+        assert_eq!(
+            inactive_tab.padding,
+            Some(Edges {
+                top: 4.0,
+                right: 6.0,
+                bottom: 4.0,
+                left: 9.0,
+            }),
+            "unspecified .tab properties must come from current default theme"
+        );
+        assert_eq!(inactive_tab.border.map(|b| b.width), Some(0.0));
+
+        // Active tabs must still get the built-in `.active` highlight rather than being
+        // overwritten by user `.tab` background of equal `(0, 1, 0)` specificity.
+        let active_tab = sheet.resolve(None, &["tab", "active"]);
+        let default_active = StyleSheet::default_theme().resolve(None, &["tab", "active"]);
+        assert_eq!(active_tab.background, default_active.background);
+        assert_eq!(active_tab.color, default_active.color);
+        assert_eq!(active_tab.border, default_active.border);
+    }
+
+    #[test]
+    fn migrates_untouched_and_edited_legacy_seeded_themes_without_staying_stuck_on_old_defaults() {
+        let legacy_v3_crlf = "\
+/* Vetra default theme — edit live with hot-reload */\r\n\
+\r\n\
+#root {\r\n\
+    display: flex;\r\n\
+    flex-direction: column;\r\n\
+    background: #14161c;\r\n\
+    color: #e6e9f2;\r\n\
+}\r\n\
+\r\n\
+#chrome {\r\n\
+    display: flex;\r\n\
+    flex-direction: column;\r\n\
+    background: linear-gradient(180deg, #1b1e28 0%, #161922 100%);\r\n\
+    border-bottom: 1px solid #2b3040;\r\n\
+}\r\n\
+\r\n\
+#tab-bar {\r\n\
+    display: flex;\r\n\
+    flex-direction: row;\r\n\
+    gap: 6px;\r\n\
+    padding: 6px 8px 4px 8px;\r\n\
+    order: 1;\r\n\
+}\r\n\
+\r\n\
+#url-bar {\r\n\
+    display: flex;\r\n\
+    flex-direction: row;\r\n\
+    gap: 8px;\r\n\
+    padding: 4px 8px 6px 8px;\r\n\
+    order: 2;\r\n\
+}\r\n\
+\r\n\
+.tab {\r\n\
+    display: flex;\r\n\
+    flex-direction: row;\r\n\
+    padding: 6px 12px;\r\n\
+    border-radius: 8px;\r\n\
+    background: #202430;\r\n\
+    color: #b4bccd;\r\n\
+    border: 1px solid #2c3142;\r\n\
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;\r\n\
+}\r\n\
+\r\n\
+.tab:hover {\r\n\
+    background: #2a3040;\r\n\
+    color: #eef2ff;\r\n\
+}\r\n\
+\r\n\
+.tab.discarded {\r\n\
+    background: #191c24;\r\n\
+    color: #6b7285;\r\n\
+    border: 1px solid #232734;\r\n\
+}\r\n\
+\r\n\
+.nav-btn {\r\n\
+    padding: 5px 10px;\r\n\
+    border-radius: 6px;\r\n\
+    background: #202430;\r\n\
+    color: #cbd2e1;\r\n\
+    border: 1px solid #2d3345;\r\n\
+    transition: background 120ms ease;\r\n\
+}\r\n\
+\r\n\
+.nav-btn:hover {\r\n\
+    background: #2e3548;\r\n\
+    color: #ffffff;\r\n\
+}\r\n\
+\r\n\
+/* Shared active state for tabs, nav buttons, and toggleable chrome controls */\r\n\
+.active {\r\n\
+    background: linear-gradient(135deg, #334066 0%, #273252 100%);\r\n\
+    color: #ffffff;\r\n\
+    border: 1px solid #4e64a3;\r\n\
+}\r\n\
+\r\n\
+#address-input {\r\n\
+    padding: 5px 12px;\r\n\
+    border-radius: 7px;\r\n\
+    background: #11131a;\r\n\
+    color: #f0f3fa;\r\n\
+    border: 1px solid #30374c;\r\n\
+}\r\n\
+\r\n\
+#address-input:hover {\r\n\
+    border: 1px solid #4c5a82;\r\n\
+}\r\n";
+
+        // 1. Untouched old seeded theme migrates cleanly to the empty overrides template.
+        let migrated_clean = migrate_or_seed_user_theme_css(Some(legacy_v3_crlf))
+            .expect("legacy untouched copy must migrate");
+        assert_eq!(migrated_clean, default_user_theme_template());
+        assert_eq!(
+            migrate_or_seed_user_theme_css(Some(&migrated_clean)),
+            None,
+            "already-migrated template must be idempotent"
+        );
+
+        // 2. Edited old seeded theme keeps ONLY the user's real customizations while dropping
+        // stale untouched defaults like `padding: 6px 12px; border-radius: 8px;`.
+        let edited_legacy = format!(
+            "{}\n#nav-back {{\n    border-radius: 12px;\n}}\n",
+            legacy_v3_crlf
+                .replace("background: #14161c;", "background: #0b0d12;")
+                .replace("color: #b4bccd;", "color: #ffe082;")
+        );
+        let migrated_edited = migrate_or_seed_user_theme_css(Some(&edited_legacy))
+            .expect("edited legacy copy must migrate to overrides");
+        assert_eq!(
+            migrate_or_seed_user_theme_css(Some(&migrated_edited)),
+            None,
+            "migrated user overrides file must never be rewritten again"
+        );
+
+        let effective =
+            parse_theme_with_defaults(&migrated_edited).expect("parse migrated user overrides");
+        assert_eq!(
+            effective.resolve(Some("root"), &[]).background,
+            Some(Background::Solid(Color::rgb(0x0b, 0x0d, 0x12)))
+        );
+        let tab = effective.resolve(None, &["tab"]);
+        assert_eq!(tab.color, Some(Color::rgb(0xff, 0xe0, 0x82)));
+        assert_eq!(
+            tab.padding,
+            Some(Edges {
+                top: 4.0,
+                right: 6.0,
+                bottom: 4.0,
+                left: 9.0,
+            }),
+            "untouched legacy 6px 12px tab padding must upgrade to current 4px 6px 4px 9px default"
+        );
+        assert_eq!(tab.border_radius, Some(6.0));
+        assert_eq!(
+            effective
+                .resolve(Some("nav-back"), &["nav-btn"])
+                .border_radius,
+            Some(12.0)
+        );
+
+        // 3. Hand-written overrides file without legacy header is left untouched on disk.
+        let manual_overrides = ".tab { padding: 6px 12px; }\n";
+        assert_eq!(migrate_or_seed_user_theme_css(Some(manual_overrides)), None);
     }
 }

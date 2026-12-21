@@ -8,11 +8,10 @@ use tracing::info;
 use tracing::warn;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use vetra_core::AppSettings;
+use vetra_core::{AppSettings, ensure_user_theme_file};
 use vetra_engine::{StubEngine, WebEngine};
 use vetra_ui::{AppConfig, run_app};
 
-const DEFAULT_THEME_CSS: &str = include_str!("../../../assets/default_theme.css");
 const DEFAULT_INIT_JS: &str = include_str!("../../../assets/default_init.js");
 
 fn ensure_profile_files(profile_dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
@@ -22,9 +21,7 @@ fn ensure_profile_files(profile_dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathB
     let settings_path = profile_dir.join("settings.cfg");
     let session_path = profile_dir.join("session.cfg");
 
-    if !theme_path.exists() {
-        let _ = std::fs::write(&theme_path, DEFAULT_THEME_CSS);
-    }
+    let _ = ensure_user_theme_file(&theme_path);
     if !script_path.exists() {
         let _ = std::fs::write(&script_path, DEFAULT_INIT_JS);
     }

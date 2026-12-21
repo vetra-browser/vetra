@@ -17,9 +17,14 @@ pub use script::{
     normalize_shortcut,
 };
 pub use session::{SavedSession, SavedTab, SavedWindowPlacement};
-pub use settings::AppSettings;
+pub use settings::{
+    AppSettings, DEFAULT_TAB_MAX_WIDTH_PX, DEFAULT_TAB_MIN_WIDTH_PX, TAB_MAX_WIDTH_LOWER_PX,
+    TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabMinWidth,
+};
 pub use style::{
-    Color, ColorStop, DisplayMode, Edges, FlexDirection, Length, LinearGradient, Selector,
-    StyleDeclaration, StyleError, StyleSheet, TransitionSpec, parse_stylesheet,
+    Color, ColorStop, DEFAULT_THEME_CSS, DisplayMode, Edges, FlexDirection, Length, LinearGradient,
+    Selector, StyleDeclaration, StyleError, StyleSheet, TransitionSpec,
+    default_user_theme_template, ensure_user_theme_file, migrate_or_seed_user_theme_css,
+    parse_stylesheet, parse_theme_with_defaults,
 };
 pub use text_input::TextInputState;
