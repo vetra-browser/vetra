@@ -374,6 +374,8 @@ pub struct VectorIcon {
     size_px: f32,
     color: Option<Hsla>,
     rotation_rad: f32,
+    scale: f32,
+    opacity: f32,
 }
 
 impl VectorIcon {
@@ -383,6 +385,8 @@ impl VectorIcon {
             size_px: 16.0,
             color: None,
             rotation_rad: 0.0,
+            scale: 1.0,
+            opacity: 1.0,
         }
     }
 
@@ -404,6 +408,16 @@ impl VectorIcon {
         self.rotation_rad = angle_rad;
         self
     }
+
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
 }
 
 impl RenderOnce for VectorIcon {
@@ -411,6 +425,8 @@ impl RenderOnce for VectorIcon {
         let glyph = self.glyph;
         let explicit_color = self.color;
         let rotation_rad = self.rotation_rad;
+        let scale = self.scale;
+        let opacity = self.opacity.clamp(0.0, 1.0);
 
         div()
             .w(px(self.size_px))
@@ -420,11 +436,17 @@ impl RenderOnce for VectorIcon {
                 canvas(
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
-                        let color = explicit_color.unwrap_or_else(|| window.text_style().color);
-                        let transformation = icon_rotation_matrix(
+                        if opacity <= f32::EPSILON || scale <= f32::EPSILON {
+                            return;
+                        }
+                        let mut color =
+                            explicit_color.unwrap_or_else(|| window.text_style().color);
+                        color.a *= opacity;
+                        let transformation = icon_transform_matrix(
                             bounds.center(),
                             window.scale_factor(),
                             rotation_rad,
+                            scale,
                         );
                         let _ = window.paint_svg(
                             bounds,
@@ -517,25 +539,37 @@ impl RenderOnce for AppIcon {
     }
 }
 
+/// Builds a physical-pixel 2D rotation + uniform scale matrix around `center` for `Window::paint_svg`.
+pub fn icon_transform_matrix(
+    center: Point<Pixels>,
+    scale_factor: f32,
+    angle_rad: f32,
+    scale: f32,
+) -> TransformationMatrix {
+    if angle_rad.abs() <= f32::EPSILON && (scale - 1.0).abs() <= f32::EPSILON {
+        return TransformationMatrix::unit();
+    }
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    let rs = scale * cos_a;
+    let ss = scale * sin_a;
+    let cx_phys = f32::from(center.x) * scale_factor;
+    let cy_phys = f32::from(center.y) * scale_factor;
+    TransformationMatrix {
+        rotation_scale: [[rs, -ss], [ss, rs]],
+        translation: [
+            cx_phys * (1.0 - rs) + cy_phys * ss,
+            cy_phys * (1.0 - rs) - cx_phys * ss,
+        ],
+    }
+}
+
 /// Builds a physical-pixel 2D rotation matrix around `center` for `Window::paint_svg`.
 pub fn icon_rotation_matrix(
     center: Point<Pixels>,
     scale_factor: f32,
     angle_rad: f32,
 ) -> TransformationMatrix {
-    if angle_rad.abs() <= f32::EPSILON {
-        return TransformationMatrix::unit();
-    }
-    let (sin_a, cos_a) = angle_rad.sin_cos();
-    let cx_phys = f32::from(center.x) * scale_factor;
-    let cy_phys = f32::from(center.y) * scale_factor;
-    TransformationMatrix {
-        rotation_scale: [[cos_a, -sin_a], [sin_a, cos_a]],
-        translation: [
-            cx_phys * (1.0 - cos_a) + cy_phys * sin_a,
-            cy_phys * (1.0 - cos_a) - cx_phys * sin_a,
-        ],
-    }
+    icon_transform_matrix(center, scale_factor, angle_rad, 1.0)
 }
 
 /// Computes the vertical offset (`delta_y`) needed so GPUI's `ShapedLine::paint` aligns a

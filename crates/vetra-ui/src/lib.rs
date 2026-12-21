@@ -45,11 +45,11 @@ use crate::fullscreen_anim::{
     query_window_visual_geometry,
 };
 use crate::motion::{
-    ClosingTabGhost, FULLSCREEN_TOAST_TOP_OFFSET_PX, ICON_SPIN_DURATION, InteractiveMotion,
-    TAB_UNLOADED_FAVICON_OPACITY, TabBarSlideState, TabFaviconOpacityState, TabScrollButtonsState,
-    apply_press_tint, caret_blink_alpha, fullscreen_chrome_reveal_phase,
+    ClosingTabGhost, FULLSCREEN_TOAST_TOP_OFFSET_PX, ICON_SPIN_DURATION, ICON_SWAP_DURATION,
+    InteractiveMotion, TAB_UNLOADED_FAVICON_OPACITY, TabBarSlideState, TabFaviconOpacityState,
+    TabScrollButtonsState, apply_press_tint, caret_blink_alpha, fullscreen_chrome_reveal_phase,
     is_fullscreen_toast_keep_zone, is_fullscreen_top_center_trigger, lerp_hsla, lerp_optional_hsla,
-    m3_emphasized_decelerate, m3_standard,
+    m3_emphasized_decelerate, m3_standard, sample_icon_swap,
 };
 use crate::pages::{
     APP_AUTHOR_LABEL, APP_AUTHOR_URL, AboutPageActions, AboutPageData, CreditsPageActions,
@@ -161,6 +161,17 @@ fn resolve_tab_leading_visual(
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadIconAnim {
+    None,
+    Spin(u64),
+    Swap { nonce: u64, to_stop: bool },
+}
+
+fn active_tab_shows_stop_button(tab: Option<&vetra_core::Tab>) -> bool {
+    tab.is_some_and(|t| !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded && t.is_loading)
 }
 
 fn tab_css_classes(tab: &vetra_core::Tab, is_active: bool) -> Vec<&'static str> {
@@ -2403,6 +2414,9 @@ struct VetraWindow {
     opening_tabs: HashMap<TabId, Option<Instant>>,
     closing_tabs: Vec<ClosingTabVisual>,
     reload_spin_nonce: u64,
+    reload_btn_was_stop: Cell<bool>,
+    reload_btn_swap_nonce: Cell<u64>,
+    reload_last_anim: Cell<ReloadIconAnim>,
     window_hwnd: Arc<AtomicUsize>,
     window_scale_bits: Arc<AtomicU32>,
     settings: AppSettings,
@@ -2724,6 +2738,9 @@ impl VetraWindow {
             opening_tabs: HashMap::new(),
             closing_tabs: Vec::new(),
             reload_spin_nonce: 0,
+            reload_btn_was_stop: Cell::new(false),
+            reload_btn_swap_nonce: Cell::new(0),
+            reload_last_anim: Cell::new(ReloadIconAnim::None),
             window_hwnd,
             window_scale_bits,
             settings,
@@ -3748,6 +3765,8 @@ impl VetraWindow {
         let is_active = self.state.active_tab == Some(tab_id);
         if is_active && self.settings.animations {
             self.reload_spin_nonce = self.reload_spin_nonce.wrapping_add(1);
+            self.reload_last_anim
+                .set(ReloadIconAnim::Spin(self.reload_spin_nonce));
         }
         if is_unloaded {
             let evicted = self.state.load_tab_in_place(tab_id).unwrap_or_default();
@@ -3763,6 +3782,21 @@ impl VetraWindow {
         } else {
             let _ = self.engine.reload(tab_id);
         }
+        cx.notify();
+    }
+
+    fn stop_tab_loading(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let Some(tab) = self.state.tab_mut(tab_id) else {
+            return;
+        };
+        if tab.is_internal() || tab.lifecycle == TabLifecycle::Unloaded {
+            return;
+        }
+        if tab.is_loading {
+            tab.is_loading = false;
+            debug!(?tab_id, "Stopped tab loading");
+        }
+        let _ = self.engine.stop_load(tab_id);
         cx.notify();
     }
 
@@ -6376,16 +6410,124 @@ impl VetraWindow {
                 }
             })),
         );
-        let reload_btn = make_icon_btn(
-            "nav-reload",
-            IconGlyph::RotateCw,
-            self.reload_spin_nonce,
-            Box::new(cx.listener(|this, _, _, cx| {
-                if let Some(active_id) = this.state.active_tab {
-                    this.reload_or_load_tab(active_id, cx);
+        let is_stop = active_tab_shows_stop_button(self.state.active_tab());
+        if self.reload_btn_was_stop.replace(is_stop) != is_stop {
+            let next_nonce = self.reload_btn_swap_nonce.get().wrapping_add(1);
+            self.reload_btn_swap_nonce.set(next_nonce);
+            self.reload_last_anim.set(if self.settings.animations {
+                ReloadIconAnim::Swap {
+                    nonce: next_nonce,
+                    to_stop: is_stop,
                 }
-            })),
-        );
+            } else {
+                ReloadIconAnim::None
+            });
+        }
+        let reload_anim = if self.settings.animations {
+            self.reload_last_anim.get()
+        } else {
+            ReloadIconAnim::None
+        };
+        let reload_glyph = if is_stop {
+            IconGlyph::Close
+        } else {
+            IconGlyph::RotateCw
+        };
+        let reload_btn = {
+            let st = nav_btn_style.clone();
+            let on_click = Box::new(cx.listener(move |this, _, _, cx| {
+                if let Some(active_id) = this.state.active_tab {
+                    if active_tab_shows_stop_button(this.state.active_tab()) {
+                        this.stop_tab_loading(active_id, cx);
+                    } else {
+                        this.reload_or_load_tab(active_id, cx);
+                    }
+                }
+            }));
+            InteractiveMotion::new("nav-reload", move |frame| {
+                let icon_slot = match reload_anim {
+                    ReloadIconAnim::Spin(nonce) if !is_stop => div()
+                        .w(px(14.0))
+                        .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            VectorIcon::new(reload_glyph).size(14.0).with_animation(
+                                ("nav-reload", nonce),
+                                Animation::new(ICON_SPIN_DURATION)
+                                    .with_easing(m3_emphasized_decelerate),
+                                |icon, t| icon.rotate(t * std::f32::consts::TAU),
+                            ),
+                        ),
+                    ReloadIconAnim::Swap { nonce, to_stop } => {
+                        let (out_glyph, in_glyph) = if to_stop {
+                            (IconGlyph::RotateCw, IconGlyph::Close)
+                        } else {
+                            (IconGlyph::Close, IconGlyph::RotateCw)
+                        };
+                        div()
+                            .w(px(14.0))
+                            .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
+                            .flex_shrink_0()
+                            .relative()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(VectorIcon::new(out_glyph).size(14.0).with_animation(
+                                        ("nav-reload-out", nonce),
+                                        Animation::new(ICON_SWAP_DURATION),
+                                        move |icon, t| {
+                                            let s = sample_icon_swap(t, to_stop);
+                                            icon.opacity(s.out_opacity)
+                                                .scale(s.out_scale)
+                                                .rotate(s.out_rotation_rad)
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(VectorIcon::new(in_glyph).size(14.0).with_animation(
+                                        ("nav-reload-in", nonce),
+                                        Animation::new(ICON_SWAP_DURATION),
+                                        move |icon, t| {
+                                            let s = sample_icon_swap(t, to_stop);
+                                            icon.opacity(s.in_opacity)
+                                                .scale(s.in_scale)
+                                                .rotate(s.in_rotation_rad)
+                                        },
+                                    )),
+                            )
+                    }
+                    _ => nav_icon_slot(reload_glyph),
+                };
+
+                apply_animated_interactive_style(
+                    div()
+                        .id("nav-reload")
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center(),
+                    &st,
+                    None,
+                    frame,
+                )
+                .on_click(on_click)
+                .child(icon_slot)
+            })
+            .hover_spring(btn_hover_spring)
+        };
         let strings = self.settings.language.strings();
 
         let menu_open = self.is_menu_popup_open(cx);
@@ -10677,6 +10819,62 @@ mod tests {
         assert_eq!(state.tab_mut(t2).unwrap().lifecycle, TabLifecycle::Active);
         assert_eq!(*engine.loaded.borrow(), vec![t1, t2]);
         assert_eq!(engine.active.get(), Some(t2));
+    }
+
+    #[test]
+    fn active_tab_shows_stop_button_only_for_loading_live_web_tabs() {
+        use super::active_tab_shows_stop_button;
+
+        assert!(!active_tab_shows_stop_button(None));
+
+        let mut state = BrowserState::default();
+        let web_id = state.open_tab("https://example.com", true);
+        let settings_id = state.open_tab("vetra://settings", false);
+
+        assert!(!active_tab_shows_stop_button(
+            state.tabs.iter().find(|t| t.id == web_id)
+        ));
+
+        state.tab_mut(web_id).unwrap().is_loading = true;
+        assert!(active_tab_shows_stop_button(
+            state.tabs.iter().find(|t| t.id == web_id)
+        ));
+
+        state.tab_mut(web_id).unwrap().lifecycle = TabLifecycle::Unloaded;
+        assert!(!active_tab_shows_stop_button(
+            state.tabs.iter().find(|t| t.id == web_id)
+        ));
+
+        state.tab_mut(settings_id).unwrap().is_loading = true;
+        assert!(!active_tab_shows_stop_button(
+            state.tabs.iter().find(|t| t.id == settings_id)
+        ));
+    }
+
+    #[test]
+    fn icon_swap_cross_morphs_cleanly_in_both_directions() {
+        use crate::motion::sample_icon_swap;
+
+        let start = sample_icon_swap(0.0, true);
+        assert!((start.out_opacity - 1.0).abs() < 1e-5);
+        assert!((start.out_scale - 1.0).abs() < 1e-5);
+        assert!(start.out_rotation_rad.abs() < 1e-5);
+        assert!(start.in_opacity.abs() < 1e-5);
+        assert!((start.in_scale - 0.55).abs() < 1e-5);
+        assert!(start.in_rotation_rad < -1.5);
+
+        let mid_cw = sample_icon_swap(0.35, true);
+        let mid_ccw = sample_icon_swap(0.35, false);
+        assert!(mid_cw.out_rotation_rad > 0.0);
+        assert!(mid_ccw.out_rotation_rad < 0.0);
+        assert!(mid_cw.in_rotation_rad < 0.0);
+        assert!(mid_ccw.in_rotation_rad > 0.0);
+
+        let end = sample_icon_swap(1.0, true);
+        assert!(end.out_opacity.abs() < 1e-5);
+        assert!((end.in_opacity - 1.0).abs() < 1e-5);
+        assert!((end.in_scale - 1.0).abs() < 1e-5);
+        assert!(end.in_rotation_rad.abs() < 1e-5);
     }
 
     #[test]

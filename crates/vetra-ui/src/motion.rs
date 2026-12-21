@@ -138,6 +138,41 @@ pub const TAB_CLOSE_DURATION: Duration = Duration::from_millis(145);
 /// Duration of oneshot icon feedback spins (`Reload`).
 pub const ICON_SPIN_DURATION: Duration = Duration::from_millis(280);
 
+/// Duration of cross-morphing icon swaps (`Reload` <-> `Stop`).
+pub const ICON_SWAP_DURATION: Duration = Duration::from_millis(190);
+
+/// Sampled transform/opacity channels for a cross-morphing icon swap (`0.0..=1.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IconSwapSample {
+    pub out_opacity: f32,
+    pub out_scale: f32,
+    pub out_rotation_rad: f32,
+    pub in_opacity: f32,
+    pub in_scale: f32,
+    pub in_rotation_rad: f32,
+}
+
+/// Evaluates overlapping outgoing/incoming channels for a directional icon morph.
+pub fn sample_icon_swap(t: f32, clockwise: bool) -> IconSwapSample {
+    let t = t.clamp(0.0, 1.0);
+    let dir = if clockwise { 1.0 } else { -1.0 };
+
+    let out_phase = (t / 0.55).clamp(0.0, 1.0);
+    let out_e = m3_emphasized_accelerate(out_phase);
+
+    let in_phase = ((t - 0.15) / 0.85).clamp(0.0, 1.0);
+    let in_e = m3_emphasized_decelerate(in_phase);
+
+    IconSwapSample {
+        out_opacity: 1.0 - out_e,
+        out_scale: 1.0 - 0.45 * out_e,
+        out_rotation_rad: dir * std::f32::consts::FRAC_PI_2 * out_e,
+        in_opacity: in_e,
+        in_scale: 0.55 + 0.45 * in_e,
+        in_rotation_rad: -dir * std::f32::consts::FRAC_PI_2 * (1.0 - in_e),
+    }
+}
+
 /// Duration the address-bar text caret remains solid (`alpha = 1.0`) after input activity.
 pub const CARET_SOLID_HOLD: Duration = Duration::from_millis(420);
 
