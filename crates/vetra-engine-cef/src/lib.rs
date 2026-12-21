@@ -290,6 +290,18 @@ fn plan_window_visibility_sync(
     }
 }
 
+fn should_defer_unload_close(
+    shutting_down: bool,
+    tab_id: TabId,
+    tab_self_visible: bool,
+    active_tab: Option<TabId>,
+    active_tab_has_browser: bool,
+) -> bool {
+    !shutting_down
+        && tab_self_visible
+        && matches!(active_tab, Some(act) if act != tab_id && active_tab_has_browser)
+}
+
 struct SharedState {
     shutting_down: bool,
     browsers: HashMap<TabId, Browser>,
@@ -303,6 +315,7 @@ struct SharedState {
     viewport: ViewportRect,
     last_synced_viewport: ViewportRect,
     pending_hide_until: HashMap<TabId, std::time::Instant>,
+    pending_closes: HashSet<TabId>,
     events: Vec<EngineEvent>,
     pending_ops: Vec<EngineOp>,
     #[cfg(target_os = "windows")]
@@ -368,6 +381,7 @@ wrap_life_span_handler! {
             state.tab_loads.remove(&self.tab_id);
             state.fullscreen_tabs.remove(&self.tab_id);
             state.pending_hide_until.remove(&self.tab_id);
+            state.pending_closes.remove(&self.tab_id);
         }
     }
 }
@@ -732,6 +746,7 @@ wrap_load_handler! {
 
 fn is_live_or_pending_tab(state: &SharedState, tab_id: TabId) -> bool {
     !state.shutting_down
+        && !state.pending_closes.contains(&tab_id)
         && (state.browsers.contains_key(&tab_id) || state.pending_creates.contains(&tab_id))
 }
 
@@ -1012,6 +1027,7 @@ impl CefEngine {
                 viewport: ViewportRect::default(),
                 last_synced_viewport: ViewportRect::default(),
                 pending_hide_until: HashMap::new(),
+                pending_closes: HashSet::new(),
                 events: Vec::new(),
                 pending_ops: Vec::new(),
                 #[cfg(target_os = "windows")]
@@ -1112,12 +1128,27 @@ impl CefEngine {
         }
 
         // 3. Hide tabs whose grace window expired (or all tabs immediately when switching to an
-        //    internal `vetra://` page or opening a brand-new tab).
+        //    internal `vetra://` page or opening a brand-new tab). If a hidden tab was deferred by
+        //    `unload_tab_now`, finalize its CEF browser teardown now that it is no longer visible.
         for hide_id in &plan.hide_now {
             if let Some(browser) = by_id.get(hide_id) {
                 #[cfg(target_os = "windows")]
                 evacuate_focus_from_inactive_browser(parent_hwnd, browser);
                 hide_browser_window(browser);
+            }
+            let closing_browser = {
+                let mut state = self.shared.lock().expect("cef state lock");
+                if state.pending_closes.remove(hide_id) {
+                    state.browsers.remove(hide_id)
+                } else {
+                    None
+                }
+            };
+            if let Some(browser) = closing_browser
+                && let Some(host) = browser.host()
+            {
+                debug!(tab_id = ?hide_id, "Unloading tab after close handoff grace: closing CEF browser host");
+                host.close_browser(1);
             }
         }
 
@@ -1208,24 +1239,58 @@ impl CefEngine {
         }
     }
 
-    fn unload_tab_now(&self, tab_id: TabId) {
-        let browser = {
+    fn unload_tab_now(&self, tab_id: TabId) -> bool {
+        let candidate = {
             let mut state = self.shared.lock().expect("cef state lock");
             state.pending_creates.remove(&tab_id);
             state.pending_navigations.remove(&tab_id);
             state.favicon_generations.remove(&tab_id);
             state.tab_loads.remove(&tab_id);
             state.fullscreen_tabs.remove(&tab_id);
-            state.pending_hide_until.remove(&tab_id);
-            state.browsers.remove(&tab_id)
+            state.browsers.get(&tab_id).cloned()
         };
-        if let Some(browser) = browser {
-            hide_browser_window(&browser);
-            if let Some(host) = browser.host() {
-                debug!(?tab_id, "Unloading tab: closing CEF browser host");
-                host.close_browser(1);
+        let Some(browser) = candidate else {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.pending_hide_until.remove(&tab_id);
+            state.pending_closes.remove(&tab_id);
+            return false;
+        };
+
+        let self_visible = is_browser_window_self_visible(&browser);
+        let deferred = {
+            let mut state = self.shared.lock().expect("cef state lock");
+            let active_has_browser = state
+                .active_tab
+                .is_some_and(|act| state.browsers.contains_key(&act));
+            if should_defer_unload_close(
+                state.shutting_down,
+                tab_id,
+                self_visible,
+                state.active_tab,
+                active_has_browser,
+            ) {
+                state.pending_closes.insert(tab_id);
+                true
+            } else {
+                state.pending_hide_until.remove(&tab_id);
+                state.pending_closes.remove(&tab_id);
+                state.browsers.remove(&tab_id);
+                false
             }
+        };
+        if deferred {
+            debug!(
+                ?tab_id,
+                "Deferring CEF browser close until incoming live tab completes overlap handoff"
+            );
+            return true;
         }
+        hide_browser_window(&browser);
+        if let Some(host) = browser.host() {
+            debug!(?tab_id, "Unloading tab: closing CEF browser host");
+            host.close_browser(1);
+        }
+        false
     }
 
     fn flush_pending_ops(&self) {
@@ -1335,7 +1400,9 @@ impl CefEngine {
                     }
                 }
                 EngineOp::UnloadTab { tab_id } => {
-                    self.unload_tab_now(tab_id);
+                    if self.unload_tab_now(tab_id) {
+                        needs_sync = true;
+                    }
                 }
             }
         }
@@ -1605,6 +1672,7 @@ impl WebEngine for CefEngine {
             state.tab_loads.clear();
             state.fullscreen_tabs.clear();
             state.pending_hide_until.clear();
+            state.pending_closes.clear();
             state.browsers.values().cloned().collect()
         };
         for browser in browsers {
@@ -1989,6 +2057,7 @@ mod tests {
             viewport: ViewportRect::default(),
             last_synced_viewport: ViewportRect::default(),
             pending_hide_until: HashMap::new(),
+            pending_closes: HashSet::new(),
             events: Vec::new(),
             pending_ops: Vec::new(),
             #[cfg(target_os = "windows")]
@@ -2580,5 +2649,55 @@ mod tests {
                 next_wakeup_after: None,
             }
         );
+    }
+
+    #[test]
+    fn defers_unload_close_only_when_replacing_visible_tab_with_live_browser() {
+        let closing = TabId(1);
+        let other_live = TabId(2);
+
+        // Visible closing tab replaced by another live browser: defer close so the closing HWND
+        // backs the viewport during the 120ms overlap handoff.
+        assert!(should_defer_unload_close(
+            false,
+            closing,
+            true,
+            Some(other_live),
+            true,
+        ));
+
+        // Shutting down, hidden tab, closing to internal (`None`), closing to self, or switching
+        // to an unloaded/brand-new tab without a browser: close immediately.
+        assert!(!should_defer_unload_close(
+            true,
+            closing,
+            true,
+            Some(other_live),
+            true,
+        ));
+        assert!(!should_defer_unload_close(
+            false,
+            closing,
+            false,
+            Some(other_live),
+            true,
+        ));
+        assert!(!should_defer_unload_close(
+            false, closing, true, None, false
+        ));
+        assert!(!should_defer_unload_close(
+            false,
+            closing,
+            true,
+            Some(closing),
+            true,
+        ));
+        assert!(!should_defer_unload_close(
+            false,
+            closing,
+            true,
+            Some(other_live),
+            false,
+        ));
     }
 }

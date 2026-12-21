@@ -3696,6 +3696,9 @@ fn switches_live_cef_tabs_with_overlapped_z_order_and_unclipped_host() {
     let mut tab0_top_during_handoff = false;
     let mut any_clips_siblings = false;
     let mut settled_tab0_only = false;
+    let mut saw_overlapped_close_to_tab1 = false;
+    let mut tab1_top_during_close = false;
+    let mut settled_after_close = false;
 
     if !gpui_hwnd.is_null() && tab0_hwnd != 0 {
         // Give CEF at least a couple of ticks so any host style hook would have run.
@@ -3703,10 +3706,14 @@ fn switches_live_cef_tabs_with_overlapped_z_order_and_unclipped_host() {
         let host_style = unsafe { GetWindowLongPtrW(gpui_hwnd, GWL_STYLE) };
         host_clips_children = (host_style & (WS_CLIPCHILDREN as isize)) != 0;
 
-        // Open a second live web tab (`chrome://version` loads locally with zero network dependency).
+        // Open a second live web tab (`chrome://version` loads locally with zero network dependency)
+        // and remove the default unloaded middle tab so closing either live tab switches directly
+        // to the other live tab.
         std::fs::write(
             profile_dir.join("init.js"),
             r#"
+vetra.tabs.activate(1);
+vetra.tabs.closeActive();
 vetra.tabs.open("chrome://version");
 vetra.log("smoke-switch-opened-tab1");
 "#,
@@ -3766,6 +3773,40 @@ vetra.log("smoke-switch-activated-tab0");
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+
+        // Now close active Tab 0 while Tab 1 is alive and hidden; Tab 0 must stay visible
+        // underneath Tab 1 during the grace window so closing an active tab never flashes
+        // the bare theme backdrop before Tab 1 commits its DirectComposition frame.
+        std::thread::sleep(Duration::from_millis(150));
+        std::fs::write(
+            profile_dir.join("init.js"),
+            r#"
+vetra.tabs.closeActive();
+vetra.log("smoke-switch-closed-tab0");
+"#,
+        )
+        .expect("write closeActive init.js");
+
+        let close_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < close_deadline {
+            let children = snapshot_direct_cef_children(gpui_hwnd);
+            any_clips_siblings |= children.iter().any(|c| c.clips_siblings);
+            let vis: Vec<usize> = children
+                .iter()
+                .filter(|c| c.self_visible)
+                .map(|c| c.hwnd)
+                .collect();
+            if vis.len() == 2 {
+                saw_overlapped_close_to_tab1 = true;
+                if vis.first().copied() == Some(tab1_hwnd) {
+                    tab1_top_during_close = true;
+                }
+            } else if children.len() == 1 && vis == vec![tab1_hwnd] {
+                settled_after_close = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     if !gpui_hwnd.is_null() {
@@ -3819,6 +3860,14 @@ vetra.log("smoke-switch-activated-tab0");
     assert!(
         settled_tab0_only,
         "expected outgoing tab HWND to hide cleanly after handoff grace expires\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        saw_overlapped_close_to_tab1 && tab1_top_during_close,
+        "expected closing active tab HWND to stay visible underneath incoming live tab at HWND_TOP during close handoff (saw_overlap={saw_overlapped_close_to_tab1}, tab1_top={tab1_top_during_close})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        settled_after_close,
+        "expected closed tab HWND to be destroyed cleanly after close handoff grace expires\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         exited_cleanly,
