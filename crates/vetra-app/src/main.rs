@@ -8,11 +8,12 @@ use tracing::info;
 use tracing::warn;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use vetra_core::{AppSettings, default_profile_dir, ensure_user_theme_file};
+use vetra_core::{
+    AppSettings, DEFAULT_LOG_FILTER, default_profile_dir, ensure_user_script_file,
+    ensure_user_theme_file, resolve_log_filter,
+};
 use vetra_engine::{StubEngine, WebEngine};
 use vetra_ui::{AppConfig, run_app};
-
-const DEFAULT_INIT_JS: &str = include_str!("../../../assets/default_init.js");
 
 fn ensure_profile_files(profile_dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let _ = std::fs::create_dir_all(profile_dir);
@@ -22,9 +23,7 @@ fn ensure_profile_files(profile_dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathB
     let session_path = profile_dir.join("session.cfg");
 
     let _ = ensure_user_theme_file(&theme_path);
-    if !script_path.exists() {
-        let _ = std::fs::write(&script_path, DEFAULT_INIT_JS);
-    }
+    let _ = ensure_user_script_file(&script_path);
     if !settings_path.exists() {
         let _ = AppSettings::default().save_to_file(&settings_path);
     }
@@ -80,8 +79,11 @@ fn main() {
 }
 
 fn init_logging(log_path: &Path) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "vetra=info,warn".into());
+    let vetra_log = std::env::var("VETRA_LOG").ok();
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let resolved = resolve_log_filter(vetra_log.as_deref(), rust_log.as_deref());
+    let filter = tracing_subscriber::EnvFilter::try_new(&resolved.directive)
+        .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into());
     let file_layer = OpenOptions::new()
         .create(true)
         .write(true)
@@ -98,6 +100,12 @@ fn init_logging(log_path: &Path) {
         .with(tracing_subscriber::fmt::layer())
         .with(file_layer)
         .init();
+    if let Some(invalid) = resolved.invalid_vetra_log {
+        tracing::warn!(
+            vetra_log = %invalid,
+            "Unrecognized VETRA_LOG value; expected trace, debug, info, warn, error, or off"
+        );
+    }
 }
 
 fn build_engine(profile_dir: &Path) -> Box<dyn WebEngine> {

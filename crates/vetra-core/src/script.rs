@@ -1,7 +1,143 @@
 use rquickjs::{Context, Function, Object, Runtime};
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 use thiserror::Error;
+
+pub const DEFAULT_INIT_JS: &str = include_str!("../../../assets/default_init.js");
+
+const LEGACY_DEFAULT_SCRIPTS: &[&str] = &[
+    // Initial MVP default_init.js (a6c5560)
+    concat!(
+        "// Vetra default behavior script (QuickJS / ES2020+)\n",
+        "// Hot-reloaded automatically on save.\n\n",
+        "let tabBarVisible = true;\n",
+        "let autoHideTabs = false;\n\n",
+        "// Toggle tab bar manually: Ctrl+B\n",
+        "vetra.bind(\"Ctrl+B\", () => {\n",
+        "    tabBarVisible = !tabBarVisible;\n",
+        "    vetra.ui.setPanelVisible(\"tab-bar\", tabBarVisible);\n",
+        "    vetra.log(`Tab bar visible: ${tabBarVisible}`);\n",
+        "});\n\n",
+        "// Toggle auto-hide mode for tab bar: Ctrl+Shift+B\n",
+        "vetra.bind(\"Ctrl+Shift+B\", () => {\n",
+        "    autoHideTabs = !autoHideTabs;\n",
+        "    if (!autoHideTabs) {\n",
+        "        tabBarVisible = true;\n",
+        "        vetra.ui.setPanelVisible(\"tab-bar\", true);\n",
+        "    }\n",
+        "    vetra.log(`Auto-hide tab bar: ${autoHideTabs}`);\n",
+        "});\n\n",
+        "// Force discard all inactive tabs: Ctrl+Shift+D\n",
+        "vetra.bind(\"Ctrl+Shift+D\", () => {\n",
+        "    vetra.tabs.discardInactive();\n",
+        "    vetra.log(\"Discarded inactive tabs\");\n",
+        "});\n\n",
+        "// Auto-hide tab bar when pointer leaves/enters top edge\n",
+        "vetra.on(\"pointer_top_edge\", (nearTop) => {\n",
+        "    if (!autoHideTabs) return;\n",
+        "    vetra.ui.setPanelVisible(\"tab-bar\", Boolean(nearTop));\n",
+        "});\n\n",
+        "vetra.on(\"tab_activated\", (tabId) => {\n",
+        "    vetra.log(`Activated tab #${tabId}`);\n",
+        "});",
+    ),
+    // Post-Ctrl+B removal default_init.js (128d254)
+    concat!(
+        "// Vetra default behavior script (QuickJS / ES2020+)\n",
+        "// Hot-reloaded automatically on save.\n\n",
+        "// Force discard all inactive tabs: Ctrl+Shift+D\n",
+        "vetra.bind(\"Ctrl+Shift+D\", () => {\n",
+        "    vetra.tabs.discardInactive();\n",
+        "    vetra.log(\"Discarded inactive tabs\");\n",
+        "});\n\n",
+        "vetra.on(\"tab_activated\", (tabId) => {\n",
+        "    vetra.log(`Activated tab #${tabId}`);\n",
+        "});",
+    ),
+    // Post-Ctrl+Shift+D removal default_init.js (87fde95)
+    concat!(
+        "// Vetra default behavior script (QuickJS / ES2020+)\n",
+        "// Hot-reloaded automatically on save.\n\n",
+        "vetra.on(\"tab_activated\", (tabId) => {\n",
+        "    vetra.log(`Activated tab #${tabId}`);\n",
+        "});",
+    ),
+    // Short commented example templates
+    concat!(
+        "// Vetra default behavior script (QuickJS / ES2020+)\n",
+        "// Hot-reloaded automatically on save.\n",
+        "//\n",
+        "// Example event listener:\n",
+        "// vetra.on(\"tab_activated\", (tabId) => {\n",
+        "//     vetra.log(`Activated tab #${tabId}`);\n",
+        "// });",
+    ),
+    concat!(
+        "// Vetra default behavior script (QuickJS / ES2020+)\n",
+        "// Hot-reloaded automatically on save.\n",
+        "//\n",
+        "// Example event listener:\n",
+        "// vetra.on(\"tab_activated\", (tabId) => {\n",
+        "//     vetra.log.debug(`Activated tab #${tabId}`);\n",
+        "// });",
+    ),
+    concat!(
+        "// Vetra user behavior script (QuickJS / ES2020+)\n",
+        "// Saved changes hot-reload automatically without restarting the browser.\n",
+        "//\n",
+        "// Available API:\n",
+        "//   vetra.bind(\"Ctrl+Shift+S\", () => { ... })          // layout-independent hotkeys\n",
+        "//   vetra.on(\"tab_activated\", (tabId) => { ... })      // events: \"tab_activated\", \"pointer_top_edge\"\n",
+        "//   vetra.ui.setPanelVisible(\"tab-bar\", false)         // panels: \"tab-bar\", \"url-bar\"\n",
+        "//   vetra.tabs.open(url) | closeActive() | navigate(url) | activate(index) | discardInactive()\n",
+        "//   vetra.log.debug(...) | info(...) | warn(...) | error(...) | trace(...)  (vetra.log(...) === info)\n",
+        "//\n",
+        "// Logs are written to profile/vetra.log (default level: info; set VETRA_LOG=debug to see debug logs).\n",
+        "//\n",
+        "// Example:\n",
+        "// vetra.on(\"tab_activated\", (tabId) => {\n",
+        "//     vetra.log.debug(`Activated tab #${tabId}`);\n",
+        "// });",
+    ),
+];
+
+fn normalize_script_for_comparison(src: &str) -> String {
+    src.replace("\r\n", "\n").trim().to_string()
+}
+
+pub fn migrate_or_seed_user_script_js(existing: Option<&str>) -> Option<String> {
+    let Some(raw) = existing else {
+        return Some(DEFAULT_INIT_JS.to_string());
+    };
+    let normalized = normalize_script_for_comparison(raw);
+    if normalized == normalize_script_for_comparison(DEFAULT_INIT_JS) {
+        return None;
+    }
+    if LEGACY_DEFAULT_SCRIPTS
+        .iter()
+        .any(|legacy| normalize_script_for_comparison(legacy) == normalized)
+    {
+        return Some(DEFAULT_INIT_JS.to_string());
+    }
+    None
+}
+
+pub fn ensure_user_script_file(path: &Path) -> std::io::Result<bool> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(contents) => Some(contents),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    if let Some(updated) = migrate_or_seed_user_script_js(existing.as_deref()) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, updated)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
 
 #[derive(Debug, Error)]
 pub enum ScriptError {
@@ -9,15 +145,81 @@ pub enum ScriptError {
     Js(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptLogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+pub const DEFAULT_LOG_FILTER: &str = "vetra=info,warn";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLogFilter {
+    pub directive: String,
+    pub invalid_vetra_log: Option<String>,
+}
+
+pub fn resolve_log_filter(vetra_log: Option<&str>, rust_log: Option<&str>) -> ResolvedLogFilter {
+    let fallback_directive = || {
+        rust_log
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_LOG_FILTER)
+            .to_string()
+    };
+
+    let Some(raw) = vetra_log.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ResolvedLogFilter {
+            directive: fallback_directive(),
+            invalid_vetra_log: None,
+        };
+    };
+
+    let directive = match raw.to_ascii_lowercase().as_str() {
+        "trace" => "vetra=trace,warn",
+        "debug" => "vetra=debug,warn",
+        "info" => "vetra=info,warn",
+        "warn" | "warning" => "warn",
+        "error" => "error",
+        "off" | "none" => "off",
+        _ => {
+            return ResolvedLogFilter {
+                directive: fallback_directive(),
+                invalid_vetra_log: Some(raw.to_string()),
+            };
+        }
+    };
+
+    ResolvedLogFilter {
+        directive: directive.to_string(),
+        invalid_vetra_log: None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserCommand {
-    SetPanelVisible { panel: String, visible: bool },
+    SetPanelVisible {
+        panel: String,
+        visible: bool,
+    },
     DiscardInactiveTabs,
-    OpenTab { url: String },
+    OpenTab {
+        url: String,
+    },
     CloseActiveTab,
-    Navigate { url: String },
-    ActivateTab { index: usize },
-    Log { message: String },
+    Navigate {
+        url: String,
+    },
+    ActivateTab {
+        index: usize,
+    },
+    Log {
+        level: ScriptLogLevel,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,8 +463,18 @@ impl ScriptEngine {
             .map_err(|e| ScriptError::Js(e.to_string()))?;
 
             let q_log = queue.clone();
-            let log_fn = Function::new(ctx.clone(), move |message: String| {
-                q_log.borrow_mut().push(BrowserCommand::Log { message });
+            let log_fn = Function::new(ctx.clone(), move |level: String, message: String| {
+                let parsed_level = match level.as_str() {
+                    "trace" => ScriptLogLevel::Trace,
+                    "debug" => ScriptLogLevel::Debug,
+                    "warn" => ScriptLogLevel::Warn,
+                    "error" => ScriptLogLevel::Error,
+                    _ => ScriptLogLevel::Info,
+                };
+                q_log.borrow_mut().push(BrowserCommand::Log {
+                    level: parsed_level,
+                    message,
+                });
             })
             .map_err(|e| ScriptError::Js(e.to_string()))?;
 
@@ -303,49 +515,69 @@ impl ScriptEngine {
 
             ctx.eval::<(), _>(
                 r#"
-                globalThis.__vetra_hotkeys = Object.create(null);
-                globalThis.__vetra_events = Object.create(null);
+                (() => {
+                    globalThis.__vetra_hotkeys = Object.create(null);
+                    globalThis.__vetra_events = Object.create(null);
 
-                globalThis.vetra = {
-                    bind(shortcut, handler) {
-                        const key = __vetra_native.normalizeShortcut(String(shortcut));
-                        if (key) {
-                            globalThis.__vetra_hotkeys[key] = handler;
-                        }
-                    },
-                    on(eventName, handler) {
-                        const key = String(eventName);
-                        if (!globalThis.__vetra_events[key]) {
-                            globalThis.__vetra_events[key] = [];
-                        }
-                        globalThis.__vetra_events[key].push(handler);
-                    },
-                    ui: {
-                        setPanelVisible(panel, visible) {
-                            __vetra_native.setPanelVisible(String(panel), Boolean(visible));
-                        }
-                    },
-                    tabs: {
-                        discardInactive() {
-                            __vetra_native.discardInactive();
+                    const formatLogArgs = (args) => args.map(String).join(" ");
+                    const vetraLog = (...args) => {
+                        __vetra_native.log("info", formatLogArgs(args));
+                    };
+                    vetraLog.trace = (...args) => {
+                        __vetra_native.log("trace", formatLogArgs(args));
+                    };
+                    vetraLog.debug = (...args) => {
+                        __vetra_native.log("debug", formatLogArgs(args));
+                    };
+                    vetraLog.info = (...args) => {
+                        __vetra_native.log("info", formatLogArgs(args));
+                    };
+                    vetraLog.warn = (...args) => {
+                        __vetra_native.log("warn", formatLogArgs(args));
+                    };
+                    vetraLog.error = (...args) => {
+                        __vetra_native.log("error", formatLogArgs(args));
+                    };
+
+                    globalThis.vetra = {
+                        bind(shortcut, handler) {
+                            const key = __vetra_native.normalizeShortcut(String(shortcut));
+                            if (key) {
+                                globalThis.__vetra_hotkeys[key] = handler;
+                            }
                         },
-                        open(url) {
-                            __vetra_native.openTab(String(url));
+                        on(eventName, handler) {
+                            const key = String(eventName);
+                            if (!globalThis.__vetra_events[key]) {
+                                globalThis.__vetra_events[key] = [];
+                            }
+                            globalThis.__vetra_events[key].push(handler);
                         },
-                        closeActive() {
-                            __vetra_native.closeActiveTab();
+                        ui: {
+                            setPanelVisible(panel, visible) {
+                                __vetra_native.setPanelVisible(String(panel), Boolean(visible));
+                            }
                         },
-                        navigate(url) {
-                            __vetra_native.navigate(String(url));
+                        tabs: {
+                            discardInactive() {
+                                __vetra_native.discardInactive();
+                            },
+                            open(url) {
+                                __vetra_native.openTab(String(url));
+                            },
+                            closeActive() {
+                                __vetra_native.closeActiveTab();
+                            },
+                            navigate(url) {
+                                __vetra_native.navigate(String(url));
+                            },
+                            activate(index) {
+                                __vetra_native.activateTab(Number(index) | 0);
+                            }
                         },
-                        activate(index) {
-                            __vetra_native.activateTab(Number(index) | 0);
-                        }
-                    },
-                    log(msg) {
-                        __vetra_native.log(String(msg));
-                    }
-                };
+                        log: vetraLog
+                    };
+                })();
 
                 globalThis.__vetra_dispatch_hotkey = function(shortcut) {
                     const key = __vetra_native.normalizeShortcut(String(shortcut));
@@ -539,6 +771,7 @@ mod tests {
         assert_eq!(
             cmds_ru,
             vec![BrowserCommand::Log {
+                level: ScriptLogLevel::Info,
                 message: "toggled-b".into()
             }]
         );
@@ -550,8 +783,217 @@ mod tests {
         assert_eq!(
             cmds_hyphen,
             vec![BrowserCommand::Log {
+                level: ScriptLogLevel::Info,
                 message: "toggled-autohide".into()
             }]
+        );
+    }
+
+    #[test]
+    fn supports_vetra_log_levels_and_shorthand_without_global_console() {
+        let mut engine = ScriptEngine::new().expect("QuickJS init");
+        let cmds = engine
+            .load_script(
+                r#"
+                if (typeof globalThis.console !== "undefined") {
+                    throw new Error("global console must not be exposed");
+                }
+                vetra.log("default-info");
+                vetra.log.trace("trace-msg");
+                vetra.log.debug("debug-msg", 42);
+                vetra.log.info("info-msg");
+                vetra.log.warn("warn-msg");
+                vetra.log.error("error-msg");
+                "#,
+            )
+            .expect("script with log levels should execute");
+
+        assert_eq!(
+            cmds,
+            vec![
+                BrowserCommand::Log {
+                    level: ScriptLogLevel::Info,
+                    message: "default-info".into(),
+                },
+                BrowserCommand::Log {
+                    level: ScriptLogLevel::Trace,
+                    message: "trace-msg".into(),
+                },
+                BrowserCommand::Log {
+                    level: ScriptLogLevel::Debug,
+                    message: "debug-msg 42".into(),
+                },
+                BrowserCommand::Log {
+                    level: ScriptLogLevel::Info,
+                    message: "info-msg".into(),
+                },
+                BrowserCommand::Log {
+                    level: ScriptLogLevel::Warn,
+                    message: "warn-msg".into(),
+                },
+                BrowserCommand::Log {
+                    level: ScriptLogLevel::Error,
+                    message: "error-msg".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn resolves_vetra_log_env_levels_with_rust_log_fallback() {
+        assert_eq!(
+            resolve_log_filter(Some("debug"), Some("trace")),
+            ResolvedLogFilter {
+                directive: "vetra=debug,warn".into(),
+                invalid_vetra_log: None,
+            }
+        );
+        assert_eq!(
+            resolve_log_filter(Some("  TRACE "), None),
+            ResolvedLogFilter {
+                directive: "vetra=trace,warn".into(),
+                invalid_vetra_log: None,
+            }
+        );
+        assert_eq!(
+            resolve_log_filter(Some("Info"), None),
+            ResolvedLogFilter {
+                directive: "vetra=info,warn".into(),
+                invalid_vetra_log: None,
+            }
+        );
+        assert_eq!(
+            resolve_log_filter(Some("warn"), None),
+            ResolvedLogFilter {
+                directive: "warn".into(),
+                invalid_vetra_log: None,
+            }
+        );
+        assert_eq!(
+            resolve_log_filter(Some("error"), None),
+            ResolvedLogFilter {
+                directive: "error".into(),
+                invalid_vetra_log: None,
+            }
+        );
+        assert_eq!(
+            resolve_log_filter(Some("off"), None),
+            ResolvedLogFilter {
+                directive: "off".into(),
+                invalid_vetra_log: None,
+            }
+        );
+        assert_eq!(
+            resolve_log_filter(None, Some("vetra_ui=trace,warn")),
+            ResolvedLogFilter {
+                directive: "vetra_ui=trace,warn".into(),
+                invalid_vetra_log: None,
+            }
+        );
+        assert_eq!(
+            resolve_log_filter(Some("   "), None),
+            ResolvedLogFilter {
+                directive: "vetra=info,warn".into(),
+                invalid_vetra_log: None,
+            }
+        );
+        assert_eq!(
+            resolve_log_filter(Some("bogus"), None),
+            ResolvedLogFilter {
+                directive: "vetra=info,warn".into(),
+                invalid_vetra_log: Some("bogus".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn migrates_untouched_legacy_seeded_init_js_without_overwriting_user_scripts() {
+        assert_eq!(
+            migrate_or_seed_user_script_js(None).as_deref(),
+            Some(DEFAULT_INIT_JS)
+        );
+        assert_eq!(migrate_or_seed_user_script_js(Some(DEFAULT_INIT_JS)), None);
+
+        let legacy_dec18_crlf = concat!(
+            "// Vetra default behavior script (QuickJS / ES2020+)\r\n",
+            "// Hot-reloaded automatically on save.\r\n\r\n",
+            "let tabBarVisible = true;\r\n",
+            "let autoHideTabs = false;\r\n\r\n",
+            "// Toggle tab bar manually: Ctrl+B\r\n",
+            "vetra.bind(\"Ctrl+B\", () => {\r\n",
+            "    tabBarVisible = !tabBarVisible;\r\n",
+            "    vetra.ui.setPanelVisible(\"tab-bar\", tabBarVisible);\r\n",
+            "    vetra.log(`Tab bar visible: ${tabBarVisible}`);\r\n",
+            "});\r\n\r\n",
+            "// Toggle auto-hide mode for tab bar: Ctrl+Shift+B\r\n",
+            "vetra.bind(\"Ctrl+Shift+B\", () => {\r\n",
+            "    autoHideTabs = !autoHideTabs;\r\n",
+            "    if (!autoHideTabs) {\r\n",
+            "        tabBarVisible = true;\r\n",
+            "        vetra.ui.setPanelVisible(\"tab-bar\", true);\r\n",
+            "    }\r\n",
+            "    vetra.log(`Auto-hide tab bar: ${autoHideTabs}`);\r\n",
+            "});\r\n\r\n",
+            "// Force discard all inactive tabs: Ctrl+Shift+D\r\n",
+            "vetra.bind(\"Ctrl+Shift+D\", () => {\r\n",
+            "    vetra.tabs.discardInactive();\r\n",
+            "    vetra.log(\"Discarded inactive tabs\");\r\n",
+            "});\r\n\r\n",
+            "// Auto-hide tab bar when pointer leaves/enters top edge\r\n",
+            "vetra.on(\"pointer_top_edge\", (nearTop) => {\r\n",
+            "    if (!autoHideTabs) return;\r\n",
+            "    vetra.ui.setPanelVisible(\"tab-bar\", Boolean(nearTop));\r\n",
+            "});\r\n\r\n",
+            "vetra.on(\"tab_activated\", (tabId) => {\r\n",
+            "    vetra.log(`Activated tab #${tabId}`);\r\n",
+            "});\r\n",
+        );
+        assert_eq!(
+            migrate_or_seed_user_script_js(Some(legacy_dec18_crlf)).as_deref(),
+            Some(DEFAULT_INIT_JS)
+        );
+
+        let legacy_dec19 = concat!(
+            "// Vetra default behavior script (QuickJS / ES2020+)\n",
+            "// Hot-reloaded automatically on save.\n\n",
+            "// Force discard all inactive tabs: Ctrl+Shift+D\n",
+            "vetra.bind(\"Ctrl+Shift+D\", () => {\n",
+            "    vetra.tabs.discardInactive();\n",
+            "    vetra.log(\"Discarded inactive tabs\");\n",
+            "});\n\n",
+            "vetra.on(\"tab_activated\", (tabId) => {\n",
+            "    vetra.log(`Activated tab #${tabId}`);\n",
+            "});\n",
+        );
+        assert_eq!(
+            migrate_or_seed_user_script_js(Some(legacy_dec19)).as_deref(),
+            Some(DEFAULT_INIT_JS)
+        );
+
+        let legacy_dec21 = concat!(
+            "// Vetra default behavior script (QuickJS / ES2020+)\n",
+            "// Hot-reloaded automatically on save.\n\n",
+            "vetra.on(\"tab_activated\", (tabId) => {\n",
+            "    vetra.log(`Activated tab #${tabId}`);\n",
+            "});\n",
+        );
+        assert_eq!(
+            migrate_or_seed_user_script_js(Some(legacy_dec21)).as_deref(),
+            Some(DEFAULT_INIT_JS)
+        );
+
+        let user_customized = format!(
+            "{legacy_dec21}\nvetra.bind(\"Ctrl+Shift+X\", () => vetra.tabs.open(\"https://example.com\"));\n"
+        );
+        assert_eq!(
+            migrate_or_seed_user_script_js(Some(&user_customized)),
+            None,
+            "customized user init.js must never be overwritten"
+        );
+        assert_eq!(
+            migrate_or_seed_user_script_js(Some("")),
+            None,
+            "intentionally emptied user init.js must never be overwritten"
         );
     }
 }

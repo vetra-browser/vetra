@@ -23,7 +23,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use vetra_core::TabId;
 use vetra_engine::{
     EngineBuildInfo, EngineError, EngineEvent, PumpWakeSignal, ViewportRect, WebEngine,
@@ -1080,7 +1080,7 @@ impl CefEngine {
         if let Some(browser) = browser {
             apply_browser_window_state(&browser, ViewportRect::default(), false);
             if let Some(host) = browser.host() {
-                info!(?tab_id, "Discarding tab: closing CEF browser host");
+                debug!(?tab_id, "Discarding tab: closing CEF browser host");
                 host.close_browser(1);
             }
         }

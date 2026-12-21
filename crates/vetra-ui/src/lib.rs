@@ -23,12 +23,12 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{debug, error, info, trace, warn};
 use vetra_core::model::normalize_url;
 use vetra_core::{
     AppSettings, BrowserCommand, BrowserEvent, BrowserState, InternalPage, Language, SavedSession,
-    SavedWindowPlacement, ScriptEngine, StyleSheet, TabId, TabLifecycle, TextInputState,
-    format_shortcut, map_key_to_us_qwerty, normalize_shortcut, parse_stylesheet,
+    SavedWindowPlacement, ScriptEngine, ScriptLogLevel, StyleSheet, TabId, TabLifecycle,
+    TextInputState, format_shortcut, map_key_to_us_qwerty, normalize_shortcut, parse_stylesheet,
 };
 use vetra_engine::{EngineEvent, PumpWakeSignal, ViewportRect, WebEngine};
 
@@ -1586,6 +1586,16 @@ struct PreFullscreenGeometry {
     monitor_rect: PhysicalRect,
 }
 
+fn emit_script_log(level: ScriptLogLevel, message: &str) {
+    match level {
+        ScriptLogLevel::Trace => trace!(script_log = %message),
+        ScriptLogLevel::Debug => debug!(script_log = %message),
+        ScriptLogLevel::Info => info!(script_log = %message),
+        ScriptLogLevel::Warn => warn!(script_log = %message),
+        ScriptLogLevel::Error => error!(script_log = %message),
+    }
+}
+
 fn collect_intercepted_shortcuts(script_engine: Option<&ScriptEngine>) -> Vec<String> {
     let mut set: Vec<String> = BUILTIN_SHORTCUTS.iter().map(|s| (*s).to_string()).collect();
     if let Some(se) = script_engine
@@ -1911,8 +1921,8 @@ impl VetraWindow {
             match se.load_script(&src) {
                 Ok(cmds) => {
                     for cmd in cmds {
-                        if let BrowserCommand::Log { message } = cmd {
-                            info!(script_log = %message);
+                        if let BrowserCommand::Log { level, message } = cmd {
+                            emit_script_log(level, &message);
                         }
                     }
                 }
@@ -2637,7 +2647,7 @@ impl VetraWindow {
                         tab.can_go_back = can_go_back;
                         tab.can_go_forward = can_go_forward;
                         if loading_changed {
-                            info!("Tab {tab_id:?} loading={is_loading}");
+                            debug!("Tab {tab_id:?} loading={is_loading}");
                         }
                         needs_redraw = true;
                     }
@@ -2655,7 +2665,7 @@ impl VetraWindow {
                                         tab.favicon_png = Some(Arc::from(bytes));
                                     }
                                     self.tab_favicons.insert(tab_id, render_img);
-                                    info!(?tab_id, "Updated tab favicon");
+                                    debug!(?tab_id, "Updated tab favicon");
                                     needs_redraw = true;
                                 }
                             }
@@ -2678,7 +2688,7 @@ impl VetraWindow {
                     {
                         let _ = self.engine.exit_fullscreen(reject_tab, will_resize);
                     } else {
-                        info!(?tab_id, fullscreen, "Tab HTML5 fullscreen changed");
+                        debug!(?tab_id, fullscreen, "Tab HTML5 fullscreen changed");
                     }
                     needs_redraw = true;
                 }
@@ -3246,6 +3256,7 @@ impl VetraWindow {
         {
             let _ = std::fs::create_dir_all(&dir);
             let _ = vetra_core::ensure_user_theme_file(&self.config.theme_path);
+            let _ = vetra_core::ensure_user_script_file(&self.config.script_path);
             cx.open_with_system(&dir);
         }
     }
@@ -3618,8 +3629,8 @@ impl VetraWindow {
                         self.sync_active_tab_with_engine();
                     }
                 }
-                BrowserCommand::Log { message } => {
-                    info!(script_log = %message);
+                BrowserCommand::Log { level, message } => {
+                    emit_script_log(level, &message);
                 }
             }
         }
@@ -4933,7 +4944,7 @@ impl VetraWindow {
                     }
                     match window.window_handle() {
                         Ok(wh) => {
-                            info!(?rect, "Attaching web engine to GPUI host window");
+                            debug!(?rect, "Attaching web engine to GPUI host window");
                             match engine_rc.attach_host(wh.as_raw(), rect) {
                                 Ok(()) => {
                                     *attached = true;
@@ -4942,7 +4953,7 @@ impl VetraWindow {
                                         if tab.is_internal() {
                                             let _ = engine_rc.set_active_tab(None);
                                         } else {
-                                            info!(tab_id = ?tab.id, url = %tab.url, "Ensuring initial tab loaded");
+                                            debug!(tab_id = ?tab.id, url = %tab.url, "Ensuring initial tab loaded");
                                             if let Err(err) =
                                                 engine_rc.ensure_tab_loaded(tab.id, &tab.url)
                                             {
@@ -7226,5 +7237,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn emit_script_log_dispatches_each_script_level_to_matching_tracing_level() {
+        use super::*;
+
+        struct ScriptLogVisitor(String);
+        impl tracing::field::Visit for ScriptLogVisitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "script_log" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "script_log" {
+                    self.0 = value.to_string();
+                }
+            }
+        }
+
+        struct ScriptLogSubscriber {
+            events: Arc<Mutex<Vec<(tracing::Level, String)>>>,
+        }
+        impl tracing::Subscriber for ScriptLogSubscriber {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.target().starts_with("vetra")
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                if !self.enabled(event.metadata()) {
+                    return;
+                }
+                let mut visitor = ScriptLogVisitor(String::new());
+                event.record(&mut visitor);
+                self.events
+                    .lock()
+                    .expect("events lock")
+                    .push((*event.metadata().level(), visitor.0));
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = ScriptLogSubscriber {
+            events: events.clone(),
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            emit_script_log(ScriptLogLevel::Trace, "t-msg");
+            emit_script_log(ScriptLogLevel::Debug, "d-msg");
+            emit_script_log(ScriptLogLevel::Info, "i-msg");
+            emit_script_log(ScriptLogLevel::Warn, "w-msg");
+            emit_script_log(ScriptLogLevel::Error, "e-msg");
+        });
+
+        let captured = events.lock().expect("events lock").clone();
+        assert_eq!(
+            captured,
+            vec![
+                (tracing::Level::TRACE, "t-msg".to_string()),
+                (tracing::Level::DEBUG, "d-msg".to_string()),
+                (tracing::Level::INFO, "i-msg".to_string()),
+                (tracing::Level::WARN, "w-msg".to_string()),
+                (tracing::Level::ERROR, "e-msg".to_string()),
+            ]
+        );
     }
 }

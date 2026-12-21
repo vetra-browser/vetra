@@ -13,8 +13,9 @@ pub use model::{
     TabLifecycle,
 };
 pub use script::{
-    BrowserCommand, BrowserEvent, ScriptEngine, ScriptError, format_shortcut, map_key_to_us_qwerty,
-    normalize_shortcut,
+    BrowserCommand, BrowserEvent, DEFAULT_INIT_JS, DEFAULT_LOG_FILTER, ResolvedLogFilter,
+    ScriptEngine, ScriptError, ScriptLogLevel, ensure_user_script_file, format_shortcut,
+    map_key_to_us_qwerty, migrate_or_seed_user_script_js, normalize_shortcut, resolve_log_filter,
 };
 pub use session::{SavedSession, SavedTab, SavedWindowPlacement};
 pub use settings::{
