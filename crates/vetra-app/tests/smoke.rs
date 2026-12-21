@@ -2978,7 +2978,7 @@ fn persists_and_restores_window_position_size_and_maximized_state_on_close() {
         panic!("timed out waiting for GPUI window to open");
     };
 
-    let read_normal_client_rect = |hwnd: HWND| -> ((i32, i32, i32, i32), u32) {
+    let read_normal_frame_insets = |hwnd: HWND| -> (i32, i32, i32, i32) {
         unsafe {
             let mut win_rc = RECT {
                 left: 0,
@@ -3002,22 +3002,29 @@ fn persists_and_restores_window_position_size_and_maximized_state_on_close() {
             let top_off = border_h / 2;
             let right_off = border_w - left_off;
             let bottom_off = border_h - top_off;
-
-            let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
-            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-            let _ = GetWindowPlacement(hwnd, &mut wp);
-            let nr = wp.rcNormalPosition;
-            (
-                (
-                    nr.left + left_off,
-                    nr.top + top_off,
-                    nr.right - right_off,
-                    nr.bottom - bottom_off,
-                ),
-                wp.showCmd,
-            )
+            (left_off, top_off, right_off, bottom_off)
         }
     };
+
+    let read_normal_client_rect =
+        |hwnd: HWND, frame_insets: (i32, i32, i32, i32)| -> ((i32, i32, i32, i32), u32) {
+            unsafe {
+                let (left_off, top_off, right_off, bottom_off) = frame_insets;
+                let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                let _ = GetWindowPlacement(hwnd, &mut wp);
+                let nr = wp.rcNormalPosition;
+                (
+                    (
+                        nr.left + left_off,
+                        nr.top + top_off,
+                        nr.right - right_off,
+                        nr.bottom - bottom_off,
+                    ),
+                    wp.showCmd,
+                )
+            }
+        };
 
     // --- Launch 1: move & resize window, then close via WM_CLOSE ---
     let stdout1_path = work_dir.join("stdout1.log");
@@ -3053,7 +3060,8 @@ fn persists_and_restores_window_position_size_and_maximized_state_on_close() {
         );
     }
     std::thread::sleep(Duration::from_millis(120));
-    let (expected_client_1, _) = read_normal_client_rect(hwnd1);
+    let normal_insets_1 = read_normal_frame_insets(hwnd1);
+    let (expected_client_1, _) = read_normal_client_rect(hwnd1, normal_insets_1);
     let expected_w_1 = expected_client_1.2 - expected_client_1.0;
     let expected_h_1 = expected_client_1.3 - expected_client_1.1;
 
@@ -3077,7 +3085,7 @@ fn persists_and_restores_window_position_size_and_maximized_state_on_close() {
     let hwnd2 = wait_for_opened_hwnd(&mut child2, &stdout2_path);
     std::thread::sleep(Duration::from_millis(120));
 
-    let (restored_client_2, _) = read_normal_client_rect(hwnd2);
+    let (restored_client_2, _) = read_normal_client_rect(hwnd2, read_normal_frame_insets(hwnd2));
     let restored_w_2 = restored_client_2.2 - restored_client_2.0;
     let restored_h_2 = restored_client_2.3 - restored_client_2.1;
 
@@ -3125,7 +3133,9 @@ fn persists_and_restores_window_position_size_and_maximized_state_on_close() {
     let hwnd3 = wait_for_opened_hwnd(&mut child3, &stdout3_path);
     std::thread::sleep(Duration::from_millis(120));
 
-    let (restored_client_3, show_cmd_3) = read_normal_client_rect(hwnd3);
+    // Reuse Launch 1's windowed frame insets: maximized frameless windows include an extra
+    // top resize-frame adjustment in `WM_NCCALCSIZE` that does not apply to `rcNormalPosition`.
+    let (restored_client_3, show_cmd_3) = read_normal_client_rect(hwnd3, normal_insets_1);
     let restored_w_3 = restored_client_3.2 - restored_client_3.0;
     let restored_h_3 = restored_client_3.3 - restored_client_3.1;
     let style_3 = unsafe { GetWindowLongPtrW(hwnd3, GWL_STYLE) };
