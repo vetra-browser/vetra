@@ -30,9 +30,10 @@ use vetra_core::StyleSheet;
 use vetra_core::style::Background;
 
 use crate::motion::{
-    InteractiveMotion, PAGE_ENTER_DURATION, POPUP_ENTER_DURATION, SPRING_SETTLE_EPSILON,
-    apply_press_tint, effects_fast_spring, effects_standard_spring, lerp_hsla, lerp_optional_hsla,
-    m3_emphasized_decelerate, spatial_fast_spring,
+    AutoHeightSpringState, CollapseMotionState, InteractiveMotion, MotionFrame,
+    PAGE_ENTER_DURATION, POPUP_ENTER_DURATION, SPRING_SETTLE_EPSILON, apply_press_tint,
+    effects_fast_spring, effects_standard_spring, lerp_hsla, lerp_optional_hsla,
+    m3_emphasized_decelerate, spatial_fast_spring, spring_for_duration_ms,
 };
 use crate::style_bridge::to_hsla;
 
@@ -264,6 +265,9 @@ pub enum IconGlyph {
     ScrollbarCaretUp,
     ScrollbarCaretDown,
     FileText,
+    SlidersHorizontal,
+    PanelTop,
+    Keyboard,
 }
 
 impl IconGlyph {
@@ -286,6 +290,9 @@ impl IconGlyph {
         Self::ScrollbarCaretUp,
         Self::ScrollbarCaretDown,
         Self::FileText,
+        Self::SlidersHorizontal,
+        Self::PanelTop,
+        Self::Keyboard,
     ];
 
     pub const fn cache_key(self) -> &'static str {
@@ -308,6 +315,9 @@ impl IconGlyph {
             Self::ScrollbarCaretUp => "vetra://icons/scrollbar-caret-up.svg",
             Self::ScrollbarCaretDown => "vetra://icons/scrollbar-caret-down.svg",
             Self::FileText => "vetra://icons/file-text.svg",
+            Self::SlidersHorizontal => "vetra://icons/sliders-horizontal.svg",
+            Self::PanelTop => "vetra://icons/panel-top.svg",
+            Self::Keyboard => "vetra://icons/keyboard.svg",
         }
     }
 
@@ -331,6 +341,9 @@ impl IconGlyph {
             Self::ScrollbarCaretUp => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000"><path d="M9.77 4.19A2.75 2.75 0 0 1 14.23 4.19L23.48 16.97A2.75 2.75 0 0 1 21.25 21.33L2.75 21.33A2.75 2.75 0 0 1 0.52 16.97Z"/></svg>"##,
             Self::ScrollbarCaretDown => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000"><path d="M14.23 19.81A2.75 2.75 0 0 1 9.77 19.81L0.52 7.03A2.75 2.75 0 0 1 2.75 2.67L21.25 2.67A2.75 2.75 0 0 1 23.48 7.03Z"/></svg>"##,
             Self::FileText => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>"##,
+            Self::SlidersHorizontal => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>"##,
+            Self::PanelTop => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/></svg>"##,
+            Self::Keyboard => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.01"/><path d="M10 8h.01"/><path d="M14 8h.01"/><path d="M18 8h.01"/><path d="M8 12h.01"/><path d="M12 12h.01"/><path d="M16 12h.01"/><path d="M7 16h10"/></svg>"##,
         }
     }
 }
@@ -4698,7 +4711,599 @@ impl RenderOnce for LicenseNoticeBox {
     }
 }
 
+pub const DISCLOSURE_CARD_OUTER_RADIUS_PX: f32 = 10.0;
+pub const DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX: f32 = 9.0;
+
+pub fn disclosure_header_corner_radii_for_body_height(body_height_px: f32) -> (f32, f32, f32, f32) {
+    let r = DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX;
+    let bottom = (r - body_height_px.max(0.0)).clamp(0.0, r);
+    (r, r, bottom, bottom)
+}
+
+pub fn disclosure_divider_docking_metrics(body_height_px: f32) -> (f32, f32) {
+    let r = DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX;
+    let h = body_height_px.max(0.0);
+    let inset_px = if h >= r {
+        0.0
+    } else {
+        let dy = r - h;
+        (r - (r * r - dy * dy).max(0.0).sqrt()).ceil()
+    };
+    let opacity = (h / (r + 3.0)).clamp(0.0, 1.0);
+    (inset_px, opacity)
+}
+
+pub fn disclosure_header_corner_radii_px(expanded: bool) -> (f32, f32, f32, f32) {
+    disclosure_header_corner_radii_for_body_height(if expanded {
+        DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX
+    } else {
+        0.0
+    })
+}
+
+pub fn disclosure_header_fill(
+    palette: UiPalette,
+    hover: f32,
+    active: f32,
+    press: f32,
+) -> Option<Hsla> {
+    let emph = hover.clamp(0.0, 1.0).max(active.clamp(0.0, 1.0) * 0.35);
+    let press_clamped = press.clamp(0.0, 1.0);
+    if emph <= 1e-3 && press_clamped <= 1e-3 {
+        None
+    } else {
+        Some(apply_press_tint(
+            lerp_hsla(palette.card_bg, palette.card_hover_bg, emph),
+            press_clamped * 0.65,
+        ))
+    }
+}
+
 #[derive(IntoElement)]
+pub struct SidebarNavItem {
+    id: ElementId,
+    label: SharedString,
+    icon: Option<IconGlyph>,
+    selected: bool,
+    palette: UiPalette,
+    on_click: Option<ClickHandler>,
+}
+
+impl SidebarNavItem {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            icon: None,
+            selected,
+            palette: UiPalette::default(),
+            on_click: None,
+        }
+    }
+
+    pub fn icon(mut self, icon: IconGlyph) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SidebarNavItemVisuals {
+    bg: Option<Hsla>,
+    border: Option<Hsla>,
+    text_color: Hsla,
+    icon_color: Hsla,
+    indicator_height_px: f32,
+    indicator_alpha: f32,
+}
+
+fn resolve_sidebar_nav_item_visuals(p: UiPalette, frame: MotionFrame) -> SidebarNavItemVisuals {
+    let active_t = frame.active.clamp(0.0, 1.0);
+    let hover_t = frame.hover.clamp(0.0, 1.0);
+    let active_rest_bg = lerp_hsla(p.card_hover_bg, p.accent_bg, 0.22);
+    let active_border = lerp_hsla(p.card_hover_border, p.accent_border, 0.38);
+
+    let idle_bg = lerp_optional_hsla(None, Some(p.card_hover_bg), hover_t);
+    let bg = lerp_optional_hsla(idle_bg, Some(active_rest_bg), active_t);
+    let border = lerp_optional_hsla(None, Some(active_border), active_t);
+    let idle_fg = lerp_hsla(p.text_secondary, p.text_strong, hover_t);
+    let text_color = lerp_hsla(idle_fg, p.text_strong, active_t);
+    let icon_active_fg = lerp_hsla(p.link, p.text_strong, 0.45);
+    let icon_color = lerp_hsla(idle_fg, icon_active_fg, active_t);
+
+    SidebarNavItemVisuals {
+        bg,
+        border,
+        text_color,
+        icon_color,
+        indicator_height_px: 16.0 * active_t,
+        indicator_alpha: active_t,
+    }
+}
+
+fn configure_sidebar_nav_motion(motion: InteractiveMotion, selected: bool) -> InteractiveMotion {
+    motion.active(selected).pressable(false)
+}
+
+impl RenderOnce for SidebarNavItem {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let id = self.id;
+        let label = self.label;
+        let icon = self.icon;
+        let selected = self.selected;
+        let on_click = self.on_click;
+
+        configure_sidebar_nav_motion(
+            InteractiveMotion::new(id.clone(), move |frame| {
+                let vis = resolve_sidebar_nav_item_visuals(p, frame);
+
+                let mut row = div()
+                    .id(id)
+                    .w_full()
+                    .h(px(38.0))
+                    .pl(px(8.0))
+                    .pr(px(12.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(9.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(vis.border.unwrap_or(Hsla::transparent_black()))
+                    .text_size(px(15.0))
+                    .line_height(px(20.0))
+                    .text_color(vis.text_color);
+
+                if let Some(bg_c) = vis.bg {
+                    row = row.bg(bg_c);
+                }
+
+                row = row.child(
+                    div()
+                        .w(px(3.0))
+                        .h(px(vis.indicator_height_px))
+                        .flex_shrink_0()
+                        .rounded(px(99.0))
+                        .bg(p.accent_border.opacity(vis.indicator_alpha)),
+                );
+
+                if let Some(glyph) = icon {
+                    row = row.child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(VectorIcon::new(glyph).size(16.0).color(vis.icon_color)),
+                    );
+                }
+
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .child(UiLabel::new(label)),
+                );
+
+                if let Some(handler) = on_click {
+                    row.on_click(handler)
+                } else {
+                    row
+                }
+            }),
+            selected,
+        )
+    }
+}
+
+struct BoundsProbe {
+    inner: Option<AnyElement>,
+    on_bounds: Box<dyn Fn(Bounds<Pixels>)>,
+}
+
+impl BoundsProbe {
+    fn new(inner: impl IntoElement, on_bounds: impl Fn(Bounds<Pixels>) + 'static) -> Self {
+        Self {
+            inner: Some(inner.into_any_element()),
+            on_bounds: Box::new(on_bounds),
+        }
+    }
+}
+
+impl Element for BoundsProbe {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut inner = self
+            .inner
+            .take()
+            .expect("BoundsProbe::request_layout called once");
+        let layout_id = inner.request_layout(window, cx);
+        (layout_id, inner)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        inner: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        (self.on_bounds)(bounds);
+        inner.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        inner: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        inner.paint(window, cx);
+    }
+}
+
+/// Critically damped vertical height + opacity spring container that smoothly expands (`0 -> H`)
+/// and collapses (`H -> 0`) arbitrary content without mounting children when settled closed.
+pub struct AnimatedCollapse {
+    id: ElementId,
+    open: bool,
+    top_gap_px: f32,
+    builder: Option<Box<dyn FnOnce() -> AnyElement>>,
+}
+
+impl AnimatedCollapse {
+    pub fn new<E: IntoElement + 'static>(
+        id: impl Into<ElementId>,
+        open: bool,
+        builder: impl FnOnce() -> E + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            open,
+            top_gap_px: 0.0,
+            builder: Some(Box::new(move || builder().into_any_element())),
+        }
+    }
+
+    pub fn top_gap_px(mut self, top_gap_px: f32) -> Self {
+        self.top_gap_px = top_gap_px.max(0.0);
+        self
+    }
+}
+
+impl Element for AnimatedCollapse {
+    type RequestLayoutState = Option<AnyElement>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let reduce_motion = cx.reduce_motion();
+        let open = self.open;
+        let top_gap_px = self.top_gap_px;
+
+        window.with_element_state(
+            global_id.expect("AnimatedCollapse has ElementId"),
+            |state: Option<(CollapseMotionState, Rc<Cell<Option<f32>>>)>, window| {
+                let now = Instant::now();
+                let (mut motion, cell) = state.unwrap_or_else(|| {
+                    (
+                        CollapseMotionState::new(open, now),
+                        Rc::new(Cell::new(None)),
+                    )
+                });
+                let frame = motion.step(open, cell.get(), now, reduce_motion);
+                if !frame.settled {
+                    window.request_animation_frame();
+                }
+
+                if !frame.should_render {
+                    let style = Style {
+                        size: Size {
+                            width: relative(1.0).into(),
+                            height: px(0.0).into(),
+                        },
+                        ..Default::default()
+                    };
+                    let layout_id = window.request_layout(style, [], cx);
+                    return ((layout_id, None), (motion, cell));
+                }
+
+                let content = (self
+                    .builder
+                    .take()
+                    .expect("AnimatedCollapse::request_layout called once"))(
+                );
+                let mut inner_div = div().w_full().flex_shrink_0();
+                if top_gap_px > 0.0 {
+                    inner_div = inner_div.pt(px(top_gap_px));
+                }
+                if !frame.settled {
+                    inner_div = inner_div.opacity(frame.content_opacity);
+                }
+                let cell_probe = cell.clone();
+                let probed = BoundsProbe::new(inner_div.child(content), move |b| {
+                    let h = f32::from(b.size.height);
+                    if h > 0.5 {
+                        cell_probe.set(Some(h));
+                    }
+                });
+
+                let mut outer = if let Some(h_px) = frame.explicit_extent_px {
+                    let child_el = if frame.slide_offset_px > 0.01 {
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .mt(px(-frame.slide_offset_px))
+                            .child(probed)
+                            .into_any_element()
+                    } else {
+                        probed.into_any_element()
+                    };
+                    div()
+                        .w_full()
+                        .h(px(h_px))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(child_el)
+                        .into_any_element()
+                } else {
+                    probed.into_any_element()
+                };
+                let layout_id = outer.request_layout(window, cx);
+                ((layout_id, Some(outer)), (motion, cell))
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        if let Some(el) = child {
+            el.prepaint(window, cx);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(el) = child {
+            el.paint(window, cx);
+        }
+    }
+}
+
+/// Critically damped horizontal width + opacity spring container for inline action controls
+/// (such as per-row shortcut `↻` reset buttons and `"Press keys..."` append chips).
+pub struct AnimatedHorizontalReveal {
+    id: ElementId,
+    open: bool,
+    leading_gap_px: f32,
+    animate_on_mount: bool,
+    on_settled_closed: Option<Box<dyn FnOnce()>>,
+    builder: Option<Box<dyn FnOnce() -> AnyElement>>,
+}
+
+impl AnimatedHorizontalReveal {
+    pub fn new<E: IntoElement + 'static>(
+        id: impl Into<ElementId>,
+        open: bool,
+        builder: impl FnOnce() -> E + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            open,
+            leading_gap_px: 0.0,
+            animate_on_mount: false,
+            on_settled_closed: None,
+            builder: Some(Box::new(move || builder().into_any_element())),
+        }
+    }
+
+    pub fn leading_gap_px(mut self, gap_px: f32) -> Self {
+        self.leading_gap_px = gap_px.max(0.0);
+        self
+    }
+
+    pub fn animate_on_mount(mut self, animate: bool) -> Self {
+        self.animate_on_mount = animate;
+        self
+    }
+
+    pub fn on_settled_closed(mut self, callback: impl FnOnce() + 'static) -> Self {
+        self.on_settled_closed = Some(Box::new(callback));
+        self
+    }
+}
+
+impl Element for AnimatedHorizontalReveal {
+    type RequestLayoutState = Option<AnyElement>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let reduce_motion = cx.reduce_motion();
+        let open = self.open;
+        let leading_gap_px = self.leading_gap_px;
+        let animate_on_mount = self.animate_on_mount;
+
+        window.with_element_state(
+            global_id.expect("AnimatedHorizontalReveal has ElementId"),
+            |state: Option<(CollapseMotionState, Rc<Cell<Option<f32>>>)>, window| {
+                let now = Instant::now();
+                let (mut motion, cell) = state.unwrap_or_else(|| {
+                    let initial_open = if animate_on_mount { false } else { open };
+                    (
+                        CollapseMotionState::new_inline(initial_open, now),
+                        Rc::new(Cell::new(None)),
+                    )
+                });
+                let frame = motion.step(open, cell.get(), now, reduce_motion);
+                if !frame.settled {
+                    window.request_animation_frame();
+                }
+
+                if !frame.should_render {
+                    if let Some(cb) = self.on_settled_closed.take() {
+                        cb();
+                    }
+                    let style = Style {
+                        size: Size {
+                            width: px(0.0).into(),
+                            height: px(0.0).into(),
+                        },
+                        ..Default::default()
+                    };
+                    let layout_id = window.request_layout(style, [], cx);
+                    return ((layout_id, None), (motion, cell));
+                }
+
+                let content = (self
+                    .builder
+                    .take()
+                    .expect("AnimatedHorizontalReveal::request_layout called once"))(
+                );
+                let mut inner_div = div().flex_shrink_0().flex().flex_row().items_center();
+                if leading_gap_px > 0.0 {
+                    inner_div = inner_div.pl(px(leading_gap_px));
+                }
+                if !frame.settled {
+                    inner_div = inner_div.opacity(frame.phase.clamp(0.0, 1.0));
+                }
+                let cell_probe = cell.clone();
+                let probed = BoundsProbe::new(inner_div.child(content), move |b| {
+                    let w = f32::from(b.size.width);
+                    if w > 0.5 {
+                        cell_probe.set(Some(w));
+                    }
+                });
+
+                let mut outer = if let Some(w_px) = frame.explicit_extent_px {
+                    div()
+                        .w(px(w_px))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .overflow_hidden()
+                        .child(probed)
+                        .into_any_element()
+                } else {
+                    probed.into_any_element()
+                };
+                let layout_id = outer.request_layout(window, cx);
+                ((layout_id, Some(outer)), (motion, cell))
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        if let Some(el) = child {
+            el.prepaint(window, cx);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(el) = child {
+            el.paint(window, cx);
+        }
+    }
+}
+
 pub struct DisclosureCard {
     id: ElementId,
     title: SharedString,
@@ -4706,7 +5311,7 @@ pub struct DisclosureCard {
     expanded: bool,
     palette: UiPalette,
     on_toggle: Option<ClickHandler>,
-    body: Option<AnyElement>,
+    body: Option<Box<dyn FnOnce() -> AnyElement>>,
 }
 
 impl DisclosureCard {
@@ -4740,116 +5345,1739 @@ impl DisclosureCard {
         self
     }
 
-    pub fn body(mut self, body: impl IntoElement) -> Self {
-        self.body = Some(body.into_any_element());
+    pub fn body(self, body: impl IntoElement + 'static) -> Self {
+        self.body_fn(move || body)
+    }
+
+    pub fn body_fn<E: IntoElement + 'static>(
+        mut self,
+        builder: impl FnOnce() -> E + 'static,
+    ) -> Self {
+        self.body = Some(Box::new(move || builder().into_any_element()));
         self
     }
 }
 
-impl RenderOnce for DisclosureCard {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+struct DisclosureCardElementState {
+    collapse: CollapseMotionState,
+    divider_height_cell: Rc<Cell<f32>>,
+    body_height_cell: Rc<Cell<Option<f32>>>,
+}
+
+impl Element for DisclosureCard {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
         let p = self.palette;
-        let base_id = self.id;
+        let base_id = self.id.clone();
         let header_id =
             ElementId::NamedChild(Arc::new(base_id.clone()), SharedString::from("header"));
-        let reveal_id =
-            ElementId::NamedChild(Arc::new(base_id.clone()), SharedString::from("reveal"));
         let expanded = self.expanded;
-        let title = self.title;
-        let badge = self.badge;
-        let on_toggle = self.on_toggle;
+        let title = self.title.clone();
+        let badge = self.badge.clone();
+        let on_toggle = self.on_toggle.take();
+        let body_builder = self.body.take();
+        let has_body = body_builder.is_some();
+        let reduce_motion = cx.reduce_motion();
 
-        let header = InteractiveMotion::new(header_id.clone(), move |frame| {
-            let emph = frame.hover.max(frame.active * 0.35);
-            let header_bg = apply_press_tint(
-                lerp_hsla(p.card_bg, p.card_hover_bg, emph),
-                frame.press * 0.65,
-            );
-            let chevron_color = lerp_hsla(p.text_secondary, p.text_strong, frame.hover);
-            let chevron_angle = frame.active * std::f32::consts::PI;
+        window.with_element_state(
+            global_id.expect("DisclosureCard has ElementId"),
+            |state: Option<DisclosureCardElementState>, window| {
+                let now = Instant::now();
+                let mut st = state.unwrap_or_else(|| DisclosureCardElementState {
+                    collapse: CollapseMotionState::new(expanded && has_body, now),
+                    divider_height_cell: Rc::new(Cell::new(1.0)),
+                    body_height_cell: Rc::new(Cell::new(None)),
+                });
 
-            let mut row = div()
-                .id(header_id)
-                .w_full()
-                .px(px(16.0))
-                .py(px(13.0))
+                let collapse_frame = st.collapse.step(
+                    expanded && has_body,
+                    st.body_height_cell.get(),
+                    now,
+                    reduce_motion,
+                );
+                if !collapse_frame.settled {
+                    window.request_animation_frame();
+                }
+
+                let phase = collapse_frame.phase;
+                let current_body_height_px = if !has_body || !collapse_frame.should_render {
+                    0.0
+                } else if let Some(h_px) = collapse_frame.explicit_extent_px {
+                    h_px
+                } else {
+                    st.collapse
+                        .measured_extent_px()
+                        .unwrap_or(DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX)
+                };
+
+                let border_color = lerp_hsla(p.card_border, p.card_hover_border, phase);
+                let (tl, tr, br, bl) =
+                    disclosure_header_corner_radii_for_body_height(current_body_height_px);
+                let (div_inset_px, div_opacity) =
+                    disclosure_divider_docking_metrics(current_body_height_px);
+
+                let header = InteractiveMotion::new(header_id.clone(), move |frame| {
+                    let header_bg = disclosure_header_fill(p, frame.hover, phase, frame.press);
+                    let chevron_color = lerp_hsla(p.text_secondary, p.text_strong, frame.hover);
+                    let chevron_angle = phase * std::f32::consts::PI;
+
+                    let mut row = div()
+                        .id(header_id)
+                        .w_full()
+                        .px(px(16.0))
+                        .py(px(13.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .rounded_tl(px(tl))
+                        .rounded_tr(px(tr))
+                        .rounded_br(px(br))
+                        .rounded_bl(px(bl))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(15.0))
+                                .line_height(px(22.0))
+                                .text_color(p.text_strong)
+                                .child(title),
+                        );
+
+                    if let Some(bg_color) = header_bg {
+                        row = row.bg(bg_color);
+                    }
+
+                    if let Some(badge_str) = badge {
+                        row = row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(p.control_bg)
+                                .border_1()
+                                .border_color(p.control_border)
+                                .text_size(px(14.0))
+                                .line_height(px(20.0))
+                                .text_color(p.text_secondary)
+                                .child(badge_str),
+                        );
+                    }
+
+                    row = row.child(
+                        VectorIcon::new(IconGlyph::ChevronDown)
+                            .size(16.0)
+                            .color(chevron_color)
+                            .rotate(chevron_angle),
+                    );
+
+                    if let Some(handler) = on_toggle {
+                        row = row.on_click(handler);
+                    }
+                    row
+                });
+
+                let mut card = div()
+                    .id(base_id)
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(DISCLOSURE_CARD_OUTER_RADIUS_PX))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(border_color)
+                    .overflow_hidden()
+                    .child(header);
+
+                if collapse_frame.should_render
+                    && let Some(body_fn) = body_builder
+                {
+                    let divider_wrap = div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(div_inset_px))
+                        .opacity(div_opacity)
+                        .child(Divider::dialog().palette(p));
+                    let div_h_probe = st.divider_height_cell.clone();
+                    let probed_divider = BoundsProbe::new(divider_wrap, move |b| {
+                        let dh = f32::from(b.size.height);
+                        if dh > 0.1 {
+                            div_h_probe.set(dh);
+                        }
+                    });
+
+                    let mut content_div =
+                        div().w_full().flex_shrink_0().p(px(16.0)).child(body_fn());
+                    if !collapse_frame.settled {
+                        content_div = content_div.opacity(collapse_frame.content_opacity);
+                    }
+
+                    let cell_probe = st.body_height_cell.clone();
+                    let div_h_for_total = st.divider_height_cell.clone();
+                    let probed_content = BoundsProbe::new(content_div, move |b| {
+                        let ch = f32::from(b.size.height);
+                        if ch > 0.5 {
+                            cell_probe.set(Some(div_h_for_total.get() + ch));
+                        }
+                    });
+
+                    let body_el = if let Some(h_px) = collapse_frame.explicit_extent_px {
+                        let shifted_content = if collapse_frame.slide_offset_px > 0.01 {
+                            div()
+                                .w_full()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .mt(px(-collapse_frame.slide_offset_px))
+                                        .child(probed_content),
+                                )
+                                .into_any_element()
+                        } else {
+                            probed_content.into_any_element()
+                        };
+                        div()
+                            .w_full()
+                            .h(px(h_px))
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(probed_divider)
+                            .child(shifted_content)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .child(probed_divider)
+                            .child(probed_content)
+                            .into_any_element()
+                    };
+                    card = card.child(body_el);
+                }
+
+                let mut any = card.into_any_element();
+                let layout_id = any.request_layout(window, cx);
+                ((layout_id, any), st)
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.paint(window, cx);
+    }
+}
+
+pub const SHORTCUT_CHIP_REMOVE_WIDTH_PX: f32 = 24.0;
+pub const SHORTCUT_CHIP_OUTER_OVERHEAD_NO_REMOVE_PX: f32 = 22.0;
+pub const SHORTCUT_CHIP_OUTER_OVERHEAD_WITH_REMOVE_PX: f32 = 43.0;
+
+pub(crate) fn shortcut_chip_target_outer_width(
+    label_width_px: f32,
+    recording: bool,
+    has_remove_action: bool,
+) -> f32 {
+    let overhead = if !recording && has_remove_action {
+        SHORTCUT_CHIP_OUTER_OVERHEAD_WITH_REMOVE_PX
+    } else {
+        SHORTCUT_CHIP_OUTER_OVERHEAD_NO_REMOVE_PX
+    };
+    (label_width_px + overhead).max(overhead)
+}
+
+const CHIP_WIDTH_SETTLE_POS_EPSILON_PX: f32 = 0.35;
+const CHIP_WIDTH_SETTLE_VEL_EPSILON_PX: f32 = 4.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChipWidthSignature {
+    label: SharedString,
+    recording: bool,
+    has_remove_action: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ChipWidthSpringState {
+    last_sig: Option<ChipWidthSignature>,
+    target_outer_w: Option<f32>,
+    waiting_for_measure: bool,
+    spring: SpringState,
+    initialized_spring: bool,
+    settled: bool,
+    was_animating: bool,
+    updated_at: Instant,
+}
+
+impl ChipWidthSpringState {
+    pub fn new() -> Self {
+        Self {
+            last_sig: None,
+            target_outer_w: None,
+            waiting_for_measure: false,
+            spring: SpringState::default(),
+            initialized_spring: false,
+            settled: true,
+            was_animating: false,
+            updated_at: Instant::now(),
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        label: &SharedString,
+        recording: bool,
+        has_remove_action: bool,
+        measured_label_w: Option<f32>,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> (Option<f32>, bool) {
+        let sig = ChipWidthSignature {
+            label: label.clone(),
+            recording,
+            has_remove_action,
+        };
+
+        if reduce_motion {
+            self.last_sig = Some(sig);
+            self.waiting_for_measure = false;
+            if let Some(lw) = measured_label_w
+                && lw > 0.5
+            {
+                let tw = shortcut_chip_target_outer_width(lw, recording, has_remove_action);
+                self.target_outer_w = Some(tw);
+                self.spring = SpringState {
+                    position: tw,
+                    velocity: 0.0,
+                };
+                self.initialized_spring = true;
+            }
+            self.settled = true;
+            self.was_animating = false;
+            self.updated_at = now;
+            return (None, true);
+        }
+
+        if self.last_sig.is_none() {
+            self.last_sig = Some(sig);
+            self.waiting_for_measure = false;
+            if let Some(lw) = measured_label_w
+                && lw > 0.5
+            {
+                let tw = shortcut_chip_target_outer_width(lw, recording, has_remove_action);
+                self.target_outer_w = Some(tw);
+                self.spring = SpringState {
+                    position: tw,
+                    velocity: 0.0,
+                };
+                self.initialized_spring = true;
+            }
+            self.settled = true;
+            self.was_animating = false;
+            self.updated_at = now;
+            return (None, true);
+        }
+
+        if self.last_sig.as_ref() != Some(&sig) {
+            if !self.initialized_spring
+                && let (Some(prev_sig), Some(prev_lw)) = (&self.last_sig, measured_label_w)
+                && prev_lw > 0.5
+            {
+                let prev_w = shortcut_chip_target_outer_width(
+                    prev_lw,
+                    prev_sig.recording,
+                    prev_sig.has_remove_action,
+                );
+                self.spring = SpringState {
+                    position: prev_w,
+                    velocity: 0.0,
+                };
+                self.initialized_spring = true;
+            }
+            self.last_sig = Some(sig);
+            if self.initialized_spring {
+                self.waiting_for_measure = true;
+                self.settled = false;
+                self.was_animating = true;
+                self.updated_at = now;
+                return (Some(self.spring.position.max(1.0)), false);
+            }
+            self.settled = true;
+            self.was_animating = false;
+            self.updated_at = now;
+            return (None, true);
+        }
+
+        if let Some(lw) = measured_label_w
+            && lw > 0.5
+        {
+            let tw = shortcut_chip_target_outer_width(lw, recording, has_remove_action);
+            self.target_outer_w = Some(tw);
+            if !self.initialized_spring {
+                self.spring = SpringState {
+                    position: tw,
+                    velocity: 0.0,
+                };
+                self.initialized_spring = true;
+            } else if self.settled {
+                self.spring.position = tw;
+            }
+        }
+        self.waiting_for_measure = false;
+
+        if !self.settled {
+            let Some(target_w) = self.target_outer_w else {
+                self.settled = true;
+                self.was_animating = false;
+                self.updated_at = now;
+                return (None, true);
+            };
+            let raw_dt = now
+                .saturating_duration_since(self.updated_at)
+                .as_secs_f32()
+                .min(0.05);
+            let dt = if self.was_animating {
+                raw_dt
+            } else {
+                raw_dt.min(1.0 / 60.0)
+            };
+            self.updated_at = now;
+            let cfg = spring_for_duration_ms(190, 1.0).unwrap_or_else(effects_standard_spring);
+            if dt > 0.0 {
+                self.spring = cfg.step(self.spring, target_w, dt);
+            }
+            if (self.spring.position - target_w).abs() <= CHIP_WIDTH_SETTLE_POS_EPSILON_PX
+                && self.spring.velocity.abs() <= CHIP_WIDTH_SETTLE_VEL_EPSILON_PX
+            {
+                self.spring = SpringState {
+                    position: target_w,
+                    velocity: 0.0,
+                };
+                self.settled = true;
+                self.was_animating = false;
+                return (None, true);
+            }
+            self.was_animating = true;
+            return (Some(self.spring.position.max(1.0)), false);
+        }
+
+        self.updated_at = now;
+        self.was_animating = false;
+        (None, true)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChipSlotKind {
+    Empty,
+    Binding(String),
+    AppendRecording,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChipSlotRecord {
+    pub uid: u64,
+    pub kind: ChipSlotKind,
+    pub frozen_label: SharedString,
+    pub frozen_has_remove: bool,
+    pub frozen_muted: bool,
+    pub frozen_recording: bool,
+    pub animate_on_mount: bool,
+    pub closing: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ShortcutChipSlotReconciler {
+    initialized: bool,
+    next_uid: u64,
+    slots: Vec<ChipSlotRecord>,
+}
+
+impl ShortcutChipSlotReconciler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn slots(&self) -> &[ChipSlotRecord] {
+        &self.slots
+    }
+
+    fn new_slot(&mut self, kind: ChipSlotKind, animate_on_mount: bool) -> ChipSlotRecord {
+        self.next_uid += 1;
+        ChipSlotRecord {
+            uid: self.next_uid,
+            kind,
+            frozen_label: SharedString::default(),
+            frozen_has_remove: false,
+            frozen_muted: false,
+            frozen_recording: false,
+            animate_on_mount,
+            closing: false,
+        }
+    }
+
+    pub fn prune_settled_closed(&mut self, closed_uids: &[u64]) {
+        if !closed_uids.is_empty() {
+            self.slots
+                .retain(|s| !(s.closing && closed_uids.contains(&s.uid)));
+        }
+    }
+
+    pub fn update_frozen_visuals(
+        &mut self,
+        uid: u64,
+        label: SharedString,
+        has_remove: bool,
+        muted: bool,
+        recording: bool,
+    ) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.uid == uid) {
+            slot.frozen_label = label;
+            slot.frozen_has_remove = has_remove;
+            slot.frozen_muted = muted;
+            slot.frozen_recording = recording;
+        }
+    }
+
+    pub fn reconcile(&mut self, bindings: &[String], has_append_recording: bool) {
+        if !self.initialized {
+            self.initialized = true;
+            if bindings.is_empty() {
+                let s = self.new_slot(ChipSlotKind::Empty, false);
+                self.slots.push(s);
+            } else {
+                for b in bindings {
+                    let s = self.new_slot(ChipSlotKind::Binding(b.clone()), false);
+                    self.slots.push(s);
+                }
+                if has_append_recording {
+                    let s = self.new_slot(ChipSlotKind::AppendRecording, false);
+                    self.slots.push(s);
+                }
+            }
+            return;
+        }
+
+        let live_indices: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (!s.closing).then_some(i))
+            .collect();
+
+        if bindings.is_empty() {
+            if let Some(&empty_idx) = live_indices
+                .iter()
+                .find(|&&i| self.slots[i].kind == ChipSlotKind::Empty)
+            {
+                for &i in &live_indices {
+                    if i != empty_idx {
+                        self.slots[i].closing = true;
+                    }
+                }
+            } else if let Some(&first_binding_idx) = live_indices
+                .iter()
+                .find(|&&i| matches!(self.slots[i].kind, ChipSlotKind::Binding(_)))
+            {
+                self.slots[first_binding_idx].kind = ChipSlotKind::Empty;
+                for &i in &live_indices {
+                    if i != first_binding_idx {
+                        self.slots[i].closing = true;
+                    }
+                }
+            } else {
+                for &i in &live_indices {
+                    self.slots[i].closing = true;
+                }
+                let s = self.new_slot(ChipSlotKind::Empty, true);
+                self.slots.push(s);
+            }
+            return;
+        }
+
+        if live_indices.len() == 1 && self.slots[live_indices[0]].kind == ChipSlotKind::Empty {
+            let idx0 = live_indices[0];
+            self.slots[idx0].kind = ChipSlotKind::Binding(bindings[0].clone());
+            for (insert_at, b) in (idx0 + 1..).zip(bindings.iter().skip(1)) {
+                let s = self.new_slot(ChipSlotKind::Binding(b.clone()), true);
+                self.slots.insert(insert_at, s);
+            }
+            if has_append_recording {
+                let s = self.new_slot(ChipSlotKind::AppendRecording, true);
+                self.slots.push(s);
+            }
+            return;
+        }
+
+        for &i in &live_indices {
+            if self.slots[i].kind == ChipSlotKind::Empty {
+                self.slots[i].closing = true;
+            }
+        }
+
+        let live_binding_slots: Vec<usize> = live_indices
+            .iter()
+            .copied()
+            .filter(|&i| matches!(self.slots[i].kind, ChipSlotKind::Binding(_)))
+            .collect();
+        let live_append_slot: Option<usize> = live_indices
+            .iter()
+            .copied()
+            .find(|&i| self.slots[i].kind == ChipSlotKind::AppendRecording);
+
+        let m = bindings.len();
+        let mut target_to_slot: Vec<Option<usize>> = vec![None; m];
+        let mut matched_slots: Vec<usize> = Vec::new();
+
+        for (t_idx, b) in bindings.iter().enumerate() {
+            if let Some(&s_idx) = live_binding_slots.iter().find(|&&s_idx| {
+                !matched_slots.contains(&s_idx)
+                    && matches!(&self.slots[s_idx].kind, ChipSlotKind::Binding(c) if c == b)
+            }) {
+                target_to_slot[t_idx] = Some(s_idx);
+                matched_slots.push(s_idx);
+            }
+        }
+
+        for (t_idx, b) in bindings.iter().enumerate() {
+            if target_to_slot[t_idx].is_none()
+                && let Some(&s_idx) = live_binding_slots.get(t_idx)
+                && !matched_slots.contains(&s_idx)
+            {
+                self.slots[s_idx].kind = ChipSlotKind::Binding(b.clone());
+                target_to_slot[t_idx] = Some(s_idx);
+                matched_slots.push(s_idx);
+            }
+        }
+
+        let mut append_promoted = false;
+        if !has_append_recording
+            && let Some(append_idx) = live_append_slot
+            && let Some(t_idx) = (0..m).rev().find(|&ti| target_to_slot[ti].is_none())
+        {
+            self.slots[append_idx].kind = ChipSlotKind::Binding(bindings[t_idx].clone());
+            target_to_slot[t_idx] = Some(append_idx);
+            matched_slots.push(append_idx);
+            append_promoted = true;
+        }
+
+        for &s_idx in &live_binding_slots {
+            if !matched_slots.contains(&s_idx) {
+                self.slots[s_idx].closing = true;
+            }
+        }
+
+        for (t_idx, b) in bindings.iter().enumerate() {
+            if target_to_slot[t_idx].is_none() {
+                let insert_pos = if t_idx == 0 {
+                    0
+                } else if let Some(prev_slot_idx) = target_to_slot[t_idx - 1] {
+                    prev_slot_idx + 1
+                } else {
+                    self.slots.len()
+                };
+                let new_rec = self.new_slot(ChipSlotKind::Binding(b.clone()), true);
+                self.slots.insert(insert_pos, new_rec);
+                for mapped in target_to_slot.iter_mut().flatten() {
+                    if *mapped >= insert_pos {
+                        *mapped += 1;
+                    }
+                }
+                target_to_slot[t_idx] = Some(insert_pos);
+            }
+        }
+
+        let current_live_append = if append_promoted {
+            None
+        } else {
+            self.slots
+                .iter()
+                .position(|s| !s.closing && s.kind == ChipSlotKind::AppendRecording)
+        };
+
+        if has_append_recording {
+            if current_live_append.is_none() {
+                if let Some(last) = self.slots.last_mut()
+                    && last.closing
+                    && last.kind == ChipSlotKind::AppendRecording
+                {
+                    last.closing = false;
+                } else {
+                    let s = self.new_slot(ChipSlotKind::AppendRecording, true);
+                    self.slots.push(s);
+                }
+            }
+        } else if let Some(app_idx) = current_live_append {
+            self.slots[app_idx].closing = true;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ShortcutChipVisuals {
+    pub bg: Hsla,
+    pub fg: Hsla,
+    pub outer_border: Hsla,
+    pub remove_width_px: f32,
+    pub remove_opacity: f32,
+}
+
+pub(crate) fn resolve_shortcut_chip_visuals(
+    p: UiPalette,
+    muted: bool,
+    has_remove_action: bool,
+    frame: MotionFrame,
+    change_pulse: f32,
+) -> ShortcutChipVisuals {
+    let active_t = frame.active.clamp(0.0, 1.0);
+    let hover_t = frame.hover.clamp(0.0, 1.0);
+    let pulse_t = change_pulse.clamp(0.0, 1.0);
+    let emph = active_t.max(pulse_t * 0.85);
+    let border_emph = active_t.max(pulse_t);
+
+    let rec_bg = lerp_hsla(p.control_bg, p.accent_bg, 0.26);
+    let rec_hover_bg = lerp_hsla(p.control_hover_bg, p.accent_bg, 0.34);
+    let base_fg = if muted {
+        lerp_hsla(p.text_muted, p.text_primary, active_t)
+    } else {
+        p.text_primary
+    };
+
+    let idle_bg = lerp_hsla(p.control_bg, p.control_hover_bg, hover_t);
+    let active_bg = lerp_hsla(rec_bg, rec_hover_bg, hover_t);
+    let bg = apply_press_tint(lerp_hsla(idle_bg, active_bg, emph), frame.press);
+    let fg = lerp_hsla(
+        lerp_hsla(base_fg, p.text_strong, hover_t),
+        p.text_strong,
+        emph,
+    );
+    let outer_border = lerp_hsla(p.control_border, p.accent_border, border_emph);
+
+    let rem_vis = if has_remove_action {
+        (1.0 - active_t).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ShortcutChipVisuals {
+        bg,
+        fg,
+        outer_border,
+        remove_width_px: SHORTCUT_CHIP_REMOVE_WIDTH_PX * rem_vis,
+        remove_opacity: rem_vis,
+    }
+}
+
+pub(crate) struct ChipValuePulseState {
+    last_steady_label: Option<SharedString>,
+    spring: SpringState,
+    settled: bool,
+    was_animating: bool,
+    updated_at: Instant,
+}
+
+impl ChipValuePulseState {
+    pub fn new() -> Self {
+        Self {
+            last_steady_label: None,
+            spring: SpringState::default(),
+            settled: true,
+            was_animating: false,
+            updated_at: Instant::now(),
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        label: &SharedString,
+        recording: bool,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> (f32, bool) {
+        if reduce_motion {
+            if recording {
+                if self.last_steady_label.is_none() {
+                    self.last_steady_label = Some(SharedString::from("__new_append__"));
+                }
+            } else {
+                self.last_steady_label = Some(label.clone());
+            }
+            self.spring = SpringState::default();
+            self.settled = true;
+            self.was_animating = false;
+            self.updated_at = now;
+            return (0.0, true);
+        }
+
+        if recording {
+            if self.last_steady_label.is_none() {
+                self.last_steady_label = Some(SharedString::from("__new_append__"));
+            }
+        } else {
+            match &self.last_steady_label {
+                None => {
+                    self.last_steady_label = Some(label.clone());
+                }
+                Some(prev) if prev != label => {
+                    self.last_steady_label = Some(label.clone());
+                    self.spring = SpringState {
+                        position: 1.0,
+                        velocity: 0.0,
+                    };
+                    self.settled = false;
+                    self.was_animating = false;
+                    self.updated_at = now;
+                    return (1.0, false);
+                }
+                Some(_) => {}
+            }
+        }
+
+        if !self.settled {
+            let raw_dt = now
+                .saturating_duration_since(self.updated_at)
+                .as_secs_f32()
+                .min(0.05);
+            let dt = if self.was_animating {
+                raw_dt
+            } else {
+                raw_dt.min(1.0 / 60.0)
+            };
+            let cfg = effects_standard_spring();
+            if dt > 0.0 {
+                self.spring = cfg.step(self.spring, 0.0, dt);
+            }
+            if cfg.is_settled(self.spring, 0.0, SPRING_SETTLE_EPSILON) {
+                self.spring = SpringState::default();
+                self.settled = true;
+            }
+        }
+        self.updated_at = now;
+        self.was_animating = !self.settled;
+        (self.spring.position.clamp(0.0, 1.0), self.settled)
+    }
+}
+
+pub(crate) struct ShortcutRowBorderMotionState {
+    recording_spring: SpringState,
+    conflict_spring: SpringState,
+    was_animating: bool,
+    updated_at: Instant,
+}
+
+impl ShortcutRowBorderMotionState {
+    pub fn new(recording: bool, conflict: bool, now: Instant) -> Self {
+        Self {
+            recording_spring: SpringState {
+                position: if recording { 1.0 } else { 0.0 },
+                velocity: 0.0,
+            },
+            conflict_spring: SpringState {
+                position: if conflict { 1.0 } else { 0.0 },
+                velocity: 0.0,
+            },
+            was_animating: false,
+            updated_at: now,
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        p: UiPalette,
+        recording: bool,
+        conflict: bool,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> (Hsla, bool) {
+        let rec_target = if recording { 1.0 } else { 0.0 };
+        let conf_target = if conflict { 1.0 } else { 0.0 };
+
+        let settled = if reduce_motion {
+            self.recording_spring = SpringState {
+                position: rec_target,
+                velocity: 0.0,
+            };
+            self.conflict_spring = SpringState {
+                position: conf_target,
+                velocity: 0.0,
+            };
+            true
+        } else {
+            let raw_dt = now
+                .saturating_duration_since(self.updated_at)
+                .as_secs_f32()
+                .min(0.05);
+            let dt = if self.was_animating {
+                raw_dt
+            } else {
+                raw_dt.min(1.0 / 60.0)
+            };
+            let cfg = effects_standard_spring();
+            if dt > 0.0 {
+                self.recording_spring = cfg.step(self.recording_spring, rec_target, dt);
+                self.conflict_spring = cfg.step(self.conflict_spring, conf_target, dt);
+            }
+            let rec_done = cfg.is_settled(self.recording_spring, rec_target, SPRING_SETTLE_EPSILON);
+            if rec_done {
+                self.recording_spring = SpringState {
+                    position: rec_target,
+                    velocity: 0.0,
+                };
+            }
+            let conf_done =
+                cfg.is_settled(self.conflict_spring, conf_target, SPRING_SETTLE_EPSILON);
+            if conf_done {
+                self.conflict_spring = SpringState {
+                    position: conf_target,
+                    velocity: 0.0,
+                };
+            }
+            rec_done && conf_done
+        };
+        self.updated_at = now;
+        self.was_animating = !settled;
+
+        let conflict_border = lerp_hsla(p.card_border, p.danger_border, 0.65);
+        let rec_c = lerp_hsla(
+            p.card_border,
+            p.accent_border,
+            self.recording_spring.position.clamp(0.0, 1.0),
+        );
+        let c = lerp_hsla(
+            rec_c,
+            conflict_border,
+            self.conflict_spring.position.clamp(0.0, 1.0),
+        );
+        (c, settled)
+    }
+}
+
+struct ShortcutChipElementState {
+    pulse: ChipValuePulseState,
+    width: ChipWidthSpringState,
+    label_w_cell: Rc<Cell<Option<f32>>>,
+}
+
+pub struct ShortcutChip {
+    id: ElementId,
+    label: SharedString,
+    recording: bool,
+    muted: bool,
+    palette: UiPalette,
+    on_click: Option<ClickHandler>,
+    on_remove: Option<(ElementId, ClickHandler)>,
+}
+
+impl ShortcutChip {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            recording: false,
+            muted: false,
+            palette: UiPalette::default(),
+            on_click: None,
+            on_remove: None,
+        }
+    }
+
+    pub fn recording(mut self, recording: bool) -> Self {
+        self.recording = recording;
+        self
+    }
+
+    pub fn muted(mut self, muted: bool) -> Self {
+        self.muted = muted;
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+
+    pub fn on_remove(
+        mut self,
+        remove_id: impl Into<ElementId>,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_remove = Some((remove_id.into(), Box::new(handler)));
+        self
+    }
+}
+
+impl Element for ShortcutChip {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let p = self.palette;
+        let id = self.id.clone();
+        let main_id = ElementId::NamedChild(Arc::new(id.clone()), SharedString::from("main"));
+        let label = self.label.clone();
+        let recording = self.recording;
+        let muted = self.muted;
+        let on_click = self.on_click.take();
+        let on_remove = self.on_remove.take();
+        let has_remove_action = on_remove.is_some();
+        let reduce_motion = cx.reduce_motion();
+
+        window.with_element_state(
+            global_id.expect("ShortcutChip has ElementId"),
+            |state: Option<ShortcutChipElementState>, window| {
+                let now = Instant::now();
+                let mut st = state.unwrap_or_else(|| ShortcutChipElementState {
+                    pulse: ChipValuePulseState::new(),
+                    width: ChipWidthSpringState::new(),
+                    label_w_cell: Rc::new(Cell::new(None)),
+                });
+                let (pulse, pulse_settled) = st.pulse.step(&label, recording, now, reduce_motion);
+                let (explicit_outer_w, width_settled) = st.width.step(
+                    &label,
+                    recording,
+                    has_remove_action,
+                    st.label_w_cell.get(),
+                    now,
+                    reduce_motion,
+                );
+                if !pulse_settled || !width_settled {
+                    window.request_animation_frame();
+                }
+
+                let cell_probe = st.label_w_cell.clone();
+                let motion = InteractiveMotion::new(main_id.clone(), move |frame| {
+                    let vis =
+                        resolve_shortcut_chip_visuals(p, muted, has_remove_action, frame, pulse);
+                    let show_rem_slot = vis.remove_width_px > 0.25 && on_remove.is_some();
+                    let right_pad = if has_remove_action {
+                        7.0 + 3.0 * frame.active.clamp(0.0, 1.0)
+                    } else {
+                        10.0
+                    };
+
+                    let probed_label = BoundsProbe::new(
+                        div().flex_shrink_0().child(UiLabel::new(label)),
+                        move |b| {
+                            let w = f32::from(b.size.width);
+                            if w > 0.5 {
+                                cell_probe.set(Some(w));
+                            }
+                        },
+                    );
+
+                    let mut btn = div()
+                        .id(main_id)
+                        .h(px(28.0))
+                        .pl(px(10.0))
+                        .pr(px(right_pad))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .bg(vis.bg)
+                        .text_size(px(13.0))
+                        .line_height(px(18.0))
+                        .text_color(vis.fg);
+
+                    if explicit_outer_w.is_some() {
+                        btn = btn.flex_1().min_w(px(0.0)).child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(probed_label),
+                        );
+                    } else {
+                        btn = btn
+                            .flex_shrink_0()
+                            .child(div().flex().flex_row().items_center().child(probed_label));
+                    }
+
+                    if show_rem_slot {
+                        btn = btn.rounded_l(px(5.0));
+                    } else {
+                        btn = btn.rounded(px(5.0));
+                    }
+
+                    if let Some(handler) = on_click {
+                        btn = btn.on_click(handler);
+                    }
+
+                    let mut shell = div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(vis.outer_border)
+                        .bg(vis.bg)
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(btn);
+
+                    if let Some(w_px) = explicit_outer_w {
+                        shell = shell.w(px(w_px));
+                    }
+
+                    if show_rem_slot && let Some((rem_id, rem_handler)) = on_remove {
+                        let rem_btn = InteractiveMotion::new(rem_id.clone(), move |rframe| {
+                            let bg = apply_press_tint(
+                                lerp_hsla(p.control_bg, p.control_hover_bg, rframe.hover),
+                                rframe.press,
+                            );
+                            let fg = lerp_hsla(p.text_muted, p.text_strong, rframe.hover);
+                            div()
+                                .id(rem_id)
+                                .w(px(SHORTCUT_CHIP_REMOVE_WIDTH_PX))
+                                .h(px(28.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_r(px(5.0))
+                                .border_l_1()
+                                .border_color(p.control_border.opacity(vis.remove_opacity))
+                                .bg(bg)
+                                .text_color(fg.opacity(vis.remove_opacity))
+                                .child(VectorIcon::new(IconGlyph::Close).size(11.0))
+                                .on_click(rem_handler)
+                        });
+                        shell = shell.child(
+                            div()
+                                .w(px(vis.remove_width_px))
+                                .h(px(28.0))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .opacity(vis.remove_opacity)
+                                .child(rem_btn),
+                        );
+                    }
+
+                    shell
+                })
+                .active(recording);
+
+                let mut any = motion.into_any_element();
+                let layout_id = any.request_layout(window, cx);
+                ((layout_id, any), st)
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.paint(window, cx);
+    }
+}
+
+pub struct ShortcutConflictBanner {
+    pub message: SharedString,
+    pub replace_id: ElementId,
+    pub replace_label: SharedString,
+    pub on_replace: ClickHandler,
+    pub cancel_id: ElementId,
+    pub cancel_label: SharedString,
+    pub on_cancel: ClickHandler,
+}
+
+#[derive(Clone)]
+struct CachedConflictVisuals {
+    message: SharedString,
+    replace_id: ElementId,
+    replace_label: SharedString,
+    cancel_id: ElementId,
+    cancel_label: SharedString,
+}
+
+pub struct ShortcutBindingChipSpec {
+    pub canonical: String,
+    pub label: SharedString,
+    pub recording: bool,
+    pub on_click: ClickHandler,
+    pub on_remove: ClickHandler,
+}
+
+pub struct ShortcutEmptyChipSpec {
+    pub label: SharedString,
+    pub muted: bool,
+    pub recording: bool,
+    pub on_click: ClickHandler,
+}
+
+pub struct ShortcutAppendChipSpec {
+    pub label: SharedString,
+    pub on_click: ClickHandler,
+}
+
+struct ShortcutRowElementState {
+    border: ShortcutRowBorderMotionState,
+    controls_height: AutoHeightSpringState,
+    controls_height_cell: Rc<Cell<Option<f32>>>,
+    last_conflict: Option<CachedConflictVisuals>,
+    reconciler: ShortcutChipSlotReconciler,
+    settled_closed_uids: Rc<RefCell<Vec<u64>>>,
+}
+
+#[doc(hidden)]
+pub struct ShortcutRowLayoutState {
+    child: AnyElement,
+    controls_height_cell: Rc<Cell<Option<f32>>>,
+    active_target_h: Option<f32>,
+    reduce_motion: bool,
+}
+
+pub struct ShortcutActionRow {
+    id: ElementId,
+    title: SharedString,
+    recording_active: bool,
+    empty_chip: Option<ShortcutEmptyChipSpec>,
+    binding_chips: Vec<ShortcutBindingChipSpec>,
+    append_chip: Option<ShortcutAppendChipSpec>,
+    trailing_controls: Vec<AnyElement>,
+    end_controls: Vec<AnyElement>,
+    conflict: Option<ShortcutConflictBanner>,
+    palette: UiPalette,
+}
+
+impl ShortcutActionRow {
+    pub fn new(id: impl Into<ElementId>, title: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            recording_active: false,
+            empty_chip: None,
+            binding_chips: Vec::new(),
+            append_chip: None,
+            trailing_controls: Vec::new(),
+            end_controls: Vec::new(),
+            conflict: None,
+            palette: UiPalette::default(),
+        }
+    }
+
+    pub fn recording_active(mut self, active: bool) -> Self {
+        self.recording_active = active;
+        self
+    }
+
+    pub fn empty_chip(mut self, spec: ShortcutEmptyChipSpec) -> Self {
+        self.empty_chip = Some(spec);
+        self
+    }
+
+    pub fn binding_chip(mut self, spec: ShortcutBindingChipSpec) -> Self {
+        self.binding_chips.push(spec);
+        self
+    }
+
+    pub fn append_chip(mut self, spec: ShortcutAppendChipSpec) -> Self {
+        self.append_chip = Some(spec);
+        self
+    }
+
+    pub fn control(mut self, element: impl IntoElement) -> Self {
+        self.trailing_controls.push(element.into_any_element());
+        self
+    }
+
+    /// Places a control in a pinned slot at the far right edge of the row, vertically centered
+    /// across all wrapped chip lines (used for the per-row Reset button).
+    pub fn end_control(mut self, element: impl IntoElement) -> Self {
+        self.end_controls.push(element.into_any_element());
+        self
+    }
+
+    pub fn conflict(mut self, banner: ShortcutConflictBanner) -> Self {
+        self.conflict = Some(banner);
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+}
+
+fn render_conflict_banner_box(
+    p: UiPalette,
+    cached: CachedConflictVisuals,
+    on_replace: Option<ClickHandler>,
+    on_cancel: Option<ClickHandler>,
+) -> gpui::Div {
+    let CachedConflictVisuals {
+        message,
+        replace_id,
+        replace_label,
+        cancel_id,
+        cancel_label,
+    } = cached;
+    let banner_bg = lerp_hsla(p.card_bg, p.danger_bg, 0.28);
+    let banner_border = lerp_hsla(p.card_border, p.danger_border, 0.55);
+
+    let mut replace_btn = Button::new(replace_id, replace_label)
+        .primary()
+        .size(ButtonSize::Sm)
+        .palette(p);
+    if let Some(cb) = on_replace {
+        replace_btn = replace_btn.on_click(cb);
+    }
+
+    let mut cancel_btn = Button::new(cancel_id, cancel_label)
+        .size(ButtonSize::Sm)
+        .palette(p);
+    if let Some(cb) = on_cancel {
+        cancel_btn = cancel_btn.on_click(cb);
+    }
+
+    div()
+        .w_full()
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(7.0))
+        .bg(banner_bg)
+        .border_1()
+        .border_color(banner_border)
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(180.0))
+                .text_size(px(14.0))
+                .line_height(px(20.0))
+                .text_color(p.danger_text)
+                .child(message),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .bg(header_bg)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(15.0))
-                        .line_height(px(22.0))
-                        .text_color(p.text_strong)
-                        .child(title),
+                .gap(px(6.0))
+                .child(replace_btn)
+                .child(cancel_btn),
+        )
+}
+
+impl Element for ShortcutActionRow {
+    type RequestLayoutState = ShortcutRowLayoutState;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let p = self.palette;
+        let base_id = self.id.clone();
+        let title = self.title.clone();
+        let recording_active = self.recording_active;
+        let mut empty_chip = self.empty_chip.take();
+        let mut binding_specs: Vec<Option<ShortcutBindingChipSpec>> =
+            self.binding_chips.drain(..).map(Some).collect();
+        let mut append_chip = self.append_chip.take();
+        let trailing_controls: Vec<AnyElement> = std::mem::take(&mut self.trailing_controls);
+        let end_controls: Vec<AnyElement> = std::mem::take(&mut self.end_controls);
+        let conflict = self.conflict.take();
+        let has_conflict = conflict.is_some();
+        let reduce_motion = cx.reduce_motion();
+
+        let canonical_list: Vec<String> = binding_specs
+            .iter()
+            .filter_map(|s| s.as_ref().map(|b| b.canonical.clone()))
+            .collect();
+        let has_append_recording = append_chip.is_some();
+
+        window.with_element_state(
+            global_id.expect("ShortcutActionRow has ElementId"),
+            |state: Option<ShortcutRowElementState>, window| {
+                let now = Instant::now();
+                let mut st = state.unwrap_or_else(|| ShortcutRowElementState {
+                    border: ShortcutRowBorderMotionState::new(recording_active, has_conflict, now),
+                    controls_height: AutoHeightSpringState::new(now),
+                    controls_height_cell: Rc::new(Cell::new(None)),
+                    last_conflict: None,
+                    reconciler: ShortcutChipSlotReconciler::new(),
+                    settled_closed_uids: Rc::new(RefCell::new(Vec::new())),
+                });
+
+                let (border_color, border_settled) =
+                    st.border
+                        .step(p, recording_active, has_conflict, now, reduce_motion);
+                let (explicit_controls_h, height_settled) =
+                    st.controls_height
+                        .step(st.controls_height_cell.get(), now, reduce_motion);
+                let active_target_h = st.controls_height.target_height_px();
+                if !border_settled || !height_settled {
+                    window.request_animation_frame();
+                }
+
+                {
+                    let mut closed = st.settled_closed_uids.borrow_mut();
+                    if !closed.is_empty() {
+                        st.reconciler.prune_settled_closed(&closed);
+                        closed.clear();
+                    }
+                }
+                st.reconciler
+                    .reconcile(&canonical_list, has_append_recording);
+
+                let mut controls_row = div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_y(px(6.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+                let slot_snapshots: Vec<ChipSlotRecord> = st.reconciler.slots().to_vec();
+                for slot in slot_snapshots {
+                    let uid = slot.uid;
+                    let reveal_id = ElementId::NamedChild(
+                        Arc::new(base_id.clone()),
+                        SharedString::from(format!("slot-rev-{uid}")),
+                    );
+                    let chip_id = ElementId::NamedChild(
+                        Arc::new(base_id.clone()),
+                        SharedString::from(format!("slot-chip-{uid}")),
+                    );
+                    let rem_id = ElementId::NamedChild(
+                        Arc::new(base_id.clone()),
+                        SharedString::from(format!("slot-rem-{uid}")),
+                    );
+
+                    if !slot.closing {
+                        let live_chip: Option<ShortcutChip> = match &slot.kind {
+                            ChipSlotKind::Binding(target_canonical) => {
+                                let found = binding_specs.iter_mut().find_map(|opt| {
+                                    if opt
+                                        .as_ref()
+                                        .is_some_and(|s| s.canonical == *target_canonical)
+                                    {
+                                        opt.take()
+                                    } else {
+                                        None
+                                    }
+                                });
+                                found.map(|spec| {
+                                    st.reconciler.update_frozen_visuals(
+                                        uid,
+                                        spec.label.clone(),
+                                        true,
+                                        false,
+                                        spec.recording,
+                                    );
+                                    ShortcutChip::new(chip_id, spec.label)
+                                        .recording(spec.recording)
+                                        .palette(p)
+                                        .on_click(spec.on_click)
+                                        .on_remove(rem_id, spec.on_remove)
+                                })
+                            }
+                            ChipSlotKind::Empty => empty_chip.take().map(|spec| {
+                                st.reconciler.update_frozen_visuals(
+                                    uid,
+                                    spec.label.clone(),
+                                    false,
+                                    spec.muted,
+                                    spec.recording,
+                                );
+                                ShortcutChip::new(chip_id, spec.label)
+                                    .muted(spec.muted)
+                                    .recording(spec.recording)
+                                    .palette(p)
+                                    .on_click(spec.on_click)
+                            }),
+                            ChipSlotKind::AppendRecording => append_chip.take().map(|spec| {
+                                st.reconciler.update_frozen_visuals(
+                                    uid,
+                                    spec.label.clone(),
+                                    false,
+                                    false,
+                                    true,
+                                );
+                                ShortcutChip::new(chip_id, spec.label)
+                                    .recording(true)
+                                    .palette(p)
+                                    .on_click(spec.on_click)
+                            }),
+                        };
+
+                        if let Some(chip) = live_chip {
+                            controls_row = controls_row.child(
+                                AnimatedHorizontalReveal::new(reveal_id, true, move || chip)
+                                    .leading_gap_px(6.0)
+                                    .animate_on_mount(slot.animate_on_mount),
+                            );
+                        }
+                    } else {
+                        let closed_sink = st.settled_closed_uids.clone();
+                        let frozen_label = slot.frozen_label;
+                        let frozen_muted = slot.frozen_muted;
+                        let frozen_rec = slot.frozen_recording;
+                        let frozen_rem = slot.frozen_has_remove;
+                        controls_row = controls_row.child(
+                            AnimatedHorizontalReveal::new(reveal_id, false, move || {
+                                let mut chip = ShortcutChip::new(chip_id, frozen_label)
+                                    .muted(frozen_muted)
+                                    .recording(frozen_rec)
+                                    .palette(p);
+                                if frozen_rem {
+                                    chip = chip.on_remove(rem_id, |_, _, _| {});
+                                }
+                                chip
+                            })
+                            .leading_gap_px(6.0)
+                            .on_settled_closed(move || {
+                                closed_sink.borrow_mut().push(uid);
+                            }),
+                        );
+                    }
+                }
+
+                for ctrl in trailing_controls {
+                    controls_row = controls_row.child(ctrl);
+                }
+
+                let height_probe_cell = st.controls_height_cell.clone();
+                let probed_controls = BoundsProbe::new(controls_row, move |b| {
+                    let h = f32::from(b.size.height);
+                    if h > 0.5 {
+                        height_probe_cell.set(Some(h));
+                    }
+                });
+                let mut controls_viewport = div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(probed_controls);
+                if let Some(h_px) = explicit_controls_h {
+                    controls_viewport = controls_viewport.h(px(h_px)).overflow_hidden();
+                }
+
+                let mut right_side = div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(controls_viewport);
+                for ctrl in end_controls {
+                    right_side = right_side.child(ctrl);
+                }
+
+                let top_row = div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(260.0))
+                            .text_size(px(16.0))
+                            .line_height(px(22.0))
+                            .text_color(p.text_strong)
+                            .child(title),
+                    )
+                    .child(right_side);
+
+                let mut active_handlers: Option<(ClickHandler, ClickHandler)> = None;
+                if let Some(banner) = conflict {
+                    st.last_conflict = Some(CachedConflictVisuals {
+                        message: banner.message,
+                        replace_id: banner.replace_id,
+                        replace_label: banner.replace_label,
+                        cancel_id: banner.cancel_id,
+                        cancel_label: banner.cancel_label,
+                    });
+                    active_handlers = Some((banner.on_replace, banner.on_cancel));
+                }
+
+                let conflict_collapse_id = ElementId::NamedChild(
+                    Arc::new(base_id.clone()),
+                    SharedString::from("conflict-collapse"),
                 );
+                let mut card = div()
+                    .id(base_id)
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(10.0))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(border_color)
+                    .child(top_row);
 
-            if let Some(badge_str) = badge {
-                row = row.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
-                        .bg(p.control_bg)
-                        .border_1()
-                        .border_color(p.control_border)
-                        .text_size(px(14.0))
-                        .line_height(px(20.0))
-                        .text_color(p.text_secondary)
-                        .child(badge_str),
-                );
-            }
+                if let Some(cached) = st.last_conflict.clone() {
+                    card = card.child(
+                        AnimatedCollapse::new(conflict_collapse_id, has_conflict, move || {
+                            let (on_rep, on_can) = match active_handlers {
+                                Some((r, c)) => (Some(r), Some(c)),
+                                None => (None, None),
+                            };
+                            render_conflict_banner_box(p, cached, on_rep, on_can)
+                        })
+                        .top_gap_px(10.0),
+                    );
+                }
 
-            row = row.child(
-                VectorIcon::new(IconGlyph::ChevronDown)
-                    .size(16.0)
-                    .color(chevron_color)
-                    .rotate(chevron_angle),
-            );
+                let mut any = card.into_any_element();
+                let layout_id = any.request_layout(window, cx);
+                let layout_state = ShortcutRowLayoutState {
+                    child: any,
+                    controls_height_cell: st.controls_height_cell.clone(),
+                    active_target_h,
+                    reduce_motion,
+                };
+                ((layout_id, layout_state), st)
+            },
+        )
+    }
 
-            if let Some(handler) = on_toggle {
-                row = row.on_click(handler);
-            }
-            row
-        })
-        .active(expanded)
-        .active_spring(Some(spatial_fast_spring()));
-
-        let border_color = if expanded {
-            p.card_hover_border
-        } else {
-            p.card_border
-        };
-
-        let mut card = div()
-            .id(base_id)
-            .w_full()
-            .flex()
-            .flex_col()
-            .rounded(px(10.0))
-            .bg(p.card_bg)
-            .border_1()
-            .border_color(border_color)
-            .overflow_hidden()
-            .child(header);
-
-        if expanded && let Some(body_el) = self.body {
-            card = card.child(Divider::dialog().palette(p)).child(
-                div().w_full().p(px(16.0)).child(body_el).with_animation(
-                    reveal_id,
-                    Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
-                    |el, t| el.opacity(t).mt(px(-4.0 * (1.0 - t))),
-                ),
-            );
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        state.child.prepaint(window, cx);
+        if AutoHeightSpringState::needs_reframe(
+            state.active_target_h,
+            state.controls_height_cell.get(),
+            state.reduce_motion,
+        ) {
+            window.request_animation_frame();
         }
+    }
 
-        card
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        state.child.paint(window, cx);
     }
 }
 
@@ -5540,5 +7768,382 @@ mod tests {
             resolve_tab_strip_overlay_scroll_bounds(true, 180.0, 240.0, 176.0),
             Some((180.0, 240.0))
         );
+    }
+
+    #[test]
+    fn disclosure_card_header_uses_concentric_inner_radii_and_transparent_resting_fill() {
+        let palette = UiPalette::dark();
+        assert_eq!(
+            disclosure_header_corner_radii_px(false),
+            (
+                DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX,
+                DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX,
+                DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX,
+                DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX,
+            )
+        );
+        assert_eq!(
+            disclosure_header_corner_radii_px(true),
+            (
+                DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX,
+                DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX,
+                0.0,
+                0.0,
+            )
+        );
+        assert_eq!(
+            DISCLOSURE_CARD_OUTER_RADIUS_PX - 1.0,
+            DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX
+        );
+
+        // Resting collapsed card paints no opaque child fill over the 1px curved border.
+        assert_eq!(disclosure_header_fill(palette, 0.0, 0.0, 0.0), None);
+        // Hover, active (expanded), or press smoothly reveals the header tint.
+        assert!(disclosure_header_fill(palette, 1.0, 0.0, 0.0).is_some());
+        assert!(disclosure_header_fill(palette, 0.0, 1.0, 0.0).is_some());
+        assert!(disclosure_header_fill(palette, 0.0, 0.0, 1.0).is_some());
+
+        // Header bottom corners must stay flush (`0.0px`) whenever the visible body below is
+        // `>= 9.0px` tall (no premature rounded pill inside an open card), and across the final
+        // `9.0px -> 0.0px` must track `(9.0 - h)` so they never bleed outside the `1px` arc.
+        assert_eq!(
+            disclosure_header_corner_radii_for_body_height(0.0),
+            (9.0, 9.0, 9.0, 9.0)
+        );
+        assert_eq!(
+            disclosure_header_corner_radii_for_body_height(4.0),
+            (9.0, 9.0, 5.0, 5.0)
+        );
+        assert_eq!(
+            disclosure_header_corner_radii_for_body_height(9.0),
+            (9.0, 9.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            disclosure_header_corner_radii_for_body_height(84.0),
+            (9.0, 9.0, 0.0, 0.0)
+        );
+
+        let r = DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX;
+        for h in [0.0_f32, 1.0, 2.5, 4.5, 7.0, 8.5] {
+            let dy = r - h;
+            let wall_inset = r - (r * r - dy * dy).max(0.0).sqrt();
+            let (_, _, br, bl) = disclosure_header_corner_radii_for_body_height(h);
+            assert!(
+                br >= wall_inset - 1e-4 && bl >= wall_inset - 1e-4,
+                "header bottom radius {br} at h={h} must not poke outside outer arc inset {wall_inset}"
+            );
+            let (div_inset, div_opacity) = disclosure_divider_docking_metrics(h);
+            assert!(
+                div_inset >= wall_inset - 1e-4,
+                "divider inset {div_inset} at h={h} must stay inside outer arc inset {wall_inset}"
+            );
+            if h == 0.0 {
+                assert_eq!(div_opacity, 0.0);
+            }
+        }
+        assert_eq!(disclosure_divider_docking_metrics(24.0), (0.0, 1.0));
+    }
+
+    #[test]
+    fn active_sidebar_nav_item_suppresses_click_press_and_hover_brightening() {
+        use crate::motion::InteractiveMotionState;
+
+        let palette = UiPalette::dark();
+        let t0 = Instant::now();
+        let nav_motion = configure_sidebar_nav_motion(
+            InteractiveMotion::new("settings-nav-shortcuts", |_| div()),
+            true,
+        );
+        assert!(
+            !nav_motion.is_pressable(),
+            "sidebar section items are selection switches and must not flash press feedback"
+        );
+
+        let mut state = InteractiveMotionState::new(true, t0);
+        // Pointer enters the already-selected sidebar item and settles hover=1.0.
+        assert!(InteractiveMotion::handle_pointer_down(
+            false,
+            state.flags(),
+            true,
+        ));
+        let mut now = t0;
+        for _ in 0..16 {
+            now += Duration::from_millis(16);
+            let (f, _) = nav_motion.step_state(&mut state, now, false);
+            assert_eq!(f.press, 0.0);
+        }
+        // Clicking the already-hovered selected sidebar item must not trigger press state or frames.
+        assert!(!InteractiveMotion::handle_pointer_down(
+            nav_motion.is_pressable(),
+            state.flags(),
+            true,
+        ));
+        let (clicked_frame, settled) =
+            nav_motion.step_state(&mut state, now + Duration::from_millis(32), false);
+        assert_eq!(clicked_frame.press, 0.0);
+        assert!(
+            settled,
+            "clicking an already-selected sidebar item must stay settled"
+        );
+
+        let active_rest = resolve_sidebar_nav_item_visuals(
+            palette,
+            MotionFrame {
+                hover: 0.0,
+                press: 0.0,
+                active: 1.0,
+            },
+        );
+        for hover_t in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+            for press_t in [0.0_f32, 0.5, 1.0] {
+                let sample = resolve_sidebar_nav_item_visuals(
+                    palette,
+                    MotionFrame {
+                        hover: hover_t,
+                        press: press_t,
+                        active: 1.0,
+                    },
+                );
+                assert_eq!(
+                    sample, active_rest,
+                    "active sidebar item must stay invariant across hover={hover_t} press={press_t}"
+                );
+            }
+        }
+
+        // Inactive items still show subtle hover feedback when hovered.
+        let idle_rest = resolve_sidebar_nav_item_visuals(
+            palette,
+            MotionFrame {
+                hover: 0.0,
+                press: 0.0,
+                active: 0.0,
+            },
+        );
+        let idle_hovered = resolve_sidebar_nav_item_visuals(
+            palette,
+            MotionFrame {
+                hover: 1.0,
+                press: 0.0,
+                active: 0.0,
+            },
+        );
+        assert_eq!(idle_rest.bg, None);
+        assert_eq!(idle_hovered.bg, Some(palette.card_hover_bg));
+    }
+
+    #[test]
+    fn shortcut_chip_and_row_animate_recording_remove_slot_value_change_pulse_and_border() {
+        let p = UiPalette::dark();
+        let t0 = Instant::now();
+
+        // 1. Mid-flight recording (`active = 0.5`) smoothly interpolates border and `×` width (`12px`).
+        let mid = resolve_shortcut_chip_visuals(
+            p,
+            false,
+            true,
+            MotionFrame {
+                hover: 0.0,
+                press: 0.0,
+                active: 0.5,
+            },
+            0.0,
+        );
+        assert!(
+            (mid.remove_width_px - 12.0).abs() < 0.5,
+            "remove button width must interpolate smoothly at active=0.5, got {}",
+            mid.remove_width_px
+        );
+        assert_ne!(mid.outer_border, p.control_border);
+        assert_ne!(mid.outer_border, p.accent_border);
+
+        // 2. Initial mount of a chip produces zero pulse, whereas changing its shortcut (e.g. Reset
+        //    `"Alt+T"` -> `"Ctrl+T"`) triggers a smooth accent confirmation pulse that settles to 0.
+        let mut pulse_state = ChipValuePulseState::new();
+        let l_custom = SharedString::from("Alt+T");
+        let l_rec = SharedString::from("Press keys...");
+        let l_default = SharedString::from("Ctrl+T");
+
+        let (p0, s0) = pulse_state.step(&l_custom, false, t0, false);
+        assert_eq!((p0, s0), (0.0, true));
+
+        // Resetting or replacing directly (`"Alt+T"` -> `"Ctrl+T"`) pulses smoothly!
+        let (p_change, s_change) =
+            pulse_state.step(&l_default, false, t0 + Duration::from_secs(2), false);
+        assert!(
+            p_change > 0.5 && !s_change,
+            "changing a shortcut value must trigger an animated confirmation pulse, got ({p_change}, {s_change})"
+        );
+        let pulsed_vis =
+            resolve_shortcut_chip_visuals(p, false, true, MotionFrame::default(), p_change);
+        assert_ne!(pulsed_vis.outer_border, p.control_border);
+
+        // Recording -> canceling with unchanged `"Ctrl+T"` must NOT false-pulse, whereas recording ->
+        // capturing `"Alt+T"` settles cleanly.
+        let mut now = t0 + Duration::from_secs(2);
+        for _ in 0..24 {
+            now += Duration::from_millis(16);
+            let _ = pulse_state.step(&l_default, false, now, false);
+        }
+        let _ = pulse_state.step(&l_rec, true, now + Duration::from_secs(1), false);
+        let (p_cancel, s_cancel) =
+            pulse_state.step(&l_default, false, now + Duration::from_secs(2), false);
+        assert_eq!(
+            (p_cancel, s_cancel),
+            (0.0, true),
+            "canceling recording without changing the binding must not trigger a change pulse"
+        );
+
+        // 3. Row border springs smoothly between resting, recording, and conflict colors.
+        let mut row_border = ShortcutRowBorderMotionState::new(false, false, t0);
+        let (b_mid, b_settled) =
+            row_border.step(p, true, false, t0 + Duration::from_secs(1), false);
+        assert!(
+            !b_settled && b_mid != p.card_border && b_mid != p.accent_border,
+            "row border must animate smoothly into recording state instead of snapping"
+        );
+
+        // 4. Newly appended chip mounted directly in recording mode (`"+" -> "Press keys..."`)
+        //    must still trigger a confirmation pulse when it captures `"Ctrl+Shift+N"`.
+        let mut append_pulse = ChipValuePulseState::new();
+        let (ap0, as0) = append_pulse.step(&l_rec, true, t0, false);
+        assert_eq!((ap0, as0), (0.0, true));
+        let l_captured = SharedString::from("Ctrl+Shift+N");
+        let (ap1, as1) =
+            append_pulse.step(&l_captured, false, t0 + Duration::from_millis(600), false);
+        assert!(
+            ap1 > 0.5 && !as1,
+            "capturing a shortcut into an append-recording chip must fire confirmation pulse, got ({ap1}, {as1})"
+        );
+    }
+
+    #[test]
+    fn shortcut_row_reconciler_promotes_append_slot_in_place_and_closes_removed_slots_in_position()
+    {
+        let mut rec = ShortcutChipSlotReconciler::new();
+        let b2 = vec!["ctrl+t".to_string(), "ctrl+n".to_string()];
+
+        // Initial mount creates two settled slots without mount animation.
+        rec.reconcile(&b2, false);
+        assert_eq!(rec.slots().len(), 2);
+        let u1 = rec.slots()[0].uid;
+        let u2 = rec.slots()[1].uid;
+        assert!(!rec.slots()[0].animate_on_mount && !rec.slots()[1].animate_on_mount);
+
+        // Clicking `+` appends a single live AppendRecording slot (`animate_on_mount = true`).
+        rec.reconcile(&b2, true);
+        assert_eq!(rec.slots().len(), 3);
+        let u_append = rec.slots()[2].uid;
+        assert_eq!(rec.slots()[2].kind, ChipSlotKind::AppendRecording);
+        assert!(rec.slots()[2].animate_on_mount && !rec.slots()[2].closing);
+
+        // Capturing `Ctrl+Shift+N` MUST promote `u_append` IN PLACE (zero simultaneous closing
+        // `"Press keys..."` chip next to `"Ctrl+Shift+N"`, which caused the row to jump!).
+        let b3 = vec![
+            "ctrl+t".to_string(),
+            "ctrl+n".to_string(),
+            "ctrl+shift+n".to_string(),
+        ];
+        rec.reconcile(&b3, false);
+        assert_eq!(
+            rec.slots().len(),
+            3,
+            "append capture must promote the append slot in place without leaving a 4th shrinking chip"
+        );
+        assert_eq!(rec.slots()[0].uid, u1);
+        assert_eq!(rec.slots()[1].uid, u2);
+        assert_eq!(rec.slots()[2].uid, u_append);
+        assert_eq!(
+            rec.slots()[2].kind,
+            ChipSlotKind::Binding("ctrl+shift+n".to_string())
+        );
+        assert!(!rec.slots()[2].closing);
+
+        // Removing the FIRST binding (`Ctrl+T`) marks `u1` closing AT INDEX 0 while `u2` and
+        // `u_append` keep their exact UIDs without teleporting or morphing labels.
+        let after_rem_first = vec!["ctrl+n".to_string(), "ctrl+shift+n".to_string()];
+        rec.reconcile(&after_rem_first, false);
+        assert_eq!(rec.slots().len(), 3);
+        assert_eq!(rec.slots()[0].uid, u1);
+        assert!(rec.slots()[0].closing);
+        assert_eq!(rec.slots()[1].uid, u2);
+        assert!(!rec.slots()[1].closing);
+        assert_eq!(rec.slots()[2].uid, u_append);
+        assert!(!rec.slots()[2].closing);
+
+        // Once `u1`'s collapse finishes, pruning drops `u1` cleanly.
+        rec.prune_settled_closed(&[u1]);
+        rec.reconcile(&after_rem_first, false);
+        assert_eq!(rec.slots().len(), 2);
+        assert_eq!(rec.slots()[0].uid, u2);
+        assert_eq!(rec.slots()[1].uid, u_append);
+
+        // Replacing `ctrl+n` in place with `alt+n` preserves `u2` without spawning a ghost.
+        let replaced = vec!["alt+n".to_string(), "ctrl+shift+n".to_string()];
+        rec.reconcile(&replaced, false);
+        assert_eq!(rec.slots().len(), 2);
+        assert_eq!(rec.slots()[0].uid, u2);
+        assert_eq!(
+            rec.slots()[0].kind,
+            ChipSlotKind::Binding("alt+n".to_string())
+        );
+        assert!(!rec.slots()[0].closing);
+
+        // Removing down to empty (`[]`) morphs the surviving first slot in place to `Empty` while
+        // closing the extra slot.
+        rec.reconcile(&[], false);
+        assert_eq!(rec.slots()[0].uid, u2);
+        assert_eq!(rec.slots()[0].kind, ChipSlotKind::Empty);
+        assert!(!rec.slots()[0].closing);
+        assert_eq!(rec.slots()[1].uid, u_append);
+        assert!(rec.slots()[1].closing);
+    }
+
+    #[test]
+    fn chip_width_spring_holds_previous_width_on_change_frame_and_springs_smoothly_to_new_target() {
+        let t0 = Instant::now();
+        let mut ws = ChipWidthSpringState::new();
+        let l_rec = SharedString::from("Press keys...");
+        let l_combo = SharedString::from("Ctrl+Shift+N");
+
+        // Initial mount renders at natural auto width (`None`, settled) while `prepaint` measures 70px.
+        assert_eq!(ws.step(&l_rec, true, false, None, t0, false), (None, true));
+        let prev_outer = shortcut_chip_target_outer_width(70.0, true, false); // 92.0px
+        let target_outer = shortcut_chip_target_outer_width(73.0, false, true); // 116.0px
+        assert_eq!(prev_outer, 92.0);
+        assert_eq!(target_outer, 116.0);
+
+        // On Frame 0 of capturing `"Ctrl+Shift+N"`, `measured_label_w` in the cell is still 70.0px
+        // from `"Press keys..."` until `prepaint` runs; the chip MUST hold 92.0px (`!settled`) so
+        // it never flashes 116.0px prematurely.
+        let t_capture = t0 + Duration::from_millis(500);
+        let (w_f0, s_f0) = ws.step(&l_combo, false, true, Some(70.0), t_capture, false);
+        assert_eq!(w_f0, Some(prev_outer));
+        assert!(!s_f0);
+
+        // Frame 1 (`+16ms`) receives `prepaint`'s new 73.0px measurement and steps smoothly
+        // between 92.0px and 116.0px!
+        let (w_f1, s_f1) = ws.step(
+            &l_combo,
+            false,
+            true,
+            Some(73.0),
+            t_capture + Duration::from_millis(16),
+            false,
+        );
+        let w1 = w_f1.expect("chip width must stay spring-controlled while mid-flight");
+        assert!(
+            w1 > prev_outer + 0.5 && w1 < target_outer - 1.0 && !s_f1,
+            "Frame 1 must interpolate smoothly between {prev_outer} and {target_outer}, got {w1}"
+        );
+
+        // Stepping forward ~260ms settles cleanly back to auto-width (`None`, `true`).
+        let mut now = t_capture + Duration::from_millis(16);
+        let mut last = (w_f1, s_f1);
+        for _ in 0..20 {
+            now += Duration::from_millis(16);
+            last = ws.step(&l_combo, false, true, Some(73.0), now, false);
+        }
+        assert_eq!(last, (None, true));
     }
 }
