@@ -294,6 +294,12 @@ pub trait WebEngine {
     fn go_forward(&self, tab_id: TabId) -> Result<(), EngineError>;
     fn reload(&self, tab_id: TabId) -> Result<(), EngineError>;
 
+    /// Stops any in-progress load for `tab_id`.
+    fn stop_load(&self, tab_id: TabId) -> Result<(), EngineError> {
+        let _ = tab_id;
+        Ok(())
+    }
+
     /// Destroys the underlying web view / renderer process resources for `tab_id`.
     /// Metadata stays in `vetra-core`, so the tab can be seamlessly recreated later.
     fn unload_tab(&self, tab_id: TabId) -> Result<(), EngineError>;

@@ -187,6 +187,9 @@ enum EngineOp {
     Reload {
         tab_id: TabId,
     },
+    StopLoad {
+        tab_id: TabId,
+    },
     UnloadTab {
         tab_id: TabId,
     },
@@ -795,6 +798,19 @@ fn queue_ensure_tab_loaded(shared: &Mutex<SharedState>, tab_id: TabId, initial_u
     true
 }
 
+fn queue_stop_load(shared: &Mutex<SharedState>, tab_id: TabId) -> bool {
+    let mut state = shared.lock().expect("cef state lock");
+    if !is_live_or_pending_tab(&state, tab_id) {
+        return false;
+    }
+    let tracker = state.tab_loads.entry(tab_id).or_default();
+    tracker.pending_main_commit = false;
+    tracker.committed_main_loading = false;
+    let _ = emit_tab_load_if_changed(&mut state, tab_id);
+    state.pending_ops.push(EngineOp::StopLoad { tab_id });
+    true
+}
+
 fn record_frame_before_browse(
     shared: &Mutex<SharedState>,
     tab_id: TabId,
@@ -1399,6 +1415,18 @@ impl CefEngine {
                         browser.reload();
                     }
                 }
+                EngineOp::StopLoad { tab_id } => {
+                    let browser = self
+                        .shared
+                        .lock()
+                        .expect("cef state lock")
+                        .browsers
+                        .get(&tab_id)
+                        .cloned();
+                    if let Some(browser) = browser {
+                        browser.stop_load();
+                    }
+                }
                 EngineOp::UnloadTab { tab_id } => {
                     if self.unload_tab_now(tab_id) {
                         needs_sync = true;
@@ -1538,6 +1566,13 @@ impl WebEngine for CefEngine {
             state.pending_ops.push(EngineOp::Reload { tab_id });
         }
         notify_pump_wake_ui(&self.pump_wake);
+        Ok(())
+    }
+
+    fn stop_load(&self, tab_id: TabId) -> Result<(), EngineError> {
+        if queue_stop_load(&self.shared, tab_id) {
+            notify_pump_wake_ui(&self.pump_wake);
+        }
         Ok(())
     }
 
@@ -2235,6 +2270,44 @@ mod tests {
         assert!(!record_loading_state_change(
             &shared, tab, true, false, false
         ));
+        assert!(shared.lock().unwrap().events.is_empty());
+    }
+
+    #[test]
+    fn stop_load_clears_loading_state_and_queues_op_only_for_live_or_pending_tabs() {
+        let shared = test_shared_state(&[]);
+        let tab = TabId(42);
+
+        // Unknown / unloaded tab is ignored.
+        assert!(!queue_stop_load(&shared, tab));
+        assert!(shared.lock().unwrap().pending_ops.is_empty());
+        assert!(shared.lock().unwrap().events.is_empty());
+
+        // Pending tab loading -> Stop clears `is_loading`, emits transition, and queues StopLoad.
+        assert!(queue_ensure_tab_loaded(&shared, tab, "https://example.com"));
+        shared.lock().unwrap().events.clear();
+        shared.lock().unwrap().pending_ops.clear();
+
+        assert!(queue_stop_load(&shared, tab));
+        {
+            let mut st = shared.lock().unwrap();
+            assert_eq!(
+                std::mem::take(&mut st.events),
+                vec![EngineEvent::LoadingStateChanged {
+                    tab_id: tab,
+                    is_loading: false,
+                    can_go_back: false,
+                    can_go_forward: false,
+                }]
+            );
+            assert!(matches!(
+                st.pending_ops.as_slice(),
+                [EngineOp::StopLoad { tab_id }] if *tab_id == tab
+            ));
+        }
+
+        // Subsequent aborted-load callback after Stop does not emit a duplicate idle event.
+        assert!(!record_frame_load_error(&shared, tab, true, None));
         assert!(shared.lock().unwrap().events.is_empty());
     }
 
