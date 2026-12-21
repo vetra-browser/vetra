@@ -481,12 +481,302 @@ const LEGACY_DEFAULT_THEME_V5: &str = "\
 }
 ";
 
+const LEGACY_DEFAULT_THEME_V6: &str = r#"/* Vetra default theme — edit live with hot-reload */
+
+#root {
+    display: flex;
+    flex-direction: column;
+    background: #14161c;
+    color: #e6e9f2;
+}
+
+#chrome {
+    display: flex;
+    flex-direction: column;
+    background: linear-gradient(180deg, #1b1e28 0%, #161922 100%);
+    border-bottom: 1px solid #2b3040;
+}
+
+#tab-bar {
+    display: flex;
+    flex-direction: row;
+    gap: 6px;
+    padding: 4px 8px 3px 8px;
+    order: 1;
+}
+
+#url-bar {
+    display: flex;
+    flex-direction: row;
+    gap: 8px;
+    padding: 4px 8px 6px 8px;
+    order: 2;
+}
+
+.tab {
+    display: flex;
+    flex-direction: row;
+    padding: 4px 6px 4px 9px;
+    border-radius: 6px;
+    font-size: 13px;
+    background: #202430;
+    color: #b4bccd;
+    border: 1px solid #2c3142;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+#new-tab-btn {
+    padding: 4px;
+    border-radius: 6px;
+}
+
+.tab:hover {
+    background: #2a3040;
+    color: #eef2ff;
+}
+
+.tab.unloaded {
+    background: #191c24;
+    color: #6b7285;
+    border: 1px solid #232734;
+}
+
+.nav-btn {
+    padding: 5px 10px;
+    border-radius: 6px;
+    background: #202430;
+    color: #cbd2e1;
+    border: 1px solid #2d3345;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.nav-btn:hover {
+    background: #2e3548;
+    color: #ffffff;
+}
+
+/* Shared active state for tabs, nav buttons, and toggleable chrome controls */
+.active {
+    background: linear-gradient(135deg, #334066 0%, #273252 100%);
+    color: #ffffff;
+    border: 1px solid #4e64a3;
+}
+
+#address-input {
+    padding: 5px 12px;
+    border-radius: 7px;
+    background: #11131a;
+    color: #f0f3fa;
+    border: 1px solid #30374c;
+    transition: border-color 120ms ease, background 120ms ease;
+}
+
+#address-input:hover {
+    border: 1px solid #4c5a82;
+}
+"#;
+
+const LEGACY_DEFAULT_THEME_V7: &str = r#"/* Vetra default theme — edit live with hot-reload */
+
+#root {
+    display: flex;
+    flex-direction: column;
+    background: #14161c;
+    color: #e6e9f2;
+}
+
+#chrome {
+    display: flex;
+    flex-direction: column;
+    background: linear-gradient(180deg, #1b1e28 0%, #161922 100%);
+    border-bottom: 1px solid #2b3040;
+}
+
+#tab-bar {
+    display: flex;
+    flex-direction: row;
+    gap: 6px;
+    padding: 8px 8px 4px 8px;
+    order: 1;
+}
+
+#url-bar {
+    display: flex;
+    flex-direction: row;
+    gap: 6px;
+    padding: 4px 8px 8px 8px;
+    order: 2;
+}
+
+.tab {
+    display: flex;
+    flex-direction: row;
+    padding: 4px 6px 4px 9px;
+    border-radius: 6px;
+    font-size: 13px;
+    background: #202430;
+    color: #b4bccd;
+    border: 1px solid #2c3142;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+#new-tab-btn {
+    padding: 4px;
+    border-radius: 6px;
+}
+
+.tab:hover {
+    background: #2a3040;
+    color: #eef2ff;
+}
+
+.tab.unloaded {
+    background: #191c24;
+    color: #6b7285;
+    border: 1px solid #232734;
+}
+
+.nav-btn {
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: #202430;
+    color: #cbd2e1;
+    border: 1px solid #2d3345;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.nav-btn:hover {
+    background: #2e3548;
+    color: #ffffff;
+}
+
+/* Shared active state for tabs, nav buttons, and toggleable chrome controls */
+.active {
+    background: linear-gradient(135deg, #334066 0%, #273252 100%);
+    color: #ffffff;
+    border: 1px solid #4e64a3;
+}
+
+#address-input {
+    padding: 4px 10px;
+    border-radius: 7px;
+    font-size: 13px;
+    background: #11131a;
+    color: #f0f3fa;
+    border: 1px solid #30374c;
+    transition: border-color 120ms ease, background 120ms ease;
+}
+
+#address-input:hover {
+    border: 1px solid #4c5a82;
+}
+"#;
+
+const LEGACY_DEFAULT_THEME_V8: &str = r#"/* Vetra default theme — edit live with hot-reload */
+
+#root {
+    display: flex;
+    flex-direction: column;
+    background: #14161c;
+    color: #e6e9f2;
+}
+
+#chrome {
+    display: flex;
+    flex-direction: column;
+    background: linear-gradient(180deg, #1b1e28 0%, #161922 100%);
+    border-bottom: 1px solid #2b3040;
+}
+
+#tab-bar {
+    display: flex;
+    flex-direction: row;
+    gap: 6px;
+    padding: 8px 8px 0px 8px;
+    order: 1;
+}
+
+#url-bar {
+    display: flex;
+    flex-direction: row;
+    gap: 6px;
+    padding: 4px 8px 4px 8px;
+    order: 2;
+}
+
+.tab {
+    display: flex;
+    flex-direction: row;
+    padding: 4px 6px 4px 9px;
+    border-radius: 6px;
+    font-size: 13px;
+    background: #202430;
+    color: #b4bccd;
+    border: 1px solid #2c3142;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+#new-tab-btn {
+    padding: 4px;
+    border-radius: 6px;
+}
+
+.tab:hover {
+    background: #2a3040;
+    color: #eef2ff;
+}
+
+.tab.unloaded {
+    background: #191c24;
+    color: #6b7285;
+    border: 1px solid #232734;
+}
+
+.nav-btn {
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: #202430;
+    color: #cbd2e1;
+    border: 1px solid #2d3345;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.nav-btn:hover {
+    background: #2e3548;
+    color: #ffffff;
+}
+
+/* Shared active state for tabs, nav buttons, and toggleable chrome controls */
+.active {
+    background: linear-gradient(135deg, #334066 0%, #273252 100%);
+    color: #ffffff;
+    border: 1px solid #4e64a3;
+}
+
+#address-input {
+    padding: 4px 10px;
+    border-radius: 7px;
+    font-size: 13px;
+    background: #11131a;
+    color: #f0f3fa;
+    border: 1px solid #30374c;
+    transition: border-color 120ms ease, background 120ms ease;
+}
+
+#address-input:hover {
+    border: 1px solid #4c5a82;
+}
+"#;
+
 const LEGACY_DEFAULT_THEMES: &[&str] = &[
     LEGACY_DEFAULT_THEME_V1,
     LEGACY_DEFAULT_THEME_V2,
     LEGACY_DEFAULT_THEME_V3,
     LEGACY_DEFAULT_THEME_V4,
     LEGACY_DEFAULT_THEME_V5,
+    LEGACY_DEFAULT_THEME_V6,
+    LEGACY_DEFAULT_THEME_V7,
+    LEGACY_DEFAULT_THEME_V8,
     DEFAULT_THEME_CSS,
 ];
 
