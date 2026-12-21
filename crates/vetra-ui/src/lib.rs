@@ -11,7 +11,7 @@ use gpui::{
     Image as GpuiImage, ImageFormat, IntoElement, KeyDownEvent, MouseMoveEvent, Pixels, Render,
     RenderImage, ScrollHandle, ShapedLine, SharedString, TextAlign, TextRun, TitlebarOptions,
     Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowId, WindowKind,
-    WindowOptions, bounds, canvas, div, fill, img, point, prelude::*, px, relative, rgba, size,
+    WindowOptions, bounds, canvas, div, fill, img, point, prelude::*, px, rgba, size,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use raw_window_handle::HasWindowHandle;
@@ -26,9 +26,9 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use vetra_core::model::normalize_url;
 use vetra_core::{
-    AppSettings, BrowserCommand, BrowserEvent, BrowserState, DiscardPolicy, InternalPage, Language,
-    SavedSession, SavedWindowPlacement, ScriptEngine, StyleSheet, TabId, TabLifecycle,
-    TextInputState, format_shortcut, map_key_to_us_qwerty, normalize_shortcut, parse_stylesheet,
+    AppSettings, BrowserCommand, BrowserEvent, BrowserState, InternalPage, Language, SavedSession,
+    SavedWindowPlacement, ScriptEngine, StyleSheet, TabId, TabLifecycle, TextInputState,
+    format_shortcut, map_key_to_us_qwerty, normalize_shortcut, parse_stylesheet,
 };
 use vetra_engine::{EngineEvent, PumpWakeSignal, ViewportRect, WebEngine};
 
@@ -80,12 +80,7 @@ const TAB_SCROLL_HOLD_INITIAL_DELAY: Duration = Duration::from_millis(300);
 const TAB_SCROLL_HOLD_REPEAT_INTERVAL: Duration = Duration::from_millis(60);
 const TAB_SPINNER_PERIOD_MS: u64 = 800;
 const NAV_CONTROL_INNER_HEIGHT_PX: f32 = 22.0;
-const DEFAULT_CHROME_FONT_SIZE_PX: f32 = 16.0;
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_millis(200);
-
-const fn nav_label_line_height_ratio() -> f32 {
-    NAV_CONTROL_INNER_HEIGHT_PX / DEFAULT_CHROME_FONT_SIZE_PX
-}
 
 fn stylesheet_has_base_id_rule(stylesheet: &StyleSheet, id: &str) -> bool {
     stylesheet.rules.iter().any(|rule| {
@@ -1807,7 +1802,6 @@ struct VetraWindow {
     opening_tabs: HashMap<TabId, Instant>,
     closing_tabs: Vec<ClosingTabVisual>,
     reload_spin_nonce: u64,
-    freeze_spin_nonce: u64,
     window_hwnd: Arc<AtomicUsize>,
     window_scale_bits: Arc<AtomicU32>,
     settings: AppSettings,
@@ -1860,11 +1854,7 @@ impl VetraWindow {
         let stylesheet = load_stylesheet_file(&config.theme_path);
         let settings = AppSettings::load_from_file(&config.settings_path);
         cx.set_reduce_motion(should_reduce_motion(&settings));
-        let mut state = BrowserState::new(DiscardPolicy {
-            max_live_tabs: 3,
-            idle_discard_after: Duration::from_secs(120),
-            protect_pinned: true,
-        });
+        let mut state = BrowserState::default();
         state.set_language(settings.language);
         let existing_disk_session =
             SavedSession::load_from_file(&config.session_path).unwrap_or_default();
@@ -2085,7 +2075,6 @@ impl VetraWindow {
             opening_tabs: HashMap::new(),
             closing_tabs: Vec::new(),
             reload_spin_nonce: 0,
-            freeze_spin_nonce: 0,
             window_hwnd,
             window_scale_bits,
             settings,
@@ -2756,9 +2745,11 @@ impl VetraWindow {
             }
         }
 
-        // 4. Periodic idle tab discard sweep (every 5 seconds).
+        // 4. Periodic idle tab discard sweep (every 5 seconds when automatic discard is enabled).
         let now = Instant::now();
-        if now.saturating_duration_since(self.last_sweep) >= Duration::from_secs(5) {
+        if self.state.discard_policy.enabled
+            && now.saturating_duration_since(self.last_sweep) >= Duration::from_secs(5)
+        {
             self.last_sweep = now;
             let discarded = self.state.sweep_idle_tabs(now);
             if !discarded.is_empty() {
@@ -3548,17 +3539,6 @@ impl VetraWindow {
         .detach();
     }
 
-    fn discard_inactive_tabs(&mut self, cx: &mut Context<Self>) {
-        if self.settings.animations {
-            self.freeze_spin_nonce = self.freeze_spin_nonce.wrapping_add(1);
-        }
-        let discarded = self.state.discard_all_inactive();
-        for id in &discarded {
-            let _ = self.engine.discard_tab(*id);
-        }
-        cx.notify();
-    }
-
     fn apply_script_commands(&mut self, commands: Vec<BrowserCommand>) {
         for cmd in commands {
             match cmd {
@@ -3566,9 +3546,6 @@ impl VetraWindow {
                     self.state.set_panel_visible(&panel, visible);
                 }
                 BrowserCommand::DiscardInactiveTabs => {
-                    if self.settings.animations {
-                        self.freeze_spin_nonce = self.freeze_spin_nonce.wrapping_add(1);
-                    }
                     let discarded = self.state.discard_all_inactive();
                     for id in &discarded {
                         let _ = self.engine.discard_tab(*id);
@@ -4708,47 +4685,6 @@ impl VetraWindow {
             })),
         );
         let strings = self.settings.language.strings();
-        let freeze_style = nav_btn_style.clone();
-        let freeze_nonce = self.freeze_spin_nonce;
-        let freeze_label = strings.freeze_button;
-        let on_freeze = cx.listener(|this, _, _, cx| {
-            this.discard_inactive_tabs(cx);
-        });
-        let freeze_btn = InteractiveMotion::new("nav-freeze", move |frame| {
-            let snow_icon: AnyElement = if freeze_nonce > 0 {
-                VectorIcon::new(IconGlyph::Snowflake)
-                    .size(15.0)
-                    .with_animation(
-                        ("nav-freeze-spin", freeze_nonce),
-                        Animation::new(ICON_SPIN_DURATION).with_easing(m3_emphasized_decelerate),
-                        |icon, t| icon.rotate(t * std::f32::consts::FRAC_PI_3 * 2.0),
-                    )
-                    .into_any_element()
-            } else {
-                VectorIcon::new(IconGlyph::Snowflake)
-                    .size(15.0)
-                    .into_any_element()
-            };
-
-            apply_animated_interactive_style(
-                div()
-                    .id("nav-freeze")
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.0))
-                    .line_height(relative(nav_label_line_height_ratio())),
-                &freeze_style,
-                None,
-                frame,
-            )
-            .on_click(on_freeze)
-            .child(snow_icon)
-            .child(UiLabel::new(freeze_label))
-        })
-        .hover_spring(btn_hover_spring);
 
         let menu_open = self.is_menu_popup_open(cx);
         let menu_inactive_style =
@@ -4952,7 +4888,6 @@ impl VetraWindow {
             .child(fwd_btn)
             .child(reload_btn)
             .child(addr_box)
-            .child(freeze_btn)
             .child(menu_btn)
     }
 
@@ -5991,13 +5926,13 @@ fn start_file_watcher(
 #[cfg(test)]
 mod tests {
     use super::{
-        CONTENT_FULLSCREEN_EXIT_TIMEOUT, DEFAULT_CHROME_FONT_SIZE_PX, FullscreenState,
-        NAV_CONTROL_INNER_HEIGHT_PX, TAB_CONTROL_INNER_HEIGHT_PX, TabLeadingVisual,
-        TopEdgePointerSample, ViewportTransitionGuard, address_text_vertical_positions,
-        apply_initial_auto_hide, collect_intercepted_shortcuts, format_window_title,
-        nav_label_line_height_ratio, next_top_edge_state, populate_initial_tabs,
-        prepare_settings_file_for_reveal, resolve_new_tab_btn_style, resolve_profile_dir_path,
-        resolve_tab_leading_visual, should_reduce_motion, tab_css_classes,
+        CONTENT_FULLSCREEN_EXIT_TIMEOUT, FullscreenState, NAV_CONTROL_INNER_HEIGHT_PX,
+        TAB_CONTROL_INNER_HEIGHT_PX, TabLeadingVisual, TopEdgePointerSample,
+        ViewportTransitionGuard, address_text_vertical_positions, apply_initial_auto_hide,
+        collect_intercepted_shortcuts, format_window_title, next_top_edge_state,
+        populate_initial_tabs, prepare_settings_file_for_reveal, resolve_new_tab_btn_style,
+        resolve_profile_dir_path, resolve_tab_leading_visual, should_reduce_motion,
+        tab_css_classes,
     };
     use crate::widgets::{IconGlyph, optical_baseline_delta};
     use gpui::px;
@@ -6227,18 +6162,26 @@ mod tests {
             .expect("load default_init.js");
 
         let shortcuts = collect_intercepted_shortcuts(Some(&se));
-        for expected in ["ctrl+t", "ctrl+w", "ctrl+l", "f11", "ctrl+shift+d"] {
+        for expected in ["ctrl+t", "ctrl+w", "ctrl+l", "f11"] {
             assert!(
                 shortcuts.iter().any(|s| s == expected),
                 "expected {expected} in intercepted shortcuts {shortcuts:?}"
             );
         }
-        for removed in ["ctrl+b", "ctrl+shift+b"] {
+        for removed in ["ctrl+b", "ctrl+shift+b", "ctrl+shift+d"] {
             assert!(
                 !shortcuts.iter().any(|s| s == removed),
                 "did not expect {removed} in default intercepted shortcuts {shortcuts:?}"
             );
         }
+
+        se.load_script(r#"vetra.bind("Alt+Shift+M", () => {});"#)
+            .expect("load custom hotkey script");
+        let with_custom = collect_intercepted_shortcuts(Some(&se));
+        assert!(
+            with_custom.iter().any(|s| s == "shift+alt+m"),
+            "expected custom script binding in intercepted shortcuts {with_custom:?}"
+        );
     }
 
     #[test]
@@ -6306,7 +6249,7 @@ mod tests {
     }
 
     #[test]
-    fn address_input_and_freeze_button_align_height_and_optical_baseline() {
+    fn address_input_and_nav_buttons_align_height_and_optical_baseline() {
         let sheet = parse_stylesheet(include_str!("../../../assets/default_theme.css"))
             .expect("parse default_theme.css");
         let nav_btn = sheet.resolve(None, &["nav-btn"]);
@@ -6321,16 +6264,9 @@ mod tests {
             nav_pad.top + nav_pad.bottom + 2.0 * nav_border + NAV_CONTROL_INNER_HEIGHT_PX;
         let addr_outer_h =
             addr_pad.top + addr_pad.bottom + 2.0 * addr_border + NAV_CONTROL_INNER_HEIGHT_PX;
-        let freeze_font_px = nav_btn.font_size.unwrap_or(DEFAULT_CHROME_FONT_SIZE_PX);
-        let freeze_line_h = (freeze_font_px * nav_label_line_height_ratio()).round();
-        let freeze_outer_h = nav_pad.top + nav_pad.bottom + 2.0 * nav_border + freeze_line_h;
 
         assert_eq!(icon_btn_outer_h, 34.0);
         assert_eq!(addr_outer_h, 34.0);
-        assert_eq!(
-            freeze_outer_h, icon_btn_outer_h,
-            "expected #nav-freeze outer height ({freeze_outer_h}) to match icon .nav-btn and #address-input ({icon_btn_outer_h})"
-        );
 
         // Verify #address-input centers selection/caret box while shifting Segoe UI glyphs to optical center.
         let scale = 16.0_f32 / 2048.0;

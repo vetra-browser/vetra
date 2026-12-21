@@ -10,7 +10,6 @@ pub enum Language {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiStrings {
     pub new_tab: &'static str,
-    pub freeze_button: &'static str,
     pub address_placeholder: &'static str,
     pub menu_settings: &'static str,
     pub menu_about: &'static str,
@@ -61,7 +60,6 @@ pub struct UiStrings {
 
 const EN_STRINGS: UiStrings = UiStrings {
     new_tab: "New Tab",
-    freeze_button: "Freeze",
     address_placeholder: "Enter URL or search...",
     menu_settings: "Settings",
     menu_about: "About",
@@ -112,7 +110,6 @@ const EN_STRINGS: UiStrings = UiStrings {
 
 const RU_STRINGS: UiStrings = UiStrings {
     new_tab: "Новая вкладка",
-    freeze_button: "Заморозить",
     address_placeholder: "Введите адрес или поисковый запрос...",
     menu_settings: "Настройки",
     menu_about: "О программе",
@@ -241,7 +238,6 @@ mod tests {
         let s = Language::English.strings();
         let fields = [
             s.new_tab,
-            s.freeze_button,
             s.address_placeholder,
             s.menu_settings,
             s.menu_about,

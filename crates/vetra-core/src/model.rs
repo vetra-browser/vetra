@@ -157,20 +157,24 @@ pub enum SplitDirection {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PanelId(pub String);
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscardPolicy {
-    /// Maximum number of simultaneously live (Active + Loaded) tabs.
-    /// Any extra inactive tabs are aggressively discarded (LRU).
+    /// Whether automatic LRU (`max_live_tabs`) and idle (`idle_discard_after`) tab
+    /// discarding are active. Manual triggers (`discard_all_inactive`) remain available.
+    pub enabled: bool,
+    /// Maximum number of simultaneously live (Active + Loaded) tabs when `enabled` is `true`.
+    /// Any extra inactive tabs are discarded in LRU order.
     pub max_live_tabs: usize,
-    /// Inactive tabs older than this duration are eligible for automatic discard.
+    /// Inactive tabs older than this duration are eligible for automatic discard when `enabled` is `true`.
     pub idle_discard_after: Duration,
-    /// Never auto-discard pinned tabs.
+    /// Never discard pinned tabs.
     pub protect_pinned: bool,
 }
 
 impl Default for DiscardPolicy {
     fn default() -> Self {
         Self {
+            enabled: false,
             max_live_tabs: 4,
             idle_discard_after: Duration::from_secs(5 * 60),
             protect_pinned: true,
@@ -290,9 +294,12 @@ impl BrowserState {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
-    /// Enforces `max_live_tabs` by discarding least-recently-active tabs.
+    /// Enforces `max_live_tabs` by discarding least-recently-active tabs when `discard_policy.enabled` is `true`.
     /// Returns IDs of tabs transitioned to `Discarded`.
     pub fn enforce_live_limit(&mut self) -> Vec<TabId> {
+        if !self.discard_policy.enabled {
+            return Vec::new();
+        }
         let limit = self.discard_policy.max_live_tabs.max(1);
         let mut live_candidates: Vec<(TabId, Instant)> = self
             .tabs
@@ -356,8 +363,11 @@ impl BrowserState {
         discarded
     }
 
-    /// Discards inactive tabs that have been idle longer than `idle_discard_after`.
+    /// Discards inactive tabs that have been idle longer than `idle_discard_after` when `discard_policy.enabled` is `true`.
     pub fn sweep_idle_tabs(&mut self, now: Instant) -> Vec<TabId> {
+        if !self.discard_policy.enabled {
+            return Vec::new();
+        }
         let active = self.active_tab;
         let protect_pinned = self.discard_policy.protect_pinned;
         let timeout = self.discard_policy.idle_discard_after;
@@ -507,8 +517,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_policy_keeps_tabs_loaded_across_tab_count_and_idle_sweeps_while_preserving_manual_discard()
+     {
+        let mut state = BrowserState::default();
+        assert!(!state.discard_policy.enabled);
+
+        let mut opened = Vec::new();
+        for idx in 0..6 {
+            opened.push(state.open_tab(format!("https://tab-{idx}.test"), true));
+        }
+
+        assert_eq!(state.live_tab_count(), 6);
+        for &id in &opened[..5] {
+            assert_eq!(state.tab_mut(id).unwrap().lifecycle, TabLifecycle::Loaded);
+        }
+        assert_eq!(
+            state.tab_mut(opened[5]).unwrap().lifecycle,
+            TabLifecycle::Active
+        );
+
+        let swept = state.sweep_idle_tabs(Instant::now() + Duration::from_secs(60 * 60));
+        assert!(swept.is_empty());
+        assert_eq!(state.live_tab_count(), 6);
+
+        // Manual/scripted discard mechanism remains operational.
+        let discarded = state.discard_all_inactive();
+        assert_eq!(discarded.len(), 5);
+        assert_eq!(state.live_tab_count(), 1);
+    }
+
+    #[test]
     fn enforces_max_live_tabs_lru() {
         let mut state = BrowserState::new(DiscardPolicy {
+            enabled: true,
             max_live_tabs: 2,
             idle_discard_after: Duration::from_secs(60),
             protect_pinned: true,
@@ -526,6 +567,14 @@ mod tests {
         );
         assert_eq!(state.tab_mut(t2).unwrap().lifecycle, TabLifecycle::Loaded);
         assert_eq!(state.tab_mut(t3).unwrap().lifecycle, TabLifecycle::Active);
+
+        let swept = state.sweep_idle_tabs(Instant::now() + Duration::from_secs(61));
+        assert_eq!(swept, vec![t2]);
+        assert_eq!(
+            state.tab_mut(t2).unwrap().lifecycle,
+            TabLifecycle::Discarded
+        );
+        assert_eq!(state.live_tab_count(), 1);
     }
 
     #[test]
@@ -575,6 +624,7 @@ mod tests {
         );
 
         let mut state = BrowserState::new(DiscardPolicy {
+            enabled: true,
             max_live_tabs: 1,
             idle_discard_after: Duration::from_secs(0),
             protect_pinned: true,
@@ -601,6 +651,7 @@ mod tests {
     #[test]
     fn internal_tabs_default_to_english_titles_and_are_never_discarded() {
         let mut state = BrowserState::new(DiscardPolicy {
+            enabled: true,
             max_live_tabs: 2,
             idle_discard_after: Duration::from_secs(0),
             protect_pinned: true,
@@ -673,6 +724,7 @@ mod tests {
     #[test]
     fn retains_favicon_across_same_origin_and_discard_but_clears_on_cross_origin() {
         let mut state = BrowserState::new(DiscardPolicy {
+            enabled: true,
             max_live_tabs: 1,
             idle_discard_after: Duration::from_secs(60),
             protect_pinned: true,
