@@ -72,7 +72,6 @@ const TAB_OPEN_PRUNE_AFTER: Duration = Duration::from_millis(240);
 const MAX_CLOSING_TAB_GHOSTS: usize = 8;
 const TAB_CONTROL_INNER_HEIGHT_PX: f32 = 18.0;
 const TAB_FAVICON_SIZE_PX: f32 = 16.0;
-const TAB_UNLOADED_ICON_SIZE_PX: f32 = 12.0;
 const DEFAULT_TAB_INNER_GAP_PX: f32 = 6.0;
 const DEFAULT_TAB_FONT_SIZE_PX: f32 = 13.0;
 const TAB_SCROLL_BTN_WIDTH_PX: f32 = 24.0;
@@ -4255,7 +4254,6 @@ impl VetraWindow {
                 tab_pad_border_x,
                 tab_gap_px,
                 tab_font_size_px,
-                is_unloaded,
             );
             let full_title = SharedString::from(tab.title.clone());
             let leading_el = self.render_tab_favicon(tab, is_unloaded);
@@ -4318,12 +4316,6 @@ impl VetraWindow {
 
                     tab_el = tab_el.child(leading_el);
 
-                    if compact.show_unloaded_icon {
-                        tab_el = tab_el.child(div().flex_shrink_0().flex().items_center().child(
-                            VectorIcon::new(IconGlyph::Snowflake).size(TAB_UNLOADED_ICON_SIZE_PX),
-                        ));
-                    }
-
                     if compact.show_title {
                         tab_el = tab_el.child(
                             div()
@@ -4385,7 +4377,6 @@ impl VetraWindow {
                 ghost_pad_border_x,
                 ghost_gap_px,
                 ghost_font_size_px,
-                ghost_vis.is_unloaded,
             );
             let leading = render_static_tab_leading_visual(
                 ghost_vis.ghost.id,
@@ -4406,15 +4397,6 @@ impl VetraWindow {
                 .gap(px(ghost_gap_px))
                 .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX))
                 .child(leading);
-            if compact.show_unloaded_icon {
-                ghost_el = ghost_el.child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .child(VectorIcon::new(IconGlyph::Snowflake).size(12.0)),
-                );
-            }
             if compact.show_title {
                 ghost_el = ghost_el.child(
                     div()
@@ -5784,7 +5766,6 @@ fn compute_reveal_tab_scroll_target(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TabCompactChrome {
-    show_unloaded_icon: bool,
     show_title: bool,
 }
 
@@ -5793,7 +5774,6 @@ fn resolve_tab_compact_chrome(
     pad_border_x: f32,
     tab_gap_px: f32,
     font_size_px: f32,
-    is_unloaded: bool,
 ) -> TabCompactChrome {
     let gap = tab_gap_px.max(0.0);
     let fs = font_size_px.max(10.0);
@@ -5802,14 +5782,7 @@ fn resolve_tab_compact_chrome(
     let extra_inner_px = tab_width_px - mandatory_px;
     let min_title_px = (fs * 0.85).max(10.0);
     let show_title = extra_inner_px >= gap + min_title_px;
-    let min_title_with_snowflake_px = (fs * 1.25).max(15.0);
-    let show_unloaded_icon = is_unloaded
-        && extra_inner_px
-            >= (gap + min_title_with_snowflake_px) + (TAB_UNLOADED_ICON_SIZE_PX + gap);
-    TabCompactChrome {
-        show_unloaded_icon,
-        show_title,
-    }
+    TabCompactChrome { show_title }
 }
 
 fn render_static_tab_leading_visual(
@@ -7236,21 +7209,18 @@ mod tests {
         // Default `.tab`: padding 9+6=15px, border 1+1=2px, icon 16px, gap 6px, close 18px => 57px.
         assert_eq!(resolve_theme_min_tab_width_px(&default_sheet), 57);
 
-        // Wide tab (160px, unloaded, default theme): shows snowflake, title, and close button.
-        let wide = resolve_tab_compact_chrome(160.0, 17.0, 6.0, 13.0, true);
-        assert!(wide.show_unloaded_icon);
+        // Wide tab (160px, default theme): shows title and close button (no snowflake icon).
+        let wide = resolve_tab_compact_chrome(160.0, 17.0, 6.0, 13.0);
         assert!(wide.show_title);
 
-        // Default min width (80px, unloaded, default theme): drops extra snowflake so title + `×` fit.
-        let default_min = resolve_tab_compact_chrome(80.0, 17.0, 6.0, 13.0, true);
-        assert!(!default_min.show_unloaded_icon);
+        // Default min width (80px, default theme): title + `×` fit cleanly.
+        let default_min = resolve_tab_compact_chrome(80.0, 17.0, 6.0, 13.0);
         assert!(default_min.show_title);
 
         // At default theme's 57px floor: `×` always stays visible while title hides cleanly so no
         // second 6px gap overflows the tab box.
-        let floor_default = resolve_tab_compact_chrome(57.0, 17.0, 6.0, 13.0, true);
+        let floor_default = resolve_tab_compact_chrome(57.0, 17.0, 6.0, 13.0);
         assert!(!floor_default.show_title);
-        assert!(!floor_default.show_unloaded_icon);
 
         // Wide custom theme: padding 20+20=40px, border 2+2=4px, gap 10px => 44 + 16 + 10 + 18 = 88px.
         let wide_sheet = parse_stylesheet(
@@ -7260,10 +7230,9 @@ mod tests {
         assert_eq!(resolve_theme_min_tab_width_px(&wide_sheet), 88);
         // At 96px in the wide theme, adding a title (+10px second gap + text) would clip `×`, so
         // `show_title` stays false until there is real room (>= 111px).
-        let wide_at_96 = resolve_tab_compact_chrome(96.0, 44.0, 10.0, 15.0, true);
+        let wide_at_96 = resolve_tab_compact_chrome(96.0, 44.0, 10.0, 15.0);
         assert!(!wide_at_96.show_title);
-        assert!(!wide_at_96.show_unloaded_icon);
-        let wide_at_116 = resolve_tab_compact_chrome(116.0, 44.0, 10.0, 15.0, false);
+        let wide_at_116 = resolve_tab_compact_chrome(116.0, 44.0, 10.0, 15.0);
         assert!(wide_at_116.show_title);
 
         // Active-state thicker border is accounted for so activating a min-width tab never clips `×`.
