@@ -77,7 +77,7 @@ fn find_live_gpui_window_hwnd(target_pid: u32) -> windows_sys::Win32::Foundation
     ctx.found_hwnd
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "cef"))]
 fn find_secondary_gpui_window_hwnd(
     target_pid: u32,
     primary_hwnd: windows_sys::Win32::Foundation::HWND,
