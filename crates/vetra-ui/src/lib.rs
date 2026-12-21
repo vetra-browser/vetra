@@ -2133,6 +2133,8 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     let engine_for_app = engine_rc.clone();
     let quitting = Arc::new(AtomicBool::new(false));
     let quitting_for_app = quitting.clone();
+    let restart_requested = Arc::new(AtomicBool::new(false));
+    let restart_for_app = restart_requested.clone();
     let unsaved_session: Arc<Mutex<Option<SavedSession>>> = Arc::new(Mutex::new(None));
     let unsaved_for_app = unsaved_session.clone();
     let session_path_after_run = config.session_path.clone();
@@ -2160,6 +2162,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         let engine_for_window = engine_for_app.clone();
         let quitting_for_window = quitting_for_app.clone();
         let quitting_for_close = quitting_for_app.clone();
+        let restart_for_window = restart_for_app.clone();
         let unsaved_for_window = unsaved_for_app.clone();
         let unsaved_for_close = unsaved_for_app.clone();
         let session_path_for_close = config.session_path.clone();
@@ -2227,6 +2230,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                     VetraWindow::new(
                         engine_for_window,
                         quitting_for_window,
+                        restart_for_window,
                         unsaved_for_window,
                         unsaved_fav_for_window,
                         cfg,
@@ -2268,6 +2272,15 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                         view.stage_unsaved_session_snapshot(Instant::now());
                     });
                 }
+                if !background_test && std::env::var_os("VETRA_RESTART_FOCUS").is_some() {
+                    let hwnd_raw = handle
+                        .update(cx, |_, window, cx| {
+                            cx.activate(true);
+                            raw_window_hwnd_usize(window)
+                        })
+                        .unwrap_or(0);
+                    bring_restarted_window_to_front(hwnd_raw);
+                }
                 info!("GPUI window opened");
             }
             Err(err) => tracing::error!(%err, "Failed to open GPUI window"),
@@ -2281,6 +2294,64 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     flush_unsaved_session_slot(&unsaved_session, &session_path_after_run);
     flush_unsaved_favicons_slot(&unsaved_favicons, &favicons_path_after_run);
     engine_rc.shutdown();
+    if restart_requested.load(Ordering::Acquire) {
+        spawn_detached_restart();
+    }
+}
+
+fn bring_restarted_window_to_front(hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    if hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
+        };
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = hwnd_raw;
+}
+
+fn spawn_detached_restart() {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            warn!(%err, "Failed to resolve current executable path for restart");
+            return;
+        }
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.env("VETRA_RESTART_FOCUS", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            #[cfg(target_os = "windows")]
+            unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+                let _ = AllowSetForegroundWindow(child.id());
+            }
+            let _ = child;
+        }
+        Err(err) => {
+            warn!(%err, exe = %exe.display(), "Failed to spawn restarted Vetra instance");
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2320,6 +2391,7 @@ struct VetraWindow {
     tab_bar_width_sample: Rc<Cell<(f32, f32)>>,
     measured_new_tab_btn_width: Rc<Cell<f32>>,
     startup_system_window_frame: bool,
+    restart_requested: Arc<AtomicBool>,
     tab_bar_scroll: ScrollHandle,
     tab_bar_smooth_scroll: SmoothScrollHandle,
     tab_scroll_buttons: RefCell<TabScrollButtonsState>,
@@ -2388,6 +2460,7 @@ impl VetraWindow {
     fn new(
         engine_rc: Rc<dyn WebEngine>,
         quitting: Arc<AtomicBool>,
+        restart_requested: Arc<AtomicBool>,
         unsaved_session: Arc<Mutex<Option<SavedSession>>>,
         unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
         config: AppConfig,
@@ -2633,6 +2706,7 @@ impl VetraWindow {
             tab_bar_width_sample: Rc::new(Cell::new((0.0, 0.0))),
             measured_new_tab_btn_width: Rc::new(Cell::new(0.0)),
             startup_system_window_frame,
+            restart_requested,
             tab_bar_scroll: ScrollHandle::new(),
             tab_bar_smooth_scroll: new_smooth_scroll_handle(),
             tab_scroll_buttons: RefCell::new(TabScrollButtonsState::new(initial_now)),
@@ -4071,6 +4145,24 @@ impl VetraWindow {
             warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
         }
         cx.notify();
+    }
+
+    fn settings_require_restart(&self) -> bool {
+        let mut startup = self.settings.clone();
+        startup.system_window_frame = self.startup_system_window_frame;
+        self.settings.requires_restart_vs(&startup)
+    }
+
+    fn restart_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings before restart");
+        }
+        self.refresh_tracked_window_placement(window, cx);
+        let now = Instant::now();
+        self.sync_session_persistence(now, true);
+        self.sync_favicons_persistence(now, true);
+        self.restart_requested.store(true, Ordering::Release);
+        window.remove_window();
     }
 
     fn set_restore_previous_tabs(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -6613,6 +6705,7 @@ impl VetraWindow {
                         shortcuts: self.settings.shortcuts.clone(),
                         shortcut_edit: self.shortcut_edit.clone(),
                         numbered_shortcuts_expanded: self.numbered_shortcuts_expanded,
+                        restart_required: self.settings_require_restart(),
                         settings_path,
                     };
                     let page_actions = SettingsPageActions {
@@ -6747,6 +6840,9 @@ impl VetraWindow {
                         on_toggle_numbered_shortcuts: Box::new(cx.listener(|this, _, _, cx| {
                             this.numbered_shortcuts_expanded = !this.numbered_shortcuts_expanded;
                             cx.notify();
+                        })),
+                        on_restart_app: Box::new(cx.listener(|this, _, window, cx| {
+                            this.restart_app(window, cx);
                         })),
                         on_open_settings_file: Box::new(cx.listener(|this, _, _, cx| {
                             this.reveal_settings_file(cx);

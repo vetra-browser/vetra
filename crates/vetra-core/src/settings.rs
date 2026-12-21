@@ -602,6 +602,11 @@ impl AppSettings {
         std::fs::write(path, self.serialize())
     }
 
+    /// Returns `true` when any setting that only takes effect on launch differs from `startup`.
+    pub fn requires_restart_vs(&self, startup: &Self) -> bool {
+        self.system_window_frame != startup.system_window_frame
+    }
+
     pub fn parse(content: &str) -> Self {
         let mut settings = Self::default();
         let mut explicit_shortcuts: Vec<(ShortcutAction, Vec<String>)> = Vec::new();
@@ -828,11 +833,18 @@ mod tests {
         let parsed_legacy = AppSettings::parse(legacy);
         assert!(!parsed_legacy.system_window_frame);
 
+        let startup = AppSettings::default();
+        assert!(!startup.requires_restart_vs(&startup));
+
         let mut custom = AppSettings::default();
         custom.system_window_frame = true;
+        assert!(custom.requires_restart_vs(&startup));
         let serialized = custom.serialize();
         assert!(serialized.contains("system_window_frame = true\n"));
         assert_eq!(AppSettings::parse(&serialized), custom);
+
+        custom.system_window_frame = false;
+        assert!(!custom.requires_restart_vs(&startup));
     }
 
     #[test]

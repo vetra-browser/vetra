@@ -188,6 +188,7 @@ pub struct SettingsPageData {
     pub shortcuts: ShortcutBindings,
     pub shortcut_edit: ShortcutEditState,
     pub numbered_shortcuts_expanded: bool,
+    pub restart_required: bool,
     pub settings_path: String,
 }
 
@@ -210,6 +211,7 @@ pub struct SettingsPageActions {
     pub on_confirm_shortcut_conflict: ClickHandler,
     pub on_cancel_shortcut_edit: ClickHandler,
     pub on_toggle_numbered_shortcuts: ClickHandler,
+    pub on_restart_app: ClickHandler,
     pub on_open_settings_file: ClickHandler,
 }
 
@@ -437,6 +439,7 @@ pub fn render_settings_page(
         shortcuts,
         shortcut_edit,
         numbered_shortcuts_expanded,
+        restart_required,
         settings_path,
     } = data;
     let SettingsPageActions {
@@ -458,6 +461,7 @@ pub fn render_settings_page(
         on_confirm_shortcut_conflict,
         on_cancel_shortcut_edit,
         on_toggle_numbered_shortcuts,
+        on_restart_app,
         on_open_settings_file,
     } = actions;
     let s = language.strings();
@@ -848,11 +852,11 @@ pub fn render_settings_page(
         scroll_col = scroll_col.pr(px(FLUENT_SCROLLBAR_THICKNESS_PX));
     }
 
-    let right_pane = div()
+    let scroll_pane = div()
         .relative()
         .flex_1()
-        .min_w(px(0.0))
-        .h_full()
+        .min_h(px(0.0))
+        .w_full()
         .child(
             scroll_col.child(
                 div()
@@ -877,6 +881,60 @@ pub fn render_settings_page(
                 .overlay(overlay_scrollbars)
                 .palette(palette),
         );
+
+    let restart_msg = s.settings_restart_required_message;
+    let restart_label = s.settings_restart_button;
+    let restart_bar = AnimatedCollapse::new("settings-restart-bar", restart_required, move || {
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .pt(px(8.0))
+            .pb(px(16.0))
+            .px(px(16.0))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .bg(palette.card_bg)
+                    .border_1()
+                    .border_color(palette.card_border)
+                    .rounded(px(12.0))
+                    .pl(px(16.0))
+                    .pr(px(8.0))
+                    .py(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .line_height(px(20.0))
+                            .text_color(palette.text_primary)
+                            .child(restart_msg),
+                    )
+                    .child(
+                        div().flex_shrink_0().child(
+                            Button::new("settings-restart-btn", restart_label)
+                                .primary()
+                                .icon(IconGlyph::RotateCw)
+                                .size(ButtonSize::Md)
+                                .palette(palette)
+                                .on_click(on_restart_app),
+                        ),
+                    ),
+            )
+    });
+
+    let right_pane = div()
+        .relative()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .flex()
+        .flex_col()
+        .child(scroll_pane)
+        .child(restart_bar);
 
     div()
         .size_full()
@@ -1893,6 +1951,7 @@ mod tests {
                             shortcuts: custom.clone(),
                             shortcut_edit: state.clone(),
                             numbered_shortcuts_expanded: false,
+                            restart_required: section == SettingsSection::General,
                             settings_path: "D:\\Projects\\Vetra\\profile\\settings.cfg".to_string(),
                         },
                         SettingsPageActions {
@@ -1914,6 +1973,7 @@ mod tests {
                             on_confirm_shortcut_conflict: Box::new(|_, _, _| {}),
                             on_cancel_shortcut_edit: Box::new(|_, _, _| {}),
                             on_toggle_numbered_shortcuts: Box::new(|_, _, _| {}),
+                            on_restart_app: Box::new(|_, _, _| {}),
                             on_open_settings_file: Box::new(|_, _, _| {}),
                         },
                     )
