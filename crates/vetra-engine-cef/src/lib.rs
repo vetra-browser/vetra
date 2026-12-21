@@ -1954,6 +1954,7 @@ fn handle_pre_key_event_inner(
         return (0, false);
     }
     if !is_repeat {
+        debug!(?tab_id, %shortcut, "Intercepted browser shortcut in CEF");
         state
             .events
             .push(EngineEvent::HotkeyIntercepted { shortcut });
