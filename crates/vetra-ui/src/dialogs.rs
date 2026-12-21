@@ -4,7 +4,10 @@ use gpui::{
 };
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use vetra_core::{BrowserState, Language, TabId, TabLifecycle, map_key_to_us_qwerty};
+use vetra_core::{
+    BrowserState, Language, ShortcutAction, ShortcutBindings, TabId, TabLifecycle, format_shortcut,
+    map_key_to_us_qwerty,
+};
 
 use crate::motion::{
     FULLSCREEN_TOAST_HEIGHT_PX, FULLSCREEN_TOAST_TOP_OFFSET_PX, FullscreenToastMotion,
@@ -18,7 +21,7 @@ use crate::{raw_window_hwnd_usize, sync_fullscreen_toast_hwnd};
 pub const MENU_POPUP_WIDTH: f32 = MENU_POPUP_DEFAULT_WIDTH;
 pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(2, 0);
 
-pub const TAB_CONTEXT_MENU_WIDTH: f32 = 236.0;
+pub const TAB_CONTEXT_MENU_WIDTH: f32 = 260.0;
 pub const TAB_CONTEXT_MENU_HEIGHT: f32 = menu_popup_height(9, 2);
 
 pub const FULLSCREEN_TOAST_HEIGHT: f32 = FULLSCREEN_TOAST_HEIGHT_PX;
@@ -27,9 +30,9 @@ const FULLSCREEN_TOAST_CHROME_BUDGET_PX: f32 = 68.0;
 const FULLSCREEN_TOAST_MIN_WIDTH_PX: f32 = 220.0;
 const FULLSCREEN_TOAST_MAX_WIDTH_PX: f32 = 680.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FullscreenToastCopy {
-    pub prefix: &'static str,
+    pub prefix: String,
     pub action: &'static str,
     pub suffix: &'static str,
 }
@@ -37,12 +40,13 @@ pub struct FullscreenToastCopy {
 pub fn fullscreen_toast_copy(
     language: Language,
     is_content_fullscreen: bool,
+    fullscreen_key_display: Option<&str>,
 ) -> FullscreenToastCopy {
     let strings = language.strings();
     let prefix = if is_content_fullscreen {
-        strings.fullscreen_exit_esc_prefix
+        strings.fullscreen_exit_esc_prefix.to_string()
     } else {
-        strings.fullscreen_exit_f11_prefix
+        language.format_fullscreen_key_prefix(fullscreen_key_display)
     };
     FullscreenToastCopy {
         prefix,
@@ -51,14 +55,14 @@ pub fn fullscreen_toast_copy(
     }
 }
 
-pub fn measure_fullscreen_toast_width(copy: FullscreenToastCopy, window: &Window) -> f32 {
+pub fn measure_fullscreen_toast_width(copy: &FullscreenToastCopy, window: &Window) -> f32 {
     let text_style = window.text_style();
     let mut text_width_px = 0.0_f32;
-    for segment in [copy.prefix, copy.action, copy.suffix] {
+    for segment in [copy.prefix.as_str(), copy.action, copy.suffix] {
         if segment.is_empty() {
             continue;
         }
-        let text: SharedString = segment.into();
+        let text: SharedString = segment.to_string().into();
         let run = TextRun {
             len: text.len(),
             font: text_style.font(),
@@ -82,6 +86,7 @@ pub struct MenuPopupView {
     was_active: bool,
     palette: UiPalette,
     language: Language,
+    settings_hint: Option<SharedString>,
     on_open_settings: Rc<dyn Fn(&mut App)>,
     on_open_about: Rc<dyn Fn(&mut App)>,
 }
@@ -90,6 +95,7 @@ impl MenuPopupView {
     pub fn new(
         palette: UiPalette,
         language: Language,
+        settings_hint: Option<SharedString>,
         on_open_settings: Rc<dyn Fn(&mut App)>,
         on_open_about: Rc<dyn Fn(&mut App)>,
         window: &mut Window,
@@ -113,6 +119,7 @@ impl MenuPopupView {
             was_active,
             palette,
             language,
+            settings_hint,
             on_open_settings,
             on_open_about,
         }
@@ -127,6 +134,11 @@ impl MenuPopupView {
         self.language = language;
         cx.notify();
     }
+
+    pub fn set_settings_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
+        self.settings_hint = hint;
+        cx.notify();
+    }
 }
 
 impl Render for MenuPopupView {
@@ -135,18 +147,20 @@ impl Render for MenuPopupView {
         let strings = self.language.strings();
         let on_settings = self.on_open_settings.clone();
         let on_about = self.on_open_about.clone();
+        let mut settings_item = MenuItem::new("menu-settings", strings.menu_settings)
+            .palette(p)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.was_active = false;
+                window.remove_window();
+                on_settings(cx);
+            }));
+        if let Some(ref hint) = self.settings_hint {
+            settings_item = settings_item.hint(hint.clone());
+        }
 
         PopupShell::new(self.focus_handle.clone())
             .palette(p)
-            .child(
-                MenuItem::new("menu-settings", strings.menu_settings)
-                    .palette(p)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.was_active = false;
-                        window.remove_window();
-                        on_settings(cx);
-                    })),
-            )
+            .child(settings_item)
             .child(
                 MenuItem::new("menu-about", strings.menu_about)
                     .palette(p)
@@ -228,12 +242,50 @@ pub fn clamp_context_menu_origin(
     (x, y)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TabContextMenuHints {
+    pub reload: Option<SharedString>,
+    pub duplicate: Option<SharedString>,
+    pub unload_tab: Option<SharedString>,
+    pub unload_others: Option<SharedString>,
+    pub close_tab: Option<SharedString>,
+    pub close_others: Option<SharedString>,
+    pub close_right: Option<SharedString>,
+}
+
+pub fn resolve_tab_context_menu_hints(shortcuts: &ShortcutBindings) -> TabContextMenuHints {
+    TabContextMenuHints {
+        reload: shortcuts
+            .primary_display(ShortcutAction::ReloadTab)
+            .map(SharedString::from),
+        duplicate: shortcuts
+            .primary_display(ShortcutAction::DuplicateTab)
+            .map(SharedString::from),
+        unload_tab: shortcuts
+            .primary_display(ShortcutAction::UnloadTab)
+            .map(SharedString::from),
+        unload_others: shortcuts
+            .primary_display(ShortcutAction::UnloadOtherTabs)
+            .map(SharedString::from),
+        close_tab: shortcuts
+            .primary_display(ShortcutAction::CloseTab)
+            .map(SharedString::from),
+        close_others: shortcuts
+            .primary_display(ShortcutAction::CloseOtherTabs)
+            .map(SharedString::from),
+        close_right: shortcuts
+            .primary_display(ShortcutAction::CloseTabsToRight)
+            .map(SharedString::from),
+    }
+}
+
 pub struct TabContextMenuView {
     focus_handle: FocusHandle,
     was_active: bool,
     palette: UiPalette,
     language: Language,
     flags: TabContextMenuFlags,
+    hints: TabContextMenuHints,
     on_action: Rc<dyn Fn(TabContextAction, &mut App)>,
 }
 
@@ -242,6 +294,7 @@ impl TabContextMenuView {
         palette: UiPalette,
         language: Language,
         flags: TabContextMenuFlags,
+        hints: TabContextMenuHints,
         on_action: Rc<dyn Fn(TabContextAction, &mut App)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -265,6 +318,7 @@ impl TabContextMenuView {
             palette,
             language,
             flags,
+            hints,
             on_action,
         }
     }
@@ -278,6 +332,11 @@ impl TabContextMenuView {
         self.language = language;
         cx.notify();
     }
+
+    pub fn set_hints(&mut self, hints: TabContextMenuHints, cx: &mut Context<Self>) {
+        self.hints = hints;
+        cx.notify();
+    }
 }
 
 impl Render for TabContextMenuView {
@@ -285,9 +344,10 @@ impl Render for TabContextMenuView {
         let p = self.palette;
         let strings = self.language.strings();
         let flags = self.flags;
+        let hints = self.hints.clone();
         let make_item = |id: &'static str,
                          label: &'static str,
-                         hint: Option<&'static str>,
+                         hint: Option<SharedString>,
                          enabled: bool,
                          action: TabContextAction| {
             let cb = self.on_action.clone();
@@ -317,14 +377,14 @@ impl Render for TabContextMenuView {
             .child(make_item(
                 "tab-ctx-reload",
                 strings.tab_menu_reload,
-                None,
+                hints.reload,
                 flags.can_reload,
                 TabContextAction::Reload,
             ))
             .child(make_item(
                 "tab-ctx-duplicate",
                 strings.tab_menu_duplicate,
-                None,
+                hints.duplicate,
                 true,
                 TabContextAction::Duplicate,
             ))
@@ -339,14 +399,14 @@ impl Render for TabContextMenuView {
             .child(make_item(
                 "tab-ctx-unload",
                 strings.tab_menu_unload,
-                None,
+                hints.unload_tab,
                 flags.can_unload_tab,
                 TabContextAction::UnloadTab,
             ))
             .child(make_item(
                 "tab-ctx-unload-others",
                 strings.tab_menu_unload_others,
-                None,
+                hints.unload_others,
                 flags.can_unload_others,
                 TabContextAction::UnloadOtherTabs,
             ))
@@ -354,21 +414,21 @@ impl Render for TabContextMenuView {
             .child(make_item(
                 "tab-ctx-close",
                 strings.tab_menu_close,
-                Some("Ctrl+W"),
+                hints.close_tab,
                 true,
                 TabContextAction::CloseTab,
             ))
             .child(make_item(
                 "tab-ctx-close-others",
                 strings.tab_menu_close_others,
-                None,
+                hints.close_others,
                 flags.can_close_others,
                 TabContextAction::CloseOtherTabs,
             ))
             .child(make_item(
                 "tab-ctx-close-right",
                 strings.tab_menu_close_right,
-                None,
+                hints.close_right,
                 flags.can_close_right,
                 TabContextAction::CloseTabsToRight,
             ))
@@ -383,6 +443,8 @@ pub struct FullscreenToastView {
     palette: UiPalette,
     language: Language,
     is_content_fullscreen: bool,
+    fullscreen_shortcuts: Vec<String>,
+    fullscreen_key_display: Option<String>,
     width_logical_px: f32,
     scale_factor: f32,
     motion: FullscreenToastMotion,
@@ -402,6 +464,8 @@ impl FullscreenToastView {
         palette: UiPalette,
         language: Language,
         is_content_fullscreen: bool,
+        fullscreen_shortcuts: Vec<String>,
+        fullscreen_key_display: Option<String>,
         opened_by_cursor: bool,
         width_logical_px: f32,
         parent_scale_factor: f32,
@@ -444,6 +508,8 @@ impl FullscreenToastView {
             palette,
             language,
             is_content_fullscreen,
+            fullscreen_shortcuts,
+            fullscreen_key_display,
             width_logical_px,
             scale_factor,
             motion,
@@ -470,10 +536,33 @@ impl FullscreenToastView {
         cx: &mut Context<Self>,
     ) -> f32 {
         self.language = language;
-        let width_px = measure_fullscreen_toast_width(
-            fullscreen_toast_copy(self.language, self.is_content_fullscreen),
-            window,
+        let copy = fullscreen_toast_copy(
+            self.language,
+            self.is_content_fullscreen,
+            self.fullscreen_key_display.as_deref(),
         );
+        let width_px = measure_fullscreen_toast_width(&copy, window);
+        self.width_logical_px = width_px;
+        self.last_applied_phase_q = None;
+        cx.notify();
+        width_px
+    }
+
+    pub fn set_fullscreen_shortcuts(
+        &mut self,
+        fullscreen_shortcuts: Vec<String>,
+        fullscreen_key_display: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> f32 {
+        self.fullscreen_shortcuts = fullscreen_shortcuts;
+        self.fullscreen_key_display = fullscreen_key_display;
+        let copy = fullscreen_toast_copy(
+            self.language,
+            self.is_content_fullscreen,
+            self.fullscreen_key_display.as_deref(),
+        );
+        let width_px = measure_fullscreen_toast_width(&copy, window);
         self.width_logical_px = width_px;
         self.last_applied_phase_q = None;
         cx.notify();
@@ -490,10 +579,12 @@ impl FullscreenToastView {
             return None;
         }
         self.is_content_fullscreen = is_content_fullscreen;
-        let width_px = measure_fullscreen_toast_width(
-            fullscreen_toast_copy(self.language, self.is_content_fullscreen),
-            window,
+        let copy = fullscreen_toast_copy(
+            self.language,
+            self.is_content_fullscreen,
+            self.fullscreen_key_display.as_deref(),
         );
+        let width_px = measure_fullscreen_toast_width(&copy, window);
         self.width_logical_px = width_px;
         self.last_applied_phase_q = None;
         cx.notify();
@@ -535,15 +626,17 @@ impl FullscreenToastView {
             return;
         }
         let ks = &event.keystroke;
-        let has_mods =
-            ks.modifiers.control || ks.modifiers.alt || ks.modifiers.shift || ks.modifiers.platform;
-        if has_mods {
-            return;
-        }
+        let ctrl = ks.modifiers.control || ks.modifiers.platform;
+        let shift = ks.modifiers.shift;
+        let alt = ks.modifiers.alt;
+        let has_mods = ctrl || alt || shift;
         let key = map_key_to_us_qwerty(&ks.key)
             .unwrap_or_else(|| ks.key.to_string())
             .to_ascii_lowercase();
-        if key == "f11" || (key == "escape" && self.is_content_fullscreen) {
+        let esc_exit = !has_mods && key == "escape" && self.is_content_fullscreen;
+        let shortcut_exit = format_shortcut(ctrl, shift, alt, &ks.key)
+            .is_some_and(|sc| self.fullscreen_shortcuts.iter().any(|bound| bound == &sc));
+        if esc_exit || shortcut_exit {
             window.remove_window();
             (self.on_exit_fullscreen)(cx);
         }
@@ -606,7 +699,11 @@ impl Render for FullscreenToastView {
         }
 
         let p = self.palette;
-        let copy = fullscreen_toast_copy(self.language, self.is_content_fullscreen);
+        let copy = fullscreen_toast_copy(
+            self.language,
+            self.is_content_fullscreen,
+            self.fullscreen_key_display.as_deref(),
+        );
         let on_exit = self.on_exit_fullscreen.clone();
 
         div()

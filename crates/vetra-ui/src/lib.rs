@@ -27,9 +27,9 @@ use tracing::{debug, error, info, trace, warn};
 use vetra_core::model::normalize_url;
 use vetra_core::{
     AppSettings, BrowserCommand, BrowserEvent, BrowserState, FaviconCache, InternalPage, Language,
-    SavedSession, SavedWindowPlacement, ScriptEngine, ScriptLogLevel, StyleSheet, TabId,
-    TabLifecycle, TextInputState, format_shortcut, map_key_to_us_qwerty, normalize_shortcut,
-    parse_stylesheet,
+    SavedSession, SavedWindowPlacement, ScriptEngine, ScriptLogLevel, ShortcutAction,
+    ShortcutBindings, StyleSheet, TabId, TabLifecycle, TextInputState, format_shortcut,
+    map_key_to_us_qwerty, parse_stylesheet,
 };
 use vetra_engine::{EngineEvent, PumpWakeSignal, ViewportRect, WebEngine};
 
@@ -37,7 +37,7 @@ use crate::dialogs::{
     FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH,
     MenuPopupView, TAB_CONTEXT_MENU_HEIGHT, TAB_CONTEXT_MENU_WIDTH, TabContextAction,
     TabContextMenuView, clamp_context_menu_origin, fullscreen_toast_copy,
-    measure_fullscreen_toast_width, resolve_tab_context_menu_flags,
+    measure_fullscreen_toast_width, resolve_tab_context_menu_flags, resolve_tab_context_menu_hints,
 };
 use crate::fullscreen_anim::{
     DwmFullscreenAnimator, DwmTransitionRequest, DwmTransitionStyle, PhysicalRect,
@@ -52,8 +52,9 @@ use crate::motion::{
 };
 use crate::pages::{
     APP_AUTHOR_LABEL, APP_AUTHOR_URL, AboutPageActions, AboutPageData, CreditsPageActions,
-    CreditsPageData, SettingsPageActions, SettingsPageData, UnloadedTabPageData, render_about_page,
-    render_credits_page, render_settings_page, render_unloaded_tab_page,
+    CreditsPageData, PendingShortcutOp, SettingsPageActions, SettingsPageData, SettingsSection,
+    ShortcutEditState, UnloadedTabPageData, render_about_page, render_credits_page,
+    render_settings_page, render_unloaded_tab_page,
 };
 use crate::style_bridge::{
     ResolvedInteractiveStyle, apply_animated_interactive_style, apply_style,
@@ -66,7 +67,6 @@ use crate::widgets::{
 };
 
 const APP_NAME: &str = "Vetra";
-const BUILTIN_SHORTCUTS: &[&str] = &["ctrl+t", "ctrl+w", "ctrl+l", "f11"];
 const TOP_EDGE_REVEAL_Y: f32 = 5.0;
 const TOP_EDGE_KEEP_SLOP_Y: f32 = 6.0;
 const DEFAULT_EXPANDED_CHROME_BOTTOM_Y: f32 = 80.0;
@@ -1677,8 +1677,11 @@ fn emit_script_log(level: ScriptLogLevel, message: &str) {
     }
 }
 
-fn collect_intercepted_shortcuts(script_engine: Option<&ScriptEngine>) -> Vec<String> {
-    let mut set: Vec<String> = BUILTIN_SHORTCUTS.iter().map(|s| (*s).to_string()).collect();
+fn collect_intercepted_shortcuts(
+    shortcuts: &ShortcutBindings,
+    script_engine: Option<&ScriptEngine>,
+) -> Vec<String> {
+    let mut set = shortcuts.all_canonical_shortcuts();
     if let Some(se) = script_engine
         && let Ok(bound) = se.bound_hotkeys()
     {
@@ -1689,6 +1692,116 @@ fn collect_intercepted_shortcuts(script_engine: Option<&ScriptEngine>) -> Vec<St
         }
     }
     set
+}
+
+fn apply_settings_section_switch(
+    current_section: &mut SettingsSection,
+    next_section: SettingsSection,
+    select_state: &mut SelectState,
+    shortcut_edit: &mut ShortcutEditState,
+    scroll_handle: &ScrollHandle,
+    smooth_scroll: &SmoothScrollHandle,
+) -> bool {
+    select_state.dismiss();
+    if *current_section == next_section {
+        return false;
+    }
+    *current_section = next_section;
+    *shortcut_edit = ShortcutEditState::Idle;
+    smooth_scroll.borrow_mut().sync_direct(0.0);
+    scroll_handle.set_offset(point(px(0.0), px(0.0)));
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureKeyOutcome {
+    NotCapturing,
+    ConsumedNoSave,
+    SavedAndChanged,
+}
+
+fn record_key_during_capture(
+    edit_state: &mut ShortcutEditState,
+    bindings: &mut ShortcutBindings,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    raw_key: &str,
+) -> CaptureKeyOutcome {
+    let is_plain_escape =
+        !ctrl && !alt && !shift && map_key_to_us_qwerty(raw_key).as_deref() == Some("escape");
+
+    match edit_state {
+        ShortcutEditState::Idle => CaptureKeyOutcome::NotCapturing,
+        ShortcutEditState::Conflict { .. } => {
+            if is_plain_escape {
+                *edit_state = ShortcutEditState::Idle;
+                CaptureKeyOutcome::ConsumedNoSave
+            } else {
+                CaptureKeyOutcome::NotCapturing
+            }
+        }
+        ShortcutEditState::Recording {
+            action,
+            replace_index,
+        } => {
+            let target_action = *action;
+            let target_index = *replace_index;
+            if is_plain_escape {
+                *edit_state = ShortcutEditState::Idle;
+                return CaptureKeyOutcome::ConsumedNoSave;
+            }
+            if let Some(shortcut) = format_shortcut(ctrl, shift, alt, raw_key) {
+                match bindings.assign_shortcut(target_action, target_index, &shortcut, false) {
+                    Ok(()) => {
+                        *edit_state = ShortcutEditState::Idle;
+                        CaptureKeyOutcome::SavedAndChanged
+                    }
+                    Err(conflicting_action) => {
+                        *edit_state = ShortcutEditState::Conflict {
+                            action: target_action,
+                            conflicting_action,
+                            pending: PendingShortcutOp::Assign {
+                                replace_index: target_index,
+                                shortcut,
+                            },
+                        };
+                        CaptureKeyOutcome::ConsumedNoSave
+                    }
+                }
+            } else {
+                CaptureKeyOutcome::ConsumedNoSave
+            }
+        }
+    }
+}
+
+fn confirm_pending_shortcut_conflict(
+    edit_state: &mut ShortcutEditState,
+    bindings: &mut ShortcutBindings,
+) -> bool {
+    let current = std::mem::take(edit_state);
+    match current {
+        ShortcutEditState::Conflict {
+            action, pending, ..
+        } => match pending {
+            PendingShortcutOp::Assign {
+                replace_index,
+                shortcut,
+            } => {
+                let _ = bindings.assign_shortcut(action, replace_index, &shortcut, true);
+                true
+            }
+            PendingShortcutOp::ResetAction { .. } => {
+                let _ = bindings.reset_action(action, true);
+                true
+            }
+        },
+        other => {
+            *edit_state = other;
+            false
+        }
+    }
 }
 
 fn format_window_title(active_tab_title: Option<&str>) -> String {
@@ -1906,6 +2019,9 @@ struct VetraWindow {
     window_hwnd: Arc<AtomicUsize>,
     window_scale_bits: Arc<AtomicU32>,
     settings: AppSettings,
+    settings_section: SettingsSection,
+    shortcut_edit: ShortcutEditState,
+    numbered_shortcuts_expanded: bool,
     prefers_overlay_scrollbars: bool,
     select_state: SelectState,
     settings_scroll: ScrollHandle,
@@ -2049,7 +2165,8 @@ impl VetraWindow {
             last_script_source = src;
         }
 
-        let initial_shortcuts = collect_intercepted_shortcuts(script_engine.as_ref());
+        let initial_shortcuts =
+            collect_intercepted_shortcuts(&settings.shortcuts, script_engine.as_ref());
         let _ = engine_rc.set_intercepted_shortcuts(&initial_shortcuts);
 
         let theme_dirty = Arc::new(AtomicBool::new(false));
@@ -2206,6 +2323,9 @@ impl VetraWindow {
             window_hwnd,
             window_scale_bits,
             settings,
+            settings_section: SettingsSection::default(),
+            shortcut_edit: ShortcutEditState::Idle,
+            numbered_shortcuts_expanded: false,
             prefers_overlay_scrollbars: system_prefers_overlay_scrollbars(),
             select_state: SelectState::new(),
             settings_scroll: ScrollHandle::new(),
@@ -2685,8 +2805,13 @@ impl VetraWindow {
                 && let Some(p) = leave_poll
                 && p.app_foreground
             {
-                let copy = fullscreen_toast_copy(self.settings.language, is_content_fs);
-                let toast_w = measure_fullscreen_toast_width(copy, window);
+                let fs_key = self
+                    .settings
+                    .shortcuts
+                    .primary_display(ShortcutAction::ToggleFullscreen);
+                let copy =
+                    fullscreen_toast_copy(self.settings.language, is_content_fs, fs_key.as_deref());
+                let toast_w = measure_fullscreen_toast_width(&copy, window);
                 let in_trigger = is_fullscreen_top_center_trigger(
                     p.x,
                     p.y,
@@ -2852,7 +2977,34 @@ impl VetraWindow {
                     needs_redraw = true;
                 }
                 EngineEvent::HotkeyIntercepted { shortcut } => {
-                    if self.handle_browser_shortcut(&shortcut, window, cx) {
+                    if let ShortcutEditState::Recording {
+                        action,
+                        replace_index,
+                    } = self.shortcut_edit
+                    {
+                        match self.settings.shortcuts.assign_shortcut(
+                            action,
+                            replace_index,
+                            &shortcut,
+                            false,
+                        ) {
+                            Ok(()) => {
+                                self.shortcut_edit = ShortcutEditState::Idle;
+                                self.persist_and_sync_shortcuts(cx);
+                            }
+                            Err(conflicting_action) => {
+                                self.shortcut_edit = ShortcutEditState::Conflict {
+                                    action,
+                                    conflicting_action,
+                                    pending: PendingShortcutOp::Assign {
+                                        replace_index,
+                                        shortcut,
+                                    },
+                                };
+                            }
+                        }
+                        needs_redraw = true;
+                    } else if self.handle_browser_shortcut(&shortcut, window, cx) {
                         needs_redraw = true;
                     }
                 }
@@ -3054,6 +3206,9 @@ impl VetraWindow {
         auto_load_unloaded: bool,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.shortcut_edit, ShortcutEditState::Recording { .. }) {
+            self.shortcut_edit = ShortcutEditState::Idle;
+        }
         let outcome = TabSwitchCtx {
             state: &mut self.state,
             select_state: &mut self.select_state,
@@ -3067,6 +3222,7 @@ impl VetraWindow {
         }
         .activate_with_policy(id, auto_load_unloaded);
         if outcome.switched {
+            self.shortcut_edit = ShortcutEditState::Idle;
             self.reconcile_content_fullscreen_with_active_tab();
             if !outcome.script_commands.is_empty() {
                 self.apply_script_commands(outcome.script_commands);
@@ -3374,6 +3530,7 @@ impl VetraWindow {
     }
 
     fn close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
+        self.shortcut_edit = ShortcutEditState::Idle;
         self.record_closing_tab(id);
         self.tab_favicons.remove(&id);
         self.tab_favicon_opacity.borrow_mut().remove(&id);
@@ -3466,9 +3623,16 @@ impl VetraWindow {
         let lang_changed = self.settings.language != loaded.language;
         let animations_changed = self.settings.animations != loaded.animations;
         let auto_hide_changed = self.settings.auto_hide_tabs != loaded.auto_hide_tabs;
+        let shortcuts_changed = self.settings.shortcuts != loaded.shortcuts;
         let restore_turned_on =
             !self.settings.restore_previous_tabs && loaded.restore_previous_tabs;
         self.settings = loaded;
+
+        if shortcuts_changed {
+            self.shortcut_edit = ShortcutEditState::Idle;
+            self.sync_intercepted_shortcuts();
+            self.sync_dialog_shortcut_hints(cx);
+        }
 
         if animations_changed {
             if !self.settings.animations {
@@ -3755,6 +3919,9 @@ impl VetraWindow {
         let Some(flags) = resolve_tab_context_menu_flags(&self.state, tab_id) else {
             return;
         };
+        if matches!(self.shortcut_edit, ShortcutEditState::Recording { .. }) {
+            self.shortcut_edit = ShortcutEditState::Idle;
+        }
         self.select_state.dismiss();
         self.menu_popup_opening = false;
         if let Some(existing) = self.menu_window.take() {
@@ -3802,6 +3969,7 @@ impl VetraWindow {
         cx.notify();
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
         let language = self.settings.language;
+        let hints = resolve_tab_context_menu_hints(&self.settings.shortcuts);
         let bg_test = is_background_test_mode();
         let open_task = cx.open_window(
             WindowOptions {
@@ -3817,7 +3985,9 @@ impl VetraWindow {
                 ..Default::default()
             },
             move |win, cx| {
-                cx.new(|cx| TabContextMenuView::new(palette, language, flags, on_action, win, cx))
+                cx.new(|cx| {
+                    TabContextMenuView::new(palette, language, flags, hints, on_action, win, cx)
+                })
             },
         );
 
@@ -3881,6 +4051,9 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.shortcut_edit, ShortcutEditState::Recording { .. }) {
+            self.shortcut_edit = ShortcutEditState::Idle;
+        }
         self.select_state.dismiss();
         self.close_tab_context_menu(cx);
         if let Some(existing) = self.menu_window.take() {
@@ -3940,6 +4113,11 @@ impl VetraWindow {
         cx.notify();
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
         let language = self.settings.language;
+        let settings_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::OpenSettings)
+            .map(SharedString::from);
         let open_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
@@ -3955,7 +4133,15 @@ impl VetraWindow {
             },
             move |win, cx| {
                 cx.new(|cx| {
-                    MenuPopupView::new(palette, language, on_open_settings, on_open_about, win, cx)
+                    MenuPopupView::new(
+                        palette,
+                        language,
+                        settings_hint,
+                        on_open_settings,
+                        on_open_about,
+                        win,
+                        cx,
+                    )
                 })
             },
         );
@@ -3989,6 +4175,50 @@ impl VetraWindow {
         if let Some(toast) = self.fullscreen_toast_window {
             let _ = toast.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
+    }
+
+    fn sync_dialog_shortcut_hints(&mut self, cx: &mut Context<Self>) {
+        let settings_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::OpenSettings)
+            .map(SharedString::from);
+        if let Some(menu) = self.menu_window {
+            let _ = menu.update(cx, |view, _win, cx| {
+                view.set_settings_hint(settings_hint, cx)
+            });
+        }
+        let tab_hints = resolve_tab_context_menu_hints(&self.settings.shortcuts);
+        if let Some(tab_menu) = self.tab_context_menu_window {
+            let _ = tab_menu.update(cx, |view, _win, cx| view.set_hints(tab_hints, cx));
+        }
+        if let Some(toast) = self.fullscreen_toast_window {
+            let fs_shortcuts = self
+                .settings
+                .shortcuts
+                .shortcuts_for(ShortcutAction::ToggleFullscreen)
+                .to_vec();
+            let fs_display = self
+                .settings
+                .shortcuts
+                .primary_display(ShortcutAction::ToggleFullscreen);
+            let mut new_w = None;
+            let _ = toast.update(cx, |view, win, cx| {
+                new_w = Some(view.set_fullscreen_shortcuts(fs_shortcuts, fs_display, win, cx));
+            });
+            if let Some(w) = new_w {
+                self.fullscreen_toast_width_px = w;
+            }
+        }
+    }
+
+    fn persist_and_sync_shortcuts(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        self.sync_intercepted_shortcuts();
+        self.sync_dialog_shortcut_hints(cx);
+        cx.notify();
     }
 
     fn close_fullscreen_toast(&mut self, cx: &mut Context<Self>) {
@@ -4028,8 +4258,21 @@ impl VetraWindow {
         self.close_fullscreen_toast(cx);
 
         let language = self.settings.language;
-        let copy = fullscreen_toast_copy(language, is_content_fullscreen);
-        let toast_width = measure_fullscreen_toast_width(copy, window);
+        let fullscreen_shortcuts = self
+            .settings
+            .shortcuts
+            .shortcuts_for(ShortcutAction::ToggleFullscreen)
+            .to_vec();
+        let fullscreen_key_display = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::ToggleFullscreen);
+        let copy = fullscreen_toast_copy(
+            language,
+            is_content_fullscreen,
+            fullscreen_key_display.as_deref(),
+        );
+        let toast_width = measure_fullscreen_toast_width(&copy, window);
         self.fullscreen_toast_width_px = toast_width;
 
         let parent_scale_factor = window.scale_factor();
@@ -4100,6 +4343,8 @@ impl VetraWindow {
                         palette,
                         language,
                         is_content_fullscreen,
+                        fullscreen_shortcuts,
+                        fullscreen_key_display,
                         opened_by_cursor,
                         toast_width,
                         parent_scale_factor,
@@ -4243,7 +4488,8 @@ impl VetraWindow {
     }
 
     fn sync_intercepted_shortcuts(&self) {
-        let shortcuts = collect_intercepted_shortcuts(self.script_engine.as_ref());
+        let shortcuts =
+            collect_intercepted_shortcuts(&self.settings.shortcuts, self.script_engine.as_ref());
         let _ = self.engine.set_intercepted_shortcuts(&shortcuts);
     }
 
@@ -4254,6 +4500,7 @@ impl VetraWindow {
             }
             self.sync_window_fullscreen(window, cx);
         }
+        self.shortcut_edit = ShortcutEditState::Idle;
         self.select_state.dismiss();
         self.address_focused = true;
         self.address_dragging = false;
@@ -4273,6 +4520,136 @@ impl VetraWindow {
         false
     }
 
+    fn execute_shortcut_action(
+        &mut self,
+        action: ShortcutAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ShortcutAction::NewTab => {
+                self.open_new_tab("https://example.com".to_string(), cx);
+            }
+            ShortcutAction::CloseTab => {
+                if let Some(active) = self.state.active_tab {
+                    self.close_tab(active, cx);
+                }
+            }
+            ShortcutAction::NextTab => {
+                if let Some(next_id) = self.state.adjacent_tab_id(1) {
+                    self.activate_tab(next_id, cx);
+                }
+            }
+            ShortcutAction::PreviousTab => {
+                if let Some(prev_id) = self.state.adjacent_tab_id(-1) {
+                    self.activate_tab(prev_id, cx);
+                }
+            }
+            ShortcutAction::ReloadTab => {
+                if let Some(active) = self.state.active_tab {
+                    self.reload_or_load_tab(active, cx);
+                }
+            }
+            ShortcutAction::GoBack => {
+                if let Some(tab) = self.state.active_tab()
+                    && !tab.is_internal()
+                {
+                    let _ = self.engine.go_back(tab.id);
+                }
+            }
+            ShortcutAction::GoForward => {
+                if let Some(tab) = self.state.active_tab()
+                    && !tab.is_internal()
+                {
+                    let _ = self.engine.go_forward(tab.id);
+                }
+            }
+            ShortcutAction::FocusAddressBar => {
+                self.focus_address_bar(window, cx);
+            }
+            ShortcutAction::ToggleFullscreen => {
+                let active_web = self.active_web_tab_id();
+                for (tab_id, will_resize) in self.fullscreen.toggle_f11(active_web, Instant::now())
+                {
+                    let _ = self.engine.exit_fullscreen(tab_id, will_resize);
+                }
+            }
+            ShortcutAction::OpenSettings => {
+                self.open_internal_tab(InternalPage::Settings, cx);
+            }
+            ShortcutAction::DuplicateTab => {
+                if let Some(active) = self.state.active_tab {
+                    self.duplicate_tab_ui(active, cx);
+                }
+            }
+            ShortcutAction::UnloadTab => {
+                if let Some(active) = self.state.active_tab {
+                    self.unload_single_tab(active, cx);
+                }
+            }
+            ShortcutAction::UnloadOtherTabs => {
+                if let Some(active) = self.state.active_tab {
+                    self.unload_other_tabs_ui(active, cx);
+                }
+            }
+            ShortcutAction::CloseOtherTabs => {
+                if let Some(active) = self.state.active_tab {
+                    self.close_other_tabs_ui(active, cx);
+                }
+            }
+            ShortcutAction::CloseTabsToRight => {
+                if let Some(active) = self.state.active_tab {
+                    self.close_tabs_to_right_ui(active, cx);
+                }
+            }
+            ShortcutAction::SelectTab1 => {
+                if let Some(id) = self.state.tab_id_for_position(Some(0)) {
+                    self.activate_tab(id, cx);
+                }
+            }
+            ShortcutAction::SelectTab2 => {
+                if let Some(id) = self.state.tab_id_for_position(Some(1)) {
+                    self.activate_tab(id, cx);
+                }
+            }
+            ShortcutAction::SelectTab3 => {
+                if let Some(id) = self.state.tab_id_for_position(Some(2)) {
+                    self.activate_tab(id, cx);
+                }
+            }
+            ShortcutAction::SelectTab4 => {
+                if let Some(id) = self.state.tab_id_for_position(Some(3)) {
+                    self.activate_tab(id, cx);
+                }
+            }
+            ShortcutAction::SelectTab5 => {
+                if let Some(id) = self.state.tab_id_for_position(Some(4)) {
+                    self.activate_tab(id, cx);
+                }
+            }
+            ShortcutAction::SelectTab6 => {
+                if let Some(id) = self.state.tab_id_for_position(Some(5)) {
+                    self.activate_tab(id, cx);
+                }
+            }
+            ShortcutAction::SelectTab7 => {
+                if let Some(id) = self.state.tab_id_for_position(Some(6)) {
+                    self.activate_tab(id, cx);
+                }
+            }
+            ShortcutAction::SelectTab8 => {
+                if let Some(id) = self.state.tab_id_for_position(Some(7)) {
+                    self.activate_tab(id, cx);
+                }
+            }
+            ShortcutAction::SelectLastTab => {
+                if let Some(id) = self.state.tab_id_for_position(None) {
+                    self.activate_tab(id, cx);
+                }
+            }
+        }
+    }
+
     fn handle_browser_shortcut(
         &mut self,
         shortcut: &str,
@@ -4283,39 +4660,13 @@ impl VetraWindow {
             self.sync_window_fullscreen(window, cx);
             return true;
         }
-        let Some(canonical) = normalize_shortcut(shortcut) else {
+        let Some(action) = self.settings.shortcuts.action_for_shortcut(shortcut) else {
             return false;
         };
-        let handled = match canonical.as_str() {
-            "ctrl+t" => {
-                self.open_new_tab("https://example.com".to_string(), cx);
-                true
-            }
-            "ctrl+w" => {
-                if let Some(active) = self.state.active_tab {
-                    self.close_tab(active, cx);
-                }
-                true
-            }
-            "ctrl+l" => {
-                self.focus_address_bar(window, cx);
-                true
-            }
-            "f11" => {
-                let active_web = self.active_web_tab_id();
-                for (tab_id, will_resize) in self.fullscreen.toggle_f11(active_web, Instant::now())
-                {
-                    let _ = self.engine.exit_fullscreen(tab_id, will_resize);
-                }
-                true
-            }
-            _ => false,
-        };
-        if handled {
-            self.reconcile_content_fullscreen_with_active_tab();
-            self.sync_window_fullscreen(window, cx);
-        }
-        handled
+        self.execute_shortcut_action(action, window, cx);
+        self.reconcile_content_fullscreen_with_active_tab();
+        self.sync_window_fullscreen(window, cx);
+        true
     }
 
     fn address_index_for_x(&self, window_x: f32) -> usize {
@@ -4338,6 +4689,31 @@ impl VetraWindow {
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
+
+        if self.shortcut_edit != ShortcutEditState::Idle {
+            if event.is_held {
+                return;
+            }
+            match record_key_during_capture(
+                &mut self.shortcut_edit,
+                &mut self.settings.shortcuts,
+                ctrl,
+                shift,
+                alt,
+                &ks.key,
+            ) {
+                CaptureKeyOutcome::SavedAndChanged => {
+                    self.persist_and_sync_shortcuts(cx);
+                    return;
+                }
+                CaptureKeyOutcome::ConsumedNoSave => {
+                    cx.notify();
+                    return;
+                }
+                CaptureKeyOutcome::NotCapturing => {}
+            }
+        }
+
         let key_canonical = map_key_to_us_qwerty(&ks.key).unwrap_or_else(|| ks.key.to_lowercase());
 
         // Address bar editing takes priority for text/selection/clipboard shortcuts.
@@ -4372,11 +4748,6 @@ impl VetraWindow {
                             self.address_input.insert_str(&text);
                             cx.notify();
                         }
-                        return;
-                    }
-                    "l" => {
-                        self.address_input.select_all();
-                        cx.notify();
                         return;
                     }
                     "left" => {
@@ -5445,6 +5816,9 @@ impl VetraWindow {
 
         let focus_border_target: Hsla = rgba(0x60a5faff).into();
         let on_addr_down = cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+            if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. }) {
+                this.shortcut_edit = ShortcutEditState::Idle;
+            }
             this.select_state.dismiss();
             this.focus_handle.focus(window, cx);
             let _ = this.engine.focus_host();
@@ -5616,9 +5990,17 @@ impl VetraWindow {
             let page_overlay = div().absolute().inset_0().on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    let mut changed = false;
                     if this.address_focused {
                         this.address_focused = false;
                         this.address_dragging = false;
+                        changed = true;
+                    }
+                    if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. }) {
+                        this.shortcut_edit = ShortcutEditState::Idle;
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
@@ -5633,6 +6015,7 @@ impl VetraWindow {
                     let page_data = SettingsPageData {
                         palette,
                         language: self.settings.language,
+                        active_section: self.settings_section,
                         scroll_handle: self.settings_scroll.clone(),
                         smooth_scroll: self.settings_smooth_scroll.clone(),
                         overlay_scrollbars: self.prefers_overlay_scrollbars,
@@ -5644,12 +6027,30 @@ impl VetraWindow {
                         tab_min_width_lower_px: resolve_theme_min_tab_width_px(&self.stylesheet),
                         tab_min_width: self.settings.tab_min_width,
                         tab_max_width_px: self.settings.tab_max_width_px,
+                        shortcuts: self.settings.shortcuts.clone(),
+                        shortcut_edit: self.shortcut_edit.clone(),
+                        numbered_shortcuts_expanded: self.numbered_shortcuts_expanded,
                         settings_path,
                     };
                     let page_actions = SettingsPageActions {
+                        on_select_section: Rc::new(cx.listener(|this, &section, window, cx| {
+                            this.address_focused = false;
+                            this.address_dragging = false;
+                            this.focus_handle.focus(window, cx);
+                            let _ = apply_settings_section_switch(
+                                &mut this.settings_section,
+                                section,
+                                &mut this.select_state,
+                                &mut this.shortcut_edit,
+                                &this.settings_scroll,
+                                &this.settings_smooth_scroll,
+                            );
+                            cx.notify();
+                        })),
                         on_toggle_language_select: Box::new(cx.listener(|this, _, window, cx| {
                             this.address_focused = false;
                             this.address_dragging = false;
+                            this.shortcut_edit = ShortcutEditState::Idle;
                             this.focus_handle.focus(window, cx);
                             this.select_state.toggle("setting-language-select");
                             cx.notify();
@@ -5692,6 +6093,75 @@ impl VetraWindow {
                                 this.set_tab_max_width(event.value, event.is_dragging, cx);
                             },
                         )),
+                        on_start_record_shortcut: Rc::new(cx.listener(
+                            |this, &(action, replace_index), window, cx| {
+                                this.address_focused = false;
+                                this.address_dragging = false;
+                                this.select_state.dismiss();
+                                this.shortcut_edit = ShortcutEditState::Recording {
+                                    action,
+                                    replace_index,
+                                };
+                                this.focus_handle.focus(window, cx);
+                                let _ = this.engine.focus_host();
+                                cx.notify();
+                            },
+                        )),
+                        on_remove_shortcut: Rc::new(cx.listener(
+                            |this, &(action, index), _window, cx| {
+                                this.shortcut_edit = ShortcutEditState::Idle;
+                                if this.settings.shortcuts.remove_shortcut_at(action, index) {
+                                    this.persist_and_sync_shortcuts(cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                        on_reset_shortcut_action: Rc::new(cx.listener(
+                            |this, &action, _window, cx| {
+                                match this.settings.shortcuts.reset_action(action, false) {
+                                    Ok(()) => {
+                                        this.shortcut_edit = ShortcutEditState::Idle;
+                                        this.persist_and_sync_shortcuts(cx);
+                                    }
+                                    Err((conflicting_shortcut, conflicting_action)) => {
+                                        this.shortcut_edit = ShortcutEditState::Conflict {
+                                            action,
+                                            conflicting_action,
+                                            pending: PendingShortcutOp::ResetAction {
+                                                conflicting_shortcut,
+                                            },
+                                        };
+                                        cx.notify();
+                                    }
+                                }
+                            },
+                        )),
+                        on_reset_all_shortcuts: Box::new(cx.listener(|this, _, _, cx| {
+                            this.shortcut_edit = ShortcutEditState::Idle;
+                            this.settings.shortcuts.reset_all();
+                            this.persist_and_sync_shortcuts(cx);
+                        })),
+                        on_confirm_shortcut_conflict: Box::new(cx.listener(|this, _, _, cx| {
+                            if confirm_pending_shortcut_conflict(
+                                &mut this.shortcut_edit,
+                                &mut this.settings.shortcuts,
+                            ) {
+                                this.persist_and_sync_shortcuts(cx);
+                            } else {
+                                cx.notify();
+                            }
+                        })),
+                        on_cancel_shortcut_edit: Box::new(cx.listener(|this, _, _, cx| {
+                            if this.shortcut_edit != ShortcutEditState::Idle {
+                                this.shortcut_edit = ShortcutEditState::Idle;
+                                cx.notify();
+                            }
+                        })),
+                        on_toggle_numbered_shortcuts: Box::new(cx.listener(|this, _, _, cx| {
+                            this.numbered_shortcuts_expanded = !this.numbered_shortcuts_expanded;
+                            cx.notify();
+                        })),
                         on_open_settings_file: Box::new(cx.listener(|this, _, _, cx| {
                             this.reveal_settings_file(cx);
                         })),
@@ -6948,8 +7418,24 @@ mod tests {
         se.load_script(include_str!("../../../assets/default_init.js"))
             .expect("load default_init.js");
 
-        let shortcuts = collect_intercepted_shortcuts(Some(&se));
-        for expected in ["ctrl+t", "ctrl+w", "ctrl+l", "f11"] {
+        let mut bindings = super::ShortcutBindings::default();
+        let shortcuts = collect_intercepted_shortcuts(&bindings, Some(&se));
+        for expected in [
+            "ctrl+t",
+            "ctrl+w",
+            "ctrl+f4",
+            "ctrl+tab",
+            "ctrl+shift+tab",
+            "ctrl+r",
+            "f5",
+            "alt+left",
+            "alt+right",
+            "ctrl+l",
+            "f11",
+            "ctrl+,",
+            "ctrl+1",
+            "ctrl+9",
+        ] {
             assert!(
                 shortcuts.iter().any(|s| s == expected),
                 "expected {expected} in intercepted shortcuts {shortcuts:?}"
@@ -6962,9 +7448,23 @@ mod tests {
             );
         }
 
+        // Removing Ctrl+W from settings removes it from CEF interception; assigning a custom key adds it.
+        assert!(bindings.remove_shortcut_at(super::ShortcutAction::CloseTab, 0));
+        bindings
+            .assign_shortcut(
+                super::ShortcutAction::DuplicateTab,
+                None,
+                "Ctrl+Shift+K",
+                false,
+            )
+            .expect("assign custom shortcut");
+        let updated = collect_intercepted_shortcuts(&bindings, Some(&se));
+        assert!(!updated.iter().any(|s| s == "ctrl+w"));
+        assert!(updated.iter().any(|s| s == "ctrl+shift+k"));
+
         se.load_script(r#"vetra.bind("Alt+Shift+M", () => {});"#)
             .expect("load custom hotkey script");
-        let with_custom = collect_intercepted_shortcuts(Some(&se));
+        let with_custom = collect_intercepted_shortcuts(&bindings, Some(&se));
         assert!(
             with_custom.iter().any(|s| s == "shift+alt+m"),
             "expected custom script binding in intercepted shortcuts {with_custom:?}"
@@ -7466,15 +7966,105 @@ mod tests {
 
     #[test]
     fn fullscreen_toast_copy_builds_localized_inline_exit_sentences() {
-        let en_esc = super::fullscreen_toast_copy(super::Language::English, true);
+        let en_esc = super::fullscreen_toast_copy(super::Language::English, true, Some("F11"));
         assert_eq!(en_esc.prefix, "Press Esc or ");
         assert_eq!(en_esc.action, "Exit");
         assert_eq!(en_esc.suffix, " to leave full screen");
 
-        let ru_f11 = super::fullscreen_toast_copy(super::Language::Russian, false);
+        let ru_f11 = super::fullscreen_toast_copy(super::Language::Russian, false, Some("F11"));
         assert_eq!(ru_f11.prefix, "Нажмите F11 или ");
         assert_eq!(ru_f11.action, "Выйти");
         assert_eq!(ru_f11.suffix, ", чтобы покинуть полноэкранный режим");
+
+        let ru_custom =
+            super::fullscreen_toast_copy(super::Language::Russian, false, Some("Ctrl+Shift+F"));
+        assert_eq!(ru_custom.prefix, "Нажмите Ctrl+Shift+F или ");
+
+        let en_unbound = super::fullscreen_toast_copy(super::Language::English, false, None);
+        assert_eq!(en_unbound.prefix, "Click ");
+        assert_eq!(en_unbound.action, "Exit");
+        let ru_unbound = super::fullscreen_toast_copy(super::Language::Russian, false, None);
+        assert_eq!(ru_unbound.prefix, "Нажмите ");
+        assert_eq!(ru_unbound.action, "Выйти");
+    }
+
+    #[test]
+    fn shortcut_capture_state_machine_handles_recording_escape_conflict_replace_and_menu_hints() {
+        use super::{
+            CaptureKeyOutcome, PendingShortcutOp, ShortcutAction, ShortcutBindings,
+            ShortcutEditState, confirm_pending_shortcut_conflict, record_key_during_capture,
+            resolve_tab_context_menu_hints,
+        };
+
+        let mut bindings = ShortcutBindings::default();
+        let mut edit = ShortcutEditState::Recording {
+            action: ShortcutAction::DuplicateTab,
+            replace_index: None,
+        };
+
+        // Unmodified non-function keys (such as Space or PageDown) are consumed during recording
+        // without scrolling the settings page or closing recording.
+        assert_eq!(
+            record_key_during_capture(&mut edit, &mut bindings, false, false, false, "space"),
+            CaptureKeyOutcome::ConsumedNoSave
+        );
+        assert!(matches!(edit, ShortcutEditState::Recording { .. }));
+
+        // Escape cancels recording cleanly.
+        assert_eq!(
+            record_key_during_capture(&mut edit, &mut bindings, false, false, false, "escape"),
+            CaptureKeyOutcome::ConsumedNoSave
+        );
+        assert_eq!(edit, ShortcutEditState::Idle);
+
+        // Recording a free Cyrillic chord normalizes and saves immediately.
+        edit = ShortcutEditState::Recording {
+            action: ShortcutAction::DuplicateTab,
+            replace_index: None,
+        };
+        assert_eq!(
+            record_key_during_capture(&mut edit, &mut bindings, true, true, false, "К"),
+            CaptureKeyOutcome::SavedAndChanged
+        );
+        assert_eq!(edit, ShortcutEditState::Idle);
+        assert_eq!(
+            bindings.shortcuts_for(ShortcutAction::DuplicateTab),
+            &["ctrl+shift+r".to_string()]
+        );
+
+        // Recording an already-assigned shortcut transitions into Conflict without overwriting yet.
+        edit = ShortcutEditState::Recording {
+            action: ShortcutAction::UnloadTab,
+            replace_index: None,
+        };
+        assert_eq!(
+            record_key_during_capture(&mut edit, &mut bindings, true, false, false, "w"),
+            CaptureKeyOutcome::ConsumedNoSave
+        );
+        assert_eq!(
+            edit,
+            ShortcutEditState::Conflict {
+                action: ShortcutAction::UnloadTab,
+                conflicting_action: ShortcutAction::CloseTab,
+                pending: PendingShortcutOp::Assign {
+                    replace_index: None,
+                    shortcut: "ctrl+w".to_string(),
+                },
+            }
+        );
+        assert_eq!(
+            bindings.shortcuts_for(ShortcutAction::CloseTab),
+            &["ctrl+w".to_string(), "ctrl+f4".to_string()]
+        );
+
+        // Confirming Replace steals Ctrl+W from CloseTab -> CloseTab hint updates to Ctrl+F4,
+        // and UnloadTab hint updates to Ctrl+W!
+        assert!(confirm_pending_shortcut_conflict(&mut edit, &mut bindings));
+        assert_eq!(edit, ShortcutEditState::Idle);
+        let hints = resolve_tab_context_menu_hints(&bindings);
+        assert_eq!(hints.close_tab.as_deref(), Some("Ctrl+F4"));
+        assert_eq!(hints.unload_tab.as_deref(), Some("Ctrl+W"));
+        assert_eq!(hints.duplicate.as_deref(), Some("Ctrl+Shift+R"));
     }
 
     #[cfg(target_os = "windows")]
@@ -8896,5 +9486,73 @@ mod tests {
         assert_eq!(state.tab_mut(t2).unwrap().lifecycle, TabLifecycle::Active);
         assert_eq!(*engine.loaded.borrow(), vec![t1, t2]);
         assert_eq!(engine.active.get(), Some(t2));
+    }
+
+    #[test]
+    fn switching_settings_section_resets_scroll_and_cancels_open_dropdown_or_shortcut_capture() {
+        use super::{
+            SelectState, SettingsSection, ShortcutEditState, apply_settings_section_switch,
+            new_smooth_scroll_handle,
+        };
+        use gpui::{ScrollHandle, point};
+        use vetra_core::ShortcutAction;
+
+        let mut section = SettingsSection::General;
+        let mut select_state = SelectState::new();
+        select_state.toggle("setting-language-select");
+        assert!(select_state.is_open("setting-language-select"));
+
+        let mut shortcut_edit = ShortcutEditState::Recording {
+            action: ShortcutAction::NewTab,
+            replace_index: None,
+        };
+        let scroll = ScrollHandle::new();
+        scroll.set_offset(point(px(0.0), px(-180.0)));
+        let smooth = new_smooth_scroll_handle();
+        smooth
+            .borrow_mut()
+            .animate_to_target(240.0, 180.0, 600.0, false);
+        assert!(smooth.borrow().active);
+
+        // Switching from General -> Shortcuts resets scroll/momentum, dismisses select, and clears capture.
+        let changed = apply_settings_section_switch(
+            &mut section,
+            SettingsSection::Shortcuts,
+            &mut select_state,
+            &mut shortcut_edit,
+            &scroll,
+            &smooth,
+        );
+        assert!(changed);
+        assert_eq!(section, SettingsSection::Shortcuts);
+        assert!(!select_state.has_open());
+        assert_eq!(shortcut_edit, ShortcutEditState::Idle);
+        assert_eq!(f32::from(scroll.offset().y), 0.0);
+        assert!(!smooth.borrow().active);
+        assert_eq!(smooth.borrow().target_top_px, 0.0);
+
+        // Clicking the already-active section preserves scroll and active shortcut editing.
+        shortcut_edit = ShortcutEditState::Recording {
+            action: ShortcutAction::CloseTab,
+            replace_index: Some(0),
+        };
+        scroll.set_offset(point(px(0.0), px(-96.0)));
+        let same = apply_settings_section_switch(
+            &mut section,
+            SettingsSection::Shortcuts,
+            &mut select_state,
+            &mut shortcut_edit,
+            &scroll,
+            &smooth,
+        );
+        assert!(!same);
+        assert_eq!(
+            shortcut_edit,
+            ShortcutEditState::Recording {
+                action: ShortcutAction::CloseTab,
+                replace_index: Some(0),
+            }
+        );
+        assert_eq!(f32::from(scroll.offset().y), -96.0);
     }
 }
