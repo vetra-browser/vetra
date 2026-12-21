@@ -66,6 +66,47 @@ wrap_browser_process_handler! {
     }
 }
 
+fn feature_list_contains(list: &str, feature_name: &str) -> bool {
+    list.split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .any(|token| {
+            let base = token
+                .split_once([':', '<'])
+                .map_or(token, |(head, _)| head)
+                .trim();
+            base == feature_name
+        })
+}
+
+fn resolve_permanent_scrollbar_disable_features(
+    existing_enable: &str,
+    existing_disable: &str,
+) -> Option<String> {
+    const FEATURE: &str = "OverlayScrollbar";
+    if feature_list_contains(existing_enable, FEATURE)
+        || feature_list_contains(existing_disable, FEATURE)
+    {
+        return None;
+    }
+    let mut parts: Vec<&str> = existing_disable
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .collect();
+    parts.push(FEATURE);
+    Some(parts.join(","))
+}
+
+fn read_cef_switch_value(cmd: &CommandLine, name: &str) -> String {
+    let key = CefString::from(name);
+    if cmd.has_switch(Some(&key)) == 0 {
+        return String::new();
+    }
+    let raw = cmd.switch_value(Some(&key));
+    CefString::from(&raw).to_string()
+}
+
 wrap_app! {
     struct VetraApp {
         browser_process_handler: Option<BrowserProcessHandler>,
@@ -83,6 +124,21 @@ wrap_app! {
                     "disable-component-extensions-with-background-pages",
                 )));
                 cmd.append_switch(Some(&CefString::from("disable-default-apps")));
+
+                // Keep Chromium's permanent non-overlay Fluent scrollbar across all desktop
+                // platforms (`mode/classic`, matching Vivaldi / desktop Chrome and disabling
+                // macOS's default-on `OverlayScrollbar`) without clobbering existing flags.
+                let existing_enable = read_cef_switch_value(cmd, "enable-features");
+                let existing_disable = read_cef_switch_value(cmd, "disable-features");
+                if let Some(merged) = resolve_permanent_scrollbar_disable_features(
+                    &existing_enable,
+                    &existing_disable,
+                ) {
+                    cmd.append_switch_with_value(
+                        Some(&CefString::from("disable-features")),
+                        Some(&CefString::from(merged.as_str())),
+                    );
+                }
             }
         }
 
@@ -2091,6 +2147,34 @@ mod tests {
         assert_eq!(
             info.source_url.as_deref(),
             Some("https://github.com/vetra-browser/cef-builds")
+        );
+    }
+
+    #[test]
+    fn permanent_scrollbar_disables_overlay_feature_without_overwriting_existing_flags_or_explicit_enables()
+     {
+        assert_eq!(
+            resolve_permanent_scrollbar_disable_features("", ""),
+            Some("OverlayScrollbar".to_string())
+        );
+        assert_eq!(
+            resolve_permanent_scrollbar_disable_features("", "BackForwardCache, Foo"),
+            Some("BackForwardCache,Foo,OverlayScrollbar".to_string())
+        );
+        assert_eq!(
+            resolve_permanent_scrollbar_disable_features("", "OverlayScrollbar"),
+            None
+        );
+        assert_eq!(
+            resolve_permanent_scrollbar_disable_features(
+                "Foo,OverlayScrollbar:mode/overlay,Bar",
+                ""
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_permanent_scrollbar_disable_features("Foo", "Bar,OverlayScrollbar"),
+            None
         );
     }
 }
