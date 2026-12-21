@@ -3583,3 +3583,230 @@ vetra.log("smoke-overflow-collapsed-back");
         "unexpected panic or RefCell error\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn switches_live_cef_tabs_with_overlapped_z_order_and_unclipped_host() {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongPtrW,
+        PostMessageW, WM_CLOSE, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct DirectCefChild {
+        hwnd: usize,
+        self_visible: bool,
+        clips_siblings: bool,
+    }
+
+    fn snapshot_direct_cef_children(parent_hwnd: HWND) -> Vec<DirectCefChild> {
+        let mut out = Vec::new();
+        let mut cur = unsafe { GetWindow(parent_hwnd, GW_CHILD) };
+        while !cur.is_null() {
+            let mut buf = [0u16; 64];
+            let len = unsafe { GetClassNameW(cur, buf.as_mut_ptr(), buf.len() as i32) };
+            if len > 0 {
+                let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+                if class_name == "CefBrowserWindow" || class_name == "Chrome_WidgetWin_0" {
+                    let style = unsafe { GetWindowLongPtrW(cur, GWL_STYLE) };
+                    out.push(DirectCefChild {
+                        hwnd: cur as usize,
+                        self_visible: (style & (WS_VISIBLE as isize)) != 0,
+                        clips_siblings: (style & (WS_CLIPSIBLINGS as isize)) != 0,
+                    });
+                }
+            }
+            cur = unsafe { GetWindow(cur, GW_HWNDNEXT) };
+        }
+        out
+    }
+
+    let _live_guard = lock_live_smoke();
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let work_dir = unique_work_dir("tab-switch-flicker");
+    let profile_dir = work_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+
+    let stdout_path = work_dir.join("stdout.log");
+    let stderr_path = work_dir.join("stderr.log");
+    let stdout_file = File::create(&stdout_path).expect("create stdout.log");
+    let stderr_file = File::create(&stderr_path).expect("create stderr.log");
+
+    let mut child = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .env("VETRA_LOG", "debug")
+        .env("VETRA_PROFILE_DIR", &profile_dir)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn vetra binary");
+    let pid = child.id();
+
+    let mut gpui_hwnd: HWND = std::ptr::null_mut();
+    let mut tab0_hwnd = 0usize;
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < ready_deadline {
+        if child.try_wait().expect("poll child").is_some() {
+            break;
+        }
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("GPUI window opened") {
+            let parent = find_live_gpui_window_hwnd(pid);
+            if !parent.is_null() {
+                let children = snapshot_direct_cef_children(parent);
+                if let Some(first_vis) = children.iter().find(|c| c.self_visible) {
+                    gpui_hwnd = parent;
+                    tab0_hwnd = first_vis.hwnd;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut host_clips_children = true;
+    let mut tab1_hwnd = 0usize;
+    let mut settled_tab1_only = false;
+    let mut saw_overlapped_handoff_to_tab0 = false;
+    let mut tab0_top_during_handoff = false;
+    let mut any_clips_siblings = false;
+    let mut settled_tab0_only = false;
+
+    if !gpui_hwnd.is_null() && tab0_hwnd != 0 {
+        // Give CEF at least a couple of ticks so any host style hook would have run.
+        std::thread::sleep(Duration::from_millis(120));
+        let host_style = unsafe { GetWindowLongPtrW(gpui_hwnd, GWL_STYLE) };
+        host_clips_children = (host_style & (WS_CLIPCHILDREN as isize)) != 0;
+
+        // Open a second live web tab (`chrome://version` loads locally with zero network dependency).
+        std::fs::write(
+            profile_dir.join("init.js"),
+            r#"
+vetra.tabs.open("chrome://version");
+vetra.log("smoke-switch-opened-tab1");
+"#,
+        )
+        .expect("write open tab1 init.js");
+
+        let open_deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < open_deadline {
+            let children = snapshot_direct_cef_children(gpui_hwnd);
+            if children.len() == 2 {
+                any_clips_siblings |= children.iter().any(|c| c.clips_siblings);
+                if let Some(other) = children.iter().find(|c| c.hwnd != tab0_hwnd) {
+                    tab1_hwnd = other.hwnd;
+                }
+                let vis: Vec<usize> = children
+                    .iter()
+                    .filter(|c| c.self_visible)
+                    .map(|c| c.hwnd)
+                    .collect();
+                if tab1_hwnd != 0 && vis == vec![tab1_hwnd] {
+                    settled_tab1_only = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        // Let `chrome://version` finish initial rendering, then switch back to already-live Tab 0
+        // and sample direct CEF child HWNDs at 2ms cadence across the handoff + settle phases.
+        std::thread::sleep(Duration::from_millis(250));
+        std::fs::write(
+            profile_dir.join("init.js"),
+            r#"
+vetra.tabs.activate(0);
+vetra.log("smoke-switch-activated-tab0");
+"#,
+        )
+        .expect("write activate tab0 init.js");
+
+        let switch_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < switch_deadline {
+            let children = snapshot_direct_cef_children(gpui_hwnd);
+            any_clips_siblings |= children.iter().any(|c| c.clips_siblings);
+            let vis: Vec<usize> = children
+                .iter()
+                .filter(|c| c.self_visible)
+                .map(|c| c.hwnd)
+                .collect();
+            if vis.len() == 2 {
+                saw_overlapped_handoff_to_tab0 = true;
+                if vis.first().copied() == Some(tab0_hwnd) {
+                    tab0_top_during_handoff = true;
+                }
+            } else if saw_overlapped_handoff_to_tab0 && vis == vec![tab0_hwnd] {
+                settled_tab0_only = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    if !gpui_hwnd.is_null() {
+        unsafe {
+            let _ = PostMessageW(gpui_hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    let exit_deadline = Instant::now() + Duration::from_secs(6);
+    let mut exited_cleanly = false;
+    while Instant::now() < exit_deadline {
+        if child.try_wait().expect("poll exit").is_some() {
+            exited_cleanly = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    if !exited_cleanly {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    assert!(
+        !gpui_hwnd.is_null() && tab0_hwnd != 0,
+        "expected initial GPUI window and live CEF child HWND\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        !host_clips_children,
+        "GPUI WS_EX_NOREDIRECTIONBITMAP host HWND must NOT set WS_CLIPCHILDREN (which punches a see-through DWM hole during tab switches)\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        settled_tab1_only,
+        "expected second live tab to settle as the sole visible CEF child HWND\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        !any_clips_siblings,
+        "CEF child HWNDs must NOT set WS_CLIPSIBLINGS (which clips the outgoing tab before the incoming tab commits its DirectComposition frame)\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        saw_overlapped_handoff_to_tab0 && tab0_top_during_handoff,
+        "expected incoming tab HWND at HWND_TOP while outgoing tab stays visible underneath during handoff (saw_overlap={saw_overlapped_handoff_to_tab0}, tab0_top={tab0_top_during_handoff})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        settled_tab0_only,
+        "expected outgoing tab HWND to hide cleanly after handoff grace expires\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        exited_cleanly,
+        "vetra hung on graceful window close (WM_CLOSE)\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("RefCell")
+            && !stderr.contains("RefCell")
+            && !stderr.contains("panicked")
+            && !stderr.contains("FATAL"),
+        "unexpected RefCell/panic/FATAL during tab switch smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+}

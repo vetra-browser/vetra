@@ -30,12 +30,12 @@ use vetra_engine::{
 };
 
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetFocus};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsWindow, SW_HIDE, SW_SHOWNA,
-    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WS_CLIPCHILDREN,
+    DestroyWindow, GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsChild, IsWindow, SW_HIDE, SW_SHOWNA,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 
 type PumpWakeSlot = Arc<Mutex<Option<Arc<PumpWakeSignal>>>>;
@@ -207,6 +207,89 @@ impl TabLoadTracker {
     }
 }
 
+/// Duration to keep an outgoing live tab's child HWND visible underneath the newly
+/// activated `HWND_TOP` tab while Chromium's GPU process (`viz`) processes `WasShown`
+/// and commits the incoming tab's DirectComposition visual.
+const TAB_SWITCH_HIDE_GRACE: std::time::Duration = std::time::Duration::from_millis(120);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowVisibilityPlan {
+    show_top: Option<TabId>,
+    keep_underneath: Vec<TabId>,
+    hide_now: Vec<TabId>,
+    next_wakeup_after: Option<std::time::Duration>,
+}
+
+fn plan_window_visibility_sync(
+    active_tab: Option<TabId>,
+    live_tabs: &[(TabId, bool)],
+    pending_hide_until: &mut HashMap<TabId, std::time::Instant>,
+    now: std::time::Instant,
+    grace: std::time::Duration,
+) -> WindowVisibilityPlan {
+    pending_hide_until
+        .retain(|id, _| Some(*id) != active_tab && live_tabs.iter().any(|(tid, _)| tid == id));
+
+    let active_entry =
+        active_tab.and_then(|act| live_tabs.iter().copied().find(|(id, _)| *id == act));
+
+    let Some((act_id, act_was_visible)) = active_entry else {
+        pending_hide_until.clear();
+        let hide_now = live_tabs
+            .iter()
+            .filter_map(|&(id, self_visible)| self_visible.then_some(id))
+            .collect();
+        return WindowVisibilityPlan {
+            show_top: None,
+            keep_underneath: Vec::new(),
+            hide_now,
+            next_wakeup_after: None,
+        };
+    };
+
+    let mut keep_underneath = Vec::new();
+    let mut hide_now = Vec::new();
+    let mut earliest_deadline: Option<std::time::Instant> = None;
+
+    for &(id, self_visible) in live_tabs {
+        if id == act_id {
+            continue;
+        }
+        if !self_visible {
+            pending_hide_until.remove(&id);
+            continue;
+        }
+        let deadline = if !act_was_visible && !grace.is_zero() {
+            let target = now + grace;
+            pending_hide_until.insert(id, target);
+            target
+        } else if let Some(&existing) = pending_hide_until.get(&id) {
+            existing
+        } else {
+            hide_now.push(id);
+            continue;
+        };
+
+        if now < deadline {
+            keep_underneath.push(id);
+            earliest_deadline = Some(match earliest_deadline {
+                Some(prev) => prev.min(deadline),
+                None => deadline,
+            });
+        } else {
+            pending_hide_until.remove(&id);
+            hide_now.push(id);
+        }
+    }
+
+    WindowVisibilityPlan {
+        show_top: Some(act_id),
+        keep_underneath,
+        hide_now,
+        next_wakeup_after: earliest_deadline.map(|d| d.saturating_duration_since(now)),
+    }
+}
+
 struct SharedState {
     shutting_down: bool,
     browsers: HashMap<TabId, Browser>,
@@ -218,6 +301,8 @@ struct SharedState {
     intercepted_shortcuts: HashSet<String>,
     active_tab: Option<TabId>,
     viewport: ViewportRect,
+    last_synced_viewport: ViewportRect,
+    pending_hide_until: HashMap<TabId, std::time::Instant>,
     events: Vec<EngineEvent>,
     pending_ops: Vec<EngineOp>,
     #[cfg(target_os = "windows")]
@@ -282,6 +367,7 @@ wrap_life_span_handler! {
             state.favicon_generations.remove(&self.tab_id);
             state.tab_loads.remove(&self.tab_id);
             state.fullscreen_tabs.remove(&self.tab_id);
+            state.pending_hide_until.remove(&self.tab_id);
         }
     }
 }
@@ -870,7 +956,6 @@ wrap_client! {
 pub struct CefEngine {
     initialized: AtomicBool,
     host_handle: Cell<Option<RawWindowHandle>>,
-    host_clip_configured: Cell<bool>,
     pump_wake: PumpWakeSlot,
     shared: Arc<Mutex<SharedState>>,
 }
@@ -913,7 +998,6 @@ impl CefEngine {
         Ok(Self {
             initialized: AtomicBool::new(true),
             host_handle: Cell::new(None),
-            host_clip_configured: Cell::new(false),
             pump_wake,
             shared: Arc::new(Mutex::new(SharedState {
                 shutting_down: false,
@@ -926,6 +1010,8 @@ impl CefEngine {
                 intercepted_shortcuts: HashSet::new(),
                 active_tab: None,
                 viewport: ViewportRect::default(),
+                last_synced_viewport: ViewportRect::default(),
+                pending_hide_until: HashMap::new(),
                 events: Vec::new(),
                 pending_ops: Vec::new(),
                 #[cfg(target_os = "windows")]
@@ -948,44 +1034,31 @@ impl CefEngine {
         }
     }
 
-    fn ensure_host_clip_children(&self) {
-        if self.host_clip_configured.get() {
-            return;
-        }
-        #[cfg(target_os = "windows")]
-        if let Ok(parent) = self.parent_cef_handle() {
-            let hwnd = parent.0 as windows_sys::Win32::Foundation::HWND;
-            if !hwnd.is_null() {
-                unsafe {
-                    if IsWindow(hwnd) != 0 {
-                        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                        if (style & (WS_CLIPCHILDREN as isize)) == 0 {
-                            let _ = SetWindowLongPtrW(
-                                hwnd,
-                                GWL_STYLE,
-                                style | (WS_CLIPCHILDREN as isize),
-                            );
-                        }
-                        self.host_clip_configured.set(true);
-                    }
-                }
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            self.host_clip_configured.set(true);
-        }
+    fn has_expired_pending_hides(&self, now: std::time::Instant) -> bool {
+        let state = self.shared.lock().expect("cef state lock");
+        state
+            .pending_hide_until
+            .values()
+            .any(|&deadline| now >= deadline)
     }
 
     fn sync_windows_now(&self) {
-        let (viewport, active, snapshot): (ViewportRect, Option<TabId>, Vec<(TabId, Browser)>) = {
-            let state = self.shared.lock().expect("cef state lock");
+        let (viewport, viewport_changed, active, snapshot): (
+            ViewportRect,
+            bool,
+            Option<TabId>,
+            Vec<(TabId, Browser)>,
+        ) = {
+            let mut state = self.shared.lock().expect("cef state lock");
+            let vp = state.viewport;
+            let vp_changed = state.last_synced_viewport != vp;
+            state.last_synced_viewport = vp;
             let list = state
                 .browsers
                 .iter()
                 .map(|(&id, b)| (id, b.clone()))
                 .collect();
-            (state.viewport, state.active_tab, list)
+            (vp, vp_changed, state.active_tab, list)
         };
         tracing::debug!(
             ?viewport,
@@ -993,18 +1066,74 @@ impl CefEngine {
             count = snapshot.len(),
             "cef sync_windows_now"
         );
+
+        let mut live_tabs = Vec::with_capacity(snapshot.len());
+        let mut by_id = HashMap::with_capacity(snapshot.len());
         for (id, browser) in snapshot {
-            apply_browser_window_state(&browser, viewport, Some(id) == active);
+            let vis = is_browser_window_self_visible(&browser);
+            live_tabs.push((id, vis));
+            by_id.insert(id, browser);
+        }
+
+        let now = std::time::Instant::now();
+        let plan = {
+            let mut state = self.shared.lock().expect("cef state lock");
+            plan_window_visibility_sync(
+                active,
+                &live_tabs,
+                &mut state.pending_hide_until,
+                now,
+                TAB_SWITCH_HIDE_GRACE,
+            )
+        };
+
+        #[cfg(target_os = "windows")]
+        let parent_hwnd = self
+            .parent_cef_handle()
+            .ok()
+            .map(|h| h.0 as windows_sys::Win32::Foundation::HWND)
+            .unwrap_or(std::ptr::null_mut());
+
+        // 1. Show & raise the active tab to `HWND_TOP` FIRST so there is never an uncovered gap.
+        if let Some(top_id) = plan.show_top
+            && let Some(browser) = by_id.get(&top_id)
+        {
+            show_browser_window_top(browser, viewport);
+        }
+
+        // 2. Keep outgoing live tabs unclipped underneath while the incoming tab's GPU DComp
+        //    surface commits, evacuating keyboard focus so stray keys cannot hit the old tab.
+        for under_id in &plan.keep_underneath {
+            if let Some(browser) = by_id.get(under_id) {
+                #[cfg(target_os = "windows")]
+                evacuate_focus_from_inactive_browser(parent_hwnd, browser);
+                keep_browser_window_underneath(browser, viewport, viewport_changed);
+            }
+        }
+
+        // 3. Hide tabs whose grace window expired (or all tabs immediately when switching to an
+        //    internal `vetra://` page or opening a brand-new tab).
+        for hide_id in &plan.hide_now {
+            if let Some(browser) = by_id.get(hide_id) {
+                #[cfg(target_os = "windows")]
+                evacuate_focus_from_inactive_browser(parent_hwnd, browser);
+                hide_browser_window(browser);
+            }
+        }
+
+        if let Some(delay) = plan.next_wakeup_after {
+            let delay_ms = (delay.as_millis() as i64).max(1);
+            notify_pump_schedule_cef(&self.pump_wake, delay_ms);
         }
     }
 
     fn create_browser_now(&self, tab_id: TabId, initial_url: &str) {
-        let viewport = {
+        let (viewport, is_active) = {
             let state = self.shared.lock().expect("cef state lock");
             if state.browsers.contains_key(&tab_id) || !state.pending_creates.contains(&tab_id) {
                 return;
             }
-            state.viewport
+            (state.viewport, state.active_tab == Some(tab_id))
         };
 
         let Ok(parent) = self.parent_cef_handle() else {
@@ -1033,6 +1162,18 @@ impl CefEngine {
         };
 
         let mut window_info = WindowInfo::default().set_as_child(parent, &rect);
+        #[cfg(target_os = "windows")]
+        {
+            // Strip `WS_CLIPSIBLINGS` so `win32k` `CalcVisRgn` does not clip the outgoing live
+            // tab's region during the brief Z-order overlap before Chromium's `viz` process
+            // commits the incoming tab's DirectComposition frame.
+            window_info.style &= !WS_CLIPSIBLINGS;
+            if !is_active {
+                window_info.style &= !WS_VISIBLE;
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = is_active;
         window_info.runtime_style = RuntimeStyle::ALLOY;
         let life_span = VetraLifeSpanHandler::new(tab_id, self.shared.clone());
         let display = VetraDisplayHandler::new(tab_id, self.shared.clone(), self.pump_wake.clone());
@@ -1075,10 +1216,11 @@ impl CefEngine {
             state.favicon_generations.remove(&tab_id);
             state.tab_loads.remove(&tab_id);
             state.fullscreen_tabs.remove(&tab_id);
+            state.pending_hide_until.remove(&tab_id);
             state.browsers.remove(&tab_id)
         };
         if let Some(browser) = browser {
-            apply_browser_window_state(&browser, ViewportRect::default(), false);
+            hide_browser_window(&browser);
             if let Some(host) = browser.host() {
                 debug!(?tab_id, "Discarding tab: closing CEF browser host");
                 host.close_browser(1);
@@ -1260,7 +1402,6 @@ impl WebEngine for CefEngine {
         viewport: ViewportRect,
     ) -> Result<(), EngineError> {
         self.host_handle.set(Some(handle));
-        self.host_clip_configured.set(false);
         self.set_viewport(viewport)
     }
 
@@ -1340,6 +1481,7 @@ impl WebEngine for CefEngine {
             state.pending_navigations.remove(&tab_id);
             state.tab_loads.remove(&tab_id);
             state.fullscreen_tabs.remove(&tab_id);
+            state.pending_hide_until.remove(&tab_id);
             state.pending_ops.push(EngineOp::DiscardTab { tab_id });
         }
         notify_pump_wake_ui(&self.pump_wake);
@@ -1403,8 +1545,10 @@ impl WebEngine for CefEngine {
         if let Some(ref sig) = wake_sig {
             sig.begin_tick();
         }
-        self.ensure_host_clip_children();
         self.flush_pending_ops();
+        if self.has_expired_pending_hides(std::time::Instant::now()) {
+            self.sync_windows_now();
+        }
         self.flush_pending_destroys();
         let drain_start = std::time::Instant::now();
         let mut drained = 0usize;
@@ -1431,6 +1575,9 @@ impl WebEngine for CefEngine {
             );
         }
         self.flush_pending_ops();
+        if self.has_expired_pending_hides(std::time::Instant::now()) {
+            self.sync_windows_now();
+        }
         self.flush_pending_destroys();
         if let Some(ref sig) = wake_sig {
             sig.end_tick();
@@ -1457,6 +1604,7 @@ impl WebEngine for CefEngine {
             state.favicon_generations.clear();
             state.tab_loads.clear();
             state.fullscreen_tabs.clear();
+            state.pending_hide_until.clear();
             state.browsers.values().cloned().collect()
         };
         for browser in browsers {
@@ -1490,21 +1638,117 @@ impl Drop for CefEngine {
     }
 }
 
-fn apply_browser_window_state(browser: &Browser, rect: ViewportRect, visible: bool) {
-    let Some(host) = browser.host() else {
-        return;
-    };
+#[cfg(target_os = "windows")]
+fn browser_child_hwnd(browser: &Browser) -> Option<windows_sys::Win32::Foundation::HWND> {
+    let host = browser.host()?;
+    let hwnd = host.window_handle().0 as windows_sys::Win32::Foundation::HWND;
+    if hwnd.is_null() {
+        return None;
+    }
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return None;
+    }
+    Some(hwnd)
+}
+
+#[cfg(target_os = "windows")]
+fn strip_clip_siblings_style(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if (style & (WS_CLIPSIBLINGS as isize)) != 0 {
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_CLIPSIBLINGS as isize));
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn is_browser_window_self_visible(browser: &Browser) -> bool {
     #[cfg(target_os = "windows")]
     {
-        let hwnd = host.window_handle().0 as windows_sys::Win32::Foundation::HWND;
-        if hwnd.is_null() {
+        let Some(hwnd) = browser_child_hwnd(browser) else {
+            return false;
+        };
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+        (style & (WS_VISIBLE as isize)) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = browser;
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn evacuate_focus_from_inactive_browser(
+    parent_hwnd: windows_sys::Win32::Foundation::HWND,
+    browser: &Browser,
+) {
+    if parent_hwnd.is_null() {
+        return;
+    }
+    let Some(hwnd) = browser_child_hwnd(browser) else {
+        return;
+    };
+    unsafe {
+        let focused = GetFocus();
+        if !focused.is_null()
+            && (focused == hwnd || IsChild(hwnd, focused) != 0)
+            && IsWindow(parent_hwnd) != 0
+            && GetActiveWindow() == parent_hwnd
+        {
+            SetFocus(parent_hwnd);
+        }
+    }
+}
+
+fn show_browser_window_top(browser: &Browser, rect: ViewportRect) {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(hwnd) = browser_child_hwnd(browser) else {
             return;
+        };
+        let style_changed = strip_clip_siblings_style(hwnd);
+        let mut flags = SWP_NOACTIVATE | SWP_NOCOPYBITS;
+        if style_changed {
+            flags |= SWP_FRAMECHANGED;
         }
         unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                rect.x,
+                rect.y,
+                rect.width.max(1) as i32,
+                rect.height.max(1) as i32,
+                flags,
+            );
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            if (style & (WS_VISIBLE as isize)) == 0 {
+                ShowWindow(hwnd, SW_SHOWNA);
             }
-            if visible {
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (browser, rect);
+    }
+}
+
+fn keep_browser_window_underneath(browser: &Browser, rect: ViewportRect, viewport_changed: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(hwnd) = browser_child_hwnd(browser) else {
+            return;
+        };
+        let style_changed = strip_clip_siblings_style(hwnd);
+        if style_changed || viewport_changed {
+            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
+            if style_changed {
+                flags |= SWP_FRAMECHANGED;
+            }
+            unsafe {
                 SetWindowPos(
                     hwnd,
                     HWND_TOP,
@@ -1512,17 +1756,33 @@ fn apply_browser_window_state(browser: &Browser, rect: ViewportRect, visible: bo
                     rect.y,
                     rect.width.max(1) as i32,
                     rect.height.max(1) as i32,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                    flags,
                 );
-                ShowWindow(hwnd, SW_SHOWNA);
-            } else {
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (browser, rect, viewport_changed);
+    }
+}
+
+fn hide_browser_window(browser: &Browser) {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(hwnd) = browser_child_hwnd(browser) else {
+            return;
+        };
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            if (style & (WS_VISIBLE as isize)) != 0 {
                 ShowWindow(hwnd, SW_HIDE);
             }
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (host, rect, visible);
+        let _ = browser;
     }
 }
 
@@ -1726,6 +1986,8 @@ mod tests {
             intercepted_shortcuts: shortcuts.iter().map(|s| (*s).to_string()).collect(),
             active_tab: None,
             viewport: ViewportRect::default(),
+            last_synced_viewport: ViewportRect::default(),
+            pending_hide_until: HashMap::new(),
             events: Vec::new(),
             pending_ops: Vec::new(),
             #[cfg(target_os = "windows")]
@@ -2175,6 +2437,147 @@ mod tests {
         assert_eq!(
             resolve_permanent_scrollbar_disable_features("Foo", "Bar,OverlayScrollbar"),
             None
+        );
+    }
+
+    #[test]
+    fn overlaps_live_tab_switch_with_z_ordered_grace_and_hides_immediately_for_internal_or_new_tabs()
+     {
+        let t0 = std::time::Instant::now();
+        let grace = std::time::Duration::from_millis(120);
+        let mut pending = HashMap::new();
+        let tab_a = TabId(1);
+        let tab_b = TabId(2);
+        let tab_c = TabId(3);
+
+        // 1. Initial single live visible tab: shown at HWND_TOP, nothing underneath or hidden.
+        let p = plan_window_visibility_sync(Some(tab_a), &[(tab_a, true)], &mut pending, t0, grace);
+        assert_eq!(
+            p,
+            WindowVisibilityPlan {
+                show_top: Some(tab_a),
+                keep_underneath: Vec::new(),
+                hide_now: Vec::new(),
+                next_wakeup_after: None,
+            }
+        );
+
+        // 2. Switch from visible Tab A to hidden live Tab B: Tab B rises to HWND_TOP immediately,
+        //    while Tab A stays visible underneath for `grace` so Viz can commit Tab B's DComp frame.
+        let p = plan_window_visibility_sync(
+            Some(tab_b),
+            &[(tab_a, true), (tab_b, false)],
+            &mut pending,
+            t0,
+            grace,
+        );
+        assert_eq!(
+            p,
+            WindowVisibilityPlan {
+                show_top: Some(tab_b),
+                keep_underneath: vec![tab_a],
+                hide_now: Vec::new(),
+                next_wakeup_after: Some(grace),
+            }
+        );
+
+        // 3. Mid-grace resize/sync at +40ms (both HWNDs now visible): Tab A stays underneath with 80ms left.
+        let t40 = t0 + std::time::Duration::from_millis(40);
+        let p = plan_window_visibility_sync(
+            Some(tab_b),
+            &[(tab_a, true), (tab_b, true)],
+            &mut pending,
+            t40,
+            grace,
+        );
+        assert_eq!(
+            p,
+            WindowVisibilityPlan {
+                show_top: Some(tab_b),
+                keep_underneath: vec![tab_a],
+                hide_now: Vec::new(),
+                next_wakeup_after: Some(std::time::Duration::from_millis(80)),
+            }
+        );
+
+        // 4. Rapid chain switch to hidden Tab C at +50ms: Tab C moves to HWND_TOP and refreshes
+        //    the overlap deadline for both Tab A and Tab B so neither blinks out early.
+        let t50 = t0 + std::time::Duration::from_millis(50);
+        let p = plan_window_visibility_sync(
+            Some(tab_c),
+            &[(tab_a, true), (tab_b, true), (tab_c, false)],
+            &mut pending,
+            t50,
+            grace,
+        );
+        assert_eq!(p.show_top, Some(tab_c));
+        assert_eq!(p.keep_underneath, vec![tab_a, tab_b]);
+        assert!(p.hide_now.is_empty());
+        assert_eq!(p.next_wakeup_after, Some(grace));
+
+        // 5. Once grace expires at +170ms, both background tabs hide cleanly.
+        let t170 = t50 + grace;
+        let p = plan_window_visibility_sync(
+            Some(tab_c),
+            &[(tab_a, true), (tab_b, true), (tab_c, true)],
+            &mut pending,
+            t170,
+            grace,
+        );
+        assert_eq!(
+            p,
+            WindowVisibilityPlan {
+                show_top: Some(tab_c),
+                keep_underneath: Vec::new(),
+                hide_now: vec![tab_a, tab_b],
+                next_wakeup_after: None,
+            }
+        );
+        assert!(pending.is_empty());
+
+        // 6. Switching to an internal `vetra://` page (`active_tab = None`) or a brand-new tab
+        //    not yet in `live_tabs` hides all visible CEF HWNDs immediately (0ms).
+        let _ = plan_window_visibility_sync(
+            Some(tab_a),
+            &[(tab_a, false), (tab_c, true)],
+            &mut pending,
+            t170,
+            grace,
+        );
+        assert!(!pending.is_empty());
+        let p_internal = plan_window_visibility_sync(
+            None,
+            &[(tab_a, true), (tab_c, true)],
+            &mut pending,
+            t170 + std::time::Duration::from_millis(10),
+            grace,
+        );
+        assert_eq!(
+            p_internal,
+            WindowVisibilityPlan {
+                show_top: None,
+                keep_underneath: Vec::new(),
+                hide_now: vec![tab_a, tab_c],
+                next_wakeup_after: None,
+            }
+        );
+        assert!(pending.is_empty());
+
+        let p_new_tab = plan_window_visibility_sync(
+            Some(TabId(99)),
+            &[(tab_a, true)],
+            &mut pending,
+            t170,
+            grace,
+        );
+        assert_eq!(
+            p_new_tab,
+            WindowVisibilityPlan {
+                show_top: None,
+                keep_underneath: Vec::new(),
+                hide_now: vec![tab_a],
+                next_wakeup_after: None,
+            }
         );
     }
 }
