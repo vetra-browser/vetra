@@ -26,7 +26,7 @@
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `crates/vetra-core` | Platform-independent core: tab/LRU unload model, URL normalization, localization, CSS subset parser (`cssparser`), and QuickJS runtime (`rquickjs`). |
+| `crates/vetra-core` | Platform-independent core: tab/LRU unload model, persistent favicon cache, URL normalization, localization, CSS subset parser (`cssparser`), and QuickJS runtime (`rquickjs`). |
 | `crates/vetra-engine` | Engine-agnostic `WebEngine` trait, `EngineEvent`, `ViewportRect`, and headless `StubEngine`. |
 | `crates/vetra-engine-cef` | Blink/Chromium backend on `cef` (native child window embedding, cross-focus shortcut interception, favicon pipeline, and full renderer teardown on tab unload). |
 | `crates/vetra-ui` | Native GPU chrome on **GPUI**, CSS-to-GPUI style bridge, reusable vector widget kit (`vetra://settings`, `vetra://about`, `vetra://credits`, popup menus), and `notify` hot-reload. |

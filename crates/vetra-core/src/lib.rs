@@ -1,3 +1,4 @@
+pub mod favicons;
 pub mod i18n;
 pub mod model;
 pub mod script;
@@ -5,6 +6,8 @@ pub mod session;
 pub mod settings;
 pub mod style;
 pub mod text_input;
+
+pub use favicons::FaviconCache;
 
 pub use i18n::{Language, UiStrings};
 

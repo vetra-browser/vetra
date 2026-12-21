@@ -26,9 +26,10 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, info, trace, warn};
 use vetra_core::model::normalize_url;
 use vetra_core::{
-    AppSettings, BrowserCommand, BrowserEvent, BrowserState, InternalPage, Language, SavedSession,
-    SavedWindowPlacement, ScriptEngine, ScriptLogLevel, StyleSheet, TabId, TabLifecycle,
-    TextInputState, format_shortcut, map_key_to_us_qwerty, normalize_shortcut, parse_stylesheet,
+    AppSettings, BrowserCommand, BrowserEvent, BrowserState, FaviconCache, InternalPage, Language,
+    SavedSession, SavedWindowPlacement, ScriptEngine, ScriptLogLevel, StyleSheet, TabId,
+    TabLifecycle, TextInputState, format_shortcut, map_key_to_us_qwerty, normalize_shortcut,
+    parse_stylesheet,
 };
 use vetra_engine::{EngineEvent, PumpWakeSignal, ViewportRect, WebEngine};
 
@@ -42,9 +43,10 @@ use crate::fullscreen_anim::{
 };
 use crate::motion::{
     ClosingTabGhost, FULLSCREEN_TOAST_TOP_OFFSET_PX, ICON_SPIN_DURATION, InteractiveMotion,
-    POPUP_ENTER_DURATION, TabBarSlideState, TabScrollButtonsState, apply_press_tint,
-    caret_blink_alpha, fullscreen_chrome_reveal_phase, is_fullscreen_toast_keep_zone,
-    is_fullscreen_top_center_trigger, lerp_hsla, lerp_optional_hsla, m3_emphasized_decelerate,
+    TAB_UNLOADED_FAVICON_OPACITY, TabBarSlideState, TabFaviconOpacityState, TabScrollButtonsState,
+    apply_press_tint, caret_blink_alpha, fullscreen_chrome_reveal_phase,
+    is_fullscreen_toast_keep_zone, is_fullscreen_top_center_trigger, lerp_hsla, lerp_optional_hsla,
+    m3_emphasized_decelerate,
 };
 use crate::pages::{
     APP_AUTHOR_LABEL, APP_AUTHOR_URL, AboutPageActions, AboutPageData, CreditsPageActions,
@@ -201,17 +203,31 @@ fn should_reduce_motion(settings: &AppSettings) -> bool {
     !settings.animations
 }
 
+fn favicons_cache_path(session_path: &Path) -> PathBuf {
+    session_path.with_file_name("favicons.cache")
+}
+
+fn hydrate_tabs_from_favicon_cache(state: &mut BrowserState, cache: &FaviconCache) {
+    for tab in &mut state.tabs {
+        if !tab.is_internal() && tab.favicon_png.is_none() {
+            tab.favicon_png = cache.get(&tab.url);
+        }
+    }
+}
+
 fn populate_initial_tabs(
     state: &mut BrowserState,
     settings: &AppSettings,
     session_path: &Path,
     initial_urls: &[String],
-) {
+) -> FaviconCache {
+    let cache = FaviconCache::load_from_file(&favicons_cache_path(session_path));
     if settings.restore_previous_tabs
         && let Some(saved) = SavedSession::load_from_file(session_path)
         && state.restore_session(&saved)
     {
-        return;
+        hydrate_tabs_from_favicon_cache(state, &cache);
+        return cache;
     }
     for (idx, url) in initial_urls.iter().enumerate() {
         state.open_tab(url.clone(), idx == 0);
@@ -219,6 +235,8 @@ fn populate_initial_tabs(
     if state.tabs.is_empty() {
         state.open_tab("https://example.com", true);
     }
+    hydrate_tabs_from_favicon_cache(state, &cache);
+    cache
 }
 
 fn flush_unsaved_session_slot(slot: &Mutex<Option<SavedSession>>, path: &Path) {
@@ -227,6 +245,15 @@ fn flush_unsaved_session_slot(slot: &Mutex<Option<SavedSession>>, path: &Path) {
         && let Err(err) = session.save_to_file(path)
     {
         warn!(%err, path = %path.display(), "Failed to flush session on shutdown");
+    }
+}
+
+fn flush_unsaved_favicons_slot(slot: &Mutex<Option<FaviconCache>>, path: &Path) {
+    let pending = slot.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(cache) = pending
+        && let Err(err) = cache.save_to_file(path)
+    {
+        warn!(%err, path = %path.display(), "Failed to flush favicon cache on shutdown");
     }
 }
 
@@ -1637,6 +1664,9 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     let unsaved_session: Arc<Mutex<Option<SavedSession>>> = Arc::new(Mutex::new(None));
     let unsaved_for_app = unsaved_session.clone();
     let session_path_after_run = config.session_path.clone();
+    let unsaved_favicons: Arc<Mutex<Option<FaviconCache>>> = Arc::new(Mutex::new(None));
+    let unsaved_favicons_for_app = unsaved_favicons.clone();
+    let favicons_path_after_run = favicons_cache_path(&config.session_path);
 
     gpui_platform::application().run(move |cx: &mut App| {
         let background_test = is_background_test_mode();
@@ -1661,6 +1691,9 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         let unsaved_for_window = unsaved_for_app.clone();
         let unsaved_for_close = unsaved_for_app.clone();
         let session_path_for_close = config.session_path.clone();
+        let unsaved_fav_for_window = unsaved_favicons_for_app.clone();
+        let unsaved_fav_for_close = unsaved_favicons_for_app.clone();
+        let favicons_path_for_close = favicons_cache_path(&config.session_path);
         let cfg = AppConfig {
             theme_path: config.theme_path.clone(),
             script_path: config.script_path.clone(),
@@ -1677,6 +1710,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             let is_main = *main_window_id_for_close.borrow() == Some(window_id);
             if is_main {
                 flush_unsaved_session_slot(&unsaved_for_close, &session_path_for_close);
+                flush_unsaved_favicons_slot(&unsaved_fav_for_close, &favicons_path_for_close);
                 for handle in cx.windows() {
                     let _ = handle.update(cx, |_, window, _| {
                         window.remove_window();
@@ -1686,6 +1720,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             info!(remaining = cx.windows().len(), "GPUI window closed");
             if is_main || cx.windows().is_empty() {
                 flush_unsaved_session_slot(&unsaved_for_close, &session_path_for_close);
+                flush_unsaved_favicons_slot(&unsaved_fav_for_close, &favicons_path_for_close);
                 quitting_for_close.store(true, Ordering::Release);
                 cx.quit();
             }
@@ -1712,6 +1747,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                         engine_for_window,
                         quitting_for_window,
                         unsaved_for_window,
+                        unsaved_fav_for_window,
                         cfg,
                         window,
                         cx,
@@ -1762,6 +1798,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     });
 
     flush_unsaved_session_slot(&unsaved_session, &session_path_after_run);
+    flush_unsaved_favicons_slot(&unsaved_favicons, &favicons_path_after_run);
     engine_rc.shutdown();
 }
 
@@ -1770,7 +1807,7 @@ struct ClosingTabVisual {
     ghost: ClosingTabGhost,
     title: String,
     classes: Vec<&'static str>,
-    is_unloaded: bool,
+    favicon_opacity: f32,
     leading: TabLeadingVisual,
     favicon: Option<Arc<RenderImage>>,
 }
@@ -1837,6 +1874,11 @@ struct VetraWindow {
     saved_pre_fullscreen_geometry: Option<PreFullscreenGeometry>,
     chrome_reveal_started_at: Option<Instant>,
     tab_favicons: HashMap<TabId, Arc<RenderImage>>,
+    tab_favicon_opacity: RefCell<HashMap<TabId, TabFaviconOpacityState>>,
+    favicon_cache: FaviconCache,
+    favicons_path: PathBuf,
+    favicons_dirty_since: Option<Instant>,
+    unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
     fullscreen: FullscreenState,
     applied_window_fullscreen: bool,
     applied_fullscreen_was_html5: bool,
@@ -1856,6 +1898,7 @@ impl VetraWindow {
         engine_rc: Rc<dyn WebEngine>,
         quitting: Arc<AtomicBool>,
         unsaved_session: Arc<Mutex<Option<SavedSession>>>,
+        unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
         config: AppConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1880,12 +1923,28 @@ impl VetraWindow {
                 .map(|u| u.to_string());
             next_tracked_window_placement(None, sampled, display_uuid)
         };
-        populate_initial_tabs(
+        let favicons_path = favicons_cache_path(&config.session_path);
+        let favicon_cache = populate_initial_tabs(
             &mut state,
             &settings,
             &config.session_path,
             &config.initial_urls,
         );
+        let now_init = Instant::now();
+        let mut initial_tab_favicons = HashMap::new();
+        let mut initial_favicon_opacity = HashMap::new();
+        for tab in &state.tabs {
+            if let Some(ref png) = tab.favicon_png
+                && let Some(render_img) = decode_favicon_render_image(png, cx)
+            {
+                let is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
+                initial_tab_favicons.insert(tab.id, render_img);
+                initial_favicon_opacity.insert(
+                    tab.id,
+                    TabFaviconOpacityState::new_settled(is_unloaded, now_init),
+                );
+            }
+        }
         let initial_session = SavedSession::from_browser_state_and_window(
             &state,
             initial_tracked_window_placement.clone(),
@@ -1989,7 +2048,9 @@ impl VetraWindow {
                     let _ = this.settings.save_to_file(&this.config.settings_path);
                 }
                 this.refresh_tracked_window_placement(window, cx);
-                this.sync_session_persistence(Instant::now(), true);
+                let close_now = Instant::now();
+                this.sync_session_persistence(close_now, true);
+                this.sync_favicons_persistence(close_now, true);
             });
             true
         });
@@ -2109,7 +2170,12 @@ impl VetraWindow {
             fullscreen_viewport_pretargeted: false,
             saved_pre_fullscreen_geometry: None,
             chrome_reveal_started_at: None,
-            tab_favicons: HashMap::new(),
+            tab_favicons: initial_tab_favicons,
+            tab_favicon_opacity: RefCell::new(initial_favicon_opacity),
+            favicon_cache,
+            favicons_path,
+            favicons_dirty_since: None,
+            unsaved_favicons,
             fullscreen: FullscreenState::default(),
             applied_window_fullscreen: false,
             applied_fullscreen_was_html5: false,
@@ -2611,6 +2677,7 @@ impl VetraWindow {
                     };
                     if origin_changed {
                         self.tab_favicons.remove(&tab_id);
+                        self.tab_favicon_opacity.borrow_mut().remove(&tab_id);
                     }
                     if updated {
                         if self.state.active_tab == Some(tab_id) && !self.address_focused {
@@ -2660,10 +2727,31 @@ impl VetraWindow {
                         match png_bytes {
                             Some(bytes) => {
                                 if let Some(render_img) = decode_favicon_render_image(&bytes, cx) {
+                                    let arc_bytes: Arc<[u8]> = Arc::from(bytes);
+                                    let mut tab_url = None;
+                                    let mut is_unloaded = false;
                                     if let Some(tab) = self.state.tab_mut(tab_id) {
-                                        tab.favicon_png = Some(Arc::from(bytes));
+                                        tab.favicon_png = Some(arc_bytes.clone());
+                                        tab_url = Some(tab.url.clone());
+                                        is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
                                     }
-                                    self.tab_favicons.insert(tab_id, render_img);
+                                    let had_favicon =
+                                        self.tab_favicons.insert(tab_id, render_img).is_some();
+                                    if !had_favicon {
+                                        self.tab_favicon_opacity.borrow_mut().insert(
+                                            tab_id,
+                                            TabFaviconOpacityState::new_entering(
+                                                is_unloaded,
+                                                Instant::now(),
+                                                cx.reduce_motion(),
+                                            ),
+                                        );
+                                    }
+                                    if let Some(url) = tab_url
+                                        && self.favicon_cache.insert(&url, arc_bytes)
+                                    {
+                                        self.stage_unsaved_favicons_snapshot(Instant::now());
+                                    }
                                     debug!(?tab_id, "Updated tab favicon");
                                     needs_redraw = true;
                                 }
@@ -2672,6 +2760,7 @@ impl VetraWindow {
                                 if let Some(tab) = self.state.tab_mut(tab_id) {
                                     tab.favicon_png = None;
                                 }
+                                self.tab_favicon_opacity.borrow_mut().remove(&tab_id);
                                 if self.tab_favicons.remove(&tab_id).is_some() {
                                     needs_redraw = true;
                                 }
@@ -2781,6 +2870,7 @@ impl VetraWindow {
         }
         self.sync_window_title(window);
         self.sync_session_persistence(now, false);
+        self.sync_favicons_persistence(now, false);
 
         if needs_redraw {
             cx.notify();
@@ -2860,6 +2950,31 @@ impl VetraWindow {
         }
     }
 
+    fn stage_unsaved_favicons_snapshot(&mut self, now: Instant) {
+        self.favicons_dirty_since.get_or_insert(now);
+        if let Ok(mut guard) = self.unsaved_favicons.lock() {
+            *guard = Some(self.favicon_cache.clone());
+        }
+    }
+
+    fn sync_favicons_persistence(&mut self, now: Instant, force: bool) {
+        if let Some(since) = self.favicons_dirty_since
+            && (force || now.saturating_duration_since(since) >= SESSION_SAVE_DEBOUNCE)
+        {
+            self.favicons_dirty_since = None;
+            if let Ok(mut guard) = self.unsaved_favicons.lock() {
+                *guard = None;
+            }
+            if let Err(err) = self.favicon_cache.save_to_file(&self.favicons_path) {
+                warn!(
+                    %err,
+                    path = %self.favicons_path.display(),
+                    "Failed to save favicon cache"
+                );
+            }
+        }
+    }
+
     fn sync_active_tab_with_engine(&mut self) {
         sync_active_tab_to_engine(
             &self.state,
@@ -2905,6 +3020,14 @@ impl VetraWindow {
             let classes = tab_css_classes(tab, is_active);
             let leading = resolve_tab_leading_visual(tab, self.tab_favicons.contains_key(&id));
             let favicon = self.tab_favicons.get(&id).cloned();
+            let favicon_opacity = self.tab_favicon_opacity.borrow().get(&id).map_or(
+                if is_unloaded {
+                    TAB_UNLOADED_FAVICON_OPACITY
+                } else {
+                    1.0
+                },
+                |s| s.current_opacity(),
+            );
             let initial_width_px = self
                 .tab_widths
                 .borrow()
@@ -2931,7 +3054,7 @@ impl VetraWindow {
                 },
                 title: tab.title.clone(),
                 classes,
-                is_unloaded,
+                favicon_opacity,
                 leading,
                 favicon,
             });
@@ -2967,6 +3090,7 @@ impl VetraWindow {
     fn close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
         self.record_closing_tab(id);
         self.tab_favicons.remove(&id);
+        self.tab_favicon_opacity.borrow_mut().remove(&id);
         self.fullscreen.forget_tab(id);
         let outcome = TabSwitchCtx {
             state: &mut self.state,
@@ -3006,6 +3130,7 @@ impl VetraWindow {
                 tab.can_go_forward = false;
             }
             self.tab_favicons.remove(&tab_id);
+            self.tab_favicon_opacity.borrow_mut().remove(&tab_id);
             self.fullscreen.forget_tab(tab_id);
             let _ = self.engine.unload_tab(tab_id);
             let _ = self.engine.set_active_tab(None);
@@ -3017,6 +3142,7 @@ impl VetraWindow {
                 .is_some_and(|tab| tab.set_url(url.clone()));
             if origin_changed {
                 self.tab_favicons.remove(&tab_id);
+                self.tab_favicon_opacity.borrow_mut().remove(&tab_id);
             }
             let _ = self.engine.ensure_tab_loaded(tab_id, &url);
             let _ = self.engine.set_active_tab(Some(tab_id));
@@ -3590,6 +3716,7 @@ impl VetraWindow {
                         self.select_state.dismiss();
                         self.record_closing_tab(active);
                         self.tab_favicons.remove(&active);
+                        self.tab_favicon_opacity.borrow_mut().remove(&active);
                         self.fullscreen.forget_tab(active);
                         let _ = self.engine.unload_tab(active);
                         let next = self.state.close_tab(active);
@@ -3988,6 +4115,7 @@ impl VetraWindow {
         now: Instant,
         reduce_motion: bool,
         tab_bar_settled: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let bar_style = self.stylesheet.resolve(Some("tab-bar"), &[]);
@@ -4212,6 +4340,8 @@ impl VetraWindow {
         let mut tab_items: Vec<AnyElement> =
             Vec::with_capacity(total_tab_count + active_ghosts.len());
 
+        let mut any_favicon_animating = false;
+
         for (idx, tab) in self.state.tabs.iter().enumerate() {
             let is_active = self.state.active_tab == Some(tab.id);
             let is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
@@ -4256,7 +4386,20 @@ impl VetraWindow {
                 tab_font_size_px,
             );
             let full_title = SharedString::from(tab.title.clone());
-            let leading_el = self.render_tab_favicon(tab, is_unloaded);
+            let (favicon_opacity, fav_animating) = if self.tab_favicons.contains_key(&tab_id) {
+                let mut map = self.tab_favicon_opacity.borrow_mut();
+                let entry = map
+                    .entry(tab_id)
+                    .or_insert_with(|| TabFaviconOpacityState::new_settled(is_unloaded, now));
+                let (op, settled) = entry.step(is_unloaded, active_spring, now, reduce_motion);
+                (op, !settled)
+            } else {
+                (1.0, false)
+            };
+            if fav_animating {
+                any_favicon_animating = true;
+            }
+            let leading_el = self.render_tab_favicon(tab, favicon_opacity);
             let widths_slot = self.tab_widths.clone();
 
             let on_close = cx.listener(move |this, _, _, cx| {
@@ -4359,6 +4502,10 @@ impl VetraWindow {
             tab_items.push(item);
         }
 
+        if any_favicon_animating {
+            window.request_animation_frame();
+        }
+
         // Splice collapsing ghost chips for tabs currently animating closed.
         for (ghost_vis, width_px, margin_right_px, opacity) in active_ghosts {
             let ghost_style = resolve_interactive_style(&self.stylesheet, None, &ghost_vis.classes);
@@ -4382,7 +4529,7 @@ impl VetraWindow {
                 ghost_vis.ghost.id,
                 ghost_vis.leading,
                 ghost_vis.favicon.clone(),
-                ghost_vis.is_unloaded,
+                ghost_vis.favicon_opacity,
                 false,
             );
             let mut ghost_el = apply_style(div().flex().flex_row(), &ghost_style.base)
@@ -4591,13 +4738,13 @@ impl VetraWindow {
         bar.child(new_tab_btn)
     }
 
-    fn render_tab_favicon(&self, tab: &vetra_core::Tab, is_unloaded: bool) -> gpui::Div {
+    fn render_tab_favicon(&self, tab: &vetra_core::Tab, favicon_opacity: f32) -> gpui::Div {
         let leading = resolve_tab_leading_visual(tab, self.tab_favicons.contains_key(&tab.id));
         render_static_tab_leading_visual(
             tab.id,
             leading,
             self.tab_favicons.get(&tab.id).cloned(),
-            is_unloaded,
+            favicon_opacity,
             true,
         )
     }
@@ -5235,6 +5382,7 @@ impl Render for VetraWindow {
                     now,
                     reduce_motion,
                     tab_bar_settled,
+                    window,
                     cx,
                 );
                 let panel_el: AnyElement = if tab_bar_settled {
@@ -5789,8 +5937,8 @@ fn render_static_tab_leading_visual(
     tab_id: TabId,
     leading: TabLeadingVisual,
     favicon: Option<Arc<RenderImage>>,
-    is_unloaded: bool,
-    animate_spinner_and_favicon: bool,
+    favicon_opacity: f32,
+    animate_spinner: bool,
 ) -> gpui::Div {
     let slot = div()
         .w(px(TAB_FAVICON_SIZE_PX))
@@ -5803,7 +5951,7 @@ fn render_static_tab_leading_visual(
     match leading {
         TabLeadingVisual::Internal(glyph) => slot.child(VectorIcon::new(glyph).size(14.0)),
         TabLeadingVisual::LoadingSpinner => {
-            if animate_spinner_and_favicon {
+            if animate_spinner {
                 slot.child(
                     VectorIcon::new(IconGlyph::LoaderCircle)
                         .size(14.0)
@@ -5820,20 +5968,13 @@ fn render_static_tab_leading_visual(
         }
         TabLeadingVisual::SiteFavicon => {
             if let Some(render_img) = favicon {
-                let target_op = if is_unloaded { 0.55 } else { 1.0 };
-                let favicon_el = img(render_img)
-                    .w(px(TAB_FAVICON_SIZE_PX))
-                    .h(px(TAB_FAVICON_SIZE_PX))
-                    .flex_shrink_0();
-                if animate_spinner_and_favicon {
-                    slot.child(favicon_el.with_animation(
-                        ("tab-favicon-enter", tab_id.0),
-                        Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
-                        move |el, t| el.opacity(target_op * t),
-                    ))
-                } else {
-                    slot.child(favicon_el.opacity(target_op))
-                }
+                slot.child(
+                    img(render_img)
+                        .w(px(TAB_FAVICON_SIZE_PX))
+                        .h(px(TAB_FAVICON_SIZE_PX))
+                        .flex_shrink_0()
+                        .opacity(favicon_opacity.clamp(0.0, 1.0)),
+                )
             } else {
                 slot.child(VectorIcon::new(IconGlyph::Globe).size(14.0))
             }
@@ -7960,5 +8101,77 @@ mod tests {
                 (tracing::Level::ERROR, "e-msg".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn unloaded_tabs_use_unloaded_css_class_have_no_snowflake_glyph_and_hydrate_cached_favicons() {
+        use super::*;
+        use vetra_core::{FaviconCache, SavedSession, SavedTab};
+
+        // 1. Snowflake icon is completely removed from the icon set.
+        assert!(
+            !IconGlyph::ALL
+                .iter()
+                .any(|g| g.cache_key().contains("snowflake")),
+            "snowflake glyph must be removed"
+        );
+
+        // 2. Unloaded tab emits `.tab.unloaded` CSS classes instead of `.tab.discarded`.
+        let dir = std::env::temp_dir().join(format!(
+            "vetra-ui-unloaded-favicons-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let session_path = dir.join("session.cfg");
+        let favicons_path = dir.join("favicons.cache");
+
+        let alpha_png: Arc<[u8]> = Arc::from(vec![0x89, b'P', b'N', b'G', 10, 20, 30]);
+        let mut fav_cache = FaviconCache::new();
+        let _ = fav_cache.insert("https://alpha.test/page", alpha_png.clone());
+        fav_cache
+            .save_to_file(&favicons_path)
+            .expect("save favicons.cache");
+
+        let saved = SavedSession {
+            tabs: vec![
+                SavedTab {
+                    url: "https://alpha.test/page".to_string(),
+                    title: "Alpha".to_string(),
+                    pinned: false,
+                },
+                SavedTab {
+                    url: "https://beta.test/active".to_string(),
+                    title: "Beta".to_string(),
+                    pinned: false,
+                },
+                SavedTab {
+                    url: "vetra://settings".to_string(),
+                    title: "Settings".to_string(),
+                    pinned: false,
+                },
+            ],
+            active_index: 1,
+            window: None,
+        };
+        saved.save_to_file(&session_path).expect("save session.cfg");
+
+        let mut state = BrowserState::default();
+        populate_initial_tabs(&mut state, &AppSettings::default(), &session_path, &[]);
+
+        assert_eq!(
+            tab_css_classes(&state.tabs[0], false),
+            vec!["tab", "unloaded"]
+        );
+        assert_eq!(
+            state.tabs[0].favicon_png.as_deref(),
+            Some(alpha_png.as_ref()),
+            "restored unloaded background tab must hydrate its cached favicon from disk"
+        );
+        assert!(state.tabs[2].favicon_png.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

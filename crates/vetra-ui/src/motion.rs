@@ -26,6 +26,106 @@ use crate::style_bridge::{to_gpui_bg, to_hsla};
 /// Settling tolerance for normalized `0.0..=1.0` UI spring channels.
 pub const SPRING_SETTLE_EPSILON: f32 = 0.005;
 
+/// Resting opacity for a cached site favicon on an unloaded tab.
+pub const TAB_UNLOADED_FAVICON_OPACITY: f32 = 0.55;
+
+/// Spring-driven opacity tracker for a tab's cached site favicon:
+/// - Restored/pre-cached tabs start settled (`0.55` when unloaded, `1.0` when live) with zero boot flash.
+/// - Freshly downloaded favicons fade in smoothly from `0.0 -> target`.
+/// - Unloading or activating a tab smoothly springs opacity between `1.0` and `0.55` with zero idle frames.
+#[derive(Clone, Copy, Debug)]
+pub struct TabFaviconOpacityState {
+    target: f32,
+    spring: SpringState,
+    settled: bool,
+    updated_at: Instant,
+}
+
+impl TabFaviconOpacityState {
+    fn opacity_for(is_unloaded: bool) -> f32 {
+        if is_unloaded {
+            TAB_UNLOADED_FAVICON_OPACITY
+        } else {
+            1.0
+        }
+    }
+
+    pub fn new_settled(is_unloaded: bool, now: Instant) -> Self {
+        let target = Self::opacity_for(is_unloaded);
+        Self {
+            target,
+            spring: SpringState {
+                position: target,
+                velocity: 0.0,
+            },
+            settled: true,
+            updated_at: now,
+        }
+    }
+
+    pub fn new_entering(is_unloaded: bool, now: Instant, reduce_motion: bool) -> Self {
+        let target = Self::opacity_for(is_unloaded);
+        let initial = if reduce_motion { target } else { 0.0 };
+        Self {
+            target,
+            spring: SpringState {
+                position: initial,
+                velocity: 0.0,
+            },
+            settled: reduce_motion,
+            updated_at: now,
+        }
+    }
+
+    pub fn current_opacity(&self) -> f32 {
+        self.spring.position.clamp(0.0, 1.0)
+    }
+
+    pub fn step(
+        &mut self,
+        is_unloaded: bool,
+        spring_cfg: Option<SpringConfig>,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> (f32, bool) {
+        let target = Self::opacity_for(is_unloaded);
+        let dt = now
+            .saturating_duration_since(self.updated_at)
+            .as_secs_f32()
+            .min(0.1);
+        self.updated_at = now;
+
+        if (self.target - target).abs() > 1e-5 {
+            self.target = target;
+            if !reduce_motion && spring_cfg.is_some() {
+                self.settled = false;
+            }
+        }
+
+        if reduce_motion || spring_cfg.is_none() {
+            self.spring = SpringState {
+                position: target,
+                velocity: 0.0,
+            };
+            self.settled = true;
+            return (target, true);
+        }
+
+        let cfg = spring_cfg.unwrap_or_else(effects_standard_spring);
+        if dt > 0.0 && !self.settled {
+            self.spring = cfg.step(self.spring, target, dt);
+            if cfg.is_settled(self.spring, target, SPRING_SETTLE_EPSILON) {
+                self.spring = SpringState {
+                    position: target,
+                    velocity: 0.0,
+                };
+                self.settled = true;
+            }
+        }
+        (self.spring.position.clamp(0.0, 1.0), self.settled)
+    }
+}
+
 /// Duration of oneshot popup / dropdown reveal animations.
 pub const POPUP_ENTER_DURATION: Duration = Duration::from_millis(140);
 
@@ -1980,5 +2080,54 @@ mod tests {
         // Cursor outside window never triggers hover even if coordinates match.
         assert!(!reconcile_stationary_hover(&flags, false, true));
         assert!(!flags.get().hovered);
+    }
+
+    #[test]
+    fn tab_favicon_opacity_starts_steady_for_cached_tabs_and_springs_between_loaded_and_unloaded() {
+        let t0 = Instant::now();
+        let spring = Some(effects_standard_spring());
+
+        // Restored unloaded background tab with cached favicon starts settled at 0.55 (no boot flash).
+        let mut cached_unloaded = TabFaviconOpacityState::new_settled(true, t0);
+        let (op0, settled0) = cached_unloaded.step(true, spring, t0, false);
+        assert!((op0 - TAB_UNLOADED_FAVICON_OPACITY).abs() < 1e-4);
+        assert!(settled0);
+
+        // Activating it springs smoothly from 0.55 -> 1.0 and settles with zero idle frames.
+        let (op_mid, settled_mid) =
+            cached_unloaded.step(false, spring, t0 + Duration::from_millis(32), false);
+        assert!(op_mid > TAB_UNLOADED_FAVICON_OPACITY + 0.05 && op_mid < 0.99);
+        assert!(!settled_mid);
+
+        let mut now = t0 + Duration::from_millis(32);
+        let mut final_settled = false;
+        let mut final_op = op_mid;
+        for _ in 0..20 {
+            now += Duration::from_millis(16);
+            let (op, s) = cached_unloaded.step(false, spring, now, false);
+            final_op = op;
+            final_settled = s;
+        }
+        assert!((final_op - 1.0).abs() < 1e-4);
+        assert!(final_settled);
+
+        // Unloading the live tab springs smoothly from 1.0 -> 0.55.
+        let (unload_mid, unload_settled) =
+            cached_unloaded.step(true, spring, now + Duration::from_millis(32), false);
+        assert!(unload_mid < 0.95 && unload_mid > TAB_UNLOADED_FAVICON_OPACITY + 0.01);
+        assert!(!unload_settled);
+
+        // Freshly downloaded favicon on a live tab fades in from 0.0 -> 1.0, while `reduce_motion` snaps.
+        let mut fresh = TabFaviconOpacityState::new_entering(false, t0, false);
+        let (f0, f_settled) = fresh.step(false, spring, t0, false);
+        assert!(f0 < 0.01);
+        assert!(!f_settled);
+
+        let mut reduced = TabFaviconOpacityState::new_entering(true, t0, true);
+        assert_eq!(
+            reduced.step(true, spring, t0, true),
+            (TAB_UNLOADED_FAVICON_OPACITY, true)
+        );
+        assert_eq!(reduced.step(false, spring, t0, true), (1.0, true));
     }
 }

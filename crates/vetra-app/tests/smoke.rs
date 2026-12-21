@@ -2277,6 +2277,8 @@ fn restores_previous_tabs_on_startup_by_default_and_skips_when_disabled_in_cef()
     let stop_for_server = stop.clone();
     let alpha_hits = Arc::new(AtomicUsize::new(0));
     let alpha_hits_srv = alpha_hits.clone();
+    let alpha_icon_hits = Arc::new(AtomicUsize::new(0));
+    let alpha_icon_hits_srv = alpha_icon_hits.clone();
     let beta_hits = Arc::new(AtomicUsize::new(0));
     let beta_hits_srv = beta_hits.clone();
 
@@ -2295,26 +2297,36 @@ fn restores_previous_tabs_on_startup_by_default_and_skips_when_disabled_in_cef()
                         .and_then(|line| line.split_whitespace().nth(1))
                         .unwrap_or("/");
 
-                    let (status, body): (&str, &[u8]) = match path {
+                    let (status, content_type, body): (&str, &str, &[u8]) = match path {
                         "/alpha" => {
                             alpha_hits_srv.fetch_add(1, Ordering::AcqRel);
                             (
                                 "200 OK",
-                                b"<!doctype html><html><head><title>Session Alpha Title</title></head><body>alpha</body></html>",
+                                "text/html; charset=utf-8",
+                                br#"<!doctype html><html><head><title>Session Alpha Title</title><link rel="icon" type="image/svg+xml" href="/alpha-icon.svg"></head><body>alpha</body></html>"#,
+                            )
+                        }
+                        "/alpha-icon.svg" => {
+                            alpha_icon_hits_srv.fetch_add(1, Ordering::AcqRel);
+                            (
+                                "200 OK",
+                                "image/svg+xml",
+                                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="#3b82f6"/></svg>"##,
                             )
                         }
                         "/beta" => {
                             beta_hits_srv.fetch_add(1, Ordering::AcqRel);
                             (
                                 "200 OK",
+                                "text/html; charset=utf-8",
                                 b"<!doctype html><html><head><title>Session Beta Title</title></head><body>beta</body></html>",
                             )
                         }
-                        _ => ("404 Not Found", b"not found"),
+                        _ => ("404 Not Found", "text/plain; charset=utf-8", b"not found"),
                     };
 
                     let header = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = stream.write_all(header.as_bytes());
@@ -2420,6 +2432,7 @@ vetra.log("smoke-session-seeded");
         let log = std::fs::read_to_string(&stdout1_path).unwrap_or_default();
         if log.contains("smoke-session-seeded")
             && alpha_hits.load(Ordering::Acquire) >= 1
+            && log.contains("Updated tab favicon")
             && read_window_title(hwnd1) == "Session Beta Title • Vetra"
         {
             seeded_beta_title = true;
@@ -2434,9 +2447,14 @@ vetra.log("smoke-session-seeded");
     let clean1 = grace_close_or_kill(&mut child1, hwnd1);
     let saved_session_raw =
         std::fs::read_to_string(profile_dir.join("session.cfg")).unwrap_or_default();
+    let cached_alpha_favicon =
+        vetra_core::FaviconCache::load_from_file(&profile_dir.join("favicons.cache"))
+            .get(&format!("http://127.0.0.1:{port}/alpha"))
+            .is_some();
 
-    // --- Launch 2: verify previous active tab, lazy-unloaded background tab, and internal tab restore ---
+    // --- Launch 2: verify previous active tab, lazy-unloaded background tab + cached favicon, and internal tab restore ---
     let alpha_before_2 = alpha_hits.load(Ordering::Acquire);
+    let alpha_icon_before_2 = alpha_icon_hits.load(Ordering::Acquire);
     let beta_before_2 = beta_hits.load(Ordering::Acquire);
 
     let stdout2_path = work_dir.join("stdout2.log");
@@ -2477,8 +2495,9 @@ vetra.log("smoke-session-seeded");
         std::thread::sleep(Duration::from_millis(80));
     }
 
-    // Background tab 0 (/alpha) must stay unloaded (0 network hits) until explicitly activated.
-    let alpha_stayed_unloaded_on_boot = alpha_hits.load(Ordering::Acquire) == alpha_before_2;
+    // Background tab 0 (/alpha) must stay unloaded (0 page or favicon network hits) until explicitly activated.
+    let alpha_stayed_unloaded_on_boot = alpha_hits.load(Ordering::Acquire) == alpha_before_2
+        && alpha_icon_hits.load(Ordering::Acquire) == alpha_icon_before_2;
 
     // Activate restored tab 0 (/alpha) and verify it loads on demand; then activate restored tab 3 (vetra://about).
     std::fs::write(
@@ -2624,6 +2643,10 @@ vetra.log("smoke-disabled-restore-checked");
             && saved_session_raw.contains("/beta")
             && saved_session_raw.contains("vetra://about"),
         "expected session.cfg to persist all tabs and active_index = 2, got:\n{saved_session_raw}"
+    );
+    assert!(
+        cached_alpha_favicon,
+        "expected Launch 1 to persist /alpha favicon into profile/favicons.cache\nSTDOUT1:\n{stdout1}\nSTDERR1:\n{stderr1}"
     );
     assert!(
         restored_active_beta
