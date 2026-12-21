@@ -909,6 +909,383 @@ impl ClosingTabGhost {
     }
 }
 
+/// Snapshot returned on each frame by [`CollapseMotionState::step`] (used for both vertical
+/// height expand/collapse and horizontal width reveal/collapse).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CollapseFrame {
+    pub phase: f32,
+    pub content_opacity: f32,
+    pub slide_offset_px: f32,
+    pub settled: bool,
+    pub should_render: bool,
+    pub explicit_extent_px: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CollapseDynamicsKind {
+    VerticalSpoiler,
+    InlineHorizontal,
+}
+
+/// Physical expand/collapse motion state for vertical spoilers (`DisclosureCard`, `AnimatedCollapse`)
+/// and inline horizontal action reveals (`AnimatedHorizontalReveal`).
+///
+/// Vertical spoilers use a jerk-limited ramped spring (smooth S-curve ease-in, steady readable
+/// sweep across the visible viewport, and critically damped landing with extent-adaptive open/close
+/// durations, upward-to-resting content glide, and front-loaded legibility fade), while inline
+/// horizontal buttons keep a crisp direct critically damped spring.
+#[derive(Clone, Debug)]
+pub struct CollapseMotionState {
+    kind: CollapseDynamicsKind,
+    target_open: bool,
+    lead_target: f32,
+    pending_kick: bool,
+    spring: SpringState,
+    settled: bool,
+    was_animating: bool,
+    measured_extent_px: Option<f32>,
+    updated_at: Instant,
+}
+
+impl CollapseMotionState {
+    pub fn new(initial_open: bool, now: Instant) -> Self {
+        Self::with_kind(CollapseDynamicsKind::VerticalSpoiler, initial_open, now)
+    }
+
+    pub fn new_inline(initial_open: bool, now: Instant) -> Self {
+        Self::with_kind(CollapseDynamicsKind::InlineHorizontal, initial_open, now)
+    }
+
+    fn with_kind(kind: CollapseDynamicsKind, initial_open: bool, now: Instant) -> Self {
+        let pos = if initial_open { 1.0 } else { 0.0 };
+        Self {
+            kind,
+            target_open: initial_open,
+            lead_target: pos,
+            pending_kick: false,
+            spring: SpringState {
+                position: pos,
+                velocity: 0.0,
+            },
+            settled: true,
+            was_animating: false,
+            measured_extent_px: None,
+            updated_at: now,
+        }
+    }
+
+    pub fn measured_extent_px(&self) -> Option<f32> {
+        self.measured_extent_px
+    }
+
+    pub fn step(
+        &mut self,
+        open: bool,
+        measured_extent_px: Option<f32>,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> CollapseFrame {
+        if let Some(ext) = measured_extent_px
+            && ext > 0.5
+        {
+            self.measured_extent_px = Some(ext);
+        }
+
+        let target = if open { 1.0 } else { 0.0 };
+        if reduce_motion {
+            self.target_open = open;
+            self.lead_target = target;
+            self.pending_kick = false;
+            self.spring = SpringState {
+                position: target,
+                velocity: 0.0,
+            };
+            self.settled = true;
+            self.was_animating = false;
+            self.updated_at = now;
+            return CollapseFrame {
+                phase: target,
+                content_opacity: target,
+                slide_offset_px: 0.0,
+                settled: true,
+                should_render: open,
+                explicit_extent_px: if open { None } else { Some(0.0) },
+            };
+        }
+
+        if self.target_open != open {
+            let from_rest = self.settled || self.spring.velocity.abs() < 0.05;
+            self.target_open = open;
+            self.lead_target = self.spring.position.clamp(0.0, 1.0);
+            self.pending_kick = from_rest;
+            self.settled = false;
+        }
+
+        let raw_dt = now
+            .saturating_duration_since(self.updated_at)
+            .as_secs_f32()
+            .min(0.05);
+        let dt = if !self.settled {
+            if self.was_animating {
+                raw_dt
+            } else if self.measured_extent_px.is_some() {
+                raw_dt.min(1.0 / 60.0)
+            } else {
+                // First-ever expand frame mounts at 0px so `prepaint` measures the exact natural
+                // extent without guessing or flashing, then begins moving on the very next frame.
+                0.0
+            }
+        } else {
+            0.0
+        };
+        self.updated_at = now;
+
+        let settle_eps = match self.measured_extent_px {
+            Some(ext) if ext > 1.0 => (0.35 / ext).clamp(0.00002, SPRING_SETTLE_EPSILON),
+            _ => SPRING_SETTLE_EPSILON,
+        };
+
+        if !self.settled && dt > 0.0 {
+            match self.kind {
+                CollapseDynamicsKind::InlineHorizontal => {
+                    self.pending_kick = false;
+                    self.lead_target = target;
+                    let cfg =
+                        spring_for_duration_ms(190, 1.0).unwrap_or_else(effects_standard_spring);
+                    self.spring = cfg.step(self.spring, target, dt);
+                    if cfg.is_settled(self.spring, target, settle_eps) {
+                        self.spring = SpringState {
+                            position: target,
+                            velocity: 0.0,
+                        };
+                        self.settled = true;
+                    }
+                }
+                CollapseDynamicsKind::VerticalSpoiler => {
+                    let ext = self.measured_extent_px.unwrap_or(240.0).max(1.0);
+                    if self.pending_kick {
+                        self.pending_kick = false;
+                        let kick = (28.0 / ext).clamp(0.010, 0.075);
+                        if self.target_open {
+                            self.lead_target = (self.lead_target + kick).min(1.0);
+                        } else {
+                            self.lead_target = (self.lead_target - kick).max(0.0);
+                        }
+                    }
+
+                    let scale_ln = (ext / 150.0).max(1.0).ln();
+                    let (ramp_s, follow_ms) = if self.target_open {
+                        ((0.220 + 0.065 * scale_ln).clamp(0.220, 0.420), 143)
+                    } else {
+                        ((0.145 + 0.032 * scale_ln).clamp(0.145, 0.240), 135)
+                    };
+                    let cfg = spring_for_duration_ms(follow_ms, 1.0)
+                        .unwrap_or_else(effects_standard_spring);
+
+                    let substeps = ((dt / 0.004).ceil() as u32).clamp(1, 16);
+                    let sub_dt = dt / substeps as f32;
+                    let max_lead_delta = sub_dt / ramp_s;
+                    for _ in 0..substeps {
+                        let diff = target - self.lead_target;
+                        if diff.abs() <= max_lead_delta {
+                            self.lead_target = target;
+                        } else {
+                            self.lead_target += diff.signum() * max_lead_delta;
+                        }
+                        self.spring = cfg.step(self.spring, self.lead_target, sub_dt);
+                    }
+
+                    if (self.lead_target - target).abs() <= 1e-6
+                        && cfg.is_settled(self.spring, target, settle_eps)
+                    {
+                        self.lead_target = target;
+                        self.spring = SpringState {
+                            position: target,
+                            velocity: 0.0,
+                        };
+                        self.settled = true;
+                    }
+                }
+            }
+        }
+        self.was_animating = !self.settled && dt > 0.0;
+
+        let phase = self.spring.position.clamp(0.0, 1.0);
+        let should_render = self.target_open || !self.settled || phase > settle_eps;
+        let explicit_extent_px = if !should_render {
+            Some(0.0)
+        } else if self.target_open && self.settled {
+            None
+        } else {
+            Some((self.measured_extent_px.unwrap_or(0.0) * phase).max(0.0))
+        };
+
+        let (content_opacity, slide_offset_px) = if !should_render {
+            (0.0, 0.0)
+        } else if self.settled && self.target_open {
+            (1.0, 0.0)
+        } else {
+            match (self.kind, self.measured_extent_px) {
+                (CollapseDynamicsKind::VerticalSpoiler, Some(ext)) if ext > 0.5 => {
+                    let current_px = (ext * phase).max(0.0);
+                    let fade_span_px = ext.clamp(1.0, 160.0);
+                    let opacity = (current_px / fade_span_px).clamp(0.0, 1.0);
+                    let max_slide_px = ((ext - 4.0).max(0.0) * 0.28).clamp(0.0, 22.0);
+                    let slide_px = (max_slide_px * (1.0 - phase)).max(0.0);
+                    (opacity, slide_px)
+                }
+                _ => (phase, 0.0),
+            }
+        };
+
+        CollapseFrame {
+            phase,
+            content_opacity,
+            slide_offset_px,
+            settled: self.settled,
+            should_render,
+            explicit_extent_px,
+        }
+    }
+}
+
+const AUTO_HEIGHT_CHANGE_THRESHOLD_PX: f32 = 0.35;
+const AUTO_HEIGHT_SETTLE_POS_EPSILON_PX: f32 = 0.35;
+const AUTO_HEIGHT_SETTLE_VEL_EPSILON_PX: f32 = 4.0;
+
+/// Critically damped physical spring state for containers whose natural height changes dynamically
+/// (such as multi-line `flex_wrap` shortcut chip rows wrapping onto a new line or unwrapping).
+#[derive(Clone, Debug)]
+pub struct AutoHeightSpringState {
+    target_height_px: Option<f32>,
+    spring: SpringState,
+    settled: bool,
+    was_animating: bool,
+    updated_at: Instant,
+}
+
+impl AutoHeightSpringState {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            target_height_px: None,
+            spring: SpringState::default(),
+            settled: true,
+            was_animating: false,
+            updated_at: now,
+        }
+    }
+
+    pub fn target_height_px(&self) -> Option<f32> {
+        self.target_height_px
+    }
+
+    pub fn needs_reframe(
+        active_target_height_px: Option<f32>,
+        measured_height_px: Option<f32>,
+        reduce_motion: bool,
+    ) -> bool {
+        if reduce_motion {
+            return false;
+        }
+        match (active_target_height_px, measured_height_px) {
+            (Some(target_h), Some(measured_h)) if measured_h > 0.5 => {
+                (measured_h - target_h).abs() > AUTO_HEIGHT_CHANGE_THRESHOLD_PX
+            }
+            _ => false,
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        measured_height_px: Option<f32>,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> (Option<f32>, bool) {
+        if reduce_motion {
+            if let Some(h) = measured_height_px
+                && h > 0.5
+            {
+                self.target_height_px = Some(h);
+                self.spring = SpringState {
+                    position: h,
+                    velocity: 0.0,
+                };
+            }
+            self.settled = true;
+            self.was_animating = false;
+            self.updated_at = now;
+            return (None, true);
+        }
+
+        let Some(prev_target) = self.target_height_px else {
+            self.settled = true;
+            self.was_animating = false;
+            self.updated_at = now;
+            if let Some(h) = measured_height_px
+                && h > 0.5
+            {
+                self.target_height_px = Some(h);
+                self.spring = SpringState {
+                    position: h,
+                    velocity: 0.0,
+                };
+                return (Some(h), true);
+            }
+            return (None, true);
+        };
+
+        if let Some(h) = measured_height_px
+            && h > 0.5
+        {
+            if (h - prev_target).abs() > AUTO_HEIGHT_CHANGE_THRESHOLD_PX {
+                self.target_height_px = Some(h);
+                self.settled = false;
+            } else {
+                self.target_height_px = Some(h);
+                if self.settled {
+                    self.spring.position = h;
+                }
+            }
+        }
+
+        let target_h = self.target_height_px.unwrap_or(prev_target);
+        if !self.settled {
+            let raw_dt = now
+                .saturating_duration_since(self.updated_at)
+                .as_secs_f32()
+                .min(0.05);
+            let dt = if self.was_animating {
+                raw_dt
+            } else {
+                raw_dt.min(1.0 / 60.0)
+            };
+            self.updated_at = now;
+            let cfg = spring_for_duration_ms(190, 1.0).unwrap_or_else(effects_standard_spring);
+            if dt > 0.0 {
+                self.spring = cfg.step(self.spring, target_h, dt);
+            }
+            if dt > 0.0
+                && (self.spring.position - target_h).abs() <= AUTO_HEIGHT_SETTLE_POS_EPSILON_PX
+                && self.spring.velocity.abs() <= AUTO_HEIGHT_SETTLE_VEL_EPSILON_PX
+            {
+                self.spring = SpringState {
+                    position: target_h,
+                    velocity: 0.0,
+                };
+                self.settled = true;
+                self.was_animating = false;
+                return (Some(target_h), true);
+            }
+            self.was_animating = true;
+            return (Some(self.spring.position.max(1.0)), false);
+        }
+
+        self.updated_at = now;
+        self.was_animating = false;
+        (Some(target_h), true)
+    }
+}
+
 /// Instantaneous spring channels supplied to an [`InteractiveMotion`] element builder.
 const SCROLL_BTN_DISABLED_OPACITY: f32 = 0.38;
 
@@ -1163,6 +1540,7 @@ pub(crate) struct InteractiveMotionState {
     hover_spring: SpringState,
     press_spring: SpringState,
     active_spring: SpringState,
+    was_animating: bool,
     updated_at: Instant,
 }
 
@@ -1176,6 +1554,7 @@ impl InteractiveMotionState {
                 position: if is_active { 1.0 } else { 0.0 },
                 velocity: 0.0,
             },
+            was_animating: false,
             updated_at: now,
         }
     }
@@ -1338,10 +1717,15 @@ impl InteractiveMotion {
         } else {
             0.0
         };
-        let dt = now
+        let raw_dt = now
             .saturating_duration_since(state.updated_at)
             .as_secs_f32()
-            .min(0.1);
+            .min(0.05);
+        let dt = if state.was_animating {
+            raw_dt
+        } else {
+            raw_dt.min(1.0 / 60.0)
+        };
         state.updated_at = now;
 
         let hover_settled = step_channel(
@@ -1365,13 +1749,15 @@ impl InteractiveMotion {
             dt,
             reduce_motion,
         );
+        let all_settled = hover_settled && press_settled && active_settled;
+        state.was_animating = !all_settled;
 
         let frame = MotionFrame {
             hover: state.hover_spring.position.clamp(0.0, 1.0),
             press: state.press_spring.position.clamp(0.0, 1.15),
             active: state.active_spring.position.clamp(0.0, 1.0),
         };
-        (frame, hover_settled && press_settled && active_settled)
+        (frame, all_settled)
     }
 
     #[cfg(test)]
@@ -2129,5 +2515,365 @@ mod tests {
             (TAB_UNLOADED_FAVICON_OPACITY, true)
         );
         assert_eq!(reduced.step(false, spring, t0, true), (1.0, true));
+    }
+
+    #[test]
+    fn interactive_motion_first_frame_after_long_idle_does_not_skip_animation() {
+        let t0 = Instant::now();
+        let mut state = InteractiveMotionState::new(false, t0);
+        // Settle idle frame at t0.
+        let idle_motion = InteractiveMotion::new("spoiler-header", |_| gpui::div()).active(false);
+        let (_, settled0) = idle_motion.step_state(&mut state, t0, false);
+        assert!(settled0);
+
+        // User reads the page for 5 seconds, then clicks to activate.
+        let click_at = t0 + Duration::from_secs(5);
+        let active_motion = InteractiveMotion::new("spoiler-header", |_| gpui::div()).active(true);
+        let (first_frame, settled_first) = active_motion.step_state(&mut state, click_at, false);
+        assert!(
+            !settled_first,
+            "first frame after 5s idle must remain unsettled"
+        );
+        assert!(
+            first_frame.active < 0.35,
+            "first frame after 5s idle must start smoothly near 0, got {}",
+            first_frame.active
+        );
+    }
+
+    #[test]
+    fn collapse_motion_animates_both_expand_and_collapse_and_preserves_mid_flight_velocity() {
+        let t0 = Instant::now();
+        let mut state = CollapseMotionState::new(false, t0);
+        assert_eq!(
+            state.step(false, None, t0, false),
+            CollapseFrame {
+                phase: 0.0,
+                content_opacity: 0.0,
+                slide_offset_px: 0.0,
+                settled: true,
+                should_render: false,
+                explicit_extent_px: Some(0.0),
+            }
+        );
+
+        // Expand after 3s idle: frame 0 mounts at 0px to measure natural height without flash.
+        let open_t = t0 + Duration::from_secs(3);
+        let f0 = state.step(true, None, open_t, false);
+        assert!(f0.should_render);
+        assert!(!f0.settled);
+        assert_eq!(f0.explicit_extent_px, Some(0.0));
+
+        // Frame 1 (+16ms) receives measured 400px height and advances smoothly.
+        let f1 = state.step(true, Some(400.0), open_t + Duration::from_millis(16), false);
+        assert!(f1.should_render && !f1.settled);
+        let h1 = f1
+            .explicit_extent_px
+            .expect("animating open uses explicit height");
+        assert!(
+            h1 > 5.0 && h1 < 220.0,
+            "expected smooth open step, got {h1}"
+        );
+
+        // Settle open over ~450ms -> releases explicit height (`None` = natural auto height).
+        let mut now = open_t + Duration::from_millis(16);
+        let mut last = f1;
+        for _ in 0..32 {
+            now += Duration::from_millis(16);
+            last = state.step(true, Some(400.0), now, false);
+        }
+        assert!(last.settled);
+        assert_eq!(last.phase, 1.0);
+        assert_eq!(last.explicit_extent_px, None);
+
+        // Collapse after 2s idle: must stay mounted (`should_render = true`) and shrink smoothly!
+        let close_t = now + Duration::from_secs(2);
+        let c0 = state.step(false, Some(400.0), close_t, false);
+        assert!(
+            c0.should_render && !c0.settled,
+            "collapsing spoiler must stay mounted and animate down instead of vanishing instantly"
+        );
+        let hc0 = c0
+            .explicit_extent_px
+            .expect("collapsing spoiler uses explicit height");
+        assert!(
+            hc0 > 240.0 && hc0 < 400.0,
+            "expected smooth first collapse step, got {hc0}"
+        );
+
+        // Mid-flight reversal: click to re-open halfway through closing.
+        let c_mid = state.step(
+            false,
+            Some(400.0),
+            close_t + Duration::from_millis(48),
+            false,
+        );
+        let h_mid = c_mid.explicit_extent_px.unwrap();
+        assert!(h_mid > 40.0 && h_mid < hc0);
+        let reopen = state.step(
+            true,
+            Some(400.0),
+            close_t + Duration::from_millis(64),
+            false,
+        );
+        let h_reopen = reopen.explicit_extent_px.unwrap();
+        assert!(h_reopen > 20.0 && h_reopen < 395.0 && !reopen.settled);
+
+        // Settle closed completely -> unmounts (`should_render = false`).
+        let mut t_end = close_t + Duration::from_millis(64);
+        let mut closed = reopen;
+        for _ in 0..30 {
+            t_end += Duration::from_millis(16);
+            closed = state.step(false, Some(400.0), t_end, false);
+        }
+        assert!(closed.settled);
+        assert!(!closed.should_render);
+        assert_eq!(closed.explicit_extent_px, Some(0.0));
+    }
+
+    #[test]
+    fn collapse_motion_settles_to_subpixel_accuracy_on_tall_spoilers() {
+        let t0 = Instant::now();
+        let tall_h = 4000.0_f32;
+        let mut state = CollapseMotionState::new(true, t0);
+        let _ = state.step(true, Some(tall_h), t0, false);
+
+        // Step closing at 240Hz (4ms) and record the last pre-settle pixel height: on a 4000px
+        // spoiler, `0.005 * 4000 = 20px` would snap 20px to 0px in one frame unless the settle
+        // threshold scales to subpixel accuracy!
+        let mut now = t0 + Duration::from_secs(1);
+        let mut prev_h = tall_h;
+        let mut settled = false;
+        for _ in 0..160 {
+            now += Duration::from_millis(4);
+            let f = state.step(false, Some(tall_h), now, false);
+            if f.settled {
+                settled = true;
+                break;
+            }
+            prev_h = f.explicit_extent_px.unwrap_or(0.0);
+        }
+        assert!(
+            settled,
+            "tall spoiler must still settle cleanly within ~640ms"
+        );
+        assert!(
+            prev_h <= 1.0,
+            "tall spoiler must glide smoothly through the bottom-corner zone down to <= 1px before settling, last pre-settle height was {prev_h}px"
+        );
+    }
+
+    #[test]
+    fn collapse_motion_spoiler_expands_with_gentle_s_curve_vertical_glide_and_extent_aware_fade() {
+        let t0 = Instant::now();
+        let spoiler_h = 590.0_f32;
+        let mut state = CollapseMotionState::new(false, t0);
+
+        // Frame 0 mounts at 0px to measure extent.
+        let open_t = t0 + Duration::from_secs(2);
+        let f0 = state.step(true, None, open_t, false);
+        assert_eq!(f0.explicit_extent_px, Some(0.0));
+        assert!(!f0.settled);
+
+        // Frame 1 (+16ms) and Frame 2 (+32ms) must gently lift off (unrounding the 9px corners)
+        // instead of blasting past 80..220px in 1-2 frames!
+        let f1 = state.step(
+            true,
+            Some(spoiler_h),
+            open_t + Duration::from_millis(16),
+            false,
+        );
+        let h1 = f1.explicit_extent_px.expect("frame 1 explicit height");
+        assert!(
+            h1 > 0.5 && h1 < 16.0,
+            "frame 1 (+16ms) on 590px spoiler must start gently (< 16px), got {h1}px"
+        );
+        assert!(
+            f1.slide_offset_px > 18.0 && f1.slide_offset_px <= 22.0,
+            "expected ~20..22px initial upward content offset for downward glide, got {}",
+            f1.slide_offset_px
+        );
+
+        let f2 = state.step(
+            true,
+            Some(spoiler_h),
+            open_t + Duration::from_millis(32),
+            false,
+        );
+        let h2 = f2.explicit_extent_px.expect("frame 2 explicit height");
+        assert!(
+            h2 > h1 && h2 < 32.0,
+            "frame 2 (+32ms) on 590px spoiler must remain smooth (< 32px instead of ~220px jump), got {h2}px"
+        );
+
+        // At +100ms, the expanding bottom border must still be visibly sweeping across the top
+        // ~80..170px viewport under the header, while uncovered rows fade rapidly toward crisp
+        // legibility and continue sliding downward.
+        let mut now = open_t + Duration::from_millis(32);
+        let mut f_100 = f2;
+        for _ in 0..4 {
+            now += Duration::from_millis(17);
+            f_100 = state.step(true, Some(spoiler_h), now, false);
+        }
+        let h_100 = f_100.explicit_extent_px.expect("100ms explicit height");
+        assert!(
+            h_100 > 75.0 && h_100 < 175.0,
+            "at ~100ms on 590px spoiler, bottom border must still be inside visible viewport (75..175px), got {h_100}px"
+        );
+        assert!(
+            f_100.content_opacity > f_100.phase + 0.30,
+            "uncovered rows on tall spoilers must reach readable opacity faster than raw height phase ({} vs phase {})",
+            f_100.content_opacity,
+            f_100.phase
+        );
+        assert!(
+            f_100.slide_offset_px > 10.0 && f_100.slide_offset_px < f1.slide_offset_px,
+            "rows must still be actively gliding downward at ~100ms, got {}px",
+            f_100.slide_offset_px
+        );
+
+        // Even at +200ms, the spoiler is still visibly gliding open (around mid-travel), not done!
+        for _ in 0..6 {
+            now += Duration::from_millis(17);
+            f_100 = state.step(true, Some(spoiler_h), now, false);
+        }
+        let h_200 = f_100.explicit_extent_px.expect("200ms explicit height");
+        assert!(
+            !f_100.settled && h_200 > 240.0 && h_200 < 430.0,
+            "at ~200ms on 590px spoiler, reveal must still be mid-glide (240..430px), got {h_200}px"
+        );
+
+        // Settles cleanly to natural height (`None`), opacity 1.0, slide 0.0 around ~420ms.
+        let mut last = f_100;
+        for _ in 0..20 {
+            now += Duration::from_millis(16);
+            last = state.step(true, Some(spoiler_h), now, false);
+        }
+        assert!(last.settled);
+        assert_eq!(last.explicit_extent_px, None);
+        assert_eq!(last.content_opacity, 1.0);
+        assert_eq!(last.slide_offset_px, 0.0);
+
+        // Giant 4000px spoiler (`vetra://credits` "All Rust crates") also lifts off smoothly
+        // (< 25px on Frame 1 instead of jumping 550+px off-screen in 1 frame!).
+        let mut giant = CollapseMotionState::new(false, t0);
+        let _ = giant.step(true, None, open_t, false);
+        let g1 = giant.step(
+            true,
+            Some(4000.0),
+            open_t + Duration::from_millis(16),
+            false,
+        );
+        let gh1 = g1.explicit_extent_px.expect("giant frame 1 height");
+        assert!(
+            gh1 > 1.0 && gh1 < 25.0,
+            "4000px spoiler frame 1 must start smoothly (< 25px), got {gh1}px"
+        );
+
+        // Inline horizontal mode (`AnimatedHorizontalReveal` for `+` / `↻` buttons) keeps zero
+        // vertical slide and crisp ~190ms response.
+        let mut inline = CollapseMotionState::new_inline(false, t0);
+        let _ = inline.step(true, None, open_t, false);
+        let i1 = inline.step(true, Some(34.0), open_t + Duration::from_millis(16), false);
+        assert_eq!(i1.slide_offset_px, 0.0);
+    }
+
+    #[test]
+    fn auto_height_spring_mounts_at_natural_height_then_holds_and_springs_on_wrap_and_unwrap() {
+        let t0 = Instant::now();
+        let mut state = AutoHeightSpringState::new(t0);
+
+        // 1. Initial mount before `prepaint` has measured (`None`) lays out at natural `auto`
+        //    height (`None`) with zero idle frames.
+        assert_eq!(state.step(None, t0, false), (None, true));
+        assert_eq!(state.target_height_px(), None);
+        assert!(!AutoHeightSpringState::needs_reframe(
+            None,
+            Some(30.0),
+            false
+        ));
+
+        // 2. Once `prepaint` has recorded 30.0px (1-line chip row), the next layout locks onto
+        //    `Some(30.0)` while settled so any subsequent `flex_wrap` line break never flashes
+        //    a 1-frame jump before springing.
+        let t1 = t0 + Duration::from_millis(500);
+        assert_eq!(state.step(Some(30.0), t1, false), (Some(30.0), true));
+        assert_eq!(state.target_height_px(), Some(30.0));
+        assert!(!AutoHeightSpringState::needs_reframe(
+            state.target_height_px(),
+            Some(30.0),
+            false
+        ));
+        assert!(AutoHeightSpringState::needs_reframe(
+            state.target_height_px(),
+            Some(64.0),
+            false
+        ));
+
+        // 3. After a 5s idle pause, wrapping to 2 lines (64.0px) caps wake-up `dt <= 1/60s` and
+        //    interpolates smoothly upward without overshoot.
+        let t_wrap = t1 + Duration::from_secs(5);
+        let (h_first, settled_first) = state.step(Some(64.0), t_wrap, false);
+        let h1 = h_first.expect("wrapping row must drive explicit spring height");
+        assert!(
+            !settled_first && h1 > 30.5 && h1 < 38.0,
+            "first frame after wrap must step smoothly from 30px without snapping to 64px, got ({h1}, {settled_first})"
+        );
+
+        let mut now = t_wrap;
+        let mut h_mid = h1;
+        for _ in 0..3 {
+            now += Duration::from_millis(16);
+            let (h_opt, s) = state.step(Some(64.0), now, false);
+            let h = h_opt.expect("mid-flight spring height");
+            assert!(!s && h > h_mid && h <= 64.05);
+            h_mid = h;
+        }
+        assert!(h_mid > 42.0 && h_mid < 62.0);
+
+        // 4. Mid-flight reversal (unwrapping back to 30.0px while still expanding) preserves
+        //    momentum without snapping and settles cleanly back to 30.0px.
+        now += Duration::from_millis(16);
+        let (h_rev_opt, s_rev) = state.step(Some(30.0), now, false);
+        let h_rev = h_rev_opt.expect("reversal must stay spring-controlled");
+        assert!(
+            !s_rev && (h_rev - h_mid).abs() < 10.0,
+            "mid-flight reversal must preserve continuous position from {h_mid}, got {h_rev}"
+        );
+        let mut last = (h_rev_opt, s_rev);
+        for _ in 0..24 {
+            now += Duration::from_millis(16);
+            last = state.step(Some(30.0), now, false);
+        }
+        assert_eq!(last, (Some(30.0), true));
+
+        // 5. Settle at 2-line height (64.0px), then after idle unwrap back to 30.0px smoothly.
+        for _ in 0..24 {
+            now += Duration::from_millis(16);
+            last = state.step(Some(64.0), now, false);
+        }
+        assert_eq!(last, (Some(64.0), true));
+
+        let t_unwrap = now + Duration::from_secs(3);
+        let (hu0_opt, su0) = state.step(Some(30.0), t_unwrap, false);
+        let hu0 = hu0_opt.expect("unwrapping row must drive explicit spring height");
+        assert!(
+            !su0 && hu0 < 63.5 && hu0 > 56.0,
+            "first frame after unwrap must shrink smoothly from 64px without snapping to 30px, got ({hu0}, {su0})"
+        );
+        now = t_unwrap;
+        for _ in 0..24 {
+            now += Duration::from_millis(16);
+            last = state.step(Some(30.0), now, false);
+        }
+        assert_eq!(last, (Some(30.0), true));
+
+        // 6. `reduce_motion` bypasses explicit height holding and never requests animation frames.
+        assert_eq!(state.step(Some(64.0), now, true), (None, true));
+        assert!(!AutoHeightSpringState::needs_reframe(
+            Some(30.0),
+            Some(64.0),
+            true
+        ));
     }
 }
