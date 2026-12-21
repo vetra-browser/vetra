@@ -2862,46 +2862,36 @@ impl VetraWindow {
     }
 
     fn sync_active_tab_with_engine(&mut self) {
-        if !*self.host_attached.borrow() {
-            return;
-        }
-        if let Some(tab) = self.state.active_tab().cloned() {
-            if tab.is_internal() {
-                let _ = self.engine.set_active_tab(None);
-                let _ = self.engine.focus_host();
-            } else {
-                let _ = self.engine.ensure_tab_loaded(tab.id, &tab.url);
-                let _ = self.engine.set_active_tab(Some(tab.id));
-            }
-        } else {
-            let _ = self.engine.set_active_tab(None);
-        }
+        sync_active_tab_to_engine(
+            &self.state,
+            self.engine.as_ref(),
+            *self.host_attached.borrow(),
+        );
     }
 
     fn activate_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
-        self.select_state.dismiss();
-        let prev_active = self.state.active_tab;
-        let discarded = self.state.activate_tab(id);
-        if prev_active != self.state.active_tab {
-            self.pending_reveal_tab.set(self.state.active_tab);
+        let outcome = TabSwitchCtx {
+            state: &mut self.state,
+            select_state: &mut self.select_state,
+            address_input: &mut self.address_input,
+            address_focused: &mut self.address_focused,
+            address_dragging: &mut self.address_dragging,
+            pending_reveal_tab: &self.pending_reveal_tab,
+            engine: self.engine.as_ref(),
+            host_attached: *self.host_attached.borrow(),
+            script_engine: &mut self.script_engine,
         }
-        if let Some(tab) = self.state.active_tab() {
-            self.address_input.set_text(tab.url.clone());
-            self.address_focused = false;
-            self.address_dragging = false;
+        .activate(id);
+        if outcome.switched {
+            self.reconcile_content_fullscreen_with_active_tab();
+            if !outcome.script_commands.is_empty() {
+                self.apply_script_commands(outcome.script_commands);
+            }
+            self.sync_session_persistence(Instant::now(), false);
         }
-        for dead_id in discarded {
-            let _ = self.engine.discard_tab(dead_id);
+        if outcome.needs_notify {
+            cx.notify();
         }
-        self.reconcile_content_fullscreen_with_active_tab();
-        self.sync_active_tab_with_engine();
-        if let Some(ref mut se) = self.script_engine
-            && let Ok(cmds) = se.emit_event(BrowserEvent::TabActivated(id.0))
-        {
-            self.apply_script_commands(cmds);
-        }
-        self.sync_session_persistence(Instant::now(), false);
-        cx.notify();
     }
 
     fn record_closing_tab(&mut self, id: TabId) {
@@ -2952,11 +2942,10 @@ impl VetraWindow {
     }
 
     fn open_new_tab(&mut self, url: String, cx: &mut Context<Self>) {
-        let id = self.state.open_tab(url, true);
+        let id = self.state.open_tab(url, false);
         if self.settings.animations {
             self.opening_tabs.insert(id, Instant::now());
         }
-        self.pending_reveal_tab.set(Some(id));
         self.activate_tab(id, cx);
     }
 
@@ -2970,6 +2959,7 @@ impl VetraWindow {
         {
             self.pending_reveal_tab.set(Some(existing_id));
             self.activate_tab(existing_id, cx);
+            cx.notify();
         } else {
             self.open_new_tab(page.url().to_string(), cx);
         }
@@ -2979,10 +2969,27 @@ impl VetraWindow {
         self.record_closing_tab(id);
         self.tab_favicons.remove(&id);
         self.fullscreen.forget_tab(id);
-        let _ = self.engine.discard_tab(id);
-        let next = self.state.close_tab(id);
-        if let Some(next_id) = next {
-            self.activate_tab(next_id, cx);
+        let outcome = TabSwitchCtx {
+            state: &mut self.state,
+            select_state: &mut self.select_state,
+            address_input: &mut self.address_input,
+            address_focused: &mut self.address_focused,
+            address_dragging: &mut self.address_dragging,
+            pending_reveal_tab: &self.pending_reveal_tab,
+            engine: self.engine.as_ref(),
+            host_attached: *self.host_attached.borrow(),
+            script_engine: &mut self.script_engine,
+        }
+        .close_and_sync(id);
+        if let Some(outcome) = outcome {
+            self.reconcile_content_fullscreen_with_active_tab();
+            if !outcome.script_commands.is_empty() {
+                self.apply_script_commands(outcome.script_commands);
+            }
+            self.sync_session_persistence(Instant::now(), false);
+            if outcome.needs_notify {
+                cx.notify();
+            }
         } else {
             self.open_new_tab("https://example.com".to_string(), cx);
         }
@@ -3564,11 +3571,12 @@ impl VetraWindow {
                 }
                 BrowserCommand::OpenTab { url } => {
                     self.select_state.dismiss();
-                    let id = self.state.open_tab(normalize_url(&url), true);
+                    let id = self.state.open_tab(normalize_url(&url), false);
                     if self.settings.animations {
                         self.opening_tabs.insert(id, Instant::now());
                     }
                     let discarded = self.state.activate_tab(id);
+                    debug!(tab_id = ?id, "Activated tab");
                     self.pending_reveal_tab.set(self.state.active_tab);
                     for dead_id in discarded {
                         let _ = self.engine.discard_tab(dead_id);
@@ -3591,12 +3599,16 @@ impl VetraWindow {
                             for dead_id in discarded {
                                 let _ = self.engine.discard_tab(dead_id);
                             }
+                            debug!(tab_id = ?next_id, "Activated tab");
                         } else {
-                            let id = self.state.open_tab("https://example.com".to_string(), true);
+                            let id = self
+                                .state
+                                .open_tab("https://example.com".to_string(), false);
                             if self.settings.animations {
                                 self.opening_tabs.insert(id, Instant::now());
                             }
                             let _ = self.state.activate_tab(id);
+                            debug!(tab_id = ?id, "Activated tab");
                         }
                         self.pending_reveal_tab.set(self.state.active_tab);
                         if let Some(tab) = self.state.active_tab() {
@@ -3613,18 +3625,20 @@ impl VetraWindow {
                     }
                 }
                 BrowserCommand::ActivateTab { index } => {
-                    if let Some(target_id) = self.state.tabs.get(index).map(|t| t.id) {
+                    if let Some(target_id) = self.state.tabs.get(index).map(|t| t.id)
+                        && !is_tab_already_active(&self.state, target_id)
+                    {
                         self.select_state.dismiss();
-                        let prev_active = self.state.active_tab;
                         let discarded = self.state.activate_tab(target_id);
-                        if prev_active != self.state.active_tab {
-                            self.pending_reveal_tab.set(self.state.active_tab);
-                        }
+                        debug!(tab_id = ?target_id, "Activated tab");
+                        self.pending_reveal_tab.set(self.state.active_tab);
                         for dead_id in discarded {
                             let _ = self.engine.discard_tab(dead_id);
                         }
                         if let Some(tab) = self.state.active_tab() {
                             self.address_input.set_text(tab.url.clone());
+                            self.address_focused = false;
+                            self.address_dragging = false;
                         }
                         self.sync_active_tab_with_engine();
                     }
@@ -4280,50 +4294,52 @@ impl VetraWindow {
             let on_activate = cx.listener(move |this, _, _, cx| {
                 this.activate_tab(tab_id, cx);
             });
-            let tab_motion = InteractiveMotion::new(("tab", tab_id.0), move |frame| {
-                let mut tab_el = apply_animated_interactive_style(
-                    div().id(("tab", tab_id.0)).flex().flex_row(),
-                    &inactive_style,
-                    Some(&active_style),
-                    frame,
-                )
-                .w(px(rendered_tab_w))
-                .min_w(px(0.0))
-                .max_w(px(rendered_tab_w))
-                .flex_shrink_0()
-                .overflow_hidden()
-                .items_center()
-                .gap(px(tab_gap_px))
-                .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX))
-                .on_mouse_down(gpui::MouseButton::Left, on_activate);
+            let tab_motion = configure_tab_motion(
+                InteractiveMotion::new(("tab", tab_id.0), move |frame| {
+                    let mut tab_el = apply_animated_interactive_style(
+                        div().id(("tab", tab_id.0)).flex().flex_row(),
+                        &inactive_style,
+                        Some(&active_style),
+                        frame,
+                    )
+                    .w(px(rendered_tab_w))
+                    .min_w(px(0.0))
+                    .max_w(px(rendered_tab_w))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .items_center()
+                    .gap(px(tab_gap_px))
+                    .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                    .on_mouse_down(gpui::MouseButton::Left, on_activate);
 
-                if !compact.show_title {
-                    tab_el = tab_el.justify_between();
-                }
+                    if !compact.show_title {
+                        tab_el = tab_el.justify_between();
+                    }
 
-                tab_el = tab_el.child(leading_el);
+                    tab_el = tab_el.child(leading_el);
 
-                if compact.show_discarded_icon {
-                    tab_el = tab_el.child(div().flex_shrink_0().flex().items_center().child(
-                        VectorIcon::new(IconGlyph::Snowflake).size(TAB_DISCARDED_ICON_SIZE_PX),
-                    ));
-                }
+                    if compact.show_discarded_icon {
+                        tab_el = tab_el.child(div().flex_shrink_0().flex().items_center().child(
+                            VectorIcon::new(IconGlyph::Snowflake).size(TAB_DISCARDED_ICON_SIZE_PX),
+                        ));
+                    }
 
-                if compact.show_title {
-                    tab_el = tab_el.child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .child(UiLabel::new(full_title)),
-                    );
-                }
+                    if compact.show_title {
+                        tab_el = tab_el.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .child(UiLabel::new(full_title)),
+                        );
+                    }
 
-                tab_el.child(close_wrapper)
-            })
-            .active(is_active)
-            .hover_spring(hover_spring)
-            .active_spring(active_spring)
+                    tab_el.child(close_wrapper)
+                }),
+                is_active,
+                hover_spring,
+                active_spring,
+            )
             .on_bounds(move |bounds| {
                 let w = f32::from(bounds.size.width);
                 if w > 12.0 {
@@ -5853,6 +5869,122 @@ fn render_static_tab_leading_visual(
     }
 }
 
+fn is_tab_already_active(state: &BrowserState, id: TabId) -> bool {
+    state.active_tab == Some(id)
+        && state
+            .active_tab()
+            .is_some_and(|t| t.id == id && t.lifecycle == TabLifecycle::Active)
+}
+
+fn sync_active_tab_to_engine(state: &BrowserState, engine: &dyn WebEngine, host_attached: bool) {
+    if !host_attached {
+        return;
+    }
+    if let Some(tab) = state.active_tab() {
+        if tab.is_internal() {
+            let _ = engine.set_active_tab(None);
+            let _ = engine.focus_host();
+        } else {
+            let _ = engine.ensure_tab_loaded(tab.id, &tab.url);
+            let _ = engine.set_active_tab(Some(tab.id));
+        }
+    } else {
+        let _ = engine.set_active_tab(None);
+    }
+}
+
+struct TabActivationOutcome {
+    switched: bool,
+    needs_notify: bool,
+    script_commands: Vec<BrowserCommand>,
+}
+
+struct TabSwitchCtx<'a> {
+    state: &'a mut BrowserState,
+    select_state: &'a mut SelectState,
+    address_input: &'a mut TextInputState,
+    address_focused: &'a mut bool,
+    address_dragging: &'a mut bool,
+    pending_reveal_tab: &'a Cell<Option<TabId>>,
+    engine: &'a dyn WebEngine,
+    host_attached: bool,
+    script_engine: &'a mut Option<ScriptEngine>,
+}
+
+impl TabSwitchCtx<'_> {
+    fn activate(&mut self, id: TabId) -> TabActivationOutcome {
+        if is_tab_already_active(self.state, id) {
+            let select_dismissed = self.select_state.dismiss();
+            let focus_cleared = *self.address_focused || *self.address_dragging;
+            *self.address_focused = false;
+            *self.address_dragging = false;
+            return TabActivationOutcome {
+                switched: false,
+                needs_notify: select_dismissed || focus_cleared,
+                script_commands: Vec::new(),
+            };
+        }
+
+        let _ = self.select_state.dismiss();
+        let discarded = self.state.activate_tab(id);
+        self.finish_activated_tab(id, discarded)
+    }
+
+    fn close_and_sync(&mut self, id: TabId) -> Option<TabActivationOutcome> {
+        let prev_active = self.state.active_tab;
+        let _ = self.engine.discard_tab(id);
+        let next_id = self.state.close_tab(id)?;
+        if prev_active != Some(next_id) {
+            let _ = self.select_state.dismiss();
+            Some(self.finish_activated_tab(next_id, Vec::new()))
+        } else {
+            Some(TabActivationOutcome {
+                switched: false,
+                needs_notify: true,
+                script_commands: Vec::new(),
+            })
+        }
+    }
+
+    fn finish_activated_tab(&mut self, id: TabId, discarded: Vec<TabId>) -> TabActivationOutcome {
+        debug!(tab_id = ?id, "Activated tab");
+        self.pending_reveal_tab.set(self.state.active_tab);
+        if let Some(tab) = self.state.active_tab() {
+            self.address_input.set_text(tab.url.clone());
+            *self.address_focused = false;
+            *self.address_dragging = false;
+        }
+        for dead_id in discarded {
+            let _ = self.engine.discard_tab(dead_id);
+        }
+        sync_active_tab_to_engine(self.state, self.engine, self.host_attached);
+        let script_commands = if let Some(se) = self.script_engine {
+            se.emit_event(BrowserEvent::TabActivated(id.0))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        TabActivationOutcome {
+            switched: true,
+            needs_notify: true,
+            script_commands,
+        }
+    }
+}
+
+fn configure_tab_motion(
+    motion: InteractiveMotion,
+    is_active: bool,
+    hover_spring: Option<gpui::SpringConfig>,
+    active_spring: Option<gpui::SpringConfig>,
+) -> InteractiveMotion {
+    motion
+        .active(is_active)
+        .pressable(false)
+        .hover_spring(hover_spring)
+        .active_spring(active_spring)
+}
+
 fn tab_icon_slot(glyph: IconGlyph) -> gpui::Div {
     div()
         .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
@@ -7237,6 +7369,555 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clicking_active_tab_keeps_color_steady_without_press_flash() {
+        use super::configure_tab_motion;
+        use crate::motion::{InteractiveMotion, InteractiveMotionState, MotionFrame};
+        use crate::style_bridge::{
+            apply_animated_interactive_style, resolve_css_motion_springs, resolve_interactive_style,
+        };
+        use gpui::{Styled, div};
+        use std::time::{Duration, Instant};
+        use vetra_core::style::parse_stylesheet;
+
+        let sheet = parse_stylesheet(include_str!("../../../assets/default_theme.css"))
+            .expect("parse default_theme.css");
+        let inactive_style = resolve_interactive_style(&sheet, None, &["tab"]);
+        let active_style = resolve_interactive_style(&sheet, None, &["tab", "active"]);
+        let (hover_spring, active_spring) = resolve_css_motion_springs(&inactive_style.base);
+
+        let mut rest_active_el = apply_animated_interactive_style(
+            div(),
+            &inactive_style,
+            Some(&active_style),
+            MotionFrame {
+                hover: 1.0,
+                press: 0.0,
+                active: 1.0,
+            },
+        );
+        let rest_bg = rest_active_el.style().background.clone();
+        let rest_fg = rest_active_el.style().text.color;
+        let rest_border = rest_active_el.style().border_color;
+
+        let t0 = Instant::now();
+        let tab_motion = configure_tab_motion(
+            InteractiveMotion::new(("tab", 1_u64), |_| div()),
+            true,
+            hover_spring,
+            active_spring,
+        );
+        let mut state = InteractiveMotionState::new(true, t0);
+
+        // Hover onto the already-active tab and settle hover=1.0 across normal 16ms frames.
+        assert!(InteractiveMotion::handle_pointer_down(
+            false,
+            state.flags(),
+            true
+        ));
+        let mut now = t0;
+        let mut settled_hover_frame = MotionFrame::default();
+        for _ in 0..16 {
+            now += Duration::from_millis(16);
+            let (f, _) = tab_motion.step_state(&mut state, now, false);
+            settled_hover_frame = f;
+        }
+        assert!((settled_hover_frame.hover - 1.0).abs() < 1e-3);
+        assert_eq!(settled_hover_frame.press, 0.0);
+        assert!((settled_hover_frame.active - 1.0).abs() < 1e-3);
+
+        // Left-clicking an already-active hovered tab must not trigger press state, extra animation
+        // frames, or any background/text/border color shift across mouse-down, hold, and mouse-up.
+        let changed_on_down =
+            InteractiveMotion::handle_pointer_down(tab_motion.is_pressable(), state.flags(), true);
+        assert!(
+            !changed_on_down,
+            "clicking an already-hovered active tab should not trigger press repaint"
+        );
+
+        for step_ms in [16_u64, 32, 64] {
+            now += Duration::from_millis(step_ms);
+            let (frame, all_settled) = tab_motion.step_state(&mut state, now, false);
+            assert_eq!(frame.press, 0.0, "active tab must never accumulate press");
+            assert!(
+                all_settled,
+                "active tab click must stay settled without animation frames"
+            );
+            let mut el = apply_animated_interactive_style(
+                div(),
+                &inactive_style,
+                Some(&active_style),
+                frame,
+            );
+            assert_eq!(el.style().background, rest_bg);
+            assert_eq!(el.style().text.color, rest_fg);
+            assert_eq!(el.style().border_color, rest_border);
+        }
+
+        let changed_on_up = InteractiveMotion::handle_pointer_up(state.flags(), true);
+        assert!(!changed_on_up);
+
+        // Moving cursor onto or off an active tab without custom `.active:hover` keeps its surface
+        // bitwise-identical across intermediate hover spring frames too.
+        for hover_t in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+            let mut mid_hover_el = apply_animated_interactive_style(
+                div(),
+                &inactive_style,
+                Some(&active_style),
+                MotionFrame {
+                    hover: hover_t,
+                    press: 0.0,
+                    active: 1.0,
+                },
+            );
+            assert_eq!(mid_hover_el.style().background, rest_bg);
+            assert_eq!(mid_hover_el.style().text.color, rest_fg);
+            assert_eq!(mid_hover_el.style().border_color, rest_border);
+        }
+
+        // Clicking an inactive hovered tab activates it smoothly without press-tint overshoot.
+        let mut inact_state = InteractiveMotionState::new(false, t0);
+        let inact_tab = configure_tab_motion(
+            InteractiveMotion::new(("tab", 2_u64), |_| div()),
+            false,
+            hover_spring,
+            active_spring,
+        );
+        assert!(InteractiveMotion::handle_pointer_down(
+            inact_tab.is_pressable(),
+            inact_state.flags(),
+            true
+        ));
+        let mut t_inact = t0;
+        for _ in 0..16 {
+            t_inact += Duration::from_millis(16);
+            let _ = inact_tab.step_state(&mut inact_state, t_inact, false);
+        }
+        // `on_mouse_down` switches `is_active` to true; `press` stays 0.0 throughout activation.
+        let activating_tab = configure_tab_motion(
+            InteractiveMotion::new(("tab", 2_u64), |_| div()),
+            true,
+            hover_spring,
+            active_spring,
+        );
+        let (mid_act_frame, mid_act_settled) =
+            activating_tab.step_state(&mut inact_state, t_inact + Duration::from_millis(32), false);
+        assert_eq!(mid_act_frame.press, 0.0);
+        assert!(mid_act_frame.active > 0.05 && mid_act_frame.active < 0.99);
+        assert!(!mid_act_settled);
+
+        // Regular chrome action buttons still animate tactile press feedback on click.
+        let action_btn = InteractiveMotion::new("nav-reload", |_| div());
+        let mut btn_state = InteractiveMotionState::new(false, t0);
+        assert!(InteractiveMotion::handle_pointer_down(
+            action_btn.is_pressable(),
+            btn_state.flags(),
+            true
+        ));
+        let (btn_frame, btn_settled) =
+            action_btn.step_state(&mut btn_state, t0 + Duration::from_millis(40), false);
+        assert!(btn_frame.press > 0.1, "action button must still press");
+        assert!(!btn_settled);
+    }
+
+    #[test]
+    fn repeated_click_on_active_tab_and_background_tab_close_skip_redundant_activation() {
+        use super::TabSwitchCtx;
+        use crate::widgets::SelectState;
+        use raw_window_handle::RawWindowHandle;
+        use std::cell::Cell;
+        use vetra_core::{
+            BrowserCommand, BrowserState, ScriptEngine, ScriptLogLevel, TabId, TextInputState,
+        };
+        use vetra_engine::{EngineBuildInfo, EngineError, EngineEvent, ViewportRect, WebEngine};
+
+        #[derive(Default)]
+        struct CountingEngine {
+            ensure_calls: Cell<usize>,
+            set_active_calls: Cell<usize>,
+            discard_calls: Cell<usize>,
+        }
+
+        impl WebEngine for CountingEngine {
+            fn backend_name(&self) -> &'static str {
+                "counting-test"
+            }
+            fn build_info(&self) -> EngineBuildInfo {
+                EngineBuildInfo {
+                    display_name: "Test".to_string(),
+                    source_label: None,
+                    source_url: None,
+                }
+            }
+            fn attach_host(
+                &self,
+                _handle: RawWindowHandle,
+                _viewport: ViewportRect,
+            ) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn ensure_tab_loaded(&self, _tab_id: TabId, _url: &str) -> Result<(), EngineError> {
+                self.ensure_calls.set(self.ensure_calls.get() + 1);
+                Ok(())
+            }
+            fn set_active_tab(&self, _tab_id: Option<TabId>) -> Result<(), EngineError> {
+                self.set_active_calls.set(self.set_active_calls.get() + 1);
+                Ok(())
+            }
+            fn set_viewport(&self, _rect: ViewportRect) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn navigate(&self, _tab_id: TabId, _url: &str) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn go_back(&self, _tab_id: TabId) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn go_forward(&self, _tab_id: TabId) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn reload(&self, _tab_id: TabId) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn discard_tab(&self, _tab_id: TabId) -> Result<(), EngineError> {
+                self.discard_calls.set(self.discard_calls.get() + 1);
+                Ok(())
+            }
+            fn tick(&self) {}
+            fn drain_events(&self) -> Vec<EngineEvent> {
+                Vec::new()
+            }
+            fn shutdown(&self) {}
+        }
+
+        let mut state = BrowserState::default();
+        let t1 = state.open_tab("https://one.example", true);
+        let t2 = state.open_tab("https://two.example", false);
+        let t3 = state.open_tab("https://three.example", false);
+        let mut select_state = SelectState::default();
+        let mut address_input = TextInputState::new("https://one.example");
+        let mut address_focused = false;
+        let mut address_dragging = false;
+        let pending_reveal_tab = Cell::new(None);
+        let engine = CountingEngine::default();
+        let mut se = ScriptEngine::new().expect("script engine");
+        se.load_script(
+            r#"vetra.on("tab_activated", (tabId) => { vetra.log(`Activated tab #${tabId}`); });"#,
+        )
+        .expect("load custom tab_activated listener");
+        let mut script_engine = Some(se);
+
+        // 1. Real switch from Tab 1 to Tab 2 activates Tab 2, updates URL, syncs engine, and emits script event once.
+        let out_switch = TabSwitchCtx {
+            state: &mut state,
+            select_state: &mut select_state,
+            address_input: &mut address_input,
+            address_focused: &mut address_focused,
+            address_dragging: &mut address_dragging,
+            pending_reveal_tab: &pending_reveal_tab,
+            engine: &engine,
+            host_attached: true,
+            script_engine: &mut script_engine,
+        }
+        .activate(t2);
+        assert!(out_switch.switched);
+        assert!(out_switch.needs_notify);
+        assert_eq!(address_input.text(), "https://two.example");
+        assert_eq!(pending_reveal_tab.get(), Some(t2));
+        assert_eq!(engine.ensure_calls.get(), 1);
+        assert_eq!(engine.set_active_calls.get(), 1);
+        assert_eq!(
+            out_switch.script_commands,
+            vec![BrowserCommand::Log {
+                level: ScriptLogLevel::Info,
+                message: format!("Activated tab #{}", t2.0)
+            }]
+        );
+
+        // 2. User types an unsubmitted draft in the address bar and clicks the already-active Tab 2:
+        //    unfocuses address bar without wiping the draft, without engine IPC, and without script_log spam.
+        pending_reveal_tab.set(None);
+        address_input.set_text("https://draft.example".to_string());
+        address_focused = true;
+        let out_repeat_with_focus = TabSwitchCtx {
+            state: &mut state,
+            select_state: &mut select_state,
+            address_input: &mut address_input,
+            address_focused: &mut address_focused,
+            address_dragging: &mut address_dragging,
+            pending_reveal_tab: &pending_reveal_tab,
+            engine: &engine,
+            host_attached: true,
+            script_engine: &mut script_engine,
+        }
+        .activate(t2);
+        assert!(
+            !out_repeat_with_focus.switched,
+            "clicking already-active tab must not re-run tab switch"
+        );
+        assert!(
+            out_repeat_with_focus.needs_notify,
+            "unfocusing address bar still repaints chrome once"
+        );
+        assert!(!address_focused);
+        assert_eq!(
+            address_input.text(),
+            "https://draft.example",
+            "clicking active tab must not wipe unsubmitted address-bar draft"
+        );
+        assert_eq!(pending_reveal_tab.get(), None);
+        assert_eq!(engine.ensure_calls.get(), 1);
+        assert_eq!(engine.set_active_calls.get(), 1);
+        assert!(out_repeat_with_focus.script_commands.is_empty());
+
+        // 3. Repeated click on already-active Tab 2 with no open dropdown and no address focus is a pure 0-work no-op.
+        let out_idle_repeat = TabSwitchCtx {
+            state: &mut state,
+            select_state: &mut select_state,
+            address_input: &mut address_input,
+            address_focused: &mut address_focused,
+            address_dragging: &mut address_dragging,
+            pending_reveal_tab: &pending_reveal_tab,
+            engine: &engine,
+            host_attached: true,
+            script_engine: &mut script_engine,
+        }
+        .activate(t2);
+        assert!(!out_idle_repeat.switched);
+        assert!(
+            !out_idle_repeat.needs_notify,
+            "repeated click with nothing focused must not schedule a window redraw"
+        );
+        assert_eq!(engine.ensure_calls.get(), 1);
+        assert_eq!(engine.set_active_calls.get(), 1);
+        assert!(out_idle_repeat.script_commands.is_empty());
+
+        // 4. Closing inactive background Tab 1 while Tab 2 is active does not re-activate Tab 2,
+        //    does not wipe address-bar draft, and does not emit `Activated tab #2`.
+        let out_bg_close = TabSwitchCtx {
+            state: &mut state,
+            select_state: &mut select_state,
+            address_input: &mut address_input,
+            address_focused: &mut address_focused,
+            address_dragging: &mut address_dragging,
+            pending_reveal_tab: &pending_reveal_tab,
+            engine: &engine,
+            host_attached: true,
+            script_engine: &mut script_engine,
+        }
+        .close_and_sync(t1)
+        .expect("tabs remain");
+        assert!(!out_bg_close.switched);
+        assert!(out_bg_close.needs_notify);
+        assert_eq!(engine.discard_calls.get(), 1);
+        assert_eq!(engine.ensure_calls.get(), 1);
+        assert_eq!(engine.set_active_calls.get(), 1);
+        assert_eq!(address_input.text(), "https://draft.example");
+        assert!(out_bg_close.script_commands.is_empty());
+
+        // 5. Closing active Tab 2 switches cleanly to Tab 3, reveals Tab 3, updates URL, and emits event once.
+        let out_active_close = TabSwitchCtx {
+            state: &mut state,
+            select_state: &mut select_state,
+            address_input: &mut address_input,
+            address_focused: &mut address_focused,
+            address_dragging: &mut address_dragging,
+            pending_reveal_tab: &pending_reveal_tab,
+            engine: &engine,
+            host_attached: true,
+            script_engine: &mut script_engine,
+        }
+        .close_and_sync(t2)
+        .expect("tab 3 remains");
+        assert!(out_active_close.switched);
+        assert!(out_active_close.needs_notify);
+        assert_eq!(state.active_tab, Some(t3));
+        assert_eq!(pending_reveal_tab.get(), Some(t3));
+        assert_eq!(address_input.text(), "https://three.example");
+        assert_eq!(engine.discard_calls.get(), 2);
+        assert_eq!(engine.ensure_calls.get(), 2);
+        assert_eq!(engine.set_active_calls.get(), 2);
+        assert_eq!(
+            out_active_close.script_commands,
+            vec![BrowserCommand::Log {
+                level: ScriptLogLevel::Info,
+                message: format!("Activated tab #{}", t3.0)
+            }]
+        );
+    }
+
+    #[test]
+    fn default_init_js_is_silent_and_tab_switch_logs_at_debug_not_info() {
+        use super::*;
+        use raw_window_handle::RawWindowHandle;
+
+        #[derive(Default)]
+        struct NoopEngine;
+        impl WebEngine for NoopEngine {
+            fn backend_name(&self) -> &'static str {
+                "noop"
+            }
+            fn attach_host(
+                &self,
+                _parent: RawWindowHandle,
+                _rect: ViewportRect,
+            ) -> Result<(), vetra_engine::EngineError> {
+                Ok(())
+            }
+            fn set_viewport(&self, _rect: ViewportRect) -> Result<(), vetra_engine::EngineError> {
+                Ok(())
+            }
+            fn ensure_tab_loaded(
+                &self,
+                _tab: TabId,
+                _initial_url: &str,
+            ) -> Result<(), vetra_engine::EngineError> {
+                Ok(())
+            }
+            fn navigate(&self, _tab: TabId, _url: &str) -> Result<(), vetra_engine::EngineError> {
+                Ok(())
+            }
+            fn reload(&self, _tab: TabId) -> Result<(), vetra_engine::EngineError> {
+                Ok(())
+            }
+            fn go_back(&self, _tab: TabId) -> Result<(), vetra_engine::EngineError> {
+                Ok(())
+            }
+            fn go_forward(&self, _tab: TabId) -> Result<(), vetra_engine::EngineError> {
+                Ok(())
+            }
+            fn set_active_tab(&self, _tab: Option<TabId>) -> Result<(), vetra_engine::EngineError> {
+                Ok(())
+            }
+            fn discard_tab(&self, _tab: TabId) -> Result<(), vetra_engine::EngineError> {
+                Ok(())
+            }
+            fn tick(&self) {}
+            fn drain_events(&self) -> Vec<EngineEvent> {
+                Vec::new()
+            }
+            fn shutdown(&self) {}
+        }
+
+        struct MessageVisitor(String);
+        impl tracing::field::Visit for MessageVisitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+
+        struct CaptureSubscriber {
+            events: Arc<Mutex<Vec<(tracing::Level, String)>>>,
+        }
+        impl tracing::Subscriber for CaptureSubscriber {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.target().starts_with("vetra")
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                if !self.enabled(event.metadata()) {
+                    return;
+                }
+                let mut visitor = MessageVisitor(String::new());
+                event.record(&mut visitor);
+                self.events
+                    .lock()
+                    .expect("events lock")
+                    .push((*event.metadata().level(), visitor.0));
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let mut se = ScriptEngine::new().expect("script engine");
+        let startup_cmds = se
+            .load_script(include_str!("../../../assets/default_init.js"))
+            .expect("load default_init.js");
+        assert!(
+            startup_cmds.is_empty(),
+            "default_init.js must not emit startup commands, got {startup_cmds:?}"
+        );
+        let tab_cmds = se
+            .emit_event(BrowserEvent::TabActivated(1))
+            .expect("emit tab_activated");
+        assert!(
+            tab_cmds.is_empty(),
+            "default_init.js must not spam script_log on tab_activated, got {tab_cmds:?}"
+        );
+
+        let mut state = BrowserState::default();
+        let _t1 = state.open_tab("https://one.example", true);
+        let t2 = state.open_tab("https://two.example", false);
+        let mut select_state = SelectState::default();
+        let mut address_input = TextInputState::new("https://one.example");
+        let mut address_focused = false;
+        let mut address_dragging = false;
+        let pending_reveal_tab = Cell::new(None);
+        let engine = NoopEngine;
+        let mut script_engine = Some(se);
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CaptureSubscriber {
+            events: events.clone(),
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            let out = TabSwitchCtx {
+                state: &mut state,
+                select_state: &mut select_state,
+                address_input: &mut address_input,
+                address_focused: &mut address_focused,
+                address_dragging: &mut address_dragging,
+                pending_reveal_tab: &pending_reveal_tab,
+                engine: &engine,
+                host_attached: true,
+                script_engine: &mut script_engine,
+            }
+            .activate(t2);
+            assert!(out.switched);
+            assert!(out.script_commands.is_empty());
+
+            let captured = events.lock().expect("events lock").clone();
+            assert!(
+                !captured.iter().any(|(lvl, _)| *lvl <= tracing::Level::INFO),
+                "switching tabs must not emit INFO/WARN/ERROR logs, got {captured:?}"
+            );
+            assert!(
+                captured.iter().any(
+                    |(lvl, msg)| *lvl == tracing::Level::DEBUG && msg.contains("Activated tab")
+                ),
+                "switching tabs must emit a DEBUG 'Activated tab' log, got {captured:?}"
+            );
+
+            events.lock().expect("events lock").clear();
+            let repeat = TabSwitchCtx {
+                state: &mut state,
+                select_state: &mut select_state,
+                address_input: &mut address_input,
+                address_focused: &mut address_focused,
+                address_dragging: &mut address_dragging,
+                pending_reveal_tab: &pending_reveal_tab,
+                engine: &engine,
+                host_attached: true,
+                script_engine: &mut script_engine,
+            }
+            .activate(t2);
+            assert!(!repeat.switched);
+            assert!(
+                events.lock().expect("events lock").is_empty(),
+                "clicking already-active tab must not emit any log events"
+            );
+        });
     }
 
     #[test]

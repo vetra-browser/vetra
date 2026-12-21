@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use vetra_core::TabId;
 use vetra_core::style::{Background, Color, LinearGradient, StyleDeclaration};
 
-use crate::style_bridge::to_hsla;
+use crate::style_bridge::{to_gpui_bg, to_hsla};
 
 /// Settling tolerance for normalized `0.0..=1.0` UI spring channels.
 pub const SPRING_SETTLE_EPSILON: f32 = 0.005;
@@ -239,7 +239,7 @@ pub fn spring_from_css_declaration(
 /// transitioning from/to fully transparent colors (eliminating dark halos on ghost controls).
 pub fn lerp_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
     let t = t.clamp(0.0, 1.0);
-    if t <= 0.0 {
+    if from == to || t <= 0.0 {
         return from;
     }
     if t >= 1.0 {
@@ -339,6 +339,9 @@ pub fn lerp_gpui_background(
     to: Option<&Background>,
     t: f32,
 ) -> Option<GpuiBackground> {
+    if from == to {
+        return from.map(to_gpui_bg);
+    }
     let t = t.clamp(0.0, 1.0);
     match (from, to) {
         (None, None) => None,
@@ -1034,7 +1037,7 @@ pub struct MotionFrame {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct PointerFlags {
+pub(crate) struct PointerFlags {
     hovered: bool,
     pressed: bool,
 }
@@ -1055,12 +1058,32 @@ fn reconcile_stationary_hover(
     }
 }
 
-struct InteractiveMotionState {
+pub(crate) struct InteractiveMotionState {
     flags: Rc<Cell<PointerFlags>>,
     hover_spring: SpringState,
     press_spring: SpringState,
     active_spring: SpringState,
     updated_at: Instant,
+}
+
+impl InteractiveMotionState {
+    pub(crate) fn new(is_active: bool, now: Instant) -> Self {
+        Self {
+            flags: Rc::new(Cell::new(PointerFlags::default())),
+            hover_spring: SpringState::default(),
+            press_spring: SpringState::default(),
+            active_spring: SpringState {
+                position: if is_active { 1.0 } else { 0.0 },
+                velocity: 0.0,
+            },
+            updated_at: now,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flags(&self) -> &Cell<PointerFlags> {
+        &self.flags
+    }
 }
 
 fn step_channel(
@@ -1097,6 +1120,7 @@ pub struct InteractiveMotion {
     motion_id: ElementId,
     is_active: bool,
     disabled: bool,
+    pressable: bool,
     hover_spring: Option<SpringConfig>,
     press_spring: Option<SpringConfig>,
     active_spring: Option<SpringConfig>,
@@ -1115,6 +1139,7 @@ impl InteractiveMotion {
             motion_id,
             is_active: false,
             disabled: false,
+            pressable: true,
             hover_spring: Some(effects_fast_spring()),
             press_spring: Some(spatial_fast_spring()),
             active_spring: Some(effects_standard_spring()),
@@ -1130,6 +1155,11 @@ impl InteractiveMotion {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    pub fn pressable(mut self, pressable: bool) -> Self {
+        self.pressable = pressable;
         self
     }
 
@@ -1151,6 +1181,102 @@ impl InteractiveMotion {
     pub fn on_bounds(mut self, probe: impl Fn(Bounds<Pixels>) + 'static) -> Self {
         self.on_bounds = Some(Box::new(probe));
         self
+    }
+
+    pub(crate) fn handle_pointer_down(
+        pressable: bool,
+        flags: &Cell<PointerFlags>,
+        hovered: bool,
+    ) -> bool {
+        if !hovered {
+            return false;
+        }
+        let mut cur = flags.get();
+        let next_pressed = cur.pressed || pressable;
+        if !cur.hovered || cur.pressed != next_pressed {
+            cur.hovered = true;
+            cur.pressed = next_pressed;
+            flags.set(cur);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn handle_pointer_up(flags: &Cell<PointerFlags>, hovered: bool) -> bool {
+        let mut cur = flags.get();
+        if cur.pressed || cur.hovered != hovered {
+            cur.pressed = false;
+            cur.hovered = hovered;
+            flags.set(cur);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn step_state(
+        &self,
+        state: &mut InteractiveMotionState,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> (MotionFrame, bool) {
+        let active_target = if self.is_active { 1.0 } else { 0.0 };
+        if self.disabled {
+            state.flags.set(PointerFlags::default());
+        } else if !self.pressable {
+            let mut cur = state.flags.get();
+            if cur.pressed {
+                cur.pressed = false;
+                state.flags.set(cur);
+            }
+        }
+        let flags = state.flags.get();
+        let hover_target = if flags.hovered { 1.0 } else { 0.0 };
+        let press_target = if self.pressable && flags.pressed {
+            1.0
+        } else {
+            0.0
+        };
+        let dt = now
+            .saturating_duration_since(state.updated_at)
+            .as_secs_f32()
+            .min(0.1);
+        state.updated_at = now;
+
+        let hover_settled = step_channel(
+            &mut state.hover_spring,
+            hover_target,
+            self.hover_spring,
+            dt,
+            reduce_motion,
+        );
+        let press_settled = step_channel(
+            &mut state.press_spring,
+            press_target,
+            self.press_spring,
+            dt,
+            reduce_motion,
+        );
+        let active_settled = step_channel(
+            &mut state.active_spring,
+            active_target,
+            self.active_spring,
+            dt,
+            reduce_motion,
+        );
+
+        let frame = MotionFrame {
+            hover: state.hover_spring.position.clamp(0.0, 1.0),
+            press: state.press_spring.position.clamp(0.0, 1.15),
+            active: state.active_spring.position.clamp(0.0, 1.0),
+        };
+        (frame, hover_settled && press_settled && active_settled)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pressable(&self) -> bool {
+        self.pressable
     }
 }
 
@@ -1179,62 +1305,15 @@ impl Element for InteractiveMotion {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let reduce_motion = cx.reduce_motion();
-        let active_target = if self.is_active { 1.0 } else { 0.0 };
+        let is_active = self.is_active;
 
         window.with_element_state(
             global_id.expect("InteractiveMotion has ElementId"),
             |state, window| {
                 let now = Instant::now();
-                let mut state = state.unwrap_or_else(|| InteractiveMotionState {
-                    flags: Rc::new(Cell::new(PointerFlags::default())),
-                    hover_spring: SpringState::default(),
-                    press_spring: SpringState::default(),
-                    active_spring: SpringState {
-                        position: active_target,
-                        velocity: 0.0,
-                    },
-                    updated_at: now,
-                });
-
-                if self.disabled {
-                    state.flags.set(PointerFlags::default());
-                }
-                let flags = state.flags.get();
-                let hover_target = if flags.hovered { 1.0 } else { 0.0 };
-                let press_target = if flags.pressed { 1.0 } else { 0.0 };
-                let dt = now
-                    .saturating_duration_since(state.updated_at)
-                    .as_secs_f32()
-                    .min(0.1);
-                state.updated_at = now;
-
-                let hover_settled = step_channel(
-                    &mut state.hover_spring,
-                    hover_target,
-                    self.hover_spring,
-                    dt,
-                    reduce_motion,
-                );
-                let press_settled = step_channel(
-                    &mut state.press_spring,
-                    press_target,
-                    self.press_spring,
-                    dt,
-                    reduce_motion,
-                );
-                let active_settled = step_channel(
-                    &mut state.active_spring,
-                    active_target,
-                    self.active_spring,
-                    dt,
-                    reduce_motion,
-                );
-
-                let frame = MotionFrame {
-                    hover: state.hover_spring.position.clamp(0.0, 1.0),
-                    press: state.press_spring.position.clamp(0.0, 1.15),
-                    active: state.active_spring.position.clamp(0.0, 1.0),
-                };
+                let mut state =
+                    state.unwrap_or_else(|| InteractiveMotionState::new(is_active, now));
+                let (frame, all_settled) = self.step_state(&mut state, now, reduce_motion);
 
                 let builder = self
                     .builder
@@ -1243,7 +1322,7 @@ impl Element for InteractiveMotion {
                 let mut inner = builder(frame);
                 let layout_id = inner.request_layout(window, cx);
 
-                if !(hover_settled && press_settled && active_settled) {
+                if !all_settled {
                     window.request_animation_frame();
                 }
 
@@ -1325,16 +1404,13 @@ impl Element for InteractiveMotion {
                 }
             });
 
+            let pressable = self.pressable;
             let hb_down = hitbox.clone();
             let flags_down = flags.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
                     let hovered = hb_down.is_hovered(window);
-                    let mut cur = flags_down.get();
-                    if hovered && (!cur.pressed || !cur.hovered) {
-                        cur.hovered = true;
-                        cur.pressed = true;
-                        flags_down.set(cur);
+                    if Self::handle_pointer_down(pressable, &flags_down, hovered) {
                         cx.notify(current_view);
                     }
                 }
@@ -1345,11 +1421,7 @@ impl Element for InteractiveMotion {
             window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
                     let hovered = hb_up.is_hovered(window);
-                    let mut cur = flags_up.get();
-                    if cur.pressed || cur.hovered != hovered {
-                        cur.pressed = false;
-                        cur.hovered = hovered;
-                        flags_up.set(cur);
+                    if Self::handle_pointer_up(&flags_up, hovered) {
                         cx.notify(current_view);
                     }
                 }
