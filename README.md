@@ -50,6 +50,10 @@ cargo run
 $env:VETRA_ENGINE = "stub"
 cargo run
 
+# Enable debug logging in stdout and vetra.log (trace | debug | info | warn | error | off)
+$env:VETRA_LOG = "debug"
+cargo run
+
 # Fast workspace unit tests
 cargo test --workspace --lib
 
@@ -61,7 +65,18 @@ Verified CEF `.tar.bz2` archives are cached in `%LOCALAPPDATA%\Vetra\cef-cache` 
 
 ## Live Customization
 
-On first launch, Vetra seeds a portable `profile/` directory with:
+On first launch, Vetra seeds a per-user profile directory (`%LOCALAPPDATA%\Vetra\profile` on Windows, `~/Library/Application Support/Vetra/profile` on macOS, `$XDG_DATA_HOME/vetra/profile` or `~/.local/share/vetra/profile` on Linux; overridable via `VETRA_PROFILE_DIR` and accessible directly from `vetra://about`) with live hot-reloaded configuration files:
 
-- `profile/theme.css` — edit colors, gradients, spacing, border radii, panel order, or visibility and save to hot-reload the native GPU UI immediately.
-- `profile/init.js` — bind custom shortcuts (`vetra.bind("Ctrl+Shift+S", () => ...)`), toggle panels, or automate tab management on the fly.
+- `theme.css` — overrides-only CSS layered on top of Vetra's default theme. Edit colors, gradients, spacing, border radii, transitions, panel order, or visibility and save to hot-reload the native GPU UI immediately.
+- `init.js` — QuickJS (`ES2020+`) script hot-reloaded on save for custom shortcuts, panel automation, and tab hooks (empty of active code by default; user edits are preserved across updates):
+  - `vetra.bind(shortcut, handler)` — layout-independent hotkeys (e.g. `"Ctrl+B"`, `"Ctrl+Shift+S"` across Latin and Cyrillic keyboard layouts).
+  - `vetra.on(event, handler)` — browser lifecycle hooks (`"tab_activated"`, `"pointer_top_edge"`).
+  - `vetra.ui.setPanelVisible(panel, visible)` — show or hide `"tab-bar"` and `"url-bar"`.
+  - `vetra.tabs` — `open(url)`, `closeActive()`, `navigate(url)`, `activate(index)`, `discardInactive()`.
+  - `vetra.log` — `vetra.log.trace(...)`, `vetra.log.debug(...)`, `vetra.log.info(...)`, `vetra.log.warn(...)`, `vetra.log.error(...)`, plus `vetra.log(...)` as shorthand for `info` (multiple arguments are joined with spaces).
+
+### Logging (`vetra.log` & `VETRA_LOG`)
+
+Vetra writes logs to `vetra.log` inside the active profile directory (reset on each launch) and standard output. By default, Vetra logs at `info` while keeping third-party dependencies capped at `warn`.
+
+Set `VETRA_LOG` to `trace`, `debug`, `info`, `warn`, `error`, or `off` (case-insensitive) to adjust verbosity without raw filter syntax. When `VETRA_LOG` is unset, standard `RUST_LOG` directives remain supported as a low-level fallback.
