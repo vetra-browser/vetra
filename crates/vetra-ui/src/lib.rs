@@ -2407,6 +2407,12 @@ struct VetraWindow {
     window_scale_bits: Arc<AtomicU32>,
     settings: AppSettings,
     settings_section: SettingsSection,
+    settings_search_input: TextInputState,
+    settings_search_focused: bool,
+    settings_search_dragging: bool,
+    settings_search_caret_active_at: Instant,
+    settings_search_line: Rc<RefCell<Option<ShapedLine>>>,
+    settings_search_text_origin_x: Rc<RefCell<f32>>,
     shortcut_edit: ShortcutEditState,
     numbered_shortcuts_expanded: bool,
     prefers_overlay_scrollbars: bool,
@@ -2722,6 +2728,12 @@ impl VetraWindow {
             window_scale_bits,
             settings,
             settings_section: SettingsSection::default(),
+            settings_search_input: TextInputState::new(""),
+            settings_search_focused: false,
+            settings_search_dragging: false,
+            settings_search_caret_active_at: initial_now,
+            settings_search_line: Rc::new(RefCell::new(None)),
+            settings_search_text_origin_x: Rc::new(RefCell::new(0.0)),
             shortcut_edit: ShortcutEditState::Idle,
             numbered_shortcuts_expanded: false,
             prefers_overlay_scrollbars: system_prefers_overlay_scrollbars(),
@@ -5120,6 +5132,21 @@ impl VetraWindow {
         }
     }
 
+    fn settings_search_index_for_x(&self, window_x: f32) -> usize {
+        let origin_x = *self.settings_search_text_origin_x.borrow();
+        let rel_x = (window_x - origin_x).max(0.0);
+        if let Some(ref line) = *self.settings_search_line.borrow() {
+            line.closest_index_for_x(px(rel_x))
+        } else {
+            self.settings_search_input.text().len()
+        }
+    }
+
+    fn reset_settings_scroll(&self) {
+        self.settings_smooth_scroll.borrow_mut().sync_direct(0.0);
+        self.settings_scroll.set_offset(point(px(0.0), px(0.0)));
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -5272,6 +5299,162 @@ impl VetraWindow {
             }
         }
 
+        if self.settings_search_focused {
+            self.settings_search_caret_active_at = Instant::now();
+            if ctrl && !alt {
+                match key_canonical.as_str() {
+                    "a" => {
+                        self.settings_search_input.select_all();
+                        cx.notify();
+                        return;
+                    }
+                    "c" => {
+                        if self.settings_search_input.has_selection() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                self.settings_search_input.selected_text().to_string(),
+                            ));
+                        }
+                        return;
+                    }
+                    "x" => {
+                        if let Some(cut) = self.settings_search_input.cut_selected() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                            self.select_state.dismiss();
+                            self.shortcut_edit = ShortcutEditState::Idle;
+                            self.reset_settings_scroll();
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "v" => {
+                        if let Some(item) = cx.read_from_clipboard()
+                            && let Some(text) = item.text()
+                        {
+                            self.settings_search_input.insert_str(&text);
+                            self.select_state.dismiss();
+                            self.shortcut_edit = ShortcutEditState::Idle;
+                            self.reset_settings_scroll();
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "left" => {
+                        self.settings_search_input.move_left(shift, true);
+                        cx.notify();
+                        return;
+                    }
+                    "right" => {
+                        self.settings_search_input.move_right(shift, true);
+                        cx.notify();
+                        return;
+                    }
+                    "backspace" => {
+                        self.settings_search_input.backspace(true);
+                        self.select_state.dismiss();
+                        self.shortcut_edit = ShortcutEditState::Idle;
+                        self.reset_settings_scroll();
+                        cx.notify();
+                        return;
+                    }
+                    "delete" => {
+                        self.settings_search_input.delete(true);
+                        self.select_state.dismiss();
+                        self.shortcut_edit = ShortcutEditState::Idle;
+                        self.reset_settings_scroll();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            } else if !ctrl && !alt {
+                match key_canonical.as_str() {
+                    "escape" => {
+                        if !self.settings_search_input.is_empty() {
+                            self.settings_search_input.set_text("");
+                            self.select_state.dismiss();
+                            self.shortcut_edit = ShortcutEditState::Idle;
+                            self.reset_settings_scroll();
+                        } else {
+                            self.settings_search_focused = false;
+                            self.settings_search_dragging = false;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    "left" => {
+                        self.settings_search_input.move_left(shift, false);
+                        cx.notify();
+                        return;
+                    }
+                    "right" => {
+                        self.settings_search_input.move_right(shift, false);
+                        cx.notify();
+                        return;
+                    }
+                    "home" => {
+                        self.settings_search_input.move_home(shift);
+                        cx.notify();
+                        return;
+                    }
+                    "end" => {
+                        self.settings_search_input.move_end(shift);
+                        cx.notify();
+                        return;
+                    }
+                    "backspace" => {
+                        self.settings_search_input.backspace(false);
+                        self.select_state.dismiss();
+                        self.shortcut_edit = ShortcutEditState::Idle;
+                        self.reset_settings_scroll();
+                        cx.notify();
+                        return;
+                    }
+                    "delete" => {
+                        self.settings_search_input.delete(false);
+                        self.select_state.dismiss();
+                        self.shortcut_edit = ShortcutEditState::Idle;
+                        self.reset_settings_scroll();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {
+                        if let Some(ref ch) = ks.key_char
+                            && !ch.chars().any(char::is_control)
+                        {
+                            self.settings_search_input.insert_str(ch);
+                            self.select_state.dismiss();
+                            self.shortcut_edit = ShortcutEditState::Idle;
+                            self.reset_settings_scroll();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        if ctrl
+            && !alt
+            && !shift
+            && key_canonical == "f"
+            && matches!(
+                self.state.active_tab().and_then(|t| t.internal_page()),
+                Some(InternalPage::Settings)
+            )
+        {
+            self.address_focused = false;
+            self.address_dragging = false;
+            self.select_state.dismiss();
+            self.shortcut_edit = ShortcutEditState::Idle;
+            self.settings_search_focused = true;
+            self.settings_search_dragging = false;
+            self.settings_search_caret_active_at = Instant::now();
+            self.settings_search_input.select_all();
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
+
         if !ctrl && !alt && key_canonical == "escape" && self.select_state.dismiss() {
             cx.notify();
             return;
@@ -5363,6 +5546,12 @@ impl VetraWindow {
             let idx = self.address_index_for_x(f32::from(event.position.x));
             self.address_input.set_cursor(idx, true);
             self.address_caret_active_at = Instant::now();
+            cx.notify();
+        }
+        if self.settings_search_dragging && self.settings_search_focused {
+            let idx = self.settings_search_index_for_x(f32::from(event.position.x));
+            self.settings_search_input.set_cursor(idx, true);
+            self.settings_search_caret_active_at = Instant::now();
             cx.notify();
         }
 
@@ -6338,6 +6527,8 @@ impl VetraWindow {
                 this.shortcut_edit = ShortcutEditState::Idle;
             }
             this.select_state.dismiss();
+            this.settings_search_focused = false;
+            this.settings_search_dragging = false;
             this.focus_handle.focus(window, cx);
             let _ = this.engine.focus_host();
             this.address_caret_active_at = Instant::now();
@@ -6663,6 +6854,11 @@ impl VetraWindow {
                         this.address_dragging = false;
                         changed = true;
                     }
+                    if this.settings_search_focused {
+                        this.settings_search_focused = false;
+                        this.settings_search_dragging = false;
+                        changed = true;
+                    }
                     if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. }) {
                         this.shortcut_edit = ShortcutEditState::Idle;
                         changed = true;
@@ -6707,13 +6903,26 @@ impl VetraWindow {
                         numbered_shortcuts_expanded: self.numbered_shortcuts_expanded,
                         restart_required: self.settings_require_restart(),
                         settings_path,
+                        search_query: self.settings_search_input.text().to_string(),
+                        search_focused: self.settings_search_focused,
+                        search_cursor: self.settings_search_input.cursor(),
+                        search_selection: self.settings_search_input.selected_range(),
+                        search_caret_active_at: self.settings_search_caret_active_at,
+                        search_text_line: self.settings_search_line.clone(),
+                        search_text_origin_x: self.settings_search_text_origin_x.clone(),
                     };
                     let page_actions = SettingsPageActions {
                         on_select_section: Rc::new(cx.listener(|this, &section, window, cx| {
                             this.address_focused = false;
                             this.address_dragging = false;
+                            this.settings_search_focused = false;
+                            this.settings_search_dragging = false;
+                            let had_search = !this.settings_search_input.is_empty();
+                            if had_search {
+                                this.settings_search_input.set_text("");
+                            }
                             this.focus_handle.focus(window, cx);
-                            let _ = apply_settings_section_switch(
+                            let switched = apply_settings_section_switch(
                                 &mut this.settings_section,
                                 section,
                                 &mut this.select_state,
@@ -6721,11 +6930,61 @@ impl VetraWindow {
                                 &this.settings_scroll,
                                 &this.settings_smooth_scroll,
                             );
+                            if had_search && !switched {
+                                this.reset_settings_scroll();
+                            }
+                            cx.notify();
+                        })),
+                        on_search_mouse_down: Box::new(cx.listener(
+                            |this, event: &gpui::MouseDownEvent, window, cx| {
+                                this.address_focused = false;
+                                this.address_dragging = false;
+                                this.select_state.dismiss();
+                                if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. })
+                                {
+                                    this.shortcut_edit = ShortcutEditState::Idle;
+                                }
+                                this.focus_handle.focus(window, cx);
+                                this.settings_search_caret_active_at = Instant::now();
+                                if !this.settings_search_focused {
+                                    this.settings_search_focused = true;
+                                    this.settings_search_dragging = false;
+                                    this.settings_search_input.select_all();
+                                } else {
+                                    let idx = this
+                                        .settings_search_index_for_x(f32::from(event.position.x));
+                                    if event.click_count >= 3 {
+                                        this.settings_search_input.select_all();
+                                        this.settings_search_dragging = false;
+                                    } else if event.click_count == 2 {
+                                        this.settings_search_input.select_word_at(idx);
+                                        this.settings_search_dragging = false;
+                                    } else {
+                                        this.settings_search_input
+                                            .set_cursor(idx, event.modifiers.shift);
+                                        this.settings_search_dragging = true;
+                                    }
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            },
+                        )),
+                        on_clear_search: Box::new(cx.listener(|this, _, window, cx| {
+                            this.settings_search_input.set_text("");
+                            this.settings_search_focused = true;
+                            this.settings_search_dragging = false;
+                            this.settings_search_caret_active_at = Instant::now();
+                            this.select_state.dismiss();
+                            this.shortcut_edit = ShortcutEditState::Idle;
+                            this.reset_settings_scroll();
+                            this.focus_handle.focus(window, cx);
                             cx.notify();
                         })),
                         on_toggle_language_select: Box::new(cx.listener(|this, _, window, cx| {
                             this.address_focused = false;
                             this.address_dragging = false;
+                            this.settings_search_focused = false;
+                            this.settings_search_dragging = false;
                             this.shortcut_edit = ShortcutEditState::Idle;
                             this.focus_handle.focus(window, cx);
                             this.select_state.toggle("setting-language-select");
@@ -6776,6 +7035,8 @@ impl VetraWindow {
                             |this, &(action, replace_index), window, cx| {
                                 this.address_focused = false;
                                 this.address_dragging = false;
+                                this.settings_search_focused = false;
+                                this.settings_search_dragging = false;
                                 this.select_state.dismiss();
                                 this.shortcut_edit = ShortcutEditState::Recording {
                                     action,
@@ -6993,6 +7254,7 @@ impl Render for VetraWindow {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, _| {
                     this.address_dragging = false;
+                    this.settings_search_dragging = false;
                     *this.tab_scroll_hold_task.borrow_mut() = None;
                 }),
             )

@@ -1,10 +1,13 @@
 use gpui::{
     Animation, AnimationExt, App, IntoElement, MouseDownEvent, RenderImage, ScrollHandle,
-    SharedString, Window, div, img, prelude::*, px,
+    ShapedLine, SharedString, Window, div, img, prelude::*, px,
 };
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 use vetra_core::{
     Language, ShortcutAction, ShortcutBindings, ShortcutGroup, TAB_MAX_WIDTH_LOWER_PX,
     TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabId, TabMinWidth,
@@ -21,11 +24,11 @@ use crate::motion::{
 use crate::widgets::{
     ABOUT_APP_ICON_SIZE_PX, AnimatedCollapse, AnimatedHorizontalReveal, AppIcon, Button,
     ButtonSize, CaptionText, ClickHandler, DisclosureCard, Divider, FLUENT_SCROLLBAR_THICKNESS_PX,
-    IconButton, IconGlyph, KeyValueRow, LicenseNoticeBox, SectionHeader, Select, SelectOption,
-    SettingRow, SettingToggleRow, ShortcutActionRow, ShortcutAppendChipSpec,
+    IconButton, IconGlyph, KeyValueRow, LicenseNoticeBox, SearchInput, SectionHeader, Select,
+    SelectOption, SettingRow, SettingToggleRow, ShortcutActionRow, ShortcutAppendChipSpec,
     ShortcutBindingChipSpec, ShortcutConflictBanner, ShortcutEmptyChipSpec, SidebarNavItem, Slider,
-    SliderChangeHandler, SmoothScrollHandle, TextLink, UiLabel, UiPalette, VectorIcon,
-    VerticalScrollbar,
+    SliderChangeHandler, SmoothScrollHandle, TextInputMouseDownHandler, TextLink, UiLabel,
+    UiPalette, VectorIcon, VerticalScrollbar,
 };
 
 pub const SETTINGS_SIDEBAR_WIDTH_PX: f32 = 236.0;
@@ -190,10 +193,19 @@ pub struct SettingsPageData {
     pub numbered_shortcuts_expanded: bool,
     pub restart_required: bool,
     pub settings_path: String,
+    pub search_query: String,
+    pub search_focused: bool,
+    pub search_cursor: usize,
+    pub search_selection: Range<usize>,
+    pub search_caret_active_at: Instant,
+    pub search_text_line: Rc<RefCell<Option<ShapedLine>>>,
+    pub search_text_origin_x: Rc<RefCell<f32>>,
 }
 
 pub struct SettingsPageActions {
     pub on_select_section: SelectSettingsSectionHandler,
+    pub on_search_mouse_down: TextInputMouseDownHandler,
+    pub on_clear_search: ClickHandler,
     pub on_toggle_language_select: ClickHandler,
     pub on_dismiss_language_select: SelectDismissHandler,
     pub on_select_language: LanguageSelectHandler,
@@ -416,6 +428,178 @@ fn shortcut_group_title(group: ShortcutGroup, s: &vetra_core::UiStrings) -> &'st
     }
 }
 
+pub fn normalize_settings_search_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for ch in input.chars().flat_map(char::to_lowercase) {
+        let ch = if ch == 'ё' { 'е' } else { ch };
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+pub fn settings_search_matches(query: &str, fields: &[&str]) -> bool {
+    let norm_query = normalize_settings_search_text(query);
+    if norm_query.is_empty() {
+        return true;
+    }
+    let haystack = fields
+        .iter()
+        .map(|f| normalize_settings_search_text(f))
+        .collect::<Vec<_>>()
+        .join(" ");
+    norm_query.split(' ').all(|term| haystack.contains(term))
+}
+
+struct SettingsSearchMatches {
+    general_language: bool,
+    general_animations: bool,
+    general_system_frame: bool,
+    general_restore_tabs: bool,
+    general_file: bool,
+    tabs_auto_hide: bool,
+    tabs_auto_load: bool,
+    tabs_min_width: bool,
+    tabs_max_width: bool,
+    shortcut_actions: Vec<ShortcutAction>,
+}
+
+impl SettingsSearchMatches {
+    fn has_general(&self) -> bool {
+        self.general_language
+            || self.general_animations
+            || self.general_system_frame
+            || self.general_restore_tabs
+            || self.general_file
+    }
+
+    fn has_tabs(&self) -> bool {
+        self.tabs_auto_hide || self.tabs_auto_load || self.tabs_min_width || self.tabs_max_width
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.has_general() && !self.has_tabs() && self.shortcut_actions.is_empty()
+    }
+}
+
+fn collect_settings_search_matches(
+    query: &str,
+    language: Language,
+    settings_path: &str,
+    shortcuts: &ShortcutBindings,
+) -> SettingsSearchMatches {
+    let s = language.strings();
+    let general_title = s.settings_section_general;
+    let tabs_title = s.settings_section_tabs;
+    let shortcuts_title = s.settings_section_shortcuts;
+
+    let mut shortcut_actions = Vec::new();
+    for &action in ShortcutAction::ALL {
+        let group_title = shortcut_group_title(action.group(), s);
+        let action_title = action.title(language);
+        let mut fields: Vec<String> = vec![
+            shortcuts_title.to_string(),
+            group_title.to_string(),
+            action_title.to_string(),
+        ];
+        for raw in shortcuts.shortcuts_for(action) {
+            fields.push(raw.clone());
+            if let Some(display) = format_shortcut_display(raw) {
+                fields.push(display);
+            }
+        }
+        let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+        if settings_search_matches(query, &field_refs) {
+            shortcut_actions.push(action);
+        }
+    }
+
+    SettingsSearchMatches {
+        general_language: settings_search_matches(
+            query,
+            &[
+                general_title,
+                s.settings_language_title,
+                s.settings_language_description,
+                language.autonym(),
+            ],
+        ),
+        general_animations: settings_search_matches(
+            query,
+            &[
+                general_title,
+                s.settings_animations_title,
+                s.settings_animations_description,
+            ],
+        ),
+        general_system_frame: settings_search_matches(
+            query,
+            &[
+                general_title,
+                s.settings_system_window_frame_title,
+                s.settings_system_window_frame_description,
+            ],
+        ),
+        general_restore_tabs: settings_search_matches(
+            query,
+            &[
+                general_title,
+                s.settings_restore_tabs_title,
+                s.settings_restore_tabs_description,
+            ],
+        ),
+        general_file: settings_search_matches(
+            query,
+            &[general_title, s.settings_file_label, settings_path],
+        ),
+        tabs_auto_hide: settings_search_matches(
+            query,
+            &[
+                tabs_title,
+                s.settings_auto_hide_tabs_title,
+                s.settings_auto_hide_tabs_description,
+            ],
+        ),
+        tabs_auto_load: settings_search_matches(
+            query,
+            &[
+                tabs_title,
+                s.settings_auto_load_unloaded_tabs_title,
+                s.settings_auto_load_unloaded_tabs_description,
+            ],
+        ),
+        tabs_min_width: settings_search_matches(
+            query,
+            &[
+                tabs_title,
+                s.settings_tab_min_width_title,
+                s.settings_tab_min_width_description,
+                s.settings_tab_min_width_auto,
+            ],
+        ),
+        tabs_max_width: settings_search_matches(
+            query,
+            &[
+                tabs_title,
+                s.settings_tab_max_width_title,
+                s.settings_tab_max_width_description,
+            ],
+        ),
+        shortcut_actions,
+    }
+}
+
 pub fn render_settings_page(
     data: SettingsPageData,
     actions: SettingsPageActions,
@@ -441,9 +625,18 @@ pub fn render_settings_page(
         numbered_shortcuts_expanded,
         restart_required,
         settings_path,
+        search_query,
+        search_focused,
+        search_cursor,
+        search_selection,
+        search_caret_active_at,
+        search_text_line,
+        search_text_origin_x,
     } = data;
     let SettingsPageActions {
         on_select_section,
+        on_search_mouse_down,
+        on_clear_search,
         on_toggle_language_select,
         on_dismiss_language_select,
         on_select_language,
@@ -492,6 +685,7 @@ pub fn render_settings_page(
         .max(shown_min_width_px)
         .clamp(max_lower, TAB_MAX_WIDTH_UPPER_PX);
 
+    let is_searching = !normalize_settings_search_text(&search_query).is_empty();
     let sidebar_bg = lerp_hsla(palette.window_bg, palette.card_bg, 0.38);
     let mut nav_list = div().w_full().flex().flex_col().gap(px(4.0));
     for &section in SettingsSection::ALL {
@@ -500,7 +694,7 @@ pub fn render_settings_page(
             SidebarNavItem::new(
                 SharedString::from(format!("settings-nav-{}", section.id_suffix())),
                 section.title(language),
-                section == active_section,
+                !is_searching && section == active_section,
             )
             .icon(section.icon())
             .palette(palette)
@@ -508,11 +702,22 @@ pub fn render_settings_page(
         );
     }
 
+    let search_input = SearchInput::new("settings-search-input", search_query.clone())
+        .placeholder(s.settings_search_placeholder)
+        .focused(search_focused)
+        .cursor(search_cursor)
+        .selection(search_selection)
+        .caret_active_at(search_caret_active_at)
+        .text_metrics(search_text_line, search_text_origin_x)
+        .palette(palette)
+        .on_mouse_down(on_search_mouse_down)
+        .on_clear(on_clear_search);
+
     let sidebar_content = div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(16.0))
+        .gap(px(14.0))
         .child(
             div()
                 .px(px(10.0))
@@ -521,6 +726,7 @@ pub fn render_settings_page(
                 .text_color(palette.text_strong)
                 .child(s.settings_title),
         )
+        .child(search_input)
         .child(nav_list)
         .with_animation(
             "page-enter-settings-sidebar",
@@ -542,301 +748,570 @@ pub fn render_settings_page(
         .border_color(palette.divider)
         .child(sidebar_content);
 
-    let section_body = match active_section {
-        SettingsSection::General => div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(
-                div()
-                    .text_size(px(26.0))
-                    .line_height(px(34.0))
-                    .text_color(palette.text_strong)
-                    .child(s.settings_section_general),
-            )
-            .child(Divider::dialog().palette(palette))
-            .child(
-                SettingRow::new(
-                    "setting-language",
-                    s.settings_language_title,
-                    language_control,
-                )
-                .description(s.settings_language_description)
-                .palette(palette),
-            )
-            .child(
-                SettingToggleRow::new(
-                    "setting-animations",
-                    s.settings_animations_title,
-                    animations,
-                )
-                .description(s.settings_animations_description)
-                .palette(palette)
-                .on_click(on_toggle_animations),
-            )
-            .child(
-                SettingToggleRow::new(
-                    "setting-system-window-frame",
-                    s.settings_system_window_frame_title,
-                    system_window_frame,
-                )
-                .description(s.settings_system_window_frame_description)
-                .palette(palette)
-                .on_click(on_toggle_system_window_frame),
-            )
-            .child(
-                SettingToggleRow::new(
-                    "setting-restore-previous-tabs",
-                    s.settings_restore_tabs_title,
-                    restore_previous_tabs,
-                )
-                .description(s.settings_restore_tabs_description)
-                .palette(palette)
-                .on_click(on_toggle_restore_tabs),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .pt(px(6.0))
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_size(px(14.0))
-                    .line_height(px(20.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(palette.text_muted)
-                            .child(s.settings_file_label),
-                    )
-                    .child(
-                        TextLink::new("settings-file-link", settings_path)
-                            .palette(palette)
-                            .on_click(on_open_settings_file),
-                    ),
-            ),
-        SettingsSection::TabsAndPanels => div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(
-                div()
-                    .text_size(px(26.0))
-                    .line_height(px(34.0))
-                    .text_color(palette.text_strong)
-                    .child(s.settings_section_tabs),
-            )
-            .child(Divider::dialog().palette(palette))
-            .child(
-                SettingToggleRow::new(
-                    "setting-auto-hide-tabs",
-                    s.settings_auto_hide_tabs_title,
-                    auto_hide_tabs,
-                )
-                .description(s.settings_auto_hide_tabs_description)
-                .palette(palette)
-                .on_click(on_toggle_auto_hide),
-            )
-            .child(
-                SettingToggleRow::new(
-                    "setting-auto-load-unloaded-tabs",
-                    s.settings_auto_load_unloaded_tabs_title,
-                    auto_load_unloaded_tabs,
-                )
-                .description(s.settings_auto_load_unloaded_tabs_description)
-                .palette(palette)
-                .on_click(on_toggle_auto_load_unloaded),
-            )
-            .child(
-                SettingRow::new(
-                    "setting-tab-min-width",
-                    s.settings_tab_min_width_title,
-                    Slider::new(
-                        "setting-tab-min-width-slider",
-                        shown_min_width_px,
-                        min_lower,
-                        min_upper,
-                    )
-                    .unit(s.settings_px_unit)
-                    .min_label(s.settings_tab_min_width_auto)
-                    .palette(palette)
-                    .on_change(on_change_tab_min_width),
-                )
-                .description(s.settings_tab_min_width_description)
-                .palette(palette),
-            )
-            .child(
-                SettingRow::new(
-                    "setting-tab-max-width",
-                    s.settings_tab_max_width_title,
-                    Slider::new(
-                        "setting-tab-max-width-slider",
-                        shown_max_width_px,
-                        max_lower,
-                        TAB_MAX_WIDTH_UPPER_PX,
-                    )
-                    .unit(s.settings_px_unit)
-                    .palette(palette)
-                    .on_change(on_change_tab_max_width),
-                )
-                .description(s.settings_tab_max_width_description)
-                .palette(palette),
-            ),
-        SettingsSection::Shortcuts => {
-            let confirm_rc: WindowActionCallback = Rc::new(move |window, cx| {
-                let dummy = gpui::ClickEvent::default();
-                on_confirm_shortcut_conflict(&dummy, window, cx);
-            });
-            let cancel_rc: WindowActionCallback = Rc::new(move |window, cx| {
-                let dummy = gpui::ClickEvent::default();
-                on_cancel_shortcut_edit(&dummy, window, cx);
-            });
+    let section_body = {
+        let matches = if is_searching {
+            collect_settings_search_matches(&search_query, language, &settings_path, &shortcuts)
+        } else {
+            SettingsSearchMatches {
+                general_language: active_section == SettingsSection::General,
+                general_animations: active_section == SettingsSection::General,
+                general_system_frame: active_section == SettingsSection::General,
+                general_restore_tabs: active_section == SettingsSection::General,
+                general_file: active_section == SettingsSection::General,
+                tabs_auto_hide: active_section == SettingsSection::TabsAndPanels,
+                tabs_auto_load: active_section == SettingsSection::TabsAndPanels,
+                tabs_min_width: active_section == SettingsSection::TabsAndPanels,
+                tabs_max_width: active_section == SettingsSection::TabsAndPanels,
+                shortcut_actions: if active_section == SettingsSection::Shortcuts {
+                    ShortcutAction::ALL.to_vec()
+                } else {
+                    Vec::new()
+                },
+            }
+        };
+        let has_general = matches.has_general();
+        let has_tabs = matches.has_tabs();
+        let has_shortcuts = !matches.shortcut_actions.is_empty();
+        let is_empty = is_searching && matches.is_empty();
 
-            let all_shortcuts_default = shortcuts.is_all_default();
-            let shortcuts_header_row = div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(26.0))
-                        .line_height(px(34.0))
-                        .text_color(palette.text_strong)
-                        .child(s.settings_section_shortcuts),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            Button::new(
-                                "setting-shortcuts-reset-all",
-                                s.settings_shortcuts_reset_all,
-                            )
-                            .size(ButtonSize::Sm)
-                            .icon(IconGlyph::RotateCw)
-                            .disabled(all_shortcuts_default)
-                            .palette(palette)
-                            .on_click(on_reset_all_shortcuts),
-                        ),
-                );
+        let confirm_rc: WindowActionCallback = Rc::new(move |window, cx| {
+            let dummy = gpui::ClickEvent::default();
+            on_confirm_shortcut_conflict(&dummy, window, cx);
+        });
+        let cancel_rc: WindowActionCallback = Rc::new(move |window, cx| {
+            let dummy = gpui::ClickEvent::default();
+            on_cancel_shortcut_edit(&dummy, window, cx);
+        });
 
-            let mut shortcuts_section = div()
+        let general_section = AnimatedCollapse::new("search-section-general", has_general, move || {
+            div()
                 .w_full()
+                .pb(px(12.0))
                 .flex()
                 .flex_col()
-                .gap(px(16.0))
-                .child(shortcuts_header_row)
-                .child(Divider::dialog().palette(palette))
-                .child(CaptionText::new(s.settings_shortcuts_description).palette(palette));
-
-            let mut on_toggle_numbered_opt = Some(on_toggle_numbered_shortcuts);
-            for (block_idx, &block) in SHORTCUT_SETTINGS_BLOCKS.iter().enumerate() {
-                let (direct_group, collapsible_group) = match block {
-                    ShortcutSettingsBlockSpec::Tabs {
-                        direct_group,
-                        collapsible_group,
-                    } => (direct_group, collapsible_group),
-                    ShortcutSettingsBlockSpec::Flat { group } => (group, None),
-                };
-
-                let mut group_col = div().w_full().flex().flex_col().gap(px(10.0)).child(
-                    SectionHeader::new(shortcut_group_title(direct_group, s)).palette(palette),
-                );
-                if block_idx > 0 {
-                    group_col = group_col.pt(px(6.0));
-                }
-
-                for &action in ShortcutAction::ALL {
-                    if action.group() == direct_group {
-                        group_col = group_col.child(build_shortcut_action_row(
-                            action,
-                            &shortcuts,
-                            &shortcut_edit,
-                            language,
-                            palette,
-                            &on_start_record_shortcut,
-                            &on_remove_shortcut,
-                            &on_reset_shortcut_action,
-                            &confirm_rc,
-                            &cancel_rc,
-                        ));
-                    }
-                }
-
-                if let Some(sub_group) = collapsible_group {
-                    let active_in_sub = match &shortcut_edit {
-                        ShortcutEditState::Recording { action, .. }
-                        | ShortcutEditState::Conflict { action, .. } => action.group() == sub_group,
-                        ShortcutEditState::Idle => false,
-                    };
-                    let show_sub = numbered_shortcuts_expanded || active_in_sub;
-                    let sub_count = ShortcutAction::ALL
-                        .iter()
-                        .filter(|a| a.group() == sub_group)
-                        .count();
-                    let shortcuts_sub = shortcuts.clone();
-                    let edit_sub = shortcut_edit.clone();
-                    let start_sub = on_start_record_shortcut.clone();
-                    let rem_sub = on_remove_shortcut.clone();
-                    let reset_sub = on_reset_shortcut_action.clone();
-                    let conf_sub = confirm_rc.clone();
-                    let can_sub = cancel_rc.clone();
-
-                    let mut disc = DisclosureCard::new(
-                        "setting-shortcuts-numbered-tabs",
-                        shortcut_group_title(sub_group, s),
-                        show_sub,
+                .child(
+                    div()
+                        .pb(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.0))
+                        .child(
+                            div()
+                                .text_size(px(26.0))
+                                .line_height(px(34.0))
+                                .text_color(palette.text_strong)
+                                .child(s.settings_section_general),
+                        )
+                        .child(Divider::dialog().palette(palette)),
+                )
+                .child(
+                    AnimatedCollapse::new(
+                        "search-row-language",
+                        matches.general_language,
+                        move || {
+                            div().w_full().pb(px(16.0)).child(
+                                SettingRow::new(
+                                    "setting-language",
+                                    s.settings_language_title,
+                                    language_control,
+                                )
+                                .description(s.settings_language_description)
+                                .palette(palette),
+                            )
+                        },
                     )
-                    .badge(sub_count.to_string())
-                    .palette(palette)
-                    .body_fn(move || {
-                        let mut sub_list = div().w_full().flex().flex_col().gap(px(10.0));
-                        for &action in ShortcutAction::ALL {
-                            if action.group() == sub_group {
-                                sub_list = sub_list.child(build_shortcut_action_row(
-                                    action,
-                                    &shortcuts_sub,
-                                    &edit_sub,
-                                    language,
-                                    palette,
-                                    &start_sub,
-                                    &rem_sub,
-                                    &reset_sub,
-                                    &conf_sub,
-                                    &can_sub,
-                                ));
-                            }
-                        }
-                        sub_list
-                    });
-                    if let Some(toggle_cb) = on_toggle_numbered_opt.take() {
-                        disc = disc.on_toggle(toggle_cb);
-                    }
-                    group_col = group_col.child(
+                    .fast(true),
+                )
+                .child(
+                    AnimatedCollapse::new(
+                        "search-row-animations",
+                        matches.general_animations,
+                        move || {
+                            div().w_full().pb(px(16.0)).child(
+                                SettingToggleRow::new(
+                                    "setting-animations",
+                                    s.settings_animations_title,
+                                    animations,
+                                )
+                                .description(s.settings_animations_description)
+                                .palette(palette)
+                                .on_click(on_toggle_animations),
+                            )
+                        },
+                    )
+                    .fast(true),
+                )
+                .child(
+                    AnimatedCollapse::new(
+                        "search-row-system-frame",
+                        matches.general_system_frame,
+                        move || {
+                            div().w_full().pb(px(16.0)).child(
+                                SettingToggleRow::new(
+                                    "setting-system-window-frame",
+                                    s.settings_system_window_frame_title,
+                                    system_window_frame,
+                                )
+                                .description(s.settings_system_window_frame_description)
+                                .palette(palette)
+                                .on_click(on_toggle_system_window_frame),
+                            )
+                        },
+                    )
+                    .fast(true),
+                )
+                .child(
+                    AnimatedCollapse::new(
+                        "search-row-restore-tabs",
+                        matches.general_restore_tabs,
+                        move || {
+                            div().w_full().pb(px(16.0)).child(
+                                SettingToggleRow::new(
+                                    "setting-restore-previous-tabs",
+                                    s.settings_restore_tabs_title,
+                                    restore_previous_tabs,
+                                )
+                                .description(s.settings_restore_tabs_description)
+                                .palette(palette)
+                                .on_click(on_toggle_restore_tabs),
+                            )
+                        },
+                    )
+                    .fast(true),
+                )
+                .child(
+                    AnimatedCollapse::new(
+                        "search-row-settings-file",
+                        matches.general_file,
+                        move || {
+                            div()
+                                .w_full()
+                                .pt(px(6.0))
+                                .pb(px(16.0))
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(14.0))
+                                .line_height(px(20.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(palette.text_muted)
+                                        .child(s.settings_file_label),
+                                )
+                                .child(
+                                    TextLink::new("settings-file-link", settings_path)
+                                        .palette(palette)
+                                        .on_click(on_open_settings_file),
+                                )
+                        },
+                    )
+                    .fast(true),
+                )
+        })
+        .fast(true);
+
+        let tabs_section = AnimatedCollapse::new("search-section-tabs", has_tabs, move || {
+            div()
+                .w_full()
+                .pb(px(12.0))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .pb(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.0))
+                        .child(
+                            div()
+                                .text_size(px(26.0))
+                                .line_height(px(34.0))
+                                .text_color(palette.text_strong)
+                                .child(s.settings_section_tabs),
+                        )
+                        .child(Divider::dialog().palette(palette)),
+                )
+                .child(
+                    AnimatedCollapse::new(
+                        "search-row-auto-hide",
+                        matches.tabs_auto_hide,
+                        move || {
+                            div().w_full().pb(px(16.0)).child(
+                                SettingToggleRow::new(
+                                    "setting-auto-hide-tabs",
+                                    s.settings_auto_hide_tabs_title,
+                                    auto_hide_tabs,
+                                )
+                                .description(s.settings_auto_hide_tabs_description)
+                                .palette(palette)
+                                .on_click(on_toggle_auto_hide),
+                            )
+                        },
+                    )
+                    .fast(true),
+                )
+                .child(
+                    AnimatedCollapse::new(
+                        "search-row-auto-load",
+                        matches.tabs_auto_load,
+                        move || {
+                            div().w_full().pb(px(16.0)).child(
+                                SettingToggleRow::new(
+                                    "setting-auto-load-unloaded-tabs",
+                                    s.settings_auto_load_unloaded_tabs_title,
+                                    auto_load_unloaded_tabs,
+                                )
+                                .description(s.settings_auto_load_unloaded_tabs_description)
+                                .palette(palette)
+                                .on_click(on_toggle_auto_load_unloaded),
+                            )
+                        },
+                    )
+                    .fast(true),
+                )
+                .child(
+                    AnimatedCollapse::new(
+                        "search-row-tab-min-width",
+                        matches.tabs_min_width,
+                        move || {
+                            div().w_full().pb(px(16.0)).child(
+                                SettingRow::new(
+                                    "setting-tab-min-width",
+                                    s.settings_tab_min_width_title,
+                                    Slider::new(
+                                        "setting-tab-min-width-slider",
+                                        shown_min_width_px,
+                                        min_lower,
+                                        min_upper,
+                                    )
+                                    .unit(s.settings_px_unit)
+                                    .min_label(s.settings_tab_min_width_auto)
+                                    .palette(palette)
+                                    .on_change(on_change_tab_min_width),
+                                )
+                                .description(s.settings_tab_min_width_description)
+                                .palette(palette),
+                            )
+                        },
+                    )
+                    .fast(true),
+                )
+                .child(
+                    AnimatedCollapse::new(
+                        "search-row-tab-max-width",
+                        matches.tabs_max_width,
+                        move || {
+                            div().w_full().pb(px(16.0)).child(
+                                SettingRow::new(
+                                    "setting-tab-max-width",
+                                    s.settings_tab_max_width_title,
+                                    Slider::new(
+                                        "setting-tab-max-width-slider",
+                                        shown_max_width_px,
+                                        max_lower,
+                                        TAB_MAX_WIDTH_UPPER_PX,
+                                    )
+                                    .unit(s.settings_px_unit)
+                                    .palette(palette)
+                                    .on_change(on_change_tab_max_width),
+                                )
+                                .description(s.settings_tab_max_width_description)
+                                .palette(palette),
+                            )
+                        },
+                    )
+                    .fast(true),
+                )
+        })
+        .fast(true);
+
+        let matched_set: HashSet<ShortcutAction> =
+            matches.shortcut_actions.into_iter().collect();
+        let all_shortcuts_default = shortcuts.is_all_default();
+        let shortcuts_section =
+            AnimatedCollapse::new("search-section-shortcuts", has_shortcuts, move || {
+                let mut header_row = div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
                         div()
-                            .w_full()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(26.0))
+                            .line_height(px(34.0))
+                            .text_color(palette.text_strong)
+                            .child(s.settings_section_shortcuts),
+                    );
+                if !is_searching {
+                    header_row = header_row.child(
+                        div()
+                            .flex_shrink_0()
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation()
                             })
-                            .child(disc),
+                            .child(
+                                Button::new(
+                                    "setting-shortcuts-reset-all",
+                                    s.settings_shortcuts_reset_all,
+                                )
+                                .size(ButtonSize::Sm)
+                                .icon(IconGlyph::RotateCw)
+                                .disabled(all_shortcuts_default)
+                                .palette(palette)
+                                .on_click(on_reset_all_shortcuts),
+                            ),
                     );
                 }
 
-                shortcuts_section = shortcuts_section.child(group_col);
-            }
+                let mut col = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .pb(px(16.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(16.0))
+                            .child(header_row)
+                            .child(Divider::dialog().palette(palette)),
+                    )
+                    .child(
+                        AnimatedCollapse::new(
+                            "shortcuts-caption-collapse",
+                            !is_searching,
+                            move || {
+                                div().w_full().pb(px(16.0)).child(
+                                    CaptionText::new(s.settings_shortcuts_description)
+                                        .palette(palette),
+                                )
+                            },
+                        )
+                        .fast(true),
+                    );
 
-            shortcuts_section
-        }
+                let mut on_toggle_numbered_opt = Some(on_toggle_numbered_shortcuts);
+                for (block_idx, &block) in SHORTCUT_SETTINGS_BLOCKS.iter().enumerate() {
+                    let (direct_group, collapsible_group) = match block {
+                        ShortcutSettingsBlockSpec::Tabs {
+                            direct_group,
+                            collapsible_group,
+                        } => (direct_group, collapsible_group),
+                        ShortcutSettingsBlockSpec::Flat { group } => (group, None),
+                    };
+
+                    let direct_actions: Vec<ShortcutAction> = ShortcutAction::ALL
+                        .iter()
+                        .copied()
+                        .filter(|a| a.group() == direct_group)
+                        .collect();
+                    let direct_has_match =
+                        direct_actions.iter().any(|a| matched_set.contains(a));
+                    let sub_has_match = collapsible_group.is_some_and(|sg| {
+                        ShortcutAction::ALL
+                            .iter()
+                            .any(|a| a.group() == sg && matched_set.contains(a))
+                    });
+                    let group_open = direct_has_match || sub_has_match;
+
+                    let matched_in_group = matched_set.clone();
+                    let shortcuts_g = shortcuts.clone();
+                    let edit_g = shortcut_edit.clone();
+                    let start_g = on_start_record_shortcut.clone();
+                    let rem_g = on_remove_shortcut.clone();
+                    let reset_g = on_reset_shortcut_action.clone();
+                    let conf_g = confirm_rc.clone();
+                    let can_g = cancel_rc.clone();
+                    let toggle_numbered = collapsible_group
+                        .and_then(|_| on_toggle_numbered_opt.take());
+
+                    col = col.child(
+                        AnimatedCollapse::new(
+                            SharedString::from(format!("search-shortcut-group-{block_idx}")),
+                            group_open,
+                            move || {
+                                let mut group_col =
+                                    div().w_full().pb(px(10.0)).flex().flex_col();
+                                if block_idx > 0 {
+                                    group_col = group_col.pt(px(6.0));
+                                }
+                                group_col = group_col.child(
+                                    div().pb(px(10.0)).child(
+                                        SectionHeader::new(shortcut_group_title(direct_group, s))
+                                            .palette(palette),
+                                    ),
+                                );
+                                for action in direct_actions {
+                                    let action_open = matched_in_group.contains(&action);
+                                    let key_id = action.config_key();
+                                    let sc = shortcuts_g.clone();
+                                    let ed = edit_g.clone();
+                                    let st = start_g.clone();
+                                    let rm = rem_g.clone();
+                                    let rs = reset_g.clone();
+                                    let cf = conf_g.clone();
+                                    let cn = can_g.clone();
+                                    group_col = group_col.child(
+                                        AnimatedCollapse::new(
+                                            SharedString::from(format!(
+                                                "search-shortcut-row-{key_id}"
+                                            )),
+                                            action_open,
+                                            move || {
+                                                div().w_full().pb(px(10.0)).child(
+                                                    build_shortcut_action_row(
+                                                        action, &sc, &ed, language, palette, &st,
+                                                        &rm, &rs, &cf, &cn,
+                                                    ),
+                                                )
+                                            },
+                                        )
+                                        .fast(true),
+                                    );
+                                }
+
+                                if let Some(sub_group) = collapsible_group {
+                                    if is_searching {
+                                        for &action in ShortcutAction::ALL {
+                                            if action.group() != sub_group {
+                                                continue;
+                                            }
+                                            let action_open = matched_in_group.contains(&action);
+                                            let key_id = action.config_key();
+                                            let sc = shortcuts_g.clone();
+                                            let ed = edit_g.clone();
+                                            let st = start_g.clone();
+                                            let rm = rem_g.clone();
+                                            let rs = reset_g.clone();
+                                            let cf = conf_g.clone();
+                                            let cn = can_g.clone();
+                                            group_col = group_col.child(
+                                                AnimatedCollapse::new(
+                                                    SharedString::from(format!(
+                                                        "search-shortcut-row-{key_id}"
+                                                    )),
+                                                    action_open,
+                                                    move || {
+                                                        div().w_full().pb(px(10.0)).child(
+                                                            build_shortcut_action_row(
+                                                                action, &sc, &ed, language,
+                                                                palette, &st, &rm, &rs, &cf, &cn,
+                                                            ),
+                                                        )
+                                                    },
+                                                )
+                                                .fast(true),
+                                            );
+                                        }
+                                    } else {
+                                        let active_in_sub = match &edit_g {
+                                            ShortcutEditState::Recording { action, .. }
+                                            | ShortcutEditState::Conflict { action, .. } => {
+                                                action.group() == sub_group
+                                            }
+                                            ShortcutEditState::Idle => false,
+                                        };
+                                        let show_sub =
+                                            numbered_shortcuts_expanded || active_in_sub;
+                                        let sub_count = ShortcutAction::ALL
+                                            .iter()
+                                            .filter(|a| a.group() == sub_group)
+                                            .count();
+                                        let sc_sub = shortcuts_g.clone();
+                                        let ed_sub = edit_g.clone();
+                                        let st_sub = start_g.clone();
+                                        let rm_sub = rem_g.clone();
+                                        let rs_sub = reset_g.clone();
+                                        let cf_sub = conf_g.clone();
+                                        let cn_sub = can_g.clone();
+                                        let mut disc = DisclosureCard::new(
+                                            "setting-shortcuts-numbered-tabs",
+                                            shortcut_group_title(sub_group, s),
+                                            show_sub,
+                                        )
+                                        .badge(sub_count.to_string())
+                                        .palette(palette)
+                                        .body_fn(move || {
+                                            let mut sub_list =
+                                                div().w_full().flex().flex_col().gap(px(10.0));
+                                            for &action in ShortcutAction::ALL {
+                                                if action.group() == sub_group {
+                                                    sub_list = sub_list.child(
+                                                        build_shortcut_action_row(
+                                                            action, &sc_sub, &ed_sub, language,
+                                                            palette, &st_sub, &rm_sub, &rs_sub,
+                                                            &cf_sub, &cn_sub,
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                            sub_list
+                                        });
+                                        if let Some(toggle_cb) = toggle_numbered {
+                                            disc = disc.on_toggle(toggle_cb);
+                                        }
+                                        group_col = group_col.child(
+                                            div()
+                                                .w_full()
+                                                .on_mouse_down(
+                                                    gpui::MouseButton::Left,
+                                                    |_, _, cx| cx.stop_propagation(),
+                                                )
+                                                .child(disc),
+                                        );
+                                    }
+                                }
+
+                                group_col
+                            },
+                        )
+                        .fast(true),
+                    );
+                }
+
+                col
+            })
+            .fast(true);
+
+        let empty_state = AnimatedCollapse::new("search-empty-state", is_empty, move || {
+            div()
+                .w_full()
+                .py(px(72.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.0))
+                .child(
+                    VectorIcon::new(IconGlyph::Search)
+                        .size(28.0)
+                        .color(palette.text_muted),
+                )
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .line_height(px(22.0))
+                        .text_color(palette.text_muted)
+                        .child(s.settings_search_empty),
+                )
+        })
+        .fast(true);
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(empty_state)
+            .child(general_section)
+            .child(tabs_section)
+            .child(shortcuts_section)
     };
 
     let mut scroll_col = div()
@@ -1953,9 +2428,18 @@ mod tests {
                             numbered_shortcuts_expanded: false,
                             restart_required: section == SettingsSection::General,
                             settings_path: "D:\\Projects\\Vetra\\profile\\settings.cfg".to_string(),
+                            search_query: String::new(),
+                            search_focused: false,
+                            search_cursor: 0,
+                            search_selection: 0..0,
+                            search_caret_active_at: Instant::now(),
+                            search_text_line: Rc::new(RefCell::new(None)),
+                            search_text_origin_x: Rc::new(RefCell::new(0.0)),
                         },
                         SettingsPageActions {
                             on_select_section: Rc::new(|_, _, _| {}),
+                            on_search_mouse_down: Box::new(|_, _, _| {}),
+                            on_clear_search: Box::new(|_, _, _| {}),
                             on_toggle_language_select: Box::new(|_, _, _| {}),
                             on_dismiss_language_select: Box::new(|_, _, _| {}),
                             on_select_language: Rc::new(|_, _, _| {}),
@@ -1981,6 +2465,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn settings_search_normalizes_case_yo_and_matches_across_titles_and_shortcuts() {
+        use super::{
+            Language, ShortcutAction, ShortcutBindings, collect_settings_search_matches,
+            normalize_settings_search_text,
+        };
+
+        assert_eq!(
+            normalize_settings_search_text("  Вперёд   по  Вкладкам "),
+            "вперед по вкладкам"
+        );
+
+        let bindings = ShortcutBindings::default();
+        let ru_yo = collect_settings_search_matches("вперед", Language::Russian, "settings.cfg", &bindings);
+        assert!(ru_yo.shortcut_actions.contains(&ShortcutAction::GoForward));
+
+        let by_combo = collect_settings_search_matches("ctrl+w", Language::English, "settings.cfg", &bindings);
+        assert!(by_combo.shortcut_actions.contains(&ShortcutAction::CloseTab));
+
+        let numbered = collect_settings_search_matches("tab 3", Language::English, "settings.cfg", &bindings);
+        assert!(numbered.shortcut_actions.contains(&ShortcutAction::SelectTab3));
+
+        let width_ru = collect_settings_search_matches("ширина вкладки", Language::Russian, "settings.cfg", &bindings);
+        assert!(width_ru.tabs_min_width);
+        assert!(width_ru.tabs_max_width);
+        assert!(!width_ru.general_language);
+
+        let empty = collect_settings_search_matches("zzzznotfound123", Language::English, "settings.cfg", &bindings);
+        assert!(empty.is_empty());
     }
 
     #[test]

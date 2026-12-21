@@ -16,10 +16,10 @@ use gpui::{
     DispatchPhase, Element, ElementId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, RenderImage,
-    RenderOnce, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Size, SpringState, Style,
-    SvgRenderer, SvgSize, Task, TextLayout, TransformationMatrix, Window, anchored, bounds, canvas,
-    deferred, div, fill, img, linear_color_stop, linear_gradient, point, prelude::*, px, relative,
-    rgba, size,
+    RenderOnce, ScrollDelta, ScrollEvent, ScrollHandle, ShapedLine, SharedString, Size,
+    SpringState, Style, SvgRenderer, SvgSize, Task, TextAlign, TextLayout, TextRun,
+    TransformationMatrix, Window, anchored, bounds, canvas, deferred, div, fill, img,
+    linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgba, size,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -32,8 +32,8 @@ use vetra_core::style::Background;
 use crate::motion::{
     AutoHeightSpringState, CollapseMotionState, InteractiveMotion, MotionFrame,
     PAGE_ENTER_DURATION, POPUP_ENTER_DURATION, SPRING_SETTLE_EPSILON, apply_press_tint,
-    effects_fast_spring, effects_standard_spring, lerp_hsla, lerp_optional_hsla,
-    m3_emphasized_decelerate, spatial_fast_spring, spring_for_duration_ms,
+    caret_blink_alpha, effects_fast_spring, effects_standard_spring, lerp_hsla,
+    lerp_optional_hsla, m3_emphasized_decelerate, spatial_fast_spring, spring_for_duration_ms,
 };
 use crate::style_bridge::to_hsla;
 
@@ -253,6 +253,7 @@ pub enum IconGlyph {
     Plus,
     Close,
     Menu,
+    Search,
     Globe,
     Settings,
     Info,
@@ -282,6 +283,7 @@ impl IconGlyph {
         Self::Plus,
         Self::Close,
         Self::Menu,
+        Self::Search,
         Self::Globe,
         Self::Settings,
         Self::Info,
@@ -311,6 +313,7 @@ impl IconGlyph {
             Self::Plus => "vetra://icons/plus.svg",
             Self::Close => "vetra://icons/close.svg",
             Self::Menu => "vetra://icons/menu.svg",
+            Self::Search => "vetra://icons/search.svg",
             Self::Globe => "vetra://icons/globe.svg",
             Self::Settings => "vetra://icons/settings.svg",
             Self::Info => "vetra://icons/info.svg",
@@ -341,6 +344,7 @@ impl IconGlyph {
             Self::Plus => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>"##,
             Self::Close => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"##,
             Self::Menu => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/></svg>"##,
+            Self::Search => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>"##,
             Self::Globe => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>"##,
             Self::Settings => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>"##,
             Self::Info => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>"##,
@@ -942,6 +946,7 @@ impl RenderOnce for IconButton {
                 .items_center()
                 .justify_center()
                 .rounded(px(6.0))
+                .cursor_default()
                 .text_color(cur_fg)
                 .child(VectorIcon::new(glyph).size(icon_size_px));
 
@@ -5002,6 +5007,7 @@ pub struct AnimatedCollapse {
     id: ElementId,
     open: bool,
     top_gap_px: f32,
+    fast: bool,
     builder: Option<Box<dyn FnOnce() -> AnyElement>>,
 }
 
@@ -5015,12 +5021,19 @@ impl AnimatedCollapse {
             id: id.into(),
             open,
             top_gap_px: 0.0,
+            fast: false,
             builder: Some(Box::new(move || builder().into_any_element())),
         }
     }
 
     pub fn top_gap_px(mut self, top_gap_px: f32) -> Self {
         self.top_gap_px = top_gap_px.max(0.0);
+        self
+    }
+
+    /// Uses a crisp ~135ms critically damped spring with no slow ramp lag (ideal for live search filtering).
+    pub fn fast(mut self, fast: bool) -> Self {
+        self.fast = fast;
         self
     }
 }
@@ -5047,16 +5060,19 @@ impl Element for AnimatedCollapse {
         let reduce_motion = cx.reduce_motion();
         let open = self.open;
         let top_gap_px = self.top_gap_px;
+        let fast = self.fast;
 
         window.with_element_state(
             global_id.expect("AnimatedCollapse has ElementId"),
             |state: Option<(CollapseMotionState, Rc<Cell<Option<f32>>>)>, window| {
                 let now = Instant::now();
                 let (mut motion, cell) = state.unwrap_or_else(|| {
-                    (
-                        CollapseMotionState::new(open, now),
-                        Rc::new(Cell::new(None)),
-                    )
+                    let m = if fast {
+                        CollapseMotionState::new_fast(open, now)
+                    } else {
+                        CollapseMotionState::new(open, now)
+                    };
+                    (m, Rc::new(Cell::new(None)))
                 });
                 let frame = motion.step(open, cell.get(), now, reduce_motion);
                 if !frame.settled {
@@ -7094,6 +7110,277 @@ impl Element for ShortcutActionRow {
         cx: &mut App,
     ) {
         state.child.paint(window, cx);
+    }
+}
+
+pub type TextInputMouseDownHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+
+/// Single-line native search input with leading search icon, animated focus border,
+/// blinking caret, selection highlight, and animated clear button.
+#[derive(IntoElement)]
+pub struct SearchInput {
+    id: ElementId,
+    value: SharedString,
+    placeholder: SharedString,
+    focused: bool,
+    cursor: usize,
+    selection: std::ops::Range<usize>,
+    caret_active_at: Instant,
+    text_line: Option<Rc<RefCell<Option<ShapedLine>>>>,
+    text_origin_x: Option<Rc<RefCell<f32>>>,
+    palette: UiPalette,
+    on_mouse_down: Option<TextInputMouseDownHandler>,
+    on_clear: Option<ClickHandler>,
+}
+
+impl SearchInput {
+    pub fn new(id: impl Into<ElementId>, value: impl Into<SharedString>) -> Self {
+        let value = value.into();
+        let len = value.len();
+        Self {
+            id: id.into(),
+            value,
+            placeholder: SharedString::default(),
+            focused: false,
+            cursor: len,
+            selection: len..len,
+            caret_active_at: Instant::now(),
+            text_line: None,
+            text_origin_x: None,
+            palette: UiPalette::dark(),
+            on_mouse_down: None,
+            on_clear: None,
+        }
+    }
+
+    pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
+        self.placeholder = placeholder.into();
+        self
+    }
+
+    pub fn focused(mut self, focused: bool) -> Self {
+        self.focused = focused;
+        self
+    }
+
+    pub fn cursor(mut self, cursor: usize) -> Self {
+        self.cursor = cursor;
+        self
+    }
+
+    pub fn selection(mut self, selection: std::ops::Range<usize>) -> Self {
+        self.selection = selection;
+        self
+    }
+
+    pub fn caret_active_at(mut self, at: Instant) -> Self {
+        self.caret_active_at = at;
+        self
+    }
+
+    pub fn text_metrics(
+        mut self,
+        line: Rc<RefCell<Option<ShapedLine>>>,
+        origin_x: Rc<RefCell<f32>>,
+    ) -> Self {
+        self.text_line = Some(line);
+        self.text_origin_x = Some(origin_x);
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn on_mouse_down(
+        mut self,
+        handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_mouse_down = Some(Box::new(handler));
+        self
+    }
+
+    pub fn on_clear(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_clear = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for SearchInput {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let SearchInput {
+            id,
+            value,
+            placeholder,
+            focused,
+            cursor,
+            selection,
+            caret_active_at,
+            text_line,
+            text_origin_x,
+            palette,
+            on_mouse_down,
+            on_clear,
+        } = self;
+
+        let is_empty = value.is_empty();
+        let display_text: SharedString = if is_empty { placeholder } else { value };
+        let show_clear = !is_empty && on_clear.is_some();
+        let clear_id = ElementId::Name(SharedString::from(format!("{id:?}-clear")));
+        let clear_reveal_id = ElementId::Name(SharedString::from(format!("{id:?}-clear-reveal")));
+
+        let cursor_clamped = cursor.min(display_text.len());
+        let sel_start = selection.start.min(display_text.len());
+        let sel_end = selection.end.min(display_text.len());
+
+        let text_canvas = canvas(
+            |_bounds, _window, _cx| {},
+            move |bounds, (), window, cx| {
+                let font_size = px(14.0);
+                let line_height = px(20.0);
+                let text_color = if is_empty {
+                    palette.text_muted
+                } else {
+                    palette.text_primary
+                };
+                let text_style = window.text_style();
+                let run = TextRun {
+                    len: display_text.len(),
+                    font: text_style.font(),
+                    color: text_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window
+                    .text_system()
+                    .shape_line(display_text.clone(), font_size, &[run], None);
+                let delta_y = resolve_optical_baseline_delta(
+                    line.ascent,
+                    line.descent,
+                    font_size,
+                    line.runs.first().map(|r| r.font_id),
+                    window,
+                );
+                let box_y =
+                    bounds.origin.y + ((bounds.size.height - line_height) * 0.5).max(px(0.0));
+                let text_origin = point(bounds.origin.x, box_y + delta_y);
+
+                if let Some(ref origin_cell) = text_origin_x {
+                    *origin_cell.borrow_mut() = f32::from(bounds.origin.x);
+                }
+
+                if focused && !is_empty && sel_start != sel_end {
+                    let start_x = line.x_for_index(sel_start);
+                    let end_x = line.x_for_index(sel_end);
+                    let sel_bounds = Bounds::new(
+                        point(bounds.origin.x + start_x, box_y),
+                        size((end_x - start_x).max(px(2.0)), line_height),
+                    );
+                    window.paint_quad(fill(sel_bounds, palette.accent_bg.opacity(0.35)));
+                }
+
+                let _ = line.paint(text_origin, line_height, TextAlign::Left, None, window, cx);
+
+                if focused {
+                    let reduce_motion = cx.reduce_motion();
+                    let alpha = caret_blink_alpha(
+                        Instant::now().saturating_duration_since(caret_active_at),
+                        reduce_motion,
+                    );
+                    let caret_x = if is_empty {
+                        px(0.0)
+                    } else {
+                        line.x_for_index(cursor_clamped)
+                    };
+                    let caret_bounds = Bounds::new(
+                        point(bounds.origin.x + caret_x, box_y + px(1.0)),
+                        size(px(1.5), (line_height - px(2.0)).max(px(12.0))),
+                    );
+                    window.paint_quad(fill(caret_bounds, palette.link_hover.opacity(alpha)));
+                    if !reduce_motion {
+                        window.request_animation_frame();
+                    }
+                }
+
+                if let Some(ref line_cell) = text_line {
+                    if is_empty {
+                        *line_cell.borrow_mut() = None;
+                    } else {
+                        *line_cell.borrow_mut() = Some(line);
+                    }
+                }
+            },
+        )
+        .w_full()
+        .h(px(22.0));
+
+        let clear_wrap = AnimatedHorizontalReveal::new(clear_reveal_id, show_clear, move || {
+            let mut btn = IconButton::new(clear_id, IconGlyph::Close)
+                .box_size(20.0)
+                .icon_size(12.0)
+                .ghost()
+                .palette(palette);
+            if let Some(cb) = on_clear {
+                btn = btn.on_click(cb);
+            }
+            div()
+                .flex_shrink_0()
+                .cursor_default()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(btn)
+        })
+        .leading_gap_px(4.0);
+
+        let bg_rest = palette.card_bg;
+        let bg_hover = lerp_hsla(palette.card_bg, palette.card_hover_bg, 0.55);
+        let border_rest = palette.card_border;
+        let border_focus = palette.accent_border;
+
+        InteractiveMotion::new(id.clone(), move |frame: MotionFrame| {
+            let bg = lerp_hsla(bg_rest, bg_hover, frame.hover.max(frame.active * 0.4));
+            let border = lerp_hsla(border_rest, border_focus, frame.active);
+            let icon_color = lerp_hsla(palette.text_muted, palette.text_primary, frame.active);
+
+            let mut row = div()
+                .id(id)
+                .w_full()
+                .h(px(34.0))
+                .px(px(10.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .rounded(px(8.0))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .overflow_hidden()
+                .cursor_text()
+                .child(
+                    div().flex_shrink_0().child(
+                        VectorIcon::new(IconGlyph::Search)
+                            .size(14.0)
+                            .color(icon_color),
+                    ),
+                )
+                .child(div().flex_1().min_w(px(0.0)).child(text_canvas))
+                .child(clear_wrap);
+
+            if let Some(handler) = on_mouse_down {
+                row = row.on_mouse_down(MouseButton::Left, handler);
+            }
+
+            row
+        })
+        .active(focused)
+        .pressable(false)
+        .hover_spring(Some(effects_fast_spring()))
+        .active_spring(Some(effects_fast_spring()))
     }
 }
 

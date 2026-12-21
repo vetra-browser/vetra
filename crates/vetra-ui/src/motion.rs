@@ -925,6 +925,7 @@ pub struct CollapseFrame {
 enum CollapseDynamicsKind {
     VerticalSpoiler,
     InlineHorizontal,
+    FastFilter,
 }
 
 /// Physical expand/collapse motion state for vertical spoilers (`DisclosureCard`, `AnimatedCollapse`)
@@ -954,6 +955,10 @@ impl CollapseMotionState {
 
     pub fn new_inline(initial_open: bool, now: Instant) -> Self {
         Self::with_kind(CollapseDynamicsKind::InlineHorizontal, initial_open, now)
+    }
+
+    pub fn new_fast(initial_open: bool, now: Instant) -> Self {
+        Self::with_kind(CollapseDynamicsKind::FastFilter, initial_open, now)
     }
 
     fn with_kind(kind: CollapseDynamicsKind, initial_open: bool, now: Instant) -> Self {
@@ -1052,6 +1057,20 @@ impl CollapseMotionState {
                     self.lead_target = target;
                     let cfg =
                         spring_for_duration_ms(190, 1.0).unwrap_or_else(effects_standard_spring);
+                    self.spring = cfg.step(self.spring, target, dt);
+                    if cfg.is_settled(self.spring, target, settle_eps) {
+                        self.spring = SpringState {
+                            position: target,
+                            velocity: 0.0,
+                        };
+                        self.settled = true;
+                    }
+                }
+                CollapseDynamicsKind::FastFilter => {
+                    self.pending_kick = false;
+                    self.lead_target = target;
+                    let cfg =
+                        spring_for_duration_ms(135, 1.0).unwrap_or_else(effects_fast_spring);
                     self.spring = cfg.step(self.spring, target, dt);
                     if cfg.is_settled(self.spring, target, settle_eps) {
                         self.spring = SpringState {
