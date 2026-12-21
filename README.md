@@ -67,6 +67,7 @@ Verified CEF `.tar.bz2` archives are cached in `%LOCALAPPDATA%\Vetra\cef-cache` 
 
 On first launch, Vetra seeds a per-user profile directory (`%LOCALAPPDATA%\Vetra\profile` on Windows, `~/Library/Application Support/Vetra/profile` on macOS, `$XDG_DATA_HOME/vetra/profile` or `~/.local/share/vetra/profile` on Linux; overridable via `VETRA_PROFILE_DIR` and accessible directly from `vetra://about`) with live hot-reloaded configuration files:
 
+- `settings.cfg` — general preferences, tab behavior/sizing, and multi-binding keyboard shortcuts (`shortcut.<action> = ...`, layout-independent across Latin and Cyrillic layouts), editable visually in `vetra://settings` or in a text editor with live hot-reload.
 - `theme.css` — overrides-only CSS layered on top of Vetra's default theme. Edit colors, gradients, spacing, border radii, transitions, panel order, or visibility and save to hot-reload the native GPU UI immediately.
 - `init.js` — QuickJS (`ES2020+`) script hot-reloaded on save for custom shortcuts, panel automation, and tab hooks (empty of active code by default; user edits are preserved across updates):
   - `vetra.bind(shortcut, handler)` — layout-independent hotkeys (e.g. `"Ctrl+B"`, `"Ctrl+Shift+S"` across Latin and Cyrillic keyboard layouts).
