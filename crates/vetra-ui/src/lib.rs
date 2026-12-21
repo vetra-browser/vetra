@@ -56,8 +56,9 @@ use crate::style_bridge::{
     resolve_css_motion_springs, resolve_interactive_style,
 };
 use crate::widgets::{
-    IconGlyph, SelectState, UiLabel, UiPalette, VectorIcon, resolve_optical_baseline_delta,
-    sync_window_hover_state,
+    IconGlyph, SelectState, SmoothScrollHandle, UiLabel, UiPalette, VectorIcon,
+    keyboard_scroll_target_top, new_smooth_scroll_handle, resolve_optical_baseline_delta,
+    sync_window_hover_state, system_prefers_overlay_scrollbars,
 };
 
 const APP_NAME: &str = "Vetra";
@@ -1796,10 +1797,14 @@ struct VetraWindow {
     window_hwnd: Arc<AtomicUsize>,
     window_scale_bits: Arc<AtomicU32>,
     settings: AppSettings,
+    prefers_overlay_scrollbars: bool,
     select_state: SelectState,
     settings_scroll: ScrollHandle,
+    settings_smooth_scroll: SmoothScrollHandle,
     about_scroll: ScrollHandle,
+    about_smooth_scroll: SmoothScrollHandle,
     credits_scroll: ScrollHandle,
+    credits_smooth_scroll: SmoothScrollHandle,
     credits_expanded: HashSet<String>,
     menu_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     menu_popup_opening: bool,
@@ -2057,10 +2062,14 @@ impl VetraWindow {
             window_hwnd,
             window_scale_bits,
             settings,
+            prefers_overlay_scrollbars: system_prefers_overlay_scrollbars(),
             select_state: SelectState::new(),
             settings_scroll: ScrollHandle::new(),
+            settings_smooth_scroll: new_smooth_scroll_handle(),
             about_scroll: ScrollHandle::new(),
+            about_smooth_scroll: new_smooth_scroll_handle(),
             credits_scroll: ScrollHandle::new(),
+            credits_smooth_scroll: new_smooth_scroll_handle(),
             credits_expanded: HashSet::new(),
             menu_btn_bounds: Rc::new(RefCell::new(None)),
             menu_popup_opening: false,
@@ -3749,6 +3758,51 @@ impl VetraWindow {
             return;
         }
 
+        if !ctrl
+            && !alt
+            && !self.select_state.has_open()
+            && let Some(internal_page) = self.state.active_tab().and_then(|t| t.internal_page())
+        {
+            let (scroll_handle, smooth_scroll) = match internal_page {
+                InternalPage::Settings => (&self.settings_scroll, &self.settings_smooth_scroll),
+                InternalPage::About => (&self.about_scroll, &self.about_smooth_scroll),
+                InternalPage::Credits => (&self.credits_scroll, &self.credits_smooth_scroll),
+            };
+            let max_scroll_px = f32::from(scroll_handle.max_offset().y).max(0.0);
+            let actual_top = (-f32::from(scroll_handle.offset().y)).clamp(0.0, max_scroll_px);
+            let base_top = {
+                let s = smooth_scroll.borrow();
+                if s.active {
+                    s.target_top_px
+                } else {
+                    actual_top
+                }
+            };
+            let chrome_bottom = (*self.expanded_chrome_bottom_y.borrow()).max(0.0);
+            let page_viewport_h =
+                (f32::from(window.viewport_size().height) - chrome_bottom).max(120.0);
+            if let Some(next_target) = keyboard_scroll_target_top(
+                &key_canonical,
+                shift,
+                base_top,
+                page_viewport_h,
+                max_scroll_px,
+            ) {
+                let reduce = should_reduce_motion(&self.settings);
+                let out = smooth_scroll.borrow_mut().animate_to_target(
+                    next_target,
+                    actual_top,
+                    max_scroll_px,
+                    reduce,
+                );
+                if reduce {
+                    scroll_handle.set_offset(point(px(0.0), px(-out)));
+                }
+                cx.notify();
+                return;
+            }
+        }
+
         if let Some(shortcut) = format_shortcut(ctrl, shift, alt, &ks.key) {
             if event.is_held {
                 return;
@@ -4465,6 +4519,8 @@ impl VetraWindow {
                         palette,
                         language: self.settings.language,
                         scroll_handle: self.settings_scroll.clone(),
+                        smooth_scroll: self.settings_smooth_scroll.clone(),
+                        overlay_scrollbars: self.prefers_overlay_scrollbars,
                         language_select_open: self.select_state.is_open("setting-language-select"),
                         animations: self.settings.animations,
                         restore_previous_tabs: self.settings.restore_previous_tabs,
@@ -4520,6 +4576,8 @@ impl VetraWindow {
                         palette,
                         language: self.settings.language,
                         scroll_handle: self.about_scroll.clone(),
+                        smooth_scroll: self.about_smooth_scroll.clone(),
+                        overlay_scrollbars: self.prefers_overlay_scrollbars,
                         app_name: APP_NAME.to_string(),
                         version: self.config.app_version.clone(),
                         author_label: APP_AUTHOR_LABEL.to_string(),
@@ -4546,6 +4604,8 @@ impl VetraWindow {
                         palette,
                         language: self.settings.language,
                         scroll_handle: self.credits_scroll.clone(),
+                        smooth_scroll: self.credits_smooth_scroll.clone(),
+                        overlay_scrollbars: self.prefers_overlay_scrollbars,
                         engine_display: engine_info.display_name,
                         engine_source_label: engine_info.source_label,
                         engine_source_url: engine_info.source_url,

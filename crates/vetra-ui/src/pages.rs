@@ -14,9 +14,10 @@ use crate::motion::{
     m3_emphasized_decelerate, spatial_fast_spring,
 };
 use crate::widgets::{
-    ABOUT_APP_ICON_SIZE_PX, AppIcon, ClickHandler, DisclosureCard, Divider, IconGlyph, KeyValueRow,
-    LicenseNoticeBox, SectionHeader, Select, SelectOption, SettingRow, SettingToggleRow, TextLink,
-    UiPalette, VectorIcon, VerticalScrollbar,
+    ABOUT_APP_ICON_SIZE_PX, AppIcon, ClickHandler, DisclosureCard, Divider,
+    FLUENT_SCROLLBAR_THICKNESS_PX, IconGlyph, KeyValueRow, LicenseNoticeBox, SectionHeader, Select,
+    SelectOption, SettingRow, SettingToggleRow, SmoothScrollHandle, TextLink, UiPalette,
+    VectorIcon, VerticalScrollbar,
 };
 
 pub type SelectDismissHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
@@ -24,55 +25,68 @@ pub type LanguageSelectHandler = Rc<dyn Fn(&Language, &mut Window, &mut App)>;
 pub type OpenUrlHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 pub type ToggleSectionHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
-fn page_shell(
+struct PageShellConfig {
     scroll_id: &'static str,
     scrollbar_id: &'static str,
     scroll_handle: ScrollHandle,
+    smooth_scroll: SmoothScrollHandle,
+    overlay_scrollbars: bool,
     anim_id: &'static str,
     palette: UiPalette,
-    content: impl IntoElement,
-) -> impl IntoElement {
+}
+
+fn page_shell(cfg: PageShellConfig, content: impl IntoElement) -> impl IntoElement {
+    let mut scroll_col = div()
+        .id(cfg.scroll_id)
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .overflow_y_scroll()
+        .track_scroll(&cfg.scroll_handle)
+        .on_scroll(|_, window, _| window.refresh());
+    if !cfg.overlay_scrollbars {
+        scroll_col = scroll_col.pr(px(FLUENT_SCROLLBAR_THICKNESS_PX));
+    }
+
     div()
         .relative()
         .size_full()
-        .bg(palette.window_bg)
-        .text_color(palette.text_primary)
+        .bg(cfg.palette.window_bg)
+        .text_color(cfg.palette.text_primary)
         .child(
-            div()
-                .id(scroll_id)
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .overflow_y_scroll()
-                .track_scroll(&scroll_handle)
-                .on_scroll(|_, window, _| window.refresh())
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(760.0))
-                        .flex_shrink_0()
-                        .px(px(36.0))
-                        .py(px(32.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(18.0))
-                        .child(content)
-                        .with_animation(
-                            anim_id,
-                            Animation::new(PAGE_ENTER_DURATION)
-                                .with_easing(m3_emphasized_decelerate),
-                            |el, t| el.opacity(t).mt(px(8.0 * (1.0 - t))),
-                        ),
-                ),
+            scroll_col.child(
+                div()
+                    .w_full()
+                    .max_w(px(760.0))
+                    .flex_shrink_0()
+                    .px(px(36.0))
+                    .py(px(32.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.0))
+                    .child(content)
+                    .with_animation(
+                        cfg.anim_id,
+                        Animation::new(PAGE_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
+                        |el, t| el.opacity(t).mt(px(8.0 * (1.0 - t))),
+                    ),
+            ),
         )
-        .child(VerticalScrollbar::new(scrollbar_id, scroll_handle).palette(palette))
+        .child(
+            VerticalScrollbar::new(cfg.scrollbar_id, cfg.scroll_handle)
+                .smooth_scroll(cfg.smooth_scroll)
+                .overlay(cfg.overlay_scrollbars)
+                .palette(cfg.palette),
+        )
 }
 
 pub struct SettingsPageData {
     pub palette: UiPalette,
     pub language: Language,
     pub scroll_handle: ScrollHandle,
+    pub smooth_scroll: SmoothScrollHandle,
+    pub overlay_scrollbars: bool,
     pub language_select_open: bool,
     pub animations: bool,
     pub restore_previous_tabs: bool,
@@ -98,6 +112,8 @@ pub fn render_settings_page(
         palette,
         language,
         scroll_handle,
+        smooth_scroll,
+        overlay_scrollbars,
         language_select_open,
         animations,
         restore_previous_tabs,
@@ -209,11 +225,15 @@ pub fn render_settings_page(
         );
 
     page_shell(
-        "page-scroll-settings",
-        "page-scrollbar-settings",
-        scroll_handle,
-        "page-enter-settings",
-        palette,
+        PageShellConfig {
+            scroll_id: "page-scroll-settings",
+            scrollbar_id: "page-scrollbar-settings",
+            scroll_handle,
+            smooth_scroll,
+            overlay_scrollbars,
+            anim_id: "page-enter-settings",
+            palette,
+        },
         body,
     )
 }
@@ -226,6 +246,8 @@ pub struct AboutPageData {
     pub palette: UiPalette,
     pub language: Language,
     pub scroll_handle: ScrollHandle,
+    pub smooth_scroll: SmoothScrollHandle,
+    pub overlay_scrollbars: bool,
     pub app_name: String,
     pub version: String,
     pub author_label: String,
@@ -290,6 +312,8 @@ pub fn render_about_page(data: AboutPageData, actions: AboutPageActions) -> impl
         palette,
         language,
         scroll_handle,
+        smooth_scroll,
+        overlay_scrollbars,
         app_name,
         ..
     } = data;
@@ -381,11 +405,15 @@ pub fn render_about_page(data: AboutPageData, actions: AboutPageActions) -> impl
         );
 
     page_shell(
-        "page-scroll-about",
-        "page-scrollbar-about",
-        scroll_handle,
-        "page-enter-about",
-        palette,
+        PageShellConfig {
+            scroll_id: "page-scroll-about",
+            scrollbar_id: "page-scrollbar-about",
+            scroll_handle,
+            smooth_scroll,
+            overlay_scrollbars,
+            anim_id: "page-enter-about",
+            palette,
+        },
         body,
     )
 }
@@ -398,6 +426,8 @@ pub struct CreditsPageData {
     pub palette: UiPalette,
     pub language: Language,
     pub scroll_handle: ScrollHandle,
+    pub smooth_scroll: SmoothScrollHandle,
+    pub overlay_scrollbars: bool,
     pub engine_display: String,
     pub engine_source_label: Option<String>,
     pub engine_source_url: Option<String>,
@@ -598,6 +628,8 @@ pub fn render_credits_page(data: CreditsPageData, actions: CreditsPageActions) -
         palette,
         language,
         scroll_handle,
+        smooth_scroll,
+        overlay_scrollbars,
         engine_display,
         engine_source_label,
         engine_source_url,
@@ -757,11 +789,15 @@ pub fn render_credits_page(data: CreditsPageData, actions: CreditsPageActions) -
         .child(std_licenses_card);
 
     page_shell(
-        "page-scroll-credits",
-        "page-scrollbar-credits",
-        scroll_handle,
-        "page-enter-credits",
-        palette,
+        PageShellConfig {
+            scroll_id: "page-scroll-credits",
+            scrollbar_id: "page-scrollbar-credits",
+            scroll_handle,
+            smooth_scroll,
+            overlay_scrollbars,
+            anim_id: "page-enter-credits",
+            palette,
+        },
         body,
     )
 }
@@ -769,6 +805,7 @@ pub fn render_credits_page(data: CreditsPageData, actions: CreditsPageActions) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::widgets::new_smooth_scroll_handle;
     use gpui::SvgRenderer;
     use std::sync::Arc;
 
@@ -792,6 +829,8 @@ mod tests {
                     palette: UiPalette::dark(),
                     language: *lang,
                     scroll_handle: ScrollHandle::new(),
+                    smooth_scroll: new_smooth_scroll_handle(),
+                    overlay_scrollbars: false,
                     app_name: "Vetra".to_string(),
                     version: "0.1.0".to_string(),
                     author_label: APP_AUTHOR_LABEL.to_string(),
@@ -815,6 +854,8 @@ mod tests {
             palette: UiPalette::dark(),
             language: Language::Russian,
             scroll_handle: ScrollHandle::new(),
+            smooth_scroll: new_smooth_scroll_handle(),
+            overlay_scrollbars: false,
             app_name: "Vetra".to_string(),
             version: "0.1.0".to_string(),
             author_label: APP_AUTHOR_LABEL.to_string(),
@@ -870,6 +911,8 @@ mod tests {
                         palette: UiPalette::dark(),
                         language: *lang,
                         scroll_handle: ScrollHandle::new(),
+                        smooth_scroll: new_smooth_scroll_handle(),
+                        overlay_scrollbars: false,
                         engine_display: "CEF 158.0.7+g8900448 (Chromium 158.0.8127.108)"
                             .to_string(),
                         engine_source_label: Some(

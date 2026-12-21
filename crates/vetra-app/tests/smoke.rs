@@ -3117,3 +3117,236 @@ fn persists_and_restores_window_position_size_and_maximized_state_on_close() {
         "expected launch 3 (with restore_previous_tabs=false) to still restore maximized state ({is_maximized_3}) and pre-maximize size ({restored_w_3}x{restored_h_3} vs {expected_w_1}x{expected_h_1})\nSESSION2:\n{session2_raw}"
     );
 }
+
+#[test]
+#[cfg(all(target_os = "windows", feature = "cef"))]
+fn cef_scrollbars_use_permanent_fluent_scrollbar_by_default() {
+    let _live_guard = lock_live_smoke();
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    const SCROLLBAR_PROBE_HTML: &[u8] = br#"<!doctype html>
+<html><head><title>Scrollbar Probe</title>
+<style>html, body { margin: 0; padding: 0; height: 3200px; overflow-y: scroll; }</style>
+</head><body>
+<div style="height: 3200px;">Tall content</div>
+<script>
+window.addEventListener('load', () => {
+  requestAnimationFrame(() => {
+    const gutter = window.innerWidth - document.documentElement.clientWidth;
+    fetch('/report?gutter=' + encodeURIComponent(String(gutter)));
+  });
+});
+</script>
+</body></html>"#;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local scrollbar probe server");
+    listener
+        .set_nonblocking(true)
+        .expect("set listener nonblocking");
+    let port = listener.local_addr().expect("local_addr").port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_server = stop.clone();
+    let captured_query: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let captured_for_server = captured_query.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        while !stop_for_server.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    let (status, content_type, body): (&str, &str, &[u8]) = if let Some(query) =
+                        target.strip_prefix("/report?")
+                    {
+                        *captured_for_server.lock().expect("query lock") = Some(query.to_string());
+                        ("200 OK", "text/plain", b"ok")
+                    } else if target == "/scrollbar" {
+                        ("200 OK", "text/html; charset=utf-8", SCROLLBAR_PROBE_HTML)
+                    } else {
+                        ("404 Not Found", "text/plain", b"not found")
+                    };
+
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let work_dir = unique_work_dir("cef-scrollbar");
+    let profile_dir = work_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+
+    let stdout_path = work_dir.join("stdout.log");
+    let stderr_path = work_dir.join("stderr.log");
+    let mut child = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .stdout(Stdio::from(File::create(&stdout_path).expect("stdout.log")))
+        .stderr(Stdio::from(File::create(&stderr_path).expect("stderr.log")))
+        .spawn()
+        .expect("spawn vetra binary");
+
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < ready_deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "vetra exited prematurely before GPUI window opened"
+        );
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("GPUI window opened") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    std::thread::sleep(Duration::from_millis(350));
+
+    let probe_url = format!("http://127.0.0.1:{port}/scrollbar");
+    std::fs::write(
+        profile_dir.join("init.js"),
+        format!("vetra.tabs.navigate(\"{probe_url}\");\n"),
+    )
+    .expect("write scrollbar probe init.js");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if child.try_wait().expect("poll child").is_some() {
+            break;
+        }
+        if captured_query.lock().expect("query lock").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server_thread.join();
+
+    let pid = child.id();
+    let hwnd = find_live_gpui_window_hwnd(pid);
+    // Also exercise `vetra://credits` smooth wheel + keyboard scrolling + overlay fade timer on the
+    // live GPUI window before closing so any RefCell or animation-frame regression fails here.
+    std::fs::write(
+        profile_dir.join("init.js"),
+        "vetra.tabs.navigate(\"vetra://credits\");\n",
+    )
+    .expect("navigate to vetra://credits");
+    std::thread::sleep(Duration::from_millis(250));
+    if !hwnd.is_null() {
+        const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
+        const WM_KEYDOWN_MSG: u32 = 0x0100;
+        const WM_KEYUP_MSG: u32 = 0x0101;
+        const VK_NEXT_KEY: usize = 0x22;
+        const VK_END_KEY: usize = 0x23;
+        const VK_HOME_KEY: usize = 0x24;
+        // Two wheel notches down (`-120` each in high word) at client `(300, 300)`, then PageDown/End/Home.
+        let wheel_down_wparam = ((-120i16 as u16 as usize) << 16) & 0xFFFF_0000;
+        let wheel_lparam: isize = (300 << 16) | 300;
+        unsafe {
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                WM_MOUSEWHEEL_MSG,
+                wheel_down_wparam,
+                wheel_lparam,
+            );
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                WM_MOUSEWHEEL_MSG,
+                wheel_down_wparam,
+                wheel_lparam,
+            );
+            for vk in [VK_NEXT_KEY, VK_END_KEY, VK_HOME_KEY] {
+                let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd,
+                    WM_KEYDOWN_MSG,
+                    vk,
+                    0,
+                );
+                let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd,
+                    WM_KEYUP_MSG,
+                    vk,
+                    0,
+                );
+            }
+        }
+        // Wait past the 750ms overlay fade delay to exercise timer wakeup + fade-out completion.
+        std::thread::sleep(Duration::from_millis(920));
+    }
+
+    if !hwnd.is_null() {
+        unsafe {
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                0,
+                0,
+            );
+        }
+    }
+    let close_deadline = Instant::now() + Duration::from_secs(6);
+    let mut clean = false;
+    while Instant::now() < close_deadline {
+        if child.try_wait().expect("poll exit").is_some() {
+            clean = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    if !clean {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    assert!(
+        clean,
+        "expected clean close after scrollbar probe\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    let query = captured_query
+        .lock()
+        .expect("query lock")
+        .clone()
+        .unwrap_or_else(|| {
+            panic!("scrollbar probe did not report back\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
+        });
+    let gutter_px: i32 = query
+        .strip_prefix("gutter=")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("unexpected scrollbar probe query: {query:?}"));
+
+    assert!(
+        gutter_px >= 12,
+        "expected permanent Fluent scrollbar gutter (~15px) by default on websites, got {gutter_px}px"
+    );
+}
