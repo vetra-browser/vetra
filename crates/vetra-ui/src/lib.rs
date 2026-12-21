@@ -72,7 +72,7 @@ const TAB_OPEN_PRUNE_AFTER: Duration = Duration::from_millis(240);
 const MAX_CLOSING_TAB_GHOSTS: usize = 8;
 const TAB_CONTROL_INNER_HEIGHT_PX: f32 = 18.0;
 const TAB_FAVICON_SIZE_PX: f32 = 16.0;
-const TAB_DISCARDED_ICON_SIZE_PX: f32 = 12.0;
+const TAB_UNLOADED_ICON_SIZE_PX: f32 = 12.0;
 const DEFAULT_TAB_INNER_GAP_PX: f32 = 6.0;
 const DEFAULT_TAB_FONT_SIZE_PX: f32 = 13.0;
 const TAB_SCROLL_BTN_WIDTH_PX: f32 = 24.0;
@@ -135,7 +135,7 @@ fn resolve_tab_leading_visual(
         Some(InternalPage::About) => TabLeadingVisual::Internal(IconGlyph::Info),
         Some(InternalPage::Credits) => TabLeadingVisual::Internal(IconGlyph::FileText),
         None => {
-            if tab.lifecycle != TabLifecycle::Discarded && tab.is_loading {
+            if tab.lifecycle != TabLifecycle::Unloaded && tab.is_loading {
                 TabLeadingVisual::LoadingSpinner
             } else if has_decoded_favicon {
                 TabLeadingVisual::SiteFavicon
@@ -151,8 +151,8 @@ fn tab_css_classes(tab: &vetra_core::Tab, is_active: bool) -> Vec<&'static str> 
     if is_active {
         classes.push("active");
     }
-    if tab.lifecycle == TabLifecycle::Discarded {
-        classes.push("discarded");
+    if tab.lifecycle == TabLifecycle::Unloaded {
+        classes.push("unloaded");
     } else if !tab.is_internal() && tab.is_loading {
         classes.push("loading");
     }
@@ -1771,7 +1771,7 @@ struct ClosingTabVisual {
     ghost: ClosingTabGhost,
     title: String,
     classes: Vec<&'static str>,
-    is_discarded: bool,
+    is_unloaded: bool,
     leading: TabLeadingVisual,
     favicon: Option<Arc<RenderImage>>,
 }
@@ -2009,7 +2009,7 @@ impl VetraWindow {
         engine_rc.set_pump_wake_signal(Some(pump_wake.clone()));
 
         // Event-driven UI/engine pump loop (woken in <1ms by `PumpWakeSignal` on CEF IPC
-        // or queued `EngineOp`s, with a 16ms idle ceiling for hot-reload and tab discard).
+        // or queued `EngineOp`s, with a 16ms idle ceiling for hot-reload and tab unload).
         // Pump the engine OUTSIDE `this.update_in` so Win32 messages dispatched by CEF
         // cannot re-enter GPUI while `App` is mutably borrowed.
         let engine_for_pump = engine_rc.clone();
@@ -2637,7 +2637,7 @@ impl VetraWindow {
                 } => {
                     if let Some(tab) = self.state.tab_mut(tab_id)
                         && !tab.is_internal()
-                        && tab.lifecycle != TabLifecycle::Discarded
+                        && tab.lifecycle != TabLifecycle::Unloaded
                         && (tab.is_loading != is_loading
                             || tab.can_go_back != can_go_back
                             || tab.can_go_forward != can_go_forward)
@@ -2755,16 +2755,16 @@ impl VetraWindow {
             }
         }
 
-        // 4. Periodic idle tab discard sweep (every 5 seconds when automatic discard is enabled).
+        // 4. Periodic idle tab unload sweep (every 5 seconds when automatic unload is enabled).
         let now = Instant::now();
-        if self.state.discard_policy.enabled
+        if self.state.unload_policy.enabled
             && now.saturating_duration_since(self.last_sweep) >= Duration::from_secs(5)
         {
             self.last_sweep = now;
-            let discarded = self.state.sweep_idle_tabs(now);
-            if !discarded.is_empty() {
-                for id in &discarded {
-                    let _ = self.engine.discard_tab(*id);
+            let unloaded = self.state.sweep_idle_tabs(now);
+            if !unloaded.is_empty() {
+                for id in &unloaded {
+                    let _ = self.engine.unload_tab(*id);
                 }
                 needs_redraw = true;
             }
@@ -2902,7 +2902,7 @@ impl VetraWindow {
         }
         if let Some((idx, tab)) = self.state.tabs.iter().enumerate().find(|(_, t)| t.id == id) {
             let is_active = self.state.active_tab == Some(id);
-            let is_discarded = tab.lifecycle == TabLifecycle::Discarded;
+            let is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
             let classes = tab_css_classes(tab, is_active);
             let leading = resolve_tab_leading_visual(tab, self.tab_favicons.contains_key(&id));
             let favicon = self.tab_favicons.get(&id).cloned();
@@ -2932,7 +2932,7 @@ impl VetraWindow {
                 },
                 title: tab.title.clone(),
                 classes,
-                is_discarded,
+                is_unloaded,
                 leading,
                 favicon,
             });
@@ -3008,7 +3008,7 @@ impl VetraWindow {
             }
             self.tab_favicons.remove(&tab_id);
             self.fullscreen.forget_tab(tab_id);
-            let _ = self.engine.discard_tab(tab_id);
+            let _ = self.engine.unload_tab(tab_id);
             let _ = self.engine.set_active_tab(None);
             let _ = self.engine.focus_host();
         } else {
@@ -3563,10 +3563,10 @@ impl VetraWindow {
                 BrowserCommand::SetPanelVisible { panel, visible } => {
                     self.state.set_panel_visible(&panel, visible);
                 }
-                BrowserCommand::DiscardInactiveTabs => {
-                    let discarded = self.state.discard_all_inactive();
-                    for id in &discarded {
-                        let _ = self.engine.discard_tab(*id);
+                BrowserCommand::UnloadInactiveTabs => {
+                    let unloaded = self.state.unload_all_inactive();
+                    for id in &unloaded {
+                        let _ = self.engine.unload_tab(*id);
                     }
                 }
                 BrowserCommand::OpenTab { url } => {
@@ -3575,11 +3575,11 @@ impl VetraWindow {
                     if self.settings.animations {
                         self.opening_tabs.insert(id, Instant::now());
                     }
-                    let discarded = self.state.activate_tab(id);
+                    let unloaded = self.state.activate_tab(id);
                     debug!(tab_id = ?id, "Activated tab");
                     self.pending_reveal_tab.set(self.state.active_tab);
-                    for dead_id in discarded {
-                        let _ = self.engine.discard_tab(dead_id);
+                    for dead_id in unloaded {
+                        let _ = self.engine.unload_tab(dead_id);
                     }
                     if let Some(tab) = self.state.active_tab() {
                         self.address_input.set_text(tab.url.clone());
@@ -3592,12 +3592,12 @@ impl VetraWindow {
                         self.record_closing_tab(active);
                         self.tab_favicons.remove(&active);
                         self.fullscreen.forget_tab(active);
-                        let _ = self.engine.discard_tab(active);
+                        let _ = self.engine.unload_tab(active);
                         let next = self.state.close_tab(active);
                         if let Some(next_id) = next {
-                            let discarded = self.state.activate_tab(next_id);
-                            for dead_id in discarded {
-                                let _ = self.engine.discard_tab(dead_id);
+                            let unloaded = self.state.activate_tab(next_id);
+                            for dead_id in unloaded {
+                                let _ = self.engine.unload_tab(dead_id);
                             }
                             debug!(tab_id = ?next_id, "Activated tab");
                         } else {
@@ -3629,11 +3629,11 @@ impl VetraWindow {
                         && !is_tab_already_active(&self.state, target_id)
                     {
                         self.select_state.dismiss();
-                        let discarded = self.state.activate_tab(target_id);
+                        let unloaded = self.state.activate_tab(target_id);
                         debug!(tab_id = ?target_id, "Activated tab");
                         self.pending_reveal_tab.set(self.state.active_tab);
-                        for dead_id in discarded {
-                            let _ = self.engine.discard_tab(dead_id);
+                        for dead_id in unloaded {
+                            let _ = self.engine.unload_tab(dead_id);
                         }
                         if let Some(tab) = self.state.active_tab() {
                             self.address_input.set_text(tab.url.clone());
@@ -4215,7 +4215,7 @@ impl VetraWindow {
 
         for (idx, tab) in self.state.tabs.iter().enumerate() {
             let is_active = self.state.active_tab == Some(tab.id);
-            let is_discarded = tab.lifecycle == TabLifecycle::Discarded;
+            let is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
             let inactive_classes = tab_css_classes(tab, false);
             let active_classes = tab_css_classes(tab, true);
 
@@ -4255,10 +4255,10 @@ impl VetraWindow {
                 tab_pad_border_x,
                 tab_gap_px,
                 tab_font_size_px,
-                is_discarded,
+                is_unloaded,
             );
             let full_title = SharedString::from(tab.title.clone());
-            let leading_el = self.render_tab_favicon(tab, is_discarded);
+            let leading_el = self.render_tab_favicon(tab, is_unloaded);
             let widths_slot = self.tab_widths.clone();
 
             let on_close = cx.listener(move |this, _, _, cx| {
@@ -4318,9 +4318,9 @@ impl VetraWindow {
 
                     tab_el = tab_el.child(leading_el);
 
-                    if compact.show_discarded_icon {
+                    if compact.show_unloaded_icon {
                         tab_el = tab_el.child(div().flex_shrink_0().flex().items_center().child(
-                            VectorIcon::new(IconGlyph::Snowflake).size(TAB_DISCARDED_ICON_SIZE_PX),
+                            VectorIcon::new(IconGlyph::Snowflake).size(TAB_UNLOADED_ICON_SIZE_PX),
                         ));
                     }
 
@@ -4385,13 +4385,13 @@ impl VetraWindow {
                 ghost_pad_border_x,
                 ghost_gap_px,
                 ghost_font_size_px,
-                ghost_vis.is_discarded,
+                ghost_vis.is_unloaded,
             );
             let leading = render_static_tab_leading_visual(
                 ghost_vis.ghost.id,
                 ghost_vis.leading,
                 ghost_vis.favicon.clone(),
-                ghost_vis.is_discarded,
+                ghost_vis.is_unloaded,
                 false,
             );
             let mut ghost_el = apply_style(div().flex().flex_row(), &ghost_style.base)
@@ -4406,7 +4406,7 @@ impl VetraWindow {
                 .gap(px(ghost_gap_px))
                 .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX))
                 .child(leading);
-            if compact.show_discarded_icon {
+            if compact.show_unloaded_icon {
                 ghost_el = ghost_el.child(
                     div()
                         .flex_shrink_0()
@@ -4609,13 +4609,13 @@ impl VetraWindow {
         bar.child(new_tab_btn)
     }
 
-    fn render_tab_favicon(&self, tab: &vetra_core::Tab, is_discarded: bool) -> gpui::Div {
+    fn render_tab_favicon(&self, tab: &vetra_core::Tab, is_unloaded: bool) -> gpui::Div {
         let leading = resolve_tab_leading_visual(tab, self.tab_favicons.contains_key(&tab.id));
         render_static_tab_leading_visual(
             tab.id,
             leading,
             self.tab_favicons.get(&tab.id).cloned(),
-            is_discarded,
+            is_unloaded,
             true,
         )
     }
@@ -5379,8 +5379,8 @@ fn resolve_theme_min_tab_width_px(stylesheet: &StyleSheet) -> u16 {
     let variants: [&[&str]; 4] = [
         &["tab"],
         &["tab", "active"],
-        &["tab", "discarded"],
-        &["tab", "discarded", "active"],
+        &["tab", "unloaded"],
+        &["tab", "unloaded", "active"],
     ];
     let mut required_px = vetra_core::TAB_MIN_WIDTH_LOWER_PX as f32;
     for classes in variants {
@@ -5784,7 +5784,7 @@ fn compute_reveal_tab_scroll_target(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TabCompactChrome {
-    show_discarded_icon: bool,
+    show_unloaded_icon: bool,
     show_title: bool,
 }
 
@@ -5793,7 +5793,7 @@ fn resolve_tab_compact_chrome(
     pad_border_x: f32,
     tab_gap_px: f32,
     font_size_px: f32,
-    is_discarded: bool,
+    is_unloaded: bool,
 ) -> TabCompactChrome {
     let gap = tab_gap_px.max(0.0);
     let fs = font_size_px.max(10.0);
@@ -5803,11 +5803,11 @@ fn resolve_tab_compact_chrome(
     let min_title_px = (fs * 0.85).max(10.0);
     let show_title = extra_inner_px >= gap + min_title_px;
     let min_title_with_snowflake_px = (fs * 1.25).max(15.0);
-    let show_discarded_icon = is_discarded
+    let show_unloaded_icon = is_unloaded
         && extra_inner_px
-            >= (gap + min_title_with_snowflake_px) + (TAB_DISCARDED_ICON_SIZE_PX + gap);
+            >= (gap + min_title_with_snowflake_px) + (TAB_UNLOADED_ICON_SIZE_PX + gap);
     TabCompactChrome {
-        show_discarded_icon,
+        show_unloaded_icon,
         show_title,
     }
 }
@@ -5816,7 +5816,7 @@ fn render_static_tab_leading_visual(
     tab_id: TabId,
     leading: TabLeadingVisual,
     favicon: Option<Arc<RenderImage>>,
-    is_discarded: bool,
+    is_unloaded: bool,
     animate_spinner_and_favicon: bool,
 ) -> gpui::Div {
     let slot = div()
@@ -5847,7 +5847,7 @@ fn render_static_tab_leading_visual(
         }
         TabLeadingVisual::SiteFavicon => {
             if let Some(render_img) = favicon {
-                let target_op = if is_discarded { 0.55 } else { 1.0 };
+                let target_op = if is_unloaded { 0.55 } else { 1.0 };
                 let favicon_el = img(render_img)
                     .w(px(TAB_FAVICON_SIZE_PX))
                     .h(px(TAB_FAVICON_SIZE_PX))
@@ -5926,13 +5926,13 @@ impl TabSwitchCtx<'_> {
         }
 
         let _ = self.select_state.dismiss();
-        let discarded = self.state.activate_tab(id);
-        self.finish_activated_tab(id, discarded)
+        let unloaded = self.state.activate_tab(id);
+        self.finish_activated_tab(id, unloaded)
     }
 
     fn close_and_sync(&mut self, id: TabId) -> Option<TabActivationOutcome> {
         let prev_active = self.state.active_tab;
-        let _ = self.engine.discard_tab(id);
+        let _ = self.engine.unload_tab(id);
         let next_id = self.state.close_tab(id)?;
         if prev_active != Some(next_id) {
             let _ = self.select_state.dismiss();
@@ -5946,7 +5946,7 @@ impl TabSwitchCtx<'_> {
         }
     }
 
-    fn finish_activated_tab(&mut self, id: TabId, discarded: Vec<TabId>) -> TabActivationOutcome {
+    fn finish_activated_tab(&mut self, id: TabId, unloaded: Vec<TabId>) -> TabActivationOutcome {
         debug!(tab_id = ?id, "Activated tab");
         self.pending_reveal_tab.set(self.state.active_tab);
         if let Some(tab) = self.state.active_tab() {
@@ -5954,8 +5954,8 @@ impl TabSwitchCtx<'_> {
             *self.address_focused = false;
             *self.address_dragging = false;
         }
-        for dead_id in discarded {
-            let _ = self.engine.discard_tab(dead_id);
+        for dead_id in unloaded {
+            let _ = self.engine.unload_tab(dead_id);
         }
         sync_active_tab_to_engine(self.state, self.engine, self.host_attached);
         let script_commands = if let Some(se) = self.script_engine {
@@ -6081,14 +6081,14 @@ mod tests {
     use gpui::px;
     use std::time::{Duration, Instant};
     use vetra_core::{
-        AppSettings, BrowserState, DiscardPolicy, ScriptEngine, Tab, TabId, TabLifecycle,
+        AppSettings, BrowserState, ScriptEngine, Tab, TabId, TabLifecycle, UnloadPolicy,
         parse_stylesheet,
     };
     use vetra_engine::ViewportRect;
 
     #[test]
     fn initial_auto_hide_setting_hides_tab_bar_on_startup() {
-        let mut hidden_state = BrowserState::new(DiscardPolicy::default());
+        let mut hidden_state = BrowserState::new(UnloadPolicy::default());
         apply_initial_auto_hide(
             &mut hidden_state,
             &AppSettings {
@@ -6102,7 +6102,7 @@ mod tests {
         );
         assert!(hidden_state.is_panel_visible("url-bar"));
 
-        let mut visible_state = BrowserState::new(DiscardPolicy::default());
+        let mut visible_state = BrowserState::new(UnloadPolicy::default());
         apply_initial_auto_hide(
             &mut visible_state,
             &AppSettings {
@@ -6482,7 +6482,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_leading_visual_and_classes_reflect_loading_favicon_discard_and_internal_states() {
+    fn tab_leading_visual_and_classes_reflect_loading_favicon_unload_and_internal_states() {
         let mut web_tab = Tab::new(TabId(1), "https://example.com");
         web_tab.lifecycle = TabLifecycle::Active;
         web_tab.is_loading = true;
@@ -6515,8 +6515,8 @@ mod tests {
         );
         assert_eq!(tab_css_classes(&web_tab, true), vec!["tab", "active"]);
 
-        // Discarded tabs never show a spinner or `.loading`, even if `is_loading` was stale.
-        web_tab.lifecycle = TabLifecycle::Discarded;
+        // Unloaded tabs never show a spinner or `.loading`, even if `is_loading` was stale.
+        web_tab.lifecycle = TabLifecycle::Unloaded;
         web_tab.is_loading = true;
         assert_eq!(
             resolve_tab_leading_visual(&web_tab, true),
@@ -6526,7 +6526,7 @@ mod tests {
             resolve_tab_leading_visual(&web_tab, false),
             TabLeadingVisual::FallbackGlobe
         );
-        assert_eq!(tab_css_classes(&web_tab, false), vec!["tab", "discarded"]);
+        assert_eq!(tab_css_classes(&web_tab, false), vec!["tab", "unloaded"]);
 
         // Internal vetra:// pages always display their dedicated page icon without `.loading`.
         let mut settings_tab = Tab::new(TabId(2), "vetra://settings");
@@ -7236,21 +7236,21 @@ mod tests {
         // Default `.tab`: padding 9+6=15px, border 1+1=2px, icon 16px, gap 6px, close 18px => 57px.
         assert_eq!(resolve_theme_min_tab_width_px(&default_sheet), 57);
 
-        // Wide tab (160px, discarded, default theme): shows snowflake, title, and close button.
+        // Wide tab (160px, unloaded, default theme): shows snowflake, title, and close button.
         let wide = resolve_tab_compact_chrome(160.0, 17.0, 6.0, 13.0, true);
-        assert!(wide.show_discarded_icon);
+        assert!(wide.show_unloaded_icon);
         assert!(wide.show_title);
 
-        // Default min width (80px, discarded, default theme): drops extra snowflake so title + `×` fit.
+        // Default min width (80px, unloaded, default theme): drops extra snowflake so title + `×` fit.
         let default_min = resolve_tab_compact_chrome(80.0, 17.0, 6.0, 13.0, true);
-        assert!(!default_min.show_discarded_icon);
+        assert!(!default_min.show_unloaded_icon);
         assert!(default_min.show_title);
 
         // At default theme's 57px floor: `×` always stays visible while title hides cleanly so no
         // second 6px gap overflows the tab box.
         let floor_default = resolve_tab_compact_chrome(57.0, 17.0, 6.0, 13.0, true);
         assert!(!floor_default.show_title);
-        assert!(!floor_default.show_discarded_icon);
+        assert!(!floor_default.show_unloaded_icon);
 
         // Wide custom theme: padding 20+20=40px, border 2+2=4px, gap 10px => 44 + 16 + 10 + 18 = 88px.
         let wide_sheet = parse_stylesheet(
@@ -7262,7 +7262,7 @@ mod tests {
         // `show_title` stays false until there is real room (>= 111px).
         let wide_at_96 = resolve_tab_compact_chrome(96.0, 44.0, 10.0, 15.0, true);
         assert!(!wide_at_96.show_title);
-        assert!(!wide_at_96.show_discarded_icon);
+        assert!(!wide_at_96.show_unloaded_icon);
         let wide_at_116 = resolve_tab_compact_chrome(116.0, 44.0, 10.0, 15.0, false);
         assert!(wide_at_116.show_title);
 
@@ -7537,7 +7537,7 @@ mod tests {
         struct CountingEngine {
             ensure_calls: Cell<usize>,
             set_active_calls: Cell<usize>,
-            discard_calls: Cell<usize>,
+            unload_calls: Cell<usize>,
         }
 
         impl WebEngine for CountingEngine {
@@ -7581,8 +7581,8 @@ mod tests {
             fn reload(&self, _tab_id: TabId) -> Result<(), EngineError> {
                 Ok(())
             }
-            fn discard_tab(&self, _tab_id: TabId) -> Result<(), EngineError> {
-                self.discard_calls.set(self.discard_calls.get() + 1);
+            fn unload_tab(&self, _tab_id: TabId) -> Result<(), EngineError> {
+                self.unload_calls.set(self.unload_calls.get() + 1);
                 Ok(())
             }
             fn tick(&self) {}
@@ -7711,7 +7711,7 @@ mod tests {
         .expect("tabs remain");
         assert!(!out_bg_close.switched);
         assert!(out_bg_close.needs_notify);
-        assert_eq!(engine.discard_calls.get(), 1);
+        assert_eq!(engine.unload_calls.get(), 1);
         assert_eq!(engine.ensure_calls.get(), 1);
         assert_eq!(engine.set_active_calls.get(), 1);
         assert_eq!(address_input.text(), "https://draft.example");
@@ -7736,7 +7736,7 @@ mod tests {
         assert_eq!(state.active_tab, Some(t3));
         assert_eq!(pending_reveal_tab.get(), Some(t3));
         assert_eq!(address_input.text(), "https://three.example");
-        assert_eq!(engine.discard_calls.get(), 2);
+        assert_eq!(engine.unload_calls.get(), 2);
         assert_eq!(engine.ensure_calls.get(), 2);
         assert_eq!(engine.set_active_calls.get(), 2);
         assert_eq!(
@@ -7791,7 +7791,7 @@ mod tests {
             fn set_active_tab(&self, _tab: Option<TabId>) -> Result<(), vetra_engine::EngineError> {
                 Ok(())
             }
-            fn discard_tab(&self, _tab: TabId) -> Result<(), vetra_engine::EngineError> {
+            fn unload_tab(&self, _tab: TabId) -> Result<(), vetra_engine::EngineError> {
                 Ok(())
             }
             fn tick(&self) {}

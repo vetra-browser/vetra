@@ -35,7 +35,7 @@ pub const PAGE_ENTER_DURATION: Duration = Duration::from_millis(180);
 /// Duration of closing-tab collapse animation (fast M3 accelerate exit).
 pub const TAB_CLOSE_DURATION: Duration = Duration::from_millis(145);
 
-/// Duration of oneshot icon feedback spins (`Reload`, `Freeze`).
+/// Duration of oneshot icon feedback spins (`Reload`).
 pub const ICON_SPIN_DURATION: Duration = Duration::from_millis(280);
 
 /// Duration the address-bar text caret remains solid (`alpha = 1.0`) after input activity.

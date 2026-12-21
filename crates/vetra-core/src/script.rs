@@ -100,6 +100,24 @@ const LEGACY_DEFAULT_SCRIPTS: &[&str] = &[
         "//     vetra.log.debug(`Activated tab #${tabId}`);\n",
         "// });",
     ),
+    concat!(
+        "// Vetra user behavior script (QuickJS / ES2020+)\n",
+        "// Saved changes hot-reload automatically without restarting the browser.\n",
+        "//\n",
+        "// Available API:\n",
+        "//   vetra.bind(\"Ctrl+Shift+S\", () => { ... })          // layout-independent hotkeys\n",
+        "//   vetra.on(\"tab_activated\", (tabId) => { ... })      // events: \"tab_activated\", \"pointer_top_edge\"\n",
+        "//   vetra.ui.setPanelVisible(\"tab-bar\", false)         // panels: \"tab-bar\", \"url-bar\"\n",
+        "//   vetra.tabs.open(url) | closeActive() | navigate(url) | activate(index) | discardInactive()\n",
+        "//   vetra.log.debug(...) | info(...) | warn(...) | error(...) | trace(...)  (vetra.log(...) === info)\n",
+        "//\n",
+        "// Logs are written to vetra.log in the profile directory (default level: info; set VETRA_LOG=debug to see debug logs).\n",
+        "//\n",
+        "// Example:\n",
+        "// vetra.on(\"tab_activated\", (tabId) => {\n",
+        "//     vetra.log.debug(`Activated tab #${tabId}`);\n",
+        "// });",
+    ),
 ];
 
 fn normalize_script_for_comparison(src: &str) -> String {
@@ -205,7 +223,7 @@ pub enum BrowserCommand {
         panel: String,
         visible: bool,
     },
-    DiscardInactiveTabs,
+    UnloadInactiveTabs,
     OpenTab {
         url: String,
     },
@@ -428,11 +446,11 @@ impl ScriptEngine {
             })
             .map_err(|e| ScriptError::Js(e.to_string()))?;
 
-            let q_discard = queue.clone();
-            let discard_inactive = Function::new(ctx.clone(), move || {
-                q_discard
+            let q_unload = queue.clone();
+            let unload_inactive = Function::new(ctx.clone(), move || {
+                q_unload
                     .borrow_mut()
-                    .push(BrowserCommand::DiscardInactiveTabs);
+                    .push(BrowserCommand::UnloadInactiveTabs);
             })
             .map_err(|e| ScriptError::Js(e.to_string()))?;
 
@@ -488,7 +506,7 @@ impl ScriptEngine {
                 .set("setPanelVisible", set_panel)
                 .map_err(|e| ScriptError::Js(e.to_string()))?;
             native
-                .set("discardInactive", discard_inactive)
+                .set("unloadInactive", unload_inactive)
                 .map_err(|e| ScriptError::Js(e.to_string()))?;
             native
                 .set("openTab", open_tab)
@@ -559,8 +577,8 @@ impl ScriptEngine {
                             }
                         },
                         tabs: {
-                            discardInactive() {
-                                __vetra_native.discardInactive();
+                            unloadInactive() {
+                                __vetra_native.unloadInactive();
                             },
                             open(url) {
                                 __vetra_native.openTab(String(url));
@@ -994,6 +1012,33 @@ mod tests {
             migrate_or_seed_user_script_js(Some("")),
             None,
             "intentionally emptied user init.js must never be overwritten"
+        );
+    }
+
+    #[test]
+    fn unload_inactive_runs_without_discard_inactive_alias_and_migrates_previous_default() {
+        let mut engine = ScriptEngine::new().expect("create script engine");
+        let cmds = engine
+            .load_script("vetra.tabs.unloadInactive();")
+            .expect("vetra.tabs.unloadInactive() must exist");
+        assert_eq!(cmds, vec![BrowserCommand::UnloadInactiveTabs]);
+        assert!(
+            engine.load_script("vetra.tabs.discardInactive();").is_err(),
+            "legacy discardInactive() alias must not remain exposed"
+        );
+        assert!(
+            DEFAULT_INIT_JS.contains("unloadInactive()"),
+            "default_init.js must document unloadInactive()"
+        );
+        assert!(
+            !DEFAULT_INIT_JS.contains("discard"),
+            "default_init.js must not mention discard"
+        );
+        let prev_default = DEFAULT_INIT_JS.replace("unloadInactive()", "discardInactive()");
+        assert_eq!(
+            migrate_or_seed_user_script_js(Some(&prev_default)).as_deref(),
+            Some(DEFAULT_INIT_JS),
+            "previous untouched default_init.js with discardInactive() must auto-migrate"
         );
     }
 }

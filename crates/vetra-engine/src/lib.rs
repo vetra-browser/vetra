@@ -296,7 +296,7 @@ pub trait WebEngine {
 
     /// Destroys the underlying web view / renderer process resources for `tab_id`.
     /// Metadata stays in `vetra-core`, so the tab can be seamlessly recreated later.
-    fn discard_tab(&self, tab_id: TabId) -> Result<(), EngineError>;
+    fn unload_tab(&self, tab_id: TabId) -> Result<(), EngineError>;
 
     /// Returns native keyboard focus from the embedded webview back to the host UI window.
     fn focus_host(&self) -> Result<(), EngineError> {
@@ -407,7 +407,7 @@ impl WebEngine for StubEngine {
         Ok(())
     }
 
-    fn discard_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
+    fn unload_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
         self.state.borrow_mut().live_tabs.remove(&tab_id);
         Ok(())
     }
@@ -463,7 +463,7 @@ mod tests {
         fn reload(&self, _: TabId) -> Result<(), EngineError> {
             Ok(())
         }
-        fn discard_tab(&self, _: TabId) -> Result<(), EngineError> {
+        fn unload_tab(&self, _: TabId) -> Result<(), EngineError> {
             Ok(())
         }
         fn tick(&self) {

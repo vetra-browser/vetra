@@ -9,8 +9,8 @@ pub mod text_input;
 pub use i18n::{Language, UiStrings};
 
 pub use model::{
-    BrowserState, DiscardPolicy, InternalPage, PanelId, SplitDirection, Tab, TabGroup, TabId,
-    TabLifecycle,
+    BrowserState, InternalPage, PanelId, SplitDirection, Tab, TabGroup, TabId, TabLifecycle,
+    UnloadPolicy,
 };
 pub use script::{
     BrowserCommand, BrowserEvent, DEFAULT_INIT_JS, DEFAULT_LOG_FILTER, ResolvedLogFilter,

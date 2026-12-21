@@ -13,11 +13,11 @@
 
 ## Overview
 
-**Vetra** replaces bloated web-based browser shells with a tiny, responsive native GPU UI built on **GPUI**, paired with aggressive inactive-tab freeze/discard and a clean trait boundary around the web rendering engine.
+**Vetra** replaces bloated web-based browser shells with a tiny, responsive native GPU UI built on **GPUI**, paired with aggressive inactive-tab unloading and a clean trait boundary around the web rendering engine.
 
 ### Core Pillars
 
-1. **Speed & low memory footprint** — 100% native GPU-rendered browser chrome (no Electron, React, or HTML/JS UI), zero lag across hundreds of tabs, and automatic LRU/idle tab freeze & process teardown out of the box.
+1. **Speed & low memory footprint** — 100% native GPU-rendered browser chrome (no Electron, React, or HTML/JS UI), zero lag across hundreds of tabs, and automatic LRU/idle tab unloading & process teardown out of the box.
 2. **Pixel-level CSS panel customization** — layout and appearance of browser panels (`#tab-bar`, `#url-bar`, tabs, controls) are driven by an external user `profile/theme.css` (flex/grid, sizing, spacing, colors, gradients, borders, radii, `order`, `opacity`, transitions, `:hover`, and state classes) with live hot-reload and zero recompilation.
 3. **Scriptable behavior without V8 bloat** — embedded lightweight **QuickJS** (`rquickjs`, ES2020+) engine executing `profile/init.js` with live hot-reload to script panels, auto-hide rules, custom hotkeys (layout-independent across Latin and Cyrillic layouts), and tab lifecycle hooks.
 4. **Decoupled web rendering engine** — strict `WebEngine` trait boundary separating browser core & UI from web content rendering. Ships with **Blink (CEF)** in native child-window mode (backed by first-party codecs-enabled builds from [`vetra-browser/cef-builds`](https://github.com/vetra-browser/cef-builds)) plus a headless `StubEngine` for instant UI-only development and testing.
@@ -26,9 +26,9 @@
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `crates/vetra-core` | Platform-independent core: tab/LRU discard model, URL normalization, localization, CSS subset parser (`cssparser`), and QuickJS runtime (`rquickjs`). |
+| `crates/vetra-core` | Platform-independent core: tab/LRU unload model, URL normalization, localization, CSS subset parser (`cssparser`), and QuickJS runtime (`rquickjs`). |
 | `crates/vetra-engine` | Engine-agnostic `WebEngine` trait, `EngineEvent`, `ViewportRect`, and headless `StubEngine`. |
-| `crates/vetra-engine-cef` | Blink/Chromium backend on `cef` (native child window embedding, cross-focus shortcut interception, favicon pipeline, and full renderer teardown on tab discard). |
+| `crates/vetra-engine-cef` | Blink/Chromium backend on `cef` (native child window embedding, cross-focus shortcut interception, favicon pipeline, and full renderer teardown on tab unload). |
 | `crates/vetra-ui` | Native GPU chrome on **GPUI**, CSS-to-GPUI style bridge, reusable vector widget kit (`vetra://settings`, `vetra://about`, `vetra://credits`, popup menus), and `notify` hot-reload. |
 | `crates/vetra-app` | Desktop executable wiring multi-process CEF entry, profile bootstrap (`profile/theme.css`, `profile/init.js`), and the GPUI application shell. |
 | `crates/download-cef` | Workspace `[patch.crates-io]` resolver enforcing git-pinned SHA-256 checksums for first-party H.264/AAC/HEVC-enabled CEF archives from [`vetra-browser/cef-builds`](https://github.com/vetra-browser/cef-builds). |
@@ -72,7 +72,7 @@ On first launch, Vetra seeds a per-user profile directory (`%LOCALAPPDATA%\Vetra
   - `vetra.bind(shortcut, handler)` — layout-independent hotkeys (e.g. `"Ctrl+B"`, `"Ctrl+Shift+S"` across Latin and Cyrillic keyboard layouts).
   - `vetra.on(event, handler)` — browser lifecycle hooks (`"tab_activated"`, `"pointer_top_edge"`).
   - `vetra.ui.setPanelVisible(panel, visible)` — show or hide `"tab-bar"` and `"url-bar"`.
-  - `vetra.tabs` — `open(url)`, `closeActive()`, `navigate(url)`, `activate(index)`, `discardInactive()`.
+  - `vetra.tabs` — `open(url)`, `closeActive()`, `navigate(url)`, `activate(index)`, `unloadInactive()`.
   - `vetra.log` — `vetra.log.trace(...)`, `vetra.log.debug(...)`, `vetra.log.info(...)`, `vetra.log.warn(...)`, `vetra.log.error(...)`, plus `vetra.log(...)` as shorthand for `info` (multiple arguments are joined with spaces).
 
 ### Logging (`vetra.log` & `VETRA_LOG`)

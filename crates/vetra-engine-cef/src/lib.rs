@@ -187,7 +187,7 @@ enum EngineOp {
     Reload {
         tab_id: TabId,
     },
-    DiscardTab {
+    UnloadTab {
         tab_id: TabId,
     },
 }
@@ -331,8 +331,8 @@ wrap_life_span_handler! {
                     });
                 }
             } else {
-                // Tab was discarded/closed before creation completed; close it cleanly on next tick.
-                state.pending_ops.push(EngineOp::DiscardTab { tab_id: self.tab_id });
+                // Tab was unloaded/closed before creation completed; close it cleanly on next tick.
+                state.pending_ops.push(EngineOp::UnloadTab { tab_id: self.tab_id });
             }
         }
 
@@ -1208,7 +1208,7 @@ impl CefEngine {
         }
     }
 
-    fn discard_tab_now(&self, tab_id: TabId) {
+    fn unload_tab_now(&self, tab_id: TabId) {
         let browser = {
             let mut state = self.shared.lock().expect("cef state lock");
             state.pending_creates.remove(&tab_id);
@@ -1222,7 +1222,7 @@ impl CefEngine {
         if let Some(browser) = browser {
             hide_browser_window(&browser);
             if let Some(host) = browser.host() {
-                debug!(?tab_id, "Discarding tab: closing CEF browser host");
+                debug!(?tab_id, "Unloading tab: closing CEF browser host");
                 host.close_browser(1);
             }
         }
@@ -1334,8 +1334,8 @@ impl CefEngine {
                         browser.reload();
                     }
                 }
-                EngineOp::DiscardTab { tab_id } => {
-                    self.discard_tab_now(tab_id);
+                EngineOp::UnloadTab { tab_id } => {
+                    self.unload_tab_now(tab_id);
                 }
             }
         }
@@ -1474,7 +1474,7 @@ impl WebEngine for CefEngine {
         Ok(())
     }
 
-    fn discard_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
+    fn unload_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
         {
             let mut state = self.shared.lock().expect("cef state lock");
             state.pending_creates.remove(&tab_id);
@@ -1482,7 +1482,7 @@ impl WebEngine for CefEngine {
             state.tab_loads.remove(&tab_id);
             state.fullscreen_tabs.remove(&tab_id);
             state.pending_hide_until.remove(&tab_id);
-            state.pending_ops.push(EngineOp::DiscardTab { tab_id });
+            state.pending_ops.push(EngineOp::UnloadTab { tab_id });
         }
         notify_pump_wake_ui(&self.pump_wake);
         Ok(())
@@ -2072,7 +2072,7 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_favicon_candidates_and_rejects_stale_or_discarded_favicon_downloads() {
+    fn normalizes_favicon_candidates_and_rejects_stale_or_unloaded_favicon_downloads() {
         let candidates = normalize_favicon_candidates(vec![
             "  ".to_string(),
             "https://site.test/favicon.svg".to_string(),
@@ -2109,7 +2109,7 @@ mod tests {
             }]
         );
 
-        // Once tab is closed/discarded from CEF state, in-flight callbacks are dropped cleanly.
+        // Once tab is closed/unloaded from CEF state, in-flight callbacks are dropped cleanly.
         {
             let mut st = shared.lock().unwrap();
             st.pending_creates.remove(&tab);
@@ -2119,7 +2119,7 @@ mod tests {
     }
 
     #[test]
-    fn queues_initial_loading_state_on_new_tab_and_drops_stale_loading_callbacks_after_discard() {
+    fn queues_initial_loading_state_on_new_tab_and_drops_stale_loading_callbacks_after_unload() {
         let shared = test_shared_state(&[]);
         let tab = TabId(11);
 
@@ -2157,7 +2157,7 @@ mod tests {
             }]
         );
 
-        // After discard removes tab from pending_creates/browsers, late CEF callbacks must be dropped.
+        // After unload removes tab from pending_creates/browsers, late CEF callbacks must be dropped.
         {
             let mut st = shared.lock().unwrap();
             st.pending_creates.remove(&tab);
@@ -2382,7 +2382,7 @@ mod tests {
         );
         assert_eq!(handle_pre_key_event(&shared, tab, &esc_down), 0);
 
-        // Closed/discarded tabs ignore late fullscreen callbacks.
+        // Closed/unloaded tabs ignore late fullscreen callbacks.
         shared.lock().unwrap().pending_creates.remove(&tab);
         assert!(!record_fullscreen_mode_change(&shared, tab, true));
         assert!(shared.lock().unwrap().events.is_empty());

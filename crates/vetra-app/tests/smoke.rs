@@ -530,8 +530,7 @@ vetra.log("smoke-close-ok");
             break;
         }
         let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
-        if log.contains("smoke-close-ok")
-            && log.contains("Discarding tab: closing CEF browser host")
+        if log.contains("smoke-close-ok") && log.contains("Unloading tab: closing CEF browser host")
         {
             let since = *done_at.get_or_insert_with(Instant::now);
             if since.elapsed() >= Duration::from_millis(400) {
@@ -567,7 +566,7 @@ vetra.log("smoke-close-ok");
         "expected init.js hot-reload to fire\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
-        stdout.contains("Discarding tab: closing CEF browser host"),
+        stdout.contains("Unloading tab: closing CEF browser host"),
         "expected real CEF browser close to execute\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
@@ -617,7 +616,7 @@ fn full_tab_lifecycle_and_clean_exit_with_cef() {
     }
     std::thread::sleep(Duration::from_millis(800));
 
-    // Exercise open -> switch -> navigate -> freeze inactive -> close all tabs (incl. last tab).
+    // Exercise open -> switch -> navigate -> unload inactive -> close all tabs (incl. last tab).
     let script_path = work_dir.join("profile").join("init.js");
     std::fs::write(
         &script_path,
@@ -625,7 +624,7 @@ fn full_tab_lifecycle_and_clean_exit_with_cef() {
 vetra.tabs.open("https://example.org");
 vetra.tabs.activate(0);
 vetra.tabs.navigate("https://example.com/#smoke");
-vetra.tabs.discardInactive();
+vetra.tabs.unloadInactive();
 vetra.tabs.closeActive();
 vetra.tabs.closeActive();
 vetra.tabs.closeActive();
@@ -701,7 +700,7 @@ vetra.log("smoke-lifecycle-ok");
         "expected full lifecycle script to complete\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
-        stdout.contains("Discarding tab: closing CEF browser host"),
+        stdout.contains("Unloading tab: closing CEF browser host"),
         "expected real CEF browser close during lifecycle\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
@@ -1496,13 +1495,13 @@ vetra.log("smoke-favicon-raster-nav");
         std::thread::sleep(Duration::from_millis(80));
     }
 
-    // Open second tab with SVG favicon and freeze inactive tab 0 to exercise discarded favicon rendering.
+    // Open second tab with SVG favicon and unload inactive tab 0 to exercise unloaded favicon rendering.
     std::fs::write(
         profile_dir.join("init.js"),
         format!(
             r#"
 vetra.tabs.open("{svg_url}");
-vetra.tabs.discardInactive();
+vetra.tabs.unloadInactive();
 vetra.log("smoke-favicon-svg-opened");
 "#
         ),
@@ -2436,7 +2435,7 @@ vetra.log("smoke-session-seeded");
     let saved_session_raw =
         std::fs::read_to_string(profile_dir.join("session.cfg")).unwrap_or_default();
 
-    // --- Launch 2: verify previous active tab, lazy-discarded background tab, and internal tab restore ---
+    // --- Launch 2: verify previous active tab, lazy-unloaded background tab, and internal tab restore ---
     let alpha_before_2 = alpha_hits.load(Ordering::Acquire);
     let beta_before_2 = beta_hits.load(Ordering::Acquire);
 
@@ -2478,8 +2477,8 @@ vetra.log("smoke-session-seeded");
         std::thread::sleep(Duration::from_millis(80));
     }
 
-    // Background tab 0 (/alpha) must stay discarded (0 network hits) until explicitly activated.
-    let alpha_stayed_discarded_on_boot = alpha_hits.load(Ordering::Acquire) == alpha_before_2;
+    // Background tab 0 (/alpha) must stay unloaded (0 network hits) until explicitly activated.
+    let alpha_stayed_unloaded_on_boot = alpha_hits.load(Ordering::Acquire) == alpha_before_2;
 
     // Activate restored tab 0 (/alpha) and verify it loads on demand; then activate restored tab 3 (vetra://about).
     std::fs::write(
@@ -2628,11 +2627,11 @@ vetra.log("smoke-disabled-restore-checked");
     );
     assert!(
         restored_active_beta
-            && alpha_stayed_discarded_on_boot
+            && alpha_stayed_unloaded_on_boot
             && restored_tab0_alpha
             && restored_tab3_about
             && clean2,
-        "launch 2 restore checks failed (active_beta={restored_active_beta}, alpha_lazy={alpha_stayed_discarded_on_boot}, tab0={restored_tab0_alpha}, tab3_about={restored_tab3_about}, clean2={clean2})\nSTDOUT2:\n{stdout2}\nSTDERR2:\n{stderr2}"
+        "launch 2 restore checks failed (active_beta={restored_active_beta}, alpha_lazy={alpha_stayed_unloaded_on_boot}, tab0={restored_tab0_alpha}, tab3_about={restored_tab3_about}, clean2={clean2})\nSTDOUT2:\n{stdout2}\nSTDERR2:\n{stderr2}"
     );
     assert!(
         disabled_probe_ran

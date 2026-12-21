@@ -52,7 +52,7 @@
     color: #eef2ff;
 }
 
-.tab.discarded {
+.tab.unloaded {
     background: #191c24;
     color: #6b7285;
     border: 1px solid #232734;
