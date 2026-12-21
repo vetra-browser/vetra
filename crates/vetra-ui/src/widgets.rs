@@ -268,6 +268,10 @@ pub enum IconGlyph {
     SlidersHorizontal,
     PanelTop,
     Keyboard,
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    WindowClose,
 }
 
 impl IconGlyph {
@@ -293,6 +297,10 @@ impl IconGlyph {
         Self::SlidersHorizontal,
         Self::PanelTop,
         Self::Keyboard,
+        Self::WindowMinimize,
+        Self::WindowMaximize,
+        Self::WindowRestore,
+        Self::WindowClose,
     ];
 
     pub const fn cache_key(self) -> &'static str {
@@ -318,6 +326,10 @@ impl IconGlyph {
             Self::SlidersHorizontal => "vetra://icons/sliders-horizontal.svg",
             Self::PanelTop => "vetra://icons/panel-top.svg",
             Self::Keyboard => "vetra://icons/keyboard.svg",
+            Self::WindowMinimize => "vetra://icons/window-minimize.svg",
+            Self::WindowMaximize => "vetra://icons/window-maximize.svg",
+            Self::WindowRestore => "vetra://icons/window-restore.svg",
+            Self::WindowClose => "vetra://icons/window-close.svg",
         }
     }
 
@@ -344,6 +356,10 @@ impl IconGlyph {
             Self::SlidersHorizontal => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>"##,
             Self::PanelTop => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/></svg>"##,
             Self::Keyboard => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.01"/><path d="M10 8h.01"/><path d="M14 8h.01"/><path d="M18 8h.01"/><path d="M8 12h.01"/><path d="M12 12h.01"/><path d="M16 12h.01"/><path d="M7 16h10"/></svg>"##,
+            Self::WindowMinimize => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.25" stroke-linecap="square"><path d="M3.5 8.5h9"/></svg>"##,
+            Self::WindowMaximize => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.2" stroke-linejoin="miter"><rect x="3.5" y="3.5" width="9" height="9"/></svg>"##,
+            Self::WindowRestore => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.2" stroke-linejoin="miter"><rect x="3.5" y="5.5" width="7" height="7"/><path d="M5.5 5.5v-2h7v7h-2"/></svg>"##,
+            Self::WindowClose => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.25" stroke-linecap="square"><path d="M3.75 3.75l8.5 8.5"/><path d="M12.25 3.75l-8.5 8.5"/></svg>"##,
         }
     }
 }

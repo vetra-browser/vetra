@@ -562,6 +562,7 @@ impl ShortcutBindings {
 pub struct AppSettings {
     pub language: Language,
     pub animations: bool,
+    pub system_window_frame: bool,
     pub auto_hide_tabs: bool,
     pub restore_previous_tabs: bool,
     pub auto_load_unloaded_tabs: bool,
@@ -575,6 +576,7 @@ impl Default for AppSettings {
         Self {
             language: Language::default(),
             animations: true,
+            system_window_frame: false,
             auto_hide_tabs: false,
             restore_previous_tabs: true,
             auto_load_unloaded_tabs: true,
@@ -619,6 +621,10 @@ impl AppSettings {
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.animations = parsed;
+                } else if key == "system_window_frame"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.system_window_frame = parsed;
                 } else if key == "auto_hide_tabs"
                     && let Ok(parsed) = parse_bool(value)
                 {
@@ -689,9 +695,10 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
-            "language = {}\nanimations = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nauto_load_unloaded_tabs = {}\ntab_min_width = {}\ntab_max_width = {}\n",
+            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nauto_load_unloaded_tabs = {}\ntab_min_width = {}\ntab_max_width = {}\n",
             self.language.code(),
             self.animations,
+            self.system_window_frame,
             self.auto_hide_tabs,
             self.restore_previous_tabs,
             self.auto_load_unloaded_tabs,
@@ -794,6 +801,7 @@ mod tests {
         let settings = AppSettings::default();
         assert_eq!(settings.language, Language::English);
         assert!(settings.animations);
+        assert!(!settings.system_window_frame);
         assert!(!settings.auto_hide_tabs);
         assert!(settings.restore_previous_tabs);
         assert!(settings.auto_load_unloaded_tabs);
@@ -815,10 +823,24 @@ mod tests {
     }
 
     #[test]
+    fn round_trips_system_window_frame_and_defaults_false_on_legacy_files() {
+        let legacy = "language = ru\nanimations = true\n";
+        let parsed_legacy = AppSettings::parse(legacy);
+        assert!(!parsed_legacy.system_window_frame);
+
+        let mut custom = AppSettings::default();
+        custom.system_window_frame = true;
+        let serialized = custom.serialize();
+        assert!(serialized.contains("system_window_frame = true\n"));
+        assert_eq!(AppSettings::parse(&serialized), custom);
+    }
+
+    #[test]
     fn round_trips_settings_text() {
         let en_enabled = AppSettings {
             language: Language::English,
             animations: true,
+            system_window_frame: true,
             auto_hide_tabs: true,
             restore_previous_tabs: true,
             auto_load_unloaded_tabs: true,
@@ -833,6 +855,7 @@ mod tests {
         let ru_disabled = AppSettings {
             language: Language::Russian,
             animations: false,
+            system_window_frame: false,
             auto_hide_tabs: false,
             restore_previous_tabs: false,
             auto_load_unloaded_tabs: false,

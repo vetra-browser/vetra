@@ -10,8 +10,9 @@ use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Hsla,
     Image as GpuiImage, ImageFormat, IntoElement, KeyDownEvent, MouseMoveEvent, Pixels, Point,
     Render, RenderImage, ScrollHandle, ShapedLine, SharedString, TextAlign, TextRun,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowId,
-    WindowKind, WindowOptions, bounds, canvas, div, fill, img, point, prelude::*, px, rgba, size,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowDecorations, WindowHandle, WindowId, WindowKind, WindowOptions, bounds, canvas, div,
+    fill, img, point, prelude::*, px, rgba, size,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use raw_window_handle::HasWindowHandle;
@@ -69,8 +70,12 @@ use crate::widgets::{
 const APP_NAME: &str = "Vetra";
 const TOP_EDGE_REVEAL_Y: f32 = 5.0;
 const TOP_EDGE_KEEP_SLOP_Y: f32 = 6.0;
-const DEFAULT_EXPANDED_CHROME_BOTTOM_Y: f32 = 80.0;
-const DEFAULT_TAB_BAR_HEIGHT_PX: f32 = 34.0;
+const DEFAULT_EXPANDED_CHROME_BOTTOM_Y: f32 = 77.0;
+const DEFAULT_TAB_BAR_HEIGHT_PX: f32 = 36.0;
+const DEFAULT_URL_BAR_HEIGHT_PX: f32 = 40.0;
+const WINDOW_CONTROL_BTN_WIDTH_PX: f32 = 46.0;
+const WINDOW_CONTROLS_TOTAL_WIDTH_PX: f32 = WINDOW_CONTROL_BTN_WIDTH_PX * 3.0;
+const WINDOW_DRAG_HANDLE_MIN_WIDTH_PX: f32 = 28.0;
 const TAB_OPEN_ANIM_DURATION: Duration = Duration::from_millis(165);
 const TAB_OPEN_PRUNE_AFTER: Duration = Duration::from_millis(240);
 const MAX_CLOSING_TAB_GHOSTS: usize = 8;
@@ -82,7 +87,7 @@ const TAB_SCROLL_BTN_WIDTH_PX: f32 = 24.0;
 const TAB_SCROLL_HOLD_INITIAL_DELAY: Duration = Duration::from_millis(300);
 const TAB_SCROLL_HOLD_REPEAT_INTERVAL: Duration = Duration::from_millis(60);
 const TAB_SPINNER_PERIOD_MS: u64 = 800;
-const NAV_CONTROL_INNER_HEIGHT_PX: f32 = 22.0;
+const NAV_CONTROL_INNER_HEIGHT_PX: f32 = 18.0;
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_millis(200);
 
 fn stylesheet_has_base_id_rule(stylesheet: &StyleSheet, id: &str) -> bool {
@@ -1486,6 +1491,296 @@ unsafe extern "system" fn noactivate_popup_wndproc(
     }
 }
 
+#[cfg(target_os = "windows")]
+static WINDOW_CONTROLS_ORIG_WNDPROC_PROP: [u16; 27] = [
+    b'V' as u16,
+    b'e' as u16,
+    b't' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'W' as u16,
+    b'i' as u16,
+    b'n' as u16,
+    b'C' as u16,
+    b't' as u16,
+    b'r' as u16,
+    b'l' as u16,
+    b'D' as u16,
+    b'i' as u16,
+    b'a' as u16,
+    b'g' as u16,
+    b'O' as u16,
+    b'r' as u16,
+    b'i' as u16,
+    b'g' as u16,
+    b'W' as u16,
+    b'n' as u16,
+    b'd' as u16,
+    b'P' as u16,
+    b'r' as u16,
+    b'c' as u16,
+    0,
+];
+
+#[cfg(target_os = "windows")]
+static LAST_NCHITTEST_RET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+static WIN_CTRL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static WIN_CTRL_HEIGHT_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(target_os = "windows")]
+static WIN_CTRL_BTN_WIDTH_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(target_os = "windows")]
+fn update_window_controls_hit_rect(active: bool, height_px: f32, btn_width_px: f32) {
+    WIN_CTRL_ACTIVE.store(active, Ordering::Relaxed);
+    WIN_CTRL_HEIGHT_PX.store(height_px.round().max(0.0) as i32, Ordering::Relaxed);
+    WIN_CTRL_BTN_WIDTH_PX.store(btn_width_px.round().max(0.0) as i32, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "windows")]
+fn hit_test_window_controls_from_client_rect(
+    client_x: i32,
+    client_y: i32,
+    client_w: i32,
+) -> Option<isize> {
+    if !WIN_CTRL_ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let height_px = WIN_CTRL_HEIGHT_PX.load(Ordering::Relaxed);
+    let btn_w = WIN_CTRL_BTN_WIDTH_PX.load(Ordering::Relaxed);
+    if height_px <= 0 || btn_w <= 0 || client_w <= 0 {
+        return None;
+    }
+    let total_w = btn_w * 3;
+    let left = client_w - total_w;
+    if client_y < 0 || client_y >= height_px || client_x < left || client_x >= client_w {
+        return None;
+    }
+    let rel_x = client_x - left;
+    if rel_x < btn_w {
+        Some(8) // HTMINBUTTON
+    } else if rel_x < btn_w * 2 {
+        Some(9) // HTMAXBUTTON
+    } else {
+        Some(20) // HTCLOSE
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn ht_name(code: isize) -> &'static str {
+    match code {
+        0 => "HTNOWHERE",
+        1 => "HTCLIENT",
+        2 => "HTCAPTION",
+        3 => "HTSYSMENU",
+        8 => "HTMINBUTTON",
+        9 => "HTMAXBUTTON",
+        10 => "HTLEFT",
+        11 => "HTRIGHT",
+        12 => "HTTOP",
+        13 => "HTTOPLEFT",
+        14 => "HTTOPRIGHT",
+        15 => "HTBOTTOM",
+        16 => "HTBOTTOMLEFT",
+        17 => "HTBOTTOMRIGHT",
+        20 => "HTCLOSE",
+        _ => "HT_OTHER",
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn window_controls_diag_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GetClientRect, GetPropW, IsIconic, IsZoomed, RemovePropW,
+        WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+        WM_NCLBUTTONUP, WM_NCDESTROY, WM_NCMOUSELEAVE, WM_SYSCOMMAND,
+    };
+
+    let orig = unsafe { GetPropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr()) };
+    if msg == WM_NCDESTROY && !orig.is_null() {
+        unsafe {
+            let _ = RemovePropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr());
+        }
+    }
+    let mut ret = if !orig.is_null() {
+        let orig_fn: unsafe extern "system" fn(
+            windows_sys::Win32::Foundation::HWND,
+            u32,
+            windows_sys::Win32::Foundation::WPARAM,
+            windows_sys::Win32::Foundation::LPARAM,
+        ) -> windows_sys::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
+        unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    };
+
+    match msg {
+        WM_NCHITTEST => {
+            // `gpui` checks window-control hitboxes by monotonically increasing `HitboxId`
+            // against a potentially stale `mouse_hit_test`, so animations on hover/press can
+            // momentarily flip `WM_NCHITTEST` back to `HTCLIENT` mid-click. Also in windowed mode
+            // `gpui_platform_windows` returns `HTTOP`/`HTTOPRIGHT` across the top `frame_y` pixels
+            // right over the buttons. Resolve caption buttons directly from their anchored box.
+            let sx = (lparam & 0xffff) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut pt = POINT { x: sx, y: sy };
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { ScreenToClient(hwnd, &mut pt) != 0 && GetClientRect(hwnd, &mut rc) != 0 }
+                && let Some(ht) =
+                    hit_test_window_controls_from_client_rect(pt.x, pt.y, rc.right - rc.left)
+            {
+                ret = ht;
+            }
+            LAST_NCHITTEST_RET.store(ret, Ordering::Relaxed);
+        }
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK | WM_NCLBUTTONUP | WM_NCMOUSELEAVE => {
+            let name = match msg {
+                WM_NCLBUTTONDOWN => "WM_NCLBUTTONDOWN",
+                WM_NCLBUTTONDBLCLK => "WM_NCLBUTTONDBLCLK",
+                WM_NCLBUTTONUP => "WM_NCLBUTTONUP",
+                _ => "WM_NCMOUSELEAVE",
+            };
+            let sx = (lparam & 0xffff) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut pt = POINT { x: sx, y: sy };
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            let last_ht = LAST_NCHITTEST_RET.load(Ordering::Relaxed);
+            let zoomed = unsafe { IsZoomed(hwnd) != 0 };
+            let iconic = unsafe { IsIconic(hwnd) != 0 };
+            tracing::debug!(
+                target: "vetra::window_controls",
+                msg = name,
+                ht = wparam,
+                ht_name = ht_name(wparam as isize),
+                last_ht = last_ht,
+                last_ht_name = ht_name(last_ht),
+                screen_x = sx,
+                screen_y = sy,
+                client_x = pt.x,
+                client_y = pt.y,
+                zoomed,
+                iconic,
+                ret,
+                "window control NC message"
+            );
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let cx = (lparam & 0xffff) as i16 as i32;
+            let cy = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let has_rc = unsafe { GetClientRect(hwnd, &mut rc) != 0 };
+            if has_rc && cy <= 64 && cx >= (rc.right - rc.left) - 180 {
+                let name = if msg == WM_LBUTTONDOWN {
+                    "WM_LBUTTONDOWN"
+                } else {
+                    "WM_LBUTTONUP"
+                };
+                let last_ht = LAST_NCHITTEST_RET.load(Ordering::Relaxed);
+                let zoomed = unsafe { IsZoomed(hwnd) != 0 };
+                let iconic = unsafe { IsIconic(hwnd) != 0 };
+                tracing::debug!(
+                    target: "vetra::window_controls",
+                    msg = name,
+                    client_x = cx,
+                    client_y = cy,
+                    client_w = rc.right - rc.left,
+                    last_ht = last_ht,
+                    last_ht_name = ht_name(last_ht),
+                    zoomed,
+                    iconic,
+                    ret,
+                    "client click near window controls"
+                );
+            }
+        }
+        WM_SYSCOMMAND => {
+            let cmd = wparam & 0xfff0;
+            if matches!(cmd, 0xf020 | 0xf030 | 0xf060 | 0xf120) {
+                let cmd_name = match cmd {
+                    0xf020 => "SC_MINIMIZE",
+                    0xf030 => "SC_MAXIMIZE",
+                    0xf060 => "SC_CLOSE",
+                    0xf120 => "SC_RESTORE",
+                    _ => "SC_OTHER",
+                };
+                tracing::debug!(
+                    target: "vetra::window_controls",
+                    msg = "WM_SYSCOMMAND",
+                    cmd = cmd_name,
+                    ret,
+                    "window syscommand"
+                );
+            }
+        }
+        WM_CLOSE => {
+            tracing::debug!(
+                target: "vetra::window_controls",
+                msg = "WM_CLOSE",
+                ret,
+                "window close requested"
+            );
+        }
+        _ => {}
+    }
+    ret
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_window_controls_diag_hook(hwnd_raw: usize) {
+    use windows_sys::Win32::Foundation::{HANDLE, HWND};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWLP_WNDPROC, GetWindowLongPtrW, IsWindow, SetPropW, SetWindowLongPtrW,
+    };
+
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
+        let hook_fn: unsafe extern "system" fn(
+            HWND,
+            u32,
+            windows_sys::Win32::Foundation::WPARAM,
+            windows_sys::Win32::Foundation::LPARAM,
+        ) -> windows_sys::Win32::Foundation::LRESULT = window_controls_diag_wndproc;
+        let hook_addr = hook_fn as usize as isize;
+        let cur_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if cur_proc != 0
+            && cur_proc != hook_addr
+            && SetPropW(
+                hwnd,
+                WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr(),
+                cur_proc as HANDLE,
+            ) != 0
+        {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook_addr);
+        }
+    }
+}
+
 /// Marks a `WindowKind::PopUp` `HWND` as `WS_EX_NOACTIVATE` and overrides `gpui_platform_windows`'s
 /// `WM_MOUSEACTIVATE => MA_ACTIVATE` with `MA_NOACTIVATE` so clicking the popup neither darkens its
 /// Windows 11 DWM shadow to active-window shadow nor steals Win32 keyboard focus from CEF / host.
@@ -1904,6 +2199,9 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         })
         .detach();
 
+        let initial_settings = AppSettings::load_from_file(&config.settings_path);
+        let system_window_frame = initial_settings.system_window_frame;
+
         info!("Opening GPUI window");
         let open_task = cx.open_window(
             WindowOptions {
@@ -1911,7 +2209,13 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                 display_id: resolved_initial_window.display_id,
                 titlebar: Some(TitlebarOptions {
                     title: Some(SharedString::from(APP_NAME)),
+                    appears_transparent: !system_window_frame,
                     ..Default::default()
+                }),
+                window_decorations: Some(if system_window_frame {
+                    WindowDecorations::Server
+                } else {
+                    WindowDecorations::Client
                 }),
                 focus: !background_test,
                 show: !background_test,
@@ -2012,8 +2316,10 @@ struct VetraWindow {
     pointer_near_top: bool,
     expanded_chrome_bottom_y: Rc<RefCell<f32>>,
     measured_tab_bar_height: Rc<Cell<f32>>,
+    measured_url_bar_height: Rc<Cell<f32>>,
     tab_bar_width_sample: Rc<Cell<(f32, f32)>>,
     measured_new_tab_btn_width: Rc<Cell<f32>>,
+    startup_system_window_frame: bool,
     tab_bar_scroll: ScrollHandle,
     tab_bar_smooth_scroll: SmoothScrollHandle,
     tab_scroll_buttons: RefCell<TabScrollButtonsState>,
@@ -2090,6 +2396,7 @@ impl VetraWindow {
     ) -> Self {
         let stylesheet = load_stylesheet_file(&config.theme_path);
         let settings = AppSettings::load_from_file(&config.settings_path);
+        let startup_system_window_frame = settings.system_window_frame;
         cx.set_reduce_motion(should_reduce_motion(&settings));
         let mut state = BrowserState::default();
         state.set_language(settings.language);
@@ -2249,6 +2556,10 @@ impl VetraWindow {
         let last_viewport = Rc::new(RefCell::new(ViewportRect::default()));
         let viewport_guard = Rc::new(RefCell::new(ViewportTransitionGuard::default()));
         let window_hwnd = Arc::new(AtomicUsize::new(raw_window_hwnd_usize(window)));
+        #[cfg(target_os = "windows")]
+        if !startup_system_window_frame {
+            ensure_window_controls_diag_hook(window_hwnd.load(Ordering::Relaxed));
+        }
         let window_scale_bits = Arc::new(AtomicU32::new(window.scale_factor().to_bits()));
 
         let pump_wake = PumpWakeSignal::new();
@@ -2318,8 +2629,10 @@ impl VetraWindow {
             pointer_near_top: false,
             expanded_chrome_bottom_y: Rc::new(RefCell::new(DEFAULT_EXPANDED_CHROME_BOTTOM_Y)),
             measured_tab_bar_height: Rc::new(Cell::new(DEFAULT_TAB_BAR_HEIGHT_PX)),
+            measured_url_bar_height: Rc::new(Cell::new(DEFAULT_URL_BAR_HEIGHT_PX)),
             tab_bar_width_sample: Rc::new(Cell::new((0.0, 0.0))),
             measured_new_tab_btn_width: Rc::new(Cell::new(0.0)),
+            startup_system_window_frame,
             tab_bar_scroll: ScrollHandle::new(),
             tab_bar_smooth_scroll: new_smooth_scroll_handle(),
             tab_scroll_buttons: RefCell::new(TabScrollButtonsState::new(initial_now)),
@@ -3749,6 +4062,17 @@ impl VetraWindow {
         cx.notify();
     }
 
+    fn set_system_window_frame(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.system_window_frame == enabled {
+            return;
+        }
+        self.settings.system_window_frame = enabled;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        cx.notify();
+    }
+
     fn set_restore_previous_tabs(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.settings.restore_previous_tabs == enabled {
             return;
@@ -4976,6 +5300,7 @@ impl VetraWindow {
         now: Instant,
         reduce_motion: bool,
         tab_bar_settled: bool,
+        reserve_window_controls: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -4983,18 +5308,28 @@ impl VetraWindow {
         let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
         let root_style = self.stylesheet.resolve(Some("root"), &[]);
         let gap_px = bar_style.gap.unwrap_or(6.0);
-        let bar_pad_border_x = style_horizontal_pad_and_border(&bar_style);
+        let controls_reserve_px = if reserve_window_controls {
+            WINDOW_CONTROLS_TOTAL_WIDTH_PX
+        } else {
+            0.0
+        };
+        let drag_reserve_px = if reserve_window_controls {
+            WINDOW_DRAG_HANDLE_MIN_WIDTH_PX + gap_px
+        } else {
+            0.0
+        };
+        let bar_pad_border_x = style_horizontal_pad_and_border(&bar_style) + controls_reserve_px;
         let bar_pad = bar_style.padding;
 
         let (sampled_vp_w, sampled_inner_w) = self.tab_bar_width_sample.get();
         let bar_inner_width_px = if sampled_vp_w > 4.0 && sampled_inner_w > 4.0 {
-            (sampled_inner_w + (viewport_width_px - sampled_vp_w)).max(0.0)
+            (sampled_inner_w + (viewport_width_px - sampled_vp_w) - drag_reserve_px).max(0.0)
         } else {
             let outer_insets = style_horizontal_outer_insets(&root_style)
                 + style_horizontal_outer_insets(&chrome_style)
                 + style_horizontal_margin(&bar_style)
                 + bar_pad_border_x;
-            (viewport_width_px - outer_insets).max(0.0)
+            (viewport_width_px - outer_insets - drag_reserve_px).max(0.0)
         };
 
         let height_slot = self.measured_tab_bar_height.clone();
@@ -5009,9 +5344,9 @@ impl VetraWindow {
                     let snapped_pad_x = bar_pad
                         .map(|p| {
                             snap_to_device_px(p.left.max(0.0), sf)
-                                + snap_to_device_px(p.right.max(0.0), sf)
+                                + snap_to_device_px((p.right.max(0.0)) + controls_reserve_px, sf)
                         })
-                        .unwrap_or(0.0);
+                        .unwrap_or_else(|| snap_to_device_px(controls_reserve_px, sf));
                     let inner_w = (measured_w - snapped_pad_x).max(0.0);
                     width_sample_slot.set((f32::from(window.viewport_size().width), inner_w));
                 }
@@ -5653,7 +5988,21 @@ impl VetraWindow {
             }
         });
 
-        bar.child(new_tab_btn)
+        let mut bar = bar.child(new_tab_btn);
+        if reserve_window_controls {
+            let orig_pr = bar_pad.map(|p| p.right.max(0.0)).unwrap_or(0.0);
+            bar = bar
+                .pr(px(orig_pr + WINDOW_CONTROLS_TOTAL_WIDTH_PX))
+                .child(
+                    div()
+                        .id("window-drag-area")
+                        .flex_1()
+                        .min_w(px(WINDOW_DRAG_HANDLE_MIN_WIDTH_PX))
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                );
+        }
+        bar
     }
 
     fn render_tab_favicon(&self, tab: &vetra_core::Tab, favicon_opacity: f32) -> gpui::Div {
@@ -5667,7 +6016,11 @@ impl VetraWindow {
         )
     }
 
-    fn render_url_bar(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_url_bar(
+        &self,
+        reserve_window_controls: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let bar_style = self.stylesheet.resolve(Some("url-bar"), &[]);
         let nav_btn_style = resolve_interactive_style(&self.stylesheet, None, &["nav-btn"]);
         let (btn_hover_spring, btn_active_spring) = resolve_css_motion_springs(&nav_btn_style.base);
@@ -5683,14 +6036,14 @@ impl VetraWindow {
             InteractiveMotion::new(id, move |frame| {
                 let icon_slot = if spin_nonce > 0 {
                     div()
-                        .w(px(16.0))
+                        .w(px(14.0))
                         .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(
-                            VectorIcon::new(glyph).size(16.0).with_animation(
+                            VectorIcon::new(glyph).size(14.0).with_animation(
                                 (id, spin_nonce),
                                 Animation::new(ICON_SPIN_DURATION)
                                     .with_easing(m3_emphasized_decelerate),
@@ -5953,13 +6306,162 @@ impl VetraWindow {
             .active_spring(input_active_spring),
         );
 
-        apply_style(div().id("url-bar"), &bar_style)
+        let url_height_slot = self.measured_url_bar_height.clone();
+        let url_height_probe = canvas(
+            move |bounds, _window, _cx| {
+                let h = f32::from(bounds.size.height);
+                if h > 4.0 {
+                    url_height_slot.set(h);
+                }
+            },
+            |_bounds, (), _window, _cx| {},
+        )
+        .absolute()
+        .inset_0();
+
+        let mut url_bar = apply_style(div().id("url-bar"), &bar_style)
+            .relative()
             .items_center()
+            .child(url_height_probe)
             .child(back_btn)
             .child(fwd_btn)
             .child(reload_btn)
             .child(addr_box)
-            .child(menu_btn)
+            .child(menu_btn);
+        if reserve_window_controls {
+            let orig_pr = bar_style.padding.map(|p| p.right.max(0.0)).unwrap_or(0.0);
+            url_bar = url_bar
+                .pr(px(orig_pr + WINDOW_CONTROLS_TOTAL_WIDTH_PX))
+                .child(
+                    div()
+                        .id("url-bar-window-drag-area")
+                        .w(px(WINDOW_DRAG_HANDLE_MIN_WIDTH_PX))
+                        .h_full()
+                        .flex_shrink_0()
+                        .window_control_area(WindowControlArea::Drag),
+                );
+        }
+        url_bar
+    }
+
+    fn render_window_controls(
+        &self,
+        height_px: f32,
+        window: &Window,
+    ) -> gpui::Stateful<gpui::Div> {
+        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let is_light = palette.window_bg.l > 0.5;
+        let icon_rest = if is_light {
+            rgba(0x1f2328e0).into()
+        } else {
+            rgba(0xe6e9f2d8).into()
+        };
+        let icon_hover = if is_light {
+            rgba(0x111318ff).into()
+        } else {
+            rgba(0xffffffff).into()
+        };
+        let neutral_hover_bg: Hsla = if is_light {
+            rgba(0x00000014).into()
+        } else {
+            rgba(0xffffff1a).into()
+        };
+        let neutral_press_bg: Hsla = if is_light {
+            rgba(0x00000024).into()
+        } else {
+            rgba(0xffffff28).into()
+        };
+        let close_hover_bg: Hsla = rgba(0xc42b1cff).into();
+        let close_press_bg: Hsla = rgba(0xb02719ff).into();
+        let close_icon_hover: Hsla = rgba(0xffffffff).into();
+        let transparent_bg: Hsla = rgba(0x00000000).into();
+        let hover_spring = crate::motion::effects_fast_spring();
+        let is_maximized = window.is_maximized();
+
+        let make_btn = |id: &'static str,
+                        glyph: IconGlyph,
+                        area: WindowControlArea,
+                        is_close: bool| {
+            InteractiveMotion::new(id, move |frame| {
+                let target_hover_bg = if is_close {
+                    close_hover_bg
+                } else {
+                    neutral_hover_bg
+                };
+                let target_press_bg = if is_close {
+                    close_press_bg
+                } else {
+                    neutral_press_bg
+                };
+                let bg = lerp_hsla(
+                    lerp_hsla(transparent_bg, target_hover_bg, frame.hover),
+                    target_press_bg,
+                    frame.press,
+                );
+                let fg = lerp_hsla(
+                    icon_rest,
+                    if is_close {
+                        close_icon_hover
+                    } else {
+                        icon_hover
+                    },
+                    frame.hover.max(frame.press),
+                );
+                #[allow(unused_mut)]
+                let mut btn = div()
+                    .id(id)
+                    .w(px(WINDOW_CONTROL_BTN_WIDTH_PX))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(bg)
+                    .text_color(fg)
+                    .window_control_area(area)
+                    .child(VectorIcon::new(glyph).size(12.0));
+                #[cfg(not(target_os = "windows"))]
+                {
+                    btn = btn.on_click(move |_, window, _| match area {
+                        WindowControlArea::Min => window.minimize_window(),
+                        WindowControlArea::Max => window.zoom_window(),
+                        WindowControlArea::Close => window.remove_window(),
+                        WindowControlArea::Drag => {}
+                    });
+                }
+                btn
+            })
+            .hover_spring(Some(hover_spring))
+        };
+
+        div()
+            .id("window-controls")
+            .h(px(height_px.max(24.0)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(make_btn(
+                "window-btn-min",
+                IconGlyph::WindowMinimize,
+                WindowControlArea::Min,
+                false,
+            ))
+            .child(make_btn(
+                "window-btn-max",
+                if is_maximized {
+                    IconGlyph::WindowRestore
+                } else {
+                    IconGlyph::WindowMaximize
+                },
+                WindowControlArea::Max,
+                false,
+            ))
+            .child(make_btn(
+                "window-btn-close",
+                IconGlyph::WindowClose,
+                WindowControlArea::Close,
+                true,
+            ))
     }
 
     fn render_viewport_slot(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6101,6 +6603,7 @@ impl VetraWindow {
                         overlay_scrollbars: self.prefers_overlay_scrollbars,
                         language_select_open: self.select_state.is_open("setting-language-select"),
                         animations: self.settings.animations,
+                        system_window_frame: self.settings.system_window_frame,
                         restore_previous_tabs: self.settings.restore_previous_tabs,
                         auto_hide_tabs: self.settings.auto_hide_tabs,
                         auto_load_unloaded_tabs: self.settings.auto_load_unloaded_tabs,
@@ -6147,6 +6650,9 @@ impl VetraWindow {
                         })),
                         on_toggle_animations: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_animations(!this.settings.animations, cx);
+                        })),
+                        on_toggle_system_window_frame: Box::new(cx.listener(|this, _, _, cx| {
+                            this.set_system_window_frame(!this.settings.system_window_frame, cx);
                         })),
                         on_toggle_restore_tabs: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_restore_previous_tabs(
@@ -6448,19 +6954,32 @@ impl Render for VetraWindow {
             let tab_bar_visible = self.state.is_panel_visible("tab-bar");
 
             // Respect CSS `order` on panels (#tab-bar vs #url-bar).
+            let tab_bar_rendered = self.tab_bar_slide.should_render_panel();
+            let tab_bar_order = self
+                .stylesheet
+                .resolve(Some("tab-bar"), &[])
+                .order
+                .unwrap_or(1);
+            let url_bar_visible = self.state.is_panel_visible("url-bar");
+            let url_bar_order = self
+                .stylesheet
+                .resolve(Some("url-bar"), &[])
+                .order
+                .unwrap_or(2);
+            let frameless = !self.startup_system_window_frame;
+            let tab_bar_is_top = tab_bar_rendered && (!url_bar_visible || tab_bar_order <= url_bar_order);
+            let controls_on_tab_bar = frameless && tab_bar_is_top;
+            let controls_on_url_bar = frameless && !tab_bar_is_top && url_bar_visible;
+
             let mut chrome_panels: Vec<(i32, AnyElement)> = Vec::new();
-            if self.tab_bar_slide.should_render_panel() {
-                let order = self
-                    .stylesheet
-                    .resolve(Some("tab-bar"), &[])
-                    .order
-                    .unwrap_or(1);
+            if tab_bar_rendered {
                 let tab_bar_el = self.render_tab_bar(
                     viewport_width_px,
                     scale_factor,
                     now,
                     reduce_motion,
                     tab_bar_settled,
+                    controls_on_tab_bar,
                     window,
                     cx,
                 );
@@ -6481,15 +7000,14 @@ impl Render for VetraWindow {
                         )
                         .into_any_element()
                 };
-                chrome_panels.push((order, panel_el));
+                chrome_panels.push((tab_bar_order, panel_el));
             }
-            if self.state.is_panel_visible("url-bar") {
-                let order = self
-                    .stylesheet
-                    .resolve(Some("url-bar"), &[])
-                    .order
-                    .unwrap_or(2);
-                chrome_panels.push((order, self.render_url_bar(cx).into_any_element()));
+            if url_bar_visible {
+                chrome_panels.push((
+                    url_bar_order,
+                    self.render_url_bar(controls_on_url_bar, cx)
+                        .into_any_element(),
+                ));
             }
             chrome_panels.sort_by_key(|(order, _)| *order);
 
@@ -6513,6 +7031,38 @@ impl Render for VetraWindow {
                 .child(chrome_bounds_probe);
             for (_, panel) in chrome_panels {
                 chrome = chrome.child(panel);
+            }
+            if frameless {
+                let tab_h = self.measured_tab_bar_height.get();
+                let url_h = self.measured_url_bar_height.get();
+                let controls_h = if controls_on_tab_bar {
+                    if tab_bar_settled {
+                        tab_h
+                    } else {
+                        url_h + (tab_h - url_h) * tab_bar_phase
+                    }
+                } else {
+                    url_h
+                };
+                #[cfg(target_os = "windows")]
+                {
+                    let sf = window.scale_factor();
+                    update_window_controls_hit_rect(
+                        !visual_fullscreen,
+                        controls_h.max(24.0) * sf,
+                        WINDOW_CONTROL_BTN_WIDTH_PX * sf,
+                    );
+                }
+                chrome = chrome.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .child(self.render_window_controls(controls_h, window)),
+                );
+            } else {
+                #[cfg(target_os = "windows")]
+                update_window_controls_hit_rect(false, 0.0, 0.0);
             }
             if chrome_reveal_settled {
                 root = root.child(chrome);
@@ -7243,13 +7793,13 @@ fn tab_icon_slot(glyph: IconGlyph) -> gpui::Div {
 
 fn nav_icon_slot(glyph: IconGlyph) -> gpui::Div {
     div()
-        .w(px(16.0))
+        .w(px(14.0))
         .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .child(VectorIcon::new(glyph).size(16.0))
+        .child(VectorIcon::new(glyph).size(14.0))
 }
 
 fn load_stylesheet_file(path: &PathBuf) -> StyleSheet {
@@ -7683,11 +8233,12 @@ mod tests {
         let addr_outer_h =
             addr_pad.top + addr_pad.bottom + 2.0 * addr_border + NAV_CONTROL_INNER_HEIGHT_PX;
 
-        assert_eq!(icon_btn_outer_h, 34.0);
-        assert_eq!(addr_outer_h, 34.0);
+        assert_eq!(icon_btn_outer_h, 28.0);
+        assert_eq!(addr_outer_h, 28.0);
+        assert_eq!(addr_input.font_size, Some(13.0));
 
         // Verify #address-input centers selection/caret box while shifting Segoe UI glyphs to optical center.
-        let scale = 16.0_f32 / 2048.0;
+        let scale = 13.0_f32 / 2048.0;
         let ascent = px(2210.0 * scale);
         let descent = px(514.0 * scale);
         let cap_height = px(1434.0 * scale);
@@ -7695,20 +8246,20 @@ mod tests {
         let delta_y = optical_baseline_delta(ascent, descent, cap_height, x_height);
 
         let canvas_h = px(NAV_CONTROL_INNER_HEIGHT_PX);
-        let line_h = px(16.0 * 1.35);
+        let line_h = px(13.0 * 1.35).max(px(18.0));
         let (box_y, glyph_paint_y) =
             address_text_vertical_positions(px(85.0), canvas_h, line_h, delta_y);
 
-        // Caret & selection stay centered in the 22px canvas (top offset == 0.2px).
-        assert!((f32::from(box_y) - 85.2).abs() < 0.01);
+        // Caret & selection stay centered in the 18px canvas (top offset == 0.0px).
+        assert!((f32::from(box_y) - 85.0).abs() < 0.01);
 
-        // Painted baseline puts optical glyph center right on the canvas midpoint (85 + 11 = 96.0).
+        // Painted baseline puts optical glyph center right on the canvas midpoint (85 + 9 = 94.0).
         let painted_baseline = glyph_paint_y + (line_h - ascent - descent) * 0.5 + ascent;
         let optical_height = (cap_height * 2.0 + x_height) / 3.0;
         let optical_center_y = painted_baseline - optical_height * 0.5;
         assert!(
-            (f32::from(optical_center_y) - 96.0).abs() < 0.01,
-            "expected address input optical text center {optical_center_y:?} to match canvas center 96.0px"
+            (f32::from(optical_center_y) - 94.0).abs() < 0.01,
+            "expected address input optical text center {optical_center_y:?} to match canvas center 94.0px"
         );
     }
 

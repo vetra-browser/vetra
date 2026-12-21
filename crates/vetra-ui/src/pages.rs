@@ -178,6 +178,7 @@ pub struct SettingsPageData {
     pub overlay_scrollbars: bool,
     pub language_select_open: bool,
     pub animations: bool,
+    pub system_window_frame: bool,
     pub restore_previous_tabs: bool,
     pub auto_hide_tabs: bool,
     pub auto_load_unloaded_tabs: bool,
@@ -196,6 +197,7 @@ pub struct SettingsPageActions {
     pub on_dismiss_language_select: SelectDismissHandler,
     pub on_select_language: LanguageSelectHandler,
     pub on_toggle_animations: ClickHandler,
+    pub on_toggle_system_window_frame: ClickHandler,
     pub on_toggle_restore_tabs: ClickHandler,
     pub on_toggle_auto_hide: ClickHandler,
     pub on_toggle_auto_load_unloaded: ClickHandler,
@@ -425,6 +427,7 @@ pub fn render_settings_page(
         overlay_scrollbars,
         language_select_open,
         animations,
+        system_window_frame,
         restore_previous_tabs,
         auto_hide_tabs,
         auto_load_unloaded_tabs,
@@ -442,6 +445,7 @@ pub fn render_settings_page(
         on_dismiss_language_select,
         on_select_language,
         on_toggle_animations,
+        on_toggle_system_window_frame,
         on_toggle_restore_tabs,
         on_toggle_auto_hide,
         on_toggle_auto_load_unloaded,
@@ -566,6 +570,16 @@ pub fn render_settings_page(
                 .description(s.settings_animations_description)
                 .palette(palette)
                 .on_click(on_toggle_animations),
+            )
+            .child(
+                SettingToggleRow::new(
+                    "setting-system-window-frame",
+                    s.settings_system_window_frame_title,
+                    system_window_frame,
+                )
+                .description(s.settings_system_window_frame_description)
+                .palette(palette)
+                .on_click(on_toggle_system_window_frame),
             )
             .child(
                 SettingToggleRow::new(
@@ -1869,6 +1883,7 @@ mod tests {
                             overlay_scrollbars: false,
                             language_select_open: false,
                             animations: true,
+                            system_window_frame: false,
                             restore_previous_tabs: true,
                             auto_hide_tabs: false,
                             auto_load_unloaded_tabs: true,
@@ -1886,6 +1901,7 @@ mod tests {
                             on_dismiss_language_select: Box::new(|_, _, _| {}),
                             on_select_language: Rc::new(|_, _, _| {}),
                             on_toggle_animations: Box::new(|_, _, _| {}),
+                            on_toggle_system_window_frame: Box::new(|_, _, _| {}),
                             on_toggle_restore_tabs: Box::new(|_, _, _| {}),
                             on_toggle_auto_hide: Box::new(|_, _, _| {}),
                             on_toggle_auto_load_unloaded: Box::new(|_, _, _| {}),
