@@ -2,12 +2,44 @@ use crate::i18n::Language;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+pub const DEFAULT_TAB_MIN_WIDTH_PX: u16 = 80;
+pub const DEFAULT_TAB_MAX_WIDTH_PX: u16 = 240;
+pub const TAB_MIN_WIDTH_LOWER_PX: u16 = 34;
+pub const TAB_MIN_WIDTH_UPPER_PX: u16 = 240;
+pub const TAB_MAX_WIDTH_LOWER_PX: u16 = 34;
+pub const TAB_MAX_WIDTH_UPPER_PX: u16 = 400;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabMinWidth {
+    Auto,
+    Px(u16),
+}
+
+impl Default for TabMinWidth {
+    fn default() -> Self {
+        Self::Px(DEFAULT_TAB_MIN_WIDTH_PX)
+    }
+}
+
+impl TabMinWidth {
+    pub fn resolve_px(self, theme_floor_px: u16) -> u16 {
+        let floor = theme_floor_px.clamp(TAB_MIN_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX);
+        let upper = TAB_MIN_WIDTH_UPPER_PX.max(floor);
+        match self {
+            Self::Auto => floor,
+            Self::Px(px) => px.clamp(floor, upper),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub language: Language,
     pub animations: bool,
     pub auto_hide_tabs: bool,
     pub restore_previous_tabs: bool,
+    pub tab_min_width: TabMinWidth,
+    pub tab_max_width_px: u16,
 }
 
 impl Default for AppSettings {
@@ -17,6 +49,8 @@ impl Default for AppSettings {
             animations: true,
             auto_hide_tabs: false,
             restore_previous_tabs: true,
+            tab_min_width: TabMinWidth::default(),
+            tab_max_width_px: DEFAULT_TAB_MAX_WIDTH_PX,
         }
     }
 }
@@ -62,20 +96,105 @@ impl AppSettings {
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.restore_previous_tabs = parsed;
+                } else if key == "tab_min_width" {
+                    if value.eq_ignore_ascii_case("auto") {
+                        settings.tab_min_width = TabMinWidth::Auto;
+                    } else if let Ok(parsed) = value.parse::<i32>() {
+                        settings.tab_min_width =
+                            if parsed <= 0 {
+                                TabMinWidth::Auto
+                            } else {
+                                TabMinWidth::Px(parsed.clamp(
+                                    TAB_MIN_WIDTH_LOWER_PX as i32,
+                                    TAB_MIN_WIDTH_UPPER_PX as i32,
+                                ) as u16)
+                            };
+                    }
+                } else if key == "tab_max_width"
+                    && let Ok(parsed) = value.parse::<i32>()
+                {
+                    settings.tab_max_width_px = parsed
+                        .clamp(TAB_MAX_WIDTH_LOWER_PX as i32, TAB_MAX_WIDTH_UPPER_PX as i32)
+                        as u16;
                 }
             }
+        }
+        if let TabMinWidth::Px(min_px) = settings.tab_min_width
+            && settings.tab_max_width_px < min_px
+        {
+            settings.tab_max_width_px = min_px;
         }
         settings
     }
 
     pub fn serialize(&self) -> String {
+        let min_str = match self.tab_min_width {
+            TabMinWidth::Auto => "auto".to_string(),
+            TabMinWidth::Px(px) => px.to_string(),
+        };
         format!(
-            "language = {}\nanimations = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\n",
+            "language = {}\nanimations = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\ntab_min_width = {}\ntab_max_width = {}\n",
             self.language.code(),
             self.animations,
             self.auto_hide_tabs,
-            self.restore_previous_tabs
+            self.restore_previous_tabs,
+            min_str,
+            self.tab_max_width_px,
         )
+    }
+
+    pub fn set_tab_min_width_px(&mut self, width_px: u16) {
+        let clamped = width_px.clamp(TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX);
+        self.tab_min_width = TabMinWidth::Px(clamped);
+        if self.tab_max_width_px < clamped {
+            self.tab_max_width_px = clamped.clamp(TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX);
+        }
+    }
+
+    pub fn set_tab_min_width_with_floor_px(&mut self, width_px: u16, min_floor_px: u16) {
+        let floor = min_floor_px.clamp(TAB_MIN_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX);
+        let upper = TAB_MIN_WIDTH_UPPER_PX.max(floor);
+        let clamped = width_px.clamp(floor, upper);
+        if clamped <= floor {
+            self.tab_min_width = TabMinWidth::Auto;
+            if self.tab_max_width_px < floor {
+                self.tab_max_width_px = floor;
+            }
+        } else {
+            self.tab_min_width = TabMinWidth::Px(clamped);
+            if self.tab_max_width_px < clamped {
+                self.tab_max_width_px = clamped.clamp(floor, TAB_MAX_WIDTH_UPPER_PX);
+            }
+        }
+    }
+
+    pub fn set_tab_max_width_px(&mut self, width_px: u16) {
+        let clamped = width_px.clamp(TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX);
+        self.tab_max_width_px = clamped;
+        if let TabMinWidth::Px(cur_min) = self.tab_min_width
+            && cur_min > clamped
+        {
+            self.tab_min_width =
+                TabMinWidth::Px(clamped.clamp(TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX));
+        }
+    }
+
+    pub fn set_tab_max_width_with_floor_px(&mut self, width_px: u16, min_floor_px: u16) {
+        let floor = min_floor_px.clamp(TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX);
+        let clamped = width_px.clamp(floor, TAB_MAX_WIDTH_UPPER_PX);
+        self.tab_max_width_px = clamped;
+        let min_upper = TAB_MIN_WIDTH_UPPER_PX.max(floor);
+        if let TabMinWidth::Px(cur_min) = self.tab_min_width {
+            if cur_min > clamped {
+                if clamped <= floor {
+                    self.tab_min_width = TabMinWidth::Auto;
+                } else {
+                    self.tab_min_width = TabMinWidth::Px(clamped.clamp(floor, min_upper));
+                }
+            } else if cur_min <= floor {
+                self.tab_min_width = TabMinWidth::Auto;
+            }
+        }
     }
 }
 
@@ -91,7 +210,7 @@ fn parse_bool(value: &str) -> Result<bool, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::AppSettings;
+    use super::{AppSettings, TabMinWidth};
     use crate::i18n::Language;
 
     #[test]
@@ -101,6 +220,8 @@ mod tests {
         assert!(settings.animations);
         assert!(!settings.auto_hide_tabs);
         assert!(settings.restore_previous_tabs);
+        assert_eq!(settings.tab_min_width, TabMinWidth::Px(80));
+        assert_eq!(settings.tab_max_width_px, 240);
     }
 
     #[test]
@@ -110,16 +231,81 @@ mod tests {
             animations: true,
             auto_hide_tabs: true,
             restore_previous_tabs: true,
+            tab_min_width: TabMinWidth::Auto,
+            tab_max_width_px: 280,
         };
-        assert_eq!(AppSettings::parse(&en_enabled.serialize()), en_enabled);
+        let en_text = en_enabled.serialize();
+        assert!(en_text.contains("tab_min_width = auto\n"));
+        assert_eq!(AppSettings::parse(&en_text), en_enabled);
 
         let ru_disabled = AppSettings {
             language: Language::Russian,
             animations: false,
             auto_hide_tabs: false,
             restore_previous_tabs: false,
+            tab_min_width: TabMinWidth::Px(110),
+            tab_max_width_px: 200,
         };
         assert_eq!(AppSettings::parse(&ru_disabled.serialize()), ru_disabled);
+    }
+
+    #[test]
+    fn clamps_and_couples_tab_min_and_max_widths() {
+        let legacy = "language = en\nanimations = true\n";
+        let parsed_legacy = AppSettings::parse(legacy);
+        assert_eq!(parsed_legacy.tab_min_width, TabMinWidth::Px(80));
+        assert_eq!(parsed_legacy.tab_max_width_px, 240);
+
+        let auto_upper = "tab_min_width = AUTO\ntab_max_width = 180\n";
+        let parsed_auto = AppSettings::parse(auto_upper);
+        assert_eq!(parsed_auto.tab_min_width, TabMinWidth::Auto);
+        assert_eq!(parsed_auto.tab_min_width.resolve_px(57), 57);
+        assert_eq!(parsed_auto.tab_min_width.resolve_px(66), 66);
+
+        let out_of_bounds = "tab_min_width = 12\ntab_max_width = 999\n";
+        let clamped = AppSettings::parse(out_of_bounds);
+        assert_eq!(clamped.tab_min_width, TabMinWidth::Px(34));
+        assert_eq!(clamped.tab_max_width_px, 400);
+
+        let inverted = "tab_min_width = 190\ntab_max_width = 120\n";
+        let normalized = AppSettings::parse(inverted);
+        assert_eq!(normalized.tab_min_width, TabMinWidth::Px(190));
+        assert_eq!(normalized.tab_max_width_px, 190);
+
+        let mut s = AppSettings::default();
+        s.set_tab_max_width_px(120);
+        assert_eq!(s.tab_min_width, TabMinWidth::Px(80));
+        assert_eq!(s.tab_max_width_px, 120);
+
+        // Dragging min width past max width pushes max width up with it.
+        s.set_tab_min_width_px(165);
+        assert_eq!(s.tab_min_width, TabMinWidth::Px(165));
+        assert_eq!(s.tab_max_width_px, 165);
+
+        // Dragging max width below min width pushes min width down with it.
+        s.set_tab_max_width_px(56);
+        assert_eq!(s.tab_min_width, TabMinWidth::Px(56));
+        assert_eq!(s.tab_max_width_px, 56);
+
+        // Dragging min slider to or below the theme's adaptive floor switches into `TabMinWidth::Auto`
+        // so subsequent theme edits (e.g. 74px -> 57px) follow the theme down automatically.
+        s.set_tab_min_width_with_floor_px(74, 74);
+        assert_eq!(s.tab_min_width, TabMinWidth::Auto);
+        assert_eq!(s.tab_min_width.resolve_px(57), 57);
+        assert_eq!(s.tab_max_width_px, 74);
+
+        // Dragging 1px above the theme floor switches back to an explicit pixel width.
+        s.set_tab_min_width_with_floor_px(75, 74);
+        assert_eq!(s.tab_min_width, TabMinWidth::Px(75));
+
+        s.set_tab_max_width_with_floor_px(60, 74);
+        assert_eq!(s.tab_min_width, TabMinWidth::Auto);
+        assert_eq!(s.tab_max_width_px, 74);
+
+        s.set_tab_min_width_with_floor_px(250, 270);
+        assert_eq!(s.tab_min_width, TabMinWidth::Auto);
+        assert_eq!(s.tab_min_width.resolve_px(270), 270);
+        assert_eq!(s.tab_max_width_px, 270);
     }
 
     #[test]
