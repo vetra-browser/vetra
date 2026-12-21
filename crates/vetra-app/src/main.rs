@@ -8,7 +8,7 @@ use tracing::info;
 use tracing::warn;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use vetra_core::{AppSettings, ensure_user_theme_file};
+use vetra_core::{AppSettings, default_profile_dir, ensure_user_theme_file};
 use vetra_engine::{StubEngine, WebEngine};
 use vetra_ui::{AppConfig, run_app};
 
@@ -40,9 +40,7 @@ fn main() {
         std::process::exit(exit_code);
     }
 
-    let profile_dir = std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("profile");
+    let profile_dir = default_profile_dir();
     let (theme_path, script_path, settings_path, session_path) = ensure_profile_files(&profile_dir);
     let log_path = profile_dir.join("vetra.log");
     init_logging(&log_path);

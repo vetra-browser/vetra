@@ -18,8 +18,9 @@ pub use script::{
 };
 pub use session::{SavedSession, SavedTab, SavedWindowPlacement};
 pub use settings::{
-    AppSettings, DEFAULT_TAB_MAX_WIDTH_PX, DEFAULT_TAB_MIN_WIDTH_PX, TAB_MAX_WIDTH_LOWER_PX,
-    TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabMinWidth,
+    AppSettings, DEFAULT_TAB_MAX_WIDTH_PX, DEFAULT_TAB_MIN_WIDTH_PX, ProfileHostOs,
+    TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX,
+    TabMinWidth, default_profile_dir, resolve_profile_dir_from_env,
 };
 pub use style::{
     Color, ColorStop, DEFAULT_THEME_CSS, DisplayMode, Edges, FlexDirection, Length, LinearGradient,
