@@ -48,7 +48,7 @@ use crate::motion::{
     TAB_UNLOADED_FAVICON_OPACITY, TabBarSlideState, TabFaviconOpacityState, TabScrollButtonsState,
     apply_press_tint, caret_blink_alpha, fullscreen_chrome_reveal_phase,
     is_fullscreen_toast_keep_zone, is_fullscreen_top_center_trigger, lerp_hsla, lerp_optional_hsla,
-    m3_emphasized_decelerate,
+    m3_emphasized_decelerate, m3_standard,
 };
 use crate::pages::{
     APP_AUTHOR_LABEL, APP_AUTHOR_URL, AboutPageActions, AboutPageData, CreditsPageActions,
@@ -2013,7 +2013,7 @@ struct VetraWindow {
     settings_slider_dragging: bool,
     tab_bar_slide: TabBarSlideState,
     tab_widths: Rc<RefCell<HashMap<TabId, f32>>>,
-    opening_tabs: HashMap<TabId, Instant>,
+    opening_tabs: HashMap<TabId, Option<Instant>>,
     closing_tabs: Vec<ClosingTabVisual>,
     reload_spin_nonce: u64,
     window_hwnd: Arc<AtomicUsize>,
@@ -3077,7 +3077,7 @@ impl VetraWindow {
             needs_redraw = true;
         }
         self.opening_tabs.retain(|_, opened_at| {
-            now.saturating_duration_since(*opened_at) < TAB_OPEN_PRUNE_AFTER
+            opened_at.is_none_or(|t| now.saturating_duration_since(t) < TAB_OPEN_PRUNE_AFTER)
         });
         self.reconcile_content_fullscreen_with_active_tab();
         if self.sync_window_fullscreen(window, cx) {
@@ -3298,7 +3298,7 @@ impl VetraWindow {
     fn open_new_tab_after(&mut self, after_id: Option<TabId>, url: String, cx: &mut Context<Self>) {
         let id = self.state.open_tab_after(after_id, url, false);
         if self.settings.animations {
-            self.opening_tabs.insert(id, Instant::now());
+            self.opening_tabs.insert(id, None);
         }
         self.activate_tab_with_load_policy(id, true, cx);
     }
@@ -3315,7 +3315,7 @@ impl VetraWindow {
             );
         }
         if self.settings.animations {
-            self.opening_tabs.insert(new_id, Instant::now());
+            self.opening_tabs.insert(new_id, None);
         }
         self.activate_tab_with_load_policy(new_id, true, cx);
     }
@@ -4401,7 +4401,7 @@ impl VetraWindow {
                     self.select_state.dismiss();
                     let id = self.state.open_tab(normalize_url(&url), false);
                     if self.settings.animations {
-                        self.opening_tabs.insert(id, Instant::now());
+                        self.opening_tabs.insert(id, None);
                     }
                     let unloaded = self.state.activate_tab(id);
                     debug!(tab_id = ?id, "Activated tab");
@@ -4439,7 +4439,7 @@ impl VetraWindow {
                                 .state
                                 .open_tab("https://example.com".to_string(), false);
                             if self.settings.animations {
-                                self.opening_tabs.insert(id, Instant::now());
+                                self.opening_tabs.insert(id, None);
                             }
                             let _ = self.state.activate_tab(id);
                             debug!(tab_id = ?id, "Activated tab");
@@ -5030,12 +5030,14 @@ impl VetraWindow {
                 if reduce_motion {
                     1.0
                 } else if let Some(&opened_at) = self.opening_tabs.get(&tab.id) {
-                    let elapsed = now.saturating_duration_since(opened_at).as_secs_f32();
+                    let elapsed = opened_at
+                        .map(|t| now.saturating_duration_since(t).as_secs_f32())
+                        .unwrap_or(0.0);
                     let raw = (elapsed / TAB_OPEN_ANIM_DURATION.as_secs_f32()).clamp(0.0, 1.0);
                     if raw >= 0.999 {
                         1.0
                     } else {
-                        m3_emphasized_decelerate(raw).clamp(0.02, 1.0)
+                        m3_standard(raw).clamp(0.02, 1.0)
                     }
                 } else {
                     1.0
@@ -5043,16 +5045,27 @@ impl VetraWindow {
             })
             .collect();
 
+        let snapped_gap_dp = gpui_round_to_device_px(gap_px.max(0.0), scale_factor).max(0.0);
         let mut active_ghosts: Vec<(&ClosingTabVisual, f32, f32, f32)> = Vec::new();
-        let mut closing_ghosts_width_px = 0.0_f32;
+        let mut closing_ghosts_dp = 0.0_f32;
         for ghost_vis in &self.closing_tabs {
-            let (width_px, margin_right_px, opacity) = ghost_vis.ghost.metrics(now, reduce_motion);
-            if width_px <= 0.5 && opacity <= 0.01 {
+            let (raw_width_px, raw_margin_right_px, opacity) =
+                ghost_vis.ghost.metrics(now, reduce_motion);
+            if raw_width_px <= 0.5 && opacity <= 0.01 {
                 continue;
             }
-            closing_ghosts_width_px += (width_px + gap_px + margin_right_px).max(0.0);
-            active_ghosts.push((ghost_vis, width_px, margin_right_px, opacity));
+            let width_dp = gpui_round_half_toward_zero(raw_width_px.max(0.0) * scale_factor);
+            let mr_dp = gpui_round_half_toward_zero(raw_margin_right_px * scale_factor)
+                .clamp(-snapped_gap_dp, 0.0);
+            closing_ghosts_dp += (width_dp + snapped_gap_dp + mr_dp).max(0.0);
+            active_ghosts.push((
+                ghost_vis,
+                width_dp / scale_factor,
+                mr_dp / scale_factor,
+                opacity,
+            ));
         }
+        let closing_ghosts_width_px = closing_ghosts_dp / scale_factor;
 
         let theme_min_u16 = resolve_theme_min_tab_width_px(&self.stylesheet);
         let theme_min_tab_width_px = theme_min_u16 as f32;
@@ -5178,6 +5191,7 @@ impl VetraWindow {
             Vec::with_capacity(total_tab_count + active_ghosts.len());
 
         let mut any_favicon_animating = false;
+        let mut remaining_extra_dp_tabs = layout.extra_device_px_tabs;
 
         for (idx, tab) in self.state.tabs.iter().enumerate() {
             let is_active = self.state.active_tab == Some(tab.id);
@@ -5192,7 +5206,16 @@ impl VetraWindow {
 
             let tab_id = tab.id;
             let open_factor = live_tab_factors[idx];
-            let target_tab_w = layout.tab_width_for_index(idx);
+            let target_tab_w = if open_factor >= 0.999 {
+                if remaining_extra_dp_tabs > 0 {
+                    remaining_extra_dp_tabs -= 1;
+                    layout.tab_width_plus_one_dp()
+                } else {
+                    layout.base_tab_width_px
+                }
+            } else {
+                layout.base_tab_width_px
+            };
             let rendered_tab_w = if open_factor >= 0.999 {
                 target_tab_w
             } else {
@@ -5399,8 +5422,11 @@ impl VetraWindow {
                 .overflow_hidden()
                 .items_center()
                 .gap(px(ghost_gap_px))
-                .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX))
-                .child(leading);
+                .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX));
+            if !compact.show_title {
+                ghost_el = ghost_el.justify_between();
+            }
+            ghost_el = ghost_el.child(leading);
             if compact.show_title {
                 ghost_el = ghost_el.child(
                     div()
@@ -5410,6 +5436,16 @@ impl VetraWindow {
                         .child(UiLabel::new(SharedString::from(ghost_vis.title.clone()))),
                 );
             }
+            ghost_el = ghost_el.child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                    .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(VectorIcon::new(IconGlyph::Close).size(12.0)),
+            );
 
             let insert_ix = ghost_vis.ghost.visual_index.min(tab_items.len());
             tab_items.insert(insert_ix, ghost_el.into_any_element());
@@ -6347,7 +6383,11 @@ impl Render for VetraWindow {
         let scale_factor = window.scale_factor();
         let viewport_width_px = f32::from(window.viewport_size().width);
         self.opening_tabs.retain(|_, opened_at| {
-            !reduce_motion && now.saturating_duration_since(*opened_at) < TAB_OPEN_ANIM_DURATION
+            if reduce_motion {
+                return false;
+            }
+            let started = *opened_at.get_or_insert(now);
+            now.saturating_duration_since(started) < TAB_OPEN_ANIM_DURATION
         });
         self.closing_tabs
             .retain(|v| !v.ghost.is_finished(now, reduce_motion));
@@ -6663,10 +6703,15 @@ struct TabBarLayout {
 }
 
 impl TabBarLayout {
+    fn tab_width_plus_one_dp(&self) -> f32 {
+        let sf = sanitize_scale_factor(self.scale_factor);
+        (gpui_round_to_device_px(self.base_tab_width_px, sf) + 1.0) / sf
+    }
+
+    #[cfg(test)]
     fn tab_width_for_index(&self, idx: usize) -> f32 {
         if idx < self.extra_device_px_tabs {
-            let sf = sanitize_scale_factor(self.scale_factor);
-            (gpui_round_to_device_px(self.base_tab_width_px, sf) + 1.0) / sf
+            self.tab_width_plus_one_dp()
         } else {
             self.base_tab_width_px
         }
@@ -6779,8 +6824,9 @@ fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayout {
         (avail_without_arrows_dp - 2.0 * settled_arrow_slot_dp).max(0.0);
 
     if !is_overflowing && min_live_content_dp <= avail_for_strip_dp + 0.5 {
-        if all_tabs_settled {
-            let avail_tabs_i32 = (avail_for_strip_dp - settled_live_gaps_dp).max(0.0) as i32;
+        if all_tabs_settled || input.live_tab_factors.iter().all(|&f| f >= 0.999) {
+            let avail_tabs_i32 =
+                (avail_for_strip_dp - settled_live_gaps_dp - closing_dp).max(0.0) as i32;
             let n_i32 = n as i32;
             let min_i32 = min_w_dp as i32;
             let max_i32 = max_w_dp as i32;
@@ -6791,8 +6837,9 @@ fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayout {
                 let rem = (avail_tabs_i32 - n_i32 * base).clamp(0, n_i32 - 1) as usize;
                 (base, if base < max_i32 { rem } else { 0 })
             };
-            let content_dp =
-                (n * (base_i32 as usize) + extra_device_px_tabs) as f32 + settled_live_gaps_dp;
+            let content_dp = (n * (base_i32 as usize) + extra_device_px_tabs) as f32
+                + settled_live_gaps_dp
+                + closing_dp;
             let viewport_dp = content_dp.min(avail_for_strip_dp);
             TabBarLayout {
                 base_tab_width_px: (base_i32 as f32) / sf,
@@ -6814,31 +6861,61 @@ fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayout {
             }
         } else {
             let avail_tabs_dp = (avail_for_strip_dp - live_gaps_dp - closing_dp).max(0.0);
-            let base_dp = if n_eff > 1e-3 {
+            let mut base_dp = if n_eff > 1e-3 {
                 (avail_tabs_dp / n_eff).floor().clamp(min_w_dp, max_w_dp)
             } else {
                 max_w_dp
             };
-            let mut animated_tabs_dp = 0.0_f32;
-            for &raw_f in input.live_tab_factors {
-                let f = raw_f.clamp(0.0, 1.0);
-                if f >= 0.999 {
-                    animated_tabs_dp += base_dp;
-                } else {
-                    let w_dp = gpui_round_half_toward_zero(base_dp * f);
-                    let mr_dp = if n > 1 {
-                        gpui_round_half_toward_zero(-gap_dp * (1.0 - f))
+            let eval_animated_tabs_dp = |candidate_base_dp: f32| -> f32 {
+                let mut total = 0.0_f32;
+                for &raw_f in input.live_tab_factors {
+                    let f = raw_f.clamp(0.0, 1.0);
+                    if f >= 0.999 {
+                        total += candidate_base_dp;
                     } else {
-                        0.0
-                    };
-                    animated_tabs_dp += w_dp + mr_dp;
+                        let w_dp = gpui_round_half_toward_zero(candidate_base_dp * f);
+                        let mr_dp = if n > 1 {
+                            gpui_round_half_toward_zero(-gap_dp * (1.0 - f))
+                        } else {
+                            0.0
+                        };
+                        total += w_dp + mr_dp;
+                    }
+                }
+                total
+            };
+            let mut animated_tabs_dp = eval_animated_tabs_dp(base_dp);
+            let mut raw_content_dp = animated_tabs_dp + settled_live_gaps_dp + closing_dp;
+            while base_dp + 1.0 <= max_w_dp {
+                let next_tabs_dp = eval_animated_tabs_dp(base_dp + 1.0);
+                let next_content_dp = next_tabs_dp + settled_live_gaps_dp + closing_dp;
+                if next_content_dp <= avail_for_strip_dp + 1e-3 {
+                    base_dp += 1.0;
+                    animated_tabs_dp = next_tabs_dp;
+                    raw_content_dp = next_content_dp;
+                } else {
+                    break;
                 }
             }
-            let content_dp = (animated_tabs_dp + settled_live_gaps_dp + closing_dp)
+            let settled_count = input
+                .live_tab_factors
+                .iter()
+                .filter(|&&f| f >= 0.999)
+                .count();
+            let extra_device_px_tabs = if base_dp < max_w_dp && settled_count > 0 {
+                let rem_dp = (avail_for_strip_dp - raw_content_dp).floor().max(0.0) as usize;
+                rem_dp.min(settled_count)
+            } else {
+                0
+            };
+            let content_dp = (animated_tabs_dp
+                + extra_device_px_tabs as f32
+                + settled_live_gaps_dp
+                + closing_dp)
                 .clamp(0.0, avail_for_strip_dp);
             TabBarLayout {
                 base_tab_width_px: base_dp / sf,
-                extra_device_px_tabs: 0,
+                extra_device_px_tabs,
                 scale_factor: sf,
                 snapped_gap_px,
                 is_overflowing: false,
@@ -8612,6 +8689,157 @@ mod tests {
                         assert!(
                             viewport_dp + arrow_slots_dp + gap_dp + new_tab_dp <= bar_dp + 1e-3,
                             "tab bar children exceeded #tab-bar inner width at sf={scale_factor}, n={n}, bar={bar_inner_width_px}, phase={arrows_phase}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn closing_ghost_keeps_plus_button_stationary_with_exact_device_pixel_budget() {
+        use super::{
+            TabBarLayoutInput, compute_tab_bar_layout, gpui_round_half_toward_zero,
+            gpui_round_to_device_px,
+        };
+
+        for scale_factor in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            for n in [7_usize, 11, 14] {
+                let factors = vec![1.0_f32; n];
+                let bar_inner_width_px = 1100.0;
+                let gap_px = 6.0;
+                let new_tab_btn_width_px = 28.0;
+                let min_tab_width_px = 57.0;
+                let max_tab_width_px = 240.0;
+
+                let gap_dp = gpui_round_to_device_px(gap_px, scale_factor);
+                let bar_dp = (bar_inner_width_px * scale_factor + 1e-4).floor();
+                let new_tab_dp = gpui_round_to_device_px(new_tab_btn_width_px, scale_factor);
+                let avail_strip_dp = bar_dp - new_tab_dp - gap_dp;
+
+                for ghost_step in 1..=12 {
+                    let ghost_dp =
+                        gpui_round_half_toward_zero((ghost_step as f32 * 9.0) * scale_factor);
+                    let layout = compute_tab_bar_layout(TabBarLayoutInput {
+                        bar_inner_width_px,
+                        scale_factor,
+                        live_tab_factors: &factors,
+                        closing_ghosts_width_px: ghost_dp / scale_factor,
+                        min_tab_width_px,
+                        max_tab_width_px,
+                        gap_px,
+                        new_tab_btn_width_px,
+                        scroll_btn_width_px: 24.0,
+                        arrows_phase: Some(0.0),
+                    });
+
+                    if layout.is_overflowing {
+                        continue;
+                    }
+                    let max_w_dp = gpui_round_to_device_px(max_tab_width_px, scale_factor);
+                    let base_dp = gpui_round_to_device_px(layout.base_tab_width_px, scale_factor);
+                    if base_dp >= max_w_dp {
+                        continue;
+                    }
+
+                    let viewport_dp =
+                        gpui_round_to_device_px(layout.strip_viewport_width_px, scale_factor);
+                    let content_dp: f32 = (0..n)
+                        .map(|idx| {
+                            gpui_round_to_device_px(layout.tab_width_for_index(idx), scale_factor)
+                        })
+                        .sum::<f32>()
+                        + (n.saturating_sub(1) as f32) * gap_dp
+                        + ghost_dp;
+
+                    assert!(
+                        (viewport_dp - avail_strip_dp).abs() < 1e-3,
+                        "plus button drifted during close animation at sf={scale_factor}, n={n}, ghost_dp={ghost_dp}: viewport_dp={viewport_dp} vs avail_strip_dp={avail_strip_dp}"
+                    );
+                    assert!(
+                        (content_dp - viewport_dp).abs() < 1e-3,
+                        "tab widths + ghost drifted from viewport at sf={scale_factor}, n={n}, ghost_dp={ghost_dp}: content_dp={content_dp} vs viewport_dp={viewport_dp}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opening_tab_keeps_plus_button_stationary_with_exact_device_pixel_budget() {
+        use super::{
+            TabBarLayoutInput, compute_tab_bar_layout, gpui_round_half_toward_zero,
+            gpui_round_to_device_px,
+        };
+
+        for scale_factor in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            for n in [7_usize, 11, 14] {
+                let bar_inner_width_px = 1100.0;
+                let gap_px = 6.0;
+                let new_tab_btn_width_px = 28.0;
+                let min_tab_width_px = 57.0;
+                let max_tab_width_px = 240.0;
+
+                let gap_dp = gpui_round_to_device_px(gap_px, scale_factor);
+                let bar_dp = (bar_inner_width_px * scale_factor + 1e-4).floor();
+                let new_tab_dp = gpui_round_to_device_px(new_tab_btn_width_px, scale_factor);
+                let avail_strip_dp = bar_dp - new_tab_dp - gap_dp;
+                let max_w_dp = gpui_round_to_device_px(max_tab_width_px, scale_factor);
+
+                for opening_idx in [0_usize, n / 2, n - 1] {
+                    for step in 1..=10 {
+                        let f = (step as f32) * 0.095;
+                        let mut factors = vec![1.0_f32; n];
+                        factors[opening_idx] = f;
+
+                        let layout = compute_tab_bar_layout(TabBarLayoutInput {
+                            bar_inner_width_px,
+                            scale_factor,
+                            live_tab_factors: &factors,
+                            closing_ghosts_width_px: 0.0,
+                            min_tab_width_px,
+                            max_tab_width_px,
+                            gap_px,
+                            new_tab_btn_width_px,
+                            scroll_btn_width_px: 24.0,
+                            arrows_phase: Some(0.0),
+                        });
+
+                        if layout.is_overflowing {
+                            continue;
+                        }
+                        let base_dp =
+                            gpui_round_to_device_px(layout.base_tab_width_px, scale_factor);
+                        if base_dp >= max_w_dp {
+                            continue;
+                        }
+
+                        let viewport_dp =
+                            gpui_round_to_device_px(layout.strip_viewport_width_px, scale_factor);
+                        let mut remaining_extra = layout.extra_device_px_tabs;
+                        let mut content_dp = (n.saturating_sub(1) as f32) * gap_dp;
+                        for &tab_f in &factors {
+                            if tab_f >= 0.999 {
+                                let extra = if remaining_extra > 0 {
+                                    remaining_extra -= 1;
+                                    1.0
+                                } else {
+                                    0.0
+                                };
+                                content_dp += base_dp + extra;
+                            } else {
+                                content_dp += gpui_round_half_toward_zero(base_dp * tab_f);
+                                content_dp += gpui_round_half_toward_zero(-gap_dp * (1.0 - tab_f));
+                            }
+                        }
+
+                        assert!(
+                            (viewport_dp - avail_strip_dp).abs() < 1e-3,
+                            "plus button drifted during open animation at sf={scale_factor}, n={n}, idx={opening_idx}, f={f:.2}: viewport_dp={viewport_dp} vs avail_strip_dp={avail_strip_dp}"
+                        );
+                        assert!(
+                            (content_dp - viewport_dp).abs() < 1e-3,
+                            "tab widths drifted from viewport during open at sf={scale_factor}, n={n}, idx={opening_idx}, f={f:.2}: content_dp={content_dp} vs viewport_dp={viewport_dp}"
                         );
                     }
                 }
