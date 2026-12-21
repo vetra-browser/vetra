@@ -807,6 +807,225 @@ impl ClosingTabGhost {
 }
 
 /// Instantaneous spring channels supplied to an [`InteractiveMotion`] element builder.
+const SCROLL_BTN_DISABLED_OPACITY: f32 = 0.38;
+
+/// Coordinates smooth entrance/exit of the `#tab-bar` overflow scroll buttons (`‹` / `›`)
+/// and smooth opacity transitions (`0.38 <-> 1.0`) when reaching or leaving scroll bounds.
+#[derive(Clone, Debug)]
+pub struct TabScrollButtonsState {
+    target_visible: bool,
+    reveal_spring: SpringState,
+    reveal_settled: bool,
+    reveal_last_step: Instant,
+    left_enabled_target: Option<bool>,
+    left_enabled_spring: SpringState,
+    left_settled: bool,
+    right_enabled_target: Option<bool>,
+    right_enabled_spring: SpringState,
+    right_settled: bool,
+    enabled_last_step: Instant,
+}
+
+impl TabScrollButtonsState {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            target_visible: false,
+            reveal_spring: SpringState::default(),
+            reveal_settled: true,
+            reveal_last_step: now,
+            left_enabled_target: None,
+            left_enabled_spring: SpringState::default(),
+            left_settled: true,
+            right_enabled_target: None,
+            right_enabled_spring: SpringState::default(),
+            right_settled: true,
+            enabled_last_step: now,
+        }
+    }
+
+    pub fn reveal_phase(&self) -> f32 {
+        if self.reveal_settled && !self.target_visible {
+            0.0
+        } else {
+            self.reveal_spring.position.clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn should_render(&self) -> bool {
+        self.target_visible
+            || !self.reveal_settled
+            || self.reveal_spring.position > SPRING_SETTLE_EPSILON
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.reveal_settled && self.left_settled && self.right_settled
+    }
+
+    pub fn snap_to_targets(&mut self, now: Instant) {
+        let rev_target = if self.target_visible { 1.0 } else { 0.0 };
+        self.reveal_spring = SpringState {
+            position: rev_target,
+            velocity: 0.0,
+        };
+        self.reveal_settled = true;
+        self.reveal_last_step = now;
+
+        if let Some(left) = self.left_enabled_target {
+            self.left_enabled_spring = SpringState {
+                position: if left { 1.0 } else { 0.0 },
+                velocity: 0.0,
+            };
+        }
+        self.left_settled = true;
+
+        if let Some(right) = self.right_enabled_target {
+            self.right_enabled_spring = SpringState {
+                position: if right { 1.0 } else { 0.0 },
+                velocity: 0.0,
+            };
+        }
+        self.right_settled = true;
+        self.enabled_last_step = now;
+    }
+
+    fn advance_reveal_only(&mut self, now: Instant, reduce_motion: bool) {
+        let target = if self.target_visible { 1.0 } else { 0.0 };
+        if reduce_motion {
+            self.reveal_spring = SpringState {
+                position: target,
+                velocity: 0.0,
+            };
+            self.reveal_settled = true;
+            self.reveal_last_step = now;
+            return;
+        }
+        let dt = now
+            .saturating_duration_since(self.reveal_last_step)
+            .as_secs_f32()
+            .min(0.1);
+        self.reveal_last_step = now;
+        if dt > 0.0 && !self.reveal_settled {
+            let cfg = spatial_fast_spring();
+            self.reveal_spring = cfg.step(self.reveal_spring, target, dt);
+            if cfg.is_settled(self.reveal_spring, target, SPRING_SETTLE_EPSILON) {
+                self.reveal_spring = SpringState {
+                    position: target,
+                    velocity: 0.0,
+                };
+                self.reveal_settled = true;
+            }
+        }
+    }
+
+    /// Updates visibility target (`wants_scroll_buttons`) and advances the reveal spring (`0.0..=1.0`).
+    pub fn step_reveal(&mut self, visible: bool, now: Instant, reduce_motion: bool) -> f32 {
+        if self.target_visible != visible {
+            self.advance_reveal_only(now, reduce_motion);
+            self.target_visible = visible;
+            self.reveal_last_step = now;
+            if reduce_motion {
+                self.reveal_spring = SpringState {
+                    position: if visible { 1.0 } else { 0.0 },
+                    velocity: 0.0,
+                };
+                self.reveal_settled = true;
+            } else {
+                self.reveal_settled = false;
+            }
+        } else {
+            self.advance_reveal_only(now, reduce_motion);
+        }
+
+        if !self.should_render() {
+            self.left_enabled_target = None;
+            self.right_enabled_target = None;
+            self.left_settled = true;
+            self.right_settled = true;
+        }
+        self.reveal_phase()
+    }
+
+    /// Advances enabled/disabled opacity springs for `‹` and `›`, returning `(left_opacity, right_opacity)`.
+    pub fn step_enabled(
+        &mut self,
+        can_scroll_left: bool,
+        can_scroll_right: bool,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> (f32, f32) {
+        let dt = now
+            .saturating_duration_since(self.enabled_last_step)
+            .as_secs_f32()
+            .min(0.1);
+        self.enabled_last_step = now;
+
+        let step_one = |slot_target: &mut Option<bool>,
+                        spring: &mut SpringState,
+                        settled: &mut bool,
+                        enabled: bool|
+         -> f32 {
+            let target_val = if enabled { 1.0 } else { 0.0 };
+            match *slot_target {
+                None => {
+                    *slot_target = Some(enabled);
+                    *spring = SpringState {
+                        position: target_val,
+                        velocity: 0.0,
+                    };
+                    *settled = true;
+                }
+                Some(prev) => {
+                    if prev != enabled {
+                        *slot_target = Some(enabled);
+                        if reduce_motion {
+                            *spring = SpringState {
+                                position: target_val,
+                                velocity: 0.0,
+                            };
+                            *settled = true;
+                        } else {
+                            *settled = false;
+                        }
+                    }
+                    if reduce_motion {
+                        *spring = SpringState {
+                            position: target_val,
+                            velocity: 0.0,
+                        };
+                        *settled = true;
+                    } else if dt > 0.0 && !*settled {
+                        let cfg = effects_fast_spring();
+                        *spring = cfg.step(*spring, target_val, dt);
+                        if cfg.is_settled(*spring, target_val, SPRING_SETTLE_EPSILON) {
+                            *spring = SpringState {
+                                position: target_val,
+                                velocity: 0.0,
+                            };
+                            *settled = true;
+                        }
+                    }
+                }
+            }
+            let t = spring.position.clamp(0.0, 1.0);
+            SCROLL_BTN_DISABLED_OPACITY + (1.0 - SCROLL_BTN_DISABLED_OPACITY) * t
+        };
+
+        let left_op = step_one(
+            &mut self.left_enabled_target,
+            &mut self.left_enabled_spring,
+            &mut self.left_settled,
+            can_scroll_left,
+        );
+        let right_op = step_one(
+            &mut self.right_enabled_target,
+            &mut self.right_enabled_spring,
+            &mut self.right_settled,
+            can_scroll_right,
+        );
+        (left_op, right_op)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MotionFrame {
     pub hover: f32,
@@ -814,10 +1033,26 @@ pub struct MotionFrame {
     pub active: f32,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PointerFlags {
     hovered: bool,
     pressed: bool,
+}
+
+fn reconcile_stationary_hover(
+    flags: &Cell<PointerFlags>,
+    cursor_in_window: bool,
+    hitbox_hovered: bool,
+) -> bool {
+    let hovered_now = cursor_in_window && hitbox_hovered;
+    let mut cur = flags.get();
+    if cur.hovered != hovered_now {
+        cur.hovered = hovered_now;
+        flags.set(cur);
+        true
+    } else {
+        false
+    }
 }
 
 struct InteractiveMotionState {
@@ -1056,6 +1291,22 @@ impl Element for InteractiveMotion {
         if !self.disabled {
             let current_view = window.current_view();
             let flags = &layout_state.flags;
+
+            // `gpui_platform_windows` suppresses synthetic `WM_MOUSEMOVE` events when the cursor
+            // coordinates have not changed, while `window.mouse_hit_test` is recomputed right
+            // before `paint()`. Reconciling `hovered` here ensures controls that slide or mount
+            // under a stationary cursor (such as the next tab's `×` after closing a tab, or tabs
+            // scrolling past the pointer) highlight immediately without wiggling the mouse.
+            let cursor_in_window = if cfg!(test) {
+                window.is_window_hovered()
+                    || f32::from(window.mouse_position().x) > 0.5
+                    || f32::from(window.mouse_position().y) > 0.5
+            } else {
+                window.is_window_hovered()
+            };
+            if reconcile_stationary_hover(flags, cursor_in_window, hitbox.is_hovered(window)) {
+                window.request_animation_frame();
+            }
 
             // Register BEFORE `inner.paint` so any nested child calling `cx.stop_propagation()`
             // in `DispatchPhase::Bubble` (which iterates listeners in reverse paint order)
@@ -1557,5 +1808,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tab_scroll_buttons_state_animates_entrance_exit_midflight_reversal_and_edge_opacity() {
+        let t0 = Instant::now();
+        let mut state = TabScrollButtonsState::new(t0);
+        assert_eq!(state.reveal_phase(), 0.0);
+        assert!(!state.should_render());
+        assert!(state.is_settled());
+
+        // Enter overflow: starts smoothly from 0.0 without instant pop, animates to 1.0.
+        let p_start = state.step_reveal(true, t0, false);
+        assert_eq!(p_start, 0.0);
+        assert!(state.should_render());
+        assert!(!state.is_settled());
+
+        let t_mid = t0 + Duration::from_millis(55);
+        let p_mid = state.step_reveal(true, t_mid, false);
+        assert!(
+            p_mid > 0.08 && p_mid < 0.96,
+            "expected smooth scroll-button reveal at 55ms, got {p_mid}"
+        );
+        assert!(!state.is_settled());
+
+        // Enabled/disabled edge opacities interpolate smoothly between 0.38 and 1.0 without overshoot.
+        let (left_op_0, right_op_0) = state.step_enabled(false, true, t_mid, false);
+        assert!((left_op_0 - 0.38).abs() < 1e-3);
+        assert!((0.38..=1.0).contains(&right_op_0));
+
+        let t_open = t0 + Duration::from_millis(220);
+        let p_open = state.step_reveal(true, t_open, false);
+        let (left_op_open, right_op_open) = state.step_enabled(false, true, t_open, false);
+        assert!((p_open - 1.0).abs() < 1e-3);
+        assert!((left_op_open - 0.38).abs() < 1e-3);
+        assert!((right_op_open - 1.0).abs() < 1e-3);
+        assert!(state.is_settled());
+
+        // Scroll away from left edge: left arrow smoothly brightens from 0.38 -> 1.0.
+        let _ = state.step_enabled(true, true, t_open, false);
+        let (left_op_mid, _) =
+            state.step_enabled(true, true, t_open + Duration::from_millis(40), false);
+        assert!(
+            left_op_mid > 0.42 && left_op_mid < 0.99,
+            "expected smooth left-arrow opacity ramp, got {left_op_mid}"
+        );
+        let (left_op_done, _) =
+            state.step_enabled(true, true, t_open + Duration::from_millis(180), false);
+        assert!((left_op_done - 1.0).abs() < 1e-3);
+
+        // Exit overflow with mid-flight check: collapses smoothly to 0.0 and stops rendering once settled.
+        let t_close_0 = t_open + Duration::from_millis(180);
+        let _ = state.step_reveal(false, t_close_0, false);
+        let p_closing = state.step_reveal(false, t_close_0 + Duration::from_millis(55), false);
+        assert!(
+            p_closing > 0.04 && p_closing < 0.92 && state.should_render(),
+            "expected smooth scroll-button collapse at 55ms, got {p_closing}"
+        );
+        let p_closed = state.step_reveal(false, t_close_0 + Duration::from_millis(220), false);
+        assert_eq!(p_closed, 0.0);
+        assert!(!state.should_render());
+        assert!(state.is_settled());
+
+        // `reduce_motion` snaps immediately with zero intermediate frames.
+        let mut reduced = TabScrollButtonsState::new(t0);
+        assert_eq!(reduced.step_reveal(true, t0, true), 1.0);
+        assert_eq!(reduced.step_enabled(true, false, t0, true), (1.0, 0.38));
+        assert!(reduced.is_settled());
+        assert_eq!(reduced.step_reveal(false, t0, true), 0.0);
+        assert!(!reduced.should_render());
+        assert!(reduced.is_settled());
+    }
+
+    #[test]
+    fn reconcile_stationary_hover_highlights_next_close_button_without_mouse_move() {
+        let flags = Cell::new(PointerFlags::default());
+
+        // Next tab's close button slides under stationary in-window cursor after closing a tab:
+        // flips `hovered` to true and requests one animation frame.
+        assert!(reconcile_stationary_hover(&flags, true, true));
+        assert!(flags.get().hovered);
+        // Subsequent settled frames with stationary cursor do not request redundant frames.
+        assert!(!reconcile_stationary_hover(&flags, true, true));
+
+        // Element scrolls away from stationary cursor while pressed: clears `hovered`, keeps `pressed`.
+        flags.set(PointerFlags {
+            hovered: true,
+            pressed: true,
+        });
+        assert!(reconcile_stationary_hover(&flags, true, false));
+        assert_eq!(
+            flags.get(),
+            PointerFlags {
+                hovered: false,
+                pressed: true,
+            }
+        );
+
+        // Cursor outside window never triggers hover even if coordinates match.
+        assert!(!reconcile_stationary_hover(&flags, false, true));
+        assert!(!flags.get().hovered);
     }
 }

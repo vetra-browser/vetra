@@ -42,8 +42,8 @@ use crate::fullscreen_anim::{
 };
 use crate::motion::{
     ClosingTabGhost, FULLSCREEN_TOAST_TOP_OFFSET_PX, ICON_SPIN_DURATION, InteractiveMotion,
-    POPUP_ENTER_DURATION, TabBarSlideState, apply_press_tint, caret_blink_alpha,
-    fullscreen_chrome_reveal_phase, is_fullscreen_toast_keep_zone,
+    POPUP_ENTER_DURATION, TabBarSlideState, TabScrollButtonsState, apply_press_tint,
+    caret_blink_alpha, fullscreen_chrome_reveal_phase, is_fullscreen_toast_keep_zone,
     is_fullscreen_top_center_trigger, lerp_hsla, lerp_optional_hsla, m3_emphasized_decelerate,
 };
 use crate::pages::{
@@ -56,9 +56,9 @@ use crate::style_bridge::{
     resolve_css_motion_springs, resolve_interactive_style,
 };
 use crate::widgets::{
-    IconGlyph, SelectState, SmoothScrollHandle, UiLabel, UiPalette, VectorIcon,
-    keyboard_scroll_target_top, new_smooth_scroll_handle, resolve_optical_baseline_delta,
-    sync_window_hover_state, system_prefers_overlay_scrollbars,
+    IconGlyph, SelectState, SliderChangeEvent, SmoothScrollHandle, TabStripScrollOverlay, UiLabel,
+    UiPalette, VectorIcon, keyboard_scroll_target_top, new_smooth_scroll_handle,
+    resolve_optical_baseline_delta, sync_window_hover_state, system_prefers_overlay_scrollbars,
 };
 
 const APP_NAME: &str = "Vetra";
@@ -72,6 +72,12 @@ const TAB_OPEN_PRUNE_AFTER: Duration = Duration::from_millis(240);
 const MAX_CLOSING_TAB_GHOSTS: usize = 8;
 const TAB_CONTROL_INNER_HEIGHT_PX: f32 = 18.0;
 const TAB_FAVICON_SIZE_PX: f32 = 16.0;
+const TAB_DISCARDED_ICON_SIZE_PX: f32 = 12.0;
+const DEFAULT_TAB_INNER_GAP_PX: f32 = 6.0;
+const DEFAULT_TAB_FONT_SIZE_PX: f32 = 13.0;
+const TAB_SCROLL_BTN_WIDTH_PX: f32 = 24.0;
+const TAB_SCROLL_HOLD_INITIAL_DELAY: Duration = Duration::from_millis(300);
+const TAB_SCROLL_HOLD_REPEAT_INTERVAL: Duration = Duration::from_millis(60);
 const TAB_SPINNER_PERIOD_MS: u64 = 800;
 const NAV_CONTROL_INNER_HEIGHT_PX: f32 = 22.0;
 const DEFAULT_CHROME_FONT_SIZE_PX: f32 = 16.0;
@@ -1788,6 +1794,14 @@ struct VetraWindow {
     pointer_near_top: bool,
     expanded_chrome_bottom_y: Rc<RefCell<f32>>,
     measured_tab_bar_height: Rc<Cell<f32>>,
+    tab_bar_width_sample: Rc<Cell<(f32, f32)>>,
+    measured_new_tab_btn_width: Rc<Cell<f32>>,
+    tab_bar_scroll: ScrollHandle,
+    tab_bar_smooth_scroll: SmoothScrollHandle,
+    tab_scroll_buttons: RefCell<TabScrollButtonsState>,
+    pending_reveal_tab: Cell<Option<TabId>>,
+    tab_scroll_hold_task: Rc<RefCell<Option<gpui::Task<()>>>>,
+    settings_slider_dragging: bool,
     tab_bar_slide: TabBarSlideState,
     tab_widths: Rc<RefCell<HashMap<TabId, f32>>>,
     opening_tabs: HashMap<TabId, Instant>,
@@ -1971,6 +1985,10 @@ impl VetraWindow {
         let weak_for_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak_for_close.update(cx, |this, cx| {
+                if this.settings_slider_dragging {
+                    this.settings_slider_dragging = false;
+                    let _ = this.settings.save_to_file(&this.config.settings_path);
+                }
                 this.refresh_tracked_window_placement(window, cx);
                 this.sync_session_persistence(Instant::now(), true);
             });
@@ -2029,6 +2047,7 @@ impl VetraWindow {
 
         let initial_now = Instant::now();
         let initial_tab_bar_visible = state.is_panel_visible("tab-bar");
+        let initial_active_tab = state.active_tab;
 
         Self {
             state,
@@ -2053,6 +2072,14 @@ impl VetraWindow {
             pointer_near_top: false,
             expanded_chrome_bottom_y: Rc::new(RefCell::new(DEFAULT_EXPANDED_CHROME_BOTTOM_Y)),
             measured_tab_bar_height: Rc::new(Cell::new(DEFAULT_TAB_BAR_HEIGHT_PX)),
+            tab_bar_width_sample: Rc::new(Cell::new((0.0, 0.0))),
+            measured_new_tab_btn_width: Rc::new(Cell::new(0.0)),
+            tab_bar_scroll: ScrollHandle::new(),
+            tab_bar_smooth_scroll: new_smooth_scroll_handle(),
+            tab_scroll_buttons: RefCell::new(TabScrollButtonsState::new(initial_now)),
+            pending_reveal_tab: Cell::new(initial_active_tab),
+            tab_scroll_hold_task: Rc::new(RefCell::new(None)),
+            settings_slider_dragging: false,
             tab_bar_slide: TabBarSlideState::new(initial_tab_bar_visible, initial_now),
             tab_widths: Rc::new(RefCell::new(HashMap::new())),
             opening_tabs: HashMap::new(),
@@ -2687,6 +2714,8 @@ impl VetraWindow {
         // 2. Hot-reload theme.css
         if self.theme_dirty.swap(false, Ordering::AcqRel) {
             self.stylesheet = load_stylesheet_file(&self.config.theme_path);
+            self.tab_bar_width_sample.set((0.0, 0.0));
+            self.measured_new_tab_btn_width.set(0.0);
             self.sync_dialog_palettes(cx);
             info!("Hot-reloaded theme.css");
             needs_redraw = true;
@@ -2714,7 +2743,8 @@ impl VetraWindow {
         }
 
         // 3b. Hot-reload settings.cfg (e.g. edited after revealing via Settings link)
-        if self.settings_dirty.swap(false, Ordering::AcqRel)
+        if !self.settings_slider_dragging
+            && self.settings_dirty.swap(false, Ordering::AcqRel)
             && let Ok(raw) = std::fs::read_to_string(&self.config.settings_path)
             && !raw.trim().is_empty()
         {
@@ -2849,7 +2879,11 @@ impl VetraWindow {
 
     fn activate_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
         self.select_state.dismiss();
+        let prev_active = self.state.active_tab;
         let discarded = self.state.activate_tab(id);
+        if prev_active != self.state.active_tab {
+            self.pending_reveal_tab.set(self.state.active_tab);
+        }
         if let Some(tab) = self.state.active_tab() {
             self.address_input.set_text(tab.url.clone());
             self.address_focused = false;
@@ -2886,7 +2920,7 @@ impl VetraWindow {
                 .borrow()
                 .get(&id)
                 .copied()
-                .unwrap_or_else(|| estimate_tab_natural_width_px(&tab.title, is_discarded))
+                .unwrap_or(self.settings.tab_max_width_px as f32)
                 .max(36.0);
             let gap_px = self
                 .stylesheet
@@ -2921,6 +2955,7 @@ impl VetraWindow {
         if self.settings.animations {
             self.opening_tabs.insert(id, Instant::now());
         }
+        self.pending_reveal_tab.set(Some(id));
         self.activate_tab(id, cx);
     }
 
@@ -2932,6 +2967,7 @@ impl VetraWindow {
             .find(|t| t.internal_page() == Some(page))
             .map(|t| t.id)
         {
+            self.pending_reveal_tab.set(Some(existing_id));
             self.activate_tab(existing_id, cx);
         } else {
             self.open_new_tab(page.url().to_string(), cx);
@@ -3006,6 +3042,9 @@ impl VetraWindow {
                 self.opening_tabs.clear();
                 self.closing_tabs.clear();
                 self.chrome_reveal_started_at = None;
+                self.tab_scroll_buttons
+                    .borrow_mut()
+                    .snap_to_targets(Instant::now());
             }
             cx.set_reduce_motion(should_reduce_motion(&self.settings));
         }
@@ -3112,6 +3151,95 @@ impl VetraWindow {
         cx.notify();
     }
 
+    fn set_tab_min_width(&mut self, width_px: u16, is_dragging: bool, cx: &mut Context<Self>) {
+        let floor_px = resolve_theme_min_tab_width_px(&self.stylesheet);
+        let prev = (self.settings.tab_min_width, self.settings.tab_max_width_px);
+        self.settings
+            .set_tab_min_width_with_floor_px(width_px, floor_px);
+        let changed = (self.settings.tab_min_width, self.settings.tab_max_width_px) != prev;
+        self.settings_slider_dragging = is_dragging;
+        if !is_dragging && let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        if changed || !is_dragging {
+            cx.notify();
+        }
+    }
+
+    fn set_tab_max_width(&mut self, width_px: u16, is_dragging: bool, cx: &mut Context<Self>) {
+        let floor_px = resolve_theme_min_tab_width_px(&self.stylesheet);
+        let prev = (self.settings.tab_min_width, self.settings.tab_max_width_px);
+        self.settings
+            .set_tab_max_width_with_floor_px(width_px, floor_px);
+        let changed = (self.settings.tab_min_width, self.settings.tab_max_width_px) != prev;
+        self.settings_slider_dragging = is_dragging;
+        if !is_dragging && let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        if changed || !is_dragging {
+            cx.notify();
+        }
+    }
+
+    fn step_tab_bar_scroll(&mut self, delta_px: f32, max_scroll_px: f32, cx: &mut Context<Self>) {
+        let max_s = max_scroll_px.max(0.0);
+        if max_s <= 0.5 {
+            return;
+        }
+        let actual_left = (-f32::from(self.tab_bar_scroll.offset().x)).clamp(0.0, max_s);
+        let base = {
+            let s = self.tab_bar_smooth_scroll.borrow();
+            if s.active {
+                s.target_top_px
+            } else {
+                actual_left
+            }
+        };
+        let next_target = (base + delta_px).clamp(0.0, max_s);
+        let reduce = should_reduce_motion(&self.settings);
+        let out = self.tab_bar_smooth_scroll.borrow_mut().animate_to_target(
+            next_target,
+            actual_left,
+            max_s,
+            reduce,
+        );
+        if reduce {
+            self.tab_bar_scroll.set_offset(point(px(-out), px(0.0)));
+        }
+        cx.notify();
+    }
+
+    fn start_tab_bar_scroll_hold(
+        &mut self,
+        direction: f32,
+        initial_step_px: f32,
+        max_scroll_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        *self.tab_scroll_hold_task.borrow_mut() = None;
+        self.step_tab_bar_scroll(direction * initial_step_px, max_scroll_px, cx);
+
+        let repeat_step = (initial_step_px * 0.55).max(48.0);
+        let exec = cx.background_executor().clone();
+        *self.tab_scroll_hold_task.borrow_mut() = Some(cx.spawn(async move |weak, cx| {
+            exec.timer(TAB_SCROLL_HOLD_INITIAL_DELAY).await;
+            loop {
+                let keep_holding = weak
+                    .update(cx, |this, cx| {
+                        let live_max = f32::from(this.tab_bar_scroll.max_offset().x)
+                            .max(max_scroll_px)
+                            .max(0.0);
+                        this.step_tab_bar_scroll(direction * repeat_step, live_max, cx);
+                    })
+                    .is_ok();
+                if !keep_holding {
+                    break;
+                }
+                exec.timer(TAB_SCROLL_HOLD_REPEAT_INTERVAL).await;
+            }
+        }));
+    }
+
     fn reveal_settings_file(&self, cx: &mut App) {
         let resolved = prepare_settings_file_for_reveal(&self.config.settings_path, &self.settings);
         if resolved.exists() {
@@ -3126,6 +3254,7 @@ impl VetraWindow {
             resolve_profile_dir_path(&self.config.theme_path, &self.config.settings_path)
         {
             let _ = std::fs::create_dir_all(&dir);
+            let _ = vetra_core::ensure_user_theme_file(&self.config.theme_path);
             cx.open_with_system(&dir);
         }
     }
@@ -3452,6 +3581,7 @@ impl VetraWindow {
                         self.opening_tabs.insert(id, Instant::now());
                     }
                     let discarded = self.state.activate_tab(id);
+                    self.pending_reveal_tab.set(self.state.active_tab);
                     for dead_id in discarded {
                         let _ = self.engine.discard_tab(dead_id);
                     }
@@ -3480,6 +3610,7 @@ impl VetraWindow {
                             }
                             let _ = self.state.activate_tab(id);
                         }
+                        self.pending_reveal_tab.set(self.state.active_tab);
                         if let Some(tab) = self.state.active_tab() {
                             self.address_input.set_text(tab.url.clone());
                         }
@@ -3496,7 +3627,11 @@ impl VetraWindow {
                 BrowserCommand::ActivateTab { index } => {
                     if let Some(target_id) = self.state.tabs.get(index).map(|t| t.id) {
                         self.select_state.dismiss();
+                        let prev_active = self.state.active_tab;
                         let discarded = self.state.activate_tab(target_id);
+                        if prev_active != self.state.active_tab {
+                            self.pending_reveal_tab.set(self.state.active_tab);
+                        }
                         for dead_id in discarded {
                             let _ = self.engine.discard_tab(dead_id);
                         }
@@ -3847,15 +3982,49 @@ impl VetraWindow {
 
     fn render_tab_bar(
         &self,
+        viewport_width_px: f32,
+        scale_factor: f32,
         now: Instant,
         reduce_motion: bool,
         tab_bar_settled: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let bar_style = self.stylesheet.resolve(Some("tab-bar"), &[]);
+        let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
+        let root_style = self.stylesheet.resolve(Some("root"), &[]);
+        let gap_px = bar_style.gap.unwrap_or(6.0);
+        let bar_pad_border_x = style_horizontal_pad_and_border(&bar_style);
+        let bar_pad = bar_style.padding;
+
+        let (sampled_vp_w, sampled_inner_w) = self.tab_bar_width_sample.get();
+        let bar_inner_width_px = if sampled_vp_w > 4.0 && sampled_inner_w > 4.0 {
+            (sampled_inner_w + (viewport_width_px - sampled_vp_w)).max(0.0)
+        } else {
+            let outer_insets = style_horizontal_outer_insets(&root_style)
+                + style_horizontal_outer_insets(&chrome_style)
+                + style_horizontal_margin(&bar_style)
+                + bar_pad_border_x;
+            (viewport_width_px - outer_insets).max(0.0)
+        };
+
         let height_slot = self.measured_tab_bar_height.clone();
+        let width_sample_slot = self.tab_bar_width_sample.clone();
         let height_probe = canvas(
-            move |bounds, _window, _cx| {
+            move |bounds, window, _cx| {
+                let measured_w = f32::from(bounds.size.width);
+                if measured_w > 4.0 {
+                    let sf = window.scale_factor();
+                    // `inset_0()` spans `#tab-bar`'s padding box (inside its border), so subtract
+                    // only device-snapped left/right padding without double-subtracting border.
+                    let snapped_pad_x = bar_pad
+                        .map(|p| {
+                            snap_to_device_px(p.left.max(0.0), sf)
+                                + snap_to_device_px(p.right.max(0.0), sf)
+                        })
+                        .unwrap_or(0.0);
+                    let inner_w = (measured_w - snapped_pad_x).max(0.0);
+                    width_sample_slot.set((f32::from(window.viewport_size().width), inner_w));
+                }
                 if tab_bar_settled {
                     let h = f32::from(bounds.size.height);
                     if h > 4.0 {
@@ -3868,14 +4037,181 @@ impl VetraWindow {
         .absolute()
         .inset_0();
 
+        let new_tab_style = resolve_new_tab_btn_style(&self.stylesheet);
+        let new_tab_margin_x = new_tab_style
+            .base
+            .margin
+            .map(|m| {
+                snap_to_device_px(m.left, scale_factor) + snap_to_device_px(m.right, scale_factor)
+            })
+            .unwrap_or(0.0);
+        let measured_nt_w = self.measured_new_tab_btn_width.get();
+        let new_tab_btn_width_px = if measured_nt_w > 4.0 {
+            (measured_nt_w + new_tab_margin_x).max(0.0)
+        } else {
+            estimate_snapped_control_outer_width(
+                &new_tab_style.base,
+                TAB_CONTROL_INNER_HEIGHT_PX,
+                scale_factor,
+            )
+        };
+
+        let live_tab_factors: Vec<f32> = self
+            .state
+            .tabs
+            .iter()
+            .map(|tab| {
+                if reduce_motion {
+                    1.0
+                } else if let Some(&opened_at) = self.opening_tabs.get(&tab.id) {
+                    let elapsed = now.saturating_duration_since(opened_at).as_secs_f32();
+                    let raw = (elapsed / TAB_OPEN_ANIM_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+                    if raw >= 0.999 {
+                        1.0
+                    } else {
+                        m3_emphasized_decelerate(raw).clamp(0.02, 1.0)
+                    }
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+
+        let mut active_ghosts: Vec<(&ClosingTabVisual, f32, f32, f32)> = Vec::new();
+        let mut closing_ghosts_width_px = 0.0_f32;
+        for ghost_vis in &self.closing_tabs {
+            let (width_px, margin_right_px, opacity) = ghost_vis.ghost.metrics(now, reduce_motion);
+            if width_px <= 0.5 && opacity <= 0.01 {
+                continue;
+            }
+            closing_ghosts_width_px += (width_px + gap_px + margin_right_px).max(0.0);
+            active_ghosts.push((ghost_vis, width_px, margin_right_px, opacity));
+        }
+
+        let theme_min_u16 = resolve_theme_min_tab_width_px(&self.stylesheet);
+        let theme_min_tab_width_px = theme_min_u16 as f32;
+        let base_tab_decl = self.stylesheet.resolve(None, &["tab"]);
+        let explicit_css_tab_w = base_tab_decl.width.and_then(|len| match len {
+            vetra_core::style::Length::Px(v) if v > 0.0 => Some(v.max(theme_min_tab_width_px)),
+            _ => None,
+        });
+        let css_max_tab_w = base_tab_decl.max_width.and_then(|len| match len {
+            vetra_core::style::Length::Px(v) if v > 0.0 => Some(v),
+            _ => None,
+        });
+        let min_tab_width_px = explicit_css_tab_w
+            .unwrap_or(self.settings.tab_min_width.resolve_px(theme_min_u16) as f32);
+        let mut max_tab_width_px = explicit_css_tab_w
+            .unwrap_or(self.settings.tab_max_width_px as f32)
+            .max(min_tab_width_px);
+        if let Some(css_max) = css_max_tab_w
+            && explicit_css_tab_w.is_none()
+        {
+            max_tab_width_px = max_tab_width_px.min(css_max.max(min_tab_width_px));
+        }
+
+        // Probe settled overflow demand first (independent of arrow animation phase -> no feedback),
+        // advance the scroll-button entrance/exit spring, then resolve exact device-pixel layout.
+        let probe_layout = compute_tab_bar_layout(TabBarLayoutInput {
+            bar_inner_width_px,
+            scale_factor,
+            live_tab_factors: &live_tab_factors,
+            closing_ghosts_width_px,
+            min_tab_width_px,
+            max_tab_width_px,
+            gap_px,
+            new_tab_btn_width_px,
+            scroll_btn_width_px: TAB_SCROLL_BTN_WIDTH_PX,
+            arrows_phase: None,
+        });
+        let arrows_phase = self.tab_scroll_buttons.borrow_mut().step_reveal(
+            probe_layout.wants_scroll_buttons,
+            now,
+            reduce_motion,
+        );
+        let layout = compute_tab_bar_layout(TabBarLayoutInput {
+            bar_inner_width_px,
+            scale_factor,
+            live_tab_factors: &live_tab_factors,
+            closing_ghosts_width_px,
+            min_tab_width_px,
+            max_tab_width_px,
+            gap_px,
+            new_tab_btn_width_px,
+            scroll_btn_width_px: TAB_SCROLL_BTN_WIDTH_PX,
+            arrows_phase: Some(arrows_phase),
+        });
+        let gap_px = layout.snapped_gap_px;
+
+        if !layout.is_overflowing {
+            *self.tab_scroll_hold_task.borrow_mut() = None;
+            self.pending_reveal_tab.set(None);
+            if !layout.is_scrollable {
+                if f32::from(self.tab_bar_scroll.offset().x).abs() > 0.25
+                    || self.tab_bar_smooth_scroll.borrow().active
+                {
+                    self.tab_bar_smooth_scroll.borrow_mut().sync_direct(0.0);
+                    self.tab_bar_scroll.set_offset(point(px(0.0), px(0.0)));
+                }
+            } else {
+                let actual_left =
+                    (-f32::from(self.tab_bar_scroll.offset().x)).clamp(0.0, layout.max_scroll_px);
+                if actual_left > 0.25 {
+                    let out = self.tab_bar_smooth_scroll.borrow_mut().animate_to_target(
+                        0.0,
+                        actual_left,
+                        layout.max_scroll_px,
+                        reduce_motion,
+                    );
+                    if reduce_motion {
+                        self.tab_bar_scroll.set_offset(point(px(-out), px(0.0)));
+                    }
+                }
+            }
+        } else if let Some(reveal_id) = self.pending_reveal_tab.take()
+            && let Some(tab_idx) = self.state.tabs.iter().position(|t| t.id == reveal_id)
+        {
+            let actual_left = (-f32::from(self.tab_bar_scroll.offset().x))
+                .clamp(0.0, layout.settled_max_scroll_px);
+            let base_left = {
+                let s = self.tab_bar_smooth_scroll.borrow();
+                if s.active {
+                    s.target_top_px
+                } else {
+                    actual_left
+                }
+            };
+            let next_target = compute_reveal_tab_scroll_target(
+                tab_idx,
+                self.state.tabs.len(),
+                layout.base_tab_width_px,
+                gap_px,
+                layout.settled_strip_viewport_width_px,
+                base_left,
+            );
+            let out = self.tab_bar_smooth_scroll.borrow_mut().animate_to_target(
+                next_target,
+                actual_left,
+                layout.settled_max_scroll_px,
+                reduce_motion,
+            );
+            if reduce_motion {
+                self.tab_bar_scroll
+                    .set_offset(point(px(-out.min(layout.max_scroll_px)), px(0.0)));
+            }
+        }
+
         let mut bar = apply_style(div().id("tab-bar").relative(), &bar_style)
+            .w_full()
+            .overflow_hidden()
             .items_center()
             .child(height_probe);
 
+        let total_tab_count = self.state.tabs.len();
         let mut tab_items: Vec<AnyElement> =
-            Vec::with_capacity(self.state.tabs.len() + self.closing_tabs.len());
+            Vec::with_capacity(total_tab_count + active_ghosts.len());
 
-        for tab in &self.state.tabs {
+        for (idx, tab) in self.state.tabs.iter().enumerate() {
             let is_active = self.state.active_tab == Some(tab.id);
             let is_discarded = tab.lifecycle == TabLifecycle::Discarded;
             let inactive_classes = tab_css_classes(tab, false);
@@ -3887,21 +4223,41 @@ impl VetraWindow {
             let (hover_spring, active_spring) = resolve_css_motion_springs(&inactive_style.base);
 
             let tab_id = tab.id;
-            let label = truncate_title(&tab.title, if is_discarded { 26 } else { 28 });
+            let open_factor = live_tab_factors[idx];
+            let target_tab_w = layout.tab_width_for_index(idx);
+            let rendered_tab_w = if open_factor >= 0.999 {
+                target_tab_w
+            } else {
+                snap_to_device_px((target_tab_w * open_factor).max(0.0), scale_factor)
+            };
+            let tab_pad_border_x = style_horizontal_pad_and_max_border(&inactive_style)
+                .max(style_horizontal_pad_and_max_border(&active_style));
+            let tab_gap_px = if is_active {
+                active_style.base.gap.or(inactive_style.base.gap)
+            } else {
+                inactive_style.base.gap
+            }
+            .unwrap_or(DEFAULT_TAB_INNER_GAP_PX)
+            .max(0.0);
+            let tab_font_size_px = if is_active {
+                active_style
+                    .base
+                    .font_size
+                    .or(inactive_style.base.font_size)
+            } else {
+                inactive_style.base.font_size
+            }
+            .unwrap_or(DEFAULT_TAB_FONT_SIZE_PX);
+            let compact = resolve_tab_compact_chrome(
+                layout.base_tab_width_px,
+                tab_pad_border_x,
+                tab_gap_px,
+                tab_font_size_px,
+                is_discarded,
+            );
+            let full_title = SharedString::from(tab.title.clone());
             let leading_el = self.render_tab_favicon(tab, is_discarded);
             let widths_slot = self.tab_widths.clone();
-            let is_newly_opened = self
-                .opening_tabs
-                .get(&tab_id)
-                .is_some_and(|t| now.saturating_duration_since(*t) < TAB_OPEN_PRUNE_AFTER);
-            let natural_est_w = inactive_style
-                .base
-                .width
-                .and_then(|len| match len {
-                    vetra_core::style::Length::Px(v) => Some(v),
-                    _ => None,
-                })
-                .unwrap_or_else(|| estimate_tab_natural_width_px(&tab.title, is_discarded));
 
             let on_close = cx.listener(move |this, _, _, cx| {
                 this.close_tab(tab_id, cx);
@@ -3926,7 +4282,6 @@ impl VetraWindow {
                 }
                 btn
             });
-
             let close_wrapper = div()
                 .flex_shrink_0()
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
@@ -3944,17 +4299,39 @@ impl VetraWindow {
                     Some(&active_style),
                     frame,
                 )
+                .w(px(rendered_tab_w))
+                .min_w(px(0.0))
+                .max_w(px(rendered_tab_w))
+                .flex_shrink_0()
+                .overflow_hidden()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(tab_gap_px))
                 .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX))
-                .on_mouse_down(gpui::MouseButton::Left, on_activate)
-                .child(leading_el);
+                .on_mouse_down(gpui::MouseButton::Left, on_activate);
 
-                if is_discarded {
-                    tab_el = tab_el.child(VectorIcon::new(IconGlyph::Snowflake).size(12.0));
+                if !compact.show_title {
+                    tab_el = tab_el.justify_between();
                 }
 
-                tab_el.child(UiLabel::new(label)).child(close_wrapper)
+                tab_el = tab_el.child(leading_el);
+
+                if compact.show_discarded_icon {
+                    tab_el = tab_el.child(div().flex_shrink_0().flex().items_center().child(
+                        VectorIcon::new(IconGlyph::Snowflake).size(TAB_DISCARDED_ICON_SIZE_PX),
+                    ));
+                }
+
+                if compact.show_title {
+                    tab_el = tab_el.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .child(UiLabel::new(full_title)),
+                    );
+                }
+
+                tab_el.child(close_wrapper)
             })
             .active(is_active)
             .hover_spring(hover_spring)
@@ -3966,25 +4343,18 @@ impl VetraWindow {
                 }
             });
 
-            let item: AnyElement = if is_newly_opened {
+            let item: AnyElement = if open_factor < 0.999 {
+                let mr_comp = if total_tab_count > 1 {
+                    -gap_px * (1.0 - open_factor)
+                } else {
+                    0.0
+                };
                 div()
                     .flex_shrink_0()
+                    .mr(px(mr_comp))
+                    .opacity(open_factor)
+                    .overflow_hidden()
                     .child(tab_motion)
-                    .with_animation(
-                        ("tab-enter", tab_id.0),
-                        Animation::new(TAB_OPEN_ANIM_DURATION)
-                            .with_easing(m3_emphasized_decelerate),
-                        move |wrapper, t| {
-                            if t < 0.999 {
-                                wrapper
-                                    .max_w(px((natural_est_w * t).max(0.0)))
-                                    .opacity(t)
-                                    .overflow_hidden()
-                            } else {
-                                wrapper
-                            }
-                        },
-                    )
                     .into_any_element()
             } else {
                 tab_motion.into_any_element()
@@ -3994,15 +4364,24 @@ impl VetraWindow {
         }
 
         // Splice collapsing ghost chips for tabs currently animating closed.
-        for ghost_vis in &self.closing_tabs {
-            let (width_px, margin_right_px, opacity) = ghost_vis.ghost.metrics(now, reduce_motion);
-            if width_px <= 0.5 && opacity <= 0.01 {
-                continue;
-            }
+        for (ghost_vis, width_px, margin_right_px, opacity) in active_ghosts {
             let ghost_style = resolve_interactive_style(&self.stylesheet, None, &ghost_vis.classes);
-            let label = truncate_title(
-                &ghost_vis.title,
-                if ghost_vis.is_discarded { 26 } else { 28 },
+            let ghost_pad_border_x = style_horizontal_pad_and_max_border(&ghost_style);
+            let ghost_gap_px = ghost_style
+                .base
+                .gap
+                .unwrap_or(DEFAULT_TAB_INNER_GAP_PX)
+                .max(0.0);
+            let ghost_font_size_px = ghost_style
+                .base
+                .font_size
+                .unwrap_or(DEFAULT_TAB_FONT_SIZE_PX);
+            let compact = resolve_tab_compact_chrome(
+                ghost_vis.ghost.initial_width_px,
+                ghost_pad_border_x,
+                ghost_gap_px,
+                ghost_font_size_px,
+                ghost_vis.is_discarded,
             );
             let leading = render_static_tab_leading_visual(
                 ghost_vis.ghost.id,
@@ -4013,30 +4392,193 @@ impl VetraWindow {
             );
             let mut ghost_el = apply_style(div().flex().flex_row(), &ghost_style.base)
                 .w(px(width_px))
+                .min_w(px(0.0))
+                .max_w(px(width_px))
                 .mr(px(margin_right_px))
                 .opacity(opacity)
                 .flex_shrink_0()
                 .overflow_hidden()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(ghost_gap_px))
                 .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX))
                 .child(leading);
-            if ghost_vis.is_discarded {
-                ghost_el = ghost_el.child(VectorIcon::new(IconGlyph::Snowflake).size(12.0));
+            if compact.show_discarded_icon {
+                ghost_el = ghost_el.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .child(VectorIcon::new(IconGlyph::Snowflake).size(12.0)),
+                );
             }
-            ghost_el = ghost_el.child(UiLabel::new(label));
+            if compact.show_title {
+                ghost_el = ghost_el.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .child(UiLabel::new(SharedString::from(ghost_vis.title.clone()))),
+                );
+            }
 
             let insert_ix = ghost_vis.ghost.visual_index.min(tab_items.len());
             tab_items.insert(insert_ix, ghost_el.into_any_element());
         }
 
-        bar = bar.children(tab_items);
-
-        let new_tab_style = resolve_new_tab_btn_style(&self.stylesheet);
         let (nt_hover_spring, _) = resolve_css_motion_springs(&new_tab_style.base);
+        let scroll_step_px = (layout.base_tab_width_px * 2.5)
+            .max(layout.settled_strip_viewport_width_px * 0.4)
+            .clamp(120.0, 360.0);
+
+        let scroll_max_bound = layout.settled_max_scroll_px.max(layout.max_scroll_px);
+        let live_left = (-f32::from(self.tab_bar_scroll.offset().x)).clamp(0.0, scroll_max_bound);
+        let effective_left = {
+            let s = self.tab_bar_smooth_scroll.borrow();
+            if s.active { s.target_top_px } else { live_left }
+        };
+        let can_scroll_left = layout.wants_scroll_buttons && effective_left > 0.5;
+        let can_scroll_right =
+            layout.wants_scroll_buttons && effective_left + 0.5 < layout.settled_max_scroll_px;
+        let (left_enabled_opacity, right_enabled_opacity) = if layout.show_scroll_buttons {
+            self.tab_scroll_buttons.borrow_mut().step_enabled(
+                can_scroll_left,
+                can_scroll_right,
+                now,
+                reduce_motion,
+            )
+        } else {
+            (0.38, 0.38)
+        };
+        let arrow_btn_w = snap_to_device_px(TAB_SCROLL_BTN_WIDTH_PX, scale_factor);
+
+        if layout.show_scroll_buttons {
+            let left_style = new_tab_style.clone();
+            let max_s = layout.settled_max_scroll_px;
+            let on_left_down = cx.listener(move |this, _, _, cx| {
+                this.start_tab_bar_scroll_hold(-1.0, scroll_step_px, max_s, cx);
+            });
+            let scroll_left_btn = InteractiveMotion::new("tab-scroll-left", move |frame| {
+                let mut btn = apply_animated_interactive_style(
+                    div()
+                        .id("tab-scroll-left")
+                        .w(px(arrow_btn_w))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center(),
+                    &left_style,
+                    None,
+                    frame,
+                )
+                .opacity(left_enabled_opacity)
+                .child(
+                    div()
+                        .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(VectorIcon::new(IconGlyph::ChevronLeft).size(14.0)),
+                );
+                if can_scroll_left {
+                    btn = btn.on_mouse_down(gpui::MouseButton::Left, on_left_down);
+                }
+                btn
+            })
+            .disabled(!can_scroll_left)
+            .hover_spring(nt_hover_spring);
+            let left_slot = div()
+                .w(px(layout.arrow_button_clip_width_px))
+                .mr(px(layout.arrow_button_neg_margin_px))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .flex()
+                .justify_end()
+                .opacity(arrows_phase)
+                .child(scroll_left_btn);
+            bar = bar.child(left_slot);
+        }
+
+        let fade_color = resolve_tab_bar_fade_color(&bar_style, &chrome_style, &self.stylesheet);
+        let strip_scroll = div()
+            .id("tab-strip-scroll")
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(gap_px))
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_bar_scroll)
+            .children(tab_items);
+
+        let strip_host = div()
+            .relative()
+            .w(px(layout.strip_viewport_width_px))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .child(strip_scroll)
+            .child(
+                TabStripScrollOverlay::new(
+                    "tab-strip-scroll-overlay",
+                    self.tab_bar_scroll.clone(),
+                    self.tab_bar_smooth_scroll.clone(),
+                )
+                .scrollable(layout.is_scrollable)
+                .max_scroll(layout.max_scroll_px, layout.settled_max_scroll_px)
+                .fade_color(fade_color),
+            );
+        bar = bar.child(strip_host);
+
+        if layout.show_scroll_buttons {
+            let right_style = new_tab_style.clone();
+            let max_s = layout.settled_max_scroll_px;
+            let on_right_down = cx.listener(move |this, _, _, cx| {
+                this.start_tab_bar_scroll_hold(1.0, scroll_step_px, max_s, cx);
+            });
+            let scroll_right_btn = InteractiveMotion::new("tab-scroll-right", move |frame| {
+                let mut btn = apply_animated_interactive_style(
+                    div()
+                        .id("tab-scroll-right")
+                        .w(px(arrow_btn_w))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center(),
+                    &right_style,
+                    None,
+                    frame,
+                )
+                .opacity(right_enabled_opacity)
+                .child(
+                    div()
+                        .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(VectorIcon::new(IconGlyph::ChevronRight).size(14.0)),
+                );
+                if can_scroll_right {
+                    btn = btn.on_mouse_down(gpui::MouseButton::Left, on_right_down);
+                }
+                btn
+            })
+            .disabled(!can_scroll_right)
+            .hover_spring(nt_hover_spring);
+            let right_slot = div()
+                .w(px(layout.arrow_button_clip_width_px))
+                .ml(px(layout.arrow_button_neg_margin_px))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .flex()
+                .justify_start()
+                .opacity(arrows_phase)
+                .child(scroll_right_btn);
+            bar = bar.child(right_slot);
+        }
+
         let on_new_tab = cx.listener(|this, _, _, cx| {
             this.open_new_tab("https://example.com".to_string(), cx);
         });
+        let nt_width_slot = self.measured_new_tab_btn_width.clone();
         let new_tab_btn = InteractiveMotion::new("new-tab-btn", move |frame| {
             apply_animated_interactive_style(
                 div()
@@ -4052,7 +4594,13 @@ impl VetraWindow {
             .on_click(on_new_tab)
             .child(tab_icon_slot(IconGlyph::Plus))
         })
-        .hover_spring(nt_hover_spring);
+        .hover_spring(nt_hover_spring)
+        .on_bounds(move |bounds| {
+            let w = f32::from(bounds.size.width);
+            if w > 4.0 {
+                nt_width_slot.set(w);
+            }
+        });
 
         bar.child(new_tab_btn)
     }
@@ -4525,6 +5073,9 @@ impl VetraWindow {
                         animations: self.settings.animations,
                         restore_previous_tabs: self.settings.restore_previous_tabs,
                         auto_hide_tabs: self.settings.auto_hide_tabs,
+                        tab_min_width_lower_px: resolve_theme_min_tab_width_px(&self.stylesheet),
+                        tab_min_width: self.settings.tab_min_width,
+                        tab_max_width_px: self.settings.tab_max_width_px,
                         settings_path,
                     };
                     let page_actions = SettingsPageActions {
@@ -4557,6 +5108,16 @@ impl VetraWindow {
                         on_toggle_auto_hide: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_auto_hide_tabs(!this.settings.auto_hide_tabs, cx);
                         })),
+                        on_change_tab_min_width: Rc::new(cx.listener(
+                            |this, event: &SliderChangeEvent, _window, cx| {
+                                this.set_tab_min_width(event.value, event.is_dragging, cx);
+                            },
+                        )),
+                        on_change_tab_max_width: Rc::new(cx.listener(
+                            |this, event: &SliderChangeEvent, _window, cx| {
+                                this.set_tab_max_width(event.value, event.is_dragging, cx);
+                            },
+                        )),
                         on_open_settings_file: Box::new(cx.listener(|this, _, _, cx| {
                             this.reveal_settings_file(cx);
                         })),
@@ -4676,6 +5237,7 @@ impl Render for VetraWindow {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, _| {
                     this.address_dragging = false;
+                    *this.tab_scroll_hold_task.borrow_mut() = None;
                 }),
             );
         let visual_fullscreen = self.visual_fullscreen();
@@ -4688,6 +5250,11 @@ impl Render for VetraWindow {
 
         let now = Instant::now();
         let reduce_motion = cx.reduce_motion();
+        let scale_factor = window.scale_factor();
+        let viewport_width_px = f32::from(window.viewport_size().width);
+        self.opening_tabs.retain(|_, opened_at| {
+            !reduce_motion && now.saturating_duration_since(*opened_at) < TAB_OPEN_ANIM_DURATION
+        });
         self.closing_tabs
             .retain(|v| !v.ghost.is_finished(now, reduce_motion));
         self.tab_bar_slide
@@ -4698,7 +5265,11 @@ impl Render for VetraWindow {
         if chrome_reveal_settled {
             self.chrome_reveal_started_at = None;
         }
-        if !self.closing_tabs.is_empty() || !tab_bar_settled || !chrome_reveal_settled {
+        if !self.opening_tabs.is_empty()
+            || !self.closing_tabs.is_empty()
+            || !tab_bar_settled
+            || !chrome_reveal_settled
+        {
             window.request_animation_frame();
         }
 
@@ -4714,7 +5285,14 @@ impl Render for VetraWindow {
                     .resolve(Some("tab-bar"), &[])
                     .order
                     .unwrap_or(1);
-                let tab_bar_el = self.render_tab_bar(now, reduce_motion, tab_bar_settled, cx);
+                let tab_bar_el = self.render_tab_bar(
+                    viewport_width_px,
+                    scale_factor,
+                    now,
+                    reduce_motion,
+                    tab_bar_settled,
+                    cx,
+                );
                 let panel_el: AnyElement = if tab_bar_settled {
                     tab_bar_el.into_any_element()
                 } else {
@@ -4784,6 +5362,9 @@ impl Render for VetraWindow {
                     ),
                 );
             }
+            if !self.tab_scroll_buttons.borrow().is_settled() {
+                window.request_animation_frame();
+            }
         }
 
         root.child(self.render_viewport_slot(cx))
@@ -4792,15 +5373,481 @@ impl Render for VetraWindow {
 
 impl Drop for VetraWindow {
     fn drop(&mut self) {
+        if self.settings_slider_dragging {
+            self.settings_slider_dragging = false;
+            let _ = self.settings.save_to_file(&self.config.settings_path);
+        }
         self.sync_session_persistence(Instant::now(), true);
     }
 }
 
-fn estimate_tab_natural_width_px(title: &str, is_discarded: bool) -> f32 {
-    let max_chars = if is_discarded { 26 } else { 28 };
-    let chars = title.chars().count().min(max_chars) as f32;
-    let discard_extra = if is_discarded { 18.0 } else { 0.0 };
-    (58.0 + chars * 7.4 + discard_extra).clamp(96.0, 260.0)
+fn style_horizontal_pad_and_border(decl: &vetra_core::style::StyleDeclaration) -> f32 {
+    let pad_x = decl
+        .padding
+        .map(|p| p.left.max(0.0) + p.right.max(0.0))
+        .unwrap_or(0.0);
+    let border_l = decl
+        .border_left
+        .or(decl.border)
+        .map(|b| b.width.max(0.0))
+        .unwrap_or(0.0);
+    let border_r = decl
+        .border_right
+        .or(decl.border)
+        .map(|b| b.width.max(0.0))
+        .unwrap_or(0.0);
+    pad_x + border_l + border_r
+}
+
+fn style_horizontal_pad_and_max_border(style: &ResolvedInteractiveStyle) -> f32 {
+    let base_pad_border = style_horizontal_pad_and_border(&style.base);
+    if let Some(hover_b) = style.hover.border {
+        let pad_x = style
+            .base
+            .padding
+            .map(|p| p.left.max(0.0) + p.right.max(0.0))
+            .unwrap_or(0.0);
+        base_pad_border.max(pad_x + 2.0 * hover_b.width.max(0.0))
+    } else {
+        base_pad_border
+    }
+}
+
+fn resolve_theme_min_tab_width_px(stylesheet: &StyleSheet) -> u16 {
+    let variants: [&[&str]; 4] = [
+        &["tab"],
+        &["tab", "active"],
+        &["tab", "discarded"],
+        &["tab", "discarded", "active"],
+    ];
+    let mut required_px = vetra_core::TAB_MIN_WIDTH_LOWER_PX as f32;
+    for classes in variants {
+        let resolved = resolve_interactive_style(stylesheet, None, classes);
+        let pad_border_x = style_horizontal_pad_and_max_border(&resolved);
+        let gap_px = resolved
+            .base
+            .gap
+            .unwrap_or(DEFAULT_TAB_INNER_GAP_PX)
+            .max(0.0);
+        let mut state_min =
+            pad_border_x + TAB_FAVICON_SIZE_PX + gap_px + TAB_CONTROL_INNER_HEIGHT_PX;
+        if let Some(vetra_core::style::Length::Px(css_min_w)) = resolved.base.min_width
+            && css_min_w > 0.0
+        {
+            state_min = state_min.max(css_min_w);
+        }
+        required_px = required_px.max(state_min);
+    }
+    (required_px.ceil() as u16).clamp(
+        vetra_core::TAB_MIN_WIDTH_LOWER_PX,
+        vetra_core::TAB_MAX_WIDTH_UPPER_PX,
+    )
+}
+
+fn style_horizontal_margin(decl: &vetra_core::style::StyleDeclaration) -> f32 {
+    decl.margin.map(|m| m.left + m.right).unwrap_or(0.0)
+}
+
+fn style_horizontal_outer_insets(decl: &vetra_core::style::StyleDeclaration) -> f32 {
+    style_horizontal_pad_and_border(decl) + style_horizontal_margin(decl)
+}
+
+fn gpui_round_half_toward_zero(value: f32) -> f32 {
+    (value.abs() - 0.5).ceil().copysign(value)
+}
+
+fn sanitize_scale_factor(scale_factor: f32) -> f32 {
+    if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    }
+}
+
+fn gpui_round_to_device_px(logical: f32, scale_factor: f32) -> f32 {
+    gpui_round_half_toward_zero(logical * sanitize_scale_factor(scale_factor))
+}
+
+fn snap_to_device_px(logical: f32, scale_factor: f32) -> f32 {
+    let sf = sanitize_scale_factor(scale_factor);
+    gpui_round_half_toward_zero(logical * sf) / sf
+}
+
+fn snap_stroke_to_device_px(logical: f32, scale_factor: f32) -> f32 {
+    if logical <= 0.0 {
+        0.0
+    } else {
+        let sf = sanitize_scale_factor(scale_factor);
+        gpui_round_half_toward_zero(logical * sf).max(1.0) / sf
+    }
+}
+
+fn estimate_snapped_control_outer_width(
+    decl: &vetra_core::style::StyleDeclaration,
+    inner_width_px: f32,
+    scale_factor: f32,
+) -> f32 {
+    let box_w = match decl.width {
+        Some(vetra_core::style::Length::Px(w)) if w > 0.0 => snap_to_device_px(w, scale_factor),
+        _ => {
+            let pad_x = decl
+                .padding
+                .map(|p| {
+                    snap_to_device_px(p.left.max(0.0), scale_factor)
+                        + snap_to_device_px(p.right.max(0.0), scale_factor)
+                })
+                .unwrap_or(0.0);
+            let border_l = decl
+                .border_left
+                .or(decl.border)
+                .map(|b| snap_stroke_to_device_px(b.width.max(0.0), scale_factor))
+                .unwrap_or(0.0);
+            let border_r = decl
+                .border_right
+                .or(decl.border)
+                .map(|b| snap_stroke_to_device_px(b.width.max(0.0), scale_factor))
+                .unwrap_or(0.0);
+            snap_to_device_px(inner_width_px, scale_factor) + pad_x + border_l + border_r
+        }
+    };
+    let margin_x = decl
+        .margin
+        .map(|m| snap_to_device_px(m.left, scale_factor) + snap_to_device_px(m.right, scale_factor))
+        .unwrap_or(0.0);
+    box_w + margin_x
+}
+
+fn resolve_tab_bar_fade_color(
+    bar_style: &vetra_core::style::StyleDeclaration,
+    chrome_style: &vetra_core::style::StyleDeclaration,
+    stylesheet: &StyleSheet,
+) -> Hsla {
+    let pick_bg = |bg: &vetra_core::style::Background| -> Option<Hsla> {
+        match bg {
+            vetra_core::style::Background::Solid(c) => Some(crate::style_bridge::to_hsla(*c)),
+            vetra_core::style::Background::LinearGradient(g) => {
+                let first = g
+                    .stops
+                    .first()
+                    .map(|s| crate::style_bridge::to_hsla(s.color))?;
+                let last = g
+                    .stops
+                    .last()
+                    .map(|s| crate::style_bridge::to_hsla(s.color))
+                    .unwrap_or(first);
+                Some(lerp_hsla(first, last, 0.3))
+            }
+        }
+    };
+    bar_style
+        .background
+        .as_ref()
+        .and_then(pick_bg)
+        .or_else(|| chrome_style.background.as_ref().and_then(pick_bg))
+        .unwrap_or_else(|| UiPalette::from_stylesheet(stylesheet).window_bg)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TabBarLayout {
+    base_tab_width_px: f32,
+    extra_device_px_tabs: usize,
+    scale_factor: f32,
+    snapped_gap_px: f32,
+    is_overflowing: bool,
+    is_scrollable: bool,
+    wants_scroll_buttons: bool,
+    show_scroll_buttons: bool,
+    arrow_button_clip_width_px: f32,
+    arrow_button_neg_margin_px: f32,
+    arrow_slot_width_px: f32,
+    strip_viewport_width_px: f32,
+    settled_strip_viewport_width_px: f32,
+    strip_content_width_px: f32,
+    max_scroll_px: f32,
+    settled_max_scroll_px: f32,
+}
+
+impl TabBarLayout {
+    fn tab_width_for_index(&self, idx: usize) -> f32 {
+        if idx < self.extra_device_px_tabs {
+            let sf = sanitize_scale_factor(self.scale_factor);
+            (gpui_round_to_device_px(self.base_tab_width_px, sf) + 1.0) / sf
+        } else {
+            self.base_tab_width_px
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TabBarLayoutInput<'a> {
+    bar_inner_width_px: f32,
+    scale_factor: f32,
+    live_tab_factors: &'a [f32],
+    closing_ghosts_width_px: f32,
+    min_tab_width_px: f32,
+    max_tab_width_px: f32,
+    gap_px: f32,
+    new_tab_btn_width_px: f32,
+    scroll_btn_width_px: f32,
+    arrows_phase: Option<f32>,
+}
+
+fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayout {
+    let sf = sanitize_scale_factor(input.scale_factor);
+    let gap_dp = gpui_round_to_device_px(input.gap_px.max(0.0), sf).max(0.0);
+    let snapped_gap_px = gap_dp / sf;
+    let min_w_dp = (input.min_tab_width_px.max(24.0) * sf - 1e-4)
+        .ceil()
+        .max(1.0);
+    let min_w = min_w_dp / sf;
+    let max_w_dp = gpui_round_to_device_px(input.max_tab_width_px, sf).max(min_w_dp);
+    let max_w = max_w_dp / sf;
+
+    let bar_dp = (input.bar_inner_width_px.max(0.0) * sf + 1e-4)
+        .floor()
+        .max(0.0);
+    let new_tab_dp = gpui_round_to_device_px(input.new_tab_btn_width_px.max(0.0), sf).max(0.0);
+    let scroll_btn_dp = gpui_round_to_device_px(input.scroll_btn_width_px.max(0.0), sf).max(0.0);
+    let avail_without_arrows_dp = (bar_dp - new_tab_dp - gap_dp).max(0.0);
+    let n = input.live_tab_factors.len();
+
+    if n == 0 {
+        return TabBarLayout {
+            base_tab_width_px: max_w,
+            extra_device_px_tabs: 0,
+            scale_factor: sf,
+            snapped_gap_px,
+            is_overflowing: false,
+            is_scrollable: false,
+            wants_scroll_buttons: false,
+            show_scroll_buttons: false,
+            arrow_button_clip_width_px: 0.0,
+            arrow_button_neg_margin_px: 0.0,
+            arrow_slot_width_px: 0.0,
+            strip_viewport_width_px: 0.0,
+            settled_strip_viewport_width_px: 0.0,
+            strip_content_width_px: 0.0,
+            max_scroll_px: 0.0,
+            settled_max_scroll_px: 0.0,
+        };
+    }
+
+    let n_eff: f32 = input
+        .live_tab_factors
+        .iter()
+        .map(|f| f.clamp(0.0, 1.0))
+        .sum();
+    let opening_gap_discount_dp: f32 = if n > 1 {
+        input
+            .live_tab_factors
+            .iter()
+            .map(|f| (1.0 - f.clamp(0.0, 1.0)) * gap_dp)
+            .sum()
+    } else {
+        0.0
+    };
+    let settled_live_gaps_dp = (n.saturating_sub(1) as f32) * gap_dp;
+    let live_gaps_dp = (settled_live_gaps_dp - opening_gap_discount_dp).max(0.0);
+    let closing_dp = gpui_round_to_device_px(input.closing_ghosts_width_px.max(0.0), sf).max(0.0);
+    let all_tabs_settled = closing_dp <= 0.5 && input.live_tab_factors.iter().all(|&f| f >= 0.999);
+
+    let min_live_content_dp = n_eff * min_w_dp + live_gaps_dp + closing_dp;
+    let min_settled_content_dp = (n as f32) * min_w_dp + settled_live_gaps_dp;
+    let is_overflowing = min_live_content_dp > avail_without_arrows_dp + 0.5
+        || min_settled_content_dp > avail_without_arrows_dp + 0.5;
+
+    let full_arrow_slot_dp = scroll_btn_dp + gap_dp;
+    let wants_scroll_buttons =
+        is_overflowing && avail_without_arrows_dp >= 2.0 * full_arrow_slot_dp + min_w_dp;
+    let phase = input
+        .arrows_phase
+        .unwrap_or(if wants_scroll_buttons { 1.0 } else { 0.0 })
+        .clamp(0.0, 1.0);
+    let show_scroll_buttons = wants_scroll_buttons || phase > crate::motion::SPRING_SETTLE_EPSILON;
+
+    let (arrow_slot_dp, arrow_clip_dp, arrow_neg_margin_dp) = if show_scroll_buttons {
+        let slot_dp =
+            gpui_round_half_toward_zero(full_arrow_slot_dp * phase).clamp(0.0, full_arrow_slot_dp);
+        let clip_dp = slot_dp.min(scroll_btn_dp);
+        let neg_margin_dp = slot_dp - gap_dp - clip_dp;
+        (slot_dp, clip_dp, neg_margin_dp)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let avail_for_strip_dp = (avail_without_arrows_dp - 2.0 * arrow_slot_dp).max(0.0);
+    let settled_arrow_slot_dp = if wants_scroll_buttons {
+        full_arrow_slot_dp
+    } else {
+        0.0
+    };
+    let settled_avail_for_strip_dp =
+        (avail_without_arrows_dp - 2.0 * settled_arrow_slot_dp).max(0.0);
+
+    if !is_overflowing && min_live_content_dp <= avail_for_strip_dp + 0.5 {
+        if all_tabs_settled {
+            let avail_tabs_i32 = (avail_for_strip_dp - settled_live_gaps_dp).max(0.0) as i32;
+            let n_i32 = n as i32;
+            let min_i32 = min_w_dp as i32;
+            let max_i32 = max_w_dp as i32;
+            let (base_i32, extra_device_px_tabs) = if n_i32 * max_i32 <= avail_tabs_i32 {
+                (max_i32, 0)
+            } else {
+                let base = (avail_tabs_i32 / n_i32).clamp(min_i32, max_i32);
+                let rem = (avail_tabs_i32 - n_i32 * base).clamp(0, n_i32 - 1) as usize;
+                (base, if base < max_i32 { rem } else { 0 })
+            };
+            let content_dp =
+                (n * (base_i32 as usize) + extra_device_px_tabs) as f32 + settled_live_gaps_dp;
+            let viewport_dp = content_dp.min(avail_for_strip_dp);
+            TabBarLayout {
+                base_tab_width_px: (base_i32 as f32) / sf,
+                extra_device_px_tabs,
+                scale_factor: sf,
+                snapped_gap_px,
+                is_overflowing: false,
+                is_scrollable: false,
+                wants_scroll_buttons,
+                show_scroll_buttons,
+                arrow_button_clip_width_px: arrow_clip_dp / sf,
+                arrow_button_neg_margin_px: arrow_neg_margin_dp / sf,
+                arrow_slot_width_px: arrow_slot_dp / sf,
+                strip_viewport_width_px: viewport_dp / sf,
+                settled_strip_viewport_width_px: settled_avail_for_strip_dp / sf,
+                strip_content_width_px: content_dp / sf,
+                max_scroll_px: 0.0,
+                settled_max_scroll_px: 0.0,
+            }
+        } else {
+            let avail_tabs_dp = (avail_for_strip_dp - live_gaps_dp - closing_dp).max(0.0);
+            let base_dp = if n_eff > 1e-3 {
+                (avail_tabs_dp / n_eff).floor().clamp(min_w_dp, max_w_dp)
+            } else {
+                max_w_dp
+            };
+            let mut animated_tabs_dp = 0.0_f32;
+            for &raw_f in input.live_tab_factors {
+                let f = raw_f.clamp(0.0, 1.0);
+                if f >= 0.999 {
+                    animated_tabs_dp += base_dp;
+                } else {
+                    let w_dp = gpui_round_half_toward_zero(base_dp * f);
+                    let mr_dp = if n > 1 {
+                        gpui_round_half_toward_zero(-gap_dp * (1.0 - f))
+                    } else {
+                        0.0
+                    };
+                    animated_tabs_dp += w_dp + mr_dp;
+                }
+            }
+            let content_dp = (animated_tabs_dp + settled_live_gaps_dp + closing_dp)
+                .clamp(0.0, avail_for_strip_dp);
+            TabBarLayout {
+                base_tab_width_px: base_dp / sf,
+                extra_device_px_tabs: 0,
+                scale_factor: sf,
+                snapped_gap_px,
+                is_overflowing: false,
+                is_scrollable: false,
+                wants_scroll_buttons,
+                show_scroll_buttons,
+                arrow_button_clip_width_px: arrow_clip_dp / sf,
+                arrow_button_neg_margin_px: arrow_neg_margin_dp / sf,
+                arrow_slot_width_px: arrow_slot_dp / sf,
+                strip_viewport_width_px: content_dp / sf,
+                settled_strip_viewport_width_px: settled_avail_for_strip_dp / sf,
+                strip_content_width_px: content_dp / sf,
+                max_scroll_px: 0.0,
+                settled_max_scroll_px: 0.0,
+            }
+        }
+    } else {
+        let strip_content_dp = min_live_content_dp;
+        let max_scroll_dp = (strip_content_dp - avail_for_strip_dp).max(0.0);
+        let settled_max_scroll_dp = if is_overflowing {
+            (min_settled_content_dp - settled_avail_for_strip_dp).max(0.0)
+        } else {
+            0.0
+        };
+        TabBarLayout {
+            base_tab_width_px: min_w,
+            extra_device_px_tabs: 0,
+            scale_factor: sf,
+            snapped_gap_px,
+            is_overflowing,
+            is_scrollable: true,
+            wants_scroll_buttons,
+            show_scroll_buttons,
+            arrow_button_clip_width_px: arrow_clip_dp / sf,
+            arrow_button_neg_margin_px: arrow_neg_margin_dp / sf,
+            arrow_slot_width_px: arrow_slot_dp / sf,
+            strip_viewport_width_px: avail_for_strip_dp / sf,
+            settled_strip_viewport_width_px: settled_avail_for_strip_dp / sf,
+            strip_content_width_px: strip_content_dp / sf,
+            max_scroll_px: max_scroll_dp / sf,
+            settled_max_scroll_px: settled_max_scroll_dp / sf,
+        }
+    }
+}
+
+fn compute_reveal_tab_scroll_target(
+    tab_index: usize,
+    tab_count: usize,
+    base_tab_width_px: f32,
+    gap_px: f32,
+    strip_viewport_width_px: f32,
+    current_scroll_px: f32,
+) -> f32 {
+    if tab_count == 0 || strip_viewport_width_px <= 0.5 {
+        return 0.0;
+    }
+    let idx = tab_index.min(tab_count - 1);
+    let step = base_tab_width_px + gap_px.max(0.0);
+    let content_w = (tab_count as f32) * base_tab_width_px
+        + (tab_count.saturating_sub(1) as f32) * gap_px.max(0.0);
+    let max_scroll = (content_w - strip_viewport_width_px).max(0.0);
+    if max_scroll <= 0.5 {
+        return 0.0;
+    }
+    let cur = current_scroll_px.clamp(0.0, max_scroll);
+    let tab_left = (idx as f32) * step;
+    let tab_right = tab_left + base_tab_width_px;
+    if tab_left < cur {
+        tab_left.clamp(0.0, max_scroll)
+    } else if tab_right > cur + strip_viewport_width_px {
+        (tab_right - strip_viewport_width_px).clamp(0.0, max_scroll)
+    } else {
+        cur
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TabCompactChrome {
+    show_discarded_icon: bool,
+    show_title: bool,
+}
+
+fn resolve_tab_compact_chrome(
+    tab_width_px: f32,
+    pad_border_x: f32,
+    tab_gap_px: f32,
+    font_size_px: f32,
+    is_discarded: bool,
+) -> TabCompactChrome {
+    let gap = tab_gap_px.max(0.0);
+    let fs = font_size_px.max(10.0);
+    let mandatory_px =
+        pad_border_x.max(0.0) + TAB_FAVICON_SIZE_PX + gap + TAB_CONTROL_INNER_HEIGHT_PX;
+    let extra_inner_px = tab_width_px - mandatory_px;
+    let min_title_px = (fs * 0.85).max(10.0);
+    let show_title = extra_inner_px >= gap + min_title_px;
+    let min_title_with_snowflake_px = (fs * 1.25).max(15.0);
+    let show_discarded_icon = is_discarded
+        && extra_inner_px
+            >= (gap + min_title_with_snowflake_px) + (TAB_DISCARDED_ICON_SIZE_PX + gap);
+    TabCompactChrome {
+        show_discarded_icon,
+        show_title,
+    }
 }
 
 fn render_static_tab_leading_visual(
@@ -4883,17 +5930,22 @@ fn nav_icon_slot(glyph: IconGlyph) -> gpui::Div {
 }
 
 fn load_stylesheet_file(path: &PathBuf) -> StyleSheet {
+    let base = StyleSheet::default_theme();
     match std::fs::read_to_string(path) {
         Ok(css) => match parse_stylesheet(&css) {
-            Ok(sheet) => sheet,
+            Ok(overrides) => base.with_overrides(&overrides),
             Err(err) => {
-                warn!(%err, "Failed to parse theme.css");
-                StyleSheet::default()
+                warn!(%err, "Failed to parse theme.css; falling back to built-in default theme");
+                base
             }
         },
         Err(err) => {
-            warn!(%err, path = %path.display(), "Failed to read theme.css");
-            StyleSheet::default()
+            warn!(
+                %err,
+                path = %path.display(),
+                "Failed to read theme.css; falling back to built-in default theme"
+            );
+            base
         }
     }
 }
@@ -4934,16 +5986,6 @@ fn start_file_watcher(
 
     let _ = watcher.watch(&watch_dir, RecursiveMode::NonRecursive);
     Some(watcher)
-}
-
-fn truncate_title(s: &str, max_chars: usize) -> String {
-    let mut chars = s.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
 }
 
 #[cfg(test)]
@@ -5960,5 +7002,293 @@ mod tests {
             None,
         );
         assert_eq!(min_from_max, maximized);
+    }
+
+    #[test]
+    fn tab_bar_layout_caps_at_max_width_shrinks_uniformly_and_overflows_without_oscillation() {
+        use super::{TabBarLayoutInput, compute_tab_bar_layout};
+
+        // 1. Few tabs (3 tabs in 1200px inner bar): each tab stays at max 240px,
+        // strip wraps tightly around the 3 tabs (3*240 + 2*6 = 732px) so `+` sits right after tab 3.
+        let few = compute_tab_bar_layout(TabBarLayoutInput {
+            bar_inner_width_px: 1200.0,
+            scale_factor: 1.0,
+            live_tab_factors: &[1.0; 3],
+            closing_ghosts_width_px: 0.0,
+            min_tab_width_px: 80.0,
+            max_tab_width_px: 240.0,
+            gap_px: 6.0,
+            new_tab_btn_width_px: 28.0,
+            scroll_btn_width_px: 24.0,
+            arrows_phase: None,
+        });
+        assert!(!few.is_overflowing);
+        assert!(!few.show_scroll_buttons);
+        assert!((few.base_tab_width_px - 240.0).abs() < 1e-3);
+        assert_eq!(few.extra_device_px_tabs, 0);
+        assert!((few.strip_viewport_width_px - 732.0).abs() < 1e-3);
+        assert_eq!(few.max_scroll_px, 0.0);
+
+        // 2. Medium tab count (8 tabs in 1200px inner bar):
+        // avail_without_arrows = 1200 - 28 - 6 = 1166; minus 7*6=42 gaps => 1124 / 8 = 140px base
+        // with +1px distributed across the first 4 tabs (4*141 + 4*140 + 42 = 1166px exact).
+        let shrunk = compute_tab_bar_layout(TabBarLayoutInput {
+            bar_inner_width_px: 1200.0,
+            scale_factor: 1.0,
+            live_tab_factors: &[1.0; 8],
+            closing_ghosts_width_px: 0.0,
+            min_tab_width_px: 80.0,
+            max_tab_width_px: 240.0,
+            gap_px: 6.0,
+            new_tab_btn_width_px: 28.0,
+            scroll_btn_width_px: 24.0,
+            arrows_phase: None,
+        });
+        assert!(!shrunk.is_overflowing);
+        assert!(!shrunk.show_scroll_buttons);
+        assert!((shrunk.base_tab_width_px - 140.0).abs() < 1e-3);
+        assert_eq!(shrunk.extra_device_px_tabs, 4);
+        assert!((shrunk.strip_viewport_width_px - 1166.0).abs() < 1e-3);
+        assert_eq!(shrunk.max_scroll_px, 0.0);
+
+        // 3. Overflowing tabs (16 tabs in 1200px inner bar):
+        // Clamp at min 80px, show `‹` and `›` scroll buttons, reserve `+` on the right.
+        let over = compute_tab_bar_layout(TabBarLayoutInput {
+            bar_inner_width_px: 1200.0,
+            scale_factor: 1.0,
+            live_tab_factors: &[1.0; 16],
+            closing_ghosts_width_px: 0.0,
+            min_tab_width_px: 80.0,
+            max_tab_width_px: 240.0,
+            gap_px: 6.0,
+            new_tab_btn_width_px: 28.0,
+            scroll_btn_width_px: 24.0,
+            arrows_phase: None,
+        });
+        assert!(over.is_overflowing);
+        assert!(over.show_scroll_buttons);
+        assert!((over.base_tab_width_px - 80.0).abs() < 1e-3);
+        // 1166 - 2 * (24 + 6) = 1106px viewport; content = 16*80 + 15*6 = 1370px; max_scroll = 264px.
+        assert!((over.strip_viewport_width_px - 1106.0).abs() < 1e-3);
+        assert!((over.max_scroll_px - 264.0).abs() < 1e-3);
+
+        // 4. Exact overflow threshold sweep (13 tabs: min content = 13*80 + 12*6 = 1112px;
+        // plus `+` 28 + 6 = 1146px): sweeping window width across 1140..=1152 must flip cleanly
+        // once with positive `max_scroll_px` whenever `is_overflowing` is true.
+        let mut prev_overflow = true;
+        let mut transitions = 0;
+        for w in 1140..=1152 {
+            let l = compute_tab_bar_layout(TabBarLayoutInput {
+                bar_inner_width_px: w as f32,
+                scale_factor: 1.0,
+                live_tab_factors: &[1.0; 13],
+                closing_ghosts_width_px: 0.0,
+                min_tab_width_px: 80.0,
+                max_tab_width_px: 240.0,
+                gap_px: 6.0,
+                new_tab_btn_width_px: 28.0,
+                scroll_btn_width_px: 24.0,
+                arrows_phase: None,
+            });
+            if l.is_overflowing != prev_overflow {
+                transitions += 1;
+                prev_overflow = l.is_overflowing;
+            }
+            if l.is_overflowing {
+                assert!(
+                    l.max_scroll_px > 10.0,
+                    "expected real scroll range at w={w}"
+                );
+            } else {
+                assert_eq!(l.max_scroll_px, 0.0);
+            }
+        }
+        assert_eq!(transitions, 1, "expected monotonic single threshold flip");
+
+        // 5. Newly opening 16th tab (`factor = 0.25`) keeps `settled_max_scroll_px` at full 16-tab
+        // scroll range (264px) even while its live animated width is still expanding.
+        let mut opening_factors = [1.0_f32; 16];
+        opening_factors[15] = 0.25;
+        let opening_over = compute_tab_bar_layout(TabBarLayoutInput {
+            bar_inner_width_px: 1200.0,
+            scale_factor: 1.0,
+            live_tab_factors: &opening_factors,
+            closing_ghosts_width_px: 0.0,
+            min_tab_width_px: 80.0,
+            max_tab_width_px: 240.0,
+            gap_px: 6.0,
+            new_tab_btn_width_px: 28.0,
+            scroll_btn_width_px: 24.0,
+            arrows_phase: None,
+        });
+        assert!((opening_over.settled_max_scroll_px - 264.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn reveal_tab_scroll_target_keeps_visible_tabs_steady_and_scrolls_clipped_or_new_tabs_in_view()
+    {
+        use super::compute_reveal_tab_scroll_target;
+
+        // 16 tabs * 80px + 15 * 6px = 1370px content inside 1106px viewport (max_scroll = 264px).
+        // Tab 2 (left = 172, right = 252) is already inside [100, 1206] -> no scroll jump.
+        assert!(
+            (compute_reveal_tab_scroll_target(2, 16, 80.0, 6.0, 1106.0, 100.0) - 100.0).abs()
+                < 1e-3
+        );
+
+        // Newly opened tab 15 at end (left = 1290, right = 1370) scrolls flush to right edge (264.0).
+        assert!(
+            (compute_reveal_tab_scroll_target(15, 16, 80.0, 6.0, 1106.0, 0.0) - 264.0).abs() < 1e-3
+        );
+
+        // Activating tab 1 on the left (left = 86) while scrolled to 264 scrolls left to 86.0.
+        assert!(
+            (compute_reveal_tab_scroll_target(1, 16, 80.0, 6.0, 1106.0, 264.0) - 86.0).abs() < 1e-3
+        );
+    }
+
+    #[test]
+    fn theme_min_tab_width_and_compact_chrome_adapt_to_custom_css_padding_borders_and_gaps() {
+        use super::{resolve_tab_compact_chrome, resolve_theme_min_tab_width_px};
+        use vetra_core::style::parse_stylesheet;
+
+        let default_sheet = parse_stylesheet(include_str!("../../../assets/default_theme.css"))
+            .expect("parse default_theme.css");
+        // Default `.tab`: padding 9+6=15px, border 1+1=2px, icon 16px, gap 6px, close 18px => 57px.
+        assert_eq!(resolve_theme_min_tab_width_px(&default_sheet), 57);
+
+        // Wide tab (160px, discarded, default theme): shows snowflake, title, and close button.
+        let wide = resolve_tab_compact_chrome(160.0, 17.0, 6.0, 13.0, true);
+        assert!(wide.show_discarded_icon);
+        assert!(wide.show_title);
+
+        // Default min width (80px, discarded, default theme): drops extra snowflake so title + `×` fit.
+        let default_min = resolve_tab_compact_chrome(80.0, 17.0, 6.0, 13.0, true);
+        assert!(!default_min.show_discarded_icon);
+        assert!(default_min.show_title);
+
+        // At default theme's 57px floor: `×` always stays visible while title hides cleanly so no
+        // second 6px gap overflows the tab box.
+        let floor_default = resolve_tab_compact_chrome(57.0, 17.0, 6.0, 13.0, true);
+        assert!(!floor_default.show_title);
+        assert!(!floor_default.show_discarded_icon);
+
+        // Wide custom theme: padding 20+20=40px, border 2+2=4px, gap 10px => 44 + 16 + 10 + 18 = 88px.
+        let wide_sheet = parse_stylesheet(
+            ".tab { padding: 6px 20px; border: 2px solid #445566; gap: 10px; font-size: 15px; }",
+        )
+        .expect("parse wide theme");
+        assert_eq!(resolve_theme_min_tab_width_px(&wide_sheet), 88);
+        // At 96px in the wide theme, adding a title (+10px second gap + text) would clip `×`, so
+        // `show_title` stays false until there is real room (>= 111px).
+        let wide_at_96 = resolve_tab_compact_chrome(96.0, 44.0, 10.0, 15.0, true);
+        assert!(!wide_at_96.show_title);
+        assert!(!wide_at_96.show_discarded_icon);
+        let wide_at_116 = resolve_tab_compact_chrome(116.0, 44.0, 10.0, 15.0, false);
+        assert!(wide_at_116.show_title);
+
+        // Active-state thicker border is accounted for so activating a min-width tab never clips `×`.
+        let active_border_sheet = parse_stylesheet(
+            ".tab { padding: 4px 8px; border: 1px solid #222; } .active { border: 3px solid #fff; }",
+        )
+        .expect("parse active border theme");
+        // padding 16px + active border 6px + icon 16px + gap 6px + close 18px = 62px.
+        assert_eq!(resolve_theme_min_tab_width_px(&active_border_sheet), 62);
+
+        // Explicit CSS `min-width` raises the floor when larger than icon + close geometry.
+        let css_min_sheet =
+            parse_stylesheet(".tab { padding: 4px 6px; min-width: 92px; }").expect("css min");
+        assert_eq!(resolve_theme_min_tab_width_px(&css_min_sheet), 92);
+
+        // Compact custom theme without `.active` inherits 1px fallback active border (48px),
+        // and drops to 46px when `.active` also zeroes its border.
+        let compact_fallback_active =
+            parse_stylesheet(".tab { padding: 2px 4px; border: 0px solid #000; gap: 4px; }")
+                .expect("parse compact theme");
+        assert_eq!(resolve_theme_min_tab_width_px(&compact_fallback_active), 48);
+
+        let compact_borderless = parse_stylesheet(
+            ".tab { padding: 2px 4px; border: 0px solid #000; gap: 4px; } .active { border: 0px solid #000; }",
+        )
+        .expect("parse borderless compact theme");
+        assert_eq!(resolve_theme_min_tab_width_px(&compact_borderless), 46);
+
+        // User override changing only `.tab` padding/radius also keeps `#new-tab-btn` height-aligned
+        // unless `#new-tab-btn` itself was explicitly overridden by the user.
+        let custom_tab_pad = vetra_core::style::parse_theme_with_defaults(
+            ".tab { padding: 7px 14px; border-radius: 9px; }",
+        )
+        .expect("layered custom tab padding");
+        let aligned_plus = super::resolve_new_tab_btn_style(&custom_tab_pad).base;
+        assert_eq!(aligned_plus.padding, Some(vetra_core::Edges::uniform(7.0)));
+        assert_eq!(aligned_plus.border_radius, Some(9.0));
+
+        // Missing or empty `theme.css` on disk still loads the full built-in default theme (57px floor).
+        let missing_path =
+            std::env::temp_dir().join(format!("vetra-missing-theme-{}.css", std::process::id()));
+        let _ = std::fs::remove_file(&missing_path);
+        let fallback_sheet = super::load_stylesheet_file(&missing_path);
+        assert_eq!(resolve_theme_min_tab_width_px(&fallback_sheet), 57);
+    }
+
+    #[test]
+    fn tab_bar_device_pixel_widths_never_clip_last_tab_across_dpi_scales_and_arrow_animations() {
+        use super::{TabBarLayoutInput, compute_tab_bar_layout, gpui_round_to_device_px};
+
+        for scale_factor in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            for n in [1_usize, 3, 7, 14, 19, 20, 24] {
+                let factors = vec![1.0_f32; n];
+                // Sweep widths around the exact `66.51px * 20` fractional-rounding trap and beyond.
+                for bar_w_step in [760, 985, 1117, 1364, 1365, 1366, 1483, 1620] {
+                    let bar_inner_width_px = bar_w_step as f32 / scale_factor.min(1.25);
+                    for arrows_phase in [0.0_f32, 0.35, 0.75, 1.0] {
+                        let layout = compute_tab_bar_layout(TabBarLayoutInput {
+                            bar_inner_width_px,
+                            scale_factor,
+                            live_tab_factors: &factors,
+                            closing_ghosts_width_px: 0.0,
+                            min_tab_width_px: 66.0,
+                            max_tab_width_px: 240.0,
+                            gap_px: 6.0,
+                            new_tab_btn_width_px: 32.0,
+                            scroll_btn_width_px: 24.0,
+                            arrows_phase: Some(arrows_phase),
+                        });
+
+                        let gap_dp = gpui_round_to_device_px(layout.snapped_gap_px, scale_factor);
+                        let viewport_dp =
+                            gpui_round_to_device_px(layout.strip_viewport_width_px, scale_factor);
+                        let content_dp: f32 = (0..n)
+                            .map(|idx| {
+                                gpui_round_to_device_px(
+                                    layout.tab_width_for_index(idx),
+                                    scale_factor,
+                                )
+                            })
+                            .sum::<f32>()
+                            + (n.saturating_sub(1) as f32) * gap_dp;
+
+                        if !layout.is_scrollable {
+                            assert!(
+                                (content_dp - viewport_dp).abs() < 1e-3,
+                                "non-scrollable tabs overflowed or left a gap at sf={scale_factor}, n={n}, bar={bar_inner_width_px}, phase={arrows_phase}: content_dp={content_dp} vs viewport_dp={viewport_dp}"
+                            );
+                        }
+
+                        let bar_dp = gpui_round_to_device_px(bar_inner_width_px, scale_factor);
+                        let new_tab_dp = gpui_round_to_device_px(32.0, scale_factor);
+                        let arrow_slots_dp = if layout.show_scroll_buttons {
+                            2.0 * gpui_round_to_device_px(layout.arrow_slot_width_px, scale_factor)
+                        } else {
+                            0.0
+                        };
+                        assert!(
+                            viewport_dp + arrow_slots_dp + gap_dp + new_tab_dp <= bar_dp + 1e-3,
+                            "tab bar children exceeded #tab-bar inner width at sf={scale_factor}, n={n}, bar={bar_inner_width_px}, phase={arrows_phase}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

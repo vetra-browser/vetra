@@ -3350,3 +3350,202 @@ window.addEventListener('load', () => {
         "expected permanent Fluent scrollbar gutter (~15px) by default on websites, got {gutter_px}px"
     );
 }
+
+#[test]
+fn tab_bar_shrinks_scrolls_and_renders_width_sliders_with_many_tabs() {
+    let _live_guard = lock_live_smoke();
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let work_dir = unique_work_dir("tab-overflow");
+    let profile_dir = work_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+
+    let stdout_path = work_dir.join("stdout.log");
+    let stderr_path = work_dir.join("stderr.log");
+    let stdout_file = File::create(&stdout_path).expect("create stdout.log");
+    let stderr_file = File::create(&stderr_path).expect("create stderr.log");
+
+    let mut child = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "stub")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn vetra binary");
+    let pid = child.id();
+
+    struct CleanupGuard {
+        pid: u32,
+        work_dir: PathBuf,
+    }
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            #[cfg(target_os = "windows")]
+            {
+                let _ = Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &self.pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = std::fs::remove_dir_all(&self.work_dir);
+        }
+    }
+    let _cleanup = CleanupGuard {
+        pid,
+        work_dir: work_dir.clone(),
+    };
+
+    // Freshly relinked 80+ MB debug `vetra.exe` can spend ~10.5s in cold Windows Defender PE scan
+    // before `main()` starts (~0.4s after `main()` to open the GPUI window).
+    let ready_deadline = Instant::now() + Duration::from_secs(20);
+    let mut opened = false;
+    while Instant::now() < ready_deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "vetra exited prematurely before GPUI window opened"
+        );
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("GPUI window opened") {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(opened, "expected GPUI window to open");
+
+    let seeded_settings = std::fs::read_to_string(profile_dir.join("settings.cfg"))
+        .expect("read seeded settings.cfg");
+    assert!(
+        seeded_settings.contains("tab_min_width = 80")
+            && seeded_settings.contains("tab_max_width = 240"),
+        "expected seeded settings.cfg to contain default tab min/max widths, got:\n{seeded_settings}"
+    );
+
+    // Open 24 tabs + `vetra://settings`, jump to tab 0, jump back to settings, and close a tab
+    // to exercise shrinking, overflow scroll buttons, auto-reveal scroll, and settings sliders.
+    std::fs::write(
+        profile_dir.join("init.js"),
+        r#"
+for (let i = 0; i < 22; i++) {
+    vetra.tabs.open("https://example.com/page-" + i);
+}
+vetra.tabs.open("vetra://settings");
+vetra.tabs.activate(0);
+vetra.tabs.activate(23);
+vetra.log("smoke-overflow-tabs-ready");
+"#,
+    )
+    .expect("write overflow init.js");
+
+    let script_deadline = Instant::now() + Duration::from_secs(5);
+    let mut script_ok = false;
+    while Instant::now() < script_deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "vetra crashed while opening overflowing tabs"
+        );
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("smoke-overflow-tabs-ready") {
+            script_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(script_ok, "expected init.js overflow burst to complete");
+
+    // Hot-reload `settings.cfg` into `tab_min_width = auto`..160px mode and widen `.tab` padding in
+    // `theme.css` while 24 tabs and `vetra://settings` are mounted to verify live adaptive floor
+    // clamping + `Авто` slider readout without panics or borrow conflicts.
+    std::fs::write(
+        profile_dir.join("settings.cfg"),
+        "language = ru\nanimations = true\nauto_hide_tabs = false\nrestore_previous_tabs = true\ntab_min_width = auto\ntab_max_width = 160\n",
+    )
+    .expect("write compact settings.cfg");
+    let seeded_theme =
+        std::fs::read_to_string(profile_dir.join("theme.css")).expect("read seeded theme.css");
+    assert!(
+        seeded_theme.starts_with("/* Vetra user theme overrides"),
+        "expected overrides-only user theme template on startup"
+    );
+    std::fs::write(
+        profile_dir.join("theme.css"),
+        ".tab {\n    padding: 5px 16px 5px 16px;\n    gap: 8px;\n}\n",
+    )
+    .expect("write widened theme.css override");
+
+    let reload_deadline = Instant::now() + Duration::from_secs(4);
+    let mut reloaded = false;
+    while Instant::now() < reload_deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "vetra crashed on compact tab width hot-reload"
+        );
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("Hot-reloaded settings.cfg") {
+            reloaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        child.try_wait().expect("poll child").is_none(),
+        "vetra exited unexpectedly after compact tab width settle"
+    );
+
+    // Close 19 tabs so the strip exits overflow and animates scroll buttons smoothly back to 0px.
+    std::fs::write(
+        profile_dir.join("init.js"),
+        r#"
+for (let i = 0; i < 19; i++) {
+    vetra.tabs.closeActive();
+}
+vetra.log("smoke-overflow-collapsed-back");
+"#,
+    )
+    .expect("write collapse init.js");
+
+    let collapse_deadline = Instant::now() + Duration::from_secs(4);
+    let mut collapsed_back = false;
+    while Instant::now() < collapse_deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "vetra crashed while collapsing overflow scroll buttons"
+        );
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("smoke-overflow-collapsed-back") {
+            collapsed_back = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    std::thread::sleep(Duration::from_millis(240));
+    assert!(
+        child.try_wait().expect("poll child").is_none(),
+        "vetra exited unexpectedly after scroll-button exit animation"
+    );
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+
+    assert!(
+        reloaded && collapsed_back,
+        "expected settings.cfg hot-reload and overflow exit\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("RefCell") && !stderr.contains("panicked") && !stderr.contains("FATAL"),
+        "unexpected panic or RefCell error\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+}

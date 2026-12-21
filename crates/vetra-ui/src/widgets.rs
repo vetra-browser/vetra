@@ -18,7 +18,8 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, RenderImage,
     RenderOnce, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Size, SpringState, Style,
     SvgRenderer, SvgSize, Task, TextLayout, TransformationMatrix, Window, anchored, bounds, canvas,
-    deferred, div, fill, img, point, prelude::*, px, relative, rgba, size,
+    deferred, div, fill, img, linear_color_stop, linear_gradient, point, prelude::*, px, relative,
+    rgba, size,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -35,9 +36,16 @@ use crate::motion::{
 };
 use crate::style_bridge::to_hsla;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SliderChangeEvent {
+    pub value: u16,
+    pub is_dragging: bool,
+}
+
 pub type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub type DismissHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
 pub type KeyDownHandler = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
+pub type SliderChangeHandler = Rc<dyn Fn(&SliderChangeEvent, &mut Window, &mut App)>;
 
 /// Off-window cursor coordinate used to clear GPUI's cached `mouse_position` and
 /// every stateful element's `hover_state` when the pointer leaves a window (`WM_MOUSELEAVE`).
@@ -250,6 +258,7 @@ pub enum IconGlyph {
     Info,
     LoaderCircle,
     Check,
+    ChevronLeft,
     ChevronRight,
     ChevronDown,
     ChevronUp,
@@ -272,6 +281,7 @@ impl IconGlyph {
         Self::Info,
         Self::LoaderCircle,
         Self::Check,
+        Self::ChevronLeft,
         Self::ChevronRight,
         Self::ChevronDown,
         Self::ChevronUp,
@@ -294,6 +304,7 @@ impl IconGlyph {
             Self::Info => "vetra://icons/info.svg",
             Self::LoaderCircle => "vetra://icons/loader-circle.svg",
             Self::Check => "vetra://icons/check.svg",
+            Self::ChevronLeft => "vetra://icons/chevron-left.svg",
             Self::ChevronRight => "vetra://icons/chevron-right.svg",
             Self::ChevronDown => "vetra://icons/chevron-down.svg",
             Self::ChevronUp => "vetra://icons/chevron-up.svg",
@@ -317,6 +328,7 @@ impl IconGlyph {
             Self::Info => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>"##,
             Self::LoaderCircle => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" stroke-opacity="0.24"/><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>"##,
             Self::Check => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"##,
+            Self::ChevronLeft => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>"##,
             Self::ChevronRight => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"##,
             Self::ChevronDown => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"##,
             Self::ChevronUp => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>"##,
@@ -3779,6 +3791,810 @@ impl Element for VerticalScrollbarTrack {
     }
 }
 
+const SLIDER_TRACK_BOX_WIDTH_PX: f32 = 176.0;
+const SLIDER_TRACK_BOX_HEIGHT_PX: f32 = 24.0;
+const SLIDER_RAIL_HEIGHT_PX: f32 = 6.0;
+const SLIDER_HORIZONTAL_INSET_PX: f32 = 8.0;
+const SLIDER_THUMB_REST_RADIUS_PX: f32 = 7.0;
+const SLIDER_THUMB_ACTIVE_RADIUS_PX: f32 = 8.0;
+const TAB_STRIP_EDGE_FADE_WIDTH_PX: f32 = 16.0;
+
+pub fn slider_ratio_for_value(value: u16, min_value: u16, max_value: u16) -> f32 {
+    if max_value <= min_value {
+        return 0.0;
+    }
+    let clamped = value.clamp(min_value, max_value);
+    (clamped - min_value) as f32 / (max_value - min_value) as f32
+}
+
+pub fn slider_value_for_local_x(
+    local_x_px: f32,
+    track_width_px: f32,
+    min_value: u16,
+    max_value: u16,
+) -> u16 {
+    if max_value <= min_value || track_width_px <= 1e-3 {
+        return min_value;
+    }
+    let ratio = (local_x_px / track_width_px).clamp(0.0, 1.0);
+    let raw = min_value as f32 + ratio * (max_value - min_value) as f32;
+    (raw.round() as i32).clamp(min_value as i32, max_value as i32) as u16
+}
+
+#[derive(Clone, Copy, Default)]
+struct SliderInteractionFlags {
+    hovered: bool,
+    pressed: bool,
+    drag_moved: bool,
+    down_x: f32,
+}
+
+struct SliderElementState {
+    flags: Rc<Cell<SliderInteractionFlags>>,
+    ratio_spring: SpringState,
+    hover_spring: SpringState,
+    press_spring: SpringState,
+    initialized: bool,
+    was_animating: bool,
+    updated_at: Instant,
+}
+
+struct SliderLayoutState {
+    flags: Rc<Cell<SliderInteractionFlags>>,
+    ratio: f32,
+    hover: f32,
+    press: f32,
+}
+
+struct SliderTrackElement {
+    id: ElementId,
+    value: u16,
+    min_value: u16,
+    max_value: u16,
+    disabled: bool,
+    palette: UiPalette,
+    on_change: Option<SliderChangeHandler>,
+}
+
+impl Element for SliderTrackElement {
+    type RequestLayoutState = SliderLayoutState;
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let reduce_motion = cx.reduce_motion();
+        let target_ratio = slider_ratio_for_value(self.value, self.min_value, self.max_value);
+        let disabled = self.disabled;
+
+        window.with_element_state(
+            global_id.expect("SliderTrackElement has ElementId"),
+            |state, window| {
+                let now = Instant::now();
+                let mut state = state.unwrap_or_else(|| SliderElementState {
+                    flags: Rc::new(Cell::new(SliderInteractionFlags::default())),
+                    ratio_spring: SpringState {
+                        position: target_ratio,
+                        velocity: 0.0,
+                    },
+                    hover_spring: SpringState::default(),
+                    press_spring: SpringState::default(),
+                    initialized: true,
+                    was_animating: false,
+                    updated_at: now,
+                });
+                if !state.initialized {
+                    state.ratio_spring.position = target_ratio;
+                    state.initialized = true;
+                }
+
+                let dt = if state.was_animating {
+                    now.saturating_duration_since(state.updated_at)
+                        .as_secs_f32()
+                        .min(0.05)
+                } else {
+                    1.0 / 120.0
+                };
+                state.updated_at = now;
+
+                let flags = state.flags.get();
+                let step_ch = |sp: &mut SpringState,
+                               target: f32,
+                               cfg: gpui::SpringConfig,
+                               snap: bool|
+                 -> bool {
+                    if snap {
+                        *sp = SpringState {
+                            position: target,
+                            velocity: 0.0,
+                        };
+                        return true;
+                    }
+                    if dt > 0.0 {
+                        *sp = cfg.step(*sp, target, dt);
+                    }
+                    if cfg.is_settled(*sp, target, SPRING_SETTLE_EPSILON) {
+                        *sp = SpringState {
+                            position: target,
+                            velocity: 0.0,
+                        };
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                let snap_ratio = reduce_motion || flags.drag_moved;
+                let ratio_settled = step_ch(
+                    &mut state.ratio_spring,
+                    target_ratio,
+                    spatial_fast_spring(),
+                    snap_ratio,
+                );
+                let hover_target = if !disabled && (flags.hovered || flags.pressed) {
+                    1.0
+                } else {
+                    0.0
+                };
+                let press_target = if !disabled && flags.pressed { 1.0 } else { 0.0 };
+                let hover_settled = step_ch(
+                    &mut state.hover_spring,
+                    hover_target,
+                    effects_fast_spring(),
+                    reduce_motion,
+                );
+                let press_settled = step_ch(
+                    &mut state.press_spring,
+                    press_target,
+                    effects_fast_spring(),
+                    reduce_motion,
+                );
+
+                let still_animating = !ratio_settled || !hover_settled || !press_settled;
+                state.was_animating = still_animating;
+                if still_animating {
+                    window.request_animation_frame();
+                }
+
+                let style = Style {
+                    size: Size {
+                        width: px(SLIDER_TRACK_BOX_WIDTH_PX).into(),
+                        height: px(SLIDER_TRACK_BOX_HEIGHT_PX).into(),
+                    },
+                    flex_shrink: 0.0,
+                    ..Default::default()
+                };
+                let layout_id = window.request_layout(style, [], cx);
+                (
+                    (
+                        layout_id,
+                        SliderLayoutState {
+                            flags: state.flags.clone(),
+                            ratio: state.ratio_spring.position.clamp(0.0, 1.0),
+                            hover: state.hover_spring.position.clamp(0.0, 1.0),
+                            press: state.press_spring.position.clamp(0.0, 1.0),
+                        },
+                    ),
+                    state,
+                )
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _layout_state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout_state: &mut Self::RequestLayoutState,
+        hitbox: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let p = self.palette;
+        let origin_x = f32::from(bounds.origin.x);
+        let origin_y = f32::from(bounds.origin.y);
+        let box_w = f32::from(bounds.size.width);
+        let box_h = f32::from(bounds.size.height);
+        let rail_x = origin_x + SLIDER_HORIZONTAL_INSET_PX;
+        let usable_w = (box_w - 2.0 * SLIDER_HORIZONTAL_INSET_PX).max(1.0);
+        let rail_y = origin_y + (box_h - SLIDER_RAIL_HEIGHT_PX) * 0.5;
+        let center_y = origin_y + box_h * 0.5;
+        let thumb_cx = rail_x + usable_w * layout_state.ratio;
+
+        let hover_t = layout_state.hover;
+        let press_t = layout_state.press;
+        let alpha_mul = if self.disabled { 0.45 } else { 1.0 };
+
+        let rail_bg = lerp_hsla(p.control_bg, p.control_hover_bg, hover_t);
+        let rail_border = lerp_hsla(p.control_border, p.card_hover_border, hover_t);
+        let fill_bg = apply_press_tint(lerp_hsla(p.accent_bg, p.accent_hover_bg, hover_t), press_t);
+
+        let rail_bounds = bounds_from_xywh(rail_x, rail_y, usable_w, SLIDER_RAIL_HEIGHT_PX);
+        window.paint_quad(
+            fill(rail_bounds, rail_bg.opacity(rail_bg.a * alpha_mul))
+                .corner_radii(Corners::all(px(SLIDER_RAIL_HEIGHT_PX * 0.5)))
+                .border_widths(gpui::Edges::all(px(1.0)))
+                .border_color(rail_border.opacity(rail_border.a * alpha_mul)),
+        );
+
+        let active_w = (thumb_cx - rail_x).clamp(0.0, usable_w);
+        if active_w > 0.5 {
+            let active_bounds = bounds_from_xywh(rail_x, rail_y, active_w, SLIDER_RAIL_HEIGHT_PX);
+            window.paint_quad(
+                fill(active_bounds, fill_bg.opacity(fill_bg.a * alpha_mul))
+                    .corner_radii(Corners::all(px(SLIDER_RAIL_HEIGHT_PX * 0.5))),
+            );
+        }
+
+        let halo_t = hover_t.max(press_t);
+        if halo_t > 0.01 && !self.disabled {
+            let halo_r = SLIDER_THUMB_ACTIVE_RADIUS_PX + 3.5 * halo_t;
+            let halo_bounds = bounds_from_xywh(
+                thumb_cx - halo_r,
+                center_y - halo_r,
+                halo_r * 2.0,
+                halo_r * 2.0,
+            );
+            window.paint_quad(
+                fill(halo_bounds, p.accent_bg.opacity(0.22 * halo_t))
+                    .corner_radii(Corners::all(px(halo_r))),
+            );
+        }
+
+        let thumb_r = SLIDER_THUMB_REST_RADIUS_PX
+            + (SLIDER_THUMB_ACTIVE_RADIUS_PX - SLIDER_THUMB_REST_RADIUS_PX)
+                * press_t.max(hover_t * 0.45);
+        let thumb_border = lerp_hsla(p.accent_border, p.accent_hover_bg, press_t.max(hover_t));
+        let thumb_bounds = bounds_from_xywh(
+            thumb_cx - thumb_r,
+            center_y - thumb_r,
+            thumb_r * 2.0,
+            thumb_r * 2.0,
+        );
+        window.paint_quad(
+            fill(
+                thumb_bounds,
+                p.text_strong.opacity(p.text_strong.a * alpha_mul),
+            )
+            .corner_radii(Corners::all(px(thumb_r)))
+            .border_widths(gpui::Edges::all(px(1.5)))
+            .border_color(thumb_border.opacity(thumb_border.a * alpha_mul)),
+        );
+
+        if self.disabled {
+            return;
+        }
+
+        let current_view = window.current_view();
+        let min_val = self.min_value;
+        let max_val = self.max_value;
+        let cur_val = self.value;
+
+        let hb_down = hitbox.clone();
+        let flags_down = layout_state.flags.clone();
+        let cb_down = self.on_change.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble
+                && event.button == MouseButton::Left
+                && hb_down.is_hovered(window)
+            {
+                cx.stop_propagation();
+                let mx = f32::from(event.position.x);
+                let val = slider_value_for_local_x(mx - rail_x, usable_w, min_val, max_val);
+                let mut cur = flags_down.get();
+                cur.hovered = true;
+                cur.pressed = true;
+                cur.drag_moved = false;
+                cur.down_x = mx;
+                flags_down.set(cur);
+                if let Some(ref cb) = cb_down {
+                    cb(
+                        &SliderChangeEvent {
+                            value: val,
+                            is_dragging: true,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                cx.notify(current_view);
+            }
+        });
+
+        let hb_move = hitbox.clone();
+        let flags_move = layout_state.flags.clone();
+        let cb_move = self.on_change.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture {
+                let hovered = hb_move.is_hovered(window);
+                let mut cur = flags_move.get();
+                let mut changed = false;
+                if cur.hovered != hovered {
+                    cur.hovered = hovered;
+                    changed = true;
+                }
+                if cur.pressed {
+                    let mx = f32::from(event.position.x);
+                    if (mx - cur.down_x).abs() >= 1.5 {
+                        cur.drag_moved = true;
+                    }
+                    flags_move.set(cur);
+                    let val = slider_value_for_local_x(mx - rail_x, usable_w, min_val, max_val);
+                    if val != cur_val
+                        && let Some(ref cb) = cb_move
+                    {
+                        cb(
+                            &SliderChangeEvent {
+                                value: val,
+                                is_dragging: true,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    cx.notify(current_view);
+                } else {
+                    flags_move.set(cur);
+                    if changed {
+                        cx.notify(current_view);
+                    }
+                }
+            }
+        });
+
+        let hb_up = hitbox.clone();
+        let flags_up = layout_state.flags.clone();
+        let cb_up = self.on_change.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                let mut cur = flags_up.get();
+                if cur.pressed {
+                    cur.pressed = false;
+                    cur.drag_moved = false;
+                    cur.hovered = hb_up.is_hovered(window);
+                    flags_up.set(cur);
+                    let mx = f32::from(event.position.x);
+                    let val = slider_value_for_local_x(mx - rail_x, usable_w, min_val, max_val);
+                    if let Some(ref cb) = cb_up {
+                        cb(
+                            &SliderChangeEvent {
+                                value: val,
+                                is_dragging: false,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    cx.notify(current_view);
+                }
+            }
+        });
+    }
+}
+
+pub fn format_slider_readout(
+    value: u16,
+    min_value: u16,
+    unit: Option<&str>,
+    min_label: Option<&str>,
+) -> String {
+    if let Some(label) = min_label
+        && !label.is_empty()
+        && value <= min_value
+    {
+        return label.to_string();
+    }
+    match unit {
+        Some(u) if !u.is_empty() => format!("{value} {u}"),
+        _ => value.to_string(),
+    }
+}
+
+#[derive(IntoElement)]
+pub struct Slider {
+    id: ElementId,
+    value: u16,
+    min_value: u16,
+    max_value: u16,
+    unit: Option<SharedString>,
+    min_label: Option<SharedString>,
+    disabled: bool,
+    palette: UiPalette,
+    on_change: Option<SliderChangeHandler>,
+}
+
+impl Slider {
+    pub fn new(id: impl Into<ElementId>, value: u16, min_value: u16, max_value: u16) -> Self {
+        Self {
+            id: id.into(),
+            value,
+            min_value,
+            max_value,
+            unit: None,
+            min_label: None,
+            disabled: false,
+            palette: UiPalette::default(),
+            on_change: None,
+        }
+    }
+
+    pub fn unit(mut self, unit: impl Into<SharedString>) -> Self {
+        self.unit = Some(unit.into());
+        self
+    }
+
+    pub fn min_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.min_label = Some(label.into());
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn palette(mut self, palette: UiPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    pub fn on_change(mut self, handler: SliderChangeHandler) -> Self {
+        self.on_change = Some(handler);
+        self
+    }
+}
+
+impl RenderOnce for Slider {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let p = self.palette;
+        let readout = format_slider_readout(
+            self.value,
+            self.min_value,
+            self.unit.as_deref(),
+            self.min_label.as_deref(),
+        );
+
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .child(SliderTrackElement {
+                id: self.id,
+                value: self.value,
+                min_value: self.min_value,
+                max_value: self.max_value,
+                disabled: self.disabled,
+                palette: p,
+                on_change: self.on_change,
+            })
+            .child(
+                div()
+                    .min_w(px(72.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
+                    .text_color(p.text_strong)
+                    .child(UiLabel::new(readout)),
+            )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HorizontalWheelGesture {
+    Lines(f32),
+    Pixels(f32),
+}
+
+pub fn resolve_horizontal_wheel_gesture(delta: ScrollDelta) -> Option<HorizontalWheelGesture> {
+    match delta {
+        ScrollDelta::Lines(lines) => {
+            let dominant = if lines.x.abs() >= lines.y.abs() {
+                lines.x
+            } else {
+                lines.y
+            };
+            (dominant.abs() > f32::EPSILON).then_some(HorizontalWheelGesture::Lines(dominant))
+        }
+        ScrollDelta::Pixels(px_delta) => {
+            let dx = f32::from(px_delta.x);
+            let dy = f32::from(px_delta.y);
+            let dominant = if dx.abs() >= dy.abs() { dx } else { dy };
+            (dominant.abs() > f32::EPSILON).then_some(HorizontalWheelGesture::Pixels(dominant))
+        }
+    }
+}
+
+fn resolve_tab_strip_overlay_scroll_bounds(
+    scrollable: bool,
+    live_max_px: f32,
+    target_max_px: f32,
+    handle_max_px: f32,
+) -> Option<(f32, f32)> {
+    if !scrollable {
+        return None;
+    }
+    let apply_max = live_max_px.max(handle_max_px.max(0.0)).max(0.0);
+    let target_max = target_max_px.max(apply_max);
+    (target_max > 0.5).then_some((apply_max, target_max))
+}
+
+struct TabStripOverlayElementState {
+    was_animating: bool,
+    updated_at: Instant,
+}
+
+pub struct TabStripScrollOverlay {
+    id: ElementId,
+    scroll_handle: ScrollHandle,
+    smooth_scroll: SmoothScrollHandle,
+    scrollable: bool,
+    target_max_scroll_px: f32,
+    live_max_scroll_px: f32,
+    fade_color: Hsla,
+}
+
+impl TabStripScrollOverlay {
+    pub fn new(
+        id: impl Into<ElementId>,
+        scroll_handle: ScrollHandle,
+        smooth_scroll: SmoothScrollHandle,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            scroll_handle,
+            smooth_scroll,
+            scrollable: true,
+            target_max_scroll_px: 0.0,
+            live_max_scroll_px: 0.0,
+            fade_color: Hsla::transparent_black(),
+        }
+    }
+
+    pub fn scrollable(mut self, scrollable: bool) -> Self {
+        self.scrollable = scrollable;
+        self
+    }
+
+    pub fn max_scroll(mut self, live_max_px: f32, settled_max_px: f32) -> Self {
+        self.live_max_scroll_px = live_max_px.max(0.0);
+        self.target_max_scroll_px = settled_max_px.max(self.live_max_scroll_px);
+        self
+    }
+
+    pub fn fade_color(mut self, color: Hsla) -> Self {
+        self.fade_color = color;
+        self
+    }
+}
+
+impl Element for TabStripScrollOverlay {
+    type RequestLayoutState = ();
+    type PrepaintState = (Option<Hitbox>, f32, f32);
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let reduce_motion = cx.reduce_motion();
+        let scroll_handle = self.scroll_handle.clone();
+        let smooth_scroll = self.smooth_scroll.clone();
+        let scroll_bounds = resolve_tab_strip_overlay_scroll_bounds(
+            self.scrollable,
+            self.live_max_scroll_px,
+            self.target_max_scroll_px,
+            f32::from(scroll_handle.max_offset().x),
+        );
+
+        window.with_element_state(
+            global_id.expect("TabStripScrollOverlay has ElementId"),
+            |state, window| {
+                let now = Instant::now();
+                let mut state = state.unwrap_or(TabStripOverlayElementState {
+                    was_animating: false,
+                    updated_at: now,
+                });
+                let dt = if state.was_animating {
+                    now.saturating_duration_since(state.updated_at)
+                        .as_secs_f32()
+                        .min(0.05)
+                } else {
+                    1.0 / 120.0
+                };
+                state.updated_at = now;
+
+                let mut smooth_active = false;
+                if let Some((apply_max, target_max)) = scroll_bounds {
+                    let mut smooth = smooth_scroll.borrow_mut();
+                    if smooth.active {
+                        let (next_left, still_active) = smooth.step(dt, target_max, reduce_motion);
+                        scroll_handle
+                            .set_offset(point(px(-next_left.clamp(0.0, apply_max)), px(0.0)));
+                        smooth_active = still_active;
+                    }
+                } else {
+                    let mut smooth = smooth_scroll.borrow_mut();
+                    if smooth.active {
+                        smooth.sync_direct(0.0);
+                    }
+                }
+                state.was_animating = smooth_active;
+                if smooth_active {
+                    window.request_animation_frame();
+                }
+
+                let style = Style {
+                    position: gpui::Position::Absolute,
+                    inset: gpui::Edges::all(px(0.0).into()),
+                    ..Default::default()
+                };
+                let layout_id = window.request_layout(style, [], cx);
+                ((layout_id, ()), state)
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _layout_state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        let Some((apply_max, target_max)) = resolve_tab_strip_overlay_scroll_bounds(
+            self.scrollable,
+            self.live_max_scroll_px,
+            self.target_max_scroll_px,
+            f32::from(self.scroll_handle.max_offset().x),
+        ) else {
+            if f32::from(self.scroll_handle.offset().x).abs() > 0.05 {
+                self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+            }
+            return (None, 0.0, 0.0);
+        };
+        let raw_offset_x = f32::from(self.scroll_handle.offset().x);
+        let clamped_left = (-raw_offset_x).clamp(0.0, apply_max);
+        if (clamped_left + raw_offset_x).abs() > 0.25 {
+            self.scroll_handle
+                .set_offset(point(px(-clamped_left), px(0.0)));
+            if !self.smooth_scroll.borrow().active {
+                self.smooth_scroll.borrow_mut().sync_direct(clamped_left);
+            }
+        }
+        let hitbox = Some(window.insert_hitbox(bounds, HitboxBehavior::Normal));
+        (hitbox, clamped_left, target_max)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _layout_state: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (Some(hitbox), cur_left, max_scroll_px) = prepaint.clone() else {
+            return;
+        };
+
+        let origin_x = f32::from(bounds.origin.x);
+        let origin_y = f32::from(bounds.origin.y);
+        let view_w = f32::from(bounds.size.width);
+        let view_h = f32::from(bounds.size.height);
+        let fade_w = TAB_STRIP_EDGE_FADE_WIDTH_PX.min(view_w * 0.25);
+
+        if self.fade_color.a > 0.01 && fade_w >= 2.0 {
+            let left_alpha = (cur_left / 18.0).clamp(0.0, 1.0);
+            if left_alpha > 0.01 {
+                let solid = self.fade_color.opacity(self.fade_color.a * left_alpha);
+                let clear = self.fade_color.opacity(0.0);
+                window.paint_quad(fill(
+                    bounds_from_xywh(origin_x, origin_y, fade_w, view_h),
+                    linear_gradient(
+                        90.0,
+                        linear_color_stop(solid, 0.0),
+                        linear_color_stop(clear, 1.0),
+                    ),
+                ));
+            }
+
+            let right_rem = (max_scroll_px - cur_left).max(0.0);
+            let right_alpha = (right_rem / 18.0).clamp(0.0, 1.0);
+            if right_alpha > 0.01 {
+                let solid = self.fade_color.opacity(self.fade_color.a * right_alpha);
+                let clear = self.fade_color.opacity(0.0);
+                window.paint_quad(fill(
+                    bounds_from_xywh(origin_x + view_w - fade_w, origin_y, fade_w, view_h),
+                    linear_gradient(
+                        270.0,
+                        linear_color_stop(solid, 0.0),
+                        linear_color_stop(clear, 1.0),
+                    ),
+                ));
+            }
+        }
+
+        let current_view = window.current_view();
+        let reduce_motion = cx.reduce_motion();
+        let handle_scroll = self.scroll_handle.clone();
+        let smooth_scroll = self.smooth_scroll.clone();
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                let Some(gesture) = resolve_horizontal_wheel_gesture(event.delta) else {
+                    return;
+                };
+                cx.stop_propagation();
+                let actual_left = (-f32::from(handle_scroll.offset().x)).clamp(0.0, max_scroll_px);
+                match gesture {
+                    HorizontalWheelGesture::Lines(lines) => {
+                        let target = smooth_scroll.borrow_mut().apply_wheel_lines(
+                            lines,
+                            actual_left,
+                            max_scroll_px,
+                            reduce_motion,
+                        );
+                        if reduce_motion {
+                            handle_scroll.set_offset(point(px(-target), px(0.0)));
+                        }
+                    }
+                    HorizontalWheelGesture::Pixels(pixels) => {
+                        let next = smooth_scroll.borrow_mut().apply_precise_pixels(
+                            pixels,
+                            actual_left,
+                            max_scroll_px,
+                        );
+                        handle_scroll.set_offset(point(px(-next), px(0.0)));
+                    }
+                }
+                cx.notify(current_view);
+            }
+        });
+    }
+}
+
 fn bounds_from_xywh(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
     bounds(point(px(x), px(y)), size(px(w), px(h)))
 }
@@ -4663,5 +5479,70 @@ mod tests {
         assert_eq!(active.up_arrow_color, active.thumb_color);
         assert!((active.up_arrow_size_px - 8.0).abs() < 1e-4);
         assert!((active.down_arrow_size_px - 8.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn slider_math_maps_clamps_and_rounds_cleanly() {
+        assert!((slider_ratio_for_value(40, 40, 240) - 0.0).abs() < 1e-5);
+        assert!((slider_ratio_for_value(80, 40, 240) - 0.2).abs() < 1e-5);
+        assert!((slider_ratio_for_value(140, 40, 240) - 0.5).abs() < 1e-5);
+        assert!((slider_ratio_for_value(240, 40, 240) - 1.0).abs() < 1e-5);
+        assert!((slider_ratio_for_value(100, 100, 100) - 0.0).abs() < 1e-5);
+
+        assert_eq!(slider_value_for_local_x(-25.0, 200.0, 40, 240), 40);
+        assert_eq!(slider_value_for_local_x(0.0, 200.0, 40, 240), 40);
+        assert_eq!(slider_value_for_local_x(40.0, 200.0, 40, 240), 80);
+        assert_eq!(slider_value_for_local_x(100.0, 200.0, 40, 240), 140);
+        assert_eq!(slider_value_for_local_x(200.0, 200.0, 40, 240), 240);
+        assert_eq!(slider_value_for_local_x(260.0, 200.0, 40, 240), 240);
+
+        assert_eq!(
+            format_slider_readout(66, 66, Some("пикс."), Some("Авто")),
+            "Авто"
+        );
+        assert_eq!(
+            format_slider_readout(67, 66, Some("пикс."), Some("Авто")),
+            "67 пикс."
+        );
+        assert_eq!(format_slider_readout(240, 66, Some("px"), None), "240 px");
+    }
+
+    #[test]
+    fn horizontal_wheel_gesture_maps_both_vertical_wheel_and_trackpad_horizontal_swipe() {
+        // Standard vertical mouse wheel down (`lines.y = -3.0`) scrolls tab strip right (`-3.0`).
+        assert_eq!(
+            resolve_horizontal_wheel_gesture(ScrollDelta::Lines(point(0.0, -3.0))),
+            Some(HorizontalWheelGesture::Lines(-3.0))
+        );
+        // Horizontal tilt wheel (`lines.x = -2.0`) scrolls right (`-2.0`).
+        assert_eq!(
+            resolve_horizontal_wheel_gesture(ScrollDelta::Lines(point(-2.0, 0.0))),
+            Some(HorizontalWheelGesture::Lines(-2.0))
+        );
+        // Precision trackpad horizontal swipe (`px.x = -24.0`, slight vertical drift `px.y = -3.0`)
+        // prefers the dominant axis (`-24.0`).
+        assert_eq!(
+            resolve_horizontal_wheel_gesture(ScrollDelta::Pixels(point(px(-24.0), px(-3.0)))),
+            Some(HorizontalWheelGesture::Pixels(-24.0))
+        );
+        assert_eq!(
+            resolve_horizontal_wheel_gesture(ScrollDelta::Lines(point(0.0, 0.0))),
+            None
+        );
+    }
+
+    #[test]
+    fn tab_strip_overlay_ignores_subpixel_scroll_handle_noise_when_not_scrollable() {
+        // Non-overflowing strip (`scrollable = false`) must never activate hitbox or paint a dark
+        // right-edge fade gradient even if GPUI's scroll handle reports transient overflow.
+        assert_eq!(
+            resolve_tab_strip_overlay_scroll_bounds(false, 0.0, 0.0, 9.6),
+            None
+        );
+        // Overflowing strip activates cleanly and respects live/target bounds.
+        assert_eq!(
+            resolve_tab_strip_overlay_scroll_bounds(true, 180.0, 240.0, 176.0),
+            Some((180.0, 240.0))
+        );
     }
 }

@@ -4,7 +4,10 @@ use gpui::{
 };
 use std::collections::HashSet;
 use std::rc::Rc;
-use vetra_core::Language;
+use vetra_core::{
+    Language, TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX,
+    TAB_MIN_WIDTH_UPPER_PX, TabMinWidth,
+};
 
 use crate::credits_data::{
     FeaturedComponentSpec, STANDARD_LICENSE_TEXTS, THIRD_PARTY_CRATES, build_featured_components,
@@ -16,8 +19,8 @@ use crate::motion::{
 use crate::widgets::{
     ABOUT_APP_ICON_SIZE_PX, AppIcon, ClickHandler, DisclosureCard, Divider,
     FLUENT_SCROLLBAR_THICKNESS_PX, IconGlyph, KeyValueRow, LicenseNoticeBox, SectionHeader, Select,
-    SelectOption, SettingRow, SettingToggleRow, SmoothScrollHandle, TextLink, UiPalette,
-    VectorIcon, VerticalScrollbar,
+    SelectOption, SettingRow, SettingToggleRow, Slider, SliderChangeHandler, SmoothScrollHandle,
+    TextLink, UiPalette, VectorIcon, VerticalScrollbar,
 };
 
 pub type SelectDismissHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
@@ -91,6 +94,9 @@ pub struct SettingsPageData {
     pub animations: bool,
     pub restore_previous_tabs: bool,
     pub auto_hide_tabs: bool,
+    pub tab_min_width_lower_px: u16,
+    pub tab_min_width: TabMinWidth,
+    pub tab_max_width_px: u16,
     pub settings_path: String,
 }
 
@@ -101,6 +107,8 @@ pub struct SettingsPageActions {
     pub on_toggle_animations: ClickHandler,
     pub on_toggle_restore_tabs: ClickHandler,
     pub on_toggle_auto_hide: ClickHandler,
+    pub on_change_tab_min_width: SliderChangeHandler,
+    pub on_change_tab_max_width: SliderChangeHandler,
     pub on_open_settings_file: ClickHandler,
 }
 
@@ -118,6 +126,9 @@ pub fn render_settings_page(
         animations,
         restore_previous_tabs,
         auto_hide_tabs,
+        tab_min_width_lower_px,
+        tab_min_width,
+        tab_max_width_px,
         settings_path,
     } = data;
     let SettingsPageActions {
@@ -127,6 +138,8 @@ pub fn render_settings_page(
         on_toggle_animations,
         on_toggle_restore_tabs,
         on_toggle_auto_hide,
+        on_change_tab_min_width,
+        on_change_tab_max_width,
         on_open_settings_file,
     } = actions;
     let s = language.strings();
@@ -146,6 +159,16 @@ pub fn render_settings_page(
                 .on_click(move |_, window, cx| cb(&candidate, window, cx)),
         );
     }
+
+    let min_lower = tab_min_width_lower_px.clamp(TAB_MIN_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX);
+    let min_upper = TAB_MIN_WIDTH_UPPER_PX.max(min_lower);
+    let max_lower = min_lower.max(TAB_MAX_WIDTH_LOWER_PX);
+    let shown_min_width_px = tab_min_width
+        .resolve_px(min_lower)
+        .clamp(min_lower, min_upper);
+    let shown_max_width_px = tab_max_width_px
+        .max(shown_min_width_px)
+        .clamp(max_lower, TAB_MAX_WIDTH_UPPER_PX);
 
     let body = div()
         .w_full()
@@ -200,6 +223,41 @@ pub fn render_settings_page(
             .description(s.settings_auto_hide_tabs_description)
             .palette(palette)
             .on_click(on_toggle_auto_hide),
+        )
+        .child(
+            SettingRow::new(
+                "setting-tab-min-width",
+                s.settings_tab_min_width_title,
+                Slider::new(
+                    "setting-tab-min-width-slider",
+                    shown_min_width_px,
+                    min_lower,
+                    min_upper,
+                )
+                .unit(s.settings_px_unit)
+                .min_label(s.settings_tab_min_width_auto)
+                .palette(palette)
+                .on_change(on_change_tab_min_width),
+            )
+            .description(s.settings_tab_min_width_description)
+            .palette(palette),
+        )
+        .child(
+            SettingRow::new(
+                "setting-tab-max-width",
+                s.settings_tab_max_width_title,
+                Slider::new(
+                    "setting-tab-max-width-slider",
+                    shown_max_width_px,
+                    max_lower,
+                    TAB_MAX_WIDTH_UPPER_PX,
+                )
+                .unit(s.settings_px_unit)
+                .palette(palette)
+                .on_change(on_change_tab_max_width),
+            )
+            .description(s.settings_tab_max_width_description)
+            .palette(palette),
         )
         .child(
             div()
