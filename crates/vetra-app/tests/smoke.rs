@@ -4109,3 +4109,258 @@ vetra.log("smoke-switched-to-unloaded-tab0");
         "unexpected RefCell/panic/FATAL during tab context menu smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn custom_shortcut_settings_intercept_in_cef_and_hot_reload_live() {
+    let _live_guard = lock_live_smoke();
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CLOSE, WM_KEYDOWN,
+        WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NULL,
+    };
+
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let work_dir = unique_work_dir("custom-shortcuts");
+    let profile_dir = work_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+
+    let settings_path = profile_dir.join("settings.cfg");
+    std::fs::write(
+        &settings_path,
+        "auto_load_unloaded_tabs = false\nshortcut.new_tab = F9\n",
+    )
+    .expect("write initial settings.cfg");
+
+    let stdout_path = work_dir.join("stdout.log");
+    let stderr_path = work_dir.join("stderr.log");
+    let stdout_file = File::create(&stdout_path).expect("create stdout.log");
+    let stderr_file = File::create(&stderr_path).expect("create stderr.log");
+
+    let mut child = Command::new(bin)
+        .current_dir(&work_dir)
+        .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .env("VETRA_LOG", "debug")
+        .env("VETRA_PROFILE_DIR", &profile_dir)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn vetra binary");
+    let pid = child.id();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
+    let mut cef_hwnd = std::ptr::null_mut();
+    let mut exited_early = false;
+    while Instant::now() < ready_deadline {
+        if child.try_wait().expect("poll child").is_some() {
+            exited_early = true;
+            break;
+        }
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("GPUI window opened") && log.contains("TabId(1) loading=false") {
+            let gpui_hwnd = find_live_gpui_window_hwnd(pid);
+            let candidate = find_cef_widget_child_hwnd(gpui_hwnd);
+            if !candidate.is_null() {
+                let mut cls = [0u16; 64];
+                let len = unsafe { GetClassNameW(candidate, cls.as_mut_ptr(), cls.len() as i32) };
+                let class_name = String::from_utf16_lossy(&cls[..len.max(0) as usize]);
+                if class_name == "Chrome_RenderWidgetHostHWND" {
+                    cef_hwnd = candidate;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    if exited_early || cef_hwnd.is_null() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(
+        !exited_early && !cef_hwnd.is_null(),
+        "expected visible Chrome_RenderWidgetHostHWND for TabId(1)\nSTDOUT:\n{}\nSTDERR:\n{}",
+        std::fs::read_to_string(&stdout_path).unwrap_or_default(),
+        std::fs::read_to_string(&stderr_path).unwrap_or_default(),
+    );
+
+    const MK_LBUTTON_WPARAM: usize = 0x0001;
+    const FOCUS_CLICK_LPARAM: isize = (4 << 16) | 4;
+    const VK_F8: usize = 0x77;
+    const VK_F9: usize = 0x78;
+
+    let focus_and_press = |vk: usize, scan_lparam: usize| unsafe {
+        let click_hwnd = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
+        assert!(
+            !click_hwnd.is_null(),
+            "expected live CEF child HWND before focus click"
+        );
+        let _ = PostMessageW(
+            click_hwnd,
+            WM_LBUTTONDOWN,
+            MK_LBUTTON_WPARAM,
+            FOCUS_CLICK_LPARAM,
+        );
+        let _ = PostMessageW(click_hwnd, WM_LBUTTONUP, 0, FOCUS_CLICK_LPARAM);
+        let mut _sync_res = 0usize;
+        let _ = SendMessageTimeoutW(
+            click_hwnd,
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG,
+            2000,
+            &mut _sync_res,
+        );
+        std::thread::sleep(Duration::from_millis(120));
+        let key_hwnd = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
+        assert!(
+            !key_hwnd.is_null(),
+            "expected live CEF child HWND before keydown"
+        );
+        assert!(
+            PostMessageW(key_hwnd, WM_KEYDOWN, vk, scan_lparam as isize) != 0,
+            "PostMessageW(WM_KEYDOWN) failed"
+        );
+        assert!(
+            PostMessageW(
+                key_hwnd,
+                WM_KEYUP,
+                vk,
+                (0xC000_0000usize | scan_lparam) as u32 as isize
+            ) != 0,
+            "PostMessageW(WM_KEYUP) failed"
+        );
+    };
+
+    // 1. Press custom `shortcut.new_tab = F9` inside focused CEF child HWND -> opens TabId(3)
+    //    (TabId(1) and TabId(2) are the two initial startup tabs).
+    std::thread::sleep(Duration::from_millis(120));
+    focus_and_press(VK_F9, 0x0043_0001);
+
+    let tab3_deadline = Instant::now() + Duration::from_secs(8);
+    let mut tab3_ready = false;
+    while Instant::now() < tab3_deadline {
+        if child.try_wait().expect("poll child").is_some() {
+            break;
+        }
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("TabId(3) loading=false") {
+            let cur_cef = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
+            if !cur_cef.is_null() {
+                tab3_ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    if !tab3_ready {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(
+        tab3_ready,
+        "expected custom shortcut.new_tab = F9 intercepted in CEF to open and load TabId(3)!\nSTDOUT:\n{}\nSTDERR:\n{}",
+        std::fs::read_to_string(&stdout_path).unwrap_or_default(),
+        std::fs::read_to_string(&stderr_path).unwrap_or_default(),
+    );
+
+    // 2. Hot-reload `settings.cfg` adding `shortcut.unload_tab = F8`, wait for reload,
+    //    then press F8 inside TabId(3)'s CEF child HWND -> unloads TabId(3) into placeholder.
+    std::fs::write(
+        &settings_path,
+        "auto_load_unloaded_tabs = false\nshortcut.new_tab = F9\nshortcut.unload_tab = F8\n",
+    )
+    .expect("update settings.cfg with F8 unload shortcut");
+
+    let reload_deadline = Instant::now() + Duration::from_secs(5);
+    let mut reloaded_cfg = false;
+    while Instant::now() < reload_deadline {
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("Hot-reloaded settings.cfg") {
+            reloaded_cfg = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    if !reloaded_cfg {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(
+        reloaded_cfg,
+        "expected settings.cfg hot-reload after updating shortcuts"
+    );
+
+    // Wait past TAB_SWITCH_HIDE_GRACE (120ms) so outgoing TabId(1) is hidden and TabId(3) is sole visible CEF HWND.
+    std::thread::sleep(Duration::from_millis(200));
+    focus_and_press(VK_F8, 0x0042_0001);
+
+    let unload_deadline = Instant::now() + Duration::from_secs(6);
+    let mut unloaded_via_f8 = false;
+    while Instant::now() < unload_deadline {
+        if child.try_wait().expect("poll child").is_some() {
+            break;
+        }
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("Manually unloaded tab")
+            && find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid)).is_null()
+        {
+            unloaded_via_f8 = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    let gpui_hwnd = find_live_gpui_window_hwnd(pid);
+    unsafe {
+        let _ = PostMessageW(gpui_hwnd, WM_CLOSE, 0, 0);
+    }
+    let exit_deadline = Instant::now() + Duration::from_secs(8);
+    let mut exited_cleanly = false;
+    while Instant::now() < exit_deadline {
+        if let Some(status) = child.try_wait().expect("poll exit") {
+            exited_cleanly = status.success();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    if !exited_cleanly {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    assert!(
+        unloaded_via_f8,
+        "expected hot-reloaded shortcut.unload_tab = F8 to unload active TabId(3) and hide CEF HWND!\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        exited_cleanly,
+        "vetra hung or failed on clean WM_CLOSE exit\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("RefCell")
+            && !stderr.contains("RefCell")
+            && !stderr.contains("panicked")
+            && !stderr.contains("FATAL"),
+        "unexpected RefCell/panic/FATAL during custom shortcut smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+}
