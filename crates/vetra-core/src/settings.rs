@@ -137,6 +137,7 @@ pub struct AppSettings {
     pub animations: bool,
     pub auto_hide_tabs: bool,
     pub restore_previous_tabs: bool,
+    pub auto_load_unloaded_tabs: bool,
     pub tab_min_width: TabMinWidth,
     pub tab_max_width_px: u16,
 }
@@ -148,6 +149,7 @@ impl Default for AppSettings {
             animations: true,
             auto_hide_tabs: false,
             restore_previous_tabs: true,
+            auto_load_unloaded_tabs: true,
             tab_min_width: TabMinWidth::default(),
             tab_max_width_px: DEFAULT_TAB_MAX_WIDTH_PX,
         }
@@ -195,6 +197,10 @@ impl AppSettings {
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.restore_previous_tabs = parsed;
+                } else if key == "auto_load_unloaded_tabs"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.auto_load_unloaded_tabs = parsed;
                 } else if key == "tab_min_width" {
                     if value.eq_ignore_ascii_case("auto") {
                         settings.tab_min_width = TabMinWidth::Auto;
@@ -232,11 +238,12 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         format!(
-            "language = {}\nanimations = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\ntab_min_width = {}\ntab_max_width = {}\n",
+            "language = {}\nanimations = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nauto_load_unloaded_tabs = {}\ntab_min_width = {}\ntab_max_width = {}\n",
             self.language.code(),
             self.animations,
             self.auto_hide_tabs,
             self.restore_previous_tabs,
+            self.auto_load_unloaded_tabs,
             min_str,
             self.tab_max_width_px,
         )
@@ -321,8 +328,22 @@ mod tests {
         assert!(settings.animations);
         assert!(!settings.auto_hide_tabs);
         assert!(settings.restore_previous_tabs);
+        assert!(settings.auto_load_unloaded_tabs);
         assert_eq!(settings.tab_min_width, TabMinWidth::Px(80));
         assert_eq!(settings.tab_max_width_px, 240);
+    }
+
+    #[test]
+    fn round_trips_auto_load_unloaded_tabs_and_defaults_true_on_legacy_files() {
+        let legacy = "language = ru\nrestore_previous_tabs = true\n";
+        let parsed_legacy = AppSettings::parse(legacy);
+        assert!(parsed_legacy.auto_load_unloaded_tabs);
+
+        let mut custom = AppSettings::default();
+        custom.auto_load_unloaded_tabs = false;
+        let serialized = custom.serialize();
+        assert!(serialized.contains("auto_load_unloaded_tabs = false\n"));
+        assert_eq!(AppSettings::parse(&serialized), custom);
     }
 
     #[test]
@@ -332,6 +353,7 @@ mod tests {
             animations: true,
             auto_hide_tabs: true,
             restore_previous_tabs: true,
+            auto_load_unloaded_tabs: true,
             tab_min_width: TabMinWidth::Auto,
             tab_max_width_px: 280,
         };
@@ -344,6 +366,7 @@ mod tests {
             animations: false,
             auto_hide_tabs: false,
             restore_previous_tabs: false,
+            auto_load_unloaded_tabs: false,
             tab_min_width: TabMinWidth::Px(110),
             tab_max_width_px: 200,
         };

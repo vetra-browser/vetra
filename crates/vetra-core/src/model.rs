@@ -213,6 +213,15 @@ impl BrowserState {
     }
 
     pub fn open_tab(&mut self, url: impl Into<String>, activate: bool) -> TabId {
+        self.open_tab_after(None, url, activate)
+    }
+
+    pub fn open_tab_after(
+        &mut self,
+        after_id: Option<TabId>,
+        url: impl Into<String>,
+        activate: bool,
+    ) -> TabId {
         let id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
         let mut tab = Tab::new_localized(id, url, self.language);
@@ -224,11 +233,53 @@ impl BrowserState {
         } else {
             tab.lifecycle = TabLifecycle::Unloaded;
         }
-        self.tabs.push(tab);
+        if let Some(anchor) = after_id
+            && let Some(idx) = self.tabs.iter().position(|t| t.id == anchor)
+        {
+            self.tabs.insert(idx + 1, tab);
+        } else {
+            self.tabs.push(tab);
+        }
         if activate {
             self.activate_tab(id);
         }
         id
+    }
+
+    pub fn duplicate_tab(&mut self, id: TabId, activate: bool) -> Option<TabId> {
+        let idx = self.tabs.iter().position(|t| t.id == id)?;
+        let (url, title, favicon_png, group, is_internal) = {
+            let src = &self.tabs[idx];
+            (
+                src.url.clone(),
+                src.title.clone(),
+                src.favicon_png.clone(),
+                src.group,
+                src.is_internal(),
+            )
+        };
+        let new_id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+        let mut dup = Tab::new_localized(new_id, url, self.language);
+        if !is_internal && !title.is_empty() {
+            dup.title = title;
+        }
+        dup.favicon_png = favicon_png;
+        dup.group = group;
+        dup.parent = Some(id);
+        if activate {
+            dup.lifecycle = TabLifecycle::Active;
+            dup.last_active_at = Instant::now();
+        } else if is_internal {
+            dup.lifecycle = TabLifecycle::Loaded;
+        } else {
+            dup.lifecycle = TabLifecycle::Unloaded;
+        }
+        self.tabs.insert(idx + 1, dup);
+        if activate {
+            self.activate_tab(new_id);
+        }
+        Some(new_id)
     }
 
     pub fn create_group(&mut self, name: impl Into<String>) -> GroupId {
@@ -248,14 +299,26 @@ impl BrowserState {
     /// Activates a tab and returns the list of tab IDs that must be unloaded
     /// immediately to satisfy `unload_policy.max_live_tabs`.
     pub fn activate_tab(&mut self, id: TabId) -> Vec<TabId> {
+        self.activate_tab_with_policy(id, true)
+    }
+
+    /// Activates `id`. When `auto_load_unloaded` is `false`, an unloaded web tab becomes the
+    /// selected `active_tab` while remaining `TabLifecycle::Unloaded` (rendering a placeholder)
+    /// until explicitly loaded via [`Self::load_active_tab`] or [`Self::load_tab_in_place`].
+    pub fn activate_tab_with_policy(&mut self, id: TabId, auto_load_unloaded: bool) -> Vec<TabId> {
         if !self.tabs.iter().any(|t| t.id == id) {
             return Vec::new();
         }
         let now = Instant::now();
         for tab in &mut self.tabs {
             if tab.id == id {
-                tab.lifecycle = TabLifecycle::Active;
                 tab.last_active_at = now;
+                if tab.is_internal()
+                    || tab.lifecycle != TabLifecycle::Unloaded
+                    || auto_load_unloaded
+                {
+                    tab.lifecycle = TabLifecycle::Active;
+                }
             } else if tab.lifecycle == TabLifecycle::Active {
                 tab.lifecycle = TabLifecycle::Loaded;
                 tab.last_active_at = now;
@@ -265,7 +328,80 @@ impl BrowserState {
         self.enforce_live_limit()
     }
 
+    /// Explicitly transitions the currently selected `active_tab` to `TabLifecycle::Active`
+    /// (for example, when clicking "Load" on an unloaded tab placeholder).
+    pub fn load_active_tab(&mut self) -> Option<(TabId, Vec<TabId>)> {
+        let active_id = self.active_tab?;
+        let evicted = self.load_tab_in_place(active_id)?;
+        Some((active_id, evicted))
+    }
+
+    /// Transitions a web tab from `Unloaded` to `Active` (if currently selected) or `Loaded`
+    /// (if in the background), enforcing `max_live_tabs`.
+    pub fn load_tab_in_place(&mut self, id: TabId) -> Option<Vec<TabId>> {
+        let is_selected = self.active_tab == Some(id);
+        let tab = self.tabs.iter_mut().find(|t| t.id == id)?;
+        if tab.is_internal() {
+            return None;
+        }
+        tab.last_active_at = Instant::now();
+        tab.lifecycle = if is_selected {
+            TabLifecycle::Active
+        } else {
+            TabLifecycle::Loaded
+        };
+        Some(self.enforce_live_limit())
+    }
+
+    /// Manually unloads a single web tab (whether background `Loaded` or currently `Active`),
+    /// returning `true` if its lifecycle changed to `Unloaded`.
+    pub fn unload_tab(&mut self, id: TabId) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        if tab.is_internal() || tab.lifecycle == TabLifecycle::Unloaded {
+            return false;
+        }
+        tab.lifecycle = TabLifecycle::Unloaded;
+        tab.is_loading = false;
+        true
+    }
+
+    pub fn can_unload_other_tabs(&self, keep_id: TabId) -> bool {
+        let protect_pinned = self.unload_policy.protect_pinned;
+        self.tabs.iter().any(|tab| {
+            tab.id != keep_id
+                && !tab.is_internal()
+                && !(protect_pinned && tab.pinned)
+                && tab.lifecycle != TabLifecycle::Unloaded
+        })
+    }
+
+    /// Unloads all loaded/active web tabs other than `keep_id`.
+    pub fn unload_other_tabs(&mut self, keep_id: TabId) -> Vec<TabId> {
+        let protect_pinned = self.unload_policy.protect_pinned;
+        let mut unloaded = Vec::new();
+        for tab in &mut self.tabs {
+            if tab.id == keep_id || tab.is_internal() {
+                continue;
+            }
+            if protect_pinned && tab.pinned {
+                continue;
+            }
+            if tab.lifecycle != TabLifecycle::Unloaded {
+                tab.lifecycle = TabLifecycle::Unloaded;
+                tab.is_loading = false;
+                unloaded.push(tab.id);
+            }
+        }
+        unloaded
+    }
+
     pub fn close_tab(&mut self, id: TabId) -> Option<TabId> {
+        self.close_tab_with_policy(id, true)
+    }
+
+    pub fn close_tab_with_policy(&mut self, id: TabId, auto_load_unloaded: bool) -> Option<TabId> {
         let idx = self.tabs.iter().position(|t| t.id == id)?;
         self.tabs.remove(idx);
         if self.active_tab == Some(id) {
@@ -277,10 +413,47 @@ impl BrowserState {
             };
             self.active_tab = next;
             if let Some(next_id) = next {
-                self.activate_tab(next_id);
+                self.activate_tab_with_policy(next_id, auto_load_unloaded);
             }
         }
         self.active_tab
+    }
+
+    pub fn close_other_tabs(&mut self, keep_id: TabId, auto_load_unloaded: bool) -> Vec<TabId> {
+        if !self.tabs.iter().any(|t| t.id == keep_id) {
+            return Vec::new();
+        }
+        let closed: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != keep_id)
+            .map(|t| t.id)
+            .collect();
+        if closed.is_empty() {
+            return closed;
+        }
+        self.tabs.retain(|t| t.id == keep_id);
+        if self.active_tab != Some(keep_id) {
+            self.activate_tab_with_policy(keep_id, auto_load_unloaded);
+        }
+        closed
+    }
+
+    pub fn close_tabs_to_right(&mut self, id: TabId, auto_load_unloaded: bool) -> Vec<TabId> {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
+            return Vec::new();
+        };
+        if idx + 1 >= self.tabs.len() {
+            return Vec::new();
+        }
+        let closed: Vec<TabId> = self.tabs.drain((idx + 1)..).map(|t| t.id).collect();
+        if self
+            .active_tab
+            .is_some_and(|active| closed.contains(&active))
+        {
+            self.activate_tab_with_policy(id, auto_load_unloaded);
+        }
+        closed
     }
 
     pub fn active_tab(&self) -> Option<&Tab> {
@@ -809,5 +982,123 @@ mod tests {
         assert_eq!(state.tabs[2].lifecycle, TabLifecycle::Loaded);
 
         assert_eq!(state.live_tab_count(), 1);
+    }
+
+    #[test]
+    fn context_menu_open_after_duplicate_unload_and_close_operations_preserve_invariants() {
+        use std::sync::Arc;
+
+        let mut state = BrowserState::default();
+        let t1 = state.open_tab("https://one.example", true);
+        let t2 = state.open_tab("https://two.example", false);
+        state.activate_tab(t2);
+        state.activate_tab(t1);
+        state.tab_mut(t1).unwrap().title = "One Title".to_string();
+        let icon: Arc<[u8]> = Arc::from([1_u8, 2, 3, 4]);
+        state.tab_mut(t1).unwrap().favicon_png = Some(icon.clone());
+
+        // 1. New tab to the right of t1 inserts at index 1 without jumping to the end.
+        let t_mid = state.open_tab_after(Some(t1), "https://mid.example", true);
+        assert_eq!(
+            state.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![t1, t_mid, t2]
+        );
+        assert_eq!(state.active_tab, Some(t_mid));
+
+        // 2. Duplicate t1 inserts right after t1, copying URL, title, cached favicon, and parent.
+        let t1_dup = state.duplicate_tab(t1, true).expect("duplicate t1");
+        assert_eq!(
+            state.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![t1, t1_dup, t_mid, t2]
+        );
+        assert_eq!(state.active_tab, Some(t1_dup));
+        let dup_ref = state.tab_mut(t1_dup).unwrap();
+        assert_eq!(dup_ref.url, "https://one.example");
+        assert_eq!(dup_ref.title, "One Title");
+        assert_eq!(dup_ref.parent, Some(t1));
+        assert_eq!(dup_ref.favicon_png.as_deref(), Some(&[1, 2, 3, 4][..]));
+
+        // 3. Unloading a single inactive tab works; unloading the active tab keeps it selected
+        //    in `Unloaded` state for the placeholder screen; internal tabs refuse unloading.
+        assert!(state.unload_tab(t_mid));
+        assert_eq!(
+            state.tab_mut(t_mid).unwrap().lifecycle,
+            TabLifecycle::Unloaded
+        );
+        assert!(
+            !state.unload_tab(t_mid),
+            "already unloaded tab returns false"
+        );
+
+        assert!(state.unload_tab(t1_dup));
+        assert_eq!(state.active_tab, Some(t1_dup));
+        assert_eq!(
+            state.tab_mut(t1_dup).unwrap().lifecycle,
+            TabLifecycle::Unloaded
+        );
+
+        let t_settings = state.open_tab("vetra://settings", false);
+        assert!(!state.unload_tab(t_settings));
+
+        // 4. Unload other tabs from background tab `t2` unloads `t1` (and active tab if live),
+        //    skipping internal tabs.
+        state.activate_tab(t1);
+        assert!(state.can_unload_other_tabs(t2));
+        let unloaded_others = state.unload_other_tabs(t2);
+        assert_eq!(unloaded_others, vec![t1]);
+        assert_eq!(state.active_tab, Some(t1));
+        assert_eq!(state.tab_mut(t1).unwrap().lifecycle, TabLifecycle::Unloaded);
+        assert_eq!(state.tab_mut(t2).unwrap().lifecycle, TabLifecycle::Loaded);
+        assert!(!state.can_unload_other_tabs(t2));
+
+        // 5. Close tabs to the right of `t1_dup`: closes `t_mid`, `t2`, `t_settings`;
+        //    active `t1` (left of `t1_dup`) stays untouched.
+        let closed_right = state.close_tabs_to_right(t1_dup, false);
+        assert_eq!(closed_right, vec![t_mid, t2, t_settings]);
+        assert_eq!(
+            state.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![t1, t1_dup]
+        );
+        assert_eq!(state.active_tab, Some(t1));
+
+        // 6. Close other tabs keeping `t1_dup` with `auto_load_unloaded = false`:
+        //    closes `t1`, moves selection to `t1_dup` while keeping `t1_dup` unloaded!
+        let closed_others = state.close_other_tabs(t1_dup, false);
+        assert_eq!(closed_others, vec![t1]);
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.active_tab, Some(t1_dup));
+        assert_eq!(
+            state.tab_mut(t1_dup).unwrap().lifecycle,
+            TabLifecycle::Unloaded
+        );
+    }
+
+    #[test]
+    fn activate_and_close_with_auto_load_disabled_keep_unloaded_web_tabs_as_placeholders() {
+        let mut state = BrowserState::default();
+        let t1 = state.open_tab("https://first.example", true);
+        let t2 = state.open_tab("https://second.example", false);
+        let t3 = state.open_tab("https://third.example", false);
+        assert_eq!(state.tab_mut(t2).unwrap().lifecycle, TabLifecycle::Unloaded);
+        assert_eq!(state.tab_mut(t3).unwrap().lifecycle, TabLifecycle::Unloaded);
+
+        // Switching to unloaded t2 with auto_load = false selects t2 without loading it,
+        // while demoting previously active t1 to Loaded.
+        let evicted = state.activate_tab_with_policy(t2, false);
+        assert!(evicted.is_empty());
+        assert_eq!(state.active_tab, Some(t2));
+        assert_eq!(state.tab_mut(t1).unwrap().lifecycle, TabLifecycle::Loaded);
+        assert_eq!(state.tab_mut(t2).unwrap().lifecycle, TabLifecycle::Unloaded);
+
+        // Closing t2 with auto_load = false selects neighbor t3 without waking t3!
+        let next = state.close_tab_with_policy(t2, false);
+        assert_eq!(next, Some(t3));
+        assert_eq!(state.active_tab, Some(t3));
+        assert_eq!(state.tab_mut(t3).unwrap().lifecycle, TabLifecycle::Unloaded);
+
+        // Explicit load of active unloaded tab transitions t3 to Active.
+        let (loaded_id, _) = state.load_active_tab().expect("load active t3");
+        assert_eq!(loaded_id, t3);
+        assert_eq!(state.tab_mut(t3).unwrap().lifecycle, TabLifecycle::Active);
     }
 }
