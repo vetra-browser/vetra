@@ -594,6 +594,26 @@ impl BrowserState {
             .count()
     }
 
+    pub fn adjacent_tab_id(&self, step: isize) -> Option<TabId> {
+        if self.tabs.len() <= 1 || step == 0 {
+            return None;
+        }
+        let cur_idx = self
+            .active_tab
+            .and_then(|active| self.tabs.iter().position(|t| t.id == active))
+            .unwrap_or(0);
+        let next_idx = (cur_idx as isize + step).rem_euclid(self.tabs.len() as isize) as usize;
+        let candidate = self.tabs[next_idx].id;
+        (Some(candidate) != self.active_tab).then_some(candidate)
+    }
+
+    pub fn tab_id_for_position(&self, zero_based_or_last: Option<usize>) -> Option<TabId> {
+        match zero_based_or_last {
+            Some(idx) => self.tabs.get(idx).map(|t| t.id),
+            None => self.tabs.last().map(|t| t.id),
+        }
+    }
+
     pub fn restore_session(&mut self, session: &SavedSession) -> bool {
         if session.tabs.is_empty() {
             return false;
@@ -1100,5 +1120,38 @@ mod tests {
         let (loaded_id, _) = state.load_active_tab().expect("load active t3");
         assert_eq!(loaded_id, t3);
         assert_eq!(state.tab_mut(t3).unwrap().lifecycle, TabLifecycle::Active);
+    }
+
+    #[test]
+    fn adjacent_and_numbered_tab_lookup_wrap_around_and_resolve_last_tab() {
+        let mut state = BrowserState::default();
+        assert_eq!(state.adjacent_tab_id(1), None);
+        assert_eq!(state.tab_id_for_position(Some(0)), None);
+        assert_eq!(state.tab_id_for_position(None), None);
+
+        let t1 = state.open_tab("https://1.example", true);
+        assert_eq!(
+            state.adjacent_tab_id(1),
+            None,
+            "single tab must not cycle onto itself"
+        );
+        assert_eq!(state.tab_id_for_position(Some(0)), Some(t1));
+        assert_eq!(state.tab_id_for_position(None), Some(t1));
+
+        let t2 = state.open_tab("https://2.example", false);
+        let t3 = state.open_tab("https://3.example", false);
+
+        assert_eq!(state.adjacent_tab_id(1), Some(t2));
+        assert_eq!(state.adjacent_tab_id(-1), Some(t3));
+
+        state.activate_tab(t3);
+        assert_eq!(state.adjacent_tab_id(1), Some(t1));
+        assert_eq!(state.adjacent_tab_id(-1), Some(t2));
+
+        assert_eq!(state.tab_id_for_position(Some(0)), Some(t1));
+        assert_eq!(state.tab_id_for_position(Some(1)), Some(t2));
+        assert_eq!(state.tab_id_for_position(Some(2)), Some(t3));
+        assert_eq!(state.tab_id_for_position(Some(7)), None);
+        assert_eq!(state.tab_id_for_position(None), Some(t3));
     }
 }

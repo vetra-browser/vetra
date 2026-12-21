@@ -352,9 +352,7 @@ pub fn format_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<
     Some(compose_canonical_shortcut(ctrl, shift, alt, &canonical_key))
 }
 
-/// Parses a human-written or engine-emitted shortcut string (supporting `+` or `-` separators,
-/// arbitrary modifier order, and Cyrillic layout keys) into canonical `"ctrl+shift+alt+<key>"`.
-pub fn normalize_shortcut(raw: &str) -> Option<String> {
+fn parse_shortcut_parts(raw: &str) -> Option<(bool, bool, bool, String)> {
     let mut rest = raw.trim();
     if rest.is_empty() {
         return None;
@@ -409,7 +407,65 @@ pub fn normalize_shortcut(raw: &str) -> Option<String> {
     }
 
     let canonical_key = map_key_to_us_qwerty(rest)?;
+    Some((ctrl, shift, alt, canonical_key))
+}
+
+/// Parses a human-written or engine-emitted shortcut string (supporting `+` or `-` separators,
+/// arbitrary modifier order, and Cyrillic layout keys) into canonical `"ctrl+shift+alt+<key>"`.
+pub fn normalize_shortcut(raw: &str) -> Option<String> {
+    let (ctrl, shift, alt, canonical_key) = parse_shortcut_parts(raw)?;
     Some(compose_canonical_shortcut(ctrl, shift, alt, &canonical_key))
+}
+
+/// Parses a shortcut intended as a browser-level hotkey, rejecting unmodified typing keys
+/// (such as bare `"t"` or `"Shift+T"`) while allowing `Ctrl`/`Alt` chords and `F1`–`F24`.
+pub fn parse_browser_shortcut(raw: &str) -> Option<String> {
+    let (ctrl, shift, alt, canonical_key) = parse_shortcut_parts(raw)?;
+    if !ctrl && !alt && !is_function_key(&canonical_key) {
+        return None;
+    }
+    Some(compose_canonical_shortcut(ctrl, shift, alt, &canonical_key))
+}
+
+/// Formats a shortcut string into human-readable display casing (e.g. `"Ctrl+Shift+Tab"`,
+/// `"Alt+Left"`, `"Ctrl+,"`, `"F11"`).
+pub fn format_shortcut_display(raw: &str) -> Option<String> {
+    let (ctrl, shift, alt, canonical_key) = parse_shortcut_parts(raw)?;
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    if ctrl {
+        parts.push("Ctrl".to_string());
+    }
+    if shift {
+        parts.push("Shift".to_string());
+    }
+    if alt {
+        parts.push("Alt".to_string());
+    }
+    let key_label = match canonical_key.as_str() {
+        "escape" => "Esc".to_string(),
+        "enter" => "Enter".to_string(),
+        "tab" => "Tab".to_string(),
+        "space" => "Space".to_string(),
+        "backspace" => "Backspace".to_string(),
+        "delete" => "Delete".to_string(),
+        "insert" => "Insert".to_string(),
+        "home" => "Home".to_string(),
+        "end" => "End".to_string(),
+        "pageup" => "PageUp".to_string(),
+        "pagedown" => "PageDown".to_string(),
+        "up" => "Up".to_string(),
+        "down" => "Down".to_string(),
+        "left" => "Left".to_string(),
+        "right" => "Right".to_string(),
+        "back" => "Back".to_string(),
+        "forward" => "Forward".to_string(),
+        "menu" => "Menu".to_string(),
+        k if is_function_key(k) => k.to_ascii_uppercase(),
+        k if k.len() == 1 => k.to_ascii_uppercase(),
+        k => k.to_string(),
+    };
+    parts.push(key_label);
+    Some(parts.join("+"))
 }
 
 pub struct ScriptEngine {
@@ -1039,6 +1095,43 @@ mod tests {
             migrate_or_seed_user_script_js(Some(&prev_default)).as_deref(),
             Some(DEFAULT_INIT_JS),
             "previous untouched default_init.js with discardInactive() must auto-migrate"
+        );
+    }
+
+    #[test]
+    fn browser_shortcut_parser_and_display_formatter_handle_punctuation_cyrillic_and_reject_typing_keys()
+     {
+        use super::{format_shortcut_display, parse_browser_shortcut};
+
+        assert_eq!(parse_browser_shortcut("t"), None);
+        assert_eq!(parse_browser_shortcut("Shift+T"), None);
+        assert_eq!(parse_browser_shortcut("Space"), None);
+
+        assert_eq!(parse_browser_shortcut("Ctrl+Ц"), Some("ctrl+w".to_string()));
+        assert_eq!(parse_browser_shortcut("Ctrl+,"), Some("ctrl+,".to_string()));
+        assert_eq!(parse_browser_shortcut("F5"), Some("f5".to_string()));
+        assert_eq!(
+            parse_browser_shortcut("Shift+F5"),
+            Some("shift+f5".to_string())
+        );
+        assert_eq!(
+            parse_browser_shortcut("ctrl+shift+tab"),
+            Some("ctrl+shift+tab".to_string())
+        );
+
+        assert_eq!(
+            format_shortcut_display("ctrl+shift+tab").as_deref(),
+            Some("Ctrl+Shift+Tab")
+        );
+        assert_eq!(
+            format_shortcut_display("alt+left").as_deref(),
+            Some("Alt+Left")
+        );
+        assert_eq!(format_shortcut_display("ctrl+,").as_deref(), Some("Ctrl+,"));
+        assert_eq!(format_shortcut_display("f11").as_deref(), Some("F11"));
+        assert_eq!(
+            format_shortcut_display("ctrl+pagedown").as_deref(),
+            Some("Ctrl+PageDown")
         );
     }
 }
