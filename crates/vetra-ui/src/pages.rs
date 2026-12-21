@@ -1033,6 +1033,45 @@ pub fn render_unloaded_tab_page(
         .child(card)
 }
 
+pub struct NewTabPageData {
+    pub palette: UiPalette,
+    pub app_name: String,
+}
+
+pub fn render_new_tab_page(data: NewTabPageData) -> impl IntoElement {
+    let NewTabPageData { palette, app_name } = data;
+
+    let center_content = div()
+        .pb(px(48.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(14.0))
+        .when_some(about_header_app_icon(), |row, icon| row.child(icon))
+        .child(
+            div()
+                .text_size(px(30.0))
+                .line_height(px(38.0))
+                .text_color(palette.text_strong)
+                .child(app_name),
+        )
+        .with_animation(
+            "page-enter-newtab",
+            Animation::new(PAGE_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
+            |el, t| el.opacity(t).mt(px(10.0 * (1.0 - t))),
+        );
+
+    div()
+        .relative()
+        .size_full()
+        .bg(palette.window_bg)
+        .text_color(palette.text_primary)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(center_content)
+}
+
 pub const APP_AUTHOR_LABEL: &str = "Alexander Popov (AlexWayfer)";
 pub const APP_AUTHOR_URL: &str = "https://github.com/AlexWayfer";
 pub const ABOUT_KEY_VALUE_LABEL_WIDTH_PX: f32 = 132.0;
@@ -1866,6 +1905,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn new_tab_page_renders_cleanly() {
+        let _el = render_new_tab_page(NewTabPageData {
+            palette: UiPalette::dark(),
+            app_name: "Vetra".to_string(),
+        })
+        .into_any_element();
     }
 
     #[test]

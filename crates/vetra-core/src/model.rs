@@ -13,6 +13,7 @@ pub struct GroupId(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InternalPage {
+    NewTab,
     Settings,
     About,
     Credits,
@@ -21,7 +22,9 @@ pub enum InternalPage {
 impl InternalPage {
     pub fn parse(url: &str) -> Option<Self> {
         let trimmed = url.trim().trim_end_matches('/');
-        if trimmed.eq_ignore_ascii_case("vetra://settings") {
+        if trimmed.eq_ignore_ascii_case("vetra://newtab") {
+            Some(Self::NewTab)
+        } else if trimmed.eq_ignore_ascii_case("vetra://settings") {
             Some(Self::Settings)
         } else if trimmed.eq_ignore_ascii_case("vetra://about") {
             Some(Self::About)
@@ -36,6 +39,7 @@ impl InternalPage {
 
     pub const fn url(self) -> &'static str {
         match self {
+            Self::NewTab => "vetra://newtab",
             Self::Settings => "vetra://settings",
             Self::About => "vetra://about",
             Self::Credits => "vetra://credits",
@@ -48,6 +52,7 @@ impl InternalPage {
 
     pub const fn title_in(self, language: Language) -> &'static str {
         match self {
+            Self::NewTab => language.strings().new_tab,
             Self::Settings => language.strings().settings_title,
             Self::About => language.strings().menu_about,
             Self::Credits => language.strings().credits_tab_title,
@@ -785,10 +790,41 @@ mod tests {
             normalize_url("rust gpui browser"),
             "https://duckduckgo.com/?q=rust+gpui+browser"
         );
+        assert_eq!(normalize_url("VETRA://NewTab/"), "vetra://newtab");
         assert_eq!(normalize_url("VETRA://Settings/"), "vetra://settings");
         assert_eq!(normalize_url("vetra://about"), "vetra://about");
         assert_eq!(normalize_url("VETRA://Credits/"), "vetra://credits");
         assert_eq!(normalize_url("VETRA://Licenses/"), "vetra://credits");
+    }
+
+    #[test]
+    fn newtab_internal_page_parses_retitles_on_language_switch_and_never_unloads() {
+        assert_eq!(
+            InternalPage::parse("vetra://newtab"),
+            Some(InternalPage::NewTab)
+        );
+        assert_eq!(
+            InternalPage::parse("VETRA://NewTab/"),
+            Some(InternalPage::NewTab)
+        );
+
+        let mut state = BrowserState::new(UnloadPolicy {
+            enabled: true,
+            max_live_tabs: 1,
+            idle_unload_after: Duration::from_secs(0),
+            protect_pinned: true,
+        });
+        let nt = state.open_tab("VETRA://NewTab/", true);
+        let web = state.open_tab("https://example.com", true);
+
+        assert_eq!(state.tab_mut(nt).unwrap().url, "vetra://newtab");
+        assert_eq!(state.tab_mut(nt).unwrap().title, "New Tab");
+        assert!(state.tab_mut(nt).unwrap().is_internal());
+        assert_eq!(state.tab_mut(nt).unwrap().lifecycle, TabLifecycle::Loaded);
+
+        state.set_language(Language::Russian);
+        assert_eq!(state.tab_mut(nt).unwrap().title, "Новая вкладка");
+        assert_eq!(state.active_tab, Some(web));
     }
 
     #[test]

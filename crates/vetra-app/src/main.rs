@@ -70,10 +70,7 @@ fn main() {
             settings_path,
             session_path,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            initial_urls: vec![
-                "https://example.com".to_string(),
-                "https://www.rust-lang.org".to_string(),
-            ],
+            initial_urls: vec![vetra_core::InternalPage::NewTab.url().to_string()],
         },
     );
 }

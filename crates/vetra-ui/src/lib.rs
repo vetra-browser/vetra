@@ -52,9 +52,9 @@ use crate::motion::{
 };
 use crate::pages::{
     APP_AUTHOR_LABEL, APP_AUTHOR_URL, AboutPageActions, AboutPageData, CreditsPageActions,
-    CreditsPageData, PendingShortcutOp, SettingsPageActions, SettingsPageData, SettingsSection,
-    ShortcutEditState, UnloadedTabPageData, render_about_page, render_credits_page,
-    render_settings_page, render_unloaded_tab_page,
+    CreditsPageData, NewTabPageData, PendingShortcutOp, SettingsPageActions, SettingsPageData,
+    SettingsSection, ShortcutEditState, UnloadedTabPageData, render_about_page,
+    render_credits_page, render_new_tab_page, render_settings_page, render_unloaded_tab_page,
 };
 use crate::style_bridge::{
     ResolvedInteractiveStyle, apply_animated_interactive_style, apply_style,
@@ -129,11 +129,20 @@ enum TabLeadingVisual {
     FallbackGlobe,
 }
 
+fn address_bar_text_for_tab(tab: &vetra_core::Tab) -> String {
+    if tab.internal_page() == Some(InternalPage::NewTab) {
+        String::new()
+    } else {
+        tab.url.clone()
+    }
+}
+
 fn resolve_tab_leading_visual(
     tab: &vetra_core::Tab,
     has_decoded_favicon: bool,
 ) -> TabLeadingVisual {
     match tab.internal_page() {
+        Some(InternalPage::NewTab) => TabLeadingVisual::Internal(IconGlyph::Plus),
         Some(InternalPage::Settings) => TabLeadingVisual::Internal(IconGlyph::Settings),
         Some(InternalPage::About) => TabLeadingVisual::Internal(IconGlyph::Info),
         Some(InternalPage::Credits) => TabLeadingVisual::Internal(IconGlyph::FileText),
@@ -235,7 +244,7 @@ fn populate_initial_tabs(
         state.open_tab(url.clone(), idx == 0);
     }
     if state.tabs.is_empty() {
-        state.open_tab("https://example.com", true);
+        state.open_tab(InternalPage::NewTab.url(), true);
     }
     hydrate_tabs_from_favicon_cache(state, &cache);
     cache
@@ -2024,6 +2033,7 @@ struct VetraWindow {
     numbered_shortcuts_expanded: bool,
     prefers_overlay_scrollbars: bool,
     select_state: SelectState,
+    pending_focus_address_bar: bool,
     settings_scroll: ScrollHandle,
     settings_smooth_scroll: SmoothScrollHandle,
     about_scroll: ScrollHandle,
@@ -2135,7 +2145,7 @@ impl VetraWindow {
 
         let initial_addr = state
             .active_tab()
-            .map(|t| t.url.clone())
+            .map(address_bar_text_for_tab)
             .unwrap_or_default();
 
         apply_initial_auto_hide(&mut state, &settings);
@@ -2329,6 +2339,7 @@ impl VetraWindow {
             numbered_shortcuts_expanded: false,
             prefers_overlay_scrollbars: system_prefers_overlay_scrollbars(),
             select_state: SelectState::new(),
+            pending_focus_address_bar: false,
             settings_scroll: ScrollHandle::new(),
             settings_smooth_scroll: new_smooth_scroll_handle(),
             about_scroll: ScrollHandle::new(),
@@ -3401,7 +3412,7 @@ impl VetraWindow {
             self.select_state.dismiss();
             self.pending_reveal_tab.set(self.state.active_tab);
             if let Some(tab) = self.state.active_tab() {
-                self.address_input.set_text(tab.url.clone());
+                self.address_input.set_text(address_bar_text_for_tab(tab));
                 self.address_focused = false;
                 self.address_dragging = false;
             }
@@ -3477,7 +3488,8 @@ impl VetraWindow {
     ) {
         match action {
             TabContextAction::NewTabRight => {
-                self.open_new_tab_after(Some(tab_id), "https://example.com".to_string(), cx);
+                self.open_new_tab_after(Some(tab_id), InternalPage::NewTab.url().to_string(), cx);
+                self.pending_focus_address_bar = true;
             }
             TabContextAction::Reload => {
                 self.reload_or_load_tab(tab_id, cx);
@@ -3559,7 +3571,8 @@ impl VetraWindow {
                 cx.notify();
             }
         } else {
-            self.open_new_tab("https://example.com".to_string(), cx);
+            self.open_new_tab(InternalPage::NewTab.url().to_string(), cx);
+            self.pending_focus_address_bar = true;
         }
     }
 
@@ -3610,8 +3623,16 @@ impl VetraWindow {
     }
 
     fn navigate_active(&mut self, raw_input: &str, cx: &mut Context<Self>) {
+        if raw_input.trim().is_empty() {
+            return;
+        }
         let url = normalize_url(raw_input);
-        self.address_input.set_text(url.clone());
+        let display_text = if InternalPage::parse(&url) == Some(InternalPage::NewTab) {
+            String::new()
+        } else {
+            url.clone()
+        };
+        self.address_input.set_text(display_text);
         self.address_focused = false;
         self.address_dragging = false;
         if let Some(active_id) = self.state.active_tab {
@@ -4410,7 +4431,7 @@ impl VetraWindow {
                         let _ = self.engine.unload_tab(dead_id);
                     }
                     if let Some(tab) = self.state.active_tab() {
-                        self.address_input.set_text(tab.url.clone());
+                        self.address_input.set_text(address_bar_text_for_tab(tab));
                     }
                     self.sync_active_tab_with_engine();
                 }
@@ -4437,16 +4458,17 @@ impl VetraWindow {
                         } else {
                             let id = self
                                 .state
-                                .open_tab("https://example.com".to_string(), false);
+                                .open_tab(InternalPage::NewTab.url().to_string(), false);
                             if self.settings.animations {
                                 self.opening_tabs.insert(id, None);
                             }
                             let _ = self.state.activate_tab(id);
+                            self.pending_focus_address_bar = true;
                             debug!(tab_id = ?id, "Activated tab");
                         }
                         self.pending_reveal_tab.set(self.state.active_tab);
                         if let Some(tab) = self.state.active_tab() {
-                            self.address_input.set_text(tab.url.clone());
+                            self.address_input.set_text(address_bar_text_for_tab(tab));
                         }
                         self.sync_active_tab_with_engine();
                     }
@@ -4473,7 +4495,7 @@ impl VetraWindow {
                             let _ = self.engine.unload_tab(dead_id);
                         }
                         if let Some(tab) = self.state.active_tab() {
-                            self.address_input.set_text(tab.url.clone());
+                            self.address_input.set_text(address_bar_text_for_tab(tab));
                             self.address_focused = false;
                             self.address_dragging = false;
                         }
@@ -4530,7 +4552,8 @@ impl VetraWindow {
     ) {
         match action {
             ShortcutAction::NewTab => {
-                self.open_new_tab("https://example.com".to_string(), cx);
+                self.open_new_tab(InternalPage::NewTab.url().to_string(), cx);
+                self.focus_address_bar(window, cx);
             }
             ShortcutAction::CloseTab => {
                 if let Some(active) = self.state.active_tab {
@@ -4785,7 +4808,7 @@ impl VetraWindow {
                         self.address_focused = false;
                         self.address_dragging = false;
                         if let Some(tab) = self.state.active_tab() {
-                            self.address_input.set_text(tab.url.clone());
+                            self.address_input.set_text(address_bar_text_for_tab(tab));
                         }
                         cx.notify();
                         return;
@@ -4864,6 +4887,7 @@ impl VetraWindow {
             && let Some(internal_page) = self.state.active_tab().and_then(|t| t.internal_page())
         {
             let (scroll_handle, smooth_scroll) = match internal_page {
+                InternalPage::NewTab => return,
                 InternalPage::Settings => (&self.settings_scroll, &self.settings_smooth_scroll),
                 InternalPage::About => (&self.about_scroll, &self.about_smooth_scroll),
                 InternalPage::Credits => (&self.credits_scroll, &self.credits_smooth_scroll),
@@ -5601,8 +5625,9 @@ impl VetraWindow {
             bar = bar.child(right_slot);
         }
 
-        let on_new_tab = cx.listener(|this, _, _, cx| {
-            this.open_new_tab("https://example.com".to_string(), cx);
+        let on_new_tab = cx.listener(|this, _, window, cx| {
+            this.open_new_tab(InternalPage::NewTab.url().to_string(), cx);
+            this.focus_address_bar(window, cx);
         });
         let nt_width_slot = self.measured_new_tab_btn_width.clone();
         let new_tab_btn = InteractiveMotion::new("new-tab-btn", move |frame| {
@@ -6055,6 +6080,13 @@ impl VetraWindow {
             );
 
             container = match page {
+                InternalPage::NewTab => {
+                    let data = NewTabPageData {
+                        palette,
+                        app_name: APP_NAME.to_string(),
+                    };
+                    container.child(page_overlay.child(render_new_tab_page(data)))
+                }
                 InternalPage::Settings => {
                     let settings_path = std::path::absolute(&self.config.settings_path)
                         .unwrap_or_else(|_| self.config.settings_path.clone())
@@ -6333,6 +6365,10 @@ impl VetraWindow {
 impl Render for VetraWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_window_hover_state(window, cx);
+        if self.pending_focus_address_bar {
+            self.pending_focus_address_bar = false;
+            self.focus_address_bar(window, cx);
+        }
         self.reconcile_content_fullscreen_with_active_tab();
         self.sync_window_fullscreen(window, cx);
         self.sync_window_title(window);
@@ -7159,7 +7195,7 @@ impl TabSwitchCtx<'_> {
         debug!(tab_id = ?id, "Activated tab");
         self.pending_reveal_tab.set(self.state.active_tab);
         if let Some(tab) = self.state.active_tab() {
-            self.address_input.set_text(tab.url.clone());
+            self.address_input.set_text(address_bar_text_for_tab(tab));
             *self.address_focused = false;
             *self.address_dragging = false;
         }
