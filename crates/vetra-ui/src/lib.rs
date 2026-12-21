@@ -8,10 +8,10 @@ pub mod widgets;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Hsla,
-    Image as GpuiImage, ImageFormat, IntoElement, KeyDownEvent, MouseMoveEvent, Pixels, Render,
-    RenderImage, ScrollHandle, ShapedLine, SharedString, TextAlign, TextRun, TitlebarOptions,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowId, WindowKind,
-    WindowOptions, bounds, canvas, div, fill, img, point, prelude::*, px, rgba, size,
+    Image as GpuiImage, ImageFormat, IntoElement, KeyDownEvent, MouseMoveEvent, Pixels, Point,
+    Render, RenderImage, ScrollHandle, ShapedLine, SharedString, TextAlign, TextRun,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowId,
+    WindowKind, WindowOptions, bounds, canvas, div, fill, img, point, prelude::*, px, rgba, size,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use raw_window_handle::HasWindowHandle;
@@ -35,7 +35,9 @@ use vetra_engine::{EngineEvent, PumpWakeSignal, ViewportRect, WebEngine};
 
 use crate::dialogs::{
     FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH,
-    MenuPopupView, fullscreen_toast_copy, measure_fullscreen_toast_width,
+    MenuPopupView, TAB_CONTEXT_MENU_HEIGHT, TAB_CONTEXT_MENU_WIDTH, TabContextAction,
+    TabContextMenuView, clamp_context_menu_origin, fullscreen_toast_copy,
+    measure_fullscreen_toast_width, resolve_tab_context_menu_flags,
 };
 use crate::fullscreen_anim::{
     DwmFullscreenAnimator, DwmTransitionRequest, DwmTransitionStyle, PhysicalRect,
@@ -50,8 +52,8 @@ use crate::motion::{
 };
 use crate::pages::{
     APP_AUTHOR_LABEL, APP_AUTHOR_URL, AboutPageActions, AboutPageData, CreditsPageActions,
-    CreditsPageData, SettingsPageActions, SettingsPageData, render_about_page, render_credits_page,
-    render_settings_page,
+    CreditsPageData, SettingsPageActions, SettingsPageData, UnloadedTabPageData, render_about_page,
+    render_credits_page, render_settings_page, render_unloaded_tab_page,
 };
 use crate::style_bridge::{
     ResolvedInteractiveStyle, apply_animated_interactive_style, apply_style,
@@ -1166,6 +1168,59 @@ fn show_window_in_background_test_mode(hwnd_raw: usize) {
     }
 }
 
+fn show_popup_in_background_test_mode(
+    hwnd_raw: usize,
+    width_logical: f32,
+    height_logical: f32,
+    scale_factor: f32,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, HWND_BOTTOM, IsWindow, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            ensure_noactivate_popup_hwnd(hwnd);
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_ex_style = (ex_style & !(WS_EX_APPWINDOW as isize))
+                | (WS_EX_TOOLWINDOW as isize)
+                | (WS_EX_NOACTIVATE as isize);
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
+                scale_factor
+            } else {
+                1.0
+            };
+            let w = (width_logical * s).round().max(1.0) as i32;
+            let h = (height_logical * s).round().max(1.0) as i32;
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                -30_500,
+                -30_500,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, width_logical, height_logical, scale_factor);
+    }
+}
+
 fn ensure_initial_window_maximized(hwnd_raw: usize) {
     #[cfg(target_os = "windows")]
     {
@@ -1863,6 +1918,9 @@ struct VetraWindow {
     menu_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     menu_popup_opening: bool,
     menu_window: Option<WindowHandle<MenuPopupView>>,
+    right_pressed_tab: Option<TabId>,
+    tab_context_menu_opening: bool,
+    tab_context_menu_window: Option<WindowHandle<TabContextMenuView>>,
     fullscreen_toast_opening: bool,
     fullscreen_toast_dismissed_in_trigger: bool,
     fullscreen_toast_width_px: f32,
@@ -2160,6 +2218,9 @@ impl VetraWindow {
             menu_btn_bounds: Rc::new(RefCell::new(None)),
             menu_popup_opening: false,
             menu_window: None,
+            right_pressed_tab: None,
+            tab_context_menu_opening: false,
+            tab_context_menu_window: None,
             fullscreen_toast_opening: false,
             fullscreen_toast_dismissed_in_trigger: false,
             fullscreen_toast_width_px: 280.0,
@@ -2194,7 +2255,7 @@ impl VetraWindow {
     fn active_web_tab_id(&self) -> Option<TabId> {
         self.state
             .active_tab()
-            .filter(|tab| !tab.is_internal())
+            .filter(|tab| !tab.is_internal() && tab.lifecycle != TabLifecycle::Unloaded)
             .map(|tab| tab.id)
     }
 
@@ -2640,7 +2701,7 @@ impl VetraWindow {
                 }
             }
         } else if self.pointer_near_top && !window.is_window_hovered() {
-            let menu_open = self.is_menu_popup_open(cx);
+            let menu_open = self.is_any_popup_menu_open(cx);
             let near_top = if let Some(p) = leave_poll {
                 next_top_edge_state(
                     self.pointer_near_top,
@@ -2984,6 +3045,15 @@ impl VetraWindow {
     }
 
     fn activate_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
+        self.activate_tab_with_load_policy(id, self.settings.auto_load_unloaded_tabs, cx);
+    }
+
+    fn activate_tab_with_load_policy(
+        &mut self,
+        id: TabId,
+        auto_load_unloaded: bool,
+        cx: &mut Context<Self>,
+    ) {
         let outcome = TabSwitchCtx {
             state: &mut self.state,
             select_state: &mut self.select_state,
@@ -2995,7 +3065,7 @@ impl VetraWindow {
             host_attached: *self.host_attached.borrow(),
             script_engine: &mut self.script_engine,
         }
-        .activate(id);
+        .activate_with_policy(id, auto_load_unloaded);
         if outcome.switched {
             self.reconcile_content_fullscreen_with_active_tab();
             if !outcome.script_commands.is_empty() {
@@ -3064,11 +3134,227 @@ impl VetraWindow {
     }
 
     fn open_new_tab(&mut self, url: String, cx: &mut Context<Self>) {
-        let id = self.state.open_tab(url, false);
+        self.open_new_tab_after(None, url, cx);
+    }
+
+    fn open_new_tab_after(&mut self, after_id: Option<TabId>, url: String, cx: &mut Context<Self>) {
+        let id = self.state.open_tab_after(after_id, url, false);
         if self.settings.animations {
             self.opening_tabs.insert(id, Instant::now());
         }
-        self.activate_tab(id, cx);
+        self.activate_tab_with_load_policy(id, true, cx);
+    }
+
+    fn duplicate_tab_ui(&mut self, source_id: TabId, cx: &mut Context<Self>) {
+        let Some(new_id) = self.state.duplicate_tab(source_id, false) else {
+            return;
+        };
+        if let Some(existing_favicon) = self.tab_favicons.get(&source_id).cloned() {
+            self.tab_favicons.insert(new_id, existing_favicon);
+            self.tab_favicon_opacity.borrow_mut().insert(
+                new_id,
+                TabFaviconOpacityState::new_settled(false, Instant::now()),
+            );
+        }
+        if self.settings.animations {
+            self.opening_tabs.insert(new_id, Instant::now());
+        }
+        self.activate_tab_with_load_policy(new_id, true, cx);
+    }
+
+    fn reload_or_load_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let Some((is_internal, is_unloaded, url)) =
+            self.state.tabs.iter().find(|t| t.id == tab_id).map(|t| {
+                (
+                    t.is_internal(),
+                    t.lifecycle == TabLifecycle::Unloaded,
+                    t.url.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        if is_internal {
+            return;
+        }
+        let is_active = self.state.active_tab == Some(tab_id);
+        if is_active && self.settings.animations {
+            self.reload_spin_nonce = self.reload_spin_nonce.wrapping_add(1);
+        }
+        if is_unloaded {
+            let evicted = self.state.load_tab_in_place(tab_id).unwrap_or_default();
+            for dead_id in evicted {
+                self.fullscreen.forget_tab(dead_id);
+                let _ = self.engine.unload_tab(dead_id);
+            }
+            if is_active {
+                self.sync_active_tab_with_engine();
+            } else if *self.host_attached.borrow() {
+                let _ = self.engine.ensure_tab_loaded(tab_id, &url);
+            }
+        } else {
+            let _ = self.engine.reload(tab_id);
+        }
+        cx.notify();
+    }
+
+    fn unload_single_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        if !self.state.unload_tab(tab_id) {
+            return;
+        }
+        self.fullscreen.forget_tab(tab_id);
+        let _ = self.engine.unload_tab(tab_id);
+        if self.state.active_tab == Some(tab_id) {
+            self.reconcile_content_fullscreen_with_active_tab();
+            self.sync_active_tab_with_engine();
+        }
+        debug!(?tab_id, "Manually unloaded tab");
+        cx.notify();
+    }
+
+    fn unload_other_tabs_ui(&mut self, keep_id: TabId, cx: &mut Context<Self>) {
+        let unloaded = self.state.unload_other_tabs(keep_id);
+        if unloaded.is_empty() {
+            return;
+        }
+        for dead_id in &unloaded {
+            self.fullscreen.forget_tab(*dead_id);
+            let _ = self.engine.unload_tab(*dead_id);
+        }
+        if self
+            .state
+            .active_tab
+            .is_some_and(|active| unloaded.contains(&active))
+        {
+            self.reconcile_content_fullscreen_with_active_tab();
+            self.sync_active_tab_with_engine();
+        }
+        debug!(
+            keep_tab_id = ?keep_id,
+            count = unloaded.len(),
+            "Manually unloaded other tabs"
+        );
+        cx.notify();
+    }
+
+    fn finish_bulk_close_sync(&mut self, prev_active: Option<TabId>, cx: &mut Context<Self>) {
+        let switched = prev_active != self.state.active_tab;
+        if switched {
+            self.select_state.dismiss();
+            self.pending_reveal_tab.set(self.state.active_tab);
+            if let Some(tab) = self.state.active_tab() {
+                self.address_input.set_text(tab.url.clone());
+                self.address_focused = false;
+                self.address_dragging = false;
+            }
+            self.sync_active_tab_with_engine();
+            if let Some(active_id) = self.state.active_tab
+                && let Some(ref mut se) = self.script_engine
+                && let Ok(cmds) = se.emit_event(BrowserEvent::TabActivated(active_id.0))
+                && !cmds.is_empty()
+            {
+                self.apply_script_commands(cmds);
+            }
+        }
+        self.reconcile_content_fullscreen_with_active_tab();
+        self.sync_session_persistence(Instant::now(), false);
+        cx.notify();
+    }
+
+    fn close_other_tabs_ui(&mut self, keep_id: TabId, cx: &mut Context<Self>) {
+        if !self.state.tabs.iter().any(|t| t.id == keep_id) {
+            return;
+        }
+        let victims: Vec<TabId> = self
+            .state
+            .tabs
+            .iter()
+            .filter(|t| t.id != keep_id)
+            .map(|t| t.id)
+            .collect();
+        if victims.is_empty() {
+            return;
+        }
+        for id in &victims {
+            self.record_closing_tab(*id);
+            self.tab_favicons.remove(id);
+            self.tab_favicon_opacity.borrow_mut().remove(id);
+            self.fullscreen.forget_tab(*id);
+            let _ = self.engine.unload_tab(*id);
+        }
+        let prev_active = self.state.active_tab;
+        let _ = self
+            .state
+            .close_other_tabs(keep_id, self.settings.auto_load_unloaded_tabs);
+        self.finish_bulk_close_sync(prev_active, cx);
+    }
+
+    fn close_tabs_to_right_ui(&mut self, anchor_id: TabId, cx: &mut Context<Self>) {
+        let Some(idx) = self.state.tabs.iter().position(|t| t.id == anchor_id) else {
+            return;
+        };
+        let victims: Vec<TabId> = self.state.tabs[(idx + 1)..].iter().map(|t| t.id).collect();
+        if victims.is_empty() {
+            return;
+        }
+        for id in &victims {
+            self.record_closing_tab(*id);
+            self.tab_favicons.remove(id);
+            self.tab_favicon_opacity.borrow_mut().remove(id);
+            self.fullscreen.forget_tab(*id);
+            let _ = self.engine.unload_tab(*id);
+        }
+        let prev_active = self.state.active_tab;
+        let _ = self
+            .state
+            .close_tabs_to_right(anchor_id, self.settings.auto_load_unloaded_tabs);
+        self.finish_bulk_close_sync(prev_active, cx);
+    }
+
+    fn execute_tab_context_action(
+        &mut self,
+        tab_id: TabId,
+        action: TabContextAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            TabContextAction::NewTabRight => {
+                self.open_new_tab_after(Some(tab_id), "https://example.com".to_string(), cx);
+            }
+            TabContextAction::Reload => {
+                self.reload_or_load_tab(tab_id, cx);
+            }
+            TabContextAction::Duplicate => {
+                self.duplicate_tab_ui(tab_id, cx);
+            }
+            TabContextAction::CopyAddress => {
+                if let Some(url) = self
+                    .state
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| t.url.trim().to_string())
+                    && !url.is_empty()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url));
+                }
+            }
+            TabContextAction::UnloadTab => {
+                self.unload_single_tab(tab_id, cx);
+            }
+            TabContextAction::UnloadOtherTabs => {
+                self.unload_other_tabs_ui(tab_id, cx);
+            }
+            TabContextAction::CloseTab => {
+                self.close_tab(tab_id, cx);
+            }
+            TabContextAction::CloseOtherTabs => {
+                self.close_other_tabs_ui(tab_id, cx);
+            }
+            TabContextAction::CloseTabsToRight => {
+                self.close_tabs_to_right_ui(tab_id, cx);
+            }
+        }
     }
 
     fn open_internal_tab(&mut self, page: InternalPage, cx: &mut Context<Self>) {
@@ -3103,7 +3389,7 @@ impl VetraWindow {
             host_attached: *self.host_attached.borrow(),
             script_engine: &mut self.script_engine,
         }
-        .close_and_sync(id);
+        .close_and_sync_with_policy(id, self.settings.auto_load_unloaded_tabs);
         if let Some(outcome) = outcome {
             self.reconcile_content_fullscreen_with_active_tab();
             if !outcome.script_commands.is_empty() {
@@ -3122,9 +3408,16 @@ impl VetraWindow {
         self.select_state.dismiss();
         if let Some(page) = InternalPage::parse(&url) {
             let localized_title = page.title_in(self.settings.language).to_string();
+            let is_selected = self.state.active_tab == Some(tab_id);
             if let Some(tab) = self.state.tab_mut(tab_id) {
                 let _ = tab.set_url(page.url().to_string());
                 tab.title = localized_title;
+                tab.lifecycle = if is_selected {
+                    TabLifecycle::Active
+                } else {
+                    TabLifecycle::Loaded
+                };
+                tab.last_active_at = Instant::now();
                 tab.is_loading = false;
                 tab.can_go_back = false;
                 tab.can_go_forward = false;
@@ -3144,8 +3437,15 @@ impl VetraWindow {
                 self.tab_favicons.remove(&tab_id);
                 self.tab_favicon_opacity.borrow_mut().remove(&tab_id);
             }
+            let evicted = self.state.load_tab_in_place(tab_id).unwrap_or_default();
+            for dead_id in evicted {
+                self.fullscreen.forget_tab(dead_id);
+                let _ = self.engine.unload_tab(dead_id);
+            }
             let _ = self.engine.ensure_tab_loaded(tab_id, &url);
-            let _ = self.engine.set_active_tab(Some(tab_id));
+            if self.state.active_tab == Some(tab_id) {
+                let _ = self.engine.set_active_tab(Some(tab_id));
+            }
             let _ = self.engine.navigate(tab_id, &url);
         }
     }
@@ -3188,6 +3488,9 @@ impl VetraWindow {
             if let Some(menu) = self.menu_window {
                 let _ = menu.update(cx, |view, _win, cx| view.set_language(language, cx));
             }
+            if let Some(tab_menu) = self.tab_context_menu_window {
+                let _ = tab_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+            }
             if let Some(toast) = self.fullscreen_toast_window {
                 let mut new_w = None;
                 let _ = toast.update(cx, |view, win, cx| {
@@ -3224,6 +3527,9 @@ impl VetraWindow {
         self.state.set_language(language);
         if let Some(menu) = self.menu_window {
             let _ = menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(tab_menu) = self.tab_context_menu_window {
+            let _ = tab_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
         if let Some(toast) = self.fullscreen_toast_window {
             let mut new_w = None;
@@ -3266,6 +3572,17 @@ impl VetraWindow {
         }
         if enabled {
             self.sync_session_persistence(Instant::now(), true);
+        }
+        cx.notify();
+    }
+
+    fn set_auto_load_unloaded_tabs(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.auto_load_unloaded_tabs == enabled {
+            return;
+        }
+        self.settings.auto_load_unloaded_tabs = enabled;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
         }
         cx.notify();
     }
@@ -3404,6 +3721,141 @@ impl VetraWindow {
         })
     }
 
+    fn is_tab_context_menu_open(&self, cx: &App) -> bool {
+        if self.tab_context_menu_opening {
+            return true;
+        }
+        self.tab_context_menu_window.is_some_and(|handle| {
+            cx.windows()
+                .iter()
+                .any(|win| win.window_id() == handle.window_id())
+        })
+    }
+
+    fn is_any_popup_menu_open(&self, cx: &App) -> bool {
+        self.is_menu_popup_open(cx) || self.is_tab_context_menu_open(cx)
+    }
+
+    fn close_tab_context_menu(&mut self, cx: &mut Context<Self>) {
+        self.tab_context_menu_opening = false;
+        if let Some(existing) = self.tab_context_menu_window.take() {
+            let _ = existing.update(cx, |_, win, _| {
+                win.remove_window();
+            });
+        }
+    }
+
+    fn open_tab_context_menu(
+        &mut self,
+        tab_id: TabId,
+        cursor_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(flags) = resolve_tab_context_menu_flags(&self.state, tab_id) else {
+            return;
+        };
+        self.select_state.dismiss();
+        self.menu_popup_opening = false;
+        if let Some(existing) = self.menu_window.take() {
+            let _ = existing.update(cx, |_, win, _| {
+                win.remove_window();
+            });
+        }
+        self.close_tab_context_menu(cx);
+
+        let parent_bounds = window.bounds();
+        let area_bounds = window
+            .display(cx)
+            .map(|d| d.bounds())
+            .unwrap_or(parent_bounds);
+        let raw_x = f32::from(parent_bounds.origin.x + cursor_pos.x);
+        let raw_y = f32::from(parent_bounds.origin.y + cursor_pos.y);
+        let (clamped_x, clamped_y) = clamp_context_menu_origin(
+            raw_x,
+            raw_y,
+            TAB_CONTEXT_MENU_WIDTH,
+            TAB_CONTEXT_MENU_HEIGHT,
+            f32::from(area_bounds.origin.x),
+            f32::from(area_bounds.origin.y),
+            f32::from(area_bounds.size.width),
+            f32::from(area_bounds.size.height),
+        );
+        let popup_bounds = bounds(
+            point(px(clamped_x), px(clamped_y)),
+            size(px(TAB_CONTEXT_MENU_WIDTH), px(TAB_CONTEXT_MENU_HEIGHT)),
+        );
+
+        let weak_self = cx.entity().downgrade();
+        let on_action = Rc::new(move |action: TabContextAction, app: &mut App| {
+            let weak = weak_self.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.tab_context_menu_window = None;
+                    this.execute_tab_context_action(tab_id, action, cx);
+                });
+            })
+            .detach();
+        });
+
+        self.tab_context_menu_opening = true;
+        cx.notify();
+        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let language = self.settings.language;
+        let bg_test = is_background_test_mode();
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
+                titlebar: None,
+                focus: !bg_test,
+                show: !bg_test,
+                kind: WindowKind::PopUp,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                app_id: Some("vetra-tab-menu".to_string()),
+                ..Default::default()
+            },
+            move |win, cx| {
+                cx.new(|cx| TabContextMenuView::new(palette, language, flags, on_action, win, cx))
+            },
+        );
+
+        cx.spawn(async move |this, cx| match open_task.await {
+            Ok(handle) => {
+                if bg_test {
+                    let (popup_hwnd, sf) = handle
+                        .update(cx, |_, win, _| {
+                            (raw_window_hwnd_usize(win), win.scale_factor())
+                        })
+                        .unwrap_or((0, 1.0));
+                    show_popup_in_background_test_mode(
+                        popup_hwnd,
+                        TAB_CONTEXT_MENU_WIDTH,
+                        TAB_CONTEXT_MENU_HEIGHT,
+                        sf,
+                    );
+                    let _ = handle.update(cx, |_, win, cx| {
+                        win.refresh();
+                        cx.notify();
+                    });
+                }
+                let _ = this.update(cx, |view, _| {
+                    view.tab_context_menu_opening = false;
+                    view.tab_context_menu_window = Some(handle);
+                });
+            }
+            Err(err) => {
+                let _ = this.update(cx, |view, cx| {
+                    view.tab_context_menu_opening = false;
+                    cx.notify();
+                });
+                warn!(%err, "Failed to open tab context menu popup");
+            }
+        })
+        .detach();
+    }
+
     fn update_pointer_near_top(&mut self, near_top: bool) -> bool {
         if near_top == self.pointer_near_top {
             return false;
@@ -3430,6 +3882,7 @@ impl VetraWindow {
         cx: &mut Context<Self>,
     ) {
         self.select_state.dismiss();
+        self.close_tab_context_menu(cx);
         if let Some(existing) = self.menu_window.take() {
             let was_open = existing
                 .update(cx, |_, win, _| {
@@ -3529,6 +3982,9 @@ impl VetraWindow {
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
         if let Some(menu) = self.menu_window {
             let _ = menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
+        if let Some(tab_menu) = self.tab_context_menu_window {
+            let _ = tab_menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
         if let Some(toast) = self.fullscreen_toast_window {
             let _ = toast.update(cx, |view, _win, cx| view.set_palette(palette, cx));
@@ -3719,9 +4175,14 @@ impl VetraWindow {
                         self.tab_favicon_opacity.borrow_mut().remove(&active);
                         self.fullscreen.forget_tab(active);
                         let _ = self.engine.unload_tab(active);
-                        let next = self.state.close_tab(active);
+                        let next = self
+                            .state
+                            .close_tab_with_policy(active, self.settings.auto_load_unloaded_tabs);
                         if let Some(next_id) = next {
-                            let unloaded = self.state.activate_tab(next_id);
+                            let unloaded = self.state.activate_tab_with_policy(
+                                next_id,
+                                self.settings.auto_load_unloaded_tabs,
+                            );
                             for dead_id in unloaded {
                                 let _ = self.engine.unload_tab(dead_id);
                             }
@@ -3755,7 +4216,10 @@ impl VetraWindow {
                         && !is_tab_already_active(&self.state, target_id)
                     {
                         self.select_state.dismiss();
-                        let unloaded = self.state.activate_tab(target_id);
+                        let unloaded = self.state.activate_tab_with_policy(
+                            target_id,
+                            self.settings.auto_load_unloaded_tabs,
+                        );
                         debug!(tab_id = ?target_id, "Activated tab");
                         self.pending_reveal_tab.set(self.state.active_tab);
                         for dead_id in unloaded {
@@ -4101,7 +4565,7 @@ impl VetraWindow {
                 client_width: f32::from(window.viewport_size().width),
             },
             *self.expanded_chrome_bottom_y.borrow(),
-            self.is_menu_popup_open(cx),
+            self.is_any_popup_menu_open(cx),
         );
         if self.update_pointer_near_top(near_top) {
             cx.notify();
@@ -4435,6 +4899,14 @@ impl VetraWindow {
             let on_activate = cx.listener(move |this, _, _, cx| {
                 this.activate_tab(tab_id, cx);
             });
+            let on_right_down = cx.listener(move |this, _, _, _| {
+                this.right_pressed_tab = Some(tab_id);
+            });
+            let on_right_up = cx.listener(move |this, event: &gpui::MouseUpEvent, window, cx| {
+                if this.right_pressed_tab.take() == Some(tab_id) {
+                    this.open_tab_context_menu(tab_id, event.position, window, cx);
+                }
+            });
             let tab_motion = configure_tab_motion(
                 InteractiveMotion::new(("tab", tab_id.0), move |frame| {
                     let mut tab_el = apply_animated_interactive_style(
@@ -4451,7 +4923,9 @@ impl VetraWindow {
                     .items_center()
                     .gap(px(tab_gap_px))
                     .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX))
-                    .on_mouse_down(gpui::MouseButton::Left, on_activate);
+                    .on_mouse_down(gpui::MouseButton::Left, on_activate)
+                    .on_mouse_down(gpui::MouseButton::Right, on_right_down)
+                    .on_mouse_up(gpui::MouseButton::Right, on_right_up);
 
                     if !compact.show_title {
                         tab_el = tab_el.justify_between();
@@ -4829,15 +5303,9 @@ impl VetraWindow {
             IconGlyph::RotateCw,
             self.reload_spin_nonce,
             Box::new(cx.listener(|this, _, _, cx| {
-                if this.settings.animations {
-                    this.reload_spin_nonce = this.reload_spin_nonce.wrapping_add(1);
+                if let Some(active_id) = this.state.active_tab {
+                    this.reload_or_load_tab(active_id, cx);
                 }
-                if let Some(tab) = this.state.active_tab()
-                    && !tab.is_internal()
-                {
-                    let _ = this.engine.reload(tab.id);
-                }
-                cx.notify();
             })),
         );
         let strings = self.settings.language.strings();
@@ -5054,10 +5522,16 @@ impl VetraWindow {
         let viewport_guard = self.viewport_guard.clone();
         let active_tab = self.state.active_tab().cloned();
         let active_internal = active_tab.as_ref().and_then(|t| t.internal_page());
+        let active_unloaded_web = active_tab
+            .as_ref()
+            .filter(|t| !t.is_internal() && t.lifecycle == TabLifecycle::Unloaded)
+            .cloned();
         let backend_name = self.engine.backend_name();
         let is_fullscreen = self.visual_fullscreen();
-        let web_fullscreen_backdrop =
-            is_fullscreen && active_internal.is_none() && backend_name != "stub";
+        let web_fullscreen_backdrop = is_fullscreen
+            && active_internal.is_none()
+            && active_unloaded_web.is_none()
+            && backend_name != "stub";
 
         let cef_extra_reserve_logical = if !is_fullscreen
             && self.tab_bar_slide.cef_reserves_tab_bar()
@@ -5095,7 +5569,9 @@ impl VetraWindow {
                                     *attached = true;
                                     *last_viewport.borrow_mut() = rect;
                                     if let Some(ref tab) = active_tab {
-                                        if tab.is_internal() {
+                                        if tab.is_internal()
+                                            || tab.lifecycle == TabLifecycle::Unloaded
+                                        {
                                             let _ = engine_rc.set_active_tab(None);
                                         } else {
                                             debug!(tab_id = ?tab.id, url = %tab.url, "Ensuring initial tab loaded");
@@ -5164,6 +5640,7 @@ impl VetraWindow {
                         animations: self.settings.animations,
                         restore_previous_tabs: self.settings.restore_previous_tabs,
                         auto_hide_tabs: self.settings.auto_hide_tabs,
+                        auto_load_unloaded_tabs: self.settings.auto_load_unloaded_tabs,
                         tab_min_width_lower_px: resolve_theme_min_tab_width_px(&self.stylesheet),
                         tab_min_width: self.settings.tab_min_width,
                         tab_max_width_px: self.settings.tab_max_width_px,
@@ -5198,6 +5675,12 @@ impl VetraWindow {
                         })),
                         on_toggle_auto_hide: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_auto_hide_tabs(!this.settings.auto_hide_tabs, cx);
+                        })),
+                        on_toggle_auto_load_unloaded: Box::new(cx.listener(|this, _, _, cx| {
+                            this.set_auto_load_unloaded_tabs(
+                                !this.settings.auto_load_unloaded_tabs,
+                                cx,
+                            );
                         })),
                         on_change_tab_min_width: Rc::new(cx.listener(
                             |this, event: &SliderChangeEvent, _window, cx| {
@@ -5280,6 +5763,32 @@ impl VetraWindow {
                     )
                 }
             };
+        } else if let Some(unloaded_tab) = active_unloaded_web {
+            let palette = UiPalette::from_stylesheet(&self.stylesheet);
+            let target_id = unloaded_tab.id;
+            let page_overlay = div().absolute().inset_0().on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.address_focused {
+                        this.address_focused = false;
+                        this.address_dragging = false;
+                        cx.notify();
+                    }
+                }),
+            );
+            let placeholder_data = UnloadedTabPageData {
+                tab_id: target_id,
+                palette,
+                language: self.settings.language,
+                title: unloaded_tab.title,
+                url: unloaded_tab.url,
+                favicon: self.tab_favicons.get(&target_id).cloned(),
+            };
+            let on_load = Box::new(cx.listener(move |this, _, _, cx| {
+                this.reload_or_load_tab(target_id, cx);
+            }));
+            container = container
+                .child(page_overlay.child(render_unloaded_tab_page(placeholder_data, on_load)));
         } else if backend_name == "stub" {
             let url = self
                 .state
@@ -5329,6 +5838,12 @@ impl Render for VetraWindow {
                 cx.listener(|this, _, _, _| {
                     this.address_dragging = false;
                     *this.tab_scroll_hold_task.borrow_mut() = None;
+                }),
+            )
+            .on_mouse_up(
+                gpui::MouseButton::Right,
+                cx.listener(|this, _, _, _| {
+                    this.right_pressed_tab = None;
                 }),
             );
         let visual_fullscreen = self.visual_fullscreen();
@@ -5984,10 +6499,7 @@ fn render_static_tab_leading_visual(
 }
 
 fn is_tab_already_active(state: &BrowserState, id: TabId) -> bool {
-    state.active_tab == Some(id)
-        && state
-            .active_tab()
-            .is_some_and(|t| t.id == id && t.lifecycle == TabLifecycle::Active)
+    state.active_tab == Some(id) && state.tabs.iter().any(|t| t.id == id)
 }
 
 fn sync_active_tab_to_engine(state: &BrowserState, engine: &dyn WebEngine, host_attached: bool) {
@@ -5995,7 +6507,7 @@ fn sync_active_tab_to_engine(state: &BrowserState, engine: &dyn WebEngine, host_
         return;
     }
     if let Some(tab) = state.active_tab() {
-        if tab.is_internal() {
+        if tab.is_internal() || tab.lifecycle == TabLifecycle::Unloaded {
             let _ = engine.set_active_tab(None);
             let _ = engine.focus_host();
         } else {
@@ -6026,7 +6538,16 @@ struct TabSwitchCtx<'a> {
 }
 
 impl TabSwitchCtx<'_> {
+    #[cfg(test)]
     fn activate(&mut self, id: TabId) -> TabActivationOutcome {
+        self.activate_with_policy(id, true)
+    }
+
+    fn activate_with_policy(
+        &mut self,
+        id: TabId,
+        auto_load_unloaded: bool,
+    ) -> TabActivationOutcome {
         if is_tab_already_active(self.state, id) {
             let select_dismissed = self.select_state.dismiss();
             let focus_cleared = *self.address_focused || *self.address_dragging;
@@ -6040,14 +6561,23 @@ impl TabSwitchCtx<'_> {
         }
 
         let _ = self.select_state.dismiss();
-        let unloaded = self.state.activate_tab(id);
+        let unloaded = self.state.activate_tab_with_policy(id, auto_load_unloaded);
         self.finish_activated_tab(id, unloaded)
     }
 
+    #[cfg(test)]
     fn close_and_sync(&mut self, id: TabId) -> Option<TabActivationOutcome> {
+        self.close_and_sync_with_policy(id, true)
+    }
+
+    fn close_and_sync_with_policy(
+        &mut self,
+        id: TabId,
+        auto_load_unloaded: bool,
+    ) -> Option<TabActivationOutcome> {
         let prev_active = self.state.active_tab;
         let _ = self.engine.unload_tab(id);
-        let next_id = self.state.close_tab(id)?;
+        let next_id = self.state.close_tab_with_policy(id, auto_load_unloaded)?;
         if prev_active != Some(next_id) {
             let _ = self.select_state.dismiss();
             Some(self.finish_activated_tab(next_id, Vec::new()))
@@ -8173,5 +8703,198 @@ mod tests {
         assert!(state.tabs[2].favicon_png.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
+        use crate::dialogs::{
+            TAB_CONTEXT_MENU_HEIGHT, TAB_CONTEXT_MENU_WIDTH, TabContextMenuFlags,
+            clamp_context_menu_origin, resolve_tab_context_menu_flags,
+        };
+
+        let mut state = BrowserState::default();
+        let t1 = state.open_tab("https://one.test", true);
+
+        // Single active live web tab: reload & unload enabled; unload-others, close-others, close-right disabled.
+        assert_eq!(
+            resolve_tab_context_menu_flags(&state, t1),
+            Some(TabContextMenuFlags {
+                can_reload: true,
+                can_copy_address: true,
+                can_unload_tab: true,
+                can_unload_others: false,
+                can_close_others: false,
+                can_close_right: false,
+            })
+        );
+
+        let t2_unloaded = state.open_tab("https://two.test", false);
+        let t3_settings = state.open_tab("vetra://settings", false);
+
+        // Background unloaded tab in the middle: reload enabled, unload-tab disabled,
+        // unload-others enabled (t1 is still live!), close-others & close-right enabled.
+        assert_eq!(
+            resolve_tab_context_menu_flags(&state, t2_unloaded),
+            Some(TabContextMenuFlags {
+                can_reload: true,
+                can_copy_address: true,
+                can_unload_tab: false,
+                can_unload_others: true,
+                can_close_others: true,
+                can_close_right: true,
+            })
+        );
+
+        // Rightmost internal Settings tab: reload & unload-tab disabled, close-right disabled.
+        assert_eq!(
+            resolve_tab_context_menu_flags(&state, t3_settings),
+            Some(TabContextMenuFlags {
+                can_reload: false,
+                can_copy_address: true,
+                can_unload_tab: false,
+                can_unload_others: true,
+                can_close_others: true,
+                can_close_right: false,
+            })
+        );
+
+        // Clamping keeps popup inside display edges and flips upward when bottom-docked.
+        assert_eq!(
+            clamp_context_menu_origin(
+                120.0,
+                32.0,
+                TAB_CONTEXT_MENU_WIDTH,
+                TAB_CONTEXT_MENU_HEIGHT,
+                0.0,
+                0.0,
+                1920.0,
+                1080.0,
+            ),
+            (120.0, 32.0)
+        );
+        let (rx, ry) = clamp_context_menu_origin(
+            1850.0,
+            1050.0,
+            TAB_CONTEXT_MENU_WIDTH,
+            TAB_CONTEXT_MENU_HEIGHT,
+            0.0,
+            0.0,
+            1920.0,
+            1080.0,
+        );
+        assert_eq!(rx, 1920.0 - TAB_CONTEXT_MENU_WIDTH - 4.0);
+        assert_eq!(ry, 1050.0 - TAB_CONTEXT_MENU_HEIGHT);
+    }
+
+    #[test]
+    fn switching_to_unloaded_tab_with_auto_load_disabled_hides_engine_view_until_explicit_load() {
+        use super::*;
+        use raw_window_handle::RawWindowHandle;
+        use vetra_engine::EngineError;
+
+        #[derive(Default)]
+        struct TrackingEngine {
+            loaded: RefCell<Vec<TabId>>,
+            active: Cell<Option<TabId>>,
+        }
+
+        impl WebEngine for TrackingEngine {
+            fn backend_name(&self) -> &'static str {
+                "tracking"
+            }
+            fn attach_host(&self, _: RawWindowHandle, _: ViewportRect) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn ensure_tab_loaded(&self, tab_id: TabId, _: &str) -> Result<(), EngineError> {
+                self.loaded.borrow_mut().push(tab_id);
+                Ok(())
+            }
+            fn set_active_tab(&self, tab_id: Option<TabId>) -> Result<(), EngineError> {
+                self.active.set(tab_id);
+                Ok(())
+            }
+            fn set_viewport(&self, _: ViewportRect) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn navigate(&self, _: TabId, _: &str) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn go_back(&self, _: TabId) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn go_forward(&self, _: TabId) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn reload(&self, _: TabId) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn unload_tab(&self, _: TabId) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn tick(&self) {}
+            fn drain_events(&self) -> Vec<EngineEvent> {
+                Vec::new()
+            }
+            fn shutdown(&self) {}
+        }
+
+        let mut state = BrowserState::default();
+        let t1 = state.open_tab("https://live.example", true);
+        let t2 = state.open_tab("https://sleeping.example", false);
+        let engine = TrackingEngine::default();
+        sync_active_tab_to_engine(&state, &engine, true);
+        assert_eq!(*engine.loaded.borrow(), vec![t1]);
+        assert_eq!(engine.active.get(), Some(t1));
+
+        let mut select_state = SelectState::default();
+        let mut address_input = TextInputState::new("https://live.example");
+        let mut address_focused = false;
+        let mut address_dragging = false;
+        let pending_reveal_tab = Cell::new(None);
+        let mut script_engine = None;
+
+        // 1. Activate unloaded `t2` with `auto_load_unloaded = false`:
+        //    engine hides live view (`set_active_tab(None)`) without loading `t2`!
+        let out = TabSwitchCtx {
+            state: &mut state,
+            select_state: &mut select_state,
+            address_input: &mut address_input,
+            address_focused: &mut address_focused,
+            address_dragging: &mut address_dragging,
+            pending_reveal_tab: &pending_reveal_tab,
+            engine: &engine,
+            host_attached: true,
+            script_engine: &mut script_engine,
+        }
+        .activate_with_policy(t2, false);
+        assert!(out.switched);
+        assert_eq!(state.active_tab, Some(t2));
+        assert_eq!(state.tab_mut(t2).unwrap().lifecycle, TabLifecycle::Unloaded);
+        assert_eq!(*engine.loaded.borrow(), vec![t1]);
+        assert_eq!(engine.active.get(), None);
+
+        // 2. Clicking the already-selected unloaded tab chip again does NOT wake it.
+        let repeat = TabSwitchCtx {
+            state: &mut state,
+            select_state: &mut select_state,
+            address_input: &mut address_input,
+            address_focused: &mut address_focused,
+            address_dragging: &mut address_dragging,
+            pending_reveal_tab: &pending_reveal_tab,
+            engine: &engine,
+            host_attached: true,
+            script_engine: &mut script_engine,
+        }
+        .activate_with_policy(t2, true);
+        assert!(!repeat.switched);
+        assert_eq!(state.tab_mut(t2).unwrap().lifecycle, TabLifecycle::Unloaded);
+        assert_eq!(*engine.loaded.borrow(), vec![t1]);
+
+        // 3. Explicit load (placeholder "Load" button / Reload) wakes `t2` in the engine.
+        let _ = state.load_active_tab();
+        sync_active_tab_to_engine(&state, &engine, true);
+        assert_eq!(state.tab_mut(t2).unwrap().lifecycle, TabLifecycle::Active);
+        assert_eq!(*engine.loaded.borrow(), vec![t1, t2]);
+        assert_eq!(engine.active.get(), Some(t2));
     }
 }

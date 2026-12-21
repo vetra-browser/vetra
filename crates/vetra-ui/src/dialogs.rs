@@ -4,19 +4,22 @@ use gpui::{
 };
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use vetra_core::{Language, map_key_to_us_qwerty};
+use vetra_core::{BrowserState, Language, TabId, TabLifecycle, map_key_to_us_qwerty};
 
 use crate::motion::{
     FULLSCREEN_TOAST_HEIGHT_PX, FULLSCREEN_TOAST_TOP_OFFSET_PX, FullscreenToastMotion,
 };
 use crate::widgets::{
-    IconButton, IconGlyph, MENU_POPUP_DEFAULT_WIDTH, MenuItem, PopupShell, TextLink, UiLabel,
-    UiPalette, menu_popup_height, sync_window_hover_state,
+    Divider, IconButton, IconGlyph, MENU_POPUP_DEFAULT_WIDTH, MenuItem, PopupShell, TextLink,
+    UiLabel, UiPalette, menu_popup_height, sync_window_hover_state,
 };
 use crate::{raw_window_hwnd_usize, sync_fullscreen_toast_hwnd};
 
 pub const MENU_POPUP_WIDTH: f32 = MENU_POPUP_DEFAULT_WIDTH;
 pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(2, 0);
+
+pub const TAB_CONTEXT_MENU_WIDTH: f32 = 236.0;
+pub const TAB_CONTEXT_MENU_HEIGHT: f32 = menu_popup_height(9, 2);
 
 pub const FULLSCREEN_TOAST_HEIGHT: f32 = FULLSCREEN_TOAST_HEIGHT_PX;
 const FULLSCREEN_TOAST_TEXT_SIZE_PX: f32 = 14.0;
@@ -153,6 +156,222 @@ impl Render for MenuPopupView {
                         on_about(cx);
                     })),
             )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabContextAction {
+    NewTabRight,
+    Reload,
+    Duplicate,
+    CopyAddress,
+    UnloadTab,
+    UnloadOtherTabs,
+    CloseTab,
+    CloseOtherTabs,
+    CloseTabsToRight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabContextMenuFlags {
+    pub can_reload: bool,
+    pub can_copy_address: bool,
+    pub can_unload_tab: bool,
+    pub can_unload_others: bool,
+    pub can_close_others: bool,
+    pub can_close_right: bool,
+}
+
+pub fn resolve_tab_context_menu_flags(
+    state: &BrowserState,
+    tab_id: TabId,
+) -> Option<TabContextMenuFlags> {
+    let idx = state.tabs.iter().position(|t| t.id == tab_id)?;
+    let tab = &state.tabs[idx];
+    let is_internal = tab.is_internal();
+    Some(TabContextMenuFlags {
+        can_reload: !is_internal,
+        can_copy_address: !tab.url.trim().is_empty(),
+        can_unload_tab: !is_internal && tab.lifecycle != TabLifecycle::Unloaded,
+        can_unload_others: state.can_unload_other_tabs(tab_id),
+        can_close_others: state.tabs.len() > 1,
+        can_close_right: idx + 1 < state.tabs.len(),
+    })
+}
+
+pub fn clamp_context_menu_origin(
+    cursor_x: f32,
+    cursor_y: f32,
+    popup_w: f32,
+    popup_h: f32,
+    area_x: f32,
+    area_y: f32,
+    area_w: f32,
+    area_h: f32,
+) -> (f32, f32) {
+    const EDGE_MARGIN_PX: f32 = 4.0;
+    let min_x = area_x + EDGE_MARGIN_PX;
+    let min_y = area_y + EDGE_MARGIN_PX;
+    let max_right = area_x + area_w - EDGE_MARGIN_PX;
+    let max_bottom = area_y + area_h - EDGE_MARGIN_PX;
+
+    let x = if cursor_x + popup_w > max_right {
+        (max_right - popup_w).max(min_x)
+    } else {
+        cursor_x.max(min_x)
+    };
+    let y = if cursor_y + popup_h > max_bottom {
+        (cursor_y - popup_h).max(min_y)
+    } else {
+        cursor_y.max(min_y)
+    };
+    (x, y)
+}
+
+pub struct TabContextMenuView {
+    focus_handle: FocusHandle,
+    was_active: bool,
+    palette: UiPalette,
+    language: Language,
+    flags: TabContextMenuFlags,
+    on_action: Rc<dyn Fn(TabContextAction, &mut App)>,
+}
+
+impl TabContextMenuView {
+    pub fn new(
+        palette: UiPalette,
+        language: Language,
+        flags: TabContextMenuFlags,
+        on_action: Rc<dyn Fn(TabContextAction, &mut App)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        let was_active = window.is_window_active();
+
+        cx.observe_window_activation(window, |this, window, _cx| {
+            if window.is_window_active() {
+                this.was_active = true;
+            } else if this.was_active {
+                window.remove_window();
+            }
+        })
+        .detach();
+
+        Self {
+            focus_handle,
+            was_active,
+            palette,
+            language,
+            flags,
+            on_action,
+        }
+    }
+
+    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        cx.notify();
+    }
+
+    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.language = language;
+        cx.notify();
+    }
+}
+
+impl Render for TabContextMenuView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let strings = self.language.strings();
+        let flags = self.flags;
+        let make_item = |id: &'static str,
+                         label: &'static str,
+                         hint: Option<&'static str>,
+                         enabled: bool,
+                         action: TabContextAction| {
+            let cb = self.on_action.clone();
+            let mut item = MenuItem::new(id, label)
+                .palette(p)
+                .disabled(!enabled)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.was_active = false;
+                    window.remove_window();
+                    cb(action, cx);
+                }));
+            if let Some(h) = hint {
+                item = item.hint(h);
+            }
+            item
+        };
+
+        PopupShell::new(self.focus_handle.clone())
+            .palette(p)
+            .child(make_item(
+                "tab-ctx-new-right",
+                strings.tab_menu_new_tab_right,
+                None,
+                true,
+                TabContextAction::NewTabRight,
+            ))
+            .child(make_item(
+                "tab-ctx-reload",
+                strings.tab_menu_reload,
+                None,
+                flags.can_reload,
+                TabContextAction::Reload,
+            ))
+            .child(make_item(
+                "tab-ctx-duplicate",
+                strings.tab_menu_duplicate,
+                None,
+                true,
+                TabContextAction::Duplicate,
+            ))
+            .child(make_item(
+                "tab-ctx-copy-url",
+                strings.tab_menu_copy_url,
+                None,
+                flags.can_copy_address,
+                TabContextAction::CopyAddress,
+            ))
+            .child(Divider::menu().palette(p))
+            .child(make_item(
+                "tab-ctx-unload",
+                strings.tab_menu_unload,
+                None,
+                flags.can_unload_tab,
+                TabContextAction::UnloadTab,
+            ))
+            .child(make_item(
+                "tab-ctx-unload-others",
+                strings.tab_menu_unload_others,
+                None,
+                flags.can_unload_others,
+                TabContextAction::UnloadOtherTabs,
+            ))
+            .child(Divider::menu().palette(p))
+            .child(make_item(
+                "tab-ctx-close",
+                strings.tab_menu_close,
+                Some("Ctrl+W"),
+                true,
+                TabContextAction::CloseTab,
+            ))
+            .child(make_item(
+                "tab-ctx-close-others",
+                strings.tab_menu_close_others,
+                None,
+                flags.can_close_others,
+                TabContextAction::CloseOtherTabs,
+            ))
+            .child(make_item(
+                "tab-ctx-close-right",
+                strings.tab_menu_close_right,
+                None,
+                flags.can_close_right,
+                TabContextAction::CloseTabsToRight,
+            ))
     }
 }
 

@@ -1,12 +1,13 @@
 use gpui::{
-    Animation, AnimationExt, App, IntoElement, MouseDownEvent, ScrollHandle, SharedString, Window,
-    div, prelude::*, px,
+    Animation, AnimationExt, App, IntoElement, MouseDownEvent, RenderImage, ScrollHandle,
+    SharedString, Window, div, img, prelude::*, px,
 };
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 use vetra_core::{
     Language, TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX,
-    TAB_MIN_WIDTH_UPPER_PX, TabMinWidth,
+    TAB_MIN_WIDTH_UPPER_PX, TabId, TabMinWidth,
 };
 
 use crate::credits_data::{
@@ -17,10 +18,10 @@ use crate::motion::{
     m3_emphasized_decelerate, spatial_fast_spring,
 };
 use crate::widgets::{
-    ABOUT_APP_ICON_SIZE_PX, AppIcon, ClickHandler, DisclosureCard, Divider,
+    ABOUT_APP_ICON_SIZE_PX, AppIcon, Button, ClickHandler, DisclosureCard, Divider,
     FLUENT_SCROLLBAR_THICKNESS_PX, IconGlyph, KeyValueRow, LicenseNoticeBox, SectionHeader, Select,
     SelectOption, SettingRow, SettingToggleRow, Slider, SliderChangeHandler, SmoothScrollHandle,
-    TextLink, UiPalette, VectorIcon, VerticalScrollbar,
+    TextLink, UiLabel, UiPalette, VectorIcon, VerticalScrollbar,
 };
 
 pub type SelectDismissHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
@@ -94,6 +95,7 @@ pub struct SettingsPageData {
     pub animations: bool,
     pub restore_previous_tabs: bool,
     pub auto_hide_tabs: bool,
+    pub auto_load_unloaded_tabs: bool,
     pub tab_min_width_lower_px: u16,
     pub tab_min_width: TabMinWidth,
     pub tab_max_width_px: u16,
@@ -107,6 +109,7 @@ pub struct SettingsPageActions {
     pub on_toggle_animations: ClickHandler,
     pub on_toggle_restore_tabs: ClickHandler,
     pub on_toggle_auto_hide: ClickHandler,
+    pub on_toggle_auto_load_unloaded: ClickHandler,
     pub on_change_tab_min_width: SliderChangeHandler,
     pub on_change_tab_max_width: SliderChangeHandler,
     pub on_open_settings_file: ClickHandler,
@@ -126,6 +129,7 @@ pub fn render_settings_page(
         animations,
         restore_previous_tabs,
         auto_hide_tabs,
+        auto_load_unloaded_tabs,
         tab_min_width_lower_px,
         tab_min_width,
         tab_max_width_px,
@@ -138,6 +142,7 @@ pub fn render_settings_page(
         on_toggle_animations,
         on_toggle_restore_tabs,
         on_toggle_auto_hide,
+        on_toggle_auto_load_unloaded,
         on_change_tab_min_width,
         on_change_tab_max_width,
         on_open_settings_file,
@@ -225,6 +230,16 @@ pub fn render_settings_page(
             .on_click(on_toggle_auto_hide),
         )
         .child(
+            SettingToggleRow::new(
+                "setting-auto-load-unloaded-tabs",
+                s.settings_auto_load_unloaded_tabs_title,
+                auto_load_unloaded_tabs,
+            )
+            .description(s.settings_auto_load_unloaded_tabs_description)
+            .palette(palette)
+            .on_click(on_toggle_auto_load_unloaded),
+        )
+        .child(
             SettingRow::new(
                 "setting-tab-min-width",
                 s.settings_tab_min_width_title,
@@ -294,6 +309,165 @@ pub fn render_settings_page(
         },
         body,
     )
+}
+
+pub struct UnloadedTabPageData {
+    pub tab_id: TabId,
+    pub palette: UiPalette,
+    pub language: Language,
+    pub title: String,
+    pub url: String,
+    pub favicon: Option<Arc<RenderImage>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnloadedTabCardSpec {
+    display_title: String,
+    url_subtitle: Option<String>,
+    description: &'static str,
+    load_button_label: &'static str,
+}
+
+fn unloaded_tab_card_spec(data: &UnloadedTabPageData) -> UnloadedTabCardSpec {
+    let s = data.language.strings();
+    let trimmed_title = data.title.trim();
+    let trimmed_url = data.url.trim();
+    let display_title = if !trimmed_title.is_empty() {
+        trimmed_title.to_string()
+    } else if !trimmed_url.is_empty() {
+        trimmed_url.to_string()
+    } else {
+        s.new_tab.to_string()
+    };
+    let url_subtitle =
+        (!trimmed_url.is_empty() && trimmed_url != display_title).then(|| trimmed_url.to_string());
+
+    UnloadedTabCardSpec {
+        display_title,
+        url_subtitle,
+        description: s.unloaded_tab_description,
+        load_button_label: s.unloaded_tab_load_button,
+    }
+}
+
+pub fn render_unloaded_tab_page(
+    data: UnloadedTabPageData,
+    on_load: ClickHandler,
+) -> impl IntoElement {
+    let spec = unloaded_tab_card_spec(&data);
+    let UnloadedTabPageData {
+        tab_id,
+        palette,
+        favicon,
+        ..
+    } = data;
+
+    let leading_icon = if let Some(fav_img) = favicon {
+        div()
+            .w(px(20.0))
+            .h(px(20.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(img(fav_img).w(px(18.0)).h(px(18.0)).opacity(0.82))
+    } else {
+        div()
+            .w(px(20.0))
+            .h(px(20.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(palette.text_muted)
+            .child(VectorIcon::new(IconGlyph::Globe).size(18.0))
+    };
+
+    let mut title_block = div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(leading_icon)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(20.0))
+                        .line_height(px(28.0))
+                        .text_color(palette.text_strong)
+                        .child(UiLabel::new(SharedString::from(spec.display_title))),
+                ),
+        );
+    if let Some(url_text) = spec.url_subtitle {
+        title_block = title_block.child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(14.0))
+                .line_height(px(20.0))
+                .text_color(palette.text_subtle)
+                .child(UiLabel::new(SharedString::from(url_text))),
+        );
+    }
+
+    let card = div()
+        .w_full()
+        .max_w(px(460.0))
+        .px(px(28.0))
+        .py(px(24.0))
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .bg(palette.card_bg)
+        .border_1()
+        .border_color(palette.card_border)
+        .rounded(px(12.0))
+        .child(title_block)
+        .child(
+            div()
+                .w_full()
+                .text_size(px(14.0))
+                .line_height(px(20.0))
+                .text_color(palette.text_muted)
+                .child(spec.description),
+        )
+        .child(
+            div().pt(px(4.0)).flex().flex_row().items_center().child(
+                Button::new(("unloaded-tab-load-btn", tab_id.0), spec.load_button_label)
+                    .primary()
+                    .icon(IconGlyph::RotateCw)
+                    .palette(palette)
+                    .on_click(on_load),
+            ),
+        )
+        .with_animation(
+            ("unloaded-tab-card-enter", tab_id.0),
+            Animation::new(PAGE_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
+            |el, t| el.opacity(t).mt(px(8.0 * (1.0 - t))),
+        );
+
+    div()
+        .id(("unloaded-tab-page", tab_id.0))
+        .size_full()
+        .px(px(24.0))
+        .py(px(24.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(palette.window_bg)
+        .text_color(palette.text_primary)
+        .child(card)
 }
 
 pub const APP_AUTHOR_LABEL: &str = "Alexander Popov (AlexWayfer)";
@@ -986,6 +1160,71 @@ mod tests {
                         on_open_url: Rc::new(|_, _, _| {}),
                         on_toggle_section: Rc::new(|_, _, _| {}),
                     },
+                )
+                .into_any_element();
+            }
+        }
+    }
+
+    #[test]
+    fn unloaded_tab_placeholder_pairs_favicon_with_site_title_without_redundant_heading() {
+        use super::{
+            UnloadedTabCardSpec, UnloadedTabPageData, render_unloaded_tab_page,
+            unloaded_tab_card_spec,
+        };
+
+        let ru_with_url = UnloadedTabPageData {
+            tab_id: TabId(7),
+            palette: UiPalette::dark(),
+            language: Language::Russian,
+            title: "Rust Programming Language".to_string(),
+            url: "https://www.rust-lang.org".to_string(),
+            favicon: None,
+        };
+        assert_eq!(
+            unloaded_tab_card_spec(&ru_with_url),
+            UnloadedTabCardSpec {
+                display_title: "Rust Programming Language".to_string(),
+                url_subtitle: Some("https://www.rust-lang.org".to_string()),
+                description: "Страница выгружена из памяти. Загрузите её снова, когда она понадобится.",
+                load_button_label: "Загрузить",
+            }
+        );
+
+        let en_same_title_and_url = UnloadedTabPageData {
+            tab_id: TabId(8),
+            palette: UiPalette::dark(),
+            language: Language::English,
+            title: "https://example.com".to_string(),
+            url: "https://example.com".to_string(),
+            favicon: None,
+        };
+        assert_eq!(
+            unloaded_tab_card_spec(&en_same_title_and_url),
+            UnloadedTabCardSpec {
+                display_title: "https://example.com".to_string(),
+                url_subtitle: None,
+                description: "This page was unloaded from memory. Load it again whenever you need it.",
+                load_button_label: "Load",
+            }
+        );
+
+        for lang in Language::ALL {
+            for (title, url) in [
+                ("Rust Programming Language", "https://www.rust-lang.org"),
+                ("https://example.com", "https://example.com"),
+                ("", ""),
+            ] {
+                let _el = render_unloaded_tab_page(
+                    UnloadedTabPageData {
+                        tab_id: TabId(7),
+                        palette: UiPalette::dark(),
+                        language: *lang,
+                        title: title.to_string(),
+                        url: url.to_string(),
+                        favicon: None,
+                    },
+                    Box::new(|_, _, _| {}),
                 )
                 .into_any_element();
             }

@@ -3832,3 +3832,280 @@ vetra.log("smoke-switch-activated-tab0");
         "unexpected RefCell/panic/FATAL during tab switch smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn tab_context_menu_unloads_active_tab_to_placeholder_reloads_and_respects_auto_load_setting() {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, IsWindow, PostMessageW, SendMessageW, WM_CLOSE, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    };
+
+    const MK_LBUTTON_WPARAM: usize = 0x0001;
+    const MK_RBUTTON_WPARAM: usize = 0x0002;
+
+    fn client_dims(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, i32) {
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        ((rc.right - rc.left).max(0), (rc.bottom - rc.top).max(0))
+    }
+
+    fn pack_lparam(x: i32, y: i32) -> isize {
+        ((y as isize) << 16) | ((x as isize) & 0xFFFF)
+    }
+
+    let _live_guard = lock_live_smoke();
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let work_dir = unique_work_dir("tab-context-menu");
+    let profile_dir = work_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+
+    let stdout_path = work_dir.join("stdout.log");
+    let stderr_path = work_dir.join("stderr.log");
+    let stdout_file = File::create(&stdout_path).expect("create stdout.log");
+    let stderr_file = File::create(&stderr_path).expect("create stderr.log");
+
+    let mut child = Command::new(bin)
+        .current_dir(&work_dir)
+        .arg("about:blank")
+        .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .env("VETRA_LOG", "debug")
+        .env("VETRA_PROFILE_DIR", &profile_dir)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn vetra binary");
+    let pid = child.id();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
+    let mut gpui_hwnd = std::ptr::null_mut();
+    while Instant::now() < ready_deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "vetra exited prematurely before CEF child HWND appeared"
+        );
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("GPUI window opened") {
+            let parent = find_live_gpui_window_hwnd(pid);
+            if !find_cef_widget_child_hwnd(parent).is_null() {
+                gpui_hwnd = parent;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        !gpui_hwnd.is_null(),
+        "expected initial GPUI window and live CEF child HWND"
+    );
+
+    // Paint the hidden main window so `#tab-bar` hitboxes are populated, then right-click Tab 0.
+    unsafe {
+        let _ = SendMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+    }
+    let mut menu_hwnd = std::ptr::null_mut();
+    let open_deadline = Instant::now() + Duration::from_secs(4);
+    let tab0_lparam = pack_lparam(48, 16);
+    unsafe {
+        let _ = PostMessageW(gpui_hwnd, WM_RBUTTONDOWN, MK_RBUTTON_WPARAM, tab0_lparam);
+        let _ = PostMessageW(gpui_hwnd, WM_RBUTTONUP, 0, tab0_lparam);
+    }
+    while Instant::now() < open_deadline {
+        let candidate = find_secondary_gpui_window_hwnd(pid, gpui_hwnd);
+        if !candidate.is_null() {
+            let (mw, mh) = client_dims(candidate);
+            if (200..=550).contains(&mw) && (280..=720).contains(&mh) {
+                menu_hwnd = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let opened_menu_1 = !menu_hwnd.is_null();
+
+    // Click "Unload tab" (item 5: center at logical y = 156 out of 312 total height).
+    let mut unloaded_active_to_placeholder = false;
+    if opened_menu_1 {
+        let (mw, mh) = client_dims(menu_hwnd);
+        let scale = (mh as f32 / 312.0).max(0.5);
+        let item_x = (mw / 2).max(16);
+        let unload_y = (156.0 * scale).round() as i32;
+        let unload_lparam = pack_lparam(item_x, unload_y);
+        unsafe {
+            let _ = SendMessageW(menu_hwnd, WM_PAINT, 0, 0);
+            let _ = PostMessageW(menu_hwnd, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, unload_lparam);
+            let _ = PostMessageW(menu_hwnd, WM_LBUTTONUP, 0, unload_lparam);
+        }
+        let unload_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < unload_deadline {
+            unsafe {
+                if IsWindow(menu_hwnd) != 0 {
+                    let _ = PostMessageW(menu_hwnd, WM_PAINT, 0, 0);
+                }
+                let _ = PostMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+            }
+            if find_secondary_gpui_window_hwnd(pid, gpui_hwnd).is_null()
+                && find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+            {
+                unloaded_active_to_placeholder = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    // Right-click the unloaded active Tab 0 again -> click "Reload" (item 2: logical y = 53) to wake it.
+    let mut reloaded_from_context_menu = false;
+    if unloaded_active_to_placeholder {
+        unsafe {
+            let _ = SendMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+            let _ = PostMessageW(gpui_hwnd, WM_RBUTTONDOWN, MK_RBUTTON_WPARAM, tab0_lparam);
+            let _ = PostMessageW(gpui_hwnd, WM_RBUTTONUP, 0, tab0_lparam);
+        }
+        let mut menu2 = std::ptr::null_mut();
+        let menu2_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < menu2_deadline {
+            let candidate = find_secondary_gpui_window_hwnd(pid, gpui_hwnd);
+            if !candidate.is_null() {
+                let (mw, mh) = client_dims(candidate);
+                if (200..=550).contains(&mw) && (280..=720).contains(&mh) {
+                    menu2 = candidate;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !menu2.is_null() {
+            let (mw, mh) = client_dims(menu2);
+            let scale = (mh as f32 / 312.0).max(0.5);
+            let reload_lparam = pack_lparam((mw / 2).max(16), (53.0 * scale).round() as i32);
+            unsafe {
+                let _ = SendMessageW(menu2, WM_PAINT, 0, 0);
+                let _ = PostMessageW(menu2, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, reload_lparam);
+                let _ = PostMessageW(menu2, WM_LBUTTONUP, 0, reload_lparam);
+            }
+            let wake_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < wake_deadline {
+                unsafe {
+                    if IsWindow(menu2) != 0 {
+                        let _ = PostMessageW(menu2, WM_PAINT, 0, 0);
+                    }
+                    let _ = PostMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+                }
+                if find_secondary_gpui_window_hwnd(pid, gpui_hwnd).is_null()
+                    && !find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+                {
+                    reloaded_from_context_menu = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+    }
+
+    // Turn `auto_load_unloaded_tabs = false` via live settings.cfg hot-reload, open Tab 1,
+    // unload inactive Tab 0, and switch back to Tab 0 -> must stay on placeholder (no live CEF HWND)!
+    std::fs::write(
+        profile_dir.join("settings.cfg"),
+        "language = en\nanimations = true\nauto_hide_tabs = false\nrestore_previous_tabs = true\nauto_load_unloaded_tabs = false\n",
+    )
+    .expect("write settings.cfg with auto_load_unloaded_tabs = false");
+
+    let settings_deadline = Instant::now() + Duration::from_secs(4);
+    let mut saw_settings_reload = false;
+    while Instant::now() < settings_deadline {
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("Hot-reloaded settings.cfg") {
+            saw_settings_reload = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    std::fs::write(
+        profile_dir.join("init.js"),
+        r#"
+vetra.tabs.open("about:blank");
+vetra.tabs.unloadInactive();
+vetra.tabs.activate(0);
+vetra.log("smoke-switched-to-unloaded-tab0");
+"#,
+    )
+    .expect("write init.js switching to unloaded tab 0");
+
+    let mut stayed_on_placeholder = false;
+    let placeholder_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < placeholder_deadline {
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("smoke-switched-to-unloaded-tab0")
+            && find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+        {
+            stayed_on_placeholder = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    unsafe {
+        let _ = PostMessageW(gpui_hwnd, WM_CLOSE, 0, 0);
+    }
+    let exit_deadline = Instant::now() + Duration::from_secs(8);
+    let mut exited_cleanly = false;
+    while Instant::now() < exit_deadline {
+        if let Some(status) = child.try_wait().expect("poll exit") {
+            exited_cleanly = status.success();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    if !exited_cleanly {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    assert!(
+        opened_menu_1,
+        "expected right-click on tab to open TabContextMenuView popup window\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        unloaded_active_to_placeholder,
+        "expected clicking 'Unload tab' on active tab to close menu and tear down visible CEF HWND into placeholder\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        reloaded_from_context_menu,
+        "expected clicking 'Reload' in context menu on unloaded active tab to recreate live CEF HWND\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        saw_settings_reload && stayed_on_placeholder,
+        "expected switching to unloaded tab with auto_load_unloaded_tabs=false to keep CEF HWND hidden on placeholder (reloaded_cfg={saw_settings_reload}, placeholder={stayed_on_placeholder})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        exited_cleanly,
+        "vetra hung or failed on clean WM_CLOSE exit\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("RefCell")
+            && !stderr.contains("RefCell")
+            && !stderr.contains("panicked")
+            && !stderr.contains("FATAL"),
+        "unexpected RefCell/panic/FATAL during tab context menu smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+}
