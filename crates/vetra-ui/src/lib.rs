@@ -2035,6 +2035,7 @@ struct VetraWindow {
     menu_popup_opening: bool,
     menu_window: Option<WindowHandle<MenuPopupView>>,
     right_pressed_tab: Option<TabId>,
+    middle_pressed_tab: Option<TabId>,
     tab_context_menu_opening: bool,
     tab_context_menu_window: Option<WindowHandle<TabContextMenuView>>,
     fullscreen_toast_opening: bool,
@@ -2339,6 +2340,7 @@ impl VetraWindow {
             menu_popup_opening: false,
             menu_window: None,
             right_pressed_tab: None,
+            middle_pressed_tab: None,
             tab_context_menu_opening: false,
             tab_context_menu_window: None,
             fullscreen_toast_opening: false,
@@ -5270,6 +5272,14 @@ impl VetraWindow {
             let on_activate = cx.listener(move |this, _, _, cx| {
                 this.activate_tab(tab_id, cx);
             });
+            let on_middle_down = cx.listener(move |this, _, _, _| {
+                this.middle_pressed_tab = Some(tab_id);
+            });
+            let on_middle_up = cx.listener(move |this, _, _, cx| {
+                if this.middle_pressed_tab.take() == Some(tab_id) {
+                    this.close_tab(tab_id, cx);
+                }
+            });
             let on_right_down = cx.listener(move |this, _, _, _| {
                 this.right_pressed_tab = Some(tab_id);
             });
@@ -5295,6 +5305,8 @@ impl VetraWindow {
                     .gap(px(tab_gap_px))
                     .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX))
                     .on_mouse_down(gpui::MouseButton::Left, on_activate)
+                    .on_mouse_down(gpui::MouseButton::Middle, on_middle_down)
+                    .on_mouse_up(gpui::MouseButton::Middle, on_middle_up)
                     .on_mouse_down(gpui::MouseButton::Right, on_right_down)
                     .on_mouse_up(gpui::MouseButton::Right, on_right_up);
 
@@ -6308,6 +6320,12 @@ impl Render for VetraWindow {
                 cx.listener(|this, _, _, _| {
                     this.address_dragging = false;
                     *this.tab_scroll_hold_task.borrow_mut() = None;
+                }),
+            )
+            .on_mouse_up(
+                gpui::MouseButton::Middle,
+                cx.listener(|this, _, _, _| {
+                    this.middle_pressed_tab = None;
                 }),
             )
             .on_mouse_up(
