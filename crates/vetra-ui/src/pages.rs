@@ -1,6 +1,7 @@
 use gpui::{
-    Animation, AnimationExt, App, IntoElement, MouseDownEvent, RenderImage, ScrollHandle,
-    ShapedLine, SharedString, Window, div, img, prelude::*, px,
+    Animation, AnimationExt, App, ClickEvent, IntoElement, MouseButton, MouseDownEvent,
+    MouseUpEvent, RenderImage, ScrollHandle, ShapedLine, SharedString, Window, div, img,
+    prelude::*, px,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -9,9 +10,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 use vetra_core::{
-    Language, ShortcutAction, ShortcutBindings, ShortcutGroup, TAB_MAX_WIDTH_LOWER_PX,
-    TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabId, TabMinWidth,
-    format_shortcut_display,
+    CivilDate, HistoryClearRange, HistoryEntryId, HistoryRetention, Language, ShortcutAction,
+    ShortcutBindings, ShortcutGroup, TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX,
+    TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabId, TabMinWidth, format_shortcut_display,
 };
 
 use crate::credits_data::{
@@ -23,12 +24,12 @@ use crate::motion::{
 };
 use crate::widgets::{
     ABOUT_APP_ICON_SIZE_PX, AnimatedCollapse, AnimatedHorizontalReveal, AppIcon, Button,
-    ButtonSize, CaptionText, ClickHandler, DisclosureCard, Divider, FLUENT_SCROLLBAR_THICKNESS_PX,
-    IconButton, IconGlyph, KeyValueRow, LicenseNoticeBox, SearchInput, SectionHeader, Select,
-    SelectOption, SettingRow, SettingToggleRow, ShortcutActionRow, ShortcutAppendChipSpec,
-    ShortcutBindingChipSpec, ShortcutConflictBanner, ShortcutEmptyChipSpec, SidebarNavItem, Slider,
-    SliderChangeHandler, SmoothScrollHandle, TextInputMouseDownHandler, TextLink, UiLabel,
-    UiPalette, VectorIcon, VerticalScrollbar,
+    ButtonSize, ButtonVariant, CaptionText, Checkbox, ClickHandler, DisclosureCard, Divider,
+    FLUENT_SCROLLBAR_THICKNESS_PX, IconButton, IconGlyph, KeyValueRow, LicenseNoticeBox,
+    SearchInput, SectionHeader, Select, SelectOption, SettingRow, SettingToggleRow,
+    ShortcutActionRow, ShortcutAppendChipSpec, ShortcutBindingChipSpec, ShortcutConflictBanner,
+    ShortcutEmptyChipSpec, SidebarNavItem, Slider, SliderChangeHandler, SmoothScrollHandle,
+    TextInputMouseDownHandler, TextLink, UiLabel, UiPalette, VectorIcon, VerticalScrollbar,
 };
 
 pub const SETTINGS_SIDEBAR_WIDTH_PX: f32 = 236.0;
@@ -82,7 +83,41 @@ pub type SelectSettingsSectionHandler = Rc<dyn Fn(&SettingsSection, &mut Window,
 
 pub type SelectDismissHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
 pub type LanguageSelectHandler = Rc<dyn Fn(&Language, &mut Window, &mut App)>;
+pub type HistoryRetentionSelectHandler = Rc<dyn Fn(&HistoryRetention, &mut Window, &mut App)>;
+pub type HistoryClearRangeSelectHandler = Rc<dyn Fn(&HistoryClearRange, &mut Window, &mut App)>;
 pub type OpenUrlHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+
+pub const fn history_retention_label(
+    retention: HistoryRetention,
+    language: Language,
+) -> &'static str {
+    let s = language.strings();
+    match retention {
+        HistoryRetention::Never => s.history_retention_never,
+        HistoryRetention::Days1 => s.history_retention_1d,
+        HistoryRetention::Days3 => s.history_retention_3d,
+        HistoryRetention::Week1 => s.history_retention_1w,
+        HistoryRetention::Weeks2 => s.history_retention_2w,
+        HistoryRetention::Month1 => s.history_retention_1m,
+        HistoryRetention::Months3 => s.history_retention_3m,
+        HistoryRetention::Months6 => s.history_retention_6m,
+        HistoryRetention::Year1 => s.history_retention_1y,
+        HistoryRetention::Forever => s.history_retention_forever,
+    }
+}
+
+pub const fn history_clear_range_label(
+    range: HistoryClearRange,
+    language: Language,
+) -> &'static str {
+    let s = language.strings();
+    match range {
+        HistoryClearRange::LastHour => s.history_clear_range_hour,
+        HistoryClearRange::Today => s.history_clear_range_today,
+        HistoryClearRange::Last7Days => s.history_clear_range_7d,
+        HistoryClearRange::AllTime => s.history_clear_range_all,
+    }
+}
 pub type ToggleSectionHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 pub type StartShortcutRecordHandler =
     Rc<dyn Fn(&(ShortcutAction, Option<usize>), &mut Window, &mut App)>;
@@ -180,9 +215,11 @@ pub struct SettingsPageData {
     pub smooth_scroll: SmoothScrollHandle,
     pub overlay_scrollbars: bool,
     pub language_select_open: bool,
+    pub history_retention_select_open: bool,
     pub animations: bool,
     pub system_window_frame: bool,
     pub restore_previous_tabs: bool,
+    pub history_retention: HistoryRetention,
     pub auto_hide_tabs: bool,
     pub auto_load_unloaded_tabs: bool,
     pub tab_min_width_lower_px: u16,
@@ -212,6 +249,9 @@ pub struct SettingsPageActions {
     pub on_toggle_animations: ClickHandler,
     pub on_toggle_system_window_frame: ClickHandler,
     pub on_toggle_restore_tabs: ClickHandler,
+    pub on_toggle_history_retention_select: ClickHandler,
+    pub on_dismiss_history_retention_select: SelectDismissHandler,
+    pub on_select_history_retention: HistoryRetentionSelectHandler,
     pub on_toggle_auto_hide: ClickHandler,
     pub on_toggle_auto_load_unloaded: ClickHandler,
     pub on_change_tab_min_width: SliderChangeHandler,
@@ -467,6 +507,7 @@ struct SettingsSearchMatches {
     general_animations: bool,
     general_system_frame: bool,
     general_restore_tabs: bool,
+    general_history_retention: bool,
     general_file: bool,
     tabs_auto_hide: bool,
     tabs_auto_load: bool,
@@ -481,6 +522,7 @@ impl SettingsSearchMatches {
             || self.general_animations
             || self.general_system_frame
             || self.general_restore_tabs
+            || self.general_history_retention
             || self.general_file
     }
 
@@ -559,6 +601,17 @@ fn collect_settings_search_matches(
                 s.settings_restore_tabs_description,
             ],
         ),
+        general_history_retention: {
+            let mut fields = vec![
+                general_title,
+                s.settings_history_retention_title,
+                s.settings_history_retention_description,
+            ];
+            for r in HistoryRetention::ALL {
+                fields.push(history_retention_label(r, language));
+            }
+            settings_search_matches(query, &fields)
+        },
         general_file: settings_search_matches(
             query,
             &[general_title, s.settings_file_label, settings_path],
@@ -612,9 +665,11 @@ pub fn render_settings_page(
         smooth_scroll,
         overlay_scrollbars,
         language_select_open,
+        history_retention_select_open,
         animations,
         system_window_frame,
         restore_previous_tabs,
+        history_retention,
         auto_hide_tabs,
         auto_load_unloaded_tabs,
         tab_min_width_lower_px,
@@ -643,6 +698,9 @@ pub fn render_settings_page(
         on_toggle_animations,
         on_toggle_system_window_frame,
         on_toggle_restore_tabs,
+        on_toggle_history_retention_select,
+        on_dismiss_history_retention_select,
+        on_select_history_retention,
         on_toggle_auto_hide,
         on_toggle_auto_load_unloaded,
         on_change_tab_min_width,
@@ -672,6 +730,29 @@ pub fn render_settings_page(
         language_control = language_control.option(
             SelectOption::new(opt_id, candidate.autonym(), candidate == language)
                 .on_click(move |_, window, cx| cb(&candidate, window, cx)),
+        );
+    }
+
+    let mut retention_control = Select::new(
+        "setting-history-retention-select",
+        history_retention_select_open,
+    )
+    .palette(palette)
+    .on_toggle(on_toggle_history_retention_select)
+    .on_dismiss(on_dismiss_history_retention_select);
+    for candidate in HistoryRetention::ALL {
+        let opt_id = SharedString::from(format!(
+            "setting-history-retention-{}",
+            candidate.config_key()
+        ));
+        let cb = on_select_history_retention.clone();
+        retention_control = retention_control.option(
+            SelectOption::new(
+                opt_id,
+                history_retention_label(candidate, language),
+                candidate == history_retention,
+            )
+            .on_click(move |_, window, cx| cb(&candidate, window, cx)),
         );
     }
 
@@ -757,6 +838,7 @@ pub fn render_settings_page(
                 general_animations: active_section == SettingsSection::General,
                 general_system_frame: active_section == SettingsSection::General,
                 general_restore_tabs: active_section == SettingsSection::General,
+                general_history_retention: active_section == SettingsSection::General,
                 general_file: active_section == SettingsSection::General,
                 tabs_auto_hide: active_section == SettingsSection::TabsAndPanels,
                 tabs_auto_load: active_section == SettingsSection::TabsAndPanels,
@@ -783,135 +865,154 @@ pub fn render_settings_page(
             on_cancel_shortcut_edit(&dummy, window, cx);
         });
 
-        let general_section = AnimatedCollapse::new("search-section-general", has_general, move || {
-            div()
-                .w_full()
-                .pb(px(12.0))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .pb(px(16.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(16.0))
-                        .child(
-                            div()
-                                .text_size(px(26.0))
-                                .line_height(px(34.0))
-                                .text_color(palette.text_strong)
-                                .child(s.settings_section_general),
+        let general_section =
+            AnimatedCollapse::new("search-section-general", has_general, move || {
+                div()
+                    .w_full()
+                    .pb(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .pb(px(16.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(16.0))
+                            .child(
+                                div()
+                                    .text_size(px(26.0))
+                                    .line_height(px(34.0))
+                                    .text_color(palette.text_strong)
+                                    .child(s.settings_section_general),
+                            )
+                            .child(Divider::dialog().palette(palette)),
+                    )
+                    .child(
+                        AnimatedCollapse::new(
+                            "search-row-language",
+                            matches.general_language,
+                            move || {
+                                div().w_full().pb(px(16.0)).child(
+                                    SettingRow::new(
+                                        "setting-language",
+                                        s.settings_language_title,
+                                        language_control,
+                                    )
+                                    .description(s.settings_language_description)
+                                    .palette(palette),
+                                )
+                            },
                         )
-                        .child(Divider::dialog().palette(palette)),
-                )
-                .child(
-                    AnimatedCollapse::new(
-                        "search-row-language",
-                        matches.general_language,
-                        move || {
-                            div().w_full().pb(px(16.0)).child(
-                                SettingRow::new(
-                                    "setting-language",
-                                    s.settings_language_title,
-                                    language_control,
-                                )
-                                .description(s.settings_language_description)
-                                .palette(palette),
-                            )
-                        },
+                        .fast(true),
                     )
-                    .fast(true),
-                )
-                .child(
-                    AnimatedCollapse::new(
-                        "search-row-animations",
-                        matches.general_animations,
-                        move || {
-                            div().w_full().pb(px(16.0)).child(
-                                SettingToggleRow::new(
-                                    "setting-animations",
-                                    s.settings_animations_title,
-                                    animations,
+                    .child(
+                        AnimatedCollapse::new(
+                            "search-row-animations",
+                            matches.general_animations,
+                            move || {
+                                div().w_full().pb(px(16.0)).child(
+                                    SettingToggleRow::new(
+                                        "setting-animations",
+                                        s.settings_animations_title,
+                                        animations,
+                                    )
+                                    .description(s.settings_animations_description)
+                                    .palette(palette)
+                                    .on_click(on_toggle_animations),
                                 )
-                                .description(s.settings_animations_description)
-                                .palette(palette)
-                                .on_click(on_toggle_animations),
-                            )
-                        },
+                            },
+                        )
+                        .fast(true),
                     )
-                    .fast(true),
-                )
-                .child(
-                    AnimatedCollapse::new(
-                        "search-row-system-frame",
-                        matches.general_system_frame,
-                        move || {
-                            div().w_full().pb(px(16.0)).child(
-                                SettingToggleRow::new(
-                                    "setting-system-window-frame",
-                                    s.settings_system_window_frame_title,
-                                    system_window_frame,
+                    .child(
+                        AnimatedCollapse::new(
+                            "search-row-system-frame",
+                            matches.general_system_frame,
+                            move || {
+                                div().w_full().pb(px(16.0)).child(
+                                    SettingToggleRow::new(
+                                        "setting-system-window-frame",
+                                        s.settings_system_window_frame_title,
+                                        system_window_frame,
+                                    )
+                                    .description(s.settings_system_window_frame_description)
+                                    .palette(palette)
+                                    .on_click(on_toggle_system_window_frame),
                                 )
-                                .description(s.settings_system_window_frame_description)
-                                .palette(palette)
-                                .on_click(on_toggle_system_window_frame),
-                            )
-                        },
+                            },
+                        )
+                        .fast(true),
                     )
-                    .fast(true),
-                )
-                .child(
-                    AnimatedCollapse::new(
-                        "search-row-restore-tabs",
-                        matches.general_restore_tabs,
-                        move || {
-                            div().w_full().pb(px(16.0)).child(
-                                SettingToggleRow::new(
-                                    "setting-restore-previous-tabs",
-                                    s.settings_restore_tabs_title,
-                                    restore_previous_tabs,
+                    .child(
+                        AnimatedCollapse::new(
+                            "search-row-restore-tabs",
+                            matches.general_restore_tabs,
+                            move || {
+                                div().w_full().pb(px(16.0)).child(
+                                    SettingToggleRow::new(
+                                        "setting-restore-previous-tabs",
+                                        s.settings_restore_tabs_title,
+                                        restore_previous_tabs,
+                                    )
+                                    .description(s.settings_restore_tabs_description)
+                                    .palette(palette)
+                                    .on_click(on_toggle_restore_tabs),
                                 )
-                                .description(s.settings_restore_tabs_description)
-                                .palette(palette)
-                                .on_click(on_toggle_restore_tabs),
-                            )
-                        },
+                            },
+                        )
+                        .fast(true),
                     )
-                    .fast(true),
-                )
-                .child(
-                    AnimatedCollapse::new(
-                        "search-row-settings-file",
-                        matches.general_file,
-                        move || {
-                            div()
-                                .w_full()
-                                .pt(px(6.0))
-                                .pb(px(16.0))
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(14.0))
-                                .line_height(px(20.0))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_color(palette.text_muted)
-                                        .child(s.settings_file_label),
+                    .child(
+                        AnimatedCollapse::new(
+                            "search-row-history-retention",
+                            matches.general_history_retention,
+                            move || {
+                                div().w_full().pb(px(16.0)).child(
+                                    SettingRow::new(
+                                        "setting-history-retention",
+                                        s.settings_history_retention_title,
+                                        retention_control,
+                                    )
+                                    .description(s.settings_history_retention_description)
+                                    .palette(palette),
                                 )
-                                .child(
-                                    TextLink::new("settings-file-link", settings_path)
-                                        .palette(palette)
-                                        .on_click(on_open_settings_file),
-                                )
-                        },
+                            },
+                        )
+                        .fast(true),
                     )
-                    .fast(true),
-                )
-        })
-        .fast(true);
+                    .child(
+                        AnimatedCollapse::new(
+                            "search-row-settings-file",
+                            matches.general_file,
+                            move || {
+                                div()
+                                    .w_full()
+                                    .pt(px(6.0))
+                                    .pb(px(16.0))
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(14.0))
+                                    .line_height(px(20.0))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(palette.text_muted)
+                                            .child(s.settings_file_label),
+                                    )
+                                    .child(
+                                        TextLink::new("settings-file-link", settings_path)
+                                            .palette(palette)
+                                            .on_click(on_open_settings_file),
+                                    )
+                            },
+                        )
+                        .fast(true),
+                    )
+            })
+            .fast(true);
 
         let tabs_section = AnimatedCollapse::new("search-section-tabs", has_tabs, move || {
             div()
@@ -1028,8 +1129,7 @@ pub fn render_settings_page(
         })
         .fast(true);
 
-        let matched_set: HashSet<ShortcutAction> =
-            matches.shortcut_actions.into_iter().collect();
+        let matched_set: HashSet<ShortcutAction> = matches.shortcut_actions.into_iter().collect();
         let all_shortcuts_default = shortcuts.is_all_default();
         let shortcuts_section =
             AnimatedCollapse::new("search-section-shortcuts", has_shortcuts, move || {
@@ -1112,8 +1212,7 @@ pub fn render_settings_page(
                         .copied()
                         .filter(|a| a.group() == direct_group)
                         .collect();
-                    let direct_has_match =
-                        direct_actions.iter().any(|a| matched_set.contains(a));
+                    let direct_has_match = direct_actions.iter().any(|a| matched_set.contains(a));
                     let sub_has_match = collapsible_group.is_some_and(|sg| {
                         ShortcutAction::ALL
                             .iter()
@@ -1129,16 +1228,15 @@ pub fn render_settings_page(
                     let reset_g = on_reset_shortcut_action.clone();
                     let conf_g = confirm_rc.clone();
                     let can_g = cancel_rc.clone();
-                    let toggle_numbered = collapsible_group
-                        .and_then(|_| on_toggle_numbered_opt.take());
+                    let toggle_numbered =
+                        collapsible_group.and_then(|_| on_toggle_numbered_opt.take());
 
                     col = col.child(
                         AnimatedCollapse::new(
                             SharedString::from(format!("search-shortcut-group-{block_idx}")),
                             group_open,
                             move || {
-                                let mut group_col =
-                                    div().w_full().pb(px(10.0)).flex().flex_col();
+                                let mut group_col = div().w_full().pb(px(10.0)).flex().flex_col();
                                 if block_idx > 0 {
                                     group_col = group_col.pt(px(6.0));
                                 }
@@ -1218,8 +1316,7 @@ pub fn render_settings_page(
                                             }
                                             ShortcutEditState::Idle => false,
                                         };
-                                        let show_sub =
-                                            numbered_shortcuts_expanded || active_in_sub;
+                                        let show_sub = numbered_shortcuts_expanded || active_in_sub;
                                         let sub_count = ShortcutAction::ALL
                                             .iter()
                                             .filter(|a| a.group() == sub_group)
@@ -1243,13 +1340,12 @@ pub fn render_settings_page(
                                                 div().w_full().flex().flex_col().gap(px(10.0));
                                             for &action in ShortcutAction::ALL {
                                                 if action.group() == sub_group {
-                                                    sub_list = sub_list.child(
-                                                        build_shortcut_action_row(
+                                                    sub_list =
+                                                        sub_list.child(build_shortcut_action_row(
                                                             action, &sc_sub, &ed_sub, language,
                                                             palette, &st_sub, &rm_sub, &rs_sub,
                                                             &cf_sub, &cn_sub,
-                                                        ),
-                                                    );
+                                                        ));
                                                 }
                                             }
                                             sub_list
@@ -2181,6 +2277,637 @@ pub fn render_credits_page(data: CreditsPageData, actions: CreditsPageActions) -
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupCheckState {
+    Unchecked,
+    Indeterminate,
+    Checked,
+}
+
+pub fn resolve_group_check_state(
+    group_ids: &[HistoryEntryId],
+    selected: &HashSet<HistoryEntryId>,
+) -> GroupCheckState {
+    if group_ids.is_empty() {
+        return GroupCheckState::Unchecked;
+    }
+    let count = group_ids.iter().filter(|id| selected.contains(id)).count();
+    if count == 0 {
+        GroupCheckState::Unchecked
+    } else if count == group_ids.len() {
+        GroupCheckState::Checked
+    } else {
+        GroupCheckState::Indeterminate
+    }
+}
+
+pub fn apply_history_item_toggle(
+    selected: &mut HashSet<HistoryEntryId>,
+    anchor: &mut Option<HistoryEntryId>,
+    visible_ordered_ids: &[HistoryEntryId],
+    clicked_id: HistoryEntryId,
+    shift_range: bool,
+) {
+    if shift_range
+        && let Some(anchor_id) = *anchor
+        && let (Some(pos_a), Some(pos_b)) = (
+            visible_ordered_ids.iter().position(|&id| id == anchor_id),
+            visible_ordered_ids.iter().position(|&id| id == clicked_id),
+        )
+    {
+        let should_select = !selected.contains(&clicked_id);
+        let (lo, hi) = if pos_a <= pos_b {
+            (pos_a, pos_b)
+        } else {
+            (pos_b, pos_a)
+        };
+        for &id in &visible_ordered_ids[lo..=hi] {
+            if should_select {
+                selected.insert(id);
+            } else {
+                selected.remove(&id);
+            }
+        }
+        *anchor = Some(clicked_id);
+        return;
+    }
+
+    if !selected.remove(&clicked_id) {
+        selected.insert(clicked_id);
+    }
+    *anchor = Some(clicked_id);
+}
+
+pub fn apply_history_day_group_toggle(
+    selected: &mut HashSet<HistoryEntryId>,
+    group_ids: &[HistoryEntryId],
+) {
+    if group_ids.is_empty() {
+        return;
+    }
+    let all_selected = group_ids.iter().all(|id| selected.contains(id));
+    if all_selected {
+        for &id in group_ids {
+            selected.remove(&id);
+        }
+    } else {
+        for &id in group_ids {
+            selected.insert(id);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct HistoryEntryRowView {
+    pub id: HistoryEntryId,
+    pub time_text: String,
+    pub title: String,
+    pub url: String,
+    pub favicon: Option<Arc<RenderImage>>,
+    pub selected: bool,
+}
+
+#[derive(Clone)]
+pub struct HistoryDayGroupView {
+    pub date: CivilDate,
+    pub heading: String,
+    pub all_matching_ids: Vec<HistoryEntryId>,
+    pub check_state: GroupCheckState,
+    pub rows: Vec<HistoryEntryRowView>,
+}
+
+pub struct HistoryPageData {
+    pub palette: UiPalette,
+    pub language: Language,
+    pub scroll_handle: ScrollHandle,
+    pub smooth_scroll: SmoothScrollHandle,
+    pub overlay_scrollbars: bool,
+    pub retention: HistoryRetention,
+    pub clear_range: HistoryClearRange,
+    pub clear_range_select_open: bool,
+    pub total_entries_count: usize,
+    pub selected_count: usize,
+    pub remaining_hidden_count: usize,
+    pub groups: Vec<HistoryDayGroupView>,
+    pub search_query: String,
+    pub search_focused: bool,
+    pub search_cursor: usize,
+    pub search_selection: Range<usize>,
+    pub search_caret_active_at: Instant,
+    pub search_text_line: Rc<RefCell<Option<ShapedLine>>>,
+    pub search_text_origin_x: Rc<RefCell<f32>>,
+}
+
+pub type OpenHistoryEntryHandler = Rc<dyn Fn(&(String, bool), &mut Window, &mut App)>;
+pub type ToggleHistoryEntryHandler = Rc<dyn Fn(&(HistoryEntryId, bool), &mut Window, &mut App)>;
+pub type ToggleHistoryDayGroupHandler = Rc<dyn Fn(&Vec<HistoryEntryId>, &mut Window, &mut App)>;
+
+pub struct HistoryPageActions {
+    pub on_search_mouse_down: TextInputMouseDownHandler,
+    pub on_clear_search: ClickHandler,
+    pub on_toggle_clear_range_select: ClickHandler,
+    pub on_dismiss_clear_range_select: SelectDismissHandler,
+    pub on_select_clear_range: HistoryClearRangeSelectHandler,
+    pub on_request_clear_range: ClickHandler,
+    pub on_open_settings: ClickHandler,
+    pub on_open_entry: OpenHistoryEntryHandler,
+    pub on_toggle_entry: ToggleHistoryEntryHandler,
+    pub on_toggle_day_group: ToggleHistoryDayGroupHandler,
+    pub on_delete_selected: ClickHandler,
+    pub on_clear_selection: ClickHandler,
+    pub on_show_more: ClickHandler,
+}
+
+pub fn render_history_page(data: HistoryPageData, actions: HistoryPageActions) -> impl IntoElement {
+    let HistoryPageData {
+        palette,
+        language,
+        scroll_handle,
+        smooth_scroll,
+        overlay_scrollbars,
+        retention,
+        clear_range,
+        clear_range_select_open,
+        total_entries_count,
+        selected_count,
+        remaining_hidden_count,
+        groups,
+        search_query,
+        search_focused,
+        search_cursor,
+        search_selection,
+        search_caret_active_at,
+        search_text_line,
+        search_text_origin_x,
+    } = data;
+    let HistoryPageActions {
+        on_search_mouse_down,
+        on_clear_search,
+        on_toggle_clear_range_select,
+        on_dismiss_clear_range_select,
+        on_select_clear_range,
+        on_request_clear_range,
+        on_open_settings,
+        on_open_entry,
+        on_toggle_entry,
+        on_toggle_day_group,
+        on_delete_selected,
+        on_clear_selection,
+        on_show_more,
+    } = actions;
+    let s = language.strings();
+
+    let mut range_select = Select::new("history-clear-range-select", clear_range_select_open)
+        .palette(palette)
+        .on_toggle(on_toggle_clear_range_select)
+        .on_dismiss(on_dismiss_clear_range_select);
+    for candidate in HistoryClearRange::ALL {
+        let opt_id = match candidate {
+            HistoryClearRange::LastHour => "history-range-1h",
+            HistoryClearRange::Today => "history-range-today",
+            HistoryClearRange::Last7Days => "history-range-7d",
+            HistoryClearRange::AllTime => "history-range-all",
+        };
+        let cb = on_select_clear_range.clone();
+        range_select = range_select.option(
+            SelectOption::new(
+                opt_id,
+                history_clear_range_label(candidate, language),
+                candidate == clear_range,
+            )
+            .on_click(move |_, window, cx| cb(&candidate, window, cx)),
+        );
+    }
+
+    let clear_controls = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(range_select)
+        .child(
+            Button::new("history-clear-range-btn", s.history_clear_button)
+                .size(ButtonSize::Lg)
+                .icon(IconGlyph::Trash2)
+                .disabled(total_entries_count == 0)
+                .palette(palette)
+                .on_click(on_request_clear_range),
+        );
+
+    let header = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .text_size(px(28.0))
+                .line_height(px(36.0))
+                .text_color(palette.text_strong)
+                .child(s.history_title),
+        )
+        .child(clear_controls);
+
+    let disabled_banner = AnimatedCollapse::new(
+        "history-disabled-banner-collapse",
+        retention == HistoryRetention::Never,
+        move || {
+            div()
+                .w_full()
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(palette.card_border)
+                .bg(palette.card_bg)
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(14.0))
+                .line_height(px(20.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(palette.text_muted)
+                        .child(VectorIcon::new(IconGlyph::Info).size(15.0)),
+                )
+                .child(
+                    div()
+                        .text_color(palette.text_muted)
+                        .child(s.history_disabled_notice),
+                )
+                .child(
+                    TextLink::new("history-open-settings-link", s.history_open_settings_link)
+                        .palette(palette)
+                        .on_click(on_open_settings),
+                )
+        },
+    )
+    .fast(true);
+
+    let search_input = SearchInput::new("history-search-input", search_query.clone())
+        .placeholder(s.history_search_placeholder)
+        .focused(search_focused)
+        .cursor(search_cursor)
+        .selection(search_selection)
+        .caret_active_at(search_caret_active_at)
+        .text_metrics(search_text_line, search_text_origin_x)
+        .palette(palette)
+        .on_mouse_down(on_search_mouse_down)
+        .on_clear(on_clear_search);
+
+    let selected_label = language.format_history_selected_count(selected_count);
+    let selection_bar = AnimatedCollapse::new(
+        "history-selection-bar-collapse",
+        selected_count > 0,
+        move || {
+            div()
+                .w_full()
+                .pl(px(14.0))
+                .pr(px(8.0))
+                .py(px(8.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(palette.accent_border)
+                .bg(lerp_hsla(palette.card_bg, palette.accent_bg, 0.22))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_strong)
+                        .child(selected_label),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            Button::new("history-clear-selection-btn", s.history_clear_selection)
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Md)
+                                .palette(palette)
+                                .on_click(on_clear_selection),
+                        )
+                        .child(
+                            Button::new("history-delete-selected-btn", s.history_delete_selected)
+                                .variant(ButtonVariant::Danger)
+                                .size(ButtonSize::Md)
+                                .icon(IconGlyph::Trash2)
+                                .palette(palette)
+                                .on_click(on_delete_selected),
+                        ),
+                )
+        },
+    )
+    .fast(true);
+
+    let mut content_col = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(header)
+        .child(disabled_banner)
+        .child(search_input)
+        .child(selection_bar);
+
+    if groups.is_empty() {
+        let empty_msg = if search_query.trim().is_empty() {
+            s.history_empty
+        } else {
+            s.history_search_empty
+        };
+        content_col = content_col.child(
+            div()
+                .w_full()
+                .py(px(36.0))
+                .px(px(20.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(palette.card_border)
+                .bg(palette.card_bg)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_color(palette.text_muted)
+                        .child(VectorIcon::new(IconGlyph::History).size(24.0)),
+                )
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .text_color(palette.text_muted)
+                        .child(empty_msg),
+                ),
+        );
+    } else {
+        let mut groups_col = div().w_full().flex().flex_col().gap(px(14.0));
+        for group in groups {
+            let day_key = format!(
+                "{:04}-{:02}-{:02}",
+                group.date.year, group.date.month, group.date.day
+            );
+            let group_ids = group.all_matching_ids;
+            let day_count_label = language.format_history_entries_count(group_ids.len());
+            let group_cb_id = SharedString::from(format!("history-day-cb-{day_key}"));
+            let on_day_toggle = on_toggle_day_group.clone();
+            let group_checkbox =
+                Checkbox::new(group_cb_id, group.check_state == GroupCheckState::Checked)
+                    .indeterminate(group.check_state == GroupCheckState::Indeterminate)
+                    .palette(palette)
+                    .on_click(move |_, window, cx| on_day_toggle(&group_ids, window, cx));
+
+            let day_header = div()
+                .w_full()
+                .px(px(14.0))
+                .py(px(10.0))
+                .border_b_1()
+                .border_color(palette.divider)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(group_checkbox),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_strong)
+                                .truncate()
+                                .child(group.heading),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(13.5))
+                        .text_color(palette.text_muted)
+                        .child(day_count_label),
+                );
+
+            let mut rows_col = div().w_full().p(px(4.0)).flex().flex_col().gap(px(2.0));
+            for row in group.rows {
+                let entry_id = row.id;
+                let row_id = SharedString::from(format!("history-row-{}", entry_id.0));
+                let cb_id = SharedString::from(format!("history-cb-{}", entry_id.0));
+                let is_selected = row.selected;
+                let time_text = row.time_text;
+                let title = row.title;
+                let url = row.url;
+                let url_for_click = url.clone();
+                let url_for_middle = url.clone();
+                let favicon = row.favicon;
+
+                let on_toggle_item = on_toggle_entry.clone();
+                let on_open_click = on_open_entry.clone();
+                let on_open_middle = on_open_entry.clone();
+
+                let row_el = InteractiveMotion::new(row_id.clone(), move |frame| {
+                    let selected_bg = lerp_hsla(palette.card_bg, palette.accent_bg, 0.24);
+                    let base_bg = lerp_hsla(palette.card_bg, selected_bg, frame.active);
+                    let hover_target = if is_selected {
+                        lerp_hsla(selected_bg, palette.accent_hover_bg, 0.28)
+                    } else {
+                        palette.control_hover_bg
+                    };
+                    let blended = apply_press_tint(
+                        lerp_hsla(base_bg, hover_target, frame.hover),
+                        frame.press,
+                    );
+                    let paint_bg =
+                        frame.active > 0.002 || frame.hover > 0.002 || frame.press > 0.002;
+
+                    let leading_visual = if let Some(ref fav) = favicon {
+                        img(fav.clone())
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .flex_shrink_0()
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(palette.text_muted)
+                            .child(VectorIcon::new(IconGlyph::Globe).size(15.0))
+                            .into_any_element()
+                    };
+
+                    let toggle_cb = on_toggle_item.clone();
+                    let open_cb = on_open_click.clone();
+                    let open_mid_cb = on_open_middle.clone();
+                    let click_url = url_for_click.clone();
+                    let mid_url = url_for_middle.clone();
+
+                    let mut row_div = div()
+                        .id(row_id.clone())
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_up(MouseButton::Middle, move |_: &MouseUpEvent, window, cx| {
+                            cx.stop_propagation();
+                            open_mid_cb(&(mid_url.clone(), true), window, cx);
+                        })
+                        .on_click(move |event: &ClickEvent, window, cx| {
+                            let mods = event.modifiers();
+                            let in_new_tab = mods.control || mods.platform;
+                            open_cb(&(click_url.clone(), in_new_tab), window, cx);
+                        });
+
+                    if paint_bg {
+                        row_div = row_div.bg(blended);
+                    }
+
+                    row_div
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .child(
+                                    Checkbox::new(cb_id.clone(), is_selected)
+                                        .palette(palette)
+                                        .on_click(move |ev: &ClickEvent, window, cx| {
+                                            toggle_cb(
+                                                &(entry_id, ev.modifiers().shift),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(44.0))
+                                .flex_shrink_0()
+                                .text_size(px(13.5))
+                                .line_height(px(20.0))
+                                .text_color(palette.text_muted)
+                                .child(time_text.clone()),
+                        )
+                        .child(leading_visual)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(15.0))
+                                        .line_height(px(20.0))
+                                        .text_color(palette.text_primary)
+                                        .truncate()
+                                        .child(title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(13.5))
+                                        .line_height(px(18.0))
+                                        .text_color(palette.text_muted)
+                                        .truncate()
+                                        .child(url.clone()),
+                                ),
+                        )
+                })
+                .active(is_selected)
+                .active_spring(Some(spatial_fast_spring()));
+
+                rows_col = rows_col.child(row_el);
+            }
+
+            let card = div()
+                .w_full()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(palette.card_border)
+                .bg(palette.card_bg)
+                .flex()
+                .flex_col()
+                .child(day_header)
+                .child(rows_col);
+            groups_col = groups_col.child(card);
+        }
+        content_col = content_col.child(groups_col);
+
+        if remaining_hidden_count > 0 {
+            content_col = content_col.child(
+                div().w_full().pt(px(4.0)).flex().justify_center().child(
+                    Button::new(
+                        "history-show-more-btn",
+                        language.format_history_show_more(remaining_hidden_count),
+                    )
+                    .size(ButtonSize::Lg)
+                    .palette(palette)
+                    .on_click(on_show_more),
+                ),
+            );
+        }
+    }
+
+    page_shell(
+        PageShellConfig {
+            scroll_id: "page-scroll-history",
+            scrollbar_id: "page-scrollbar-history",
+            scroll_handle,
+            smooth_scroll,
+            overlay_scrollbars,
+            anim_id: "page-enter-history",
+            palette,
+        },
+        content_col,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2415,9 +3142,11 @@ mod tests {
                             smooth_scroll: new_smooth_scroll_handle(),
                             overlay_scrollbars: false,
                             language_select_open: false,
+                            history_retention_select_open: false,
                             animations: true,
                             system_window_frame: false,
                             restore_previous_tabs: true,
+                            history_retention: HistoryRetention::Forever,
                             auto_hide_tabs: false,
                             auto_load_unloaded_tabs: true,
                             tab_min_width_lower_px: 34,
@@ -2446,6 +3175,9 @@ mod tests {
                             on_toggle_animations: Box::new(|_, _, _| {}),
                             on_toggle_system_window_frame: Box::new(|_, _, _| {}),
                             on_toggle_restore_tabs: Box::new(|_, _, _| {}),
+                            on_toggle_history_retention_select: Box::new(|_, _, _| {}),
+                            on_dismiss_history_retention_select: Box::new(|_, _, _| {}),
+                            on_select_history_retention: Rc::new(|_, _, _| {}),
                             on_toggle_auto_hide: Box::new(|_, _, _| {}),
                             on_toggle_auto_load_unloaded: Box::new(|_, _, _| {}),
                             on_change_tab_min_width: Rc::new(|_, _, _| {}),
@@ -2480,22 +3212,209 @@ mod tests {
         );
 
         let bindings = ShortcutBindings::default();
-        let ru_yo = collect_settings_search_matches("вперед", Language::Russian, "settings.cfg", &bindings);
+        let ru_yo =
+            collect_settings_search_matches("вперед", Language::Russian, "settings.cfg", &bindings);
         assert!(ru_yo.shortcut_actions.contains(&ShortcutAction::GoForward));
 
-        let by_combo = collect_settings_search_matches("ctrl+w", Language::English, "settings.cfg", &bindings);
-        assert!(by_combo.shortcut_actions.contains(&ShortcutAction::CloseTab));
+        let by_combo =
+            collect_settings_search_matches("ctrl+w", Language::English, "settings.cfg", &bindings);
+        assert!(
+            by_combo
+                .shortcut_actions
+                .contains(&ShortcutAction::CloseTab)
+        );
 
-        let numbered = collect_settings_search_matches("tab 3", Language::English, "settings.cfg", &bindings);
-        assert!(numbered.shortcut_actions.contains(&ShortcutAction::SelectTab3));
+        let numbered =
+            collect_settings_search_matches("tab 3", Language::English, "settings.cfg", &bindings);
+        assert!(
+            numbered
+                .shortcut_actions
+                .contains(&ShortcutAction::SelectTab3)
+        );
 
-        let width_ru = collect_settings_search_matches("ширина вкладки", Language::Russian, "settings.cfg", &bindings);
+        let width_ru = collect_settings_search_matches(
+            "ширина вкладки",
+            Language::Russian,
+            "settings.cfg",
+            &bindings,
+        );
         assert!(width_ru.tabs_min_width);
         assert!(width_ru.tabs_max_width);
         assert!(!width_ru.general_language);
 
-        let empty = collect_settings_search_matches("zzzznotfound123", Language::English, "settings.cfg", &bindings);
+        let retention_ru = collect_settings_search_matches(
+            "бессрочно",
+            Language::Russian,
+            "settings.cfg",
+            &bindings,
+        );
+        assert!(retention_ru.general_history_retention);
+        let hist_shortcut =
+            collect_settings_search_matches("ctrl+h", Language::English, "settings.cfg", &bindings);
+        assert!(
+            hist_shortcut
+                .shortcut_actions
+                .contains(&ShortcutAction::OpenHistory)
+        );
+
+        let empty = collect_settings_search_matches(
+            "zzzznotfound123",
+            Language::English,
+            "settings.cfg",
+            &bindings,
+        );
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn history_page_selection_supports_single_shift_range_and_day_group_toggles() {
+        let ids = [
+            HistoryEntryId(10),
+            HistoryEntryId(9),
+            HistoryEntryId(8),
+            HistoryEntryId(7),
+            HistoryEntryId(6),
+        ];
+        let mut selected = HashSet::new();
+        let mut anchor = None;
+
+        // Single click on index 1 (id 9)
+        apply_history_item_toggle(&mut selected, &mut anchor, &ids, HistoryEntryId(9), false);
+        assert_eq!(selected.len(), 1);
+        assert!(selected.contains(&HistoryEntryId(9)));
+
+        // Shift+Click on index 3 (id 7) checks range [9, 8, 7]
+        apply_history_item_toggle(&mut selected, &mut anchor, &ids, HistoryEntryId(7), true);
+        assert_eq!(
+            selected,
+            [HistoryEntryId(9), HistoryEntryId(8), HistoryEntryId(7)]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            resolve_group_check_state(&ids, &selected),
+            GroupCheckState::Indeterminate
+        );
+
+        // Shift+Click on an already-selected item (id 8) unchecks range [7, 8]
+        apply_history_item_toggle(&mut selected, &mut anchor, &ids, HistoryEntryId(8), true);
+        assert_eq!(selected, [HistoryEntryId(9)].into_iter().collect());
+
+        // Day group toggle: selects all when partially selected, then clears all when fully selected
+        apply_history_day_group_toggle(&mut selected, &ids[..3]);
+        assert_eq!(
+            resolve_group_check_state(&ids[..3], &selected),
+            GroupCheckState::Checked
+        );
+        apply_history_day_group_toggle(&mut selected, &ids[..3]);
+        assert_eq!(
+            resolve_group_check_state(&ids[..3], &selected),
+            GroupCheckState::Unchecked
+        );
+    }
+
+    #[test]
+    fn history_page_renders_empty_and_grouped_states_in_all_languages() {
+        for &lang in Language::ALL {
+            for retention in [HistoryRetention::Forever, HistoryRetention::Never] {
+                let _empty = render_history_page(
+                    HistoryPageData {
+                        palette: UiPalette::dark(),
+                        language: lang,
+                        scroll_handle: ScrollHandle::new(),
+                        smooth_scroll: new_smooth_scroll_handle(),
+                        overlay_scrollbars: false,
+                        retention,
+                        clear_range: HistoryClearRange::AllTime,
+                        clear_range_select_open: false,
+                        total_entries_count: 0,
+                        selected_count: 0,
+                        remaining_hidden_count: 0,
+                        groups: Vec::new(),
+                        search_query: String::new(),
+                        search_focused: false,
+                        search_cursor: 0,
+                        search_selection: 0..0,
+                        search_caret_active_at: Instant::now(),
+                        search_text_line: Rc::new(RefCell::new(None)),
+                        search_text_origin_x: Rc::new(RefCell::new(0.0)),
+                    },
+                    HistoryPageActions {
+                        on_search_mouse_down: Box::new(|_, _, _| {}),
+                        on_clear_search: Box::new(|_, _, _| {}),
+                        on_toggle_clear_range_select: Box::new(|_, _, _| {}),
+                        on_dismiss_clear_range_select: Box::new(|_, _, _| {}),
+                        on_select_clear_range: Rc::new(|_, _, _| {}),
+                        on_request_clear_range: Box::new(|_, _, _| {}),
+                        on_open_settings: Box::new(|_, _, _| {}),
+                        on_open_entry: Rc::new(|_, _, _| {}),
+                        on_toggle_entry: Rc::new(|_, _, _| {}),
+                        on_toggle_day_group: Rc::new(|_, _, _| {}),
+                        on_delete_selected: Box::new(|_, _, _| {}),
+                        on_clear_selection: Box::new(|_, _, _| {}),
+                        on_show_more: Box::new(|_, _, _| {}),
+                    },
+                )
+                .into_any_element();
+
+                let _populated = render_history_page(
+                    HistoryPageData {
+                        palette: UiPalette::dark(),
+                        language: lang,
+                        scroll_handle: ScrollHandle::new(),
+                        smooth_scroll: new_smooth_scroll_handle(),
+                        overlay_scrollbars: false,
+                        retention,
+                        clear_range: HistoryClearRange::Today,
+                        clear_range_select_open: true,
+                        total_entries_count: 25,
+                        selected_count: 1,
+                        remaining_hidden_count: 24,
+                        groups: vec![HistoryDayGroupView {
+                            date: CivilDate {
+                                year: 2026,
+                                month: 12,
+                                day: 22,
+                            },
+                            heading: "Today".to_string(),
+                            all_matching_ids: vec![HistoryEntryId(1), HistoryEntryId(2)],
+                            check_state: GroupCheckState::Indeterminate,
+                            rows: vec![HistoryEntryRowView {
+                                id: HistoryEntryId(1),
+                                time_text: "22:30".to_string(),
+                                title: "Rust Programming Language".to_string(),
+                                url: "https://www.rust-lang.org/".to_string(),
+                                favicon: None,
+                                selected: true,
+                            }],
+                        }],
+                        search_query: String::new(),
+                        search_focused: false,
+                        search_cursor: 0,
+                        search_selection: 0..0,
+                        search_caret_active_at: Instant::now(),
+                        search_text_line: Rc::new(RefCell::new(None)),
+                        search_text_origin_x: Rc::new(RefCell::new(0.0)),
+                    },
+                    HistoryPageActions {
+                        on_search_mouse_down: Box::new(|_, _, _| {}),
+                        on_clear_search: Box::new(|_, _, _| {}),
+                        on_toggle_clear_range_select: Box::new(|_, _, _| {}),
+                        on_dismiss_clear_range_select: Box::new(|_, _, _| {}),
+                        on_select_clear_range: Rc::new(|_, _, _| {}),
+                        on_request_clear_range: Box::new(|_, _, _| {}),
+                        on_open_settings: Box::new(|_, _, _| {}),
+                        on_open_entry: Rc::new(|_, _, _| {}),
+                        on_toggle_entry: Rc::new(|_, _, _| {}),
+                        on_toggle_day_group: Rc::new(|_, _, _| {}),
+                        on_delete_selected: Box::new(|_, _, _| {}),
+                        on_clear_selection: Box::new(|_, _, _| {}),
+                        on_show_more: Box::new(|_, _, _| {}),
+                    },
+                )
+                .into_any_element();
+            }
+        }
     }
 
     #[test]

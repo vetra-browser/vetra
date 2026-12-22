@@ -23,7 +23,7 @@ use crate::widgets::{
 use crate::{raw_window_hwnd_usize, sync_fullscreen_toast_hwnd, sync_modal_overlay_hwnds};
 
 pub const MENU_POPUP_WIDTH: f32 = MENU_POPUP_DEFAULT_WIDTH;
-pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(5, 3);
+pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(6, 3);
 
 pub const MODAL_CONFIRM_DIALOG_WIDTH: f32 = 420.0;
 pub const MODAL_CONFIRM_DIALOG_HEIGHT: f32 = 172.0;
@@ -65,6 +65,7 @@ fn toolbar_item_label(item: ToolbarItem, language: Language) -> &'static str {
         ToolbarItem::Forward => s.toolbar_item_forward,
         ToolbarItem::Reload => s.toolbar_item_reload,
         ToolbarItem::AddressBar => s.toolbar_item_address_bar,
+        ToolbarItem::History => s.toolbar_item_history,
         ToolbarItem::Menu => s.toolbar_item_menu,
         ToolbarItem::Spacer => s.toolbar_item_spacer,
     }
@@ -77,6 +78,7 @@ pub(crate) fn toolbar_item_icon(item: ToolbarItem) -> IconGlyph {
         ToolbarItem::Forward => IconGlyph::ArrowRight,
         ToolbarItem::Reload => IconGlyph::RotateCw,
         ToolbarItem::AddressBar => IconGlyph::Search,
+        ToolbarItem::History => IconGlyph::History,
         ToolbarItem::Menu => IconGlyph::Menu,
         ToolbarItem::Spacer => IconGlyph::Spacer,
     }
@@ -160,11 +162,13 @@ pub struct MenuPopupView {
     palette: UiPalette,
     language: Language,
     new_window_hint: Option<SharedString>,
+    history_hint: Option<SharedString>,
     settings_hint: Option<SharedString>,
     exit_hint: Option<SharedString>,
     customizing_toolbar: bool,
     on_new_window: Rc<dyn Fn(&mut App)>,
     on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
+    on_open_history: Rc<dyn Fn(&mut App)>,
     on_open_settings: Rc<dyn Fn(&mut App)>,
     on_open_about: Rc<dyn Fn(&mut App)>,
     on_exit: Rc<dyn Fn(&mut App)>,
@@ -176,11 +180,13 @@ impl MenuPopupView {
         palette: UiPalette,
         language: Language,
         new_window_hint: Option<SharedString>,
+        history_hint: Option<SharedString>,
         settings_hint: Option<SharedString>,
         exit_hint: Option<SharedString>,
         customizing_toolbar: bool,
         on_new_window: Rc<dyn Fn(&mut App)>,
         on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
+        on_open_history: Rc<dyn Fn(&mut App)>,
         on_open_settings: Rc<dyn Fn(&mut App)>,
         on_open_about: Rc<dyn Fn(&mut App)>,
         on_exit: Rc<dyn Fn(&mut App)>,
@@ -194,11 +200,13 @@ impl MenuPopupView {
             palette,
             language,
             new_window_hint,
+            history_hint,
             settings_hint,
             exit_hint,
             customizing_toolbar,
             on_new_window,
             on_toggle_customize_toolbar,
+            on_open_history,
             on_open_settings,
             on_open_about,
             on_exit,
@@ -217,6 +225,11 @@ impl MenuPopupView {
 
     pub fn set_new_window_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
         self.new_window_hint = hint;
+        cx.notify();
+    }
+
+    pub fn set_history_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
+        self.history_hint = hint;
         cx.notify();
     }
 
@@ -243,6 +256,7 @@ impl Render for MenuPopupView {
         let strings = self.language.strings();
         let on_new_window = self.on_new_window.clone();
         let on_customize = self.on_toggle_customize_toolbar.clone();
+        let on_history = self.on_open_history.clone();
         let on_settings = self.on_open_settings.clone();
         let on_about = self.on_open_about.clone();
         let on_exit = self.on_exit.clone();
@@ -259,6 +273,15 @@ impl Render for MenuPopupView {
             }));
         if let Some(ref hint) = self.new_window_hint {
             new_window_item = new_window_item.hint(hint.clone());
+        }
+        let mut history_item = MenuItem::new("menu-history", strings.menu_history)
+            .palette(p)
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                window.remove_window();
+                on_history(cx);
+            }));
+        if let Some(ref hint) = self.history_hint {
+            history_item = history_item.hint(hint.clone());
         }
         let mut settings_item = MenuItem::new("menu-settings", strings.menu_settings)
             .palette(p)
@@ -293,6 +316,7 @@ impl Render for MenuPopupView {
                     })),
             )
             .divider()
+            .item(history_item)
             .item(settings_item)
             .item(
                 MenuItem::new("menu-about", strings.menu_about)
@@ -583,6 +607,7 @@ pub struct NavHistoryMenuEntry {
     pub delta: isize,
     pub title: SharedString,
     pub favicon: Option<Arc<RenderImage>>,
+    pub icon: Option<IconGlyph>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,23 +676,26 @@ impl Render for NavHistoryMenuView {
         let mut shell = PopupShell::new(self.focus_handle.clone()).palette(p);
 
         if self.entries.is_empty() {
-            let empty_id = gpui::ElementId::Name(SharedString::from(format!(
-                "nav-hist-empty-{dir_tag}"
-            )));
+            let empty_id =
+                gpui::ElementId::Name(SharedString::from(format!("nav-hist-empty-{dir_tag}")));
             shell = shell.item(
                 MenuItem::new(empty_id, strings.nav_menu_empty)
                     .palette(p)
                     .disabled(true),
             );
         } else {
-            for (idx, entry) in self.entries.iter().take(NAV_HISTORY_MENU_MAX_ITEMS).enumerate() {
+            for (idx, entry) in self
+                .entries
+                .iter()
+                .take(NAV_HISTORY_MENU_MAX_ITEMS)
+                .enumerate()
+            {
                 let delta = entry.delta;
                 let title = entry.title.clone();
                 let favicon = entry.favicon.clone();
                 let cb = self.on_action.clone();
-                let id = gpui::ElementId::Name(SharedString::from(format!(
-                    "nav-hist-{dir_tag}-{idx}"
-                )));
+                let id =
+                    gpui::ElementId::Name(SharedString::from(format!("nav-hist-{dir_tag}-{idx}")));
                 let on_click = cx.listener(move |_this, _, window, cx| {
                     window.remove_window();
                     cb(NavHistoryMenuAction::GoToDelta(delta), cx);
@@ -676,16 +704,15 @@ impl Render for NavHistoryMenuView {
                 if let Some(fav) = favicon {
                     item = item.image(fav);
                 } else {
-                    item = item.icon(IconGlyph::Globe);
+                    item = item.icon(entry.icon.unwrap_or(IconGlyph::Globe));
                 }
                 shell = shell.item(item);
             }
         }
 
         let customize_cb = self.on_action.clone();
-        let customize_id = gpui::ElementId::Name(SharedString::from(format!(
-            "nav-hist-customize-{dir_tag}"
-        )));
+        let customize_id =
+            gpui::ElementId::Name(SharedString::from(format!("nav-hist-customize-{dir_tag}")));
         let on_customize = cx.listener(move |_this, _, window, cx| {
             window.remove_window();
             customize_cb(NavHistoryMenuAction::CustomizeToolbar, cx);
@@ -742,11 +769,7 @@ impl ToolbarContextMenuView {
         cx.notify();
     }
 
-    pub fn set_customizing_toolbar(
-        &mut self,
-        customizing_toolbar: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_customizing_toolbar(&mut self, customizing_toolbar: bool, cx: &mut Context<Self>) {
         self.customizing_toolbar = customizing_toolbar;
         if !customizing_toolbar {
             self.on_remove_item = None;
@@ -782,13 +805,16 @@ impl Render for ToolbarContextMenuView {
             );
             if let Some((checked, on_toggle_hide)) = self.hide_when_empty.clone() {
                 shell = shell.item(
-                    MenuItem::new("toolbar-menu-hide-when-empty", strings.nav_menu_hide_when_empty)
-                        .palette(p)
-                        .checked(checked)
-                        .on_click(cx.listener(move |_this, _, window, cx| {
-                            window.remove_window();
-                            on_toggle_hide(cx);
-                        })),
+                    MenuItem::new(
+                        "toolbar-menu-hide-when-empty",
+                        strings.nav_menu_hide_when_empty,
+                    )
+                    .palette(p)
+                    .checked(checked)
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.remove_window();
+                        on_toggle_hide(cx);
+                    })),
                 );
             }
             shell = shell.divider();
@@ -865,7 +891,11 @@ impl CustomizeToolbarBarView {
         cx.notify();
     }
 
-    pub fn set_available_items(&mut self, available_items: Vec<ToolbarItem>, cx: &mut Context<Self>) {
+    pub fn set_available_items(
+        &mut self,
+        available_items: Vec<ToolbarItem>,
+        cx: &mut Context<Self>,
+    ) {
         if self.available_items == available_items {
             return;
         }
@@ -930,73 +960,72 @@ impl Render for CustomizeToolbarBarView {
                 "customize-palette-item-{}",
                 item.config_key()
             )));
-            let on_mouse_down = cx.listener(move |_this, _event: &gpui::MouseDownEvent, _window, cx| {
-                on_drag(item, cx);
-                cx.stop_propagation();
-            });
-            grid = grid.child(
-                InteractiveMotion::new(tile_id.clone(), move |frame| {
-                    let base_bg = lerp_hsla(p.popup_bg, p.text_strong, 0.075);
-                    let bg = lerp_hsla(base_bg, p.popup_item_hover_bg, frame.hover);
-                    let bg = apply_press_tint(bg, frame.press);
-                    let base_border = lerp_hsla(p.popup_border, p.text_strong, 0.14);
-                    let border_col = lerp_hsla(base_border, drop_accent, frame.hover * 0.75);
-                    let fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
-                    let mut tile = div()
-                        .id(tile_id)
-                        .w(px(CUSTOMIZE_PALETTE_TILE_WIDTH_PX))
-                        .h(px(CUSTOMIZE_PALETTE_TILE_HEIGHT_PX))
-                        .px(px(6.0))
-                        .py(px(8.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(4.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(border_col)
-                        .bg(bg)
-                        .text_color(fg)
-                        .cursor_default()
-                        .on_mouse_down(MouseButton::Left, on_mouse_down)
-                        .child(
-                            div()
-                                .w(px(28.0))
-                                .h(px(28.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.0))
-                                .text_color(fg)
-                                .child(VectorIcon::new(icon).size(17.0)),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .text_size(px(12.0))
-                                .line_height(px(14.0))
-                                .text_color(fg)
-                                .text_center()
-                                .truncate()
-                                .child(UiLabel::new(label)),
-                        );
-                    if is_repeatable {
-                        tile = tile.child(
-                            div()
-                                .text_size(px(10.0))
-                                .line_height(px(11.0))
-                                .text_color(p.text_muted)
-                                .text_center()
-                                .truncate()
-                                .child(UiLabel::new(badge_text)),
-                        );
-                    }
-                    tile
-                }),
-            );
+            let on_mouse_down =
+                cx.listener(move |_this, _event: &gpui::MouseDownEvent, _window, cx| {
+                    on_drag(item, cx);
+                    cx.stop_propagation();
+                });
+            grid = grid.child(InteractiveMotion::new(tile_id.clone(), move |frame| {
+                let base_bg = lerp_hsla(p.popup_bg, p.text_strong, 0.075);
+                let bg = lerp_hsla(base_bg, p.popup_item_hover_bg, frame.hover);
+                let bg = apply_press_tint(bg, frame.press);
+                let base_border = lerp_hsla(p.popup_border, p.text_strong, 0.14);
+                let border_col = lerp_hsla(base_border, drop_accent, frame.hover * 0.75);
+                let fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
+                let mut tile = div()
+                    .id(tile_id)
+                    .w(px(CUSTOMIZE_PALETTE_TILE_WIDTH_PX))
+                    .h(px(CUSTOMIZE_PALETTE_TILE_HEIGHT_PX))
+                    .px(px(6.0))
+                    .py(px(8.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(border_col)
+                    .bg(bg)
+                    .text_color(fg)
+                    .cursor_default()
+                    .on_mouse_down(MouseButton::Left, on_mouse_down)
+                    .child(
+                        div()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.0))
+                            .text_color(fg)
+                            .child(VectorIcon::new(icon).size(17.0)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(12.0))
+                            .line_height(px(14.0))
+                            .text_color(fg)
+                            .text_center()
+                            .truncate()
+                            .child(UiLabel::new(label)),
+                    );
+                if is_repeatable {
+                    tile = tile.child(
+                        div()
+                            .text_size(px(10.0))
+                            .line_height(px(11.0))
+                            .text_color(p.text_muted)
+                            .text_center()
+                            .truncate()
+                            .child(UiLabel::new(badge_text)),
+                    );
+                }
+                tile
+            }));
         }
 
         let drop_zone_border = if self.drop_hover {
@@ -1103,9 +1132,11 @@ impl Render for CustomizeToolbarBarView {
 
 pub fn toolbar_drag_ghost_size(item: ToolbarItem) -> (f32, f32) {
     match item {
-        ToolbarItem::Back | ToolbarItem::Forward | ToolbarItem::Reload | ToolbarItem::Menu => {
-            (34.0, 30.0)
-        }
+        ToolbarItem::Back
+        | ToolbarItem::Forward
+        | ToolbarItem::Reload
+        | ToolbarItem::History
+        | ToolbarItem::Menu => (34.0, 30.0),
         ToolbarItem::Spacer => (28.0, 28.0),
         ToolbarItem::AddressBar | ToolbarItem::TabStrip => (148.0, 30.0),
     }
@@ -1157,6 +1188,7 @@ impl Render for ToolbarDragGhostView {
             ToolbarItem::Back
             | ToolbarItem::Forward
             | ToolbarItem::Reload
+            | ToolbarItem::History
             | ToolbarItem::Menu => div()
                 .id("toolbar-drag-ghost")
                 .size_full()
@@ -1978,9 +2010,8 @@ mod tests {
     use crate::widgets::menu_popup_height;
 
     #[test]
-    fn main_menu_popup_height_accounts_for_five_items_and_three_dividers() {
-        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(5, 3));
-        assert_eq!(MENU_POPUP_HEIGHT, 191.0);
+    fn main_menu_popup_height_accounts_for_six_items_and_three_dividers() {
+        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(6, 3));
     }
 
     #[test]

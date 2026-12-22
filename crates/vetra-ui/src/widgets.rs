@@ -257,8 +257,11 @@ pub enum IconGlyph {
     Globe,
     Settings,
     Info,
+    History,
+    Trash2,
     LoaderCircle,
     Check,
+    Minus,
     ChevronLeft,
     ChevronRight,
     ChevronDown,
@@ -288,8 +291,11 @@ impl IconGlyph {
         Self::Globe,
         Self::Settings,
         Self::Info,
+        Self::History,
+        Self::Trash2,
         Self::LoaderCircle,
         Self::Check,
+        Self::Minus,
         Self::ChevronLeft,
         Self::ChevronRight,
         Self::ChevronDown,
@@ -319,8 +325,11 @@ impl IconGlyph {
             Self::Globe => "vetra://icons/globe.svg",
             Self::Settings => "vetra://icons/settings.svg",
             Self::Info => "vetra://icons/info.svg",
+            Self::History => "vetra://icons/history.svg",
+            Self::Trash2 => "vetra://icons/trash-2.svg",
             Self::LoaderCircle => "vetra://icons/loader-circle.svg",
             Self::Check => "vetra://icons/check.svg",
+            Self::Minus => "vetra://icons/minus.svg",
             Self::ChevronLeft => "vetra://icons/chevron-left.svg",
             Self::ChevronRight => "vetra://icons/chevron-right.svg",
             Self::ChevronDown => "vetra://icons/chevron-down.svg",
@@ -351,8 +360,11 @@ impl IconGlyph {
             Self::Globe => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>"##,
             Self::Settings => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>"##,
             Self::Info => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>"##,
+            Self::History => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>"##,
+            Self::Trash2 => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>"##,
             Self::LoaderCircle => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" stroke-opacity="0.24"/><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>"##,
             Self::Check => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"##,
+            Self::Minus => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg>"##,
             Self::ChevronLeft => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>"##,
             Self::ChevronRight => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"##,
             Self::ChevronDown => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"##,
@@ -443,8 +455,7 @@ impl RenderOnce for VectorIcon {
                         if opacity <= f32::EPSILON || scale <= f32::EPSILON {
                             return;
                         }
-                        let mut color =
-                            explicit_color.unwrap_or_else(|| window.text_style().color);
+                        let mut color = explicit_color.unwrap_or_else(|| window.text_style().color);
                         color.a *= opacity;
                         let transformation = icon_transform_matrix(
                             bounds.center(),
@@ -727,6 +738,54 @@ pub enum ButtonVariant {
 pub enum ButtonSize {
     Sm,
     Md,
+    Lg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ButtonSizeMetrics {
+    pub px_val: f32,
+    pub py_val: f32,
+    pub fixed_height_px: Option<f32>,
+    pub text_px: f32,
+    pub line_height_px: f32,
+    pub icon_px: f32,
+    pub gap_px: f32,
+    pub radius_px: f32,
+}
+
+pub const fn button_size_metrics(size: ButtonSize) -> ButtonSizeMetrics {
+    match size {
+        ButtonSize::Sm => ButtonSizeMetrics {
+            px_val: 10.0,
+            py_val: 4.0,
+            fixed_height_px: None,
+            text_px: 12.0,
+            line_height_px: 17.0,
+            icon_px: 12.0,
+            gap_px: 6.0,
+            radius_px: 5.0,
+        },
+        ButtonSize::Md => ButtonSizeMetrics {
+            px_val: 14.0,
+            py_val: 6.0,
+            fixed_height_px: None,
+            text_px: 13.0,
+            line_height_px: 18.0,
+            icon_px: 13.0,
+            gap_px: 6.0,
+            radius_px: 6.0,
+        },
+        ButtonSize::Lg => ButtonSizeMetrics {
+            px_val: 13.0,
+            py_val: 0.0,
+            fixed_height_px: Some(SELECT_TRIGGER_HEIGHT_PX),
+            text_px: 14.0,
+            line_height_px: 20.0,
+            icon_px: 15.0,
+            gap_px: 7.0,
+            radius_px: 7.0,
+        },
+    }
 }
 
 #[derive(IntoElement)]
@@ -814,10 +873,8 @@ impl Button {
 impl RenderOnce for Button {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let p = self.palette;
-        let (px_val, py_val, text_px, radius_px) = match self.size {
-            ButtonSize::Sm => (10.0, 4.0, 12.0, 5.0),
-            ButtonSize::Md => (14.0, 6.0, 13.0, 6.0),
-        };
+        let m = button_size_metrics(self.size);
+        let radius_px = m.radius_px;
 
         let (bg, hover_bg, border, hover_border, fg, hover_fg) = match self.variant {
             ButtonVariant::Secondary => (
@@ -870,18 +927,21 @@ impl RenderOnce for Button {
 
             let mut el = div()
                 .id(id)
-                .px(px(px_val))
-                .py(px(py_val))
+                .px(px(m.px_val))
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .gap(px(6.0))
+                .gap(px(m.gap_px))
                 .rounded(px(radius_px))
-                .text_size(px(text_px))
-                .line_height(px(text_px + 5.0))
+                .text_size(px(m.text_px))
+                .line_height(px(m.line_height_px))
                 .text_color(cur_fg);
+            el = match m.fixed_height_px {
+                Some(h_px) => el.h(px(h_px)),
+                None => el.py(px(m.py_val)),
+            };
 
             if let Some(bg_color) = cur_bg {
                 el = el.bg(bg_color);
@@ -891,7 +951,7 @@ impl RenderOnce for Button {
             }
 
             if let Some(glyph) = icon {
-                el = el.child(VectorIcon::new(glyph).size(text_px));
+                el = el.child(VectorIcon::new(glyph).size(m.icon_px));
             }
             el = el.child(UiLabel::new(label));
 
@@ -1042,6 +1102,7 @@ impl RenderOnce for IconButton {
 pub struct Checkbox {
     id: ElementId,
     checked: bool,
+    indeterminate: bool,
     disabled: bool,
     palette: UiPalette,
     on_click: Option<ClickHandler>,
@@ -1052,10 +1113,16 @@ impl Checkbox {
         Self {
             id: id.into(),
             checked,
+            indeterminate: false,
             disabled: false,
             palette: UiPalette::default(),
             on_click: None,
         }
+    }
+
+    pub fn indeterminate(mut self, indeterminate: bool) -> Self {
+        self.indeterminate = indeterminate;
+        self
     }
 
     pub fn disabled(mut self, disabled: bool) -> Self {
@@ -1082,8 +1149,15 @@ impl RenderOnce for Checkbox {
         let p = self.palette;
         let id = self.id;
         let checked = self.checked;
+        let indeterminate = self.indeterminate && !checked;
+        let active = checked || indeterminate;
         let disabled = self.disabled;
         let on_click = self.on_click;
+        let glyph = if indeterminate {
+            IconGlyph::Minus
+        } else {
+            IconGlyph::Check
+        };
 
         InteractiveMotion::new(id.clone(), move |frame| {
             let unchecked_bg = lerp_hsla(p.control_bg, p.control_hover_bg, frame.hover);
@@ -1111,7 +1185,7 @@ impl RenderOnce for Checkbox {
             if frame.active > 0.02 {
                 let icon_size = 10.0 + 5.0 * frame.active;
                 el = el.child(
-                    VectorIcon::new(IconGlyph::Check)
+                    VectorIcon::new(glyph)
                         .size(icon_size)
                         .stroke_width(2.0)
                         .color(p.text_strong.opacity(frame.active)),
@@ -1126,7 +1200,7 @@ impl RenderOnce for Checkbox {
                 el
             }
         })
-        .active(checked)
+        .active(active)
         .active_spring(Some(spatial_fast_spring()))
         .disabled(disabled)
     }
@@ -7447,9 +7521,10 @@ impl RenderOnce for SearchInput {
                     underline: None,
                     strikethrough: None,
                 };
-                let line = window
-                    .text_system()
-                    .shape_line(display_text.clone(), font_size, &[run], None);
+                let line =
+                    window
+                        .text_system()
+                        .shape_line(display_text.clone(), font_size, &[run], None);
                 let delta_y = resolve_optical_baseline_delta(
                     line.ascent,
                     line.descent,
@@ -8663,5 +8738,15 @@ mod tests {
             last = ws.step(&l_combo, false, true, Some(73.0), now, false);
         }
         assert_eq!(last, (None, true));
+    }
+
+    #[test]
+    fn large_button_size_matches_select_trigger_height_radius_and_typography() {
+        let lg = button_size_metrics(ButtonSize::Lg);
+        assert_eq!(lg.fixed_height_px, Some(SELECT_TRIGGER_HEIGHT_PX));
+        assert_eq!(lg.radius_px, 7.0);
+        assert_eq!(lg.text_px, 14.0);
+        assert_eq!(lg.line_height_px, 20.0);
+        assert_eq!(lg.icon_px, 15.0);
     }
 }
