@@ -356,6 +356,7 @@ struct SharedState {
     tab_hosts: HashMap<TabId, EngineHostId>,
     browsers: HashMap<TabId, Browser>,
     pending_creates: HashSet<TabId>,
+    pending_unloads: HashSet<TabId>,
     pending_navigations: HashMap<TabId, String>,
     favicon_generations: HashMap<TabId, u64>,
     tab_loads: HashMap<TabId, TabLoadTracker>,
@@ -385,6 +386,17 @@ impl SharedState {
         for host in self.hosts.values_mut() {
             host.pending_hide_until.remove(&tab_id);
         }
+    }
+}
+
+fn is_current_tab_browser(
+    state: &SharedState,
+    tab_id: TabId,
+    browser: Option<&mut Browser>,
+) -> bool {
+    match (state.browsers.get(&tab_id), browser) {
+        (Some(cur), Some(candidate)) => cur.is_same(Some(candidate)) != 0,
+        _ => false,
     }
 }
 
@@ -438,17 +450,26 @@ wrap_life_span_handler! {
             }
         }
 
-        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
             let mut state = self.shared.lock().expect("cef state lock");
+            let matches_current = match (state.browsers.get(&self.tab_id), browser) {
+                (Some(cur), Some(closing)) => cur.is_same(Some(closing)) != 0,
+                (None, _) => true,
+                (Some(_), None) => true,
+            };
+            if !matches_current {
+                return;
+            }
             state.browsers.remove(&self.tab_id);
-            state.pending_creates.remove(&self.tab_id);
-            state.pending_navigations.remove(&self.tab_id);
-            state.favicon_generations.remove(&self.tab_id);
-            state.tab_loads.remove(&self.tab_id);
-            state.fullscreen_tabs.remove(&self.tab_id);
-            state.remove_tab_from_hide_queues(self.tab_id);
-            state.pending_closes.remove(&self.tab_id);
-            state.tab_hosts.remove(&self.tab_id);
+            if !state.pending_creates.contains(&self.tab_id) {
+                state.pending_navigations.remove(&self.tab_id);
+                state.favicon_generations.remove(&self.tab_id);
+                state.tab_loads.remove(&self.tab_id);
+                state.fullscreen_tabs.remove(&self.tab_id);
+                state.remove_tab_from_hide_queues(self.tab_id);
+                state.pending_closes.remove(&self.tab_id);
+                state.tab_hosts.remove(&self.tab_id);
+            }
         }
     }
 }
@@ -617,13 +638,16 @@ wrap_display_handler! {
     impl DisplayHandler {
         fn on_address_change(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             url: Option<&CefString>,
         ) {
             if let Some(url) = url {
                 let url_str = url.to_string();
                 let mut state = self.shared.lock().expect("cef state lock");
+                if !is_current_tab_browser(&state, self.tab_id, browser) {
+                    return;
+                }
                 state.push_event_for_tab(
                     self.tab_id,
                     EngineEvent::UrlChanged {
@@ -634,10 +658,13 @@ wrap_display_handler! {
             }
         }
 
-        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+        fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
             if let Some(title) = title {
                 let title_str = title.to_string();
                 let mut state = self.shared.lock().expect("cef state lock");
+                if !is_current_tab_browser(&state, self.tab_id, browser) {
+                    return;
+                }
                 state.push_event_for_tab(
                     self.tab_id,
                     EngineEvent::TitleChanged {
@@ -653,6 +680,7 @@ wrap_display_handler! {
             browser: Option<&mut Browser>,
             icon_urls: Option<&mut CefStringList>,
         ) {
+            let mut browser = browser;
             let candidates = icon_urls
                 .map(|list| normalize_favicon_candidates(collect_cef_string_list(list)))
                 .unwrap_or_default();
@@ -661,7 +689,9 @@ wrap_display_handler! {
             }
             let generation = {
                 let mut state = self.shared.lock().expect("cef state lock");
-                if state.shutting_down || !state.browsers.contains_key(&self.tab_id) {
+                if state.shutting_down
+                    || !is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut())
+                {
                     return;
                 }
                 let entry = state.favicon_generations.entry(self.tab_id).or_insert(0);
@@ -679,9 +709,15 @@ wrap_display_handler! {
 
         fn on_fullscreen_mode_change(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             fullscreen: ::std::os::raw::c_int,
         ) {
+            {
+                let state = self.shared.lock().expect("cef state lock");
+                if !is_current_tab_browser(&state, self.tab_id, browser) {
+                    return;
+                }
+            }
             if record_fullscreen_mode_change(&self.shared, self.tab_id, fullscreen != 0) {
                 notify_pump_wake_ui(&self.pump_wake);
             }
@@ -734,16 +770,18 @@ struct RawNavigationEntry {
 
 fn split_navigation_history(
     raw: Vec<RawNavigationEntry>,
-) -> (Vec<NavigationHistoryEntry>, Vec<NavigationHistoryEntry>) {
+) -> (
+    Vec<NavigationHistoryEntry>,
+    Option<NavigationHistoryEntry>,
+    Vec<NavigationHistoryEntry>,
+) {
     let Some(current_idx) = raw.iter().find(|e| e.is_current).map(|e| e.index) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), None, Vec::new());
     };
     let mut back: Vec<(i32, NavigationHistoryEntry)> = Vec::new();
+    let mut current: Option<NavigationHistoryEntry> = None;
     let mut forward: Vec<(i32, NavigationHistoryEntry)> = Vec::new();
     for entry in raw {
-        if entry.index == current_idx {
-            continue;
-        }
         let delta = entry.index.saturating_sub(current_idx) as isize;
         let title = if entry.title.trim().is_empty() {
             entry.url.clone()
@@ -755,7 +793,9 @@ fn split_navigation_history(
             url: entry.url,
             title,
         };
-        if entry.index < current_idx {
+        if entry.index == current_idx {
+            current = Some(item);
+        } else if entry.index < current_idx {
             back.push((entry.index, item));
         } else {
             forward.push((entry.index, item));
@@ -765,6 +805,7 @@ fn split_navigation_history(
     forward.sort_by(|a, b| a.0.cmp(&b.0));
     (
         back.into_iter().map(|(_, e)| e).collect(),
+        current,
         forward.into_iter().map(|(_, e)| e).collect(),
     )
 }
@@ -822,6 +863,13 @@ wrap_request_handler! {
             _user_gesture: ::std::os::raw::c_int,
             _is_redirect: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
+            let mut browser = browser;
+            {
+                let state = self.shared.lock().expect("cef state lock");
+                if !is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut()) {
+                    return 0;
+                }
+            }
             let is_main = is_main_cef_frame(frame);
             let nav_caps = if is_main {
                 browser_nav_caps(browser)
@@ -843,11 +891,17 @@ wrap_load_handler! {
     impl LoadHandler {
         fn on_loading_state_change(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             is_loading: i32,
             can_go_back: i32,
             can_go_forward: i32,
         ) {
+            {
+                let state = self.shared.lock().expect("cef state lock");
+                if !is_current_tab_browser(&state, self.tab_id, browser) {
+                    return;
+                }
+            }
             let _ = record_loading_state_change(
                 &self.shared,
                 self.tab_id,
@@ -863,6 +917,13 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
+            let mut browser = browser;
+            {
+                let state = self.shared.lock().expect("cef state lock");
+                if !is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut()) {
+                    return;
+                }
+            }
             let is_main = is_main_cef_frame(frame);
             let nav_caps = if is_main {
                 browser_nav_caps(browser)
@@ -878,6 +939,13 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _http_status_code: ::std::os::raw::c_int,
         ) {
+            let mut browser = browser;
+            {
+                let state = self.shared.lock().expect("cef state lock");
+                if !is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut()) {
+                    return;
+                }
+            }
             let is_main = is_main_cef_frame(frame);
             let nav_caps = if is_main {
                 browser_nav_caps(browser)
@@ -895,6 +963,13 @@ wrap_load_handler! {
             _error_text: Option<&CefString>,
             _failed_url: Option<&CefString>,
         ) {
+            let mut browser = browser;
+            {
+                let state = self.shared.lock().expect("cef state lock");
+                if !is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut()) {
+                    return;
+                }
+            }
             let is_main = is_main_cef_frame(frame);
             let nav_caps = if is_main {
                 browser_nav_caps(browser)
@@ -944,12 +1019,12 @@ fn queue_ensure_tab_loaded_for(
     initial_url: &str,
 ) -> bool {
     let mut state = shared.lock().expect("cef state lock");
-    if state.shutting_down
-        || state.browsers.contains_key(&tab_id)
-        || !state.pending_creates.insert(tab_id)
-    {
+    let has_active_browser =
+        state.browsers.contains_key(&tab_id) && !state.pending_unloads.contains(&tab_id);
+    if state.shutting_down || has_active_browser || !state.pending_creates.insert(tab_id) {
         return false;
     }
+    state.pending_unloads.remove(&tab_id);
     state.tab_hosts.insert(tab_id, host_id);
     state.tab_loads.insert(
         tab_id,
@@ -1210,6 +1285,7 @@ impl CefEngine {
                 tab_hosts: HashMap::new(),
                 browsers: HashMap::new(),
                 pending_creates: HashSet::new(),
+                pending_unloads: HashSet::new(),
                 pending_navigations: HashMap::new(),
                 favicon_generations: HashMap::new(),
                 tab_loads: HashMap::new(),
@@ -1480,20 +1556,26 @@ impl CefEngine {
     }
 
     fn unload_tab_now(&self, tab_id: TabId) -> bool {
-        let candidate = {
+        let (candidate, recreating) = {
             let mut state = self.shared.lock().expect("cef state lock");
-            state.pending_creates.remove(&tab_id);
-            state.pending_navigations.remove(&tab_id);
-            state.favicon_generations.remove(&tab_id);
-            state.tab_loads.remove(&tab_id);
-            state.fullscreen_tabs.remove(&tab_id);
-            state.browsers.get(&tab_id).cloned()
+            state.pending_unloads.remove(&tab_id);
+            let recreating = state.pending_creates.contains(&tab_id);
+            if !recreating {
+                state.pending_creates.remove(&tab_id);
+                state.pending_navigations.remove(&tab_id);
+                state.favicon_generations.remove(&tab_id);
+                state.tab_loads.remove(&tab_id);
+                state.fullscreen_tabs.remove(&tab_id);
+            }
+            (state.browsers.get(&tab_id).cloned(), recreating)
         };
         let Some(browser) = candidate else {
             let mut state = self.shared.lock().expect("cef state lock");
-            state.remove_tab_from_hide_queues(tab_id);
-            state.pending_closes.remove(&tab_id);
-            state.tab_hosts.remove(&tab_id);
+            if !recreating {
+                state.remove_tab_from_hide_queues(tab_id);
+                state.pending_closes.remove(&tab_id);
+                state.tab_hosts.remove(&tab_id);
+            }
             return false;
         };
 
@@ -1505,14 +1587,17 @@ impl CefEngine {
                 .get(&tab_id)
                 .and_then(|hid| state.hosts.get(hid))
                 .and_then(|h| h.active_tab);
-            let active_has_browser = host_active.is_some_and(|act| state.browsers.contains_key(&act));
-            if should_defer_unload_close(
-                state.shutting_down,
-                tab_id,
-                self_visible,
-                host_active,
-                active_has_browser,
-            ) {
+            let active_has_browser =
+                host_active.is_some_and(|act| state.browsers.contains_key(&act));
+            if !recreating
+                && should_defer_unload_close(
+                    state.shutting_down,
+                    tab_id,
+                    self_visible,
+                    host_active,
+                    active_has_browser,
+                )
+            {
                 state.pending_closes.insert(tab_id);
                 true
             } else {
@@ -1665,7 +1750,7 @@ impl CefEngine {
                         .browsers
                         .get(&tab_id)
                         .cloned();
-                    let (back, forward) = if let Some(browser) = browser
+                    let (back, current, forward) = if let Some(browser) = browser
                         && let Some(host) = browser.host()
                     {
                         let collected = Arc::new(Mutex::new(Vec::new()));
@@ -1673,7 +1758,7 @@ impl CefEngine {
                         host.navigation_entries(Some(&mut visitor), 0);
                         let raw = collected.lock().expect("history entries lock").clone();
                         let raw_len = raw.len();
-                        let (back, forward) = split_navigation_history(raw);
+                        let (back, current, forward) = split_navigation_history(raw);
                         tracing::debug!(
                             ?tab_id,
                             raw_len,
@@ -1681,9 +1766,9 @@ impl CefEngine {
                             forward_len = forward.len(),
                             "Navigation history entries collected"
                         );
-                        (back, forward)
+                        (back, current, forward)
                     } else {
-                        (Vec::new(), Vec::new())
+                        (Vec::new(), None, Vec::new())
                     };
                     let mut state = self.shared.lock().expect("cef state lock");
                     state.push_event_for_tab(
@@ -1691,6 +1776,7 @@ impl CefEngine {
                         EngineEvent::HistoryEntriesReceived {
                             tab_id,
                             back,
+                            current,
                             forward,
                         },
                     );
@@ -1980,6 +2066,9 @@ impl WebEngine for CefEngine {
         let host_id = {
             let mut state = self.shared.lock().expect("cef state lock");
             state.pending_creates.remove(&tab_id);
+            if state.browsers.contains_key(&tab_id) {
+                state.pending_unloads.insert(tab_id);
+            }
             state.pending_navigations.remove(&tab_id);
             state.tab_loads.remove(&tab_id);
             state.fullscreen_tabs.remove(&tab_id);
@@ -2034,11 +2123,7 @@ impl WebEngine for CefEngine {
         self.set_pump_wake_signal_for(EngineHostId(0), signal);
     }
 
-    fn set_pump_wake_signal_for(
-        &self,
-        host_id: EngineHostId,
-        signal: Option<Arc<PumpWakeSignal>>,
-    ) {
+    fn set_pump_wake_signal_for(&self, host_id: EngineHostId, signal: Option<Arc<PumpWakeSignal>>) {
         let has_pending = !self
             .shared
             .lock()
@@ -2090,7 +2175,9 @@ impl WebEngine for CefEngine {
             {
                 break;
             }
-            let more = wake_sigs.iter().any(|sig| sig.take_reentrant_work_pending());
+            let more = wake_sigs
+                .iter()
+                .any(|sig| sig.take_reentrant_work_pending());
             if !more {
                 break;
             }
@@ -2482,10 +2569,7 @@ fn handle_pre_key_event_inner(
         let mut state = shared.lock().expect("cef state lock");
         if state.fullscreen_tabs.contains(&tab_id) {
             if !is_repeat {
-                state.push_event_for_tab(
-                    tab_id,
-                    EngineEvent::FullscreenExitRequested { tab_id },
-                );
+                state.push_event_for_tab(tab_id, EngineEvent::FullscreenExitRequested { tab_id });
             }
             return (1, !is_repeat);
         }
@@ -2524,6 +2608,7 @@ mod tests {
             tab_hosts: HashMap::new(),
             browsers: HashMap::new(),
             pending_creates: HashSet::new(),
+            pending_unloads: HashSet::new(),
             pending_navigations: HashMap::new(),
             favicon_generations: HashMap::new(),
             tab_loads: HashMap::new(),
@@ -3246,12 +3331,13 @@ mod tests {
                 title: "Page E".to_string(),
             },
         ];
-        let (back, forward) = split_navigation_history(raw);
+        let (back, current, forward) = split_navigation_history(raw);
         assert_eq!(back.len(), 2);
         assert_eq!(back[0].delta, -1);
         assert_eq!(back[0].title, "https://b.example");
         assert_eq!(back[1].delta, -2);
         assert_eq!(back[1].title, "Page A");
+        assert_eq!(current.unwrap().delta, 0);
 
         assert_eq!(forward.len(), 2);
         assert_eq!(forward[0].delta, 1);
@@ -3259,13 +3345,15 @@ mod tests {
         assert_eq!(forward[1].delta, 2);
         assert_eq!(forward[1].title, "Page E");
 
-        let (empty_back, empty_fwd) = split_navigation_history(vec![RawNavigationEntry {
-            index: 0,
-            is_current: false,
-            url: "https://only.example".to_string(),
-            title: "Only".to_string(),
-        }]);
+        let (empty_back, empty_cur, empty_fwd) =
+            split_navigation_history(vec![RawNavigationEntry {
+                index: 0,
+                is_current: false,
+                url: "https://only.example".to_string(),
+                title: "Only".to_string(),
+            }]);
         assert!(empty_back.is_empty());
+        assert!(empty_cur.is_none());
         assert!(empty_fwd.is_empty());
     }
 }

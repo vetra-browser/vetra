@@ -249,6 +249,8 @@ pub enum EngineEvent {
         tab_id: TabId,
         /// Entries behind the active page, ordered nearest-first (`delta = -1, -2, ...`).
         back: Vec<NavigationHistoryEntry>,
+        /// Active navigation entry (`delta = 0`) if present.
+        current: Option<NavigationHistoryEntry>,
         /// Entries ahead of the active page, ordered nearest-first (`delta = +1, +2, ...`).
         forward: Vec<NavigationHistoryEntry>,
     },
@@ -421,11 +423,7 @@ pub trait WebEngine {
     }
 
     /// Attaches or clears the wakeup signal for a specific host window (`host_id`).
-    fn set_pump_wake_signal_for(
-        &self,
-        host_id: EngineHostId,
-        signal: Option<Arc<PumpWakeSignal>>,
-    ) {
+    fn set_pump_wake_signal_for(&self, host_id: EngineHostId, signal: Option<Arc<PumpWakeSignal>>) {
         let _ = host_id;
         self.set_pump_wake_signal(signal);
     }
@@ -638,6 +636,7 @@ impl WebEngine for StubEngine {
             .push(EngineEvent::HistoryEntriesReceived {
                 tab_id,
                 back: Vec::new(),
+                current: None,
                 forward: Vec::new(),
             });
         Ok(())
