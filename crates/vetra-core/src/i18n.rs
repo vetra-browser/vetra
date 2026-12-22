@@ -133,6 +133,11 @@ pub struct UiStrings {
     pub toolbar_item_menu: &'static str,
     pub toolbar_item_spacer: &'static str,
     pub toolbar_item_repeatable_badge: &'static str,
+    pub close_confirm_title: &'static str,
+    pub close_confirm_message: &'static str,
+    pub close_confirm_close_window: &'static str,
+    pub close_confirm_exit_browser: &'static str,
+    pub close_confirm_cancel: &'static str,
 }
 
 const EN_STRINGS: UiStrings = UiStrings {
@@ -260,6 +265,11 @@ const EN_STRINGS: UiStrings = UiStrings {
     toolbar_item_menu: "Menu",
     toolbar_item_spacer: "Spacer",
     toolbar_item_repeatable_badge: "Multiple",
+    close_confirm_title: "Multiple windows are open",
+    close_confirm_message: "Do you want to close just this window or exit the entire browser?",
+    close_confirm_close_window: "Close window",
+    close_confirm_exit_browser: "Exit browser",
+    close_confirm_cancel: "Cancel",
 };
 
 const RU_STRINGS: UiStrings = UiStrings {
@@ -387,6 +397,11 @@ const RU_STRINGS: UiStrings = UiStrings {
     toolbar_item_menu: "Меню",
     toolbar_item_spacer: "Разделитель",
     toolbar_item_repeatable_badge: "Сколько угодно",
+    close_confirm_title: "Открыто несколько окон",
+    close_confirm_message: "Закрыть только это окно или выйти из всего браузера?",
+    close_confirm_close_window: "Закрыть окно",
+    close_confirm_exit_browser: "Выйти из браузера",
+    close_confirm_cancel: "Отмена",
 };
 
 impl Language {

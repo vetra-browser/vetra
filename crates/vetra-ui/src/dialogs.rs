@@ -24,6 +24,9 @@ use crate::{raw_window_hwnd_usize, sync_fullscreen_toast_hwnd};
 pub const MENU_POPUP_WIDTH: f32 = MENU_POPUP_DEFAULT_WIDTH;
 pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(5, 3);
 
+pub const CLOSE_CONFIRM_DIALOG_WIDTH: f32 = 420.0;
+pub const CLOSE_CONFIRM_DIALOG_HEIGHT: f32 = 172.0;
+
 pub const TOOLBAR_CONTEXT_MENU_WIDTH: f32 = 220.0;
 
 pub fn toolbar_context_menu_height(has_remove_item: bool) -> f32 {
@@ -1612,14 +1615,258 @@ impl Render for FullscreenToastView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseConfirmFocus {
+    Cancel,
+    CloseWindow,
+    ExitBrowser,
+}
+
+impl CloseConfirmFocus {
+    pub const fn step_forward(self) -> Self {
+        match self {
+            Self::Cancel => Self::CloseWindow,
+            Self::CloseWindow => Self::ExitBrowser,
+            Self::ExitBrowser => Self::Cancel,
+        }
+    }
+
+    pub const fn step_backward(self) -> Self {
+        match self {
+            Self::Cancel => Self::ExitBrowser,
+            Self::CloseWindow => Self::Cancel,
+            Self::ExitBrowser => Self::CloseWindow,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseConfirmKeyOutcome {
+    Focus(CloseConfirmFocus),
+    Trigger(CloseConfirmFocus),
+    Cancel,
+}
+
+fn resolve_close_confirm_key(
+    current: CloseConfirmFocus,
+    key: &str,
+    shift: bool,
+    ctrl_or_alt_or_platform: bool,
+) -> Option<CloseConfirmKeyOutcome> {
+    if ctrl_or_alt_or_platform {
+        return None;
+    }
+    let canonical =
+        map_key_to_us_qwerty(key).unwrap_or_else(|| key.to_ascii_lowercase());
+    match canonical.as_str() {
+        "escape" => Some(CloseConfirmKeyOutcome::Cancel),
+        "tab" => Some(CloseConfirmKeyOutcome::Focus(if shift {
+            current.step_backward()
+        } else {
+            current.step_forward()
+        })),
+        "right" if !shift => Some(CloseConfirmKeyOutcome::Focus(current.step_forward())),
+        "left" if !shift => Some(CloseConfirmKeyOutcome::Focus(current.step_backward())),
+        "enter" | "space" | " " if !shift => Some(CloseConfirmKeyOutcome::Trigger(current)),
+        _ => None,
+    }
+}
+
+pub struct CloseConfirmDialogView {
+    focus_handle: FocusHandle,
+    palette: UiPalette,
+    language: Language,
+    focused_button: CloseConfirmFocus,
+    on_close_window: Rc<dyn Fn(&mut App)>,
+    on_exit_browser: Rc<dyn Fn(&mut App)>,
+    on_cancel: Rc<dyn Fn(&mut App)>,
+}
+
+impl CloseConfirmDialogView {
+    pub fn new(
+        palette: UiPalette,
+        language: Language,
+        on_close_window: Rc<dyn Fn(&mut App)>,
+        on_exit_browser: Rc<dyn Fn(&mut App)>,
+        on_cancel: Rc<dyn Fn(&mut App)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        Self {
+            focus_handle,
+            palette,
+            language,
+            focused_button: CloseConfirmFocus::CloseWindow,
+            on_close_window,
+            on_exit_browser,
+            on_cancel,
+        }
+    }
+
+    pub fn focus_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+    }
+}
+
+impl Render for CloseConfirmDialogView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
+        let p = self.palette;
+        let strings = self.language.strings();
+        let focused_btn = self.focused_button;
+        let on_close_window = self.on_close_window.clone();
+        let on_exit_browser = self.on_exit_browser.clone();
+        let on_cancel = self.on_cancel.clone();
+        let on_close_key = on_close_window.clone();
+        let on_exit_key = on_exit_browser.clone();
+        let on_cancel_key = on_cancel.clone();
+
+        let cancel_btn = Button::new("close-confirm-cancel", strings.close_confirm_cancel)
+            .palette(p)
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Sm)
+            .focused(focused_btn == CloseConfirmFocus::Cancel)
+            .on_click(cx.listener(move |_this, _, _window, cx| {
+                on_cancel(cx);
+            }));
+
+        let close_window_btn =
+            Button::new("close-confirm-window", strings.close_confirm_close_window)
+                .palette(p)
+                .variant(ButtonVariant::Secondary)
+                .size(ButtonSize::Sm)
+                .focused(focused_btn == CloseConfirmFocus::CloseWindow)
+                .on_click(cx.listener(move |_this, _, _window, cx| {
+                    on_close_window(cx);
+                }));
+
+        let exit_browser_btn =
+            Button::new("close-confirm-exit", strings.close_confirm_exit_browser)
+                .palette(p)
+                .variant(ButtonVariant::Danger)
+                .size(ButtonSize::Sm)
+                .focused(focused_btn == CloseConfirmFocus::ExitBrowser)
+                .on_click(cx.listener(move |_this, _, _window, cx| {
+                    on_exit_browser(cx);
+                }));
+
+        div()
+            .id("close-confirm-dialog")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(lerp_hsla(p.popup_border, p.text_strong, 0.28))
+            .bg(lerp_hsla(p.popup_bg, p.text_strong, 0.04))
+            .p(px(18.0))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(12.0))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                let ks = &event.keystroke;
+                let has_mods = ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt;
+                if let Some(outcome) =
+                    resolve_close_confirm_key(this.focused_button, &ks.key, ks.modifiers.shift, has_mods)
+                {
+                    cx.stop_propagation();
+                    match outcome {
+                        CloseConfirmKeyOutcome::Focus(next) => {
+                            this.focused_button = next;
+                            cx.notify();
+                        }
+                        CloseConfirmKeyOutcome::Cancel => {
+                            on_cancel_key(cx);
+                        }
+                        CloseConfirmKeyOutcome::Trigger(target) => match target {
+                            CloseConfirmFocus::Cancel => on_cancel_key(cx),
+                            CloseConfirmFocus::CloseWindow => on_close_key(cx),
+                            CloseConfirmFocus::ExitBrowser => on_exit_key(cx),
+                        },
+                    }
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text_strong)
+                            .child(UiLabel::new(strings.close_confirm_title)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(p.text_muted)
+                            .child(UiLabel::new(strings.close_confirm_message)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(10.0))
+                    .child(cancel_btn)
+                    .child(close_window_btn)
+                    .child(exit_browser_btn),
+            )
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::MENU_POPUP_HEIGHT;
+    use super::{
+        CloseConfirmFocus, CloseConfirmKeyOutcome, MENU_POPUP_HEIGHT, resolve_close_confirm_key,
+    };
     use crate::widgets::menu_popup_height;
 
     #[test]
     fn main_menu_popup_height_accounts_for_five_items_and_three_dividers() {
         assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(5, 3));
         assert_eq!(MENU_POPUP_HEIGHT, 191.0);
+    }
+
+    #[test]
+    fn close_confirm_keyboard_navigation_cycles_with_tab_arrows_and_activates() {
+        let mut focus = CloseConfirmFocus::CloseWindow;
+        assert_eq!(
+            resolve_close_confirm_key(focus, "tab", false, false),
+            Some(CloseConfirmKeyOutcome::Focus(CloseConfirmFocus::ExitBrowser))
+        );
+        focus = CloseConfirmFocus::ExitBrowser;
+        assert_eq!(
+            resolve_close_confirm_key(focus, "right", false, false),
+            Some(CloseConfirmKeyOutcome::Focus(CloseConfirmFocus::Cancel))
+        );
+        focus = CloseConfirmFocus::Cancel;
+        assert_eq!(
+            resolve_close_confirm_key(focus, "tab", true, false),
+            Some(CloseConfirmKeyOutcome::Focus(CloseConfirmFocus::ExitBrowser))
+        );
+        assert_eq!(
+            resolve_close_confirm_key(focus, "left", false, false),
+            Some(CloseConfirmKeyOutcome::Focus(CloseConfirmFocus::ExitBrowser))
+        );
+        assert_eq!(
+            resolve_close_confirm_key(CloseConfirmFocus::CloseWindow, "enter", false, false),
+            Some(CloseConfirmKeyOutcome::Trigger(CloseConfirmFocus::CloseWindow))
+        );
+        assert_eq!(
+            resolve_close_confirm_key(CloseConfirmFocus::ExitBrowser, "space", false, false),
+            Some(CloseConfirmKeyOutcome::Trigger(CloseConfirmFocus::ExitBrowser))
+        );
+        assert_eq!(
+            resolve_close_confirm_key(CloseConfirmFocus::ExitBrowser, "escape", false, false),
+            Some(CloseConfirmKeyOutcome::Cancel)
+        );
     }
 }

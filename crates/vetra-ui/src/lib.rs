@@ -39,7 +39,8 @@ use vetra_engine::{
 };
 
 use crate::dialogs::{
-    CUSTOMIZE_TOOLBAR_PALETTE_WIDTH, CustomizeToolbarBarView, FULLSCREEN_TOAST_HEIGHT,
+    CLOSE_CONFIRM_DIALOG_HEIGHT, CLOSE_CONFIRM_DIALOG_WIDTH, CUSTOMIZE_TOOLBAR_PALETTE_WIDTH,
+    CloseConfirmDialogView, CustomizeToolbarBarView, FULLSCREEN_TOAST_HEIGHT,
     FullscreenToastView, MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView,
     NAV_HISTORY_MENU_WIDTH, NavHistoryDirection, NavHistoryMenuAction, NavHistoryMenuEntry,
     NavHistoryMenuView, TAB_CONTEXT_MENU_HEIGHT, TAB_CONTEXT_MENU_WIDTH,
@@ -2175,8 +2176,14 @@ fn configure_owned_floating_panel_hwnd(
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DimmingScrimInput {
+    PassThrough,
+    Block,
+}
+
 #[cfg(target_os = "windows")]
-unsafe extern "system" fn customize_scrim_wndproc(
+unsafe extern "system" fn dimming_scrim_wndproc(
     hwnd: windows_sys::Win32::Foundation::HWND,
     msg: u32,
     wparam: windows_sys::Win32::Foundation::WPARAM,
@@ -2208,18 +2215,21 @@ unsafe extern "system" fn customize_scrim_wndproc(
     }
 }
 
-fn ensure_customize_scrim_hwnd(existing_raw: usize, owner_hwnd_raw: usize) -> usize {
+fn ensure_dimming_scrim_hwnd(
+    existing_raw: usize,
+    owner_hwnd_raw: usize,
+    input: DimmingScrimInput,
+) -> usize {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::Graphics::Dwm::{
-            DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
-            DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+            DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, IsWindow, LWA_ALPHA, RegisterClassExW, SetLayeredWindowAttributes,
-            WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-            WS_POPUP,
+            CreateWindowExW, IDC_ARROW, IsWindow, LoadCursorW, RegisterClassExW, WNDCLASSEXW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
         };
 
         unsafe {
@@ -2231,27 +2241,27 @@ fn ensure_customize_scrim_hwnd(existing_raw: usize, owner_hwnd_raw: usize) -> us
             } else {
                 std::ptr::null_mut()
             };
-            let class_name: Vec<u16> = "VetraCustomizeScrim\0".encode_utf16().collect();
-            let black_brush = windows_sys::Win32::Graphics::Gdi::GetStockObject(
-                windows_sys::Win32::Graphics::Gdi::BLACK_BRUSH,
-            );
+            let class_name: Vec<u16> = "VetraDimmingScrim\0".encode_utf16().collect();
+            let arrow_cursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: 0,
-                lpfnWndProc: Some(customize_scrim_wndproc),
+                lpfnWndProc: Some(dimming_scrim_wndproc),
                 cbClsExtra: 0,
                 cbWndExtra: 0,
                 hInstance: std::ptr::null_mut(),
                 hIcon: std::ptr::null_mut(),
-                hCursor: std::ptr::null_mut(),
-                hbrBackground: black_brush,
+                hCursor: arrow_cursor,
+                hbrBackground: std::ptr::null_mut(),
                 lpszMenuName: std::ptr::null(),
                 lpszClassName: class_name.as_ptr(),
                 hIconSm: std::ptr::null_mut(),
             };
             let _ = RegisterClassExW(&wc);
-            let ex_style =
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+            let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+            if input == DimmingScrimInput::PassThrough {
+                ex_style |= WS_EX_TRANSPARENT;
+            }
             let hwnd = CreateWindowExW(
                 ex_style,
                 class_name.as_ptr(),
@@ -2283,65 +2293,24 @@ fn ensure_customize_scrim_hwnd(existing_raw: usize, owner_hwnd_raw: usize) -> us
                 (&raw const nc_policy).cast(),
                 std::mem::size_of::<u32>() as u32,
             );
-            let _ = SetLayeredWindowAttributes(hwnd, 0, 128, LWA_ALPHA);
+            let border_none = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                (&raw const border_none).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
             hwnd as usize
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (existing_raw, owner_hwnd_raw);
+        let _ = (existing_raw, owner_hwnd_raw, input);
         0
     }
 }
 
-fn position_customize_scrim_hwnd(
-    scrim_hwnd_raw: usize,
-    x_px: i32,
-    y_px: i32,
-    w_px: i32,
-    h_px: i32,
-    background_test: bool,
-) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            HWND_BOTTOM, HWND_TOP, IsWindow, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
-        };
-        if scrim_hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = scrim_hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
-            }
-            let (pos_x, pos_y, z_order) = if background_test {
-                (-30_500, -30_500, HWND_BOTTOM)
-            } else {
-                (x_px, y_px, HWND_TOP)
-            };
-            let _ = SetWindowPos(
-                hwnd,
-                z_order,
-                pos_x,
-                pos_y,
-                w_px.max(1),
-                h_px.max(1),
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            if !background_test {
-                use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
-                let _ = InvalidateRect(hwnd, std::ptr::null(), 1);
-                let _ = UpdateWindow(hwnd);
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (scrim_hwnd_raw, x_px, y_px, w_px, h_px, background_test);
-}
-
-fn destroy_customize_scrim_hwnd(scrim_hwnd_raw: usize) {
+fn destroy_dimming_scrim_hwnd(scrim_hwnd_raw: usize) {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::HWND;
@@ -2358,6 +2327,520 @@ fn destroy_customize_scrim_hwnd(scrim_hwnd_raw: usize) {
     }
     #[cfg(not(target_os = "windows"))]
     let _ = scrim_hwnd_raw;
+}
+
+const CUSTOMIZE_SCRIM_ALPHA: u8 = 128;
+const MODAL_SCRIM_ALPHA: u8 = 148;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ModalScrimGeometry {
+    rect: fullscreen_anim::PhysicalRect,
+    top_radius_px: f32,
+    bottom_radius_px: f32,
+}
+
+fn compute_customize_scrim_geometry(
+    full_geom: ModalScrimGeometry,
+    chrome_bottom_screen_y: i32,
+) -> ModalScrimGeometry {
+    let bottom = full_geom.rect.top + full_geom.rect.height;
+    let max_top = (bottom - 1).max(full_geom.rect.top);
+    let top = chrome_bottom_screen_y.clamp(full_geom.rect.top, max_top);
+    let height = (bottom - top).max(1);
+    ModalScrimGeometry {
+        rect: fullscreen_anim::PhysicalRect {
+            left: full_geom.rect.left,
+            top,
+            width: full_geom.rect.width.max(1),
+            height,
+        },
+        top_radius_px: 0.0,
+        bottom_radius_px: full_geom.bottom_radius_px,
+    }
+}
+
+fn compute_modal_scrim_geometry(
+    client_rect: fullscreen_anim::PhysicalRect,
+    extended_frame_rect: Option<fullscreen_anim::PhysicalRect>,
+    scale_factor: f32,
+    system_window_frame: bool,
+    is_maximized: bool,
+    is_fullscreen: bool,
+) -> ModalScrimGeometry {
+    let s = if scale_factor.is_finite() && scale_factor > 0.01 {
+        scale_factor
+    } else {
+        1.0
+    };
+    if is_maximized || is_fullscreen {
+        return ModalScrimGeometry {
+            rect: client_rect,
+            top_radius_px: 0.0,
+            bottom_radius_px: 0.0,
+        };
+    }
+
+    let outer_radius = 8.0 * s;
+    if let Some(ext) = extended_frame_rect {
+        let inferred_border = (client_rect.left - ext.left)
+            .max((ext.left + ext.width) - (client_rect.left + client_rect.width))
+            .max((ext.top + ext.height) - (client_rect.top + client_rect.height));
+        let border_px = if inferred_border > 0 {
+            inferred_border.min((4.0 * s).ceil() as i32)
+        } else {
+            s.round().max(1.0) as i32
+        };
+        let left = client_rect.left.max(ext.left + border_px);
+        let top = client_rect.top.max(ext.top + border_px);
+        let right = (client_rect.left + client_rect.width).min(ext.left + ext.width - border_px);
+        let bottom = (client_rect.top + client_rect.height).min(ext.top + ext.height - border_px);
+        let rect =
+            fullscreen_anim::PhysicalRect::from_ltrb(left, top, right, bottom).unwrap_or(client_rect);
+        let inner_radius = (outer_radius - border_px as f32).max(0.0);
+        ModalScrimGeometry {
+            rect,
+            top_radius_px: if system_window_frame {
+                0.0
+            } else {
+                inner_radius
+            },
+            bottom_radius_px: inner_radius,
+        }
+    } else {
+        let border_px = s.round().max(1.0) as i32;
+        let top = if system_window_frame {
+            client_rect.top
+        } else {
+            client_rect.top + border_px
+        };
+        let rect = fullscreen_anim::PhysicalRect::from_ltrb(
+            client_rect.left,
+            top,
+            client_rect.left + client_rect.width,
+            client_rect.top + client_rect.height,
+        )
+        .unwrap_or(client_rect);
+        let inner_radius = (outer_radius - border_px as f32).max(0.0);
+        ModalScrimGeometry {
+            rect,
+            top_radius_px: if system_window_frame {
+                0.0
+            } else {
+                inner_radius
+            },
+            bottom_radius_px: inner_radius,
+        }
+    }
+}
+
+fn fill_rounded_scrim_premultiplied_bgra(
+    buf: &mut [u32],
+    width: usize,
+    height: usize,
+    top_radius_px: f32,
+    bottom_radius_px: f32,
+    alpha: u8,
+) {
+    let total = width.saturating_mul(height);
+    if total == 0 || buf.len() < total {
+        return;
+    }
+    let buf = &mut buf[..total];
+    let solid = (alpha as u32) << 24;
+    let max_r = 0.5 * (width.min(height) as f32);
+    let r_top = top_radius_px.clamp(0.0, max_r);
+    let r_bot = bottom_radius_px.clamp(0.0, max_r);
+    if r_top <= 0.01 && r_bot <= 0.01 {
+        buf.fill(solid);
+        return;
+    }
+
+    let paint_corner_row = |row: &mut [u32], dist_y: f32, r: f32| {
+        row.fill(solid);
+        if r <= 0.01 || dist_y >= r {
+            return;
+        }
+        let cols = (r.ceil() as usize).min(width / 2 + 1).min(width);
+        let dy = r - dist_y;
+        for i in 0..cols {
+            let dist_x = i as f32 + 0.5;
+            if dist_x < r {
+                let d = (r - dist_x).hypot(dy);
+                let cov = (r + 0.5 - d).clamp(0.0, 1.0);
+                let a = (alpha as f32 * cov).round() as u8;
+                let px_val = (a as u32) << 24;
+                row[i] = px_val;
+                row[width - 1 - i] = px_val;
+            }
+        }
+    };
+
+    let top_rows = (r_top.ceil() as usize).min(height);
+    let bot_rows = (r_bot.ceil() as usize).min(height.saturating_sub(top_rows));
+    let mid_end = height - bot_rows;
+    if top_rows < mid_end {
+        buf[top_rows * width..mid_end * width].fill(solid);
+    }
+    for y in 0..top_rows {
+        let row = &mut buf[y * width..(y + 1) * width];
+        paint_corner_row(row, y as f32 + 0.5, r_top);
+    }
+    for y in mid_end..height {
+        let row = &mut buf[y * width..(y + 1) * width];
+        let dist_from_bottom = (height - 1 - y) as f32 + 0.5;
+        paint_corner_row(row, dist_from_bottom, r_bot);
+    }
+}
+
+fn query_modal_scrim_geometry(
+    parent_hwnd_raw: usize,
+    fallback_rect: fullscreen_anim::PhysicalRect,
+    scale_factor: f32,
+    system_window_frame: bool,
+    is_fullscreen: bool,
+) -> ModalScrimGeometry {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+        use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow, IsZoomed};
+
+        if parent_hwnd_raw != 0 {
+            let hwnd = parent_hwnd_raw as HWND;
+            unsafe {
+                if IsWindow(hwnd) != 0 {
+                    let is_maximized = !is_fullscreen && IsZoomed(hwnd) != 0;
+                    let mut rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    let client_rect = if GetClientRect(hwnd, &mut rc) != 0 {
+                        let mut tl = POINT {
+                            x: rc.left,
+                            y: rc.top,
+                        };
+                        let mut br = POINT {
+                            x: rc.right,
+                            y: rc.bottom,
+                        };
+                        if ClientToScreen(hwnd, &mut tl) != 0 && ClientToScreen(hwnd, &mut br) != 0 {
+                            fullscreen_anim::PhysicalRect::from_ltrb(tl.x, tl.y, br.x, br.y)
+                                .unwrap_or(fallback_rect)
+                        } else {
+                            fallback_rect
+                        }
+                    } else {
+                        fallback_rect
+                    };
+
+                    let mut ext_rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    let ext_rect = if DwmGetWindowAttribute(
+                        hwnd,
+                        DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                        (&raw mut ext_rc).cast(),
+                        std::mem::size_of::<RECT>() as u32,
+                    ) == 0
+                    {
+                        fullscreen_anim::PhysicalRect::from_ltrb(
+                            ext_rc.left,
+                            ext_rc.top,
+                            ext_rc.right,
+                            ext_rc.bottom,
+                        )
+                    } else {
+                        None
+                    };
+
+                    return compute_modal_scrim_geometry(
+                        client_rect,
+                        ext_rect,
+                        scale_factor,
+                        system_window_frame,
+                        is_maximized,
+                        is_fullscreen,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = parent_hwnd_raw;
+
+    compute_modal_scrim_geometry(
+        fallback_rect,
+        None,
+        scale_factor,
+        system_window_frame,
+        false,
+        is_fullscreen,
+    )
+}
+
+fn present_dimming_scrim_hwnd(
+    scrim_hwnd_raw: usize,
+    geom: ModalScrimGeometry,
+    alpha: u8,
+    background_test: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
+        use windows_sys::Win32::Graphics::Gdi::{
+            AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+            CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+            ReleaseDC, SelectObject,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HWND_BOTTOM, HWND_TOP, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SetWindowPos, ULW_ALPHA, UpdateLayeredWindow,
+        };
+
+        if scrim_hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = scrim_hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            if background_test {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    -30_500,
+                    -30_500,
+                    1,
+                    1,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                return;
+            }
+
+            let w = geom.rect.width.max(1);
+            let h = geom.rect.height.max(1);
+            let screen_dc = GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                return;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return;
+            }
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h; // top-down DIB
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let dib = CreateDIBSection(
+                screen_dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
+            if !dib.is_null() && !bits.is_null() {
+                let old_obj = SelectObject(mem_dc, dib.cast());
+                let pixel_len = (w as usize).saturating_mul(h as usize);
+                let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixel_len);
+                fill_rounded_scrim_premultiplied_bgra(
+                    pixels,
+                    w as usize,
+                    h as usize,
+                    geom.top_radius_px,
+                    geom.bottom_radius_px,
+                    alpha,
+                );
+                let pt_dst = POINT {
+                    x: geom.rect.left,
+                    y: geom.rect.top,
+                };
+                let size = SIZE { cx: w, cy: h };
+                let pt_src = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let _ = UpdateLayeredWindow(
+                    hwnd,
+                    screen_dc,
+                    &pt_dst,
+                    &size,
+                    mem_dc,
+                    &pt_src,
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SelectObject(mem_dc, old_obj);
+                let _ = DeleteObject(dib.cast());
+            } else if !dib.is_null() {
+                let _ = DeleteObject(dib.cast());
+            }
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (scrim_hwnd_raw, geom, alpha, background_test);
+}
+
+fn set_window_enabled(hwnd_raw: usize, enabled: bool) {
+    #[cfg(target_os = "windows")]
+    if hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                let _ = EnableWindow(hwnd, i32::from(enabled));
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (hwnd_raw, enabled);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn configure_owned_modal_dialog_hwnd(
+    hwnd_raw: usize,
+    owner_hwnd_raw: usize,
+    target_x_px: i32,
+    target_y_px: i32,
+    width_logical: f32,
+    height_logical: f32,
+    scale_factor: f32,
+    background_test: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, HWND_BOTTOM, HWND_NOTOPMOST,
+            HWND_TOP, IsWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WS_BORDER,
+            WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            let frame_bits = (WS_CAPTION
+                | WS_THICKFRAME
+                | WS_BORDER
+                | WS_SYSMENU
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX) as isize;
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let new_style = (style & !frame_bits) | (WS_POPUP as isize);
+            if new_style != style {
+                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
+            }
+
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_ex_style = (ex_style
+                & !(WS_EX_APPWINDOW as isize)
+                & !(WS_EX_TOPMOST as isize)
+                & !(WS_EX_NOACTIVATE as isize))
+                | (WS_EX_TOOLWINDOW as isize);
+            if new_ex_style != ex_style {
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+            }
+            if owner_hwnd_raw != 0 {
+                let owner = owner_hwnd_raw as HWND;
+                if IsWindow(owner) != 0 {
+                    let current_owner = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT);
+                    if current_owner != owner as isize {
+                        let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner as isize);
+                    }
+                }
+            }
+            if (ex_style & (WS_EX_TOPMOST as isize)) != 0 {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+
+            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
+                scale_factor
+            } else {
+                1.0
+            };
+            let w_px = (width_logical * s).round().max(1.0) as i32;
+            let h_px = (height_logical * s).round().max(1.0) as i32;
+            if background_test {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    -30_500,
+                    -30_500,
+                    w_px,
+                    h_px,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+            } else {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    target_x_px,
+                    target_y_px,
+                    w_px,
+                    h_px,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(hwnd);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (
+        hwnd_raw,
+        owner_hwnd_raw,
+        target_x_px,
+        target_y_px,
+        width_logical,
+        height_logical,
+        scale_factor,
+        background_test,
+    );
 }
 
 /// Configures a click-through `WS_POPUP` drag ghost owned by `owner_hwnd_raw` and centered
@@ -3748,6 +4231,7 @@ struct BrowserWindowEntry {
     handle: WindowHandle<VetraWindow>,
     host_id: EngineHostId,
     snapshot: SavedWindowSession,
+    closed_via_last_tab: bool,
 }
 
 struct WindowHub {
@@ -3946,6 +4430,7 @@ fn open_browser_window(
                     handle,
                     host_id,
                     snapshot: initial_snapshot,
+                    closed_via_last_tab: false,
                 });
             }
             let hwnd_raw = handle
@@ -4057,12 +4542,37 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                 let entry = inner.windows.remove(pos);
                 let exiting_all = inner.exiting_all;
                 if !exiting_all {
-                    let to_save = if inner.windows.is_empty() {
-                        SavedSession::from_windows(vec![entry.snapshot.clone()])
+                    if inner.windows.is_empty() && entry.closed_via_last_tab {
+                        let empty_session = SavedSession::from_windows(vec![SavedWindowSession {
+                            tabs: Vec::new(),
+                            active_index: 0,
+                            window: entry.snapshot.window.clone(),
+                        }]);
+                        if let Ok(mut guard) = inner.unsaved_session.lock() {
+                            *guard = None;
+                        }
+                        if empty_session != inner.last_saved_session {
+                            match empty_session.save_to_file(&inner.config.session_path) {
+                                Ok(()) => {
+                                    inner.last_saved_session = empty_session;
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        %err,
+                                        path = %inner.config.session_path.display(),
+                                        "Failed to clear session after closing last tab"
+                                    );
+                                }
+                            }
+                        }
                     } else {
-                        inner.aggregate_session()
-                    };
-                    inner.save_session_now(to_save);
+                        let to_save = if inner.windows.is_empty() {
+                            SavedSession::from_windows(vec![entry.snapshot.clone()])
+                        } else {
+                            inner.aggregate_session()
+                        };
+                        inner.save_session_now(to_save);
+                    }
                 }
                 (
                     entry,
@@ -4326,6 +4836,10 @@ struct VetraWindow {
     menu_popup_opening: bool,
     menu_window: Option<WindowHandle<MenuPopupView>>,
     menu_popup_closed_at: Option<Instant>,
+    close_confirm_opening: bool,
+    close_confirm_window: Option<WindowHandle<CloseConfirmDialogView>>,
+    close_confirm_scrim_hwnd: usize,
+    confirmed_single_window_close: bool,
     popup_dismiss_watcher_gen: u64,
     right_pressed_tab: Option<TabId>,
     middle_pressed_tab: Option<TabId>,
@@ -4360,7 +4874,7 @@ struct VetraWindow {
     customize_toolbar_bar_hwnd: usize,
     customize_toolbar_bar_last_anchor: Option<(i32, i32, i32, i32, f32)>,
     customize_toolbar_scrim_hwnd: usize,
-    customize_toolbar_scrim_last_rect: Option<(i32, i32, i32, i32)>,
+    customize_toolbar_scrim_last_rect: Option<ModalScrimGeometry>,
     drag_ghost_opening: bool,
     drag_ghost_window: Option<WindowHandle<ToolbarDragGhostView>>,
     drag_ghost_hwnd: usize,
@@ -4563,10 +5077,23 @@ impl VetraWindow {
 
         let weak_for_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = weak_for_close.update(cx, |this, cx| {
-                this.prepare_for_window_close(window, cx);
-            });
-            true
+            let allow_close = weak_for_close
+                .update(cx, |this, cx| {
+                    let (open_count, exiting_all) = {
+                        let hub = this.window_hub.borrow();
+                        (hub.windows.len(), hub.exiting_all)
+                    };
+                    if this.confirmed_single_window_close || exiting_all || open_count <= 1 {
+                        this.close_close_confirm_dialog(cx);
+                        this.prepare_for_window_close(window, cx);
+                        true
+                    } else {
+                        this.open_close_confirm_dialog(window, cx);
+                        false
+                    }
+                })
+                .unwrap_or(true);
+            allow_close
         });
 
         let initial_window_title =
@@ -4702,6 +5229,10 @@ impl VetraWindow {
             menu_popup_opening: false,
             menu_window: None,
             menu_popup_closed_at: None,
+            close_confirm_opening: false,
+            close_confirm_window: None,
+            close_confirm_scrim_hwnd: 0,
+            confirmed_single_window_close: false,
             popup_dismiss_watcher_gen: 0,
             right_pressed_tab: None,
             middle_pressed_tab: None,
@@ -5994,7 +6525,8 @@ impl VetraWindow {
         self.fullscreen.forget_tab(id);
         if self.state.tabs.len() <= 1 && self.state.tabs.iter().any(|t| t.id == id) {
             let _ = self.engine.unload_tab(id);
-            self.close_current_window(cx);
+            self.confirmed_single_window_close = true;
+            self.close_current_window(true, cx);
             return;
         }
         let outcome = TabSwitchCtx {
@@ -6021,13 +6553,18 @@ impl VetraWindow {
         }
     }
 
-    fn close_current_window(&self, cx: &mut Context<Self>) {
+    fn close_current_window(&self, from_last_tab: bool, cx: &mut Context<Self>) {
         let handle = {
-            let hub = self.window_hub.borrow();
+            let mut hub = self.window_hub.borrow_mut();
             hub.windows
-                .iter()
+                .iter_mut()
                 .find(|entry| entry.host_id == self.host_id)
-                .map(|entry| entry.handle)
+                .map(|entry| {
+                    if from_last_tab {
+                        entry.closed_via_last_tab = true;
+                    }
+                    entry.handle
+                })
         };
         if let Some(handle) = handle {
             cx.spawn(async move |_, cx| {
@@ -6037,6 +6574,216 @@ impl VetraWindow {
             })
             .detach();
         }
+    }
+
+    fn close_close_confirm_dialog(&mut self, cx: &mut Context<Self>) {
+        self.close_confirm_opening = false;
+        let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
+        set_window_enabled(parent_hwnd_raw, true);
+        if self.close_confirm_scrim_hwnd != 0 {
+            destroy_dimming_scrim_hwnd(self.close_confirm_scrim_hwnd);
+            self.close_confirm_scrim_hwnd = 0;
+        }
+        if let Some(existing) = self.close_confirm_window.take() {
+            let _ = existing.update(cx, |_, win, _| {
+                win.remove_window();
+            });
+        }
+    }
+
+    fn open_close_confirm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_confirm_opening {
+            return;
+        }
+        if let Some(existing) = self.close_confirm_window {
+            let alive = existing
+                .update(cx, |view, win, cx| {
+                    win.activate_window();
+                    view.focus_dialog(win, cx);
+                })
+                .is_ok();
+            if alive {
+                return;
+            }
+            self.close_confirm_window = None;
+        }
+        self.close_all_popup_menus(cx);
+
+        let parent_bounds = window.bounds();
+        let parent_vp = window.viewport_size();
+        let parent_hwnd_raw = raw_window_hwnd_usize(window);
+        let parent_scale = window.scale_factor();
+        let parent_w = f32::from(parent_vp.width);
+        let parent_h = f32::from(parent_vp.height);
+        let dlg_w = CLOSE_CONFIRM_DIALOG_WIDTH;
+        let dlg_h = CLOSE_CONFIRM_DIALOG_HEIGHT;
+        let local_x = ((parent_w - dlg_w) * 0.5).max(0.0);
+        let local_y = ((parent_h - dlg_h) * 0.5).max(0.0);
+        let popup_x = f32::from(parent_bounds.origin.x) + local_x;
+        let popup_y = f32::from(parent_bounds.origin.y) + local_y;
+        let popup_bounds = bounds(point(px(popup_x), px(popup_y)), size(px(dlg_w), px(dlg_h)));
+        let anchor_screen_px =
+            client_point_to_screen_px(parent_hwnd_raw, local_x, local_y, parent_scale);
+        let client_origin_px =
+            client_point_to_screen_px(parent_hwnd_raw, 0.0, 0.0, parent_scale);
+        let client_w_px = (parent_w * parent_scale).round().max(1.0) as i32;
+        let client_h_px = (parent_h * parent_scale).round().max(1.0) as i32;
+        let system_window_frame = self.startup_system_window_frame;
+        let is_fullscreen = self.is_fullscreen() || window.is_fullscreen();
+
+        let weak_close_win = cx.entity().downgrade();
+        let on_close_window = Rc::new(move |app: &mut App| {
+            let weak = weak_close_win.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.confirmed_single_window_close = true;
+                    this.close_close_confirm_dialog(cx);
+                    this.close_current_window(false, cx);
+                });
+            })
+            .detach();
+        });
+
+        let weak_exit = cx.entity().downgrade();
+        let parent_handle = Window::window_handle(window).downcast::<VetraWindow>();
+        let on_exit_browser = Rc::new(move |app: &mut App| {
+            let weak = weak_exit.clone();
+            let handle = parent_handle;
+            app.spawn(async move |cx| {
+                if let Some(handle) = handle {
+                    let _ = handle.update(cx, |this, win, cx| {
+                        this.close_close_confirm_dialog(cx);
+                        this.exit_all_windows(false, win, cx);
+                    });
+                } else {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.close_close_confirm_dialog(cx);
+                    });
+                }
+            })
+            .detach();
+        });
+
+        let weak_cancel = cx.entity().downgrade();
+        let on_cancel = Rc::new(move |app: &mut App| {
+            let weak = weak_cancel.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.close_close_confirm_dialog(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        });
+
+        self.close_confirm_opening = true;
+        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let language = self.settings.language;
+        let bg_test = is_background_test_mode();
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
+                titlebar: None,
+                focus: !bg_test,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                app_id: Some("vetra-dialog".to_string()),
+                ..Default::default()
+            },
+            move |win, cx| {
+                cx.new(|cx| {
+                    CloseConfirmDialogView::new(
+                        palette,
+                        language,
+                        on_close_window,
+                        on_exit_browser,
+                        on_cancel,
+                        win,
+                        cx,
+                    )
+                })
+            },
+        );
+
+        cx.spawn(async move |this, cx| match open_task.await {
+            Ok(handle) => {
+                let (popup_hwnd, sf) = handle
+                    .update(cx, |_, win, _| {
+                        (raw_window_hwnd_usize(win), win.scale_factor())
+                    })
+                    .unwrap_or((0, parent_scale));
+                let (scrim_x_px, scrim_y_px) = client_origin_px.unwrap_or((
+                    (f32::from(parent_bounds.origin.x) * sf).round() as i32,
+                    (f32::from(parent_bounds.origin.y) * sf).round() as i32,
+                ));
+                let fallback_scrim_rect = fullscreen_anim::PhysicalRect {
+                    left: scrim_x_px,
+                    top: scrim_y_px,
+                    width: client_w_px,
+                    height: client_h_px,
+                };
+                let scrim_geom = query_modal_scrim_geometry(
+                    parent_hwnd_raw,
+                    fallback_scrim_rect,
+                    sf,
+                    system_window_frame,
+                    is_fullscreen,
+                );
+                let scrim_hwnd =
+                    ensure_dimming_scrim_hwnd(0, parent_hwnd_raw, DimmingScrimInput::Block);
+                present_dimming_scrim_hwnd(scrim_hwnd, scrim_geom, MODAL_SCRIM_ALPHA, bg_test);
+                let (target_x_px, target_y_px) = anchor_screen_px.unwrap_or((
+                    (popup_x * sf).round() as i32,
+                    (popup_y * sf).round() as i32,
+                ));
+                configure_owned_modal_dialog_hwnd(
+                    popup_hwnd,
+                    parent_hwnd_raw,
+                    target_x_px,
+                    target_y_px,
+                    dlg_w,
+                    dlg_h,
+                    sf,
+                    bg_test,
+                );
+                if !bg_test {
+                    set_window_enabled(parent_hwnd_raw, false);
+                }
+                let _ = handle.update(cx, |view, win, cx| {
+                    if !bg_test {
+                        win.activate_window();
+                        view.focus_dialog(win, cx);
+                    }
+                    win.refresh();
+                    cx.notify();
+                });
+                let attached = this
+                    .update(cx, |view, _| {
+                        view.close_confirm_opening = false;
+                        view.close_confirm_scrim_hwnd = scrim_hwnd;
+                        view.close_confirm_window = Some(handle);
+                    })
+                    .is_ok();
+                if !attached {
+                    set_window_enabled(parent_hwnd_raw, true);
+                    destroy_dimming_scrim_hwnd(scrim_hwnd);
+                    let _ = handle.update(cx, |_, win, _| {
+                        win.remove_window();
+                    });
+                }
+            }
+            Err(err) => {
+                let _ = this.update(cx, |view, cx| {
+                    view.close_confirm_opening = false;
+                    cx.notify();
+                });
+                warn!(%err, "Failed to open close confirmation dialog");
+            }
+        })
+        .detach();
     }
 
     fn navigate_tab_normalized(&mut self, tab_id: TabId, url: String) {
@@ -6314,6 +7061,7 @@ impl VetraWindow {
         if restart {
             self.restart_requested.store(true, Ordering::Release);
         }
+        self.close_close_confirm_dialog(cx);
         self.prepare_for_window_close(window, cx);
         let other_windows: Vec<(EngineHostId, WindowHandle<VetraWindow>)> = {
             let hub = self.window_hub.borrow();
@@ -8619,7 +9367,7 @@ impl VetraWindow {
         self.customize_toolbar_scrim_last_rect = None;
         self.close_drag_ghost(cx);
         let scrim = std::mem::take(&mut self.customize_toolbar_scrim_hwnd);
-        destroy_customize_scrim_hwnd(scrim);
+        destroy_dimming_scrim_hwnd(scrim);
         if let Some(existing) = self.customize_toolbar_bar_window.take() {
             let _ = existing.update(cx, |_, win, _| {
                 win.remove_window();
@@ -8664,36 +9412,54 @@ impl VetraWindow {
             available_palette_items(&self.settings.tab_bar_items, &self.settings.url_bar_items);
         let bar_width = CUSTOMIZE_TOOLBAR_PALETTE_WIDTH;
         let bar_height = compute_customize_palette_height(available_items.len());
-        let vp_w = f32::from(parent_bounds.size.width);
-        let vp_h = f32::from(parent_bounds.size.height);
+        let parent_vp = window.viewport_size();
+        let vp_w = f32::from(parent_vp.width);
+        let vp_h = f32::from(parent_vp.height);
         let bg_test = is_background_test_mode();
 
-        let (scrim_x_px, scrim_y_px) =
+        let (client_x_px, client_y_px) =
+            client_point_to_screen_px(parent_hwnd_raw, 0.0, 0.0, parent_scale).unwrap_or_else(
+                || {
+                    (
+                        (f32::from(parent_bounds.origin.x) * parent_scale).round() as i32,
+                        (f32::from(parent_bounds.origin.y) * parent_scale).round() as i32,
+                    )
+                },
+            );
+        let (_, scrim_y_px) =
             client_point_to_screen_px(parent_hwnd_raw, 0.0, chrome_bottom, parent_scale)
                 .unwrap_or_else(|| {
                     (
-                        (f32::from(parent_bounds.origin.x) * parent_scale).round() as i32,
+                        client_x_px,
                         (f32::from(parent_bounds.origin.y + px(chrome_bottom)) * parent_scale)
                             .round() as i32,
                     )
                 });
-        let scrim_w_px = (vp_w * parent_scale).round().max(1.0) as i32;
-        let scrim_h_px = ((vp_h - chrome_bottom).max(0.0) * parent_scale).round().max(1.0) as i32;
-        let scrim_rect = (scrim_x_px, scrim_y_px, scrim_w_px, scrim_h_px);
+        let fallback_full_rect = fullscreen_anim::PhysicalRect {
+            left: client_x_px,
+            top: client_y_px,
+            width: (vp_w * parent_scale).round().max(1.0) as i32,
+            height: (vp_h * parent_scale).round().max(1.0) as i32,
+        };
+        let full_scrim_geom = query_modal_scrim_geometry(
+            parent_hwnd_raw,
+            fallback_full_rect,
+            parent_scale,
+            self.startup_system_window_frame,
+            self.is_fullscreen() || window.is_fullscreen(),
+        );
+        let scrim_geom = compute_customize_scrim_geometry(full_scrim_geom, scrim_y_px);
         let scrim_created = self.customize_toolbar_scrim_hwnd == 0;
-        let scrim_hwnd = ensure_customize_scrim_hwnd(self.customize_toolbar_scrim_hwnd, parent_hwnd_raw);
+        let scrim_hwnd = ensure_dimming_scrim_hwnd(
+            self.customize_toolbar_scrim_hwnd,
+            parent_hwnd_raw,
+            DimmingScrimInput::PassThrough,
+        );
         self.customize_toolbar_scrim_hwnd = scrim_hwnd;
-        let scrim_moved = scrim_created || self.customize_toolbar_scrim_last_rect != Some(scrim_rect);
+        let scrim_moved = scrim_created || self.customize_toolbar_scrim_last_rect != Some(scrim_geom);
         if scrim_moved {
-            self.customize_toolbar_scrim_last_rect = Some(scrim_rect);
-            position_customize_scrim_hwnd(
-                scrim_hwnd,
-                scrim_x_px,
-                scrim_y_px,
-                scrim_w_px,
-                scrim_h_px,
-                bg_test,
-            );
+            self.customize_toolbar_scrim_last_rect = Some(scrim_geom);
+            present_dimming_scrim_hwnd(scrim_hwnd, scrim_geom, CUSTOMIZE_SCRIM_ALPHA, bg_test);
         }
 
         let local_x = ((vp_w - bar_width) * 0.5).max(8.0);
@@ -12631,7 +13397,8 @@ impl Render for VetraWindow {
         sync_window_hover_state(window, cx);
         if self.pending_close_window {
             self.pending_close_window = false;
-            self.close_current_window(cx);
+            self.confirmed_single_window_close = true;
+            self.close_current_window(true, cx);
         }
         if self.pending_focus_address_bar {
             self.pending_focus_address_bar = false;
@@ -17018,5 +17785,161 @@ mod tests {
             ch,
             WindowControlsSide::Left
         ));
+    }
+
+    #[test]
+    fn modal_scrim_geometry_insets_uniformly_inside_frameless_win11_border_and_rounds_all_corners()
+    {
+        use super::compute_modal_scrim_geometry;
+        use crate::fullscreen_anim::PhysicalRect;
+
+        let ext = PhysicalRect {
+            left: 100,
+            top: 100,
+            width: 1000,
+            height: 800,
+        };
+        // `gpui_platform_windows` `WM_NCCALCSIZE` insets left/right/bottom by 1px inside
+        // `DWMWA_EXTENDED_FRAME_BOUNDS` while leaving `top == ext.top`.
+        let client = PhysicalRect {
+            left: 101,
+            top: 100,
+            width: 998,
+            height: 799,
+        };
+        let geom = compute_modal_scrim_geometry(client, Some(ext), 1.0, false, false, false);
+        assert_eq!(
+            geom.rect,
+            PhysicalRect {
+                left: 101,
+                top: 101,
+                width: 998,
+                height: 798,
+            }
+        );
+        assert_eq!(geom.top_radius_px, 7.0);
+        assert_eq!(geom.bottom_radius_px, 7.0);
+
+        // At 150% DPI on Windows 11, DWM's border is still 1 physical pixel while outer corner
+        // radius scales to 12px -> concentric inner radius = 11px.
+        let ext_hidpi = PhysicalRect {
+            left: 200,
+            top: 150,
+            width: 1500,
+            height: 1200,
+        };
+        let client_hidpi = PhysicalRect {
+            left: 201,
+            top: 150,
+            width: 1498,
+            height: 1199,
+        };
+        let geom_hidpi =
+            compute_modal_scrim_geometry(client_hidpi, Some(ext_hidpi), 1.5, false, false, false);
+        assert_eq!(geom_hidpi.rect.top, 151);
+        assert_eq!(geom_hidpi.top_radius_px, 11.0);
+        assert_eq!(geom_hidpi.bottom_radius_px, 11.0);
+    }
+
+    #[test]
+    fn modal_scrim_geometry_keeps_top_square_under_system_titlebar_and_zeros_when_maximized() {
+        use super::compute_modal_scrim_geometry;
+        use crate::fullscreen_anim::PhysicalRect;
+
+        let ext = PhysicalRect {
+            left: 100,
+            top: 100,
+            width: 1000,
+            height: 800,
+        };
+        let client_sys = PhysicalRect {
+            left: 101,
+            top: 132,
+            width: 998,
+            height: 767,
+        };
+        let geom_sys =
+            compute_modal_scrim_geometry(client_sys, Some(ext), 1.0, true, false, false);
+        assert_eq!(geom_sys.rect, client_sys);
+        assert_eq!(geom_sys.top_radius_px, 0.0);
+        assert_eq!(geom_sys.bottom_radius_px, 7.0);
+
+        let geom_max = compute_modal_scrim_geometry(client_sys, Some(ext), 1.0, false, true, false);
+        assert_eq!(geom_max.rect, client_sys);
+        assert_eq!(geom_max.top_radius_px, 0.0);
+        assert_eq!(geom_max.bottom_radius_px, 0.0);
+    }
+
+    #[test]
+    fn rounded_scrim_rasterizer_clears_exterior_corners_and_antialiases_symmetrically() {
+        use super::fill_rounded_scrim_premultiplied_bgra;
+
+        let (w, h) = (40usize, 30usize);
+        let mut buf = vec![0u32; w * h];
+        fill_rounded_scrim_premultiplied_bgra(&mut buf, w, h, 7.0, 7.0, 148);
+
+        let alpha_at = |buf: &[u32], x: usize, y: usize| -> u8 { (buf[y * w + x] >> 24) as u8 };
+
+        // All 4 exterior corner tips must be completely transparent.
+        assert_eq!(alpha_at(&buf, 0, 0), 0);
+        assert_eq!(alpha_at(&buf, w - 1, 0), 0);
+        assert_eq!(alpha_at(&buf, 0, h - 1), 0);
+        assert_eq!(alpha_at(&buf, w - 1, h - 1), 0);
+
+        // Center and straight mid-edge pixels must carry full scrim alpha with zero RGB bleed.
+        for &(x, y) in &[(20, 15), (0, 15), (w - 1, 15), (20, 0), (20, h - 1)] {
+            assert_eq!(buf[y * w + x], 148u32 << 24);
+        }
+
+        // Subpixel arc pixels must be antialiased and 4-way symmetric.
+        let aa_tl = alpha_at(&buf, 1, 2);
+        assert!(aa_tl > 0 && aa_tl < 148, "expected antialiased arc alpha, got {aa_tl}");
+        assert_eq!(aa_tl, alpha_at(&buf, w - 2, 2));
+        assert_eq!(aa_tl, alpha_at(&buf, 1, h - 3));
+        assert_eq!(aa_tl, alpha_at(&buf, w - 2, h - 3));
+
+        // System-titlebar mode: square top corners, rounded bottom corners.
+        fill_rounded_scrim_premultiplied_bgra(&mut buf, w, h, 0.0, 7.0, 148);
+        assert_eq!(alpha_at(&buf, 0, 0), 148);
+        assert_eq!(alpha_at(&buf, w - 1, 0), 148);
+        assert_eq!(alpha_at(&buf, 0, h - 1), 0);
+        assert_eq!(alpha_at(&buf, w - 1, h - 1), 0);
+    }
+
+    #[test]
+    fn customize_scrim_geometry_starts_below_chrome_with_square_top_and_rounded_bottom() {
+        use super::{compute_customize_scrim_geometry, compute_modal_scrim_geometry};
+        use crate::fullscreen_anim::PhysicalRect;
+
+        let ext = PhysicalRect {
+            left: 100,
+            top: 100,
+            width: 1000,
+            height: 800,
+        };
+        let client = PhysicalRect {
+            left: 101,
+            top: 100,
+            width: 998,
+            height: 799,
+        };
+        let full_windowed = compute_modal_scrim_geometry(client, Some(ext), 1.0, false, false, false);
+        let cust_windowed = compute_customize_scrim_geometry(full_windowed, 178);
+        assert_eq!(
+            cust_windowed.rect,
+            PhysicalRect {
+                left: 101,
+                top: 178,
+                width: 998,
+                height: 721,
+            }
+        );
+        assert_eq!(cust_windowed.top_radius_px, 0.0);
+        assert_eq!(cust_windowed.bottom_radius_px, 7.0);
+
+        let full_max = compute_modal_scrim_geometry(client, Some(ext), 1.0, false, true, false);
+        let cust_max = compute_customize_scrim_geometry(full_max, 178);
+        assert_eq!(cust_max.top_radius_px, 0.0);
+        assert_eq!(cust_max.bottom_radius_px, 0.0);
     }
 }

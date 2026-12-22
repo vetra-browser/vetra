@@ -737,6 +737,7 @@ pub struct Button {
     variant: ButtonVariant,
     size: ButtonSize,
     disabled: bool,
+    focused: bool,
     palette: UiPalette,
     on_click: Option<ClickHandler>,
 }
@@ -750,6 +751,7 @@ impl Button {
             variant: ButtonVariant::Secondary,
             size: ButtonSize::Md,
             disabled: false,
+            focused: false,
             palette: UiPalette::default(),
             on_click: None,
         }
@@ -787,6 +789,11 @@ impl Button {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    pub fn focused(mut self, focused: bool) -> Self {
+        self.focused = focused;
         self
     }
 
@@ -851,9 +858,11 @@ impl RenderOnce for Button {
         let icon = self.icon;
         let label = self.label;
         let disabled = self.disabled;
+        let focused = self.focused && !disabled;
+        let focus_ring_color = lerp_hsla(p.accent_border, p.text_strong, 0.45);
         let on_click = self.on_click;
 
-        InteractiveMotion::new(id.clone(), move |frame| {
+        let inner = InteractiveMotion::new(id.clone(), move |frame| {
             let cur_fg = lerp_hsla(fg, hover_fg, frame.hover);
             let cur_bg = lerp_optional_hsla(bg, Some(hover_bg), frame.hover)
                 .map(|c| apply_press_tint(c, frame.press));
@@ -894,7 +903,28 @@ impl RenderOnce for Button {
                 el
             }
         })
-        .disabled(disabled)
+        .disabled(disabled);
+
+        if focused {
+            div()
+                .relative()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-3.0))
+                        .left(px(-3.0))
+                        .right(px(-3.0))
+                        .bottom(px(-3.0))
+                        .rounded(px(radius_px + 3.0))
+                        .border_1()
+                        .border_color(focus_ring_color),
+                )
+                .child(inner)
+                .into_any_element()
+        } else {
+            inner.into_any_element()
+        }
     }
 }
 
