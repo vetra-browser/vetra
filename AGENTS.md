@@ -52,6 +52,7 @@ To keep root `AGENTS.md` fast and well below agent rule-size limits (`24 KB`), d
 3. **Verification gate (tiered by scope)**:
    - **Core lifecycle, windowing, engine, or PE resources**: never report a core browser feature or bugfix as done on `cargo build` alone. Every change touching Win32/HWND/GPUI window behavior, binary resources, `WebEngine`/CEF, or tab lifecycle (launch, open tab, switch tab, navigate, unload, close tab, close last tab, clean window close) must be covered by automated tests (including live `vetra.exe` CEF tests in `crates/vetra-app/tests/smoke.rs`) and pass `cargo test --workspace` with zero panics, zero `RefCell` errors, and zero `FATAL` logs.
    - **Cosmetic, string, style, or pure `vetra-core` tweaks**: for minor text/formatting, CSS bridge, or pure model edits that do not affect Win32/CEF/window lifecycle or PE resources, verify with `cargo test --workspace --lib` (~7s) plus `cargo build` instead of launching the full live CEF `smoke.rs` suite on every tweak.
+   - **No new compiler warnings**: never leave new compiler warnings (`dead_code`, unused helpers/fields, etc.) introduced by your edits when wrapping up or offering to commit — remove dead code left behind after changing approach before finishing.
 
 ## Git & Commit Conventions
 
