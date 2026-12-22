@@ -470,6 +470,22 @@ impl BrowserState {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
+    /// Moves the tab with `id` to `to_index` (clamped to the valid range).
+    /// Returns `Some((from_index, final_index))` if the tab order changed.
+    pub fn move_tab(&mut self, id: TabId, to_index: usize) -> Option<(usize, usize)> {
+        if self.tabs.len() <= 1 {
+            return None;
+        }
+        let from_idx = self.tabs.iter().position(|t| t.id == id)?;
+        let clamped_to = to_index.min(self.tabs.len() - 1);
+        if from_idx == clamped_to {
+            return None;
+        }
+        let tab = self.tabs.remove(from_idx);
+        self.tabs.insert(clamped_to, tab);
+        Some((from_idx, clamped_to))
+    }
+
     /// Enforces `max_live_tabs` by unloading least-recently-active tabs when `unload_policy.enabled` is `true`.
     /// Returns IDs of tabs transitioned to `Unloaded`.
     pub fn enforce_live_limit(&mut self) -> Vec<TabId> {
@@ -1189,5 +1205,34 @@ mod tests {
         assert_eq!(state.tab_id_for_position(Some(2)), Some(t3));
         assert_eq!(state.tab_id_for_position(Some(7)), None);
         assert_eq!(state.tab_id_for_position(None), Some(t3));
+    }
+
+    #[test]
+    fn move_tab_reorders_preserves_active_and_clamps_bounds() {
+        let mut state = BrowserState::default();
+        let t1 = state.open_tab("https://1.example", true);
+        let t2 = state.open_tab("https://2.example", false);
+        let t3 = state.open_tab("https://3.example", false);
+        let t4 = state.open_tab("https://4.example", false);
+
+        let ids = |s: &BrowserState| s.tabs.iter().map(|t| t.id).collect::<Vec<_>>();
+
+        // Move right: t1 (0) -> 2
+        assert_eq!(state.move_tab(t1, 2), Some((0, 2)));
+        assert_eq!(ids(&state), vec![t2, t3, t1, t4]);
+        assert_eq!(state.active_tab, Some(t1));
+
+        // Move left: t4 (3) -> 0
+        assert_eq!(state.move_tab(t4, 0), Some((3, 0)));
+        assert_eq!(ids(&state), vec![t4, t2, t3, t1]);
+        assert_eq!(state.active_tab, Some(t1));
+
+        // Out-of-bounds target clamps to last index
+        assert_eq!(state.move_tab(t4, 99), Some((0, 3)));
+        assert_eq!(ids(&state), vec![t2, t3, t1, t4]);
+
+        // No-op when already at target or unknown id
+        assert_eq!(state.move_tab(t4, 3), None);
+        assert_eq!(state.move_tab(TabId(999), 0), None);
     }
 }
