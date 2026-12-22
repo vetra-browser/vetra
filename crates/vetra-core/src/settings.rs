@@ -558,6 +558,77 @@ impl ShortcutBindings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ToolbarItem {
+    Back,
+    Forward,
+    Reload,
+    AddressBar,
+    Menu,
+}
+
+impl ToolbarItem {
+    pub const DEFAULT_ORDER: [Self; 5] = [
+        Self::Back,
+        Self::Forward,
+        Self::Reload,
+        Self::AddressBar,
+        Self::Menu,
+    ];
+
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::Back => "back",
+            Self::Forward => "forward",
+            Self::Reload => "reload",
+            Self::AddressBar => "address_bar",
+            Self::Menu => "menu",
+        }
+    }
+
+    pub fn from_config_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "back" => Some(Self::Back),
+            "forward" => Some(Self::Forward),
+            "reload" => Some(Self::Reload),
+            "address_bar" | "address-bar" | "address" => Some(Self::AddressBar),
+            "menu" => Some(Self::Menu),
+            _ => None,
+        }
+    }
+
+    pub fn default_order() -> Vec<Self> {
+        Self::DEFAULT_ORDER.to_vec()
+    }
+
+    /// Parses a comma-separated order list, deduplicating entries and appending
+    /// any missing default items so no control can become permanently unreachable.
+    pub fn parse_order(raw: &str) -> Vec<Self> {
+        let mut items = Vec::with_capacity(Self::DEFAULT_ORDER.len());
+        for part in raw.split(',') {
+            if let Some(item) = Self::from_config_key(part)
+                && !items.contains(&item)
+            {
+                items.push(item);
+            }
+        }
+        for &default_item in &Self::DEFAULT_ORDER {
+            if !items.contains(&default_item) {
+                items.push(default_item);
+            }
+        }
+        items
+    }
+
+    pub fn format_order(items: &[Self]) -> String {
+        items
+            .iter()
+            .map(|item| item.config_key())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub language: Language,
@@ -568,6 +639,7 @@ pub struct AppSettings {
     pub auto_load_unloaded_tabs: bool,
     pub hide_back_when_empty: bool,
     pub hide_forward_when_empty: bool,
+    pub url_bar_items: Vec<ToolbarItem>,
     pub tab_min_width: TabMinWidth,
     pub tab_max_width_px: u16,
     pub shortcuts: ShortcutBindings,
@@ -584,6 +656,7 @@ impl Default for AppSettings {
             auto_load_unloaded_tabs: true,
             hide_back_when_empty: false,
             hide_forward_when_empty: false,
+            url_bar_items: ToolbarItem::default_order(),
             tab_min_width: TabMinWidth::default(),
             tab_max_width_px: DEFAULT_TAB_MAX_WIDTH_PX,
             shortcuts: ShortcutBindings::default(),
@@ -654,6 +727,8 @@ impl AppSettings {
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.hide_forward_when_empty = parsed;
+                } else if key == "url_bar_items" {
+                    settings.url_bar_items = ToolbarItem::parse_order(value);
                 } else if key == "tab_min_width" {
                     if value.eq_ignore_ascii_case("auto") {
                         settings.tab_min_width = TabMinWidth::Auto;
@@ -712,7 +787,7 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
-            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nauto_load_unloaded_tabs = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_min_width = {}\ntab_max_width = {}\n",
+            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nauto_load_unloaded_tabs = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nurl_bar_items = {}\ntab_min_width = {}\ntab_max_width = {}\n",
             self.language.code(),
             self.animations,
             self.system_window_frame,
@@ -721,6 +796,7 @@ impl AppSettings {
             self.auto_load_unloaded_tabs,
             self.hide_back_when_empty,
             self.hide_forward_when_empty,
+            ToolbarItem::format_order(&self.url_bar_items),
             min_str,
             self.tab_max_width_px,
         );
@@ -810,7 +886,9 @@ fn parse_bool(value: &str) -> Result<bool, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppSettings, ProfileHostOs, TabMinWidth, resolve_profile_dir_from_env};
+    use super::{
+        AppSettings, ProfileHostOs, TabMinWidth, ToolbarItem, resolve_profile_dir_from_env,
+    };
     use crate::i18n::Language;
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
@@ -872,6 +950,7 @@ mod tests {
             auto_load_unloaded_tabs: true,
             hide_back_when_empty: true,
             hide_forward_when_empty: false,
+            url_bar_items: ToolbarItem::default_order(),
             tab_min_width: TabMinWidth::Auto,
             tab_max_width_px: 280,
             shortcuts: super::ShortcutBindings::default(),
@@ -891,6 +970,13 @@ mod tests {
             auto_load_unloaded_tabs: false,
             hide_back_when_empty: false,
             hide_forward_when_empty: true,
+            url_bar_items: vec![
+                ToolbarItem::Menu,
+                ToolbarItem::AddressBar,
+                ToolbarItem::Back,
+                ToolbarItem::Forward,
+                ToolbarItem::Reload,
+            ],
             tab_min_width: TabMinWidth::Px(110),
             tab_max_width_px: 200,
             shortcuts: super::ShortcutBindings::default(),
@@ -1310,6 +1396,34 @@ mod tests {
                 .strings()
                 .settings_shortcuts_group_navigation,
             "Навигация и окно"
+        );
+    }
+
+    #[test]
+    fn round_trips_url_bar_items_and_backfills_missing_defaults() {
+        let mut settings = AppSettings::default();
+        assert_eq!(settings.url_bar_items, ToolbarItem::default_order());
+
+        settings.url_bar_items = vec![
+            ToolbarItem::Menu,
+            ToolbarItem::AddressBar,
+            ToolbarItem::Reload,
+            ToolbarItem::Back,
+            ToolbarItem::Forward,
+        ];
+        let parsed = AppSettings::parse(&settings.serialize());
+        assert_eq!(parsed.url_bar_items, settings.url_bar_items);
+
+        let partial = AppSettings::parse("url_bar_items = menu, unknown, menu, address_bar\n");
+        assert_eq!(
+            partial.url_bar_items,
+            vec![
+                ToolbarItem::Menu,
+                ToolbarItem::AddressBar,
+                ToolbarItem::Back,
+                ToolbarItem::Forward,
+                ToolbarItem::Reload,
+            ]
         );
     }
 }

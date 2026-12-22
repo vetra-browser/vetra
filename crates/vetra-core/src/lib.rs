@@ -25,7 +25,7 @@ pub use session::{SavedSession, SavedTab, SavedWindowPlacement};
 pub use settings::{
     AppSettings, DEFAULT_TAB_MAX_WIDTH_PX, DEFAULT_TAB_MIN_WIDTH_PX, ProfileHostOs, ShortcutAction,
     ShortcutBindings, ShortcutGroup, TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX,
-    TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabMinWidth, default_profile_dir,
+    TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabMinWidth, ToolbarItem, default_profile_dir,
     resolve_profile_dir_from_env,
 };
 pub use style::{

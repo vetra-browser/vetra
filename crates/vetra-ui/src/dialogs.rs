@@ -15,14 +15,56 @@ use crate::motion::{
     InteractiveMotion, apply_press_tint, lerp_hsla, lerp_optional_hsla,
 };
 use crate::widgets::{
-    Divider, IconButton, IconGlyph, MENU_ITEM_HEIGHT_PX, MENU_POPUP_DEFAULT_WIDTH, MenuItem,
-    PopupShell, TextLink, UiLabel, UiPalette, VectorIcon, menu_popup_height,
-    sync_window_hover_state,
+    Button, ButtonSize, ButtonVariant, Divider, IconButton, IconGlyph, MENU_ITEM_HEIGHT_PX,
+    MENU_POPUP_DEFAULT_WIDTH, MenuItem, PopupShell, TextLink, UiLabel, UiPalette, VectorIcon,
+    menu_popup_height, sync_window_hover_state,
 };
 use crate::{raw_window_hwnd_usize, sync_fullscreen_toast_hwnd};
 
 pub const MENU_POPUP_WIDTH: f32 = MENU_POPUP_DEFAULT_WIDTH;
-pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(2, 0);
+pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(3, 1);
+
+pub const TOOLBAR_CONTEXT_MENU_WIDTH: f32 = 220.0;
+pub const TOOLBAR_CONTEXT_MENU_HEIGHT: f32 = menu_popup_height(1, 0);
+
+pub const CUSTOMIZE_TOOLBAR_BAR_HEIGHT: f32 = 38.0;
+const CUSTOMIZE_TOOLBAR_BAR_TEXT_SIZE_PX: f32 = 12.0;
+// Outer padding (12 + 8) + outer borders (2) + hint-to-buttons gap (10)
+// + button gap (6) + two ButtonSize::Sm horizontal padding/borders (22 * 2)
+// + 4px rounding slack.
+const CUSTOMIZE_TOOLBAR_BAR_CHROME_BUDGET_PX: f32 = 86.0;
+const CUSTOMIZE_TOOLBAR_BAR_MIN_WIDTH_PX: f32 = 220.0;
+const CUSTOMIZE_TOOLBAR_BAR_MAX_WIDTH_PX: f32 = 640.0;
+
+pub fn measure_customize_toolbar_bar_width(language: Language, window: &Window) -> f32 {
+    let strings = language.strings();
+    let text_style = window.text_style();
+    let mut text_width_px = 0.0_f32;
+    for segment in [
+        strings.toolbar_customize_hint,
+        strings.toolbar_customize_reset,
+        strings.toolbar_customize_done,
+    ] {
+        let text: SharedString = segment.into();
+        let run = TextRun {
+            len: text.len(),
+            font: text_style.font(),
+            color: text_style.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window.text_system().shape_line(
+            text,
+            px(CUSTOMIZE_TOOLBAR_BAR_TEXT_SIZE_PX),
+            &[run],
+            None,
+        );
+        text_width_px += f32::from(line.width).ceil();
+    }
+    (text_width_px + CUSTOMIZE_TOOLBAR_BAR_CHROME_BUDGET_PX)
+        .clamp(CUSTOMIZE_TOOLBAR_BAR_MIN_WIDTH_PX, CUSTOMIZE_TOOLBAR_BAR_MAX_WIDTH_PX)
+}
 
 pub const TAB_CONTEXT_MENU_WIDTH: f32 = 260.0;
 pub const TAB_CONTEXT_MENU_HEIGHT: f32 = menu_popup_height(9, 2);
@@ -102,15 +144,20 @@ pub struct MenuPopupView {
     palette: UiPalette,
     language: Language,
     settings_hint: Option<SharedString>,
+    customizing_toolbar: bool,
+    on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
     on_open_settings: Rc<dyn Fn(&mut App)>,
     on_open_about: Rc<dyn Fn(&mut App)>,
 }
 
 impl MenuPopupView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         palette: UiPalette,
         language: Language,
         settings_hint: Option<SharedString>,
+        customizing_toolbar: bool,
+        on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
         on_open_settings: Rc<dyn Fn(&mut App)>,
         on_open_about: Rc<dyn Fn(&mut App)>,
         _window: &mut Window,
@@ -123,6 +170,8 @@ impl MenuPopupView {
             palette,
             language,
             settings_hint,
+            customizing_toolbar,
+            on_toggle_customize_toolbar,
             on_open_settings,
             on_open_about,
         }
@@ -142,14 +191,25 @@ impl MenuPopupView {
         self.settings_hint = hint;
         cx.notify();
     }
+
+    pub fn set_customizing_toolbar(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.customizing_toolbar = active;
+        cx.notify();
+    }
 }
 
 impl Render for MenuPopupView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let strings = self.language.strings();
+        let on_customize = self.on_toggle_customize_toolbar.clone();
         let on_settings = self.on_open_settings.clone();
         let on_about = self.on_open_about.clone();
+        let customize_label = if self.customizing_toolbar {
+            strings.menu_done_customizing
+        } else {
+            strings.menu_customize_toolbar
+        };
         let mut settings_item = MenuItem::new("menu-settings", strings.menu_settings)
             .palette(p)
             .on_click(cx.listener(move |_this, _, window, cx| {
@@ -162,6 +222,15 @@ impl Render for MenuPopupView {
 
         PopupShell::new(self.focus_handle.clone())
             .palette(p)
+            .child(
+                MenuItem::new("menu-customize-toolbar", customize_label)
+                    .palette(p)
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.remove_window();
+                        on_customize(cx);
+                    })),
+            )
+            .child(Divider::menu().palette(p))
             .child(settings_item)
             .child(
                 MenuItem::new("menu-about", strings.menu_about)
@@ -642,6 +711,196 @@ impl Render for NavHistoryMenuView {
         );
 
         shell
+    }
+}
+
+pub struct ToolbarContextMenuView {
+    focus_handle: FocusHandle,
+    palette: UiPalette,
+    language: Language,
+    customizing_toolbar: bool,
+    on_toggle_customize: Rc<dyn Fn(&mut App)>,
+}
+
+impl ToolbarContextMenuView {
+    pub fn new(
+        palette: UiPalette,
+        language: Language,
+        customizing_toolbar: bool,
+        on_toggle_customize: Rc<dyn Fn(&mut App)>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            palette,
+            language,
+            customizing_toolbar,
+            on_toggle_customize,
+        }
+    }
+
+    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        cx.notify();
+    }
+
+    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.language = language;
+        cx.notify();
+    }
+
+    pub fn set_customizing_toolbar(
+        &mut self,
+        customizing_toolbar: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.customizing_toolbar = customizing_toolbar;
+        cx.notify();
+    }
+}
+
+impl Render for ToolbarContextMenuView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
+        let p = self.palette;
+        let strings = self.language.strings();
+        let on_toggle = self.on_toggle_customize.clone();
+        let toggle_label = if self.customizing_toolbar {
+            strings.menu_done_customizing
+        } else {
+            strings.menu_customize_toolbar
+        };
+
+        PopupShell::new(self.focus_handle.clone())
+            .palette(p)
+            .child(
+                MenuItem::new("toolbar-menu-customize", toggle_label)
+                    .palette(p)
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.remove_window();
+                        on_toggle(cx);
+                    })),
+            )
+    }
+}
+
+/// Compact floating pill (`WindowKind::PopUp`) with the reorder hint plus `Reset` and `Done`
+/// buttons shown while toolbar customization mode is active, so entering/exiting customization
+/// never shifts the page.
+pub struct CustomizeToolbarBarView {
+    palette: UiPalette,
+    language: Language,
+    is_default_order: bool,
+    on_reset: Rc<dyn Fn(&mut App)>,
+    on_done: Rc<dyn Fn(&mut App)>,
+}
+
+impl CustomizeToolbarBarView {
+    pub fn new(
+        palette: UiPalette,
+        language: Language,
+        is_default_order: bool,
+        on_reset: Rc<dyn Fn(&mut App)>,
+        on_done: Rc<dyn Fn(&mut App)>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            palette,
+            language,
+            is_default_order,
+            on_reset,
+            on_done,
+        }
+    }
+
+    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        cx.notify();
+    }
+
+    pub fn set_language(
+        &mut self,
+        language: Language,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> f32 {
+        self.language = language;
+        let width_px = measure_customize_toolbar_bar_width(language, window);
+        cx.notify();
+        width_px
+    }
+
+    pub fn set_is_default_order(&mut self, is_default_order: bool, cx: &mut Context<Self>) {
+        if self.is_default_order == is_default_order {
+            return;
+        }
+        self.is_default_order = is_default_order;
+        cx.notify();
+    }
+}
+
+impl Render for CustomizeToolbarBarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
+        let p = self.palette;
+        let strings = self.language.strings();
+        let on_reset = self.on_reset.clone();
+        let on_done = self.on_done.clone();
+
+        let mut reset_btn = Button::new("customize-toolbar-reset", strings.toolbar_customize_reset)
+            .palette(p)
+            .variant(ButtonVariant::Secondary)
+            .size(ButtonSize::Sm)
+            .disabled(self.is_default_order);
+        if !self.is_default_order {
+            reset_btn = reset_btn.on_click(cx.listener(move |_this, _, _window, cx| {
+                on_reset(cx);
+            }));
+        }
+
+        let done_btn = Button::new("customize-toolbar-done", strings.toolbar_customize_done)
+            .palette(p)
+            .primary()
+            .size(ButtonSize::Sm)
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                window.remove_window();
+                on_done(cx);
+            }));
+
+        div()
+            .id("customize-toolbar-floating-bar")
+            .size_full()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.popup_border)
+            .bg(p.popup_bg)
+            .pl(px(12.0))
+            .pr(px(8.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(CUSTOMIZE_TOOLBAR_BAR_TEXT_SIZE_PX))
+                    .text_color(p.text_muted)
+                    .whitespace_nowrap()
+                    .child(UiLabel::new(strings.toolbar_customize_hint)),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(reset_btn)
+                    .child(done_btn),
+            )
     }
 }
 

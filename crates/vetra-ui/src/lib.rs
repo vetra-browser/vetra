@@ -11,8 +11,8 @@ use gpui::{
     Image as GpuiImage, ImageFormat, IntoElement, KeyDownEvent, MouseMoveEvent, Pixels, Point,
     Render, RenderImage, ScrollHandle, ShapedLine, SharedString, TextAlign, TextRun,
     TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowDecorations, WindowHandle, WindowId, WindowKind, WindowOptions, bounds, canvas, div,
-    fill, img, point, prelude::*, px, rgba, size,
+    WindowDecorations, WindowHandle, WindowId, WindowKind, WindowOptions, bounds, canvas,
+    deferred, div, fill, img, point, prelude::*, px, rgba, size,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use raw_window_handle::HasWindowHandle;
@@ -29,18 +29,20 @@ use vetra_core::model::normalize_url;
 use vetra_core::{
     AppSettings, BrowserCommand, BrowserEvent, BrowserState, FaviconCache, InternalPage, Language,
     SavedSession, SavedWindowPlacement, ScriptEngine, ScriptLogLevel, ShortcutAction,
-    ShortcutBindings, StyleSheet, TabId, TabLifecycle, TextInputState, format_shortcut,
-    map_key_to_us_qwerty, parse_stylesheet,
+    ShortcutBindings, StyleSheet, TabId, TabLifecycle, TextInputState, ToolbarItem,
+    format_shortcut, map_key_to_us_qwerty, parse_stylesheet,
 };
 use vetra_engine::{EngineEvent, NavigationHistoryEntry, PumpWakeSignal, ViewportRect, WebEngine};
 
 use crate::dialogs::{
+    CUSTOMIZE_TOOLBAR_BAR_HEIGHT, CustomizeToolbarBarView, measure_customize_toolbar_bar_width,
     FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH,
     MenuPopupView, NAV_HISTORY_MENU_WIDTH, NavHistoryDirection, NavHistoryMenuAction,
     NavHistoryMenuEntry, NavHistoryMenuView, TAB_CONTEXT_MENU_HEIGHT, TAB_CONTEXT_MENU_WIDTH,
-    TabContextAction, TabContextMenuView, clamp_context_menu_origin,
-    compute_nav_history_menu_height, fullscreen_toast_copy, measure_fullscreen_toast_width,
-    resolve_tab_context_menu_flags, resolve_tab_context_menu_hints,
+    TOOLBAR_CONTEXT_MENU_HEIGHT, TOOLBAR_CONTEXT_MENU_WIDTH, TabContextAction, TabContextMenuView,
+    ToolbarContextMenuView, clamp_context_menu_origin, compute_nav_history_menu_height,
+    fullscreen_toast_copy, measure_fullscreen_toast_width, resolve_tab_context_menu_flags,
+    resolve_tab_context_menu_hints,
 };
 use crate::fullscreen_anim::{
     DwmFullscreenAnimator, DwmTransitionRequest, DwmTransitionStyle, PhysicalRect,
@@ -64,10 +66,10 @@ use crate::style_bridge::{
     resolve_css_motion_springs, resolve_interactive_style,
 };
 use crate::widgets::{
-    AnimatedHorizontalReveal, IconGlyph, SelectState, SliderChangeEvent, SmoothScrollHandle,
-    TabStripScrollOverlay, UiLabel, UiPalette, VectorIcon, keyboard_scroll_target_top,
-    new_smooth_scroll_handle, resolve_optical_baseline_delta, sync_window_hover_state,
-    system_prefers_overlay_scrollbars,
+    AnimatedHorizontalReveal, IconGlyph,
+    SelectState, SliderChangeEvent, SmoothScrollHandle, TabStripScrollOverlay, UiLabel, UiPalette,
+    VectorIcon, keyboard_scroll_target_top, new_smooth_scroll_handle,
+    resolve_optical_baseline_delta, sync_window_hover_state, system_prefers_overlay_scrollbars,
 };
 
 const APP_NAME: &str = "Vetra";
@@ -105,6 +107,134 @@ struct NavButtonPressState {
     can_nav: bool,
     menu_opened: bool,
     generation: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ToolbarDragState {
+    item: ToolbarItem,
+    /// Cursor distance from the item's left edge when the drag began.
+    grab_offset_x: f32,
+    /// Current pointer X in window coordinates.
+    current_x: f32,
+    dirty: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ToolbarSlideOffset {
+    x: f32,
+    vx: f32,
+}
+
+impl ToolbarSlideOffset {
+    fn add_delta(&mut self, delta_x: f32) {
+        self.x += delta_x;
+    }
+
+    fn set_exact(&mut self, x: f32) {
+        self.x = x;
+        self.vx = 0.0;
+    }
+
+    /// Steps a critically damped spatial spring (~140ms settle, zero overshoot) back toward `0.0`.
+    fn step(&mut self, dt_secs: f32, reduce_motion: bool) -> bool {
+        if reduce_motion {
+            self.x = 0.0;
+            self.vx = 0.0;
+            return true;
+        }
+        if self.x.abs() < 0.08 && self.vx.abs() < 0.5 {
+            self.x = 0.0;
+            self.vx = 0.0;
+            return true;
+        }
+        const OMEGA: f32 = 26.0;
+        let dt = dt_secs.clamp(0.0, 1.0 / 60.0);
+        // Exact analytical critically-damped solution toward target 0.
+        let exp = (-OMEGA * dt).exp();
+        let c1 = self.x;
+        let c2 = self.vx + OMEGA * self.x;
+        self.x = (c1 + c2 * dt) * exp;
+        self.vx = (self.vx - OMEGA * c2 * dt) * exp;
+        if self.x.abs() < 0.08 && self.vx.abs() < 0.5 {
+            self.x = 0.0;
+            self.vx = 0.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn compute_toolbar_drag_visual_dx(drag: ToolbarDragState, current_slot_left: f32) -> f32 {
+    (drag.current_x - drag.grab_offset_x) - current_slot_left
+}
+
+fn predict_toolbar_slot_lefts(
+    order: &[ToolbarItem],
+    bounds: &[(ToolbarItem, f32, f32)],
+    gap_px: f32,
+) -> Vec<(ToolbarItem, f32, f32)> {
+    let start_x = bounds
+        .iter()
+        .map(|(_, left, _)| *left)
+        .fold(f32::INFINITY, f32::min);
+    if !start_x.is_finite() {
+        return Vec::new();
+    }
+    let mut cursor = start_x;
+    let mut out = Vec::with_capacity(order.len());
+    for (idx, &item) in order.iter().enumerate() {
+        let Some(&(_, _, width)) = bounds.iter().find(|(b_item, _, _)| *b_item == item) else {
+            return Vec::new();
+        };
+        if idx > 0 {
+            cursor += gap_px.max(0.0);
+        }
+        out.push((item, cursor, width));
+        cursor += width;
+    }
+    out
+}
+
+fn toolbar_customize_pulse(elapsed_secs: f32, reduce_motion: bool) -> f32 {
+    if reduce_motion {
+        return 0.5;
+    }
+    let wave = (elapsed_secs * std::f32::consts::TAU * 0.45).cos();
+    0.5 - 0.5 * wave
+}
+
+fn compute_toolbar_reorder(
+    items: &[ToolbarItem],
+    dragged: ToolbarItem,
+    pointer_x: f32,
+    bounds: &[(ToolbarItem, f32, f32)],
+) -> Option<Vec<ToolbarItem>> {
+    if !items.contains(&dragged) {
+        return None;
+    }
+    let mut others_with_x: Vec<(ToolbarItem, f32)> = items
+        .iter()
+        .copied()
+        .filter(|&item| item != dragged)
+        .filter_map(|item| {
+            bounds
+                .iter()
+                .find(|(b_item, _, _)| *b_item == item)
+                .map(|(_, left, width)| (item, left + width * 0.5))
+        })
+        .collect();
+    if others_with_x.len() + 1 != items.len() {
+        return None;
+    }
+    others_with_x.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let insert_idx = others_with_x
+        .iter()
+        .filter(|(_, center_x)| pointer_x > *center_x)
+        .count();
+    let mut next: Vec<ToolbarItem> = others_with_x.into_iter().map(|(item, _)| item).collect();
+    next.insert(insert_idx.min(next.len()), dragged);
+    if next == items { None } else { Some(next) }
 }
 
 fn should_show_nav_button(can_nav: bool, hide_when_empty: bool) -> bool {
@@ -2727,6 +2857,19 @@ struct VetraWindow {
     nav_history_menu_context: Option<(Option<TabId>, NavHistoryDirection)>,
     nav_history_menu_closed_at: Option<(NavHistoryDirection, Instant)>,
     nav_history_cache: HashMap<TabId, (Vec<NavigationHistoryEntry>, Vec<NavigationHistoryEntry>)>,
+    customize_toolbar_active: bool,
+    customize_toolbar_started_at: Option<Instant>,
+    toolbar_drag: Option<ToolbarDragState>,
+    toolbar_item_bounds: HashMap<ToolbarItem, Rc<RefCell<Option<Bounds<Pixels>>>>>,
+    toolbar_slide_offsets: HashMap<ToolbarItem, ToolbarSlideOffset>,
+    toolbar_slide_last_step: Option<Instant>,
+    toolbar_context_menu_opening: bool,
+    toolbar_context_menu_window: Option<WindowHandle<ToolbarContextMenuView>>,
+    customize_toolbar_bar_opening: bool,
+    customize_toolbar_bar_window: Option<WindowHandle<CustomizeToolbarBarView>>,
+    customize_toolbar_bar_width_px: f32,
+    customize_toolbar_bar_last_anchor: Option<(i32, i32, i32, f32)>,
+    right_pressed_toolbar: bool,
     fullscreen_toast_opening: bool,
     fullscreen_toast_dismissed_in_trigger: bool,
     fullscreen_toast_width_px: f32,
@@ -2922,6 +3065,7 @@ impl VetraWindow {
                     let _ = this.settings.save_to_file(&this.config.settings_path);
                 }
                 this.refresh_tracked_window_placement(window, cx);
+                this.close_customize_toolbar_bar(cx);
                 let close_now = Instant::now();
                 this.sync_session_persistence(close_now, true);
                 this.sync_favicons_persistence(close_now, true);
@@ -3071,6 +3215,25 @@ impl VetraWindow {
             nav_history_menu_context: None,
             nav_history_menu_closed_at: None,
             nav_history_cache: HashMap::new(),
+            customize_toolbar_active: false,
+            customize_toolbar_started_at: None,
+            toolbar_drag: None,
+            toolbar_item_bounds: ToolbarItem::DEFAULT_ORDER
+                .into_iter()
+                .map(|item| (item, Rc::new(RefCell::new(None))))
+                .collect(),
+            toolbar_slide_offsets: ToolbarItem::DEFAULT_ORDER
+                .into_iter()
+                .map(|item| (item, ToolbarSlideOffset::default()))
+                .collect(),
+            toolbar_slide_last_step: None,
+            toolbar_context_menu_opening: false,
+            toolbar_context_menu_window: None,
+            customize_toolbar_bar_opening: false,
+            customize_toolbar_bar_window: None,
+            customize_toolbar_bar_width_px: 300.0,
+            customize_toolbar_bar_last_anchor: None,
+            right_pressed_toolbar: false,
             fullscreen_toast_opening: false,
             fullscreen_toast_dismissed_in_trigger: false,
             fullscreen_toast_width_px: 280.0,
@@ -4443,6 +4606,18 @@ impl VetraWindow {
             if let Some(nav_menu) = self.nav_history_menu_window {
                 let _ = nav_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
             }
+            if let Some(tb_menu) = self.toolbar_context_menu_window {
+                let _ = tb_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+            }
+            if let Some(bar) = self.customize_toolbar_bar_window {
+                let mut new_w = None;
+                let _ = bar.update(cx, |view, win, cx| {
+                    new_w = Some(view.set_language(language, win, cx));
+                });
+                if let Some(w) = new_w {
+                    self.customize_toolbar_bar_width_px = w;
+                }
+            }
             if let Some(toast) = self.fullscreen_toast_window {
                 let mut new_w = None;
                 let _ = toast.update(cx, |view, win, cx| {
@@ -4485,6 +4660,18 @@ impl VetraWindow {
         }
         if let Some(nav_menu) = self.nav_history_menu_window {
             let _ = nav_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(tb_menu) = self.toolbar_context_menu_window {
+            let _ = tb_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(bar) = self.customize_toolbar_bar_window {
+            let mut new_w = None;
+            let _ = bar.update(cx, |view, win, cx| {
+                new_w = Some(view.set_language(language, win, cx));
+            });
+            if let Some(w) = new_w {
+                self.customize_toolbar_bar_width_px = w;
+            }
         }
         if let Some(toast) = self.fullscreen_toast_window {
             let mut new_w = None;
@@ -4727,10 +4914,22 @@ impl VetraWindow {
         })
     }
 
+    fn is_toolbar_context_menu_open(&self, cx: &App) -> bool {
+        if self.toolbar_context_menu_opening {
+            return true;
+        }
+        self.toolbar_context_menu_window.is_some_and(|handle| {
+            cx.windows()
+                .iter()
+                .any(|win| win.window_id() == handle.window_id())
+        })
+    }
+
     fn is_any_popup_menu_open(&self, cx: &App) -> bool {
         self.is_menu_popup_open(cx)
             || self.is_tab_context_menu_open(cx)
             || self.is_nav_history_menu_open(cx)
+            || self.is_toolbar_context_menu_open(cx)
     }
 
     fn close_menu_popup(&mut self, cx: &mut Context<Self>) {
@@ -4761,11 +4960,21 @@ impl VetraWindow {
         }
     }
 
+    fn close_toolbar_context_menu(&mut self, cx: &mut Context<Self>) {
+        self.toolbar_context_menu_opening = false;
+        if let Some(existing) = self.toolbar_context_menu_window.take() {
+            let _ = existing.update(cx, |_, win, _| {
+                win.remove_window();
+            });
+        }
+    }
+
     fn close_all_popup_menus(&mut self, cx: &mut Context<Self>) {
         self.popup_dismiss_watcher_gen = self.popup_dismiss_watcher_gen.wrapping_add(1);
         self.close_menu_popup(cx);
         self.close_tab_context_menu(cx);
         self.close_nav_history_menu(cx);
+        self.close_toolbar_context_menu(cx);
     }
 
     fn dismiss_all_popup_menus_from_outside_click(&mut self, cx: &mut Context<Self>) {
@@ -5403,6 +5612,20 @@ impl VetraWindow {
             (f32::from(area_bounds.origin.y + area_bounds.size.height) * parent_scale).round()
                 as i32;
 
+        let weak_for_customize = cx.entity().downgrade();
+        let on_toggle_customize = Rc::new(move |app: &mut App| {
+            let weak = weak_for_customize.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.popup_dismiss_watcher_gen =
+                        this.popup_dismiss_watcher_gen.wrapping_add(1);
+                    this.menu_window = None;
+                    this.set_customize_toolbar_active(!this.customize_toolbar_active, cx);
+                });
+            })
+            .detach();
+        });
+
         let weak_for_settings = cx.entity().downgrade();
         let on_open_settings = Rc::new(move |app: &mut App| {
             let weak = weak_for_settings.clone();
@@ -5435,6 +5658,7 @@ impl VetraWindow {
         cx.notify();
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
         let language = self.settings.language;
+        let customizing_toolbar = self.customize_toolbar_active;
         let bg_test = is_background_test_mode();
         let settings_hint = self
             .settings
@@ -5460,6 +5684,8 @@ impl VetraWindow {
                         palette,
                         language,
                         settings_hint,
+                        customizing_toolbar,
+                        on_toggle_customize,
                         on_open_settings,
                         on_open_about,
                         win,
@@ -5527,6 +5753,480 @@ impl VetraWindow {
         .detach();
     }
 
+    fn set_customize_toolbar_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.customize_toolbar_active == active {
+            return;
+        }
+        self.customize_toolbar_active = active;
+        self.toolbar_drag = None;
+        if active {
+            self.customize_toolbar_started_at = Some(Instant::now());
+            self.address_focused = false;
+            self.address_dragging = false;
+            self.nav_press_state = None;
+            *self.nav_hold_task.borrow_mut() = None;
+        } else {
+            self.customize_toolbar_started_at = None;
+            self.close_customize_toolbar_bar(cx);
+        }
+        if let Some(menu) = self.menu_window {
+            let _ = menu.update(cx, |view, _win, cx| {
+                view.set_customizing_toolbar(active, cx);
+            });
+        }
+        if let Some(tb_menu) = self.toolbar_context_menu_window {
+            let _ = tb_menu.update(cx, |view, _win, cx| {
+                view.set_customizing_toolbar(active, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn begin_toolbar_drag(
+        &mut self,
+        item: ToolbarItem,
+        pointer_x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_popup_menus(cx);
+        let item_left = self
+            .toolbar_item_bounds
+            .get(&item)
+            .and_then(|slot| *slot.borrow())
+            .map(|b| f32::from(b.origin.x))
+            .unwrap_or(pointer_x);
+        self.toolbar_drag = Some(ToolbarDragState {
+            item,
+            grab_offset_x: pointer_x - item_left,
+            current_x: pointer_x,
+            dirty: false,
+        });
+        cx.notify();
+    }
+
+    fn apply_toolbar_reorder_with_flip(
+        &mut self,
+        next_order: Vec<ToolbarItem>,
+        dragged: Option<ToolbarItem>,
+    ) {
+        let gap_px = self
+            .stylesheet
+            .resolve(Some("url-bar"), &[])
+            .gap
+            .unwrap_or(6.0)
+            .max(0.0);
+        let old_bounds: Vec<(ToolbarItem, f32, f32)> = self
+            .settings
+            .url_bar_items
+            .iter()
+            .copied()
+            .filter_map(|item| {
+                self.toolbar_item_bounds
+                    .get(&item)
+                    .and_then(|slot| *slot.borrow())
+                    .map(|b| (item, f32::from(b.origin.x), f32::from(b.size.width)))
+            })
+            .collect();
+        let predicted = predict_toolbar_slot_lefts(&next_order, &old_bounds, gap_px);
+        if !predicted.is_empty() {
+            for (item, new_left, new_width) in predicted {
+                if let Some(&(_, old_left, _)) =
+                    old_bounds.iter().find(|(b_item, _, _)| *b_item == item)
+                    && dragged != Some(item)
+                {
+                    let delta = old_left - new_left;
+                    if delta.abs() > 0.1 {
+                        self.toolbar_slide_offsets
+                            .entry(item)
+                            .or_default()
+                            .add_delta(delta);
+                    }
+                }
+                if let Some(slot) = self.toolbar_item_bounds.get(&item) {
+                    let prev_y = slot
+                        .borrow()
+                        .map(|b| b.origin.y)
+                        .unwrap_or_else(|| px(0.0));
+                    let prev_h = slot
+                        .borrow()
+                        .map(|b| b.size.height)
+                        .unwrap_or_else(|| px(0.0));
+                    *slot.borrow_mut() = Some(Bounds::new(
+                        point(px(new_left), prev_y),
+                        size(px(new_width), prev_h),
+                    ));
+                }
+            }
+            self.toolbar_slide_last_step = None;
+        }
+        self.settings.url_bar_items = next_order;
+    }
+
+    fn close_customize_toolbar_bar(&mut self, cx: &mut Context<Self>) {
+        self.customize_toolbar_bar_opening = false;
+        self.customize_toolbar_bar_last_anchor = None;
+        if let Some(existing) = self.customize_toolbar_bar_window.take() {
+            let _ = existing.update(cx, |_, win, _| {
+                win.remove_window();
+            });
+        }
+    }
+
+    fn sync_customize_toolbar_bar_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.customize_toolbar_active {
+            if self.customize_toolbar_bar_window.is_some() || self.customize_toolbar_bar_opening {
+                self.close_customize_toolbar_bar(cx);
+            }
+            return;
+        }
+
+        let parent_bounds = window.bounds();
+        let parent_scale = window.scale_factor();
+        let parent_hwnd_raw = {
+            let cached = self.window_hwnd.load(Ordering::Relaxed);
+            if cached != 0 {
+                cached
+            } else {
+                raw_window_hwnd_usize(window)
+            }
+        };
+        let chrome_bottom = {
+            let measured = *self.expanded_chrome_bottom_y.borrow();
+            if measured > 1.0 {
+                measured
+            } else {
+                self.measured_tab_bar_height.get() + self.measured_url_bar_height.get()
+            }
+        };
+        let bar_width = measure_customize_toolbar_bar_width(self.settings.language, window);
+        self.customize_toolbar_bar_width_px = bar_width;
+        let local_x =
+            ((f32::from(parent_bounds.size.width) - bar_width) * 0.5).max(8.0);
+        let local_y = chrome_bottom + 6.0;
+        let (target_x_px, target_y_px) =
+            client_point_to_screen_px(parent_hwnd_raw, local_x, local_y, parent_scale)
+                .unwrap_or_else(|| {
+                    (
+                        (f32::from(parent_bounds.origin.x + px(local_x)) * parent_scale).round()
+                            as i32,
+                        (f32::from(parent_bounds.origin.y + px(local_y)) * parent_scale).round()
+                            as i32,
+                    )
+                });
+        let anchor = (target_x_px, target_y_px, bar_width.round() as i32, parent_scale);
+
+        if let Some(existing) = self.customize_toolbar_bar_window {
+            if self.customize_toolbar_bar_last_anchor != Some(anchor) {
+                self.customize_toolbar_bar_last_anchor = Some(anchor);
+                let bg_test = is_background_test_mode();
+                let handle = existing;
+                cx.spawn(async move |_this, cx| {
+                    let (popup_hwnd, sf) = handle
+                        .update(cx, |_, win, _| {
+                            (raw_window_hwnd_usize(win), win.scale_factor())
+                        })
+                        .unwrap_or((0, parent_scale));
+                    configure_frameless_popup_menu_hwnd(
+                        popup_hwnd,
+                        target_x_px,
+                        target_y_px,
+                        bar_width,
+                        CUSTOMIZE_TOOLBAR_BAR_HEIGHT,
+                        sf,
+                        bg_test,
+                    );
+                })
+                .detach();
+            }
+            return;
+        }
+
+        if self.customize_toolbar_bar_opening {
+            return;
+        }
+        self.customize_toolbar_bar_opening = true;
+        self.customize_toolbar_bar_last_anchor = Some(anchor);
+
+        let popup_x = parent_bounds.origin.x + px(local_x);
+        let popup_y = parent_bounds.origin.y + px(local_y);
+        let popup_bounds = bounds(
+            point(popup_x, popup_y),
+            size(px(bar_width), px(CUSTOMIZE_TOOLBAR_BAR_HEIGHT)),
+        );
+        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let language = self.settings.language;
+        let is_default_order = self.settings.url_bar_items == ToolbarItem::DEFAULT_ORDER;
+        let bg_test = is_background_test_mode();
+
+        let weak_reset = cx.entity().downgrade();
+        let on_reset = Rc::new(move |app: &mut App| {
+            let weak = weak_reset.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.reset_toolbar_items(cx);
+                });
+            })
+            .detach();
+        });
+        let weak_done = cx.entity().downgrade();
+        let on_done = Rc::new(move |app: &mut App| {
+            let weak = weak_done.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.customize_toolbar_bar_opening = false;
+                    this.customize_toolbar_bar_window = None;
+                    this.customize_toolbar_bar_last_anchor = None;
+                    this.set_customize_toolbar_active(false, cx);
+                });
+            })
+            .detach();
+        });
+
+        let weak_this = cx.entity().downgrade();
+        let open_task_cx = cx.to_async();
+        cx.spawn(async move |_, _| {
+            let opened = open_task_cx.update(|app| {
+                app.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
+                        titlebar: None,
+                        focus: false,
+                        show: false,
+                        kind: WindowKind::PopUp,
+                        is_resizable: false,
+                        is_minimizable: false,
+                        window_background: WindowBackgroundAppearance::Transparent,
+                        app_id: Some("vetra-customize-toolbar-bar".to_string()),
+                        ..Default::default()
+                    },
+                    move |win, cx| {
+                        cx.new(|cx| {
+                            CustomizeToolbarBarView::new(
+                                palette,
+                                language,
+                                is_default_order,
+                                on_reset,
+                                on_done,
+                                win,
+                                cx,
+                            )
+                        })
+                    },
+                )
+            });
+            match opened.await {
+                Ok(handle) => {
+                    let (popup_hwnd, sf) = open_task_cx.update(|app| {
+                        handle
+                            .update(app, |_, win, _| {
+                                (raw_window_hwnd_usize(win), win.scale_factor())
+                            })
+                            .unwrap_or((0, parent_scale))
+                    });
+                    configure_frameless_popup_menu_hwnd(
+                        popup_hwnd,
+                        target_x_px,
+                        target_y_px,
+                        bar_width,
+                        CUSTOMIZE_TOOLBAR_BAR_HEIGHT,
+                        sf,
+                        bg_test,
+                    );
+                    let _ = weak_this.update(&mut open_task_cx.clone(), |view, cx| {
+                        view.customize_toolbar_bar_opening = false;
+                        if view.customize_toolbar_active {
+                            view.customize_toolbar_bar_window = Some(handle);
+                            let _ = handle.update(cx, |_, win, cx| {
+                                win.refresh();
+                                cx.notify();
+                            });
+                        } else {
+                            let _ = handle.update(cx, |_, win, _| win.remove_window());
+                        }
+                    });
+                }
+                Err(err) => {
+                    let _ = weak_this.update(&mut open_task_cx.clone(), |view, _| {
+                        view.customize_toolbar_bar_opening = false;
+                        view.customize_toolbar_bar_last_anchor = None;
+                    });
+                    warn!(%err, "Failed to open customize toolbar floating bar");
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn reset_toolbar_items(&mut self, cx: &mut Context<Self>) {
+        if self.settings.url_bar_items != ToolbarItem::DEFAULT_ORDER {
+            self.apply_toolbar_reorder_with_flip(ToolbarItem::default_order(), None);
+        }
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        if let Some(bar) = self.customize_toolbar_bar_window {
+            let _ = bar.update(cx, |view, _win, cx| {
+                view.set_is_default_order(true, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn open_toolbar_context_menu(
+        &mut self,
+        cursor_local: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_popup_menus(cx);
+
+        let parent_bounds = window.bounds();
+        let area_bounds = window
+            .display(cx)
+            .map(|d| d.bounds())
+            .unwrap_or(parent_bounds);
+        let parent_hwnd_raw = raw_window_hwnd_usize(window);
+        let parent_scale = window.scale_factor();
+        let popup_w = TOOLBAR_CONTEXT_MENU_WIDTH;
+        let popup_h = TOOLBAR_CONTEXT_MENU_HEIGHT;
+        let (local_x, local_y) = clamp_context_menu_origin(
+            f32::from(cursor_local.x),
+            f32::from(cursor_local.y),
+            popup_w,
+            popup_h,
+            0.0,
+            0.0,
+            f32::from(parent_bounds.size.width),
+            f32::from(parent_bounds.size.height),
+        );
+        let popup_x = parent_bounds.origin.x + px(local_x);
+        let popup_y = parent_bounds.origin.y + px(local_y);
+        let popup_bounds = bounds(point(popup_x, popup_y), size(px(popup_w), px(popup_h)));
+        let anchor_screen_px = client_point_to_screen_px(
+            parent_hwnd_raw,
+            local_x,
+            local_y,
+            parent_scale,
+        );
+        let area_left_px = (f32::from(area_bounds.origin.x) * parent_scale).round() as i32;
+        let area_top_px = (f32::from(area_bounds.origin.y) * parent_scale).round() as i32;
+        let area_right_px =
+            (f32::from(area_bounds.origin.x + area_bounds.size.width) * parent_scale).round()
+                as i32;
+        let area_bottom_px =
+            (f32::from(area_bounds.origin.y + area_bounds.size.height) * parent_scale).round()
+                as i32;
+
+        let weak_toggle = cx.entity().downgrade();
+        let on_toggle = Rc::new(move |app: &mut App| {
+            let weak = weak_toggle.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.popup_dismiss_watcher_gen =
+                        this.popup_dismiss_watcher_gen.wrapping_add(1);
+                    this.toolbar_context_menu_window = None;
+                    this.set_customize_toolbar_active(!this.customize_toolbar_active, cx);
+                });
+            })
+            .detach();
+        });
+
+        self.toolbar_context_menu_opening = true;
+        cx.notify();
+        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let language = self.settings.language;
+        let customizing = self.customize_toolbar_active;
+        let bg_test = is_background_test_mode();
+
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
+                titlebar: None,
+                focus: false,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                app_id: Some("vetra-toolbar-menu".to_string()),
+                ..Default::default()
+            },
+            move |win, cx| {
+                cx.new(|cx| {
+                    ToolbarContextMenuView::new(
+                        palette,
+                        language,
+                        customizing,
+                        on_toggle,
+                        win,
+                        cx,
+                    )
+                })
+            },
+        );
+
+        cx.spawn(async move |this, cx| match open_task.await {
+            Ok(handle) => {
+                let (popup_hwnd, sf) = handle
+                    .update(cx, |_, win, _| {
+                        (raw_window_hwnd_usize(win), win.scale_factor())
+                    })
+                    .unwrap_or((0, parent_scale));
+                let w_px = (popup_w * sf).round().max(1.0) as i32;
+                let h_px = (popup_h * sf).round().max(1.0) as i32;
+                let (target_x_px, target_y_px) = if let Some((ax_px, ay_px)) = anchor_screen_px {
+                    align_popup_hwnd_origin_for_anchor(
+                        ax_px,
+                        ay_px,
+                        w_px,
+                        h_px,
+                        area_left_px,
+                        area_top_px,
+                        area_right_px,
+                        area_bottom_px,
+                    )
+                } else {
+                    (
+                        (f32::from(popup_x) * sf).round() as i32,
+                        (f32::from(popup_y) * sf).round() as i32,
+                    )
+                };
+                configure_frameless_popup_menu_hwnd(
+                    popup_hwnd,
+                    target_x_px,
+                    target_y_px,
+                    popup_w,
+                    popup_h,
+                    sf,
+                    bg_test,
+                );
+                let _ = handle.update(cx, |_, win, cx| {
+                    win.refresh();
+                    cx.notify();
+                });
+                let _ = this.update(cx, |view, cx| {
+                    view.toolbar_context_menu_opening = false;
+                    view.toolbar_context_menu_window = Some(handle);
+                    if !bg_test {
+                        view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
+                    }
+                });
+            }
+            Err(err) => {
+                let _ = this.update(cx, |view, cx| {
+                    view.toolbar_context_menu_opening = false;
+                    cx.notify();
+                });
+                warn!(%err, "Failed to open toolbar context menu");
+            }
+        })
+        .detach();
+    }
+
     fn sync_dialog_palettes(&self, cx: &mut Context<Self>) {
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
         if let Some(menu) = self.menu_window {
@@ -5537,6 +6237,12 @@ impl VetraWindow {
         }
         if let Some(nav_menu) = self.nav_history_menu_window {
             let _ = nav_menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
+        if let Some(tb_menu) = self.toolbar_context_menu_window {
+            let _ = tb_menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
+        if let Some(bar) = self.customize_toolbar_bar_window {
+            let _ = bar.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
         if let Some(toast) = self.fullscreen_toast_window {
             let _ = toast.update(cx, |view, _win, cx| view.set_palette(palette, cx));
@@ -6104,6 +6810,10 @@ impl VetraWindow {
             cx.notify();
             return;
         }
+        if key_canonical == "escape" && self.customize_toolbar_active {
+            self.set_customize_toolbar_active(false, cx);
+            return;
+        }
 
         // Address bar editing takes priority for text/selection/clipboard shortcuts.
         if self.address_focused {
@@ -6463,6 +7173,35 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(mut drag) = self.toolbar_drag {
+            let cur_x = f32::from(event.position.x);
+            drag.current_x = cur_x;
+            let bounds_list: Vec<(ToolbarItem, f32, f32)> = self
+                .settings
+                .url_bar_items
+                .iter()
+                .copied()
+                .filter_map(|item| {
+                    self.toolbar_item_bounds
+                        .get(&item)
+                        .and_then(|slot| *slot.borrow())
+                        .map(|b| (item, f32::from(b.origin.x), f32::from(b.size.width)))
+                })
+                .collect();
+            if let Some(next_order) = compute_toolbar_reorder(
+                &self.settings.url_bar_items,
+                drag.item,
+                cur_x,
+                &bounds_list,
+            ) {
+                self.apply_toolbar_reorder_with_flip(next_order, Some(drag.item));
+                drag.dirty = true;
+            }
+            self.toolbar_drag = Some(drag);
+            cx.notify();
+            return;
+        }
+
         if self.address_dragging && self.address_focused {
             let idx = self.address_index_for_x(f32::from(event.position.x));
             self.address_input.set_cursor(idx, true);
@@ -7235,6 +7974,8 @@ impl VetraWindow {
     fn render_url_bar(
         &self,
         reserve_window_controls: bool,
+        now: Instant,
+        reduce_motion: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let bar_style = self.stylesheet.resolve(Some("url-bar"), &[]);
@@ -7243,6 +7984,15 @@ impl VetraWindow {
         let input_style = resolve_interactive_style(&self.stylesheet, Some("address-input"), &[]);
         let (input_hover_spring, input_active_spring) =
             resolve_css_motion_springs(&input_style.base);
+
+        let customizing = self.customize_toolbar_active;
+        let elapsed_secs = self
+            .customize_toolbar_started_at
+            .map(|start| now.saturating_duration_since(start).as_secs_f32())
+            .unwrap_or(0.0);
+        let active_drag = self.toolbar_drag;
+        let customize_border: Hsla = rgba(0x60a5faff).into();
+        let customize_drag_border: Hsla = rgba(0x93c5fdff).into();
 
         let active_tab = self.state.active_tab();
         let active_web_tab_id = active_tab
@@ -7253,141 +8003,12 @@ impl VetraWindow {
         let can_go_forward = active_tab.is_some_and(|t| {
             !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded && t.can_go_forward
         });
-        let show_back = should_show_nav_button(can_go_back, self.settings.hide_back_when_empty);
-        let show_forward =
-            should_show_nav_button(can_go_forward, self.settings.hide_forward_when_empty);
+        let show_back =
+            customizing || should_show_nav_button(can_go_back, self.settings.hide_back_when_empty);
+        let show_forward = customizing
+            || should_show_nav_button(can_go_forward, self.settings.hide_forward_when_empty);
         let bar_gap_px = bar_style.gap.unwrap_or(6.0).max(0.0);
 
-        let make_nav_history_btn = |id: &'static str,
-                                    glyph: IconGlyph,
-                                    direction: NavHistoryDirection,
-                                    can_nav: bool,
-                                    bounds_slot: Rc<RefCell<Option<Bounds<Pixels>>>>| {
-            let st = nav_btn_style.clone();
-            let bounds_probe = canvas(
-                move |bounds, _window, _cx| {
-                    *bounds_slot.borrow_mut() = Some(bounds);
-                },
-                |_bounds, (), _window, _cx| {},
-            )
-            .absolute()
-            .inset_0();
-            let on_left_down =
-                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                    if this.dismiss_open_nav_history_menu(direction, cx) {
-                        this.nav_press_state = None;
-                        *this.nav_hold_task.borrow_mut() = None;
-                        return;
-                    }
-                    let generation = this.nav_press_generation.wrapping_add(1);
-                    this.nav_press_generation = generation;
-                    this.nav_press_state = Some(NavButtonPressState {
-                        direction,
-                        start_pos: event.position,
-                        tab_id: active_web_tab_id,
-                        can_nav,
-                        menu_opened: false,
-                        generation,
-                    });
-                    if can_nav && let Some(tid) = active_web_tab_id {
-                        let _ = this.engine.request_history(tid);
-                    }
-                    let task = cx.spawn_in(window, async move |this, cx| {
-                        cx.background_executor().timer(NAV_HISTORY_HOLD_DELAY).await;
-                        let _ = this.update_in(cx, |this, win, cx| {
-                            if let Some(mut press) = this.nav_press_state
-                                && press.generation == generation
-                                && !press.menu_opened
-                            {
-                                press.menu_opened = true;
-                                this.nav_press_state = Some(press);
-                                this.open_nav_history_menu(direction, None, win, cx);
-                            }
-                        });
-                    });
-                    *this.nav_hold_task.borrow_mut() = Some(task);
-                });
-            let on_left_up =
-                cx.listener(move |this, _event: &gpui::MouseUpEvent, _window, _cx| {
-                    *this.nav_hold_task.borrow_mut() = None;
-                    if let Some(press) = this.nav_press_state.take()
-                        && press.direction == direction
-                        && !press.menu_opened
-                        && press.can_nav
-                        && let Some(tid) = press.tab_id
-                    {
-                        match direction {
-                            NavHistoryDirection::Back => {
-                                let _ = this.engine.go_back(tid);
-                            }
-                            NavHistoryDirection::Forward => {
-                                let _ = this.engine.go_forward(tid);
-                            }
-                        }
-                    }
-                });
-            let on_right_down =
-                cx.listener(move |this, _event: &gpui::MouseDownEvent, _window, cx| {
-                    if this.dismiss_open_nav_history_menu(direction, cx) {
-                        this.right_pressed_nav = None;
-                        return;
-                    }
-                    this.right_pressed_nav = Some(direction);
-                });
-            let on_right_up =
-                cx.listener(move |this, event: &gpui::MouseUpEvent, window, cx| {
-                    if this.right_pressed_nav.take() == Some(direction) {
-                        this.open_nav_history_menu(direction, Some(event.position), window, cx);
-                    }
-                });
-
-            InteractiveMotion::new(id, move |frame| {
-                let mut btn = apply_animated_interactive_style(
-                    div()
-                        .id(id)
-                        .relative()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center(),
-                    &st,
-                    None,
-                    frame,
-                )
-                .on_mouse_down(gpui::MouseButton::Left, on_left_down)
-                .on_mouse_up(gpui::MouseButton::Left, on_left_up)
-                .on_mouse_down(gpui::MouseButton::Right, on_right_down)
-                .on_mouse_up(gpui::MouseButton::Right, on_right_up)
-                .child(bounds_probe)
-                .child(nav_icon_slot(glyph));
-                if !can_nav {
-                    btn = btn.opacity(0.38);
-                }
-                btn
-            })
-            .disabled(!can_nav)
-            .hover_spring(btn_hover_spring)
-        };
-
-        let back_btn = make_nav_history_btn(
-            "nav-back",
-            IconGlyph::ArrowLeft,
-            NavHistoryDirection::Back,
-            can_go_back,
-            self.nav_back_btn_bounds.clone(),
-        );
-        let fwd_btn = make_nav_history_btn(
-            "nav-forward",
-            IconGlyph::ArrowRight,
-            NavHistoryDirection::Forward,
-            can_go_forward,
-            self.nav_fwd_btn_bounds.clone(),
-        );
-        let back_reveal =
-            AnimatedHorizontalReveal::new("nav-back-reveal", show_back, move || back_btn);
-        let fwd_reveal =
-            AnimatedHorizontalReveal::new("nav-forward-reveal", show_forward, move || fwd_btn)
-                .leading_gap_px(if show_back { bar_gap_px } else { 0.0 });
         let is_stop = active_tab_shows_stop_button(self.state.active_tab());
         if self.reload_btn_was_stop.replace(is_stop) != is_stop {
             let next_nonce = self.reload_btn_swap_nonce.get().wrapping_add(1);
@@ -7411,303 +8032,727 @@ impl VetraWindow {
         } else {
             IconGlyph::RotateCw
         };
-        let reload_btn = {
-            let st = nav_btn_style.clone();
-            let on_click = Box::new(cx.listener(move |this, _, _, cx| {
-                if let Some(active_id) = this.state.active_tab {
-                    if active_tab_shows_stop_button(this.state.active_tab()) {
-                        this.stop_tab_loading(active_id, cx);
-                    } else {
-                        this.reload_or_load_tab(active_id, cx);
-                    }
-                }
-            }));
-            InteractiveMotion::new("nav-reload", move |frame| {
-                let icon_slot = match reload_anim {
-                    ReloadIconAnim::Spin(nonce) if !is_stop => div()
-                        .w(px(14.0))
-                        .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            VectorIcon::new(reload_glyph).size(14.0).with_animation(
-                                ("nav-reload", nonce),
-                                Animation::new(ICON_SPIN_DURATION)
-                                    .with_easing(m3_emphasized_decelerate),
-                                |icon, t| icon.rotate(t * std::f32::consts::TAU),
-                            ),
-                        ),
-                    ReloadIconAnim::Swap { nonce, to_stop } => {
-                        let (out_glyph, in_glyph) = if to_stop {
-                            (IconGlyph::RotateCw, IconGlyph::Close)
-                        } else {
-                            (IconGlyph::Close, IconGlyph::RotateCw)
-                        };
-                        div()
-                            .w(px(14.0))
-                            .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
-                            .flex_shrink_0()
-                            .relative()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(VectorIcon::new(out_glyph).size(14.0).with_animation(
-                                        ("nav-reload-out", nonce),
-                                        Animation::new(ICON_SWAP_DURATION),
-                                        move |icon, t| {
-                                            let s = sample_icon_swap(t, to_stop);
-                                            icon.opacity(s.out_opacity)
-                                                .scale(s.out_scale)
-                                                .rotate(s.out_rotation_rad)
-                                        },
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(VectorIcon::new(in_glyph).size(14.0).with_animation(
-                                        ("nav-reload-in", nonce),
-                                        Animation::new(ICON_SWAP_DURATION),
-                                        move |icon, t| {
-                                            let s = sample_icon_swap(t, to_stop);
-                                            icon.opacity(s.in_opacity)
-                                                .scale(s.in_scale)
-                                                .rotate(s.in_rotation_rad)
-                                        },
-                                    )),
-                            )
-                    }
-                    _ => nav_icon_slot(reload_glyph),
-                };
-
-                apply_animated_interactive_style(
-                    div()
-                        .id("nav-reload")
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center(),
-                    &st,
-                    None,
-                    frame,
-                )
-                .on_click(on_click)
-                .child(icon_slot)
-            })
-            .hover_spring(btn_hover_spring)
-        };
         let strings = self.settings.language.strings();
-
-        let menu_open = self.is_menu_popup_open(cx);
+        let menu_open = !customizing && self.is_menu_popup_open(cx);
         let menu_inactive_style =
             resolve_interactive_style(&self.stylesheet, Some("nav-menu"), &["nav-btn"]);
         let menu_active_style =
             resolve_interactive_style(&self.stylesheet, Some("nav-menu"), &["nav-btn", "active"]);
-        let menu_bounds_slot = self.menu_btn_bounds.clone();
-        let menu_bounds_probe = canvas(
-            move |bounds, _window, _cx| {
-                *menu_bounds_slot.borrow_mut() = Some(bounds);
-            },
-            |_bounds, (), _window, _cx| {},
-        )
-        .absolute()
-        .inset_0();
-        let on_menu_down = cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-            this.toggle_menu_popup(event.position.y, window, cx);
-        });
-        let menu_btn = InteractiveMotion::new("nav-menu", move |frame| {
-            apply_animated_interactive_style(
-                div()
-                    .id("nav-menu")
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center(),
-                &menu_inactive_style,
-                Some(&menu_active_style),
-                frame,
-            )
-            .relative()
-            .on_mouse_down(gpui::MouseButton::Left, on_menu_down)
-            .child(menu_bounds_probe)
-            .child(nav_icon_slot(IconGlyph::Menu))
-        })
-        .active(menu_open)
-        .hover_spring(btn_hover_spring)
-        .active_spring(btn_active_spring);
 
-        let focused = self.address_focused;
-        let caret_active_at = self.address_caret_active_at;
-        let text_value = self.address_input.text().to_string();
-        let is_placeholder = !focused && text_value.is_empty();
-        let display_text: SharedString = if is_placeholder {
-            SharedString::from(strings.address_placeholder)
-        } else {
-            SharedString::from(text_value)
-        };
-        let sel_range = self.address_input.selected_range();
-        let cursor_idx = self.address_input.cursor();
-        let address_line = self.address_line.clone();
-        let address_origin_x = self.address_text_origin_x.clone();
+        let mut bar_items: Vec<AnyElement> = Vec::with_capacity(self.settings.url_bar_items.len());
+        let mut any_visible_before = false;
 
-        let text_canvas = canvas(
-            |_bounds, _window, _cx| {},
-            move |bounds, (), window, cx| {
-                let text_style = window.text_style();
-                let font_size = text_style.font_size.to_pixels(window.rem_size());
-                let line_height = (font_size * 1.35).max(px(18.0));
-                let text_color = if is_placeholder {
-                    rgba(0x9ca3afaa).into()
-                } else {
-                    text_style.color
-                };
-                let run = TextRun {
-                    len: display_text.len(),
-                    font: text_style.font(),
-                    color: text_color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line =
-                    window
-                        .text_system()
-                        .shape_line(display_text.clone(), font_size, &[run], None);
-
-                let delta_y = resolve_optical_baseline_delta(
-                    line.ascent,
-                    line.descent,
-                    font_size,
-                    line.runs.first().map(|r| r.font_id),
-                    window,
-                );
-                let (box_y, glyph_paint_y) = address_text_vertical_positions(
-                    bounds.origin.y,
-                    bounds.size.height,
-                    line_height,
-                    delta_y,
-                );
-                let text_origin = point(bounds.origin.x, glyph_paint_y);
-
-                *address_origin_x.borrow_mut() = f32::from(bounds.origin.x);
-
-                if focused && sel_range.start != sel_range.end {
-                    let start_x = line.x_for_index(sel_range.start);
-                    let end_x = line.x_for_index(sel_range.end);
-                    let sel_bounds = Bounds::new(
-                        point(bounds.origin.x + start_x, box_y),
-                        size((end_x - start_x).max(px(2.0)), line_height),
-                    );
-                    window.paint_quad(fill(sel_bounds, rgba(0x3b82f666)));
-                }
-
-                let _ = line.paint(text_origin, line_height, TextAlign::Left, None, window, cx);
-
-                if focused {
-                    let reduce_motion = cx.reduce_motion();
-                    let alpha = caret_blink_alpha(
-                        Instant::now().saturating_duration_since(caret_active_at),
-                        reduce_motion,
-                    );
-                    let caret_x = line.x_for_index(cursor_idx);
-                    let caret_bounds = Bounds::new(
-                        point(bounds.origin.x + caret_x, box_y),
-                        size(px(2.0), line_height),
-                    );
-                    let caret_color = Hsla::from(rgba(0x93c5fdff)).opacity(alpha);
-                    window.paint_quad(fill(caret_bounds, caret_color));
-                    if !reduce_motion {
-                        window.request_animation_frame();
+        let toolbar_item_bounds = &self.toolbar_item_bounds;
+        let make_bounds_probe = |item: ToolbarItem, extra_slot: Option<Rc<RefCell<Option<Bounds<Pixels>>>>>| {
+            let item_slot = toolbar_item_bounds.get(&item).cloned();
+            let slide_x = self
+                .toolbar_slide_offsets
+                .get(&item)
+                .map(|s| s.x)
+                .unwrap_or(0.0);
+            let is_dragged_item = active_drag.is_some_and(|d| d.item == item);
+            let drag_snapshot = active_drag;
+            canvas(
+                move |bounds, _window, _cx| {
+                    // Bounds of an element inside the visually-shifted wrapper include the
+                    // temporary drag/slide offset. Subtract it so `toolbar_item_bounds` always
+                    // stores the item's true, resting layout slot coordinate.
+                    let resting_x = if is_dragged_item {
+                        if let Some(drag) = drag_snapshot {
+                            // `bounds.origin.x == current_x - grab_offset_x` when glued;
+                            // keep previous predicted slot_left instead of feeding back.
+                            let _ = drag;
+                            item_slot
+                                .as_ref()
+                                .and_then(|s| *s.borrow())
+                                .map(|b| b.origin.x)
+                                .unwrap_or(bounds.origin.x)
+                        } else {
+                            bounds.origin.x
+                        }
+                    } else {
+                        bounds.origin.x - px(slide_x)
+                    };
+                    let resting = Bounds::new(point(resting_x, bounds.origin.y), bounds.size);
+                    if let Some(ref slot) = item_slot {
+                        *slot.borrow_mut() = Some(resting);
                     }
-                }
+                    if let Some(ref extra) = extra_slot {
+                        *extra.borrow_mut() = Some(bounds);
+                    }
+                },
+                |_bounds, (), _window, _cx| {},
+            )
+            .absolute()
+            .inset_0()
+        };
 
-                if !is_placeholder {
-                    *address_line.borrow_mut() = Some(line);
-                } else {
-                    *address_line.borrow_mut() = None;
+        for &item in &self.settings.url_bar_items {
+            let is_dragged = active_drag.is_some_and(|d| d.item == item);
+            let slot_left_x = self
+                .toolbar_item_bounds
+                .get(&item)
+                .and_then(|slot| *slot.borrow())
+                .map(|b| f32::from(b.origin.x));
+            let visual_dx = if is_dragged {
+                match (active_drag, slot_left_x) {
+                    (Some(drag), Some(left)) => compute_toolbar_drag_visual_dx(drag, left),
+                    _ => 0.0,
                 }
-            },
-        )
-        .w_full()
-        .h(px(NAV_CONTROL_INNER_HEIGHT_PX));
-
-        let focus_border_target: Hsla = rgba(0x60a5faff).into();
-        let on_addr_down = cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-            if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. }) {
-                this.shortcut_edit = ShortcutEditState::Idle;
-            }
-            this.select_state.dismiss();
-            this.settings_search_focused = false;
-            this.settings_search_dragging = false;
-            this.focus_handle.focus(window, cx);
-            let _ = this.engine.focus_host();
-            this.address_caret_active_at = Instant::now();
-            if !this.address_focused {
-                this.address_focused = true;
-                this.address_dragging = false;
-                this.address_input.select_all();
             } else {
-                let idx = this.address_index_for_x(f32::from(event.position.x));
-                if event.click_count >= 3 {
-                    this.address_input.select_all();
-                    this.address_dragging = false;
-                } else if event.click_count == 2 {
-                    this.address_input.select_word_at(idx);
-                    this.address_dragging = false;
+                self.toolbar_slide_offsets
+                    .get(&item)
+                    .map(|s| s.x)
+                    .unwrap_or(0.0)
+            };
+            let customize_pulse = if customizing && !is_dragged {
+                toolbar_customize_pulse(elapsed_secs, reduce_motion)
+            } else {
+                1.0
+            };
+            let item_customize_border = if is_dragged {
+                customize_drag_border
+            } else {
+                customize_border.opacity(0.42 + 0.44 * customize_pulse)
+            };
+
+            let item_visible = match item {
+                ToolbarItem::Back => show_back,
+                ToolbarItem::Forward => show_forward,
+                ToolbarItem::Reload | ToolbarItem::AddressBar | ToolbarItem::Menu => true,
+            };
+            let leading_gap = if any_visible_before { bar_gap_px } else { 0.0 };
+
+            let wrap_item = |el: AnyElement, is_flex_grow: bool| -> AnyElement {
+                let mut inner = div().relative().left(px(visual_dx));
+                if is_flex_grow {
+                    inner = inner.w_full();
+                }
+                if is_dragged {
+                    inner = inner.opacity(0.86).cursor_grabbing();
+                } else if customizing {
+                    inner = inner.cursor_grab();
+                }
+                let mut slot = div();
+                if is_flex_grow {
+                    slot = slot.flex_1().min_w_0();
                 } else {
-                    this.address_input.set_cursor(idx, event.modifiers.shift);
-                    this.address_dragging = true;
+                    slot = slot.flex_shrink_0();
+                }
+                let content = inner.child(el);
+                if is_dragged {
+                    slot.child(deferred(content).with_priority(5))
+                        .into_any_element()
+                } else {
+                    slot.child(content).into_any_element()
+                }
+            };
+
+            match item {
+                ToolbarItem::Back | ToolbarItem::Forward => {
+                    let (id, glyph, direction, can_nav, extra_slot) = if item == ToolbarItem::Back {
+                        (
+                            "nav-back",
+                            IconGlyph::ArrowLeft,
+                            NavHistoryDirection::Back,
+                            can_go_back,
+                            self.nav_back_btn_bounds.clone(),
+                        )
+                    } else {
+                        (
+                            "nav-forward",
+                            IconGlyph::ArrowRight,
+                            NavHistoryDirection::Forward,
+                            can_go_forward,
+                            self.nav_fwd_btn_bounds.clone(),
+                        )
+                    };
+                    let reveal_id = if item == ToolbarItem::Back {
+                        "nav-back-reveal"
+                    } else {
+                        "nav-forward-reveal"
+                    };
+                    let st = nav_btn_style.clone();
+                    let bounds_probe = make_bounds_probe(item, Some(extra_slot));
+                    let drag_start =
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                            this.begin_toolbar_drag(item, f32::from(event.position.x), cx);
+                            cx.stop_propagation();
+                        });
+                    let tb_right_down =
+                        cx.listener(|this, _event: &gpui::MouseDownEvent, _window, cx| {
+                            this.right_pressed_toolbar = true;
+                            cx.stop_propagation();
+                        });
+                    let tb_right_up =
+                        cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                            if this.right_pressed_toolbar {
+                                this.right_pressed_toolbar = false;
+                                this.open_toolbar_context_menu(event.position, window, cx);
+                                cx.stop_propagation();
+                            }
+                        });
+                    let on_left_down =
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            if this.dismiss_open_nav_history_menu(direction, cx) {
+                                this.nav_press_state = None;
+                                *this.nav_hold_task.borrow_mut() = None;
+                                return;
+                            }
+                            let generation = this.nav_press_generation.wrapping_add(1);
+                            this.nav_press_generation = generation;
+                            this.nav_press_state = Some(NavButtonPressState {
+                                direction,
+                                start_pos: event.position,
+                                tab_id: active_web_tab_id,
+                                can_nav,
+                                menu_opened: false,
+                                generation,
+                            });
+                            if can_nav && let Some(tid) = active_web_tab_id {
+                                let _ = this.engine.request_history(tid);
+                            }
+                            let task = cx.spawn_in(window, async move |this, cx| {
+                                cx.background_executor().timer(NAV_HISTORY_HOLD_DELAY).await;
+                                let _ = this.update_in(cx, |this, win, cx| {
+                                    if let Some(mut press) = this.nav_press_state
+                                        && press.generation == generation
+                                        && !press.menu_opened
+                                    {
+                                        press.menu_opened = true;
+                                        this.nav_press_state = Some(press);
+                                        this.open_nav_history_menu(direction, None, win, cx);
+                                    }
+                                });
+                            });
+                            *this.nav_hold_task.borrow_mut() = Some(task);
+                        });
+                    let on_left_up =
+                        cx.listener(move |this, _event: &gpui::MouseUpEvent, _window, _cx| {
+                            *this.nav_hold_task.borrow_mut() = None;
+                            if let Some(press) = this.nav_press_state.take()
+                                && press.direction == direction
+                                && !press.menu_opened
+                                && press.can_nav
+                                && let Some(tid) = press.tab_id
+                            {
+                                match direction {
+                                    NavHistoryDirection::Back => {
+                                        let _ = this.engine.go_back(tid);
+                                    }
+                                    NavHistoryDirection::Forward => {
+                                        let _ = this.engine.go_forward(tid);
+                                    }
+                                }
+                            }
+                        });
+                    let on_right_down =
+                        cx.listener(move |this, _event: &gpui::MouseDownEvent, _window, cx| {
+                            if this.dismiss_open_nav_history_menu(direction, cx) {
+                                this.right_pressed_nav = None;
+                                return;
+                            }
+                            this.right_pressed_nav = Some(direction);
+                            cx.stop_propagation();
+                        });
+                    let on_right_up =
+                        cx.listener(move |this, event: &gpui::MouseUpEvent, window, cx| {
+                            if this.right_pressed_nav.take() == Some(direction) {
+                                this.open_nav_history_menu(
+                                    direction,
+                                    Some(event.position),
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }
+                        });
+
+                    let btn = InteractiveMotion::new(id, move |frame| {
+                        let mut el = apply_animated_interactive_style(
+                            div()
+                                .id(id)
+                                .relative()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center(),
+                            &st,
+                            None,
+                            frame,
+                        );
+                        if customizing {
+                            el = el.border_1().border_color(item_customize_border);
+                            if is_dragged {
+                                el = el.bg(customize_border.opacity(0.12));
+                            } else {
+                                el = el.border_dashed();
+                            }
+                            el = el
+                                .cursor_grab()
+                                .on_mouse_down(gpui::MouseButton::Left, drag_start)
+                                .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
+                                .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
+                        } else {
+                            el = el
+                                .on_mouse_down(gpui::MouseButton::Left, on_left_down)
+                                .on_mouse_up(gpui::MouseButton::Left, on_left_up)
+                                .on_mouse_down(gpui::MouseButton::Right, on_right_down)
+                                .on_mouse_up(gpui::MouseButton::Right, on_right_up);
+                            if !can_nav {
+                                el = el.opacity(0.38);
+                            }
+                        }
+                        el.child(bounds_probe).child(nav_icon_slot(glyph))
+                    })
+                    .disabled(!customizing && !can_nav)
+                    .hover_spring(btn_hover_spring);
+
+                    let revealed =
+                        AnimatedHorizontalReveal::new(reveal_id, item_visible, move || btn)
+                            .leading_gap_px(leading_gap);
+                    bar_items.push(wrap_item(revealed.into_any_element(), false));
+                }
+                ToolbarItem::Reload => {
+                    let st = nav_btn_style.clone();
+                    let bounds_probe = make_bounds_probe(item, None);
+                    let drag_start =
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                            this.begin_toolbar_drag(item, f32::from(event.position.x), cx);
+                            cx.stop_propagation();
+                        });
+                    let tb_right_down =
+                        cx.listener(|this, _event: &gpui::MouseDownEvent, _window, cx| {
+                            this.right_pressed_toolbar = true;
+                            cx.stop_propagation();
+                        });
+                    let tb_right_up =
+                        cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                            if this.right_pressed_toolbar {
+                                this.right_pressed_toolbar = false;
+                                this.open_toolbar_context_menu(event.position, window, cx);
+                                cx.stop_propagation();
+                            }
+                        });
+                    let on_click = Box::new(cx.listener(move |this, _, _, cx| {
+                        if let Some(active_id) = this.state.active_tab {
+                            if active_tab_shows_stop_button(this.state.active_tab()) {
+                                this.stop_tab_loading(active_id, cx);
+                            } else {
+                                this.reload_or_load_tab(active_id, cx);
+                            }
+                        }
+                    }));
+                    let btn = InteractiveMotion::new("nav-reload", move |frame| {
+                        let icon_slot = if customizing {
+                            nav_icon_slot(IconGlyph::RotateCw)
+                        } else {
+                            match reload_anim {
+                                ReloadIconAnim::Spin(nonce) if !is_stop => div()
+                                    .w(px(14.0))
+                                    .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        VectorIcon::new(reload_glyph).size(14.0).with_animation(
+                                            ("nav-reload", nonce),
+                                            Animation::new(ICON_SPIN_DURATION)
+                                                .with_easing(m3_emphasized_decelerate),
+                                            |icon, t| icon.rotate(t * std::f32::consts::TAU),
+                                        ),
+                                    ),
+                                ReloadIconAnim::Swap { nonce, to_stop } => {
+                                    let (out_glyph, in_glyph) = if to_stop {
+                                        (IconGlyph::RotateCw, IconGlyph::Close)
+                                    } else {
+                                        (IconGlyph::Close, IconGlyph::RotateCw)
+                                    };
+                                    div()
+                                        .w(px(14.0))
+                                        .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
+                                        .flex_shrink_0()
+                                        .relative()
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    VectorIcon::new(out_glyph)
+                                                        .size(14.0)
+                                                        .with_animation(
+                                                            ("nav-reload-out", nonce),
+                                                            Animation::new(ICON_SWAP_DURATION),
+                                                            move |icon, t| {
+                                                                let s = sample_icon_swap(t, to_stop);
+                                                                icon.opacity(s.out_opacity)
+                                                                    .scale(s.out_scale)
+                                                                    .rotate(s.out_rotation_rad)
+                                                            },
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    VectorIcon::new(in_glyph)
+                                                        .size(14.0)
+                                                        .with_animation(
+                                                            ("nav-reload-in", nonce),
+                                                            Animation::new(ICON_SWAP_DURATION),
+                                                            move |icon, t| {
+                                                                let s = sample_icon_swap(t, to_stop);
+                                                                icon.opacity(s.in_opacity)
+                                                                    .scale(s.in_scale)
+                                                                    .rotate(s.in_rotation_rad)
+                                                            },
+                                                        ),
+                                                ),
+                                        )
+                                }
+                                _ => nav_icon_slot(reload_glyph),
+                            }
+                        };
+
+                        let mut el = apply_animated_interactive_style(
+                            div()
+                                .id("nav-reload")
+                                .relative()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center(),
+                            &st,
+                            None,
+                            frame,
+                        );
+                        if customizing {
+                            el = el.border_1().border_color(item_customize_border);
+                            if is_dragged {
+                                el = el.bg(customize_border.opacity(0.12));
+                            } else {
+                                el = el.border_dashed();
+                            }
+                            el = el
+                                .cursor_grab()
+                                .on_mouse_down(gpui::MouseButton::Left, drag_start)
+                                .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
+                                .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
+                        } else {
+                            el = el
+                                .on_click(on_click)
+                                .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
+                                .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
+                        }
+                        el.child(bounds_probe).child(icon_slot)
+                    })
+                    .hover_spring(btn_hover_spring);
+
+                    let slot = div()
+                        .flex_shrink_0()
+                        .pl(px(leading_gap))
+                        .child(btn);
+                    bar_items.push(wrap_item(slot.into_any_element(), false));
+                }
+                ToolbarItem::Menu => {
+                    let inactive_st = menu_inactive_style.clone();
+                    let active_st = menu_active_style.clone();
+                    let bounds_probe = make_bounds_probe(item, Some(self.menu_btn_bounds.clone()));
+                    let drag_start =
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                            this.begin_toolbar_drag(item, f32::from(event.position.x), cx);
+                            cx.stop_propagation();
+                        });
+                    let tb_right_down =
+                        cx.listener(|this, _event: &gpui::MouseDownEvent, _window, cx| {
+                            this.right_pressed_toolbar = true;
+                            cx.stop_propagation();
+                        });
+                    let tb_right_up =
+                        cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                            if this.right_pressed_toolbar {
+                                this.right_pressed_toolbar = false;
+                                this.open_toolbar_context_menu(event.position, window, cx);
+                                cx.stop_propagation();
+                            }
+                        });
+                    let on_menu_down =
+                        cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                            this.toggle_menu_popup(event.position.y, window, cx);
+                        });
+                    let btn = InteractiveMotion::new("nav-menu", move |frame| {
+                        let mut el = apply_animated_interactive_style(
+                            div()
+                                .id("nav-menu")
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center(),
+                            &inactive_st,
+                            Some(&active_st),
+                            frame,
+                        )
+                        .relative();
+                        if customizing {
+                            el = el.border_1().border_color(item_customize_border);
+                            if is_dragged {
+                                el = el.bg(customize_border.opacity(0.12));
+                            } else {
+                                el = el.border_dashed();
+                            }
+                            el = el
+                                .cursor_grab()
+                                .on_mouse_down(gpui::MouseButton::Left, drag_start)
+                                .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
+                                .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
+                        } else {
+                            el = el
+                                .on_mouse_down(gpui::MouseButton::Left, on_menu_down)
+                                .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
+                                .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
+                        }
+                        el.child(bounds_probe).child(nav_icon_slot(IconGlyph::Menu))
+                    })
+                    .active(menu_open)
+                    .hover_spring(btn_hover_spring)
+                    .active_spring(btn_active_spring);
+
+                    let slot = div()
+                        .flex_shrink_0()
+                        .pl(px(leading_gap))
+                        .child(btn);
+                    bar_items.push(wrap_item(slot.into_any_element(), false));
+                }
+                ToolbarItem::AddressBar => {
+                    let focused = !customizing && self.address_focused;
+                    let caret_active_at = self.address_caret_active_at;
+                    let text_value = self.address_input.text().to_string();
+                    let is_placeholder = !focused && text_value.is_empty();
+                    let display_text: SharedString = if is_placeholder {
+                        SharedString::from(strings.address_placeholder)
+                    } else {
+                        SharedString::from(text_value)
+                    };
+                    let sel_range = self.address_input.selected_range();
+                    let cursor_idx = self.address_input.cursor();
+                    let address_line = self.address_line.clone();
+                    let address_origin_x = self.address_text_origin_x.clone();
+                    let bounds_probe = make_bounds_probe(item, None);
+                    let drag_start =
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                            this.begin_toolbar_drag(item, f32::from(event.position.x), cx);
+                            cx.stop_propagation();
+                        });
+                    let tb_right_down =
+                        cx.listener(|this, _event: &gpui::MouseDownEvent, _window, cx| {
+                            this.right_pressed_toolbar = true;
+                            cx.stop_propagation();
+                        });
+                    let tb_right_up =
+                        cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                            if this.right_pressed_toolbar {
+                                this.right_pressed_toolbar = false;
+                                this.open_toolbar_context_menu(event.position, window, cx);
+                                cx.stop_propagation();
+                            }
+                        });
+                    let st = input_style.clone();
+
+                    let text_canvas = canvas(
+                        |_bounds, _window, _cx| {},
+                        move |bounds, (), window, cx| {
+                            let text_style = window.text_style();
+                            let font_size = text_style.font_size.to_pixels(window.rem_size());
+                            let line_height = (font_size * 1.35).max(px(18.0));
+                            let text_color = if is_placeholder {
+                                rgba(0x9ca3afaa).into()
+                            } else {
+                                text_style.color
+                            };
+                            let run = TextRun {
+                                len: display_text.len(),
+                                font: text_style.font(),
+                                color: text_color,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let line = window.text_system().shape_line(
+                                display_text.clone(),
+                                font_size,
+                                &[run],
+                                None,
+                            );
+
+                            let delta_y = resolve_optical_baseline_delta(
+                                line.ascent,
+                                line.descent,
+                                font_size,
+                                line.runs.first().map(|r| r.font_id),
+                                window,
+                            );
+                            let (box_y, glyph_paint_y) = address_text_vertical_positions(
+                                bounds.origin.y,
+                                bounds.size.height,
+                                line_height,
+                                delta_y,
+                            );
+                            let text_origin = point(bounds.origin.x, glyph_paint_y);
+
+                            *address_origin_x.borrow_mut() = f32::from(bounds.origin.x);
+
+                            if focused && sel_range.start != sel_range.end {
+                                let start_x = line.x_for_index(sel_range.start);
+                                let end_x = line.x_for_index(sel_range.end);
+                                let sel_bounds = Bounds::new(
+                                    point(bounds.origin.x + start_x, box_y),
+                                    size((end_x - start_x).max(px(2.0)), line_height),
+                                );
+                                window.paint_quad(fill(sel_bounds, rgba(0x3b82f666)));
+                            }
+
+                            let _ = line.paint(
+                                text_origin,
+                                line_height,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+
+                            if focused {
+                                let reduce_motion = cx.reduce_motion();
+                                let alpha = caret_blink_alpha(
+                                    Instant::now().saturating_duration_since(caret_active_at),
+                                    reduce_motion,
+                                );
+                                let caret_x = line.x_for_index(cursor_idx);
+                                let caret_bounds = Bounds::new(
+                                    point(bounds.origin.x + caret_x, box_y),
+                                    size(px(2.0), line_height),
+                                );
+                                let caret_color = Hsla::from(rgba(0x93c5fdff)).opacity(alpha);
+                                window.paint_quad(fill(caret_bounds, caret_color));
+                                if !reduce_motion {
+                                    window.request_animation_frame();
+                                }
+                            }
+
+                            if !is_placeholder {
+                                *address_line.borrow_mut() = Some(line);
+                            } else {
+                                *address_line.borrow_mut() = None;
+                            }
+                        },
+                    )
+                    .w_full()
+                    .h(px(NAV_CONTROL_INNER_HEIGHT_PX));
+
+                    let focus_border_target: Hsla = rgba(0x60a5faff).into();
+                    let on_addr_down =
+                        cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                            if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. }) {
+                                this.shortcut_edit = ShortcutEditState::Idle;
+                            }
+                            this.select_state.dismiss();
+                            this.settings_search_focused = false;
+                            this.settings_search_dragging = false;
+                            this.focus_handle.focus(window, cx);
+                            let _ = this.engine.focus_host();
+                            this.address_caret_active_at = Instant::now();
+                            if !this.address_focused {
+                                this.address_focused = true;
+                                this.address_dragging = false;
+                                this.address_input.select_all();
+                            } else {
+                                let idx = this.address_index_for_x(f32::from(event.position.x));
+                                if event.click_count >= 3 {
+                                    this.address_input.select_all();
+                                    this.address_dragging = false;
+                                } else if event.click_count == 2 {
+                                    this.address_input.select_word_at(idx);
+                                    this.address_dragging = false;
+                                } else {
+                                    this.address_input.set_cursor(idx, event.modifiers.shift);
+                                    this.address_dragging = true;
+                                }
+                            }
+                            cx.notify();
+                        });
+
+                    let addr_box = div().flex_1().min_w_0().pl(px(leading_gap)).child(
+                        InteractiveMotion::new("address-input", move |frame| {
+                            let mut box_el = apply_animated_interactive_style(
+                                div().id("address-input").relative(),
+                                &st,
+                                None,
+                                frame,
+                            )
+                            .w_full()
+                            .overflow_hidden();
+
+                            if customizing {
+                                box_el = box_el.border_1().border_color(item_customize_border);
+                                if is_dragged {
+                                    box_el = box_el.bg(customize_border.opacity(0.12));
+                                } else {
+                                    box_el = box_el.border_dashed();
+                                }
+                                box_el = box_el
+                                    .cursor_grab()
+                                    .on_mouse_down(gpui::MouseButton::Left, drag_start)
+                                    .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
+                                    .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
+                            } else {
+                                box_el = box_el
+                                    .cursor_text()
+                                    .on_mouse_down(gpui::MouseButton::Left, on_addr_down)
+                                    .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
+                                    .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
+                                if frame.active > 1e-3 {
+                                    let rest_bc = st
+                                        .base
+                                        .border_color
+                                        .or_else(|| st.base.border.map(|b| b.color))
+                                        .map(crate::style_bridge::to_hsla)
+                                        .unwrap_or(focus_border_target);
+                                    let hov_bc = st
+                                        .hover
+                                        .border_color
+                                        .or_else(|| st.hover.border.map(|b| b.color))
+                                        .map(crate::style_bridge::to_hsla)
+                                        .unwrap_or(rest_bc);
+                                    let base_bc = lerp_hsla(rest_bc, hov_bc, frame.hover);
+                                    box_el = box_el.border_color(lerp_hsla(
+                                        base_bc,
+                                        focus_border_target,
+                                        frame.active,
+                                    ));
+                                }
+                            }
+                            box_el.child(bounds_probe).child(text_canvas)
+                        })
+                        .active(focused)
+                        .hover_spring(input_hover_spring)
+                        .active_spring(input_active_spring),
+                    );
+                    bar_items.push(wrap_item(addr_box.into_any_element(), true));
                 }
             }
-            cx.notify();
-        });
-        let addr_box = div().flex_1().min_w_0().child(
-            InteractiveMotion::new("address-input", move |frame| {
-                let mut box_el = apply_animated_interactive_style(
-                    div().id("address-input"),
-                    &input_style,
-                    None,
-                    frame,
-                )
-                .w_full()
-                .overflow_hidden()
-                .cursor_text()
-                .on_mouse_down(gpui::MouseButton::Left, on_addr_down)
-                .child(text_canvas);
 
-                if frame.active > 1e-3 {
-                    let rest_bc = input_style
-                        .base
-                        .border_color
-                        .or_else(|| input_style.base.border.map(|b| b.color))
-                        .map(crate::style_bridge::to_hsla)
-                        .unwrap_or(focus_border_target);
-                    let hov_bc = input_style
-                        .hover
-                        .border_color
-                        .or_else(|| input_style.hover.border.map(|b| b.color))
-                        .map(crate::style_bridge::to_hsla)
-                        .unwrap_or(rest_bc);
-                    let base_bc = lerp_hsla(rest_bc, hov_bc, frame.hover);
-                    box_el =
-                        box_el.border_color(lerp_hsla(base_bc, focus_border_target, frame.active));
-                }
-                box_el
-            })
-            .active(focused)
-            .hover_spring(input_hover_spring)
-            .active_spring(input_active_spring),
-        );
+            if item_visible {
+                any_visible_before = true;
+            }
+        }
 
         let url_height_slot = self.measured_url_bar_height.clone();
         let url_height_probe = canvas(
@@ -7722,31 +8767,30 @@ impl VetraWindow {
         .absolute()
         .inset_0();
 
-        let nav_group = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_shrink_0()
-            .child(back_reveal)
-            .child(fwd_reveal)
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .pl(px(if show_back || show_forward {
-                        bar_gap_px
-                    } else {
-                        0.0
-                    }))
-                    .child(reload_btn),
-            );
+        let bar_right_down =
+            cx.listener(|this, _event: &gpui::MouseDownEvent, _window, cx| {
+                this.right_pressed_toolbar = true;
+                cx.stop_propagation();
+            });
+        let bar_right_up =
+            cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                if this.right_pressed_toolbar {
+                    this.right_pressed_toolbar = false;
+                    this.open_toolbar_context_menu(event.position, window, cx);
+                    cx.stop_propagation();
+                }
+            });
 
         let mut url_bar = apply_style(div().id("url-bar"), &bar_style)
             .relative()
+            .gap(px(0.0))
             .items_center()
-            .child(url_height_probe)
-            .child(nav_group)
-            .child(addr_box)
-            .child(menu_btn);
+            .on_mouse_down(gpui::MouseButton::Right, bar_right_down)
+            .on_mouse_up(gpui::MouseButton::Right, bar_right_up)
+            .child(url_height_probe);
+        for el in bar_items {
+            url_bar = url_bar.child(el);
+        }
         if reserve_window_controls {
             let orig_pr = bar_style.padding.map(|p| p.right.max(0.0)).unwrap_or(0.0);
             url_bar = url_bar
@@ -8388,12 +9432,44 @@ impl Render for VetraWindow {
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(
                 gpui::MouseButton::Left,
-                cx.listener(|this, _, _, _| {
+                cx.listener(|this, _, _, cx| {
                     this.address_dragging = false;
                     this.settings_search_dragging = false;
                     this.nav_press_state = None;
                     *this.nav_hold_task.borrow_mut() = None;
                     *this.tab_scroll_hold_task.borrow_mut() = None;
+                    if let Some(drag) = this.toolbar_drag.take() {
+                        if let Some(slot_left) = this
+                            .toolbar_item_bounds
+                            .get(&drag.item)
+                            .and_then(|slot| *slot.borrow())
+                            .map(|b| f32::from(b.origin.x))
+                        {
+                            let release_dx = compute_toolbar_drag_visual_dx(drag, slot_left);
+                            if release_dx.abs() > 0.1 {
+                                this.toolbar_slide_offsets
+                                    .entry(drag.item)
+                                    .or_default()
+                                    .set_exact(release_dx);
+                                this.toolbar_slide_last_step = None;
+                            }
+                        }
+                        if drag.dirty {
+                            if let Err(err) =
+                                this.settings.save_to_file(&this.config.settings_path)
+                            {
+                                warn!(%err, path = %this.config.settings_path.display(), "Failed to save settings");
+                            }
+                            if let Some(bar) = this.customize_toolbar_bar_window {
+                                let is_default =
+                                    this.settings.url_bar_items == ToolbarItem::DEFAULT_ORDER;
+                                let _ = bar.update(cx, |view, _win, cx| {
+                                    view.set_is_default_order(is_default, cx);
+                                });
+                            }
+                        }
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_up(
@@ -8407,6 +9483,7 @@ impl Render for VetraWindow {
                 cx.listener(|this, _, _, _| {
                     this.right_pressed_tab = None;
                     this.right_pressed_nav = None;
+                    this.right_pressed_toolbar = false;
                 }),
             );
         let visual_fullscreen = self.visual_fullscreen();
@@ -8438,10 +9515,27 @@ impl Render for VetraWindow {
         if chrome_reveal_settled {
             self.chrome_reveal_started_at = None;
         }
+        let toolbar_dt = self
+            .toolbar_slide_last_step
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 60.0);
+        let mut toolbar_slides_settled = true;
+        for state in self.toolbar_slide_offsets.values_mut() {
+            if !state.step(toolbar_dt, reduce_motion) {
+                toolbar_slides_settled = false;
+            }
+        }
+        self.toolbar_slide_last_step = if toolbar_slides_settled {
+            None
+        } else {
+            Some(now)
+        };
         if !self.opening_tabs.is_empty()
             || !self.closing_tabs.is_empty()
             || !tab_bar_settled
             || !chrome_reveal_settled
+            || !toolbar_slides_settled
+            || (self.customize_toolbar_active && !reduce_motion)
         {
             window.request_animation_frame();
         }
@@ -8502,16 +9596,21 @@ impl Render for VetraWindow {
             if url_bar_visible {
                 chrome_panels.push((
                     url_bar_order,
-                    self.render_url_bar(controls_on_url_bar, cx)
+                    self.render_url_bar(controls_on_url_bar, now, reduce_motion, cx)
                         .into_any_element(),
                 ));
             }
             chrome_panels.sort_by_key(|(order, _)| *order);
 
             let expanded_bottom_slot = self.expanded_chrome_bottom_y.clone();
+            let customize_active = self.customize_toolbar_active;
             let chrome_bounds_probe = canvas(
                 move |bounds, _window, _cx| {
-                    if tab_bar_visible && tab_bar_settled && chrome_reveal_settled {
+                    if tab_bar_visible
+                        && tab_bar_settled
+                        && chrome_reveal_settled
+                        && !customize_active
+                    {
                         let bottom = f32::from(bounds.origin.y + bounds.size.height);
                         if bottom > 0.0 {
                             *expanded_bottom_slot.borrow_mut() = bottom;
@@ -8528,6 +9627,13 @@ impl Render for VetraWindow {
                 .child(chrome_bounds_probe);
             for (_, panel) in chrome_panels {
                 chrome = chrome.child(panel);
+            }
+            if url_bar_visible {
+                self.sync_customize_toolbar_bar_window(window, cx);
+            } else if self.customize_toolbar_bar_window.is_some()
+                || self.customize_toolbar_bar_opening
+            {
+                self.close_customize_toolbar_bar(cx);
             }
             if frameless {
                 let tab_h = self.measured_tab_bar_height.get();
@@ -12010,5 +13116,149 @@ mod tests {
         let (x, y) = align_popup_hwnd_origin_for_cursor(1900, 1050, 260, 120, 0, 0, 1920, 1080, 2);
         assert!(x + 260 < 1900);
         assert!(y + 120 < 1050);
+    }
+
+    #[test]
+    fn toolbar_customize_pulse_respects_reduce_motion_and_stays_in_unit_range() {
+        use super::toolbar_customize_pulse;
+        assert_eq!(toolbar_customize_pulse(0.25, true), 0.5);
+        assert_eq!(toolbar_customize_pulse(1.1, true), 0.5);
+
+        let p0 = toolbar_customize_pulse(0.0, false);
+        let p_mid = toolbar_customize_pulse(1.11, false);
+        assert!((0.0..=1.0).contains(&p0));
+        assert!((0.0..=1.0).contains(&p_mid));
+        assert!(p0 < 0.01);
+        assert!(p_mid > 0.99);
+    }
+
+    #[test]
+    fn compute_toolbar_reorder_moves_items_across_midpoints() {
+        use super::compute_toolbar_reorder;
+        use vetra_core::ToolbarItem;
+
+        let items = vec![
+            ToolbarItem::Back,
+            ToolbarItem::Forward,
+            ToolbarItem::Reload,
+            ToolbarItem::AddressBar,
+            ToolbarItem::Menu,
+        ];
+        let bounds = vec![
+            (ToolbarItem::Back, 0.0, 32.0),
+            (ToolbarItem::Forward, 38.0, 32.0),
+            (ToolbarItem::Reload, 76.0, 32.0),
+            (ToolbarItem::AddressBar, 114.0, 400.0),
+            (ToolbarItem::Menu, 520.0, 32.0),
+        ];
+
+        // Staying inside its own region yields no change.
+        assert_eq!(
+            compute_toolbar_reorder(&items, ToolbarItem::Back, 20.0, &bounds),
+            None
+        );
+
+        // Dragging Back past Forward's center (54) puts Back after Forward.
+        assert_eq!(
+            compute_toolbar_reorder(&items, ToolbarItem::Back, 60.0, &bounds),
+            Some(vec![
+                ToolbarItem::Forward,
+                ToolbarItem::Back,
+                ToolbarItem::Reload,
+                ToolbarItem::AddressBar,
+                ToolbarItem::Menu,
+            ])
+        );
+
+        // Dragging Menu all the way left past Back's center (16) puts Menu first.
+        assert_eq!(
+            compute_toolbar_reorder(&items, ToolbarItem::Menu, 10.0, &bounds),
+            Some(vec![
+                ToolbarItem::Menu,
+                ToolbarItem::Back,
+                ToolbarItem::Forward,
+                ToolbarItem::Reload,
+                ToolbarItem::AddressBar,
+            ])
+        );
+
+        // Dragging AddressBar left past Reload's center (92) puts AddressBar before Reload.
+        assert_eq!(
+            compute_toolbar_reorder(&items, ToolbarItem::AddressBar, 80.0, &bounds),
+            Some(vec![
+                ToolbarItem::Back,
+                ToolbarItem::Forward,
+                ToolbarItem::AddressBar,
+                ToolbarItem::Reload,
+                ToolbarItem::Menu,
+            ])
+        );
+    }
+
+    #[test]
+    fn toolbar_drag_visual_offset_stays_glued_across_swaps_and_slide_spring_settles() {
+        use super::{
+            ToolbarDragState, ToolbarSlideOffset, compute_toolbar_drag_visual_dx,
+            predict_toolbar_slot_lefts,
+        };
+        use vetra_core::ToolbarItem;
+
+        // Grab Back (left=8, width=32) at cursor x=20 (grab_offset=12).
+        let mut drag = ToolbarDragState {
+            item: ToolbarItem::Back,
+            grab_offset_x: 12.0,
+            current_x: 65.0,
+            dirty: false,
+        };
+        let old_slot_left = 8.0;
+        let old_visual_left = old_slot_left + compute_toolbar_drag_visual_dx(drag, old_slot_left);
+
+        // After swapping right past Forward (width=32, gap=6), Back's slot is now 46.
+        let new_slot_left = 46.0;
+        let new_visual_left = new_slot_left + compute_toolbar_drag_visual_dx(drag, new_slot_left);
+        assert!((old_visual_left - new_visual_left).abs() < 1e-4);
+        assert!((new_visual_left - (drag.current_x - drag.grab_offset_x)).abs() < 1e-4);
+
+        // Moving further right keeps exact 1:1 tracking with no clamping jump.
+        drag.current_x = 300.0;
+        let tracked = new_slot_left + compute_toolbar_drag_visual_dx(drag, new_slot_left);
+        assert!((tracked - 288.0).abs() < 1e-4);
+
+        // Predicted slot positions after reorder preserve exact spacing.
+        let next_order = vec![
+            ToolbarItem::Forward,
+            ToolbarItem::Back,
+            ToolbarItem::Reload,
+        ];
+        let old_bounds = vec![
+            (ToolbarItem::Back, 8.0, 32.0),
+            (ToolbarItem::Forward, 46.0, 32.0),
+            (ToolbarItem::Reload, 84.0, 32.0),
+        ];
+        let predicted = predict_toolbar_slot_lefts(&next_order, &old_bounds, 6.0);
+        assert_eq!(
+            predicted,
+            vec![
+                (ToolbarItem::Forward, 8.0, 32.0),
+                (ToolbarItem::Back, 46.0, 32.0),
+                (ToolbarItem::Reload, 84.0, 32.0),
+            ]
+        );
+
+        // Critically-damped slide spring settles cleanly to 0 without overshoot.
+        let mut slide = ToolbarSlideOffset::default();
+        slide.set_exact(38.0);
+        let mut settled = false;
+        for _ in 0..40 {
+            let prev = slide.x;
+            settled = slide.step(1.0 / 60.0, false);
+            assert!(slide.x >= 0.0, "must not overshoot past 0");
+            assert!(slide.x <= prev + 1e-5, "must decay monotonically");
+            if settled {
+                break;
+            }
+        }
+        assert!(settled);
+        assert_eq!(slide.x, 0.0);
     }
 }

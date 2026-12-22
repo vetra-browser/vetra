@@ -113,6 +113,11 @@ pub struct UiStrings {
     pub unloaded_tab_load_button: &'static str,
     pub nav_menu_empty: &'static str,
     pub nav_menu_hide_when_empty: &'static str,
+    pub menu_customize_toolbar: &'static str,
+    pub menu_done_customizing: &'static str,
+    pub toolbar_customize_hint: &'static str,
+    pub toolbar_customize_reset: &'static str,
+    pub toolbar_customize_done: &'static str,
 }
 
 const EN_STRINGS: UiStrings = UiStrings {
@@ -220,6 +225,11 @@ const EN_STRINGS: UiStrings = UiStrings {
     unloaded_tab_load_button: "Load",
     nav_menu_empty: "No pages",
     nav_menu_hide_when_empty: "Hide when empty",
+    menu_customize_toolbar: "Customize toolbar",
+    menu_done_customizing: "Done customizing",
+    toolbar_customize_hint: "Drag items to reorder",
+    toolbar_customize_reset: "Reset",
+    toolbar_customize_done: "Done",
 };
 
 const RU_STRINGS: UiStrings = UiStrings {
@@ -327,6 +337,11 @@ const RU_STRINGS: UiStrings = UiStrings {
     unloaded_tab_load_button: "Загрузить",
     nav_menu_empty: "Нет страниц",
     nav_menu_hide_when_empty: "Скрывать, когда пусто",
+    menu_customize_toolbar: "Настроить панель",
+    menu_done_customizing: "Завершить настройку",
+    toolbar_customize_hint: "Перетаскивайте элементы для изменения порядка",
+    toolbar_customize_reset: "Сбросить",
+    toolbar_customize_done: "Готово",
 };
 
 impl Language {
@@ -434,6 +449,11 @@ mod tests {
             s.address_placeholder,
             s.menu_settings,
             s.menu_about,
+            s.menu_customize_toolbar,
+            s.menu_done_customizing,
+            s.toolbar_customize_hint,
+            s.toolbar_customize_reset,
+            s.toolbar_customize_done,
             s.settings_title,
             s.settings_section_general,
             s.settings_language_title,
