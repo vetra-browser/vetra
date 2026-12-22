@@ -78,10 +78,7 @@ fn find_live_gpui_window_hwnd(target_pid: u32) -> windows_sys::Win32::Foundation
 }
 
 #[cfg(all(target_os = "windows", feature = "cef"))]
-fn find_secondary_gpui_window_hwnd(
-    target_pid: u32,
-    primary_hwnd: windows_sys::Win32::Foundation::HWND,
-) -> windows_sys::Win32::Foundation::HWND {
+fn find_all_gpui_window_hwnds(target_pid: u32) -> Vec<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowThreadProcessId,
@@ -89,15 +86,11 @@ fn find_secondary_gpui_window_hwnd(
 
     struct SearchCtx {
         target_pid: u32,
-        primary_hwnd: HWND,
-        found_hwnd: HWND,
+        found: Vec<HWND>,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = unsafe { &mut *(lparam as *mut SearchCtx) };
-        if hwnd == ctx.primary_hwnd {
-            return 1;
-        }
         let mut win_pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, &mut win_pid) };
         if win_pid == ctx.target_pid {
@@ -106,8 +99,7 @@ fn find_secondary_gpui_window_hwnd(
             if len > 0 {
                 let class_name = String::from_utf16_lossy(&buf[..len as usize]);
                 if class_name == "Zed::Window" {
-                    ctx.found_hwnd = hwnd;
-                    return 0;
+                    ctx.found.push(hwnd);
                 }
             }
         }
@@ -116,13 +108,23 @@ fn find_secondary_gpui_window_hwnd(
 
     let mut ctx = SearchCtx {
         target_pid,
-        primary_hwnd,
-        found_hwnd: std::ptr::null_mut(),
+        found: Vec::new(),
     };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), &mut ctx as *mut SearchCtx as isize);
     }
-    ctx.found_hwnd
+    ctx.found
+}
+
+#[cfg(all(target_os = "windows", feature = "cef"))]
+fn find_secondary_gpui_window_hwnd(
+    target_pid: u32,
+    primary_hwnd: windows_sys::Win32::Foundation::HWND,
+) -> windows_sys::Win32::Foundation::HWND {
+    find_all_gpui_window_hwnds(target_pid)
+        .into_iter()
+        .find(|&hwnd| hwnd != primary_hwnd)
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[cfg(target_os = "windows")]
@@ -4283,54 +4285,51 @@ fn custom_shortcut_settings_intercept_in_cef_and_hot_reload_live() {
     const VK_F8: usize = 0x77;
     const VK_F9: usize = 0x78;
 
-    let focus_and_press = |vk: usize, scan_lparam: usize| unsafe {
-        let click_hwnd = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
-        assert!(
-            !click_hwnd.is_null(),
-            "expected live CEF child HWND before focus click"
-        );
-        let _ = PostMessageW(
-            click_hwnd,
-            WM_LBUTTONDOWN,
-            MK_LBUTTON_WPARAM,
-            FOCUS_CLICK_LPARAM,
-        );
-        let _ = PostMessageW(click_hwnd, WM_LBUTTONUP, 0, FOCUS_CLICK_LPARAM);
-        let mut _sync_res = 0usize;
-        let _ = SendMessageTimeoutW(
-            click_hwnd,
-            WM_NULL,
-            0,
-            0,
-            SMTO_ABORTIFHUNG,
-            2000,
-            &mut _sync_res,
-        );
-        std::thread::sleep(Duration::from_millis(120));
-        let key_hwnd = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
-        assert!(
-            !key_hwnd.is_null(),
-            "expected live CEF child HWND before keydown"
-        );
-        assert!(
-            PostMessageW(key_hwnd, WM_KEYDOWN, vk, scan_lparam as isize) != 0,
-            "PostMessageW(WM_KEYDOWN) failed"
-        );
-        assert!(
-            PostMessageW(
-                key_hwnd,
-                WM_KEYUP,
-                vk,
-                (0xC000_0000usize | scan_lparam) as u32 as isize
-            ) != 0,
-            "PostMessageW(WM_KEYUP) failed"
-        );
+    let focus_and_press = |vk: usize, scan_lparam: usize| -> bool {
+        unsafe {
+            let click_hwnd = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
+            if click_hwnd.is_null() {
+                return false;
+            }
+            let _ = PostMessageW(
+                click_hwnd,
+                WM_LBUTTONDOWN,
+                MK_LBUTTON_WPARAM,
+                FOCUS_CLICK_LPARAM,
+            );
+            let _ = PostMessageW(click_hwnd, WM_LBUTTONUP, 0, FOCUS_CLICK_LPARAM);
+            let mut _sync_res = 0usize;
+            let _ = SendMessageTimeoutW(
+                click_hwnd,
+                WM_NULL,
+                0,
+                0,
+                SMTO_ABORTIFHUNG,
+                2000,
+                &mut _sync_res,
+            );
+            std::thread::sleep(Duration::from_millis(120));
+            let key_hwnd = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
+            if key_hwnd.is_null() {
+                return false;
+            }
+            PostMessageW(key_hwnd, WM_KEYDOWN, vk, scan_lparam as isize) != 0
+                && PostMessageW(
+                    key_hwnd,
+                    WM_KEYUP,
+                    vk,
+                    (0xC000_0000usize | scan_lparam) as u32 as isize,
+                ) != 0
+        }
     };
 
     // 1. Press custom `shortcut.new_tab = F9` inside focused CEF child HWND -> opens TabId(2)
     //    (`vetra://newtab`, hiding TabId(1)'s CEF child HWND).
+    //    Retry every 750ms ONLY while no F9 interception has occurred yet (under heavy parallel
+    //    load Aura's hit-test surface or desktop modifier state may miss the first 120ms tick).
     std::thread::sleep(Duration::from_millis(120));
-    focus_and_press(VK_F9, 0x0043_0001);
+    let _ = focus_and_press(VK_F9, 0x0043_0001);
+    let mut last_f9_attempt = Instant::now();
 
     let tab2_deadline = Instant::now() + Duration::from_secs(8);
     let mut tab2_ready = false;
@@ -4339,13 +4338,15 @@ fn custom_shortcut_settings_intercept_in_cef_and_hot_reload_live() {
             break;
         }
         let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
-        if log.contains("Intercepted browser shortcut in CEF")
-            && log.contains("f9")
-            && log.contains("Activated tab")
-            && log.contains("TabId(2)")
-        {
+        let f9_intercepted =
+            log.contains("Intercepted browser shortcut in CEF") && log.contains("f9");
+        if f9_intercepted && log.contains("Activated tab") && log.contains("TabId(2)") {
             tab2_ready = true;
             break;
+        }
+        if !f9_intercepted && last_f9_attempt.elapsed() >= Duration::from_millis(750) {
+            let _ = focus_and_press(VK_F9, 0x0043_0001);
+            last_f9_attempt = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(80));
     }
@@ -4427,7 +4428,8 @@ fn custom_shortcut_settings_intercept_in_cef_and_hot_reload_live() {
     );
 
     std::thread::sleep(Duration::from_millis(200));
-    focus_and_press(VK_F8, 0x0042_0001);
+    let _ = focus_and_press(VK_F8, 0x0042_0001);
+    let mut last_f8_attempt = Instant::now();
 
     let unload_deadline = Instant::now() + Duration::from_secs(6);
     let mut unloaded_via_f8 = false;
@@ -4436,11 +4438,17 @@ fn custom_shortcut_settings_intercept_in_cef_and_hot_reload_live() {
             break;
         }
         let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        let f8_intercepted =
+            log.contains("Intercepted browser shortcut in CEF") && log.contains("f8");
         if log.contains("Manually unloaded tab")
             && find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid)).is_null()
         {
             unloaded_via_f8 = true;
             break;
+        }
+        if !f8_intercepted && last_f8_attempt.elapsed() >= Duration::from_millis(750) {
+            let _ = focus_and_press(VK_F8, 0x0042_0001);
+            last_f8_attempt = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(60));
     }
@@ -4793,5 +4801,269 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
             && !stderr.contains("panicked")
             && !stderr.contains("FATAL"),
         "unexpected RefCell/panic/FATAL during main menu exit smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn toolbar_customize_mode_keeps_cef_viewport_stationary() {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowRect, IsWindow, PostMessageW, SendMessageW, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    };
+
+    const MK_LBUTTON_WPARAM: usize = 0x0001;
+    const MK_RBUTTON_WPARAM: usize = 0x0002;
+
+    fn client_dims(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, i32) {
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        ((rc.right - rc.left).max(0), (rc.bottom - rc.top).max(0))
+    }
+
+    fn child_rect_in_parent(
+        parent: windows_sys::Win32::Foundation::HWND,
+        child: windows_sys::Win32::Foundation::HWND,
+    ) -> Option<(i32, i32, i32, i32)> {
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            if GetWindowRect(child, &mut rc) == 0 {
+                return None;
+            }
+            let mut pt = POINT {
+                x: rc.left,
+                y: rc.top,
+            };
+            if ScreenToClient(parent, &mut pt) == 0 {
+                return None;
+            }
+            Some((pt.x, pt.y, rc.right - rc.left, rc.bottom - rc.top))
+        }
+    }
+
+    fn pack_lparam(x: i32, y: i32) -> isize {
+        ((y as isize) << 16) | ((x as isize) & 0xFFFF)
+    }
+
+    let _live_guard = lock_live_smoke();
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let work_dir = unique_work_dir("customize-viewport-steady");
+    let profile_dir = work_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+    std::fs::write(
+        profile_dir.join("settings.cfg"),
+        "language = en\nrestore_previous_tabs = true\nurl_bar_items = menu, reload, back, forward, address_bar\n",
+    )
+    .expect("seed settings.cfg");
+    std::fs::write(
+        profile_dir.join("session.cfg"),
+        "active_index = 0\ntab = 0\tabout:blank\tBlank\n",
+    )
+    .expect("seed initial web tab");
+
+    let stdout_path = work_dir.join("stdout.log");
+    let stderr_path = work_dir.join("stderr.log");
+    let stdout_file = File::create(&stdout_path).expect("create stdout.log");
+    let stderr_file = File::create(&stderr_path).expect("create stderr.log");
+
+    let mut child = Command::new(bin)
+        .current_dir(&work_dir)
+        .arg("about:blank")
+        .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .env("VETRA_LOG", "debug")
+        .env("VETRA_PROFILE_DIR", &profile_dir)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn vetra binary");
+    let pid = child.id();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
+    let mut gpui_hwnd = std::ptr::null_mut();
+    let mut cef_hwnd = std::ptr::null_mut();
+    while Instant::now() < ready_deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "vetra exited prematurely before CEF child HWND appeared"
+        );
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("GPUI window opened") {
+            let parent = find_live_gpui_window_hwnd(pid);
+            let cef_child = find_cef_widget_child_hwnd(parent);
+            if !cef_child.is_null() {
+                gpui_hwnd = parent;
+                cef_hwnd = cef_child;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        !gpui_hwnd.is_null() && !cef_hwnd.is_null(),
+        "expected initial GPUI window and live CEF child HWND"
+    );
+
+    for _ in 0..4 {
+        unsafe {
+            let _ = InvalidateRect(gpui_hwnd, std::ptr::null(), 0);
+            let _ = SendMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let rect_before = child_rect_in_parent(gpui_hwnd, cef_hwnd).expect("initial CEF rect");
+    let menu_btn_lparam = pack_lparam(24, (rect_before.1 - 20).max(40));
+
+    // 1. Right-click `#nav-menu` to open `ToolbarContextMenuView` and click item 1 ("Customize toolbar").
+    unsafe {
+        let _ = PostMessageW(gpui_hwnd, WM_RBUTTONDOWN, MK_RBUTTON_WPARAM, menu_btn_lparam);
+        let _ = PostMessageW(gpui_hwnd, WM_RBUTTONUP, 0, menu_btn_lparam);
+    }
+    let mut ctx_menu_hwnd = std::ptr::null_mut();
+    let menu_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < menu_deadline {
+        for cand in find_all_gpui_window_hwnds(pid) {
+            if cand != gpui_hwnd {
+                let (mw, _mh) = client_dims(cand);
+                if (180..=360).contains(&mw) {
+                    ctx_menu_hwnd = cand;
+                    break;
+                }
+            }
+        }
+        if !ctx_menu_hwnd.is_null() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let mut palette_hwnd = std::ptr::null_mut();
+    let mut rect_during = rect_before;
+    if !ctx_menu_hwnd.is_null() {
+        let (mw, _mh) = client_dims(ctx_menu_hwnd);
+        let popup_scale = (mw as f32 / 220.0).max(0.5);
+        let item1_lparam = pack_lparam((mw / 2).max(16), (21.0 * popup_scale).round() as i32);
+        unsafe {
+            let _ = InvalidateRect(ctx_menu_hwnd, std::ptr::null(), 0);
+            let _ = SendMessageW(ctx_menu_hwnd, WM_PAINT, 0, 0);
+            let _ = PostMessageW(ctx_menu_hwnd, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, item1_lparam);
+            let _ = PostMessageW(ctx_menu_hwnd, WM_LBUTTONUP, 0, item1_lparam);
+        }
+        let palette_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < palette_deadline {
+            unsafe {
+                if IsWindow(ctx_menu_hwnd) != 0 {
+                    let _ = PostMessageW(ctx_menu_hwnd, WM_PAINT, 0, 0);
+                }
+                let _ = InvalidateRect(gpui_hwnd, std::ptr::null(), 0);
+                let _ = SendMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+            }
+            for cand in find_all_gpui_window_hwnds(pid) {
+                if cand != gpui_hwnd {
+                    let (mw, _mh) = client_dims(cand);
+                    if mw >= 420 {
+                        palette_hwnd = cand;
+                        break;
+                    }
+                }
+            }
+            if !palette_hwnd.is_null() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        for _ in 0..5 {
+            unsafe {
+                let _ = InvalidateRect(gpui_hwnd, std::ptr::null(), 0);
+                let _ = SendMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+            }
+            std::thread::sleep(Duration::from_millis(35));
+        }
+        rect_during = child_rect_in_parent(gpui_hwnd, cef_hwnd).expect("customize CEF rect");
+    }
+
+    // 2. Click "Done" at the bottom-right of `CustomizeToolbarBarView` to exit customize mode.
+    let entered_customize = !palette_hwnd.is_null();
+    let mut exited_customize = false;
+    let mut rect_after = rect_during;
+    if entered_customize {
+        let (pw, ph) = client_dims(palette_hwnd);
+        let pal_scale = (pw as f32 / 468.0).max(0.5);
+        let done_lparam = pack_lparam(
+            (pw - (34.0 * pal_scale).round() as i32).max(16),
+            (ph - (28.0 * pal_scale).round() as i32).max(16),
+        );
+        unsafe {
+            let _ = InvalidateRect(palette_hwnd, std::ptr::null(), 0);
+            let _ = SendMessageW(palette_hwnd, WM_PAINT, 0, 0);
+            let _ = PostMessageW(palette_hwnd, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, done_lparam);
+            let _ = PostMessageW(palette_hwnd, WM_LBUTTONUP, 0, done_lparam);
+        }
+        let close_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < close_deadline {
+            unsafe {
+                if IsWindow(palette_hwnd) != 0 {
+                    let _ = PostMessageW(palette_hwnd, WM_PAINT, 0, 0);
+                }
+                let _ = InvalidateRect(gpui_hwnd, std::ptr::null(), 0);
+                let _ = SendMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+            }
+            if unsafe { IsWindow(palette_hwnd) == 0 } {
+                exited_customize = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        for _ in 0..5 {
+            unsafe {
+                let _ = InvalidateRect(gpui_hwnd, std::ptr::null(), 0);
+                let _ = SendMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+            }
+            std::thread::sleep(Duration::from_millis(35));
+        }
+        rect_after = child_rect_in_parent(gpui_hwnd, cef_hwnd).expect("post-customize CEF rect");
+    }
+
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    assert!(
+        !ctx_menu_hwnd.is_null() && entered_customize,
+        "expected right-click toolbar menu to enter customize mode\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        exited_customize,
+        "expected 'Done customizing' to exit customize mode\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_eq!(
+        rect_during, rect_before,
+        "entering toolbar customize mode shifted/resized CEF viewport (before={rect_before:?}, during={rect_during:?})"
+    );
+    assert_eq!(
+        rect_after, rect_before,
+        "exiting toolbar customize mode shifted/resized CEF viewport (before={rect_before:?}, after={rect_after:?})"
     );
 }

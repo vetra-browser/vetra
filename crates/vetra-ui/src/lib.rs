@@ -11833,15 +11833,17 @@ impl VetraWindow {
                         .flex_row()
                         .items_center()
                         .rounded(px(6.0))
-                        .when(customizing, |el| {
-                            el.border_1()
-                                .when(!is_dragged, |e| e.border_dashed())
-                                .border_color(item_customize_border)
-                        })
                         .child(bounds_probe)
                         .child(strip)
                         .when(customizing, |el| {
-                            el.child(
+                            el.child(customize_outline_overlay(
+                                (0.0, 0.0, 0.0, 0.0),
+                                6.0,
+                                item_customize_border,
+                                !is_dragged,
+                                None,
+                            ))
+                            .child(
                                 div()
                                     .id("chrome-tab-strip-drag-shield")
                                     .absolute()
@@ -11990,6 +11992,8 @@ impl VetraWindow {
                             }
                         });
 
+                    let btn_border_insets = style_border_widths(&st.base);
+                    let btn_radius = st.base.border_radius.unwrap_or(6.0);
                     let btn = InteractiveMotion::new(id, move |frame| {
                         let mut el = apply_animated_interactive_style(
                             div()
@@ -12004,11 +12008,9 @@ impl VetraWindow {
                             frame,
                         );
                         if customizing {
-                            el = el.border_1().border_color(item_customize_border);
+                            el = el.border_color(gpui::transparent_black());
                             if is_dragged {
                                 el = el.bg(customize_border.opacity(0.12));
-                            } else {
-                                el = el.border_dashed();
                             }
                             el = el
                                 .cursor_grab()
@@ -12025,7 +12027,17 @@ impl VetraWindow {
                                 el = el.opacity(0.38);
                             }
                         }
-                        el.child(bounds_probe).child(nav_icon_slot(glyph))
+                        el.child(bounds_probe)
+                            .child(nav_icon_slot(glyph))
+                            .when(customizing, |el| {
+                                el.child(customize_outline_overlay(
+                                    btn_border_insets,
+                                    btn_radius,
+                                    item_customize_border,
+                                    !is_dragged,
+                                    None,
+                                ))
+                            })
                     })
                     .disabled(!customizing && !can_nav)
                     .hover_spring(btn_hover_spring);
@@ -12155,6 +12167,8 @@ impl VetraWindow {
                             }
                         };
 
+                        let btn_border_insets = style_border_widths(&st.base);
+                        let btn_radius = st.base.border_radius.unwrap_or(6.0);
                         let mut el = apply_animated_interactive_style(
                             div()
                                 .id("nav-reload")
@@ -12168,11 +12182,9 @@ impl VetraWindow {
                             frame,
                         );
                         if customizing {
-                            el = el.border_1().border_color(item_customize_border);
+                            el = el.border_color(gpui::transparent_black());
                             if is_dragged {
                                 el = el.bg(customize_border.opacity(0.12));
-                            } else {
-                                el = el.border_dashed();
                             }
                             el = el
                                 .cursor_grab()
@@ -12188,7 +12200,17 @@ impl VetraWindow {
                                 .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
                                 .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
                         }
-                        el.child(bounds_probe).child(icon_slot)
+                        el.child(bounds_probe)
+                            .child(icon_slot)
+                            .when(customizing, |el| {
+                                el.child(customize_outline_overlay(
+                                    btn_border_insets,
+                                    btn_radius,
+                                    item_customize_border,
+                                    !is_dragged,
+                                    None,
+                                ))
+                            })
                     })
                     .hover_spring(btn_hover_spring);
 
@@ -12235,6 +12257,8 @@ impl VetraWindow {
                             this.toggle_menu_popup(event.position.y, window, cx);
                             cx.stop_propagation();
                         });
+                    let menu_border_insets = style_border_widths(&inactive_st.base);
+                    let menu_radius = inactive_st.base.border_radius.unwrap_or(6.0);
                     let btn = InteractiveMotion::new("nav-menu", move |frame| {
                         let mut el = apply_animated_interactive_style(
                             div()
@@ -12249,11 +12273,9 @@ impl VetraWindow {
                         )
                         .relative();
                         if customizing {
-                            el = el.border_1().border_color(item_customize_border);
+                            el = el.border_color(gpui::transparent_black());
                             if is_dragged {
                                 el = el.bg(customize_border.opacity(0.12));
-                            } else {
-                                el = el.border_dashed();
                             }
                             el = el
                                 .cursor_grab()
@@ -12266,7 +12288,17 @@ impl VetraWindow {
                                 .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
                                 .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
                         }
-                        el.child(bounds_probe).child(nav_icon_slot(IconGlyph::Menu))
+                        el.child(bounds_probe)
+                            .child(nav_icon_slot(IconGlyph::Menu))
+                            .when(customizing, |el| {
+                                el.child(customize_outline_overlay(
+                                    menu_border_insets,
+                                    menu_radius,
+                                    item_customize_border,
+                                    !is_dragged,
+                                    None,
+                                ))
+                            })
                     })
                     .active(menu_open)
                     .hover_spring(btn_hover_spring)
@@ -12446,6 +12478,8 @@ impl VetraWindow {
                             cx.notify();
                         });
 
+                    let input_border_insets = style_border_widths(&st.base);
+                    let input_radius = st.base.border_radius.unwrap_or(7.0);
                     let addr_box = div().flex_1().min_w_0().pl(px(leading_gap)).child(
                         InteractiveMotion::new("address-input", move |frame| {
                             let mut box_el = apply_animated_interactive_style(
@@ -12454,15 +12488,12 @@ impl VetraWindow {
                                 None,
                                 frame,
                             )
-                            .w_full()
-                            .overflow_hidden();
+                            .w_full();
 
                             if customizing {
-                                box_el = box_el.border_1().border_color(item_customize_border);
+                                box_el = box_el.border_color(gpui::transparent_black());
                                 if is_dragged {
                                     box_el = box_el.bg(customize_border.opacity(0.12));
-                                } else {
-                                    box_el = box_el.border_dashed();
                                 }
                                 box_el = box_el
                                     .cursor_grab()
@@ -12496,7 +12527,18 @@ impl VetraWindow {
                                     ));
                                 }
                             }
-                            box_el.child(bounds_probe).child(text_canvas)
+                            box_el
+                                .child(bounds_probe)
+                                .child(div().w_full().overflow_hidden().child(text_canvas))
+                                .when(customizing, |el| {
+                                    el.child(customize_outline_overlay(
+                                        input_border_insets,
+                                        input_radius,
+                                        item_customize_border,
+                                        !is_dragged,
+                                        None,
+                                    ))
+                                })
                         })
                         .active(focused)
                         .hover_spring(input_hover_spring)
@@ -12546,11 +12588,18 @@ impl VetraWindow {
                         .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
                         .on_mouse_up(gpui::MouseButton::Right, tb_right_up)
                         .when(customizing, |el| {
-                            el.border_1()
-                                .when(!is_dragged, |e| e.border_dashed())
-                                .border_color(item_customize_border)
-                                .bg(customize_border.opacity(if is_dragged { 0.14 } else { 0.06 }))
-                                .on_mouse_down(gpui::MouseButton::Left, drag_start)
+                            el.on_mouse_down(gpui::MouseButton::Left, drag_start)
+                                .child(customize_outline_overlay(
+                                    (0.0, 0.0, 0.0, 0.0),
+                                    6.0,
+                                    item_customize_border,
+                                    !is_dragged,
+                                    Some(customize_border.opacity(if is_dragged {
+                                        0.14
+                                    } else {
+                                        0.06
+                                    })),
+                                ))
                         })
                         .child(bounds_probe);
                     let slot = div()
@@ -12621,23 +12670,32 @@ impl VetraWindow {
             .on_mouse_down(gpui::MouseButton::Right, bar_right_down)
             .on_mouse_up(gpui::MouseButton::Right, bar_right_up)
             .child(bar_height_probe);
+        let bar_border_insets = style_border_widths(&bar_style);
+        let bar_radius = bar_style.border_radius.unwrap_or(0.0);
+        let mut bar_customize_outline = None;
         if customizing {
             let pulse = toolbar_customize_pulse(elapsed_secs, reduce_motion);
             let is_dragging_bar = self
                 .chrome_bar_drag
                 .is_some_and(|d| d.bar_is_tab_bar == is_tab_bar);
+            let bar_outline_color = if is_dragging_bar {
+                customize_drag_border
+            } else {
+                customize_border.opacity(0.32 + 0.36 * pulse)
+            };
+            bar_customize_outline = Some(customize_outline_overlay(
+                bar_border_insets,
+                bar_radius,
+                bar_outline_color,
+                !is_dragging_bar,
+                None,
+            ));
             chrome_bar = chrome_bar
-                .border_1()
+                .border_color(gpui::transparent_black())
                 .when(is_dragging_bar, |el| {
-                    el.border_color(customize_drag_border)
-                        .bg(customize_border.opacity(0.08))
-                        .cursor_grabbing()
+                    el.bg(customize_border.opacity(0.08)).cursor_grabbing()
                 })
-                .when(!is_dragging_bar, |el| {
-                    el.border_dashed()
-                        .border_color(customize_border.opacity(0.32 + 0.36 * pulse))
-                        .cursor_grab()
-                })
+                .when(!is_dragging_bar, |el| el.cursor_grab())
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
@@ -12716,6 +12774,9 @@ impl VetraWindow {
                         .h_full(),
                 );
             }
+        }
+        if let Some(outline) = bar_customize_outline {
+            chrome_bar = chrome_bar.child(outline);
         }
         chrome_bar
     }
@@ -12854,6 +12915,7 @@ impl VetraWindow {
 
         let mut container = div()
             .id("window-controls")
+            .relative()
             .h(px(height_px.max(24.0)))
             .flex()
             .flex_row()
@@ -12864,19 +12926,27 @@ impl VetraWindow {
         };
 
         if customizing {
+            let wc_border_color = if is_dragging {
+                customize_drag_border
+            } else {
+                customize_border.opacity(0.42 + 0.44 * pulse)
+            };
+            let wc_fill = if is_dragging {
+                Some(customize_border.opacity(0.12))
+            } else {
+                None
+            };
             container = container
                 .rounded(px(6.0))
-                .border_1()
-                .when(is_dragging, |el| {
-                    el.border_color(customize_drag_border)
-                        .bg(customize_border.opacity(0.12))
-                        .cursor_grabbing()
-                })
-                .when(!is_dragging, |el| {
-                    el.border_dashed()
-                        .border_color(customize_border.opacity(0.42 + 0.44 * pulse))
-                        .cursor_grab()
-                })
+                .when(is_dragging, |el| el.cursor_grabbing())
+                .when(!is_dragging, |el| el.cursor_grab())
+                .child(customize_outline_overlay(
+                    (0.0, 0.0, 0.0, 0.0),
+                    6.0,
+                    wc_border_color,
+                    !is_dragging,
+                    wc_fill,
+                ))
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
@@ -13671,14 +13741,9 @@ impl Render for VetraWindow {
             chrome_panels.sort_by_key(|(order, _)| *order);
 
             let expanded_bottom_slot = self.expanded_chrome_bottom_y.clone();
-            let customize_active = self.customize_toolbar_active;
             let chrome_bounds_probe = canvas(
                 move |bounds, _window, _cx| {
-                    if tab_bar_visible
-                        && tab_bar_settled
-                        && chrome_reveal_settled
-                        && !customize_active
-                    {
+                    if tab_bar_visible && tab_bar_settled && chrome_reveal_settled {
                         let bottom = f32::from(bounds.origin.y + bounds.size.height);
                         if bottom > 0.0 {
                             *expanded_bottom_slot.borrow_mut() = bottom;
@@ -13844,6 +13909,36 @@ impl Drop for VetraWindow {
         }
         self.sync_session_persistence(Instant::now(), true);
     }
+}
+
+fn style_border_widths(decl: &vetra_core::style::StyleDeclaration) -> (f32, f32, f32, f32) {
+    let base = decl.border.map(|b| b.width.max(0.0)).unwrap_or(0.0);
+    let top = decl.border_top.map(|b| b.width.max(0.0)).unwrap_or(base);
+    let right = decl.border_right.map(|b| b.width.max(0.0)).unwrap_or(base);
+    let bottom = decl.border_bottom.map(|b| b.width.max(0.0)).unwrap_or(base);
+    let left = decl.border_left.map(|b| b.width.max(0.0)).unwrap_or(base);
+    (top, right, bottom, left)
+}
+
+fn customize_outline_overlay(
+    border_insets: (f32, f32, f32, f32),
+    radius_px: f32,
+    border_color: Hsla,
+    dashed: bool,
+    fill: Option<Hsla>,
+) -> gpui::Div {
+    let (bt, br, bb, bl) = border_insets;
+    div()
+        .absolute()
+        .top(px(-bt))
+        .right(px(-br))
+        .bottom(px(-bb))
+        .left(px(-bl))
+        .rounded(px(radius_px.max(0.0)))
+        .border_1()
+        .when(dashed, |el| el.border_dashed())
+        .border_color(border_color)
+        .when_some(fill, |el, bg| el.bg(bg))
 }
 
 fn style_horizontal_pad_and_border(decl: &vetra_core::style::StyleDeclaration) -> f32 {
