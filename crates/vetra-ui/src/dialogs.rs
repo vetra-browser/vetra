@@ -1,6 +1,6 @@
 use gpui::{
     App, Context, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Render, RenderImage,
-    SharedString, Task, TextRun, Window, div, img, prelude::*, px,
+    SharedString, Task, TextRun, Window, div, prelude::*, px,
 };
 use std::rc::Rc;
 use std::sync::Arc;
@@ -12,10 +12,10 @@ use vetra_core::{
 
 use crate::motion::{
     FULLSCREEN_TOAST_HEIGHT_PX, FULLSCREEN_TOAST_TOP_OFFSET_PX, FullscreenToastMotion,
-    InteractiveMotion, apply_press_tint, lerp_hsla, lerp_optional_hsla,
+    InteractiveMotion, apply_press_tint, lerp_hsla,
 };
 use crate::widgets::{
-    Button, ButtonSize, ButtonVariant, Divider, IconButton, IconGlyph, MENU_ITEM_HEIGHT_PX,
+    Button, ButtonSize, ButtonVariant, IconButton, IconGlyph,
     MENU_POPUP_DEFAULT_WIDTH, MenuItem, PopupShell, TextLink, UiLabel, UiPalette, VectorIcon,
     menu_popup_height, sync_window_hover_state,
 };
@@ -29,9 +29,10 @@ pub const CLOSE_CONFIRM_DIALOG_HEIGHT: f32 = 172.0;
 
 pub const TOOLBAR_CONTEXT_MENU_WIDTH: f32 = 220.0;
 
-pub fn toolbar_context_menu_height(has_remove_item: bool) -> f32 {
+pub fn toolbar_context_menu_height(has_remove_item: bool, has_hide_when_empty: bool) -> f32 {
     if has_remove_item {
-        menu_popup_height(2, 1)
+        let items = if has_hide_when_empty { 3 } else { 2 };
+        menu_popup_height(items, 1)
     } else {
         menu_popup_height(1, 0)
     }
@@ -90,7 +91,7 @@ pub fn compute_nav_history_menu_height(entry_count: usize) -> f32 {
     } else {
         entry_count.min(NAV_HISTORY_MENU_MAX_ITEMS)
     };
-    // History rows (or 1 muted "No pages" row) + 1 divider + 1 checkbox row.
+    // History rows (or 1 muted "No pages" row) + 1 divider + 1 customize row.
     menu_popup_height(history_rows + 1, 1)
 }
 
@@ -278,9 +279,9 @@ impl Render for MenuPopupView {
 
         PopupShell::new(self.focus_handle.clone())
             .palette(p)
-            .child(new_window_item)
-            .child(Divider::menu().palette(p))
-            .child(
+            .item(new_window_item)
+            .divider()
+            .item(
                 MenuItem::new("menu-customize-toolbar", customize_label)
                     .palette(p)
                     .on_click(cx.listener(move |_this, _, window, cx| {
@@ -288,9 +289,9 @@ impl Render for MenuPopupView {
                         on_customize(cx);
                     })),
             )
-            .child(Divider::menu().palette(p))
-            .child(settings_item)
-            .child(
+            .divider()
+            .item(settings_item)
+            .item(
                 MenuItem::new("menu-about", strings.menu_about)
                     .palette(p)
                     .on_click(cx.listener(move |_this, _, window, cx| {
@@ -298,8 +299,8 @@ impl Render for MenuPopupView {
                         on_about(cx);
                     })),
             )
-            .child(Divider::menu().palette(p))
-            .child(exit_item)
+            .divider()
+            .item(exit_item)
     }
 }
 
@@ -488,73 +489,73 @@ impl Render for TabContextMenuView {
 
         PopupShell::new(self.focus_handle.clone())
             .palette(p)
-            .child(make_item(
+            .item(make_item(
                 "tab-ctx-new-right",
                 strings.tab_menu_new_tab_right,
                 None,
                 true,
                 TabContextAction::NewTabRight,
             ))
-            .child(make_item(
+            .item(make_item(
                 "tab-ctx-reload",
                 strings.tab_menu_reload,
                 hints.reload,
                 flags.can_reload,
                 TabContextAction::Reload,
             ))
-            .child(make_item(
+            .item(make_item(
                 "tab-ctx-duplicate",
                 strings.tab_menu_duplicate,
                 hints.duplicate,
                 true,
                 TabContextAction::Duplicate,
             ))
-            .child(make_item(
+            .item(make_item(
                 "tab-ctx-copy-url",
                 strings.tab_menu_copy_url,
                 None,
                 flags.can_copy_address,
                 TabContextAction::CopyAddress,
             ))
-            .child(Divider::menu().palette(p))
-            .child(make_item(
+            .divider()
+            .item(make_item(
                 "tab-ctx-unload",
                 strings.tab_menu_unload,
                 hints.unload_tab,
                 flags.can_unload_tab,
                 TabContextAction::UnloadTab,
             ))
-            .child(make_item(
+            .item(make_item(
                 "tab-ctx-unload-others",
                 strings.tab_menu_unload_others,
                 hints.unload_others,
                 flags.can_unload_others,
                 TabContextAction::UnloadOtherTabs,
             ))
-            .child(Divider::menu().palette(p))
-            .child(make_item(
+            .divider()
+            .item(make_item(
                 "tab-ctx-close",
                 strings.tab_menu_close,
                 hints.close_tab,
                 true,
                 TabContextAction::CloseTab,
             ))
-            .child(make_item(
+            .item(make_item(
                 "tab-ctx-close-others",
                 strings.tab_menu_close_others,
                 hints.close_others,
                 flags.can_close_others,
                 TabContextAction::CloseOtherTabs,
             ))
-            .child(make_item(
+            .item(make_item(
                 "tab-ctx-close-right",
                 strings.tab_menu_close_right,
                 hints.close_right,
                 flags.can_close_right,
                 TabContextAction::CloseTabsToRight,
             ))
-            .child(Divider::menu().palette(p))
-            .child(make_item(
+            .divider()
+            .item(make_item(
                 "tab-ctx-customize-toolbar",
                 if self.customizing_toolbar {
                     strings.menu_done_customizing
@@ -584,7 +585,7 @@ pub struct NavHistoryMenuEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavHistoryMenuAction {
     GoToDelta(isize),
-    ToggleHideWhenEmpty,
+    CustomizeToolbar,
 }
 
 pub struct NavHistoryMenuView {
@@ -593,7 +594,6 @@ pub struct NavHistoryMenuView {
     language: Language,
     direction: NavHistoryDirection,
     entries: Vec<NavHistoryMenuEntry>,
-    hide_when_empty: bool,
     on_action: Rc<dyn Fn(NavHistoryMenuAction, &mut App)>,
 }
 
@@ -604,7 +604,6 @@ impl NavHistoryMenuView {
         language: Language,
         direction: NavHistoryDirection,
         entries: Vec<NavHistoryMenuEntry>,
-        hide_when_empty: bool,
         on_action: Rc<dyn Fn(NavHistoryMenuAction, &mut App)>,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -617,7 +616,6 @@ impl NavHistoryMenuView {
             language,
             direction,
             entries,
-            hide_when_empty,
             on_action,
         }
     }
@@ -653,7 +651,7 @@ impl Render for NavHistoryMenuView {
             let empty_id = gpui::ElementId::Name(SharedString::from(format!(
                 "nav-hist-empty-{dir_tag}"
             )));
-            shell = shell.child(
+            shell = shell.item(
                 MenuItem::new(empty_id, strings.nav_menu_empty)
                     .palette(p)
                     .disabled(true),
@@ -671,123 +669,30 @@ impl Render for NavHistoryMenuView {
                     window.remove_window();
                     cb(NavHistoryMenuAction::GoToDelta(delta), cx);
                 });
-                shell = shell.child(
-                    InteractiveMotion::new(id.clone(), move |frame| {
-                        let cur_fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
-                        let cur_bg = lerp_optional_hsla(None, Some(p.popup_item_hover_bg), frame.hover)
-                            .map(|c| apply_press_tint(c, frame.press));
-                        let leading = if let Some(fav) = favicon.clone() {
-                            div()
-                                .w(px(14.0))
-                                .h(px(14.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    img(fav)
-                                        .w(px(14.0))
-                                        .h(px(14.0))
-                                        .rounded(px(2.0)),
-                                )
-                        } else {
-                            div()
-                                .w(px(14.0))
-                                .h(px(14.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(VectorIcon::new(IconGlyph::Globe).size(13.0))
-                        };
-                        let mut row = div()
-                            .id(id)
-                            .w_full()
-                            .h(px(MENU_ITEM_HEIGHT_PX))
-                            .px(px(10.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .rounded(px(5.0))
-                            .text_size(px(13.0))
-                            .line_height(px(18.0))
-                            .text_color(cur_fg)
-                            .child(leading)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .child(UiLabel::new(title)),
-                            )
-                            .on_click(on_click);
-                        if let Some(bg_c) = cur_bg {
-                            row = row.bg(bg_c);
-                        }
-                        row
-                    }),
-                );
+                let mut item = MenuItem::new(id, title).palette(p).on_click(on_click);
+                if let Some(fav) = favicon {
+                    item = item.image(fav);
+                } else {
+                    item = item.icon(IconGlyph::Globe);
+                }
+                shell = shell.item(item);
             }
         }
 
-        let toggle_cb = self.on_action.clone();
-        let checked = self.hide_when_empty;
-        let toggle_id = gpui::ElementId::Name(SharedString::from(format!(
-            "nav-hist-hide-{dir_tag}"
+        let customize_cb = self.on_action.clone();
+        let customize_id = gpui::ElementId::Name(SharedString::from(format!(
+            "nav-hist-customize-{dir_tag}"
         )));
-        let on_toggle = cx.listener(move |_this, _, window, cx| {
+        let on_customize = cx.listener(move |_this, _, window, cx| {
             window.remove_window();
-            toggle_cb(NavHistoryMenuAction::ToggleHideWhenEmpty, cx);
+            customize_cb(NavHistoryMenuAction::CustomizeToolbar, cx);
         });
 
-        shell = shell.child(Divider::menu().palette(p)).child(
-            InteractiveMotion::new(toggle_id.clone(), move |frame| {
-                let cur_fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
-                let cur_bg = lerp_optional_hsla(None, Some(p.popup_item_hover_bg), frame.hover)
-                    .map(|c| apply_press_tint(c, frame.press));
-                let mut leading = div()
-                    .w(px(14.0))
-                    .h(px(14.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center();
-                if checked {
-                    leading = leading.child(VectorIcon::new(IconGlyph::Check).size(13.0));
-                }
-                let mut row = div()
-                    .id(toggle_id)
-                    .w_full()
-                    .h(px(MENU_ITEM_HEIGHT_PX))
-                    .px(px(10.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .rounded(px(5.0))
-                    .text_size(px(13.0))
-                    .line_height(px(18.0))
-                    .text_color(cur_fg)
-                    .child(leading)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .child(UiLabel::new(strings.nav_menu_hide_when_empty)),
-                    )
-                    .on_click(on_toggle);
-                if let Some(bg_c) = cur_bg {
-                    row = row.bg(bg_c);
-                }
-                row
-            }),
-        );
-
-        shell
+        shell.divider().item(
+            MenuItem::new(customize_id, strings.menu_customize_toolbar)
+                .palette(p)
+                .on_click(on_customize),
+        )
     }
 }
 
@@ -798,15 +703,18 @@ pub struct ToolbarContextMenuView {
     customizing_toolbar: bool,
     on_toggle_customize: Rc<dyn Fn(&mut App)>,
     on_remove_item: Option<Rc<dyn Fn(&mut App)>>,
+    hide_when_empty: Option<(bool, Rc<dyn Fn(&mut App)>)>,
 }
 
 impl ToolbarContextMenuView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         palette: UiPalette,
         language: Language,
         customizing_toolbar: bool,
         on_toggle_customize: Rc<dyn Fn(&mut App)>,
         on_remove_item: Option<Rc<dyn Fn(&mut App)>>,
+        hide_when_empty: Option<(bool, Rc<dyn Fn(&mut App)>)>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -817,6 +725,7 @@ impl ToolbarContextMenuView {
             customizing_toolbar,
             on_toggle_customize,
             on_remove_item,
+            hide_when_empty,
         }
     }
 
@@ -838,6 +747,7 @@ impl ToolbarContextMenuView {
         self.customizing_toolbar = customizing_toolbar;
         if !customizing_toolbar {
             self.on_remove_item = None;
+            self.hide_when_empty = None;
         }
         cx.notify();
     }
@@ -859,19 +769,29 @@ impl Render for ToolbarContextMenuView {
         if self.customizing_toolbar
             && let Some(on_remove) = self.on_remove_item.clone()
         {
-            shell = shell
-                .child(
-                    MenuItem::new("toolbar-menu-remove-item", strings.menu_remove_toolbar_item)
+            shell = shell.item(
+                MenuItem::new("toolbar-menu-remove-item", strings.menu_remove_toolbar_item)
+                    .palette(p)
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.remove_window();
+                        on_remove(cx);
+                    })),
+            );
+            if let Some((checked, on_toggle_hide)) = self.hide_when_empty.clone() {
+                shell = shell.item(
+                    MenuItem::new("toolbar-menu-hide-when-empty", strings.nav_menu_hide_when_empty)
                         .palette(p)
+                        .checked(checked)
                         .on_click(cx.listener(move |_this, _, window, cx| {
                             window.remove_window();
-                            on_remove(cx);
+                            on_toggle_hide(cx);
                         })),
-                )
-                .child(Divider::menu().palette(p));
+                );
+            }
+            shell = shell.divider();
         }
 
-        shell.child(
+        shell.item(
             MenuItem::new("toolbar-menu-customize", toggle_label)
                 .palette(p)
                 .on_click(cx.listener(move |_this, _, window, cx| {

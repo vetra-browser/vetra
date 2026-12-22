@@ -1834,12 +1834,22 @@ impl RenderOnce for SettingRow {
     }
 }
 
+const MENU_ITEM_LEADING_SLOT_PX: f32 = 14.0;
+
+#[derive(Clone)]
+pub enum MenuItemLeading {
+    Icon(IconGlyph),
+    Image(Arc<RenderImage>),
+    Check(bool),
+}
+
 #[derive(IntoElement)]
 pub struct MenuItem {
     id: ElementId,
     label: SharedString,
     hint: Option<SharedString>,
-    icon: Option<IconGlyph>,
+    leading: Option<MenuItemLeading>,
+    reserve_leading_slot: bool,
     danger: bool,
     disabled: bool,
     palette: UiPalette,
@@ -1852,7 +1862,8 @@ impl MenuItem {
             id: id.into(),
             label: label.into(),
             hint: None,
-            icon: None,
+            leading: None,
+            reserve_leading_slot: false,
             danger: false,
             disabled: false,
             palette: UiPalette::default(),
@@ -1866,7 +1877,28 @@ impl MenuItem {
     }
 
     pub fn icon(mut self, icon: IconGlyph) -> Self {
-        self.icon = Some(icon);
+        self.leading = Some(MenuItemLeading::Icon(icon));
+        self
+    }
+
+    pub fn image(mut self, image: Arc<RenderImage>) -> Self {
+        self.leading = Some(MenuItemLeading::Image(image));
+        self
+    }
+
+    /// Marks this item as a checkable toggle item so the containing `PopupShell`
+    /// automatically aligns all items in the menu with a shared leading gutter.
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.leading = Some(MenuItemLeading::Check(checked));
+        self
+    }
+
+    pub fn has_leading_slot(&self) -> bool {
+        self.leading.is_some()
+    }
+
+    pub fn reserve_leading_slot(mut self, reserve: bool) -> Self {
+        self.reserve_leading_slot = reserve;
         self
     }
 
@@ -1909,7 +1941,8 @@ impl RenderOnce for MenuItem {
         };
         let hover_fg = p.text_strong;
         let id = self.id;
-        let icon = self.icon;
+        let leading = self.leading;
+        let reserve_leading_slot = self.reserve_leading_slot;
         let label = self.label;
         let hint = self.hint;
         let disabled = self.disabled;
@@ -1939,8 +1972,32 @@ impl RenderOnce for MenuItem {
                 row = row.bg(bg_c);
             }
 
-            if let Some(glyph) = icon {
-                row = row.child(VectorIcon::new(glyph).size(13.0));
+            if leading.is_some() || reserve_leading_slot {
+                let mut slot = div()
+                    .w(px(MENU_ITEM_LEADING_SLOT_PX))
+                    .h(px(MENU_ITEM_LEADING_SLOT_PX))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center();
+                match leading.clone() {
+                    Some(MenuItemLeading::Icon(glyph)) => {
+                        slot = slot.child(VectorIcon::new(glyph).size(13.0));
+                    }
+                    Some(MenuItemLeading::Image(image)) => {
+                        slot = slot.child(
+                            img(image)
+                                .w(px(MENU_ITEM_LEADING_SLOT_PX))
+                                .h(px(MENU_ITEM_LEADING_SLOT_PX))
+                                .rounded(px(2.0)),
+                        );
+                    }
+                    Some(MenuItemLeading::Check(true)) => {
+                        slot = slot.child(VectorIcon::new(IconGlyph::Check).size(13.0));
+                    }
+                    Some(MenuItemLeading::Check(false)) | None => {}
+                }
+                row = row.child(slot);
             }
 
             row = row.child(
@@ -2257,13 +2314,25 @@ impl RenderOnce for CaptionText {
 }
 
 /// Framed outer container for `WindowKind::PopUp` menus.
+enum PopupShellEntry {
+    Item(MenuItem),
+    Divider,
+    Custom(AnyElement),
+}
+
+/// Returns true when any `MenuItem` in the slice has a leading slot (check, icon, or image),
+/// so all sibling items can reserve the same gutter column for clean vertical label alignment.
+pub fn menu_should_reserve_leading_slot(items: &[MenuItem]) -> bool {
+    items.iter().any(MenuItem::has_leading_slot)
+}
+
 #[derive(IntoElement)]
 pub struct PopupShell {
     focus_handle: FocusHandle,
     close_on_escape: bool,
     palette: UiPalette,
     on_key_down: Option<KeyDownHandler>,
-    children: Vec<AnyElement>,
+    entries: Vec<PopupShellEntry>,
 }
 
 impl PopupShell {
@@ -2273,7 +2342,7 @@ impl PopupShell {
             close_on_escape: true,
             palette: UiPalette::default(),
             on_key_down: None,
-            children: Vec::new(),
+            entries: Vec::new(),
         }
     }
 
@@ -2295,8 +2364,19 @@ impl PopupShell {
         self
     }
 
+    pub fn item(mut self, item: MenuItem) -> Self {
+        self.entries.push(PopupShellEntry::Item(item));
+        self
+    }
+
+    pub fn divider(mut self) -> Self {
+        self.entries.push(PopupShellEntry::Divider);
+        self
+    }
+
     pub fn child(mut self, child: impl IntoElement) -> Self {
-        self.children.push(child.into_any_element());
+        self.entries
+            .push(PopupShellEntry::Custom(child.into_any_element()));
         self
     }
 }
@@ -2307,12 +2387,27 @@ impl RenderOnce for PopupShell {
         let p = self.palette;
         let close_on_escape = self.close_on_escape;
         let extra_handler = self.on_key_down;
+        let reserve_leading = self.entries.iter().any(|entry| match entry {
+            PopupShellEntry::Item(item) => item.has_leading_slot(),
+            PopupShellEntry::Divider | PopupShellEntry::Custom(_) => false,
+        });
+        let children: Vec<AnyElement> = self
+            .entries
+            .into_iter()
+            .map(|entry| match entry {
+                PopupShellEntry::Item(item) => item
+                    .reserve_leading_slot(reserve_leading)
+                    .into_any_element(),
+                PopupShellEntry::Divider => Divider::menu().palette(p).into_any_element(),
+                PopupShellEntry::Custom(el) => el,
+            })
+            .collect();
 
         let content = div()
             .w_full()
             .flex()
             .flex_col()
-            .children(self.children)
+            .children(children)
             .with_animation(
                 "popup-shell-content-enter",
                 Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
@@ -7462,6 +7557,30 @@ mod tests {
         assert_eq!(menu_popup_height(2, 1), 81.0);
         assert_eq!(menu_popup_height(3, 1), 113.0);
         assert_eq!(menu_popup_height(1, 0), 42.0);
+    }
+
+    #[test]
+    fn popup_menu_reserves_leading_gutter_only_when_any_item_has_check_or_icon() {
+        let plain = vec![MenuItem::new("a", "Open"), MenuItem::new("b", "Close")];
+        assert!(!menu_should_reserve_leading_slot(&plain));
+
+        let with_unchecked = vec![
+            MenuItem::new("a", "Open"),
+            MenuItem::new("b", "Hide when empty").checked(false),
+        ];
+        assert!(menu_should_reserve_leading_slot(&with_unchecked));
+
+        let with_checked = vec![
+            MenuItem::new("a", "Open"),
+            MenuItem::new("b", "Pin").checked(true),
+        ];
+        assert!(menu_should_reserve_leading_slot(&with_checked));
+
+        let with_icon = vec![
+            MenuItem::new("a", "Open").icon(IconGlyph::Globe),
+            MenuItem::new("b", "Customize"),
+        ];
+        assert!(menu_should_reserve_leading_slot(&with_icon));
     }
 
     #[test]

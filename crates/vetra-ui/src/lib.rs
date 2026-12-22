@@ -7486,7 +7486,6 @@ impl VetraWindow {
     fn execute_nav_history_action(
         &mut self,
         tab_id: Option<TabId>,
-        direction: NavHistoryDirection,
         action: NavHistoryMenuAction,
         cx: &mut Context<Self>,
     ) {
@@ -7496,22 +7495,29 @@ impl VetraWindow {
                     let _ = self.engine.go_to_history_delta(id, delta);
                 }
             }
-            NavHistoryMenuAction::ToggleHideWhenEmpty => {
-                match direction {
-                    NavHistoryDirection::Back => {
-                        self.settings.hide_back_when_empty = !self.settings.hide_back_when_empty;
-                    }
-                    NavHistoryDirection::Forward => {
-                        self.settings.hide_forward_when_empty =
-                            !self.settings.hide_forward_when_empty;
-                    }
-                }
-                if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-                    warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-                }
-                cx.notify();
+            NavHistoryMenuAction::CustomizeToolbar => {
+                self.set_customize_toolbar_active(!self.customize_toolbar_active, cx);
             }
         }
+    }
+
+    fn toggle_hide_nav_when_empty(
+        &mut self,
+        direction: NavHistoryDirection,
+        cx: &mut Context<Self>,
+    ) {
+        match direction {
+            NavHistoryDirection::Back => {
+                self.settings.hide_back_when_empty = !self.settings.hide_back_when_empty;
+            }
+            NavHistoryDirection::Forward => {
+                self.settings.hide_forward_when_empty = !self.settings.hide_forward_when_empty;
+            }
+        }
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        cx.notify();
     }
 
     fn open_nav_history_menu(
@@ -7596,10 +7602,6 @@ impl VetraWindow {
             size(px(NAV_HISTORY_MENU_WIDTH), px(popup_h)),
         );
 
-        let hide_when_empty = match direction {
-            NavHistoryDirection::Back => self.settings.hide_back_when_empty,
-            NavHistoryDirection::Forward => self.settings.hide_forward_when_empty,
-        };
         let weak_self = cx.entity().downgrade();
         let on_action = Rc::new(move |action: NavHistoryMenuAction, app: &mut App| {
             let weak = weak_self.clone();
@@ -7610,7 +7612,7 @@ impl VetraWindow {
                     this.nav_history_menu_window = None;
                     this.nav_history_menu_context = None;
                     this.nav_history_menu_closed_at = None;
-                    this.execute_nav_history_action(web_tab_id, direction, action, cx);
+                    this.execute_nav_history_action(web_tab_id, action, cx);
                 });
             })
             .detach();
@@ -7643,7 +7645,6 @@ impl VetraWindow {
                         language,
                         direction,
                         entries,
-                        hide_when_empty,
                         on_action,
                         win,
                         cx,
@@ -9663,6 +9664,20 @@ impl VetraWindow {
 
         let customizing = self.customize_toolbar_active;
         let remove_target = if customizing { target_item } else { None };
+        let hide_when_empty_dir = remove_target.and_then(|(panel, index)| {
+            let item = self.panel_items(panel).get(index).copied()?;
+            match item {
+                ToolbarItem::Back => Some((
+                    NavHistoryDirection::Back,
+                    self.settings.hide_back_when_empty,
+                )),
+                ToolbarItem::Forward => Some((
+                    NavHistoryDirection::Forward,
+                    self.settings.hide_forward_when_empty,
+                )),
+                _ => None,
+            }
+        });
         let parent_bounds = window.bounds();
         let area_bounds = window
             .display(cx)
@@ -9671,7 +9686,10 @@ impl VetraWindow {
         let parent_hwnd_raw = raw_window_hwnd_usize(window);
         let parent_scale = window.scale_factor();
         let popup_w = TOOLBAR_CONTEXT_MENU_WIDTH;
-        let popup_h = toolbar_context_menu_height(remove_target.is_some());
+        let popup_h = toolbar_context_menu_height(
+            remove_target.is_some(),
+            hide_when_empty_dir.is_some(),
+        );
         let (local_x, local_y) = clamp_context_menu_origin(
             f32::from(cursor_local.x),
             f32::from(cursor_local.y),
@@ -9730,6 +9748,23 @@ impl VetraWindow {
             }) as Rc<dyn Fn(&mut App)>
         });
 
+        let hide_when_empty = hide_when_empty_dir.map(|(dir, checked)| {
+            let weak_hide = cx.entity().downgrade();
+            let cb = Rc::new(move |app: &mut App| {
+                let weak = weak_hide.clone();
+                app.spawn(async move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.popup_dismiss_watcher_gen =
+                            this.popup_dismiss_watcher_gen.wrapping_add(1);
+                        this.toolbar_context_menu_window = None;
+                        this.toggle_hide_nav_when_empty(dir, cx);
+                    });
+                })
+                .detach();
+            }) as Rc<dyn Fn(&mut App)>;
+            (checked, cb)
+        });
+
         self.toolbar_context_menu_opening = true;
         cx.notify();
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
@@ -9757,6 +9792,7 @@ impl VetraWindow {
                         customizing,
                         on_toggle,
                         on_remove_item,
+                        hide_when_empty,
                         win,
                         cx,
                     )
@@ -17302,7 +17338,11 @@ mod tests {
         assert!(should_trigger_nav_drag_menu(20.0, 26.0));
         assert!(should_trigger_nav_drag_menu(20.0, 40.0));
 
-        // Empty state still reserves 1 row for the muted placeholder + divider + toggle row.
+        // Empty state still reserves 1 row for the muted placeholder + 1 divider + customize row.
+        assert_eq!(
+            compute_nav_history_menu_height(0),
+            crate::widgets::menu_popup_height(2, 1)
+        );
         assert_eq!(
             compute_nav_history_menu_height(0),
             compute_nav_history_menu_height(1)
