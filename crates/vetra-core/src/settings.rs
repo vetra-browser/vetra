@@ -560,55 +560,82 @@ impl ShortcutBindings {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ToolbarItem {
+    TabStrip,
     Back,
     Forward,
     Reload,
     AddressBar,
     Menu,
+    Spacer,
 }
 
 impl ToolbarItem {
-    pub const DEFAULT_ORDER: [Self; 5] = [
+    pub const ALL_ITEMS: [Self; 7] = [
+        Self::TabStrip,
         Self::Back,
         Self::Forward,
         Self::Reload,
         Self::AddressBar,
         Self::Menu,
+        Self::Spacer,
+    ];
+
+    pub const DEFAULT_TAB_BAR_ORDER: [Self; 1] = [Self::TabStrip];
+
+    pub const DEFAULT_ORDER: [Self; 6] = [
+        Self::Back,
+        Self::Forward,
+        Self::Reload,
+        Self::AddressBar,
+        Self::Menu,
+        Self::Spacer,
     ];
 
     pub const fn config_key(self) -> &'static str {
         match self {
+            Self::TabStrip => "tab_strip",
             Self::Back => "back",
             Self::Forward => "forward",
             Self::Reload => "reload",
             Self::AddressBar => "address_bar",
             Self::Menu => "menu",
+            Self::Spacer => "spacer",
         }
     }
 
     pub fn from_config_key(key: &str) -> Option<Self> {
         match key.trim().to_ascii_lowercase().as_str() {
+            "tab_strip" | "tab-strip" | "tabs" => Some(Self::TabStrip),
             "back" => Some(Self::Back),
             "forward" => Some(Self::Forward),
             "reload" => Some(Self::Reload),
             "address_bar" | "address-bar" | "address" => Some(Self::AddressBar),
             "menu" => Some(Self::Menu),
+            "spacer" | "space" => Some(Self::Spacer),
             _ => None,
         }
+    }
+
+    pub fn default_tab_bar_order() -> Vec<Self> {
+        Self::DEFAULT_TAB_BAR_ORDER.to_vec()
     }
 
     pub fn default_order() -> Vec<Self> {
         Self::DEFAULT_ORDER.to_vec()
     }
 
+    pub fn parse_raw_list(raw: &str) -> Vec<Self> {
+        raw.split(',')
+            .filter_map(Self::from_config_key)
+            .collect()
+    }
+
     /// Parses a comma-separated order list, deduplicating entries and appending
-    /// any missing default items so no control can become permanently unreachable.
+    /// any missing default url-bar items so no control can become permanently unreachable.
     pub fn parse_order(raw: &str) -> Vec<Self> {
         let mut items = Vec::with_capacity(Self::DEFAULT_ORDER.len());
-        for part in raw.split(',') {
-            if let Some(item) = Self::from_config_key(part)
-                && !items.contains(&item)
-            {
+        for item in Self::parse_raw_list(raw) {
+            if item != Self::TabStrip && !items.contains(&item) {
                 items.push(item);
             }
         }
@@ -620,12 +647,70 @@ impl ToolbarItem {
         items
     }
 
+    /// Deduplicates items across both chrome panels and appends any missing defaults
+    /// back to their home panel so no control can be lost or duplicated.
+    pub fn reconcile_panels(tab_items: &mut Vec<Self>, url_items: &mut Vec<Self>) {
+        let mut seen = Vec::with_capacity(Self::ALL_ITEMS.len());
+        tab_items.retain(|item| {
+            if seen.contains(item) {
+                false
+            } else {
+                seen.push(*item);
+                true
+            }
+        });
+        url_items.retain(|item| {
+            if seen.contains(item) {
+                false
+            } else {
+                seen.push(*item);
+                true
+            }
+        });
+        for &default_item in &Self::DEFAULT_TAB_BAR_ORDER {
+            if !seen.contains(&default_item) {
+                tab_items.push(default_item);
+                seen.push(default_item);
+            }
+        }
+        for &default_item in &Self::DEFAULT_ORDER {
+            if !seen.contains(&default_item) {
+                url_items.push(default_item);
+                seen.push(default_item);
+            }
+        }
+    }
+
     pub fn format_order(items: &[Self]) -> String {
         items
             .iter()
             .map(|item| item.config_key())
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WindowControlsSide {
+    #[default]
+    Right,
+    Left,
+}
+
+impl WindowControlsSide {
+    pub fn config_key(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Left => "left",
+        }
+    }
+
+    pub fn parse_config_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "right" => Some(Self::Right),
+            "left" => Some(Self::Left),
+            _ => None,
+        }
     }
 }
 
@@ -639,7 +724,10 @@ pub struct AppSettings {
     pub auto_load_unloaded_tabs: bool,
     pub hide_back_when_empty: bool,
     pub hide_forward_when_empty: bool,
+    pub tab_bar_items: Vec<ToolbarItem>,
     pub url_bar_items: Vec<ToolbarItem>,
+    pub tab_bar_above_url_bar: bool,
+    pub window_controls_side: WindowControlsSide,
     pub tab_min_width: TabMinWidth,
     pub tab_max_width_px: u16,
     pub shortcuts: ShortcutBindings,
@@ -656,7 +744,10 @@ impl Default for AppSettings {
             auto_load_unloaded_tabs: true,
             hide_back_when_empty: false,
             hide_forward_when_empty: false,
+            tab_bar_items: ToolbarItem::default_tab_bar_order(),
             url_bar_items: ToolbarItem::default_order(),
+            tab_bar_above_url_bar: true,
+            window_controls_side: WindowControlsSide::default(),
             tab_min_width: TabMinWidth::default(),
             tab_max_width_px: DEFAULT_TAB_MAX_WIDTH_PX,
             shortcuts: ShortcutBindings::default(),
@@ -687,6 +778,8 @@ impl AppSettings {
     pub fn parse(content: &str) -> Self {
         let mut settings = Self::default();
         let mut explicit_shortcuts: Vec<(ShortcutAction, Vec<String>)> = Vec::new();
+        let mut saw_tab_bar_items = false;
+        let mut saw_url_bar_items = false;
         for raw_line in content.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -727,8 +820,20 @@ impl AppSettings {
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.hide_forward_when_empty = parsed;
+                } else if key == "tab_bar_items" {
+                    settings.tab_bar_items = ToolbarItem::parse_raw_list(value);
+                    saw_tab_bar_items = true;
                 } else if key == "url_bar_items" {
-                    settings.url_bar_items = ToolbarItem::parse_order(value);
+                    settings.url_bar_items = ToolbarItem::parse_raw_list(value);
+                    saw_url_bar_items = true;
+                } else if key == "tab_bar_above_url_bar"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.tab_bar_above_url_bar = parsed;
+                } else if key == "window_controls_side"
+                    && let Some(parsed) = WindowControlsSide::parse_config_key(value)
+                {
+                    settings.window_controls_side = parsed;
                 } else if key == "tab_min_width" {
                     if value.eq_ignore_ascii_case("auto") {
                         settings.tab_min_width = TabMinWidth::Auto;
@@ -770,6 +875,9 @@ impl AppSettings {
                 }
             }
         }
+        if saw_tab_bar_items || saw_url_bar_items {
+            ToolbarItem::reconcile_panels(&mut settings.tab_bar_items, &mut settings.url_bar_items);
+        }
         if let TabMinWidth::Px(min_px) = settings.tab_min_width
             && settings.tab_max_width_px < min_px
         {
@@ -787,7 +895,7 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
-            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nauto_load_unloaded_tabs = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nurl_bar_items = {}\ntab_min_width = {}\ntab_max_width = {}\n",
+            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nauto_load_unloaded_tabs = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\n",
             self.language.code(),
             self.animations,
             self.system_window_frame,
@@ -796,7 +904,10 @@ impl AppSettings {
             self.auto_load_unloaded_tabs,
             self.hide_back_when_empty,
             self.hide_forward_when_empty,
+            ToolbarItem::format_order(&self.tab_bar_items),
             ToolbarItem::format_order(&self.url_bar_items),
+            self.tab_bar_above_url_bar,
+            self.window_controls_side.config_key(),
             min_str,
             self.tab_max_width_px,
         );
@@ -887,7 +998,8 @@ fn parse_bool(value: &str) -> Result<bool, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppSettings, ProfileHostOs, TabMinWidth, ToolbarItem, resolve_profile_dir_from_env,
+        AppSettings, ProfileHostOs, TabMinWidth, ToolbarItem, WindowControlsSide,
+        resolve_profile_dir_from_env,
     };
     use crate::i18n::Language;
     use std::ffi::OsStr;
@@ -950,7 +1062,10 @@ mod tests {
             auto_load_unloaded_tabs: true,
             hide_back_when_empty: true,
             hide_forward_when_empty: false,
+            tab_bar_items: ToolbarItem::default_tab_bar_order(),
             url_bar_items: ToolbarItem::default_order(),
+            tab_bar_above_url_bar: true,
+            window_controls_side: WindowControlsSide::Right,
             tab_min_width: TabMinWidth::Auto,
             tab_max_width_px: 280,
             shortcuts: super::ShortcutBindings::default(),
@@ -970,13 +1085,17 @@ mod tests {
             auto_load_unloaded_tabs: false,
             hide_back_when_empty: false,
             hide_forward_when_empty: true,
+            tab_bar_items: ToolbarItem::default_tab_bar_order(),
             url_bar_items: vec![
                 ToolbarItem::Menu,
                 ToolbarItem::AddressBar,
                 ToolbarItem::Back,
                 ToolbarItem::Forward,
                 ToolbarItem::Reload,
+                ToolbarItem::Spacer,
             ],
+            tab_bar_above_url_bar: false,
+            window_controls_side: WindowControlsSide::Left,
             tab_min_width: TabMinWidth::Px(110),
             tab_max_width_px: 200,
             shortcuts: super::ShortcutBindings::default(),
@@ -1406,6 +1525,7 @@ mod tests {
 
         settings.url_bar_items = vec![
             ToolbarItem::Menu,
+            ToolbarItem::Spacer,
             ToolbarItem::AddressBar,
             ToolbarItem::Reload,
             ToolbarItem::Back,
@@ -1423,7 +1543,46 @@ mod tests {
                 ToolbarItem::Back,
                 ToolbarItem::Forward,
                 ToolbarItem::Reload,
+                ToolbarItem::Spacer,
             ]
         );
+        assert_eq!(partial.tab_bar_items, vec![ToolbarItem::TabStrip]);
+    }
+
+    #[test]
+    fn reconciles_items_across_tab_bar_and_url_bar_without_duplicates_or_losses() {
+        let parsed = AppSettings::parse(
+            "tab_bar_items = menu, tab_strip, spacer, menu\nurl_bar_items = tab_strip, address_bar, back\n",
+        );
+        assert_eq!(
+            parsed.tab_bar_items,
+            vec![ToolbarItem::Menu, ToolbarItem::TabStrip, ToolbarItem::Spacer]
+        );
+        assert_eq!(
+            parsed.url_bar_items,
+            vec![
+                ToolbarItem::AddressBar,
+                ToolbarItem::Back,
+                ToolbarItem::Forward,
+                ToolbarItem::Reload,
+            ]
+        );
+    }
+
+    #[test]
+    fn round_trips_tab_bar_order_and_window_controls_side() {
+        let mut settings = AppSettings::default();
+        assert!(settings.tab_bar_above_url_bar);
+        assert_eq!(settings.window_controls_side, WindowControlsSide::Right);
+
+        settings.tab_bar_above_url_bar = false;
+        settings.window_controls_side = WindowControlsSide::Left;
+        let parsed = AppSettings::parse(&settings.serialize());
+        assert!(!parsed.tab_bar_above_url_bar);
+        assert_eq!(parsed.window_controls_side, WindowControlsSide::Left);
+
+        let fallback = AppSettings::parse("window_controls_side = center\n");
+        assert!(fallback.tab_bar_above_url_bar);
+        assert_eq!(fallback.window_controls_side, WindowControlsSide::Right);
     }
 }
