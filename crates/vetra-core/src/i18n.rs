@@ -13,6 +13,7 @@ pub struct UiStrings {
     pub address_placeholder: &'static str,
     pub menu_settings: &'static str,
     pub menu_about: &'static str,
+    pub menu_exit: &'static str,
     pub settings_title: &'static str,
     pub settings_search_placeholder: &'static str,
     pub settings_search_empty: &'static str,
@@ -59,6 +60,7 @@ pub struct UiStrings {
     pub shortcut_focus_address_bar: &'static str,
     pub shortcut_toggle_fullscreen: &'static str,
     pub shortcut_open_settings: &'static str,
+    pub shortcut_exit_app: &'static str,
     pub shortcut_duplicate_tab: &'static str,
     pub shortcut_unload_tab: &'static str,
     pub shortcut_unload_other_tabs: &'static str,
@@ -136,6 +138,7 @@ const EN_STRINGS: UiStrings = UiStrings {
     address_placeholder: "Enter URL or search...",
     menu_settings: "Settings",
     menu_about: "About",
+    menu_exit: "Exit",
     settings_title: "Settings",
     settings_search_placeholder: "Search settings...",
     settings_search_empty: "No matching settings found",
@@ -182,6 +185,7 @@ const EN_STRINGS: UiStrings = UiStrings {
     shortcut_focus_address_bar: "Focus address bar",
     shortcut_toggle_fullscreen: "Full screen",
     shortcut_open_settings: "Open settings",
+    shortcut_exit_app: "Exit browser",
     shortcut_duplicate_tab: "Duplicate tab",
     shortcut_unload_tab: "Unload tab",
     shortcut_unload_other_tabs: "Unload other tabs",
@@ -259,6 +263,7 @@ const RU_STRINGS: UiStrings = UiStrings {
     address_placeholder: "Введите адрес или поисковый запрос...",
     menu_settings: "Настройки",
     menu_about: "О программе",
+    menu_exit: "Выйти",
     settings_title: "Настройки",
     settings_search_placeholder: "Поиск настроек...",
     settings_search_empty: "Ничего не найдено",
@@ -305,6 +310,7 @@ const RU_STRINGS: UiStrings = UiStrings {
     shortcut_focus_address_bar: "Фокус на адресную строку",
     shortcut_toggle_fullscreen: "Полноэкранный режим",
     shortcut_open_settings: "Открыть настройки",
+    shortcut_exit_app: "Выйти из браузера",
     shortcut_duplicate_tab: "Дублировать вкладку",
     shortcut_unload_tab: "Выгрузить вкладку",
     shortcut_unload_other_tabs: "Выгрузить другие вкладки",
@@ -482,6 +488,7 @@ mod tests {
             s.address_placeholder,
             s.menu_settings,
             s.menu_about,
+            s.menu_exit,
             s.menu_customize_toolbar,
             s.menu_done_customizing,
             s.toolbar_customize_hint,
@@ -529,6 +536,7 @@ mod tests {
             s.shortcut_focus_address_bar,
             s.shortcut_toggle_fullscreen,
             s.shortcut_open_settings,
+            s.shortcut_exit_app,
             s.shortcut_duplicate_tab,
             s.shortcut_unload_tab,
             s.shortcut_unload_other_tabs,
@@ -628,5 +636,11 @@ mod tests {
             ),
             "Нажмите F11 или Выйти, чтобы покинуть полноэкранный режим"
         );
+    }
+
+    #[test]
+    fn main_menu_exit_labels_match_languages() {
+        assert_eq!(Language::English.strings().menu_exit, "Exit");
+        assert_eq!(Language::Russian.strings().menu_exit, "Выйти");
     }
 }

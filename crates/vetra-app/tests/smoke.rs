@@ -4023,11 +4023,11 @@ fn tab_context_menu_unloads_active_tab_to_placeholder_reloads_and_respects_auto_
     }
     let opened_menu_1 = !menu_hwnd.is_null();
 
-    // Click "Unload tab" (item 5: center at logical y = 156 out of 312 total height).
+    // Click "Unload tab" (item 5: center at logical y = 156 out of 351 total height).
     let mut unloaded_active_to_placeholder = false;
     if opened_menu_1 {
         let (mw, mh) = client_dims(menu_hwnd);
-        let scale = (mh as f32 / 312.0).max(0.5);
+        let scale = (mh as f32 / 351.0).max(0.5);
         let item_x = (mw / 2).max(16);
         let unload_y = (156.0 * scale).round() as i32;
         let unload_lparam = pack_lparam(item_x, unload_y);
@@ -4077,7 +4077,7 @@ fn tab_context_menu_unloads_active_tab_to_placeholder_reloads_and_respects_auto_
         }
         if !menu2.is_null() {
             let (mw, mh) = client_dims(menu2);
-            let scale = (mh as f32 / 312.0).max(0.5);
+            let scale = (mh as f32 / 351.0).max(0.5);
             let reload_lparam = pack_lparam((mw / 2).max(16), (53.0 * scale).round() as i32);
             unsafe {
                 let _ = SendMessageW(menu2, WM_PAINT, 0, 0);
@@ -4480,5 +4480,312 @@ fn custom_shortcut_settings_intercept_in_cef_and_hot_reload_live() {
             && !stderr.contains("panicked")
             && !stderr.contains("FATAL"),
         "unexpected RefCell/panic/FATAL during custom shortcut smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowRect, IsWindow, PostMessageW, SendMessageW, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_PAINT,
+    };
+
+    const MK_LBUTTON_WPARAM: usize = 0x0001;
+
+    fn client_dims(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, i32) {
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        ((rc.right - rc.left).max(0), (rc.bottom - rc.top).max(0))
+    }
+
+    fn child_top_in_parent(
+        parent: windows_sys::Win32::Foundation::HWND,
+        child: windows_sys::Win32::Foundation::HWND,
+    ) -> Option<i32> {
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            if GetWindowRect(child, &mut rc) == 0 {
+                return None;
+            }
+            let mut pt = POINT {
+                x: rc.left,
+                y: rc.top,
+            };
+            if ScreenToClient(parent, &mut pt) == 0 {
+                return None;
+            }
+            Some(pt.y)
+        }
+    }
+
+    fn pack_lparam(x: i32, y: i32) -> isize {
+        ((y as isize) << 16) | ((x as isize) & 0xFFFF)
+    }
+
+    let _live_guard = lock_live_smoke();
+    let bin = env!("CARGO_BIN_EXE_vetra");
+    let work_dir = unique_work_dir("main-menu-exit");
+    let profile_dir = work_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+    std::fs::write(
+        profile_dir.join("settings.cfg"),
+        "language = ru\nrestore_previous_tabs = true\nurl_bar_items = menu, address_bar, back, forward, reload\n",
+    )
+    .expect("seed Russian settings.cfg");
+    std::fs::write(
+        profile_dir.join("session.cfg"),
+        "active_index = 0\ntab = 0\tabout:blank\tBlank\n",
+    )
+    .expect("seed initial web tab");
+
+    let stdout_path = work_dir.join("stdout.log");
+    let stderr_path = work_dir.join("stderr.log");
+    let stdout_file = File::create(&stdout_path).expect("create stdout.log");
+    let stderr_file = File::create(&stderr_path).expect("create stderr.log");
+
+    let mut child = Command::new(bin)
+        .current_dir(&work_dir)
+        .arg("about:blank")
+        .env("VETRA_ENGINE", "cef")
+        .env("VETRA_TEST_BACKGROUND", "1")
+        .env("VETRA_LOG", "debug")
+        .env("VETRA_PROFILE_DIR", &profile_dir)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn vetra binary");
+    let pid = child.id();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
+    let mut gpui_hwnd = std::ptr::null_mut();
+    let mut cef_hwnd = std::ptr::null_mut();
+    while Instant::now() < ready_deadline {
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "vetra exited prematurely before CEF child HWND appeared"
+        );
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("GPUI window opened") {
+            let parent = find_live_gpui_window_hwnd(pid);
+            let cef_child = find_cef_widget_child_hwnd(parent);
+            if !cef_child.is_null() {
+                gpui_hwnd = parent;
+                cef_hwnd = cef_child;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        !gpui_hwnd.is_null() && !cef_hwnd.is_null(),
+        "expected initial GPUI window and live CEF child HWND"
+    );
+
+    // Invalidate + paint the hidden main window at its current client size so right-anchored `#nav-menu` hitboxes match `cw`.
+    unsafe {
+        let _ = InvalidateRect(gpui_hwnd, std::ptr::null(), 0);
+        let _ = SendMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+    }
+    let cef_top = child_top_in_parent(gpui_hwnd, cef_hwnd)
+        .filter(|&y| y > 30)
+        .unwrap_or(77);
+    // `#nav-menu` is first in `#url-bar` (`padding-left: 8px`, button ~34x26 logical px).
+    let menu_btn_x = 26;
+    let menu_btn_y = (cef_top - 22).max(40);
+    let menu_btn_lparam = pack_lparam(menu_btn_x, menu_btn_y);
+
+    // 1. Open main menu -> click "Настройки" (item 2, logical y = 60) so session becomes dirty with 2 tabs.
+    unsafe {
+        let _ = PostMessageW(
+            gpui_hwnd,
+            WM_LBUTTONDOWN,
+            MK_LBUTTON_WPARAM,
+            menu_btn_lparam,
+        );
+        let _ = PostMessageW(gpui_hwnd, WM_LBUTTONUP, 0, menu_btn_lparam);
+    }
+    let mut menu1_hwnd = std::ptr::null_mut();
+    let open1_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < open1_deadline {
+        let candidate = find_secondary_gpui_window_hwnd(pid, gpui_hwnd);
+        if !candidate.is_null() {
+            let (mw, _mh) = client_dims(candidate);
+            if (150..=450).contains(&mw) {
+                menu1_hwnd = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mut menu1_dims = (0, 0);
+    let mut expected_four_item_height_px = 0;
+    let mut opened_settings_tab = false;
+    if !menu1_hwnd.is_null() {
+        menu1_dims = client_dims(menu1_hwnd);
+        let popup_scale = (menu1_dims.0 as f32 / 176.0).max(0.5);
+        // 4 items (4 * 32 = 128) + 2 dividers (2 * 7 = 14) + padding/border (10) = 152 logical px.
+        expected_four_item_height_px = (152.0 * popup_scale).round() as i32;
+        let settings_lparam = pack_lparam(
+            (menu1_dims.0 / 2).max(16),
+            (60.0 * popup_scale).round() as i32,
+        );
+        unsafe {
+            let _ = InvalidateRect(menu1_hwnd, std::ptr::null(), 0);
+            let _ = SendMessageW(menu1_hwnd, WM_PAINT, 0, 0);
+            let _ = PostMessageW(
+                menu1_hwnd,
+                WM_LBUTTONDOWN,
+                MK_LBUTTON_WPARAM,
+                settings_lparam,
+            );
+            let _ = PostMessageW(menu1_hwnd, WM_LBUTTONUP, 0, settings_lparam);
+        }
+        let settings_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < settings_deadline {
+            unsafe {
+                if IsWindow(menu1_hwnd) != 0 {
+                    let _ = PostMessageW(menu1_hwnd, WM_PAINT, 0, 0);
+                }
+                let _ = PostMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+            }
+            if find_secondary_gpui_window_hwnd(pid, gpui_hwnd).is_null()
+                && find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+            {
+                opened_settings_tab = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    // 2. Wait briefly past menu close-reopen debounce, reopen main menu, and click "Выйти" (item 4, logical y = 131).
+    let mut has_four_item_height = false;
+    let mut clicked_exit = false;
+    if !menu1_hwnd.is_null() {
+        has_four_item_height = (menu1_dims.1 - expected_four_item_height_px).abs() <= 2;
+    }
+    if opened_settings_tab && has_four_item_height {
+        std::thread::sleep(Duration::from_millis(280));
+        unsafe {
+            let _ = InvalidateRect(gpui_hwnd, std::ptr::null(), 0);
+            let _ = SendMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+            let _ = PostMessageW(
+                gpui_hwnd,
+                WM_LBUTTONDOWN,
+                MK_LBUTTON_WPARAM,
+                menu_btn_lparam,
+            );
+            let _ = PostMessageW(gpui_hwnd, WM_LBUTTONUP, 0, menu_btn_lparam);
+        }
+        let mut menu2_hwnd = std::ptr::null_mut();
+        let open2_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < open2_deadline {
+            let candidate = find_secondary_gpui_window_hwnd(pid, gpui_hwnd);
+            if !candidate.is_null() {
+                let (mw, _mh) = client_dims(candidate);
+                if (150..=450).contains(&mw) {
+                    menu2_hwnd = candidate;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !menu2_hwnd.is_null() {
+            let (mw, _mh) = client_dims(menu2_hwnd);
+            let popup_scale = (mw as f32 / 176.0).max(0.5);
+            let exit_lparam = pack_lparam((mw / 2).max(16), (131.0 * popup_scale).round() as i32);
+            unsafe {
+                let _ = InvalidateRect(menu2_hwnd, std::ptr::null(), 0);
+                let _ = SendMessageW(menu2_hwnd, WM_PAINT, 0, 0);
+                let _ = PostMessageW(menu2_hwnd, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, exit_lparam);
+                let _ = PostMessageW(menu2_hwnd, WM_LBUTTONUP, 0, exit_lparam);
+            }
+            clicked_exit = true;
+            for _ in 0..10 {
+                unsafe {
+                    if IsWindow(menu2_hwnd) != 0 {
+                        let _ = PostMessageW(menu2_hwnd, WM_PAINT, 0, 0);
+                    }
+                    if IsWindow(gpui_hwnd) != 0 {
+                        let _ = PostMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+                    }
+                }
+                if child.try_wait().expect("poll exit").is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+    }
+
+    let mut exited_via_menu = false;
+    if clicked_exit {
+        let exit_deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < exit_deadline {
+            if let Some(status) = child.try_wait().expect("poll exit") {
+                exited_via_menu = status.success();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    if child.try_wait().expect("poll exit").is_none() {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let saved_session =
+        std::fs::read_to_string(profile_dir.join("session.cfg")).unwrap_or_default();
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    assert!(
+        !menu1_hwnd.is_null(),
+        "expected clicking #nav-menu to open MenuPopupView HWND\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        has_four_item_height,
+        "expected MenuPopupView to include 4 items + 2 dividers (~{expected_four_item_height_px}px), got {:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+        menu1_dims
+    );
+    assert!(
+        opened_settings_tab,
+        "expected clicking 'Настройки' in main menu to open vetra://settings tab\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        clicked_exit && exited_via_menu,
+        "expected clicking 'Выйти' in main menu to exit Vetra cleanly without WM_CLOSE\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        saved_session.contains("about:blank") && saved_session.contains("vetra://settings"),
+        "expected exiting via main menu 'Выйти' to flush unsaved session tabs to session.cfg, got:\n{saved_session}"
+    );
+    assert!(
+        !stdout.contains("RefCell")
+            && !stderr.contains("RefCell")
+            && !stderr.contains("panicked")
+            && !stderr.contains("FATAL"),
+        "unexpected RefCell/panic/FATAL during main menu exit smoke test\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
 }

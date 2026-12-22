@@ -4255,15 +4255,7 @@ impl VetraWindow {
         let weak_for_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak_for_close.update(cx, |this, cx| {
-                if this.settings_slider_dragging {
-                    this.settings_slider_dragging = false;
-                    let _ = this.settings.save_to_file(&this.config.settings_path);
-                }
-                this.refresh_tracked_window_placement(window, cx);
-                this.close_customize_toolbar_bar(cx);
-                let close_now = Instant::now();
-                this.sync_session_persistence(close_now, true);
-                this.sync_favicons_persistence(close_now, true);
+                this.prepare_for_window_close(window, cx);
             });
             true
         });
@@ -5929,14 +5921,28 @@ impl VetraWindow {
         self.settings.requires_restart_vs(&startup)
     }
 
+    fn prepare_for_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_slider_dragging {
+            self.settings_slider_dragging = false;
+            let _ = self.settings.save_to_file(&self.config.settings_path);
+        }
+        self.refresh_tracked_window_placement(window, cx);
+        self.close_customize_toolbar_bar(cx);
+        let close_now = Instant::now();
+        self.sync_session_persistence(close_now, true);
+        self.sync_favicons_persistence(close_now, true);
+    }
+
+    fn exit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_for_window_close(window, cx);
+        window.remove_window();
+    }
+
     fn restart_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
             warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings before restart");
         }
-        self.refresh_tracked_window_placement(window, cx);
-        let now = Instant::now();
-        self.sync_session_persistence(now, true);
-        self.sync_favicons_persistence(now, true);
+        self.prepare_for_window_close(window, cx);
         self.restart_requested.store(true, Ordering::Release);
         window.remove_window();
     }
@@ -6812,9 +6818,22 @@ impl VetraWindow {
                 fallback_y + px(20.0),
             )
         };
-        let popup_x = parent_bounds.origin.x + local_x;
-        let popup_y = parent_bounds.origin.y + local_y;
-        let popup_bounds = bounds(point(popup_x, popup_y), size(px(popup_w), px(popup_h)));
+        let popup_x = f32::from(parent_bounds.origin.x + local_x);
+        let popup_y = f32::from(parent_bounds.origin.y + local_y);
+        let (clamped_x, clamped_y) = clamp_context_menu_origin(
+            popup_x,
+            popup_y,
+            popup_w,
+            popup_h,
+            f32::from(area_bounds.origin.x),
+            f32::from(area_bounds.origin.y),
+            f32::from(area_bounds.size.width),
+            f32::from(area_bounds.size.height),
+        );
+        let popup_bounds = bounds(
+            point(px(clamped_x), px(clamped_y)),
+            size(px(popup_w), px(popup_h)),
+        );
         let anchor_screen_px = client_point_to_screen_px(
             parent_hwnd_raw,
             f32::from(local_x),
@@ -6872,6 +6891,23 @@ impl VetraWindow {
             .detach();
         });
 
+        let main_window_handle = Window::window_handle(window).downcast::<VetraWindow>();
+        let on_exit = Rc::new(move |app: &mut App| {
+            let Some(main_handle) = main_window_handle else {
+                app.quit();
+                return;
+            };
+            app.spawn(async move |cx| {
+                let _ = main_handle.update(cx, |this, main_win, cx| {
+                    this.popup_dismiss_watcher_gen =
+                        this.popup_dismiss_watcher_gen.wrapping_add(1);
+                    this.menu_window = None;
+                    this.exit_app(main_win, cx);
+                });
+            })
+            .detach();
+        });
+
         self.menu_popup_opening = true;
         cx.notify();
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
@@ -6882,6 +6918,11 @@ impl VetraWindow {
             .settings
             .shortcuts
             .primary_display(ShortcutAction::OpenSettings)
+            .map(SharedString::from);
+        let exit_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::ExitApp)
             .map(SharedString::from);
         let open_task = cx.open_window(
             WindowOptions {
@@ -6902,10 +6943,12 @@ impl VetraWindow {
                         palette,
                         language,
                         settings_hint,
+                        exit_hint,
                         customizing_toolbar,
                         on_toggle_customize,
                         on_open_settings,
                         on_open_about,
+                        on_exit,
                         win,
                         cx,
                     )
@@ -8589,9 +8632,15 @@ impl VetraWindow {
             .shortcuts
             .primary_display(ShortcutAction::OpenSettings)
             .map(SharedString::from);
+        let exit_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::ExitApp)
+            .map(SharedString::from);
         if let Some(menu) = self.menu_window {
             let _ = menu.update(cx, |view, _win, cx| {
-                view.set_settings_hint(settings_hint, cx)
+                view.set_settings_hint(settings_hint, cx);
+                view.set_exit_hint(exit_hint, cx);
             });
         }
         let tab_hints = resolve_tab_context_menu_hints(&self.settings.shortcuts);
@@ -8984,6 +9033,9 @@ impl VetraWindow {
             }
             ShortcutAction::OpenSettings => {
                 self.open_internal_tab(InternalPage::Settings, cx);
+            }
+            ShortcutAction::ExitApp => {
+                self.exit_app(window, cx);
             }
             ShortcutAction::DuplicateTab => {
                 if let Some(active) = self.state.active_tab {

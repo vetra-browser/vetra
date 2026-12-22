@@ -152,6 +152,7 @@ pub enum ShortcutAction {
     FocusAddressBar,
     ToggleFullscreen,
     OpenSettings,
+    ExitApp,
     DuplicateTab,
     UnloadTab,
     UnloadOtherTabs,
@@ -194,6 +195,7 @@ impl ShortcutAction {
         Self::FocusAddressBar,
         Self::ToggleFullscreen,
         Self::OpenSettings,
+        Self::ExitApp,
     ];
 
     pub const fn group(self) -> ShortcutGroup {
@@ -212,7 +214,8 @@ impl ShortcutAction {
             | Self::ReloadTab
             | Self::FocusAddressBar
             | Self::ToggleFullscreen
-            | Self::OpenSettings => ShortcutGroup::NavigationAndWindow,
+            | Self::OpenSettings
+            | Self::ExitApp => ShortcutGroup::NavigationAndWindow,
             Self::SelectTab1
             | Self::SelectTab2
             | Self::SelectTab3
@@ -237,6 +240,7 @@ impl ShortcutAction {
             Self::FocusAddressBar => "focus_address_bar",
             Self::ToggleFullscreen => "toggle_fullscreen",
             Self::OpenSettings => "open_settings",
+            Self::ExitApp => "exit_app",
             Self::DuplicateTab => "duplicate_tab",
             Self::UnloadTab => "unload_tab",
             Self::UnloadOtherTabs => "unload_other_tabs",
@@ -274,6 +278,7 @@ impl ShortcutAction {
             Self::FocusAddressBar => &["ctrl+l", "alt+d", "f6"],
             Self::ToggleFullscreen => &["f11"],
             Self::OpenSettings => &["ctrl+,"],
+            Self::ExitApp => &["ctrl+shift+q"],
             Self::DuplicateTab
             | Self::UnloadTab
             | Self::UnloadOtherTabs
@@ -304,6 +309,7 @@ impl ShortcutAction {
             Self::FocusAddressBar => s.shortcut_focus_address_bar,
             Self::ToggleFullscreen => s.shortcut_toggle_fullscreen,
             Self::OpenSettings => s.shortcut_open_settings,
+            Self::ExitApp => s.shortcut_exit_app,
             Self::DuplicateTab => s.shortcut_duplicate_tab,
             Self::UnloadTab => s.shortcut_unload_tab,
             Self::UnloadOtherTabs => s.shortcut_unload_other_tabs,
@@ -1305,6 +1311,16 @@ mod tests {
             &["ctrl+,".to_string()]
         );
         assert_eq!(
+            bindings.shortcuts_for(ShortcutAction::ExitApp),
+            &["ctrl+shift+q".to_string()]
+        );
+        assert_eq!(
+            bindings
+                .primary_display(ShortcutAction::ExitApp)
+                .as_deref(),
+            Some("Ctrl+Shift+Q")
+        );
+        assert_eq!(
             bindings.action_for_shortcut("Ctrl+Ц"),
             Some(ShortcutAction::CloseTab)
         );
@@ -1463,6 +1479,7 @@ mod tests {
                 ShortcutAction::FocusAddressBar,
                 ShortcutAction::ToggleFullscreen,
                 ShortcutAction::OpenSettings,
+                ShortcutAction::ExitApp,
             ]
         );
 

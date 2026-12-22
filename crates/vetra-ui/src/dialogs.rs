@@ -22,7 +22,7 @@ use crate::widgets::{
 use crate::{raw_window_hwnd_usize, sync_fullscreen_toast_hwnd};
 
 pub const MENU_POPUP_WIDTH: f32 = MENU_POPUP_DEFAULT_WIDTH;
-pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(3, 1);
+pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(4, 2);
 
 pub const TOOLBAR_CONTEXT_MENU_WIDTH: f32 = 220.0;
 
@@ -153,10 +153,12 @@ pub struct MenuPopupView {
     palette: UiPalette,
     language: Language,
     settings_hint: Option<SharedString>,
+    exit_hint: Option<SharedString>,
     customizing_toolbar: bool,
     on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
     on_open_settings: Rc<dyn Fn(&mut App)>,
     on_open_about: Rc<dyn Fn(&mut App)>,
+    on_exit: Rc<dyn Fn(&mut App)>,
 }
 
 impl MenuPopupView {
@@ -165,10 +167,12 @@ impl MenuPopupView {
         palette: UiPalette,
         language: Language,
         settings_hint: Option<SharedString>,
+        exit_hint: Option<SharedString>,
         customizing_toolbar: bool,
         on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
         on_open_settings: Rc<dyn Fn(&mut App)>,
         on_open_about: Rc<dyn Fn(&mut App)>,
+        on_exit: Rc<dyn Fn(&mut App)>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -179,10 +183,12 @@ impl MenuPopupView {
             palette,
             language,
             settings_hint,
+            exit_hint,
             customizing_toolbar,
             on_toggle_customize_toolbar,
             on_open_settings,
             on_open_about,
+            on_exit,
         }
     }
 
@@ -201,6 +207,11 @@ impl MenuPopupView {
         cx.notify();
     }
 
+    pub fn set_exit_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
+        self.exit_hint = hint;
+        cx.notify();
+    }
+
     pub fn set_customizing_toolbar(&mut self, active: bool, cx: &mut Context<Self>) {
         self.customizing_toolbar = active;
         cx.notify();
@@ -208,12 +219,14 @@ impl MenuPopupView {
 }
 
 impl Render for MenuPopupView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
         let p = self.palette;
         let strings = self.language.strings();
         let on_customize = self.on_toggle_customize_toolbar.clone();
         let on_settings = self.on_open_settings.clone();
         let on_about = self.on_open_about.clone();
+        let on_exit = self.on_exit.clone();
         let customize_label = if self.customizing_toolbar {
             strings.menu_done_customizing
         } else {
@@ -227,6 +240,16 @@ impl Render for MenuPopupView {
             }));
         if let Some(ref hint) = self.settings_hint {
             settings_item = settings_item.hint(hint.clone());
+        }
+
+        let mut exit_item = MenuItem::new("menu-exit", strings.menu_exit)
+            .palette(p)
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                window.remove_window();
+                on_exit(cx);
+            }));
+        if let Some(ref hint) = self.exit_hint {
+            exit_item = exit_item.hint(hint.clone());
         }
 
         PopupShell::new(self.focus_handle.clone())
@@ -249,6 +272,8 @@ impl Render for MenuPopupView {
                         on_about(cx);
                     })),
             )
+            .child(Divider::menu().palette(p))
+            .child(exit_item)
     }
 }
 
@@ -1561,5 +1586,17 @@ impl Render for FullscreenToastView {
                         this.dismiss(cx);
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MENU_POPUP_HEIGHT;
+    use crate::widgets::menu_popup_height;
+
+    #[test]
+    fn main_menu_popup_height_accounts_for_four_items_and_two_dividers() {
+        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(4, 2));
+        assert_eq!(MENU_POPUP_HEIGHT, 152.0);
     }
 }
