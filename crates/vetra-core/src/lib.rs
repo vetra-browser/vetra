@@ -1,4 +1,5 @@
 pub mod favicons;
+pub mod history;
 pub mod i18n;
 pub mod model;
 pub mod script;
@@ -8,12 +9,19 @@ pub mod style;
 pub mod text_input;
 
 pub use favicons::FaviconCache;
+pub use history::{
+    BrowsingHistory, CivilDate, CivilDateTime, DAY_MS, HOUR_MS, HistoryClearRange, HistoryDayGroup,
+    HistoryEntry, HistoryEntryId, HistoryRetention, civil_datetime_from_unix_ms, civil_from_days,
+    days_from_civil, format_history_day_heading, format_wall_time, is_recordable_history_url,
+    local_day_start_unix_ms,
+};
 
 pub use i18n::{Language, UiStrings};
 
 pub use model::{
-    BrowserState, InternalPage, PanelId, SplitDirection, Tab, TabGroup, TabId, TabLifecycle,
-    UnloadPolicy,
+    BrowserState, InternalPage, MAX_TAB_HISTORY_ENTRIES, PanelId, SplitDirection, Tab,
+    TabEngineNavBridge, TabGroup, TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle,
+    TabUrlNavPlan, UnloadPolicy,
 };
 pub use script::{
     BrowserCommand, BrowserEvent, DEFAULT_INIT_JS, DEFAULT_LOG_FILTER, ResolvedLogFilter,

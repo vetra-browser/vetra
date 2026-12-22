@@ -1,3 +1,4 @@
+use crate::history::HistoryRetention;
 use crate::i18n::Language;
 use crate::script::{format_shortcut_display, parse_browser_shortcut};
 use serde::{Deserialize, Serialize};
@@ -151,6 +152,7 @@ pub enum ShortcutAction {
     GoForward,
     FocusAddressBar,
     ToggleFullscreen,
+    OpenHistory,
     OpenSettings,
     NewWindow,
     ExitApp,
@@ -195,6 +197,7 @@ impl ShortcutAction {
         Self::ReloadTab,
         Self::FocusAddressBar,
         Self::ToggleFullscreen,
+        Self::OpenHistory,
         Self::OpenSettings,
         Self::NewWindow,
         Self::ExitApp,
@@ -216,6 +219,7 @@ impl ShortcutAction {
             | Self::ReloadTab
             | Self::FocusAddressBar
             | Self::ToggleFullscreen
+            | Self::OpenHistory
             | Self::OpenSettings
             | Self::NewWindow
             | Self::ExitApp => ShortcutGroup::NavigationAndWindow,
@@ -242,6 +246,7 @@ impl ShortcutAction {
             Self::GoForward => "go_forward",
             Self::FocusAddressBar => "focus_address_bar",
             Self::ToggleFullscreen => "toggle_fullscreen",
+            Self::OpenHistory => "open_history",
             Self::OpenSettings => "open_settings",
             Self::NewWindow => "new_window",
             Self::ExitApp => "exit_app",
@@ -281,6 +286,7 @@ impl ShortcutAction {
             Self::GoForward => &["alt+right"],
             Self::FocusAddressBar => &["ctrl+l", "alt+d", "f6"],
             Self::ToggleFullscreen => &["f11"],
+            Self::OpenHistory => &["ctrl+h"],
             Self::OpenSettings => &["ctrl+,"],
             Self::NewWindow => &["ctrl+n"],
             Self::ExitApp => &["ctrl+shift+q"],
@@ -313,6 +319,7 @@ impl ShortcutAction {
             Self::GoForward => s.shortcut_go_forward,
             Self::FocusAddressBar => s.shortcut_focus_address_bar,
             Self::ToggleFullscreen => s.shortcut_toggle_fullscreen,
+            Self::OpenHistory => s.shortcut_open_history,
             Self::OpenSettings => s.shortcut_open_settings,
             Self::NewWindow => s.shortcut_new_window,
             Self::ExitApp => s.shortcut_exit_app,
@@ -577,17 +584,19 @@ pub enum ToolbarItem {
     Forward,
     Reload,
     AddressBar,
+    History,
     Menu,
     Spacer,
 }
 
 impl ToolbarItem {
-    pub const ALL_ITEMS: [Self; 7] = [
+    pub const ALL_ITEMS: [Self; 8] = [
         Self::TabStrip,
         Self::Back,
         Self::Forward,
         Self::Reload,
         Self::AddressBar,
+        Self::History,
         Self::Menu,
         Self::Spacer,
     ];
@@ -614,6 +623,7 @@ impl ToolbarItem {
             Self::Forward => "forward",
             Self::Reload => "reload",
             Self::AddressBar => "address_bar",
+            Self::History => "history",
             Self::Menu => "menu",
             Self::Spacer => "spacer",
         }
@@ -626,6 +636,7 @@ impl ToolbarItem {
             "forward" => Some(Self::Forward),
             "reload" => Some(Self::Reload),
             "address_bar" | "address-bar" | "address" => Some(Self::AddressBar),
+            "history" => Some(Self::History),
             "menu" => Some(Self::Menu),
             "spacer" | "space" => Some(Self::Spacer),
             _ => None,
@@ -641,9 +652,7 @@ impl ToolbarItem {
     }
 
     pub fn parse_raw_list(raw: &str) -> Vec<Self> {
-        raw.split(',')
-            .filter_map(Self::from_config_key)
-            .collect()
+        raw.split(',').filter_map(Self::from_config_key).collect()
     }
 
     /// Parses a comma-separated order list, deduplicating entries and appending
@@ -732,6 +741,7 @@ pub struct AppSettings {
     pub system_window_frame: bool,
     pub auto_hide_tabs: bool,
     pub restore_previous_tabs: bool,
+    pub history_retention: HistoryRetention,
     pub auto_load_unloaded_tabs: bool,
     pub hide_back_when_empty: bool,
     pub hide_forward_when_empty: bool,
@@ -752,6 +762,7 @@ impl Default for AppSettings {
             system_window_frame: false,
             auto_hide_tabs: false,
             restore_previous_tabs: true,
+            history_retention: HistoryRetention::default(),
             auto_load_unloaded_tabs: true,
             hide_back_when_empty: false,
             hide_forward_when_empty: false,
@@ -819,6 +830,10 @@ impl AppSettings {
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.restore_previous_tabs = parsed;
+                } else if key == "history_retention"
+                    && let Some(parsed) = HistoryRetention::parse_config_key(value)
+                {
+                    settings.history_retention = parsed;
                 } else if key == "auto_load_unloaded_tabs"
                     && let Ok(parsed) = parse_bool(value)
                 {
@@ -906,12 +921,13 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
-            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nauto_load_unloaded_tabs = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\n",
+            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\n",
             self.language.code(),
             self.animations,
             self.system_window_frame,
             self.auto_hide_tabs,
             self.restore_previous_tabs,
+            self.history_retention.config_key(),
             self.auto_load_unloaded_tabs,
             self.hide_back_when_empty,
             self.hide_forward_when_empty,
@@ -1009,8 +1025,8 @@ fn parse_bool(value: &str) -> Result<bool, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppSettings, ProfileHostOs, TabMinWidth, ToolbarItem, WindowControlsSide,
-        resolve_profile_dir_from_env,
+        AppSettings, HistoryRetention, ProfileHostOs, ShortcutAction, TabMinWidth, ToolbarItem,
+        WindowControlsSide, resolve_profile_dir_from_env,
     };
     use crate::i18n::Language;
     use std::ffi::OsStr;
@@ -1070,6 +1086,7 @@ mod tests {
             system_window_frame: true,
             auto_hide_tabs: true,
             restore_previous_tabs: true,
+            history_retention: HistoryRetention::Month1,
             auto_load_unloaded_tabs: true,
             hide_back_when_empty: true,
             hide_forward_when_empty: false,
@@ -1093,6 +1110,7 @@ mod tests {
             system_window_frame: false,
             auto_hide_tabs: false,
             restore_previous_tabs: false,
+            history_retention: HistoryRetention::Never,
             auto_load_unloaded_tabs: false,
             hide_back_when_empty: false,
             hide_forward_when_empty: true,
@@ -1331,9 +1349,7 @@ mod tests {
             &["ctrl+shift+q".to_string()]
         );
         assert_eq!(
-            bindings
-                .primary_display(ShortcutAction::ExitApp)
-                .as_deref(),
+            bindings.primary_display(ShortcutAction::ExitApp).as_deref(),
             Some("Ctrl+Shift+Q")
         );
         assert_eq!(
@@ -1494,6 +1510,7 @@ mod tests {
                 ShortcutAction::ReloadTab,
                 ShortcutAction::FocusAddressBar,
                 ShortcutAction::ToggleFullscreen,
+                ShortcutAction::OpenHistory,
                 ShortcutAction::OpenSettings,
                 ShortcutAction::NewWindow,
                 ShortcutAction::ExitApp,
@@ -1617,5 +1634,26 @@ mod tests {
         let fallback = AppSettings::parse("window_controls_side = center\n");
         assert!(fallback.tab_bar_above_url_bar);
         assert_eq!(fallback.window_controls_side, WindowControlsSide::Right);
+    }
+
+    #[test]
+    fn round_trips_history_retention_open_history_shortcut_and_optional_toolbar_button() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.history_retention, HistoryRetention::Forever);
+        assert_eq!(
+            defaults
+                .shortcuts
+                .shortcuts_for(ShortcutAction::OpenHistory),
+            &["ctrl+h".to_string()]
+        );
+        assert!(ToolbarItem::ALL_ITEMS.contains(&ToolbarItem::History));
+        assert!(!ToolbarItem::DEFAULT_ORDER.contains(&ToolbarItem::History));
+
+        let mut custom = defaults;
+        custom.history_retention = HistoryRetention::Weeks2;
+        custom.url_bar_items.push(ToolbarItem::History);
+        let parsed = AppSettings::parse(&custom.serialize());
+        assert_eq!(parsed.history_retention, HistoryRetention::Weeks2);
+        assert!(parsed.url_bar_items.contains(&ToolbarItem::History));
     }
 }

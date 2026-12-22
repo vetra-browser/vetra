@@ -1,12 +1,42 @@
-use crate::model::BrowserState;
+use crate::model::{BrowserState, TabHistoryItem};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedTab {
     pub url: String,
     pub title: String,
     pub pinned: bool,
+    #[serde(default)]
+    pub history: Vec<TabHistoryItem>,
+    #[serde(default)]
+    pub history_index: usize,
+}
+
+impl SavedTab {
+    pub fn new(url: impl Into<String>, title: impl Into<String>, pinned: bool) -> Self {
+        Self {
+            url: url.into(),
+            title: title.into(),
+            pinned,
+            history: Vec::new(),
+            history_index: 0,
+        }
+    }
+
+    pub fn has_history(&self) -> bool {
+        !self.history.is_empty() || self.history_index != 0
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.history_index = 0;
+    }
+
+    pub fn without_history(mut self) -> Self {
+        self.clear_history();
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,10 +99,20 @@ impl SavedWindowSession {
         let tabs: Vec<SavedTab> = state
             .tabs
             .iter()
-            .map(|tab| SavedTab {
-                url: tab.url.clone(),
-                title: tab.title.clone(),
-                pinned: tab.pinned,
+            .map(|tab| {
+                let (history, history_index) = if tab.nav_entries.len() > 1 {
+                    let idx = tab.nav_index.min(tab.nav_entries.len() - 1);
+                    (tab.nav_entries.clone(), idx)
+                } else {
+                    (Vec::new(), 0)
+                };
+                SavedTab {
+                    url: tab.url.clone(),
+                    title: tab.title.clone(),
+                    pinned: tab.pinned,
+                    history,
+                    history_index,
+                }
             })
             .collect();
         let active_index = state
@@ -89,6 +129,21 @@ impl SavedWindowSession {
 
     pub fn is_empty(&self) -> bool {
         self.tabs.is_empty() && self.window.is_none()
+    }
+
+    pub fn has_tab_history(&self) -> bool {
+        self.tabs.iter().any(SavedTab::has_history)
+    }
+
+    pub fn clear_tab_history(&mut self) {
+        for tab in &mut self.tabs {
+            tab.clear_history();
+        }
+    }
+
+    pub fn without_tab_history(mut self) -> Self {
+        self.clear_tab_history();
+        self
     }
 
     fn parse_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Self {
@@ -148,7 +203,38 @@ impl SavedWindowSession {
                     url: unescape_field(url_raw),
                     title: unescape_field(title_raw),
                     pinned,
+                    history: Vec::new(),
+                    history_index: 0,
                 });
+            } else if key == "tab_nav_index" {
+                if let Some(last_tab) = tabs.last_mut()
+                    && let Ok(parsed_idx) = raw_val.trim().parse::<usize>()
+                {
+                    last_tab.history_index = parsed_idx;
+                }
+            } else if key == "tab_nav" {
+                if let Some(last_tab) = tabs.last_mut() {
+                    let rest = raw_val.strip_prefix(' ').unwrap_or(raw_val);
+                    let mut parts = rest.splitn(2, '\t');
+                    if let (Some(url_raw), Some(title_raw)) = (parts.next(), parts.next()) {
+                        let nav_url = unescape_field(url_raw);
+                        if !nav_url.trim().is_empty() {
+                            last_tab.history.push(TabHistoryItem {
+                                url: nav_url,
+                                title: unescape_field(title_raw),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        for tab in &mut tabs {
+            if tab.history.len() <= 1 {
+                tab.history.clear();
+                tab.history_index = 0;
+            } else {
+                tab.history_index = tab.history_index.min(tab.history.len() - 1);
             }
         }
 
@@ -189,6 +275,15 @@ impl SavedWindowSession {
             let url = escape_field(&tab.url);
             let title = escape_field(&tab.title);
             out.push_str(&format!("tab = {pinned}\t{url}\t{title}\n"));
+            if tab.history.len() > 1 {
+                let clamped_idx = tab.history_index.min(tab.history.len() - 1);
+                out.push_str(&format!("tab_nav_index = {clamped_idx}\n"));
+                for nav in &tab.history {
+                    let nav_url = escape_field(&nav.url);
+                    let nav_title = escape_field(&nav.title);
+                    out.push_str(&format!("tab_nav = {nav_url}\t{nav_title}\n"));
+                }
+            }
         }
     }
 }
@@ -249,6 +344,28 @@ impl SavedSession {
             }
         }
         windows
+    }
+
+    pub fn has_tab_history(&self) -> bool {
+        self.tabs.iter().any(SavedTab::has_history)
+            || self
+                .additional_windows
+                .iter()
+                .any(SavedWindowSession::has_tab_history)
+    }
+
+    pub fn clear_tab_history(&mut self) {
+        for tab in &mut self.tabs {
+            tab.clear_history();
+        }
+        for win in &mut self.additional_windows {
+            win.clear_tab_history();
+        }
+    }
+
+    pub fn without_tab_history(mut self) -> Self {
+        self.clear_tab_history();
+        self
     }
 
     pub fn load_from_file(path: &Path) -> Option<Self> {
@@ -386,21 +503,13 @@ mod tests {
         assert_eq!(
             snapshot.tabs,
             vec![
-                SavedTab {
-                    url: "https://example.com/a?x=1&y=2".to_string(),
-                    title: "Title\twith\ttabs\nand\\slashes = #1".to_string(),
-                    pinned: true,
-                },
-                SavedTab {
-                    url: "vetra://settings".to_string(),
-                    title: "Settings".to_string(),
-                    pinned: false,
-                },
-                SavedTab {
-                    url: String::new(),
-                    title: "New Tab".to_string(),
-                    pinned: false,
-                },
+                SavedTab::new(
+                    "https://example.com/a?x=1&y=2",
+                    "Title\twith\ttabs\nand\\slashes = #1",
+                    true,
+                ),
+                SavedTab::new("vetra://settings", "Settings", false),
+                SavedTab::new("", "New Tab", false),
             ]
         );
 
@@ -532,5 +641,57 @@ mod tests {
         let parsed = SavedSession::parse(&serialized);
         assert_eq!(parsed, multi);
         assert_eq!(parsed.all_windows(), vec![w1, w2, w3]);
+    }
+
+    #[test]
+    fn clearing_tab_history_strips_nav_chains_across_all_windows_without_losing_tabs() {
+        use super::{SavedWindowPlacement, SavedWindowSession};
+        use crate::i18n::Language;
+
+        let mut s1 = BrowserState::default();
+        let t1 = s1.open_tab("https://one-a.test", true);
+        s1.tab_mut(t1).unwrap().pinned = true;
+        let _ = s1
+            .tab_mut(t1)
+            .unwrap()
+            .plan_user_url_navigation("https://one-b.test".to_string(), Language::English);
+        let w1 = SavedWindowSession::from_browser_state_and_window(
+            &s1,
+            SavedWindowPlacement::new(10.0, 20.0, 1000.0, 700.0, false, None),
+        );
+
+        let mut s2 = BrowserState::default();
+        let t2 = s2.open_tab("https://two-a.test", true);
+        let _ = s2
+            .tab_mut(t2)
+            .unwrap()
+            .plan_user_url_navigation("https://two-b.test".to_string(), Language::English);
+        let _ = s2
+            .tab_mut(t2)
+            .unwrap()
+            .plan_user_url_navigation("https://two-c.test".to_string(), Language::English);
+        let _ = s2.tab_mut(t2).unwrap().plan_history_delta_navigation(-1);
+        let w2 = SavedWindowSession::from_browser_state_and_window(
+            &s2,
+            SavedWindowPlacement::new(40.0, 50.0, 1100.0, 750.0, false, None),
+        );
+
+        let multi = SavedSession::from_windows(vec![w1, w2]);
+        assert!(multi.has_tab_history());
+        assert!(multi.serialize().contains("tab_nav = "));
+
+        let stripped = multi.without_tab_history();
+        assert!(!stripped.has_tab_history());
+        let raw = stripped.serialize();
+        assert!(!raw.contains("tab_nav"));
+
+        let reparsed = SavedSession::parse(&raw);
+        let wins = reparsed.all_windows();
+        assert_eq!(wins.len(), 2);
+        assert_eq!(wins[0].tabs[0].url, "https://one-b.test");
+        assert!(wins[0].tabs[0].pinned);
+        assert!(wins[0].tabs[0].history.is_empty());
+        assert_eq!(wins[1].tabs[0].url, "https://two-b.test");
+        assert!(wins[1].tabs[0].history.is_empty());
     }
 }
