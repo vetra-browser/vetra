@@ -1646,7 +1646,7 @@ impl Render for CloseConfirmDialogView {
         let cancel_btn = Button::new("close-confirm-cancel", strings.close_confirm_cancel)
             .palette(p)
             .variant(ButtonVariant::Ghost)
-            .size(ButtonSize::Sm)
+            .size(ButtonSize::Md)
             .focused(focused_btn == CloseConfirmFocus::Cancel)
             .on_click(cx.listener(move |_this, _, _window, cx| {
                 on_cancel(cx);
@@ -1656,7 +1656,7 @@ impl Render for CloseConfirmDialogView {
             Button::new("close-confirm-window", strings.close_confirm_close_window)
                 .palette(p)
                 .variant(ButtonVariant::Secondary)
-                .size(ButtonSize::Sm)
+                .size(ButtonSize::Md)
                 .focused(focused_btn == CloseConfirmFocus::CloseWindow)
                 .on_click(cx.listener(move |_this, _, _window, cx| {
                     on_close_window(cx);
@@ -1666,7 +1666,7 @@ impl Render for CloseConfirmDialogView {
             Button::new("close-confirm-exit", strings.close_confirm_exit_browser)
                 .palette(p)
                 .variant(ButtonVariant::Danger)
-                .size(ButtonSize::Sm)
+                .size(ButtonSize::Md)
                 .focused(focused_btn == CloseConfirmFocus::ExitBrowser)
                 .on_click(cx.listener(move |_this, _, _window, cx| {
                     on_exit_browser(cx);
