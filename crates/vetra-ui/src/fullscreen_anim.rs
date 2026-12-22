@@ -2821,6 +2821,7 @@ mod tests {
             if !nudge_hwnd.is_null() {
                 unsafe {
                     let _ = DestroyWindow(nudge_hwnd);
+                    let _ = DwmFlush();
                 }
             }
             assert!(
@@ -2835,9 +2836,22 @@ mod tests {
             width: mon_rect.width,
             height: mon_rect.height,
         };
-        let t0 = std::time::Instant::now();
-        let res = dupl.capture_downsampled_bgra(&mut buf, w, h, full, 0);
-        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn GetThreadPriority(hthread: isize) -> i32;
+            fn SetThreadPriority(hthread: isize, npriority: i32) -> i32;
+        }
+        let (res, elapsed_ms) = unsafe {
+            let _ = DwmFlush();
+            let cur_thread = GetCurrentThread();
+            let prev_prio = GetThreadPriority(cur_thread);
+            let _ = SetThreadPriority(cur_thread, 2); // THREAD_PRIORITY_HIGHEST
+            let t0 = std::time::Instant::now();
+            let res = dupl.capture_downsampled_bgra(&mut buf, w, h, full, 0);
+            let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            let _ = SetThreadPriority(cur_thread, prev_prio);
+            (res, elapsed_ms)
+        };
         assert!(
             res.is_ok(),
             "DXGI capture_downsampled_bgra should succeed after prime (elapsed={elapsed_ms:.2}ms)"
