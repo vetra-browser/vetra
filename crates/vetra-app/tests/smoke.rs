@@ -4406,17 +4406,24 @@ fn custom_shortcut_settings_intercept_in_cef_and_hot_reload_live() {
     let mut tab0_visible_again = false;
     while Instant::now() < reactivate_deadline {
         let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
-        if log.contains("smoke-reactivated-tab0")
-            && !find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid)).is_null()
-        {
-            tab0_visible_again = true;
-            break;
+        if log.contains("smoke-reactivated-tab0") {
+            let candidate = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
+            if !candidate.is_null() {
+                let mut cls = [0u16; 64];
+                let len =
+                    unsafe { GetClassNameW(candidate, cls.as_mut_ptr(), cls.len() as i32) };
+                let class_name = String::from_utf16_lossy(&cls[..len.max(0) as usize]);
+                if class_name == "Chrome_RenderWidgetHostHWND" {
+                    tab0_visible_again = true;
+                    break;
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(60));
     }
     assert!(
         tab0_visible_again,
-        "expected TabId(1) CEF child HWND to reappear after reactivating tab 0"
+        "expected TabId(1) Chrome_RenderWidgetHostHWND to reappear after reactivating tab 0"
     );
 
     std::thread::sleep(Duration::from_millis(200));
