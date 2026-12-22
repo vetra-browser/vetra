@@ -67,7 +67,7 @@ fn toolbar_item_label(item: ToolbarItem, language: Language) -> &'static str {
     }
 }
 
-fn toolbar_item_icon(item: ToolbarItem) -> IconGlyph {
+pub(crate) fn toolbar_item_icon(item: ToolbarItem) -> IconGlyph {
     match item {
         ToolbarItem::TabStrip => IconGlyph::PanelTop,
         ToolbarItem::Back => IconGlyph::ArrowLeft,

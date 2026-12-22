@@ -48,7 +48,7 @@ use crate::dialogs::{
     ToolbarDragGhostView, clamp_context_menu_origin, compute_customize_palette_height,
     compute_nav_history_menu_height, fullscreen_toast_copy, measure_fullscreen_toast_width,
     resolve_tab_context_menu_flags, resolve_tab_context_menu_hints, toolbar_context_menu_height,
-    toolbar_drag_ghost_size,
+    toolbar_drag_ghost_size, toolbar_item_icon,
 };
 use crate::fullscreen_anim::{
     DwmFullscreenAnimator, DwmTransitionRequest, DwmTransitionStyle, PhysicalRect,
@@ -261,45 +261,98 @@ fn is_toolbar_layout_default(settings: &AppSettings) -> bool {
         && settings.window_controls_side == WindowControlsSide::Right
 }
 
+const TOOLBAR_CROSSFADE_DURATION: Duration = Duration::from_millis(180);
+
+#[derive(Debug, Clone, Copy)]
+struct ToolbarFadeGhost {
+    item: ToolbarItem,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    started_at: Instant,
+}
+
+fn toolbar_crossfade_progress(started_at: Instant, now: Instant, reduce_motion: bool) -> f32 {
+    if reduce_motion {
+        return 1.0;
+    }
+    let t = (now.saturating_duration_since(started_at).as_secs_f32()
+        / TOOLBAR_CROSSFADE_DURATION.as_secs_f32())
+    .clamp(0.0, 1.0);
+    // Smooth ease-out curve shared by outgoing ghost (1 - p) and incoming item (p).
+    1.0 - (1.0 - t) * (1.0 - t)
+}
+
+impl ToolbarFadeGhost {
+    fn opacity(&self, now: Instant, reduce_motion: bool) -> f32 {
+        (1.0 - toolbar_crossfade_progress(self.started_at, now, reduce_motion)).clamp(0.0, 1.0)
+    }
+
+    fn is_finished(&self, now: Instant, reduce_motion: bool) -> bool {
+        reduce_motion
+            || now.saturating_duration_since(self.started_at) >= TOOLBAR_CROSSFADE_DURATION
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct ToolbarSlideOffset {
     x: f32,
     vx: f32,
+    sync_fast: bool,
 }
 
 impl ToolbarSlideOffset {
+    const DRAG_OMEGA: f32 = 26.0;
+    const SYNC_OMEGA: f32 = 44.0;
+
     fn add_delta(&mut self, delta_x: f32) {
         self.x += delta_x;
+        self.sync_fast = false;
+    }
+
+    fn add_sync_delta(&mut self, delta_x: f32) {
+        self.x += delta_x;
+        self.sync_fast = true;
     }
 
     fn set_exact(&mut self, x: f32) {
         self.x = x;
         self.vx = 0.0;
+        self.sync_fast = false;
     }
 
-    /// Steps a critically damped spatial spring (~140ms settle, zero overshoot) back toward `0.0`.
+    /// Steps a critically damped horizontal spring back toward `0.0` with zero overshoot.
+    /// Background sync moves use a faster spring (`SYNC_OMEGA`, ~170ms visual settle) than local drags.
     fn step(&mut self, dt_secs: f32, reduce_motion: bool) -> bool {
         if reduce_motion {
             self.x = 0.0;
             self.vx = 0.0;
+            self.sync_fast = false;
             return true;
         }
         if self.x.abs() < 0.08 && self.vx.abs() < 0.5 {
             self.x = 0.0;
             self.vx = 0.0;
+            self.sync_fast = false;
             return true;
         }
-        const OMEGA: f32 = 26.0;
-        let dt = dt_secs.clamp(0.0, 1.0 / 60.0);
+        let omega = if self.sync_fast {
+            Self::SYNC_OMEGA
+        } else {
+            Self::DRAG_OMEGA
+        };
+        let dt = dt_secs.clamp(0.0, 1.0 / 20.0);
+        let exp = (-omega * dt).exp();
         // Exact analytical critically-damped solution toward target 0.
-        let exp = (-OMEGA * dt).exp();
         let c1 = self.x;
-        let c2 = self.vx + OMEGA * self.x;
+        let c2 = self.vx + omega * self.x;
         self.x = (c1 + c2 * dt) * exp;
-        self.vx = (self.vx - OMEGA * c2 * dt) * exp;
+        self.vx = (self.vx - omega * c2 * dt) * exp;
         if self.x.abs() < 0.08 && self.vx.abs() < 0.5 {
             self.x = 0.0;
             self.vx = 0.0;
+            self.sync_fast = false;
             true
         } else {
             false
@@ -313,6 +366,165 @@ fn compute_toolbar_drag_visual_dx(drag: ToolbarDragState, current_slot_left: f32
 
 fn resolve_toolbar_item_resting_x(bounds_origin_x: f32, applied_offset_x: f32) -> f32 {
     bounds_origin_x - applied_offset_x
+}
+
+fn global_panel_keys_for(settings: &AppSettings, panel: ChromePanel) -> Vec<ToolbarItemKey> {
+    let tab_keys = build_panel_item_keys(&settings.tab_bar_items);
+    if panel == ChromePanel::TabBar {
+        return tab_keys;
+    }
+    let tab_spacers = settings
+        .tab_bar_items
+        .iter()
+        .filter(|it| it.is_repeatable())
+        .count();
+    let mut url_keys = build_panel_item_keys(&settings.url_bar_items);
+    for k in &mut url_keys {
+        if k.item.is_repeatable() {
+            k.occurrence += tab_spacers;
+        }
+    }
+    url_keys
+}
+
+fn is_flex_toolbar_item(item: ToolbarItem) -> bool {
+    matches!(item, ToolbarItem::TabStrip | ToolbarItem::AddressBar)
+}
+
+/// Returns the uniquely moved non-flex item when a single item jumped across 2+ slots within a
+/// panel. Returns `None` for unchanged orders, adjacent 2-item swaps (ambiguous), flex containers,
+/// or multi-item resets.
+fn detect_single_moved_toolbar_item(
+    old_keys: &[ToolbarItemKey],
+    next_keys: &[ToolbarItemKey],
+) -> Option<ToolbarItemKey> {
+    if old_keys.len() != next_keys.len() || old_keys == next_keys {
+        return None;
+    }
+    let mut found: Option<ToolbarItemKey> = None;
+    for &candidate in old_keys {
+        let same_rest = old_keys
+            .iter()
+            .filter(|&&k| k != candidate)
+            .eq(next_keys.iter().filter(|&&k| k != candidate));
+        if same_rest {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(candidate);
+        }
+    }
+    found.filter(|k| !is_flex_toolbar_item(k.item))
+}
+
+fn predict_toolbar_panel_sync_lefts(
+    old_keys: &[ToolbarItemKey],
+    old_bounds: &[(ToolbarItemKey, f32, f32)],
+    next_keys: &[ToolbarItemKey],
+    extra_widths: &[(ToolbarItemKey, f32)],
+    gap_px: f32,
+) -> Vec<(ToolbarItemKey, f32)> {
+    if old_keys == next_keys || old_bounds.is_empty() {
+        return Vec::new();
+    }
+    let gap = gap_px.max(0.0);
+    let has_bounds = |key: &ToolbarItemKey| old_bounds.iter().any(|(b_key, _, _)| b_key == key);
+    let is_pure_reorder =
+        old_keys.len() == next_keys.len() && next_keys.iter().all(|k| old_keys.contains(k));
+    if is_pure_reorder {
+        let visible_old: Vec<ToolbarItemKey> =
+            old_keys.iter().copied().filter(has_bounds).collect();
+        let visible_next: Vec<ToolbarItemKey> =
+            next_keys.iter().copied().filter(has_bounds).collect();
+        if visible_old == visible_next || visible_next.is_empty() {
+            return Vec::new();
+        }
+        return predict_toolbar_slot_lefts_by_key(&visible_next, old_bounds, gap)
+            .into_iter()
+            .map(|(key, new_left, _)| (key, new_left))
+            .collect();
+    }
+
+    // Add/remove/cross-panel transfer: anchor items left of the first flex item (plus the flex
+    // item's own left edge) to the panel's left edge, and items right of the last flex item to
+    // the panel's right edge so flex resizing never causes false shifts across the bar.
+    let visible_next: Vec<ToolbarItemKey> = next_keys
+        .iter()
+        .copied()
+        .filter(|k| has_bounds(k) || !old_keys.contains(k))
+        .collect();
+    if visible_next.is_empty() {
+        return Vec::new();
+    }
+    let start_x = old_bounds
+        .iter()
+        .map(|(_, left, _)| *left)
+        .fold(f32::INFINITY, f32::min);
+    let right_edge = old_bounds
+        .iter()
+        .map(|(_, left, width)| *left + *width)
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !start_x.is_finite() || !right_edge.is_finite() {
+        return Vec::new();
+    }
+    let width_of = |key: ToolbarItemKey| -> f32 {
+        old_bounds
+            .iter()
+            .find(|(k, _, _)| *k == key)
+            .map(|(_, _, w)| *w)
+            .or_else(|| extra_widths.iter().find(|(k, _)| *k == key).map(|(_, w)| *w))
+            .unwrap_or_else(|| toolbar_drag_ghost_size(key.item).0)
+    };
+
+    let first_flex = visible_next
+        .iter()
+        .position(|k| is_flex_toolbar_item(k.item));
+    let last_flex = visible_next
+        .iter()
+        .rposition(|k| is_flex_toolbar_item(k.item));
+    let mut predicted = Vec::new();
+
+    let left_end = first_flex.map(|idx| idx + 1).unwrap_or(visible_next.len());
+    let mut cursor = start_x;
+    for (idx, &key) in visible_next[..left_end].iter().enumerate() {
+        if idx > 0 {
+            cursor += gap;
+        }
+        predicted.push((key, cursor));
+        cursor += width_of(key);
+    }
+
+    if let Some(flex_idx) = last_flex {
+        let mut r_cursor = right_edge;
+        for (offset, &key) in visible_next[flex_idx + 1..].iter().rev().enumerate() {
+            if offset > 0 {
+                r_cursor -= gap;
+            }
+            let w = width_of(key);
+            let new_left = r_cursor - w;
+            predicted.push((key, new_left));
+            r_cursor = new_left;
+        }
+    }
+
+    predicted
+}
+
+fn compute_toolbar_sync_slide_deltas(
+    old_keys: &[ToolbarItemKey],
+    old_bounds: &[(ToolbarItemKey, f32, f32)],
+    next_keys: &[ToolbarItemKey],
+    extra_widths: &[(ToolbarItemKey, f32)],
+    gap_px: f32,
+) -> Vec<(ToolbarItemKey, f32)> {
+    predict_toolbar_panel_sync_lefts(old_keys, old_bounds, next_keys, extra_widths, gap_px)
+        .into_iter()
+        .filter_map(|(key, new_left)| {
+            let &(_, old_left, _) = old_bounds.iter().find(|(b_key, _, _)| *b_key == key)?;
+            let delta = old_left - new_left;
+            (delta.abs() > 0.1).then_some((key, delta))
+        })
+        .collect()
 }
 
 fn predict_toolbar_slot_lefts_by_key(
@@ -4867,6 +5079,8 @@ struct VetraWindow {
     toolbar_item_bounds: HashMap<ToolbarItemKey, Rc<RefCell<Option<Bounds<Pixels>>>>>,
     toolbar_slide_offsets: HashMap<ToolbarItemKey, ToolbarSlideOffset>,
     toolbar_slide_last_step: Option<Instant>,
+    toolbar_fade_ghosts: Vec<ToolbarFadeGhost>,
+    toolbar_item_fade_in: HashMap<ToolbarItemKey, Instant>,
     toolbar_context_menu_opening: bool,
     toolbar_context_menu_window: Option<WindowHandle<ToolbarContextMenuView>>,
     customize_toolbar_bar_opening: bool,
@@ -5260,6 +5474,8 @@ impl VetraWindow {
             toolbar_item_bounds: HashMap::new(),
             toolbar_slide_offsets: HashMap::new(),
             toolbar_slide_last_step: None,
+            toolbar_fade_ghosts: Vec::new(),
+            toolbar_item_fade_in: HashMap::new(),
             toolbar_context_menu_opening: false,
             toolbar_context_menu_window: None,
             customize_toolbar_bar_opening: false,
@@ -6852,6 +7068,38 @@ impl VetraWindow {
         cx.notify();
     }
 
+    fn queue_toolbar_crossfade(
+        &mut self,
+        key: ToolbarItemKey,
+        dx: f32,
+        dest_y: Option<f32>,
+        fade_now: Instant,
+    ) {
+        let Some(slot) = self.toolbar_item_bounds.get(&key) else {
+            return;
+        };
+        let prev = *slot.borrow();
+        let Some(prev) = prev else {
+            return;
+        };
+        if key.item != ToolbarItem::Spacer {
+            self.toolbar_fade_ghosts.push(ToolbarFadeGhost {
+                item: key.item,
+                x: f32::from(prev.origin.x),
+                y: f32::from(prev.origin.y),
+                w: f32::from(prev.size.width),
+                h: f32::from(prev.size.height),
+                started_at: fade_now,
+            });
+            self.toolbar_item_fade_in.insert(key, fade_now);
+        }
+        let next_y = dest_y.map(px).unwrap_or(prev.origin.y);
+        *slot.borrow_mut() = Some(Bounds::new(
+            point(px(f32::from(prev.origin.x) - dx), next_y),
+            prev.size,
+        ));
+    }
+
     fn apply_loaded_settings(&mut self, loaded: AppSettings, cx: &mut Context<Self>) {
         let lang_changed = self.settings.language != loaded.language;
         let animations_changed = self.settings.animations != loaded.animations;
@@ -6859,6 +7107,167 @@ impl VetraWindow {
         let shortcuts_changed = self.settings.shortcuts != loaded.shortcuts;
         let restore_turned_on =
             !self.settings.restore_previous_tabs && loaded.restore_previous_tabs;
+        if !should_reduce_motion(&loaded)
+            && (self.settings.tab_bar_items != loaded.tab_bar_items
+                || self.settings.url_bar_items != loaded.url_bar_items)
+        {
+            let active_tab = self.state.active_tab();
+            let can_go_back = active_tab.is_some_and(|t| {
+                !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded && t.can_go_back
+            });
+            let can_go_forward = active_tab.is_some_and(|t| {
+                !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded && t.can_go_forward
+            });
+            let show_back = self.customize_toolbar_active
+                || should_show_nav_button(can_go_back, self.settings.hide_back_when_empty);
+            let show_forward = self.customize_toolbar_active
+                || should_show_nav_button(can_go_forward, self.settings.hide_forward_when_empty);
+            let is_item_visible = |key: &ToolbarItemKey| match key.item {
+                ToolbarItem::Back => show_back,
+                ToolbarItem::Forward => show_forward,
+                _ => true,
+            };
+            let panels = [
+                (ChromePanel::TabBar, "tab-bar"),
+                (ChromePanel::UrlBar, "url-bar"),
+            ];
+            let snapshots: Vec<(
+                ChromePanel,
+                f32,
+                Vec<ToolbarItemKey>,
+                Vec<ToolbarItemKey>,
+                Vec<(ToolbarItemKey, f32, f32)>,
+            )> = panels
+                .iter()
+                .map(|&(panel, selector)| {
+                    let gap_px = self
+                        .stylesheet
+                        .resolve(Some(selector), &[])
+                        .gap
+                        .unwrap_or(6.0)
+                        .max(0.0);
+                    let old_keys = self.global_panel_keys(panel);
+                    let next_keys: Vec<ToolbarItemKey> = global_panel_keys_for(&loaded, panel)
+                        .into_iter()
+                        .filter(is_item_visible)
+                        .collect();
+                    let old_bounds: Vec<(ToolbarItemKey, f32, f32)> = old_keys
+                        .iter()
+                        .copied()
+                        .filter(is_item_visible)
+                        .filter_map(|key| {
+                            self.toolbar_item_bounds
+                                .get(&key)
+                                .and_then(|slot| *slot.borrow())
+                                .map(|b| (key, f32::from(b.origin.x), f32::from(b.size.width)))
+                        })
+                        .collect();
+                    (panel, gap_px, old_keys, next_keys, old_bounds)
+                })
+                .collect();
+            let extra_origins: Vec<(ToolbarItemKey, f32, f32, f32)> = snapshots
+                .iter()
+                .flat_map(|(_, _, _, _, bounds)| {
+                    bounds.iter().filter_map(|&(k, x, w)| {
+                        let y = self
+                            .toolbar_item_bounds
+                            .get(&k)
+                            .and_then(|slot| *slot.borrow())
+                            .map(|b| f32::from(b.origin.y))?;
+                        Some((k, x, y, w))
+                    })
+                })
+                .collect();
+            let extra_widths: Vec<(ToolbarItemKey, f32)> = extra_origins
+                .iter()
+                .map(|&(k, _, _, w)| (k, w))
+                .collect();
+            let mut queued_any = false;
+            for (panel, gap_px, old_keys, next_keys, old_bounds) in snapshots {
+                let visible_old_keys: Vec<ToolbarItemKey> =
+                    old_keys.into_iter().filter(is_item_visible).collect();
+                let predicted_lefts = predict_toolbar_panel_sync_lefts(
+                    &visible_old_keys,
+                    &old_bounds,
+                    &next_keys,
+                    &extra_widths,
+                    gap_px,
+                );
+                let deltas = compute_toolbar_sync_slide_deltas(
+                    &visible_old_keys,
+                    &old_bounds,
+                    &next_keys,
+                    &extra_widths,
+                    gap_px,
+                );
+                let target_y = old_bounds.iter().find_map(|&(k, _, _)| {
+                    self.toolbar_item_bounds
+                        .get(&k)
+                        .and_then(|slot| *slot.borrow())
+                        .map(|b| f32::from(b.origin.y))
+                });
+                let mut flights: Vec<(ToolbarItemKey, f32, f32)> = Vec::new();
+                if let Some(dest_y) = target_y {
+                    for &(key, new_left) in &predicted_lefts {
+                        if key.item.is_repeatable() || visible_old_keys.contains(&key) {
+                            continue;
+                        }
+                        if let Some(&(_, old_x, old_y, _)) =
+                            extra_origins.iter().find(|&&(k, _, _, _)| k == key)
+                        {
+                            let dx = old_x - new_left;
+                            let dy = old_y - dest_y;
+                            if dx.abs() > 0.1 || dy.abs() > 0.1 {
+                                flights.push((key, dx, dy));
+                            }
+                        }
+                    }
+                }
+                let moved_in_panel =
+                    detect_single_moved_toolbar_item(&visible_old_keys, &next_keys);
+                tracing::debug!(
+                    ?panel,
+                    old_keys = ?visible_old_keys,
+                    ?next_keys,
+                    visible_bounds = old_bounds.len(),
+                    ?deltas,
+                    ?flights,
+                    ?moved_in_panel,
+                    "sync toolbar slide deltas"
+                );
+                if !deltas.is_empty() || !flights.is_empty() {
+                    let fade_now = Instant::now();
+                    for (key, delta) in deltas {
+                        if moved_in_panel == Some(key) {
+                            self.queue_toolbar_crossfade(key, delta, None, fade_now);
+                            continue;
+                        }
+                        self.toolbar_slide_offsets
+                            .entry(key)
+                            .or_default()
+                            .add_sync_delta(delta);
+                        if let Some(slot) = self.toolbar_item_bounds.get(&key) {
+                            let prev = *slot.borrow();
+                            if let Some(prev) = prev {
+                                *slot.borrow_mut() = Some(Bounds::new(
+                                    point(px(f32::from(prev.origin.x) - delta), prev.origin.y),
+                                    prev.size,
+                                ));
+                            }
+                        }
+                        queued_any = true;
+                    }
+                    for (key, dx, _dy) in flights {
+                        if target_y.is_some() {
+                            self.queue_toolbar_crossfade(key, dx, target_y, fade_now);
+                        }
+                    }
+                }
+            }
+            if queued_any {
+                self.toolbar_slide_last_step = None;
+            }
+        }
         self.settings = loaded;
 
         if shortcuts_changed {
@@ -6871,6 +7280,10 @@ impl VetraWindow {
             if !self.settings.animations {
                 self.opening_tabs.clear();
                 self.closing_tabs.clear();
+                self.toolbar_slide_offsets.clear();
+                self.toolbar_slide_last_step = None;
+                self.toolbar_fade_ghosts.clear();
+                self.toolbar_item_fade_in.clear();
                 self.chrome_reveal_started_at = None;
                 self.tab_scroll_buttons
                     .borrow_mut()
@@ -8270,23 +8683,7 @@ impl VetraWindow {
     }
 
     fn global_panel_keys(&self, panel: ChromePanel) -> Vec<ToolbarItemKey> {
-        let tab_keys = build_panel_item_keys(&self.settings.tab_bar_items);
-        if panel == ChromePanel::TabBar {
-            return tab_keys;
-        }
-        let tab_spacers = self
-            .settings
-            .tab_bar_items
-            .iter()
-            .filter(|it| it.is_repeatable())
-            .count();
-        let mut url_keys = build_panel_item_keys(&self.settings.url_bar_items);
-        for k in &mut url_keys {
-            if k.item.is_repeatable() {
-                k.occurrence += tab_spacers;
-            }
-        }
-        url_keys
+        global_panel_keys_for(&self.settings, panel)
     }
 
     fn key_for_panel_index(&self, panel: ChromePanel, index: usize) -> Option<ToolbarItemKey> {
@@ -11770,8 +12167,10 @@ impl VetraWindow {
                     // frame so `toolbar_item_bounds` always stores the element's true resting
                     // layout slot coordinate — even after transferring across panels or when
                     // flex siblings resize.
-                    let resting_x =
-                        px(resolve_toolbar_item_resting_x(f32::from(bounds.origin.x), applied_offset_x));
+                    let resting_x = px(resolve_toolbar_item_resting_x(
+                        f32::from(bounds.origin.x),
+                        applied_offset_x,
+                    ));
                     let resting = Bounds::new(point(resting_x, bounds.origin.y), bounds.size);
                     if let Some(ref slot) = item_slot {
                         *slot.borrow_mut() = Some(resting);
@@ -11802,6 +12201,14 @@ impl VetraWindow {
                     .map(|s| s.x)
                     .unwrap_or(0.0)
             };
+            let visual_opacity = if is_dragged {
+                1.0
+            } else {
+                self.toolbar_item_fade_in
+                    .get(&key)
+                    .map(|&started| toolbar_crossfade_progress(started, now, reduce_motion))
+                    .unwrap_or(1.0)
+            };
             let customize_pulse = if customizing && !is_dragged {
                 toolbar_customize_pulse(elapsed_secs, reduce_motion)
             } else {
@@ -11831,8 +12238,13 @@ impl VetraWindow {
                 }
                 if is_dragged {
                     inner = inner.opacity(0.22).cursor_grabbing();
-                } else if customizing {
-                    inner = inner.cursor_grab();
+                } else {
+                    if visual_opacity < 0.999 {
+                        inner = inner.opacity(visual_opacity);
+                    }
+                    if customizing {
+                        inner = inner.cursor_grab();
+                    }
                 }
                 let mut slot = div();
                 if is_flex_grow {
@@ -11840,8 +12252,7 @@ impl VetraWindow {
                 } else {
                     slot = slot.flex_shrink_0();
                 }
-                let content = inner.child(el);
-                slot.child(content).into_any_element()
+                slot.child(inner.child(el)).into_any_element()
             };
 
             match item {
@@ -13606,6 +14017,11 @@ impl Render for VetraWindow {
         });
         self.closing_tabs
             .retain(|v| !v.ghost.is_finished(now, reduce_motion));
+        self.toolbar_fade_ghosts
+            .retain(|g| !g.is_finished(now, reduce_motion));
+        self.toolbar_item_fade_in.retain(|_, &mut started| {
+            !reduce_motion && now.saturating_duration_since(started) < TOOLBAR_CROSSFADE_DURATION
+        });
         self.tab_bar_slide
             .set_target(self.state.is_panel_visible("tab-bar"), now, reduce_motion);
         let (tab_bar_phase, tab_bar_settled) = self.tab_bar_slide.step(now, reduce_motion);
@@ -13650,6 +14066,8 @@ impl Render for VetraWindow {
             || !chrome_reveal_settled
             || !toolbar_slides_settled
             || !tab_slides_settled
+            || !self.toolbar_fade_ghosts.is_empty()
+            || !self.toolbar_item_fade_in.is_empty()
             || (self.customize_toolbar_active && !reduce_motion)
         {
             window.request_animation_frame();
@@ -13898,6 +14316,29 @@ impl Render for VetraWindow {
             } else {
                 #[cfg(target_os = "windows")]
                 update_window_controls_hit_rect(false, 0.0, 0.0, false);
+            }
+            if !self.toolbar_fade_ghosts.is_empty() {
+                let ghost_color = UiPalette::from_stylesheet(&self.stylesheet).text_strong;
+                for ghost in &self.toolbar_fade_ghosts {
+                    let opacity = ghost.opacity(now, reduce_motion);
+                    if opacity <= 0.005 {
+                        continue;
+                    }
+                    chrome = chrome.child(
+                        div()
+                            .absolute()
+                            .left(px(ghost.x))
+                            .top(px(ghost.y))
+                            .w(px(ghost.w))
+                            .h(px(ghost.h))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(opacity)
+                            .text_color(ghost_color)
+                            .child(VectorIcon::new(toolbar_item_icon(ghost.item)).size(14.0)),
+                    );
+                }
             }
             if self.tab_drag.is_some_and(|d| d.dragging) {
                 chrome = chrome.child(
@@ -17525,21 +17966,266 @@ mod tests {
             ]
         );
 
-        // Critically-damped slide spring settles cleanly to 0 without overshoot.
+        // Critically-damped slide spring settles cleanly to 0.0 without overshoot.
         let mut slide = ToolbarSlideOffset::default();
-        slide.set_exact(38.0);
+        slide.add_delta(38.0);
         let mut settled = false;
         for _ in 0..40 {
-            let prev = slide.x;
+            let prev_x = slide.x;
             settled = slide.step(1.0 / 60.0, false);
-            assert!(slide.x >= 0.0, "must not overshoot past 0");
-            assert!(slide.x <= prev + 1e-5, "must decay monotonically");
+            assert!(slide.x >= 0.0, "x must not overshoot past 0");
+            assert!(slide.x <= prev_x + 1e-5, "x must decay monotonically");
             if settled {
                 break;
             }
         }
         assert!(settled);
         assert_eq!(slide.x, 0.0);
+
+        slide.add_delta(-24.0);
+        assert!(slide.step(1.0 / 60.0, true));
+        assert_eq!(slide.x, 0.0);
+
+        // Background-sync slide spring uses a faster omega (~170ms visual settle) and catches up
+        // on 30Hz frames instead of slowing down via a 1/60s dt cap.
+        let mut sync_slide = ToolbarSlideOffset::default();
+        sync_slide.add_sync_delta(38.0);
+        let mut sync_frames = 0usize;
+        let mut sync_settled = false;
+        for _ in 0..40 {
+            sync_frames += 1;
+            let prev_x = sync_slide.x;
+            sync_settled = sync_slide.step(1.0 / 60.0, false);
+            assert!(sync_slide.x >= 0.0, "sync x must not overshoot past 0");
+            assert!(sync_slide.x <= prev_x + 1e-5, "sync x must decay monotonically");
+            if sync_settled {
+                break;
+            }
+        }
+        assert!(sync_settled);
+        assert!(
+            sync_frames <= 16,
+            "sync slide should settle within ~270ms at 60Hz, took {sync_frames} frames"
+        );
+
+        let mut slow_frame_a = ToolbarSlideOffset::default();
+        slow_frame_a.add_sync_delta(38.0);
+        slow_frame_a.step(1.0 / 30.0, false);
+        let mut slow_frame_b = ToolbarSlideOffset::default();
+        slow_frame_b.add_sync_delta(38.0);
+        slow_frame_b.step(1.0 / 60.0, false);
+        slow_frame_b.step(1.0 / 60.0, false);
+        assert!(
+            (slow_frame_a.x - slow_frame_b.x).abs() < 1e-3,
+            "a 1/30s frame should advance the same distance as two 1/60s frames"
+        );
+
+        // Cross-fade ghost fades smoothly 1.0 -> 0.0, incoming item fades 0.0 -> 1.0.
+        let t0 = std::time::Instant::now();
+        let ghost = super::ToolbarFadeGhost {
+            item: ToolbarItem::Menu,
+            x: 10.0,
+            y: 4.0,
+            w: 30.0,
+            h: 30.0,
+            started_at: t0,
+        };
+        assert!((ghost.opacity(t0, false) - 1.0).abs() < 1e-4);
+        assert!((super::toolbar_crossfade_progress(t0, t0, false) - 0.0).abs() < 1e-4);
+        let mid = t0 + super::TOOLBAR_CROSSFADE_DURATION / 2;
+        assert!(ghost.opacity(mid, false) > 0.0 && ghost.opacity(mid, false) < 1.0);
+        assert!(super::toolbar_crossfade_progress(t0, mid, false) > 0.0);
+        let end = t0 + super::TOOLBAR_CROSSFADE_DURATION;
+        assert_eq!(ghost.opacity(end, false), 0.0);
+        assert!(ghost.is_finished(end, false));
+        assert_eq!(super::toolbar_crossfade_progress(t0, end, false), 1.0);
+        assert_eq!(ghost.opacity(t0, true), 0.0);
+        assert_eq!(super::toolbar_crossfade_progress(t0, t0, true), 1.0);
+    }
+
+    #[test]
+    fn detects_single_moved_toolbar_item_for_same_panel_crossfade() {
+        use super::{ToolbarItemKey, detect_single_moved_toolbar_item};
+        use vetra_core::ToolbarItem;
+
+        let k = |item: ToolbarItem| ToolbarItemKey {
+            item,
+            occurrence: 0,
+        };
+        let back = k(ToolbarItem::Back);
+        let fwd = k(ToolbarItem::Forward);
+        let reload = k(ToolbarItem::Reload);
+        let menu = k(ToolbarItem::Menu);
+        let addr = k(ToolbarItem::AddressBar);
+
+        // Single button jumped across 2+ items -> uniquely detected.
+        assert_eq!(
+            detect_single_moved_toolbar_item(
+                &[back, reload, fwd, menu, addr],
+                &[back, menu, reload, fwd, addr],
+            ),
+            Some(menu)
+        );
+        // Unchanged -> None.
+        assert_eq!(
+            detect_single_moved_toolbar_item(&[back, reload, fwd], &[back, reload, fwd]),
+            None
+        );
+        // Adjacent 2-item swap is ambiguous -> None (both slide smoothly).
+        assert_eq!(
+            detect_single_moved_toolbar_item(&[back, reload, fwd], &[reload, back, fwd]),
+            None
+        );
+        // Flex container moved across panel -> None (never cross-fades address bar / tab strip).
+        assert_eq!(
+            detect_single_moved_toolbar_item(&[addr, back, reload, fwd], &[back, reload, fwd, addr]),
+            None
+        );
+        // Different lengths (cross-panel add/remove) -> None.
+        assert_eq!(
+            detect_single_moved_toolbar_item(&[back, reload, menu], &[back, reload]),
+            None
+        );
+    }
+
+    #[test]
+    fn toolbar_sync_slide_deltas_only_animates_same_panel_reorders() {
+        use super::{ToolbarItemKey, compute_toolbar_sync_slide_deltas};
+        use vetra_core::ToolbarItem;
+
+        let k_back = ToolbarItemKey {
+            item: ToolbarItem::Back,
+            occurrence: 0,
+        };
+        let k_fwd = ToolbarItemKey {
+            item: ToolbarItem::Forward,
+            occurrence: 0,
+        };
+        let k_reload = ToolbarItemKey {
+            item: ToolbarItem::Reload,
+            occurrence: 0,
+        };
+        let k_menu = ToolbarItemKey {
+            item: ToolbarItem::Menu,
+            occurrence: 0,
+        };
+        let k_addr = ToolbarItemKey {
+            item: ToolbarItem::AddressBar,
+            occurrence: 0,
+        };
+        let k_strip = ToolbarItemKey {
+            item: ToolbarItem::TabStrip,
+            occurrence: 0,
+        };
+        let k_spacer = ToolbarItemKey {
+            item: ToolbarItem::Spacer,
+            occurrence: 0,
+        };
+        let old_keys = vec![k_back, k_fwd, k_reload];
+        let old_bounds = vec![
+            (k_back, 8.0, 32.0),
+            (k_fwd, 46.0, 32.0),
+            (k_reload, 84.0, 32.0),
+        ];
+
+        // Unchanged order produces no deltas.
+        assert!(
+            compute_toolbar_sync_slide_deltas(&old_keys, &old_bounds, &old_keys, &[], 6.0)
+                .is_empty()
+        );
+
+        // Same-panel reorder produces exact old_left - new_left deltas only for moved items.
+        let reordered = vec![k_fwd, k_back, k_reload];
+        assert_eq!(
+            compute_toolbar_sync_slide_deltas(&old_keys, &old_bounds, &reordered, &[], 6.0),
+            vec![(k_fwd, 38.0), (k_back, -38.0)]
+        );
+
+        // Cross-panel removal of Menu between Reload and flex AddressBar shifts AddressBar left.
+        let url_with_menu = vec![k_reload, k_menu, k_addr];
+        let url_without_menu = vec![k_reload, k_addr];
+        let url_bounds = vec![
+            (k_reload, 8.0, 32.0),
+            (k_menu, 46.0, 32.0),
+            (k_addr, 84.0, 600.0),
+        ];
+        assert_eq!(
+            compute_toolbar_sync_slide_deltas(
+                &url_with_menu,
+                &url_bounds,
+                &url_without_menu,
+                &[],
+                6.0
+            ),
+            vec![(k_addr, 38.0)]
+        );
+
+        // Cross-panel insertion of Menu before flex TabStrip shifts TabStrip right using Menu's
+        // width from the source panel.
+        let tab_old = vec![k_strip];
+        let tab_next = vec![k_menu, k_strip];
+        let tab_bounds = vec![(k_strip, 8.0, 700.0)];
+        assert_eq!(
+            compute_toolbar_sync_slide_deltas(
+                &tab_old,
+                &tab_bounds,
+                &tab_next,
+                &[(k_menu, 32.0)],
+                6.0
+            ),
+            vec![(k_strip, -38.0)]
+        );
+
+        // Adding Spacer after Menu (right of flex AddressBar) shifts Menu left without touching
+        // items on the left of AddressBar.
+        let url_right_old = vec![k_reload, k_addr, k_menu];
+        let url_right_next = vec![k_reload, k_addr, k_menu, k_spacer];
+        let url_right_bounds = vec![
+            (k_reload, 8.0, 32.0),
+            (k_addr, 46.0, 614.0),
+            (k_menu, 666.0, 32.0),
+        ];
+        assert_eq!(
+            compute_toolbar_sync_slide_deltas(
+                &url_right_old,
+                &url_right_bounds,
+                &url_right_next,
+                &[(k_spacer, 28.0)],
+                6.0
+            ),
+            vec![(k_menu, 34.0)]
+        );
+
+        // Removing Menu to the right of flex TabStrip does not shift TabStrip's left edge.
+        let tab_right_old = vec![k_strip, k_menu];
+        let tab_right_next = vec![k_strip];
+        let tab_right_bounds = vec![(k_strip, 8.0, 652.0), (k_menu, 666.0, 32.0)];
+        assert!(
+            compute_toolbar_sync_slide_deltas(
+                &tab_right_old,
+                &tab_right_bounds,
+                &tab_right_next,
+                &[],
+                6.0
+            )
+            .is_empty()
+        );
+
+        // Hidden items (absent from old_bounds, e.g. Back/Forward on vetra://settings) must not
+        // prevent visible siblings from animating when reordered within the same panel.
+        let with_hidden_old = vec![k_back, k_fwd, k_menu, k_reload];
+        let with_hidden_next = vec![k_back, k_fwd, k_reload, k_menu];
+        let visible_only_bounds = vec![(k_menu, 8.0, 32.0), (k_reload, 46.0, 32.0)];
+        assert_eq!(
+            compute_toolbar_sync_slide_deltas(
+                &with_hidden_old,
+                &visible_only_bounds,
+                &with_hidden_next,
+                &[],
+                6.0
+            ),
+            vec![(k_reload, 38.0), (k_menu, -38.0)]
+        );
     }
 
     #[test]
