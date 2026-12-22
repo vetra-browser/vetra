@@ -444,6 +444,206 @@ fn compute_toolbar_reorder(
     if next == items { None } else { Some(next) }
 }
 
+const TAB_DRAG_THRESHOLD_PX: f32 = 4.0;
+const TAB_DRAG_SWAP_OVERLAP_FRAC: f32 = 0.35;
+const TAB_DRAG_DIRECTION_REVERSE_PX: f32 = 6.0;
+const TAB_DRAG_AUTOSCROLL_EDGE_PX: f32 = 28.0;
+const TAB_DRAG_AUTOSCROLL_MAX_SPEED_PX: f32 = 12.0;
+
+#[derive(Debug, Clone, Copy)]
+struct TabDragState {
+    tab_id: TabId,
+    /// Window-logical X where the left mouse button was pressed down.
+    start_x: f32,
+    /// Cursor distance from the tab's visual left edge when drag was armed.
+    grab_offset_x: f32,
+    /// Current pointer X in window-logical coordinates.
+    current_x: f32,
+    /// Furthest visual left X reached in the active `move_dir` (turning-point anchor).
+    turn_anchor_left: f32,
+    /// Active drag movement direction: `+1` right, `-1` left, `0` not yet established.
+    move_dir: i8,
+    /// True once pointer moved at least `TAB_DRAG_THRESHOLD_PX` horizontally.
+    dragging: bool,
+    /// True if tab order changed at least once during this drag.
+    dirty: bool,
+}
+
+fn compute_tab_drag_visual_left(
+    drag: TabDragState,
+    dragged_width: f32,
+    viewport_left: f32,
+    viewport_right: f32,
+) -> f32 {
+    let desired_left = drag.current_x - drag.grab_offset_x;
+    if viewport_right > viewport_left + dragged_width {
+        desired_left.clamp(viewport_left, viewport_right - dragged_width)
+    } else {
+        desired_left
+    }
+}
+
+fn compute_tab_drag_visual_dx(
+    drag: TabDragState,
+    current_slot_left: f32,
+    dragged_width: f32,
+    viewport_left: f32,
+    viewport_right: f32,
+) -> f32 {
+    compute_tab_drag_visual_left(drag, dragged_width, viewport_left, viewport_right)
+        - current_slot_left
+}
+
+fn step_tab_drag_direction(move_dir: &mut i8, turn_anchor_left: &mut f32, visual_left: f32) {
+    match *move_dir {
+        1 => {
+            if visual_left > *turn_anchor_left {
+                *turn_anchor_left = visual_left;
+            } else if *turn_anchor_left - visual_left >= TAB_DRAG_DIRECTION_REVERSE_PX {
+                *move_dir = -1;
+                *turn_anchor_left = visual_left;
+            }
+        }
+        -1 => {
+            if visual_left < *turn_anchor_left {
+                *turn_anchor_left = visual_left;
+            } else if visual_left - *turn_anchor_left >= TAB_DRAG_DIRECTION_REVERSE_PX {
+                *move_dir = 1;
+                *turn_anchor_left = visual_left;
+            }
+        }
+        _ => {
+            let delta = visual_left - *turn_anchor_left;
+            if delta > 0.05 {
+                *move_dir = 1;
+                *turn_anchor_left = visual_left;
+            } else if delta < -0.05 {
+                *move_dir = -1;
+                *turn_anchor_left = visual_left;
+            }
+        }
+    }
+}
+
+fn step_tab_drag_reorder(
+    drag: &mut TabDragState,
+    tab_ids: &[TabId],
+    bounds: &[(TabId, f32, f32)],
+    viewport_left: f32,
+    viewport_right: f32,
+) -> Option<usize> {
+    let &(_, _, dragged_w) = bounds.iter().find(|(id, _, _)| *id == drag.tab_id)?;
+    let visual_left =
+        compute_tab_drag_visual_left(*drag, dragged_w, viewport_left, viewport_right);
+    step_tab_drag_direction(&mut drag.move_dir, &mut drag.turn_anchor_left, visual_left);
+    compute_tab_reorder_target(
+        tab_ids,
+        drag.tab_id,
+        visual_left,
+        visual_left + dragged_w,
+        drag.move_dir,
+        bounds,
+    )
+}
+
+fn compute_tab_reorder_target(
+    tab_ids: &[TabId],
+    dragged_id: TabId,
+    visual_left: f32,
+    visual_right: f32,
+    move_dir: i8,
+    bounds: &[(TabId, f32, f32)],
+) -> Option<usize> {
+    if move_dir == 0 {
+        return None;
+    }
+    let current_idx = tab_ids.iter().position(|&id| id == dragged_id)?;
+    let mut ordered_others: Vec<(usize, f32, f32)> = tab_ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| **id != dragged_id)
+        .filter_map(|(idx, &id)| {
+            bounds
+                .iter()
+                .find(|(b_id, _, _)| *b_id == id)
+                .map(|(_, left, width)| (idx, *left, *width))
+        })
+        .collect();
+    if ordered_others.len() + 1 != tab_ids.len() {
+        return None;
+    }
+    ordered_others.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    let target_idx = if move_dir > 0 {
+        let right_steps = ordered_others
+            .iter()
+            .filter(|(idx, left, width)| {
+                *idx > current_idx && visual_right > *left + *width * TAB_DRAG_SWAP_OVERLAP_FRAC
+            })
+            .count();
+        current_idx + right_steps
+    } else {
+        let left_steps = ordered_others
+            .iter()
+            .filter(|(idx, left, width)| {
+                *idx < current_idx
+                    && visual_left < (*left + *width) - *width * TAB_DRAG_SWAP_OVERLAP_FRAC
+            })
+            .count();
+        current_idx - left_steps
+    };
+
+    (target_idx != current_idx).then_some(target_idx)
+}
+
+fn predict_tab_slot_lefts(
+    order: &[TabId],
+    bounds: &[(TabId, f32, f32)],
+    gap_px: f32,
+) -> Vec<(TabId, f32, f32)> {
+    let start_x = bounds
+        .iter()
+        .map(|(_, left, _)| *left)
+        .fold(f32::INFINITY, f32::min);
+    if !start_x.is_finite() {
+        return Vec::new();
+    }
+    let mut cursor = start_x;
+    let mut out = Vec::with_capacity(order.len());
+    for (idx, &id) in order.iter().enumerate() {
+        let Some(&(_, _, width)) = bounds.iter().find(|(b_id, _, _)| *b_id == id) else {
+            return Vec::new();
+        };
+        if idx > 0 {
+            cursor += gap_px.max(0.0);
+        }
+        out.push((id, cursor, width));
+        cursor += width;
+    }
+    out
+}
+
+fn compute_tab_drag_autoscroll_delta(
+    pointer_x: f32,
+    viewport_left: f32,
+    viewport_right: f32,
+) -> f32 {
+    if viewport_right <= viewport_left + 1.0 {
+        return 0.0;
+    }
+    let left_edge = viewport_left + TAB_DRAG_AUTOSCROLL_EDGE_PX;
+    let right_edge = viewport_right - TAB_DRAG_AUTOSCROLL_EDGE_PX;
+    if pointer_x < left_edge {
+        let t = ((left_edge - pointer_x) / TAB_DRAG_AUTOSCROLL_EDGE_PX).clamp(0.0, 1.0);
+        -TAB_DRAG_AUTOSCROLL_MAX_SPEED_PX * t
+    } else if pointer_x > right_edge {
+        let t = ((pointer_x - right_edge) / TAB_DRAG_AUTOSCROLL_EDGE_PX).clamp(0.0, 1.0);
+        TAB_DRAG_AUTOSCROLL_MAX_SPEED_PX * t
+    } else {
+        0.0
+    }
+}
+
 fn should_show_nav_button(can_nav: bool, hide_when_empty: bool) -> bool {
     !hide_when_empty || can_nav
 }
@@ -3786,6 +3986,12 @@ struct VetraWindow {
     settings_slider_dragging: bool,
     tab_bar_slide: TabBarSlideState,
     tab_widths: Rc<RefCell<HashMap<TabId, f32>>>,
+    tab_bounds: Rc<RefCell<HashMap<TabId, Bounds<Pixels>>>>,
+    tab_strip_viewport_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    tab_drag: Option<TabDragState>,
+    tab_drag_generation: u64,
+    tab_slide_offsets: HashMap<TabId, ToolbarSlideOffset>,
+    tab_slide_last_step: Option<Instant>,
     opening_tabs: HashMap<TabId, Option<Instant>>,
     closing_tabs: Vec<ClosingTabVisual>,
     reload_spin_nonce: u64,
@@ -4156,6 +4362,12 @@ impl VetraWindow {
             settings_slider_dragging: false,
             tab_bar_slide: TabBarSlideState::new(initial_tab_bar_visible, initial_now),
             tab_widths: Rc::new(RefCell::new(HashMap::new())),
+            tab_bounds: Rc::new(RefCell::new(HashMap::new())),
+            tab_strip_viewport_bounds: Rc::new(RefCell::new(None)),
+            tab_drag: None,
+            tab_drag_generation: 0,
+            tab_slide_offsets: HashMap::new(),
+            tab_slide_last_step: None,
             opening_tabs: HashMap::new(),
             closing_tabs: Vec::new(),
             reload_spin_nonce: 0,
@@ -5471,6 +5683,12 @@ impl VetraWindow {
         self.record_closing_tab(id);
         self.tab_favicons.remove(&id);
         self.tab_favicon_opacity.borrow_mut().remove(&id);
+        self.tab_bounds.borrow_mut().remove(&id);
+        self.tab_slide_offsets.remove(&id);
+        if self.tab_drag.is_some_and(|d| d.tab_id == id) {
+            self.tab_drag = None;
+            self.tab_drag_generation = self.tab_drag_generation.wrapping_add(1);
+        }
         self.fullscreen.forget_tab(id);
         let outcome = TabSwitchCtx {
             state: &mut self.state,
@@ -6760,6 +6978,10 @@ impl VetraWindow {
         self.customize_toolbar_active = active;
         self.toolbar_drag = None;
         self.toolbar_drag_generation = self.toolbar_drag_generation.wrapping_add(1);
+        self.tab_drag = None;
+        self.tab_drag_generation = self.tab_drag_generation.wrapping_add(1);
+        self.tab_slide_offsets.clear();
+        self.tab_slide_last_step = None;
         self.palette_drag = None;
         self.palette_drag_generation = self.palette_drag_generation.wrapping_add(1);
         self.window_controls_drag = None;
@@ -6863,6 +7085,226 @@ impl VetraWindow {
             warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
         }
         self.sync_customize_palette_state(cx);
+        cx.notify();
+    }
+
+    fn begin_tab_drag(&mut self, tab_id: TabId, pointer_x: f32, cx: &mut Context<Self>) {
+        if self.customize_toolbar_active || self.state.tabs.len() <= 1 {
+            return;
+        }
+        let residual_slide_x = self
+            .tab_slide_offsets
+            .get(&tab_id)
+            .map(|s| s.x)
+            .unwrap_or(0.0);
+        let item_visual_left = self
+            .tab_bounds
+            .borrow()
+            .get(&tab_id)
+            .map(|b| f32::from(b.origin.x) + residual_slide_x)
+            .unwrap_or(pointer_x);
+        let generation = self.tab_drag_generation.wrapping_add(1);
+        self.tab_drag_generation = generation;
+        self.tab_drag = Some(TabDragState {
+            tab_id,
+            start_x: pointer_x,
+            grab_offset_x: pointer_x - item_visual_left,
+            current_x: pointer_x,
+            turn_anchor_left: item_visual_left,
+            move_dir: 0,
+            dragging: false,
+            dirty: false,
+        });
+        let weak_this = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let still_active = weak_this
+                    .update(cx, |this, cx| {
+                        if this.tab_drag_generation != generation
+                            || this.tab_drag.is_none()
+                            || this.customize_toolbar_active
+                        {
+                            return false;
+                        }
+                        if !left_mouse_button_down() {
+                            this.finish_tab_drag(cx);
+                            return false;
+                        }
+                        if let Some((sx, sy)) = capture_cursor_screen_pos() {
+                            this.update_tab_drag_at_screen_pos(sx, sy, cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !still_active {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn update_tab_drag_at_screen_pos(&mut self, sx: i32, sy: i32, cx: &mut Context<Self>) {
+        let Some(mut drag) = self.tab_drag else {
+            return;
+        };
+        if !self.state.tabs.iter().any(|t| t.id == drag.tab_id) {
+            self.finish_tab_drag(cx);
+            return;
+        }
+        let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
+        let scale = sanitize_scale_factor(f32::from_bits(
+            self.window_scale_bits.load(Ordering::Relaxed),
+        ));
+        let Some((cur_x, _cur_y)) = screen_point_to_client_logical(parent_hwnd_raw, sx, sy, scale)
+        else {
+            return;
+        };
+        let pointer_moved = (cur_x - drag.current_x).abs() > 0.25;
+        drag.current_x = cur_x;
+
+        let mut became_dragging = false;
+        if !drag.dragging {
+            if (cur_x - drag.start_x).abs() < TAB_DRAG_THRESHOLD_PX {
+                self.tab_drag = Some(drag);
+                return;
+            }
+            drag.dragging = true;
+            became_dragging = true;
+            self.tab_slide_offsets.remove(&drag.tab_id);
+            self.close_all_popup_menus(cx);
+            tracing::debug!(tab_id = drag.tab_id.0, cur_x, "begin_tab_drag");
+        }
+
+        let mut layout_changed = false;
+        let vp_opt = *self.tab_strip_viewport_bounds.borrow();
+        let (vp_left, vp_right) = vp_opt
+            .map(|vp| {
+                let l = f32::from(vp.origin.x);
+                (l, l + f32::from(vp.size.width))
+            })
+            .unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
+        let max_scroll_px = f32::from(self.tab_bar_scroll.max_offset().x).abs();
+        if max_scroll_px > 0.5 && vp_opt.is_some() {
+            let delta = compute_tab_drag_autoscroll_delta(cur_x, vp_left, vp_right);
+            if delta.abs() > 0.01 {
+                let cur_scroll = (-f32::from(self.tab_bar_scroll.offset().x)).clamp(0.0, max_scroll_px);
+                let next_scroll = (cur_scroll + delta).clamp(0.0, max_scroll_px);
+                let applied = next_scroll - cur_scroll;
+                if applied.abs() > 0.01 {
+                    self.tab_bar_scroll
+                        .set_offset(point(px(-next_scroll), px(0.0)));
+                    for b in self.tab_bounds.borrow_mut().values_mut() {
+                        b.origin.x -= px(applied);
+                    }
+                    drag.turn_anchor_left -= applied;
+                    layout_changed = true;
+                }
+            }
+        }
+
+        let tab_ids: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
+        let bounds_list: Vec<(TabId, f32, f32)> = {
+            let map = self.tab_bounds.borrow();
+            tab_ids
+                .iter()
+                .copied()
+                .filter_map(|id| {
+                    map.get(&id)
+                        .map(|b| (id, f32::from(b.origin.x), f32::from(b.size.width)))
+                })
+                .collect()
+        };
+        if let Some(new_idx) =
+            step_tab_drag_reorder(&mut drag, &tab_ids, &bounds_list, vp_left, vp_right)
+            && let Some((prev_idx, final_idx)) = self.state.move_tab(drag.tab_id, new_idx)
+        {
+            let next_order: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
+            let raw_gap = self
+                .stylesheet
+                .resolve(Some("tab-bar"), &[])
+                .gap
+                .unwrap_or(6.0)
+                .max(0.0);
+            let gap_px = snap_to_device_px(raw_gap, scale);
+            let predicted = predict_tab_slot_lefts(&next_order, &bounds_list, gap_px);
+            if !predicted.is_empty() {
+                let mut map = self.tab_bounds.borrow_mut();
+                for (id, new_left, new_w) in predicted {
+                    if id != drag.tab_id
+                        && let Some(&(_, old_left, _)) =
+                            bounds_list.iter().find(|(b_id, _, _)| *b_id == id)
+                    {
+                        let slide_delta = old_left - new_left;
+                        if slide_delta.abs() > 0.1 {
+                            self.tab_slide_offsets
+                                .entry(id)
+                                .or_default()
+                                .add_delta(slide_delta);
+                        }
+                    }
+                    if let Some(b) = map.get_mut(&id) {
+                        b.origin.x = px(new_left);
+                        b.size.width = px(new_w);
+                    }
+                }
+                self.tab_slide_last_step = None;
+            }
+            tracing::debug!(
+                tab_id = drag.tab_id.0,
+                prev_idx,
+                final_idx,
+                cur_x,
+                "tab_drag reorder"
+            );
+            drag.dirty = true;
+            layout_changed = true;
+        }
+
+        self.tab_drag = Some(drag);
+        if became_dragging || pointer_moved || layout_changed {
+            cx.notify();
+        }
+    }
+
+    fn finish_tab_drag(&mut self, cx: &mut Context<Self>) {
+        self.tab_drag_generation = self.tab_drag_generation.wrapping_add(1);
+        let Some(drag) = self.tab_drag.take() else {
+            return;
+        };
+        if !drag.dragging {
+            return;
+        }
+        tracing::debug!(
+            tab_id = drag.tab_id.0,
+            dirty = drag.dirty,
+            "finish_tab_drag"
+        );
+        if let Some(b) = self.tab_bounds.borrow().get(&drag.tab_id) {
+            let slot_left = f32::from(b.origin.x);
+            let dragged_w = f32::from(b.size.width);
+            let (vp_left, vp_right) = (*self.tab_strip_viewport_bounds.borrow())
+                .map(|vp| {
+                    let l = f32::from(vp.origin.x);
+                    (l, l + f32::from(vp.size.width))
+                })
+                .unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
+            let remaining_dx =
+                compute_tab_drag_visual_dx(drag, slot_left, dragged_w, vp_left, vp_right);
+            if remaining_dx.abs() > 0.1 {
+                self.tab_slide_offsets
+                    .entry(drag.tab_id)
+                    .or_default()
+                    .set_exact(remaining_dx);
+                self.tab_slide_last_step = None;
+            }
+        }
+        if drag.dirty {
+            self.sync_session_persistence(Instant::now(), false);
+        }
         cx.notify();
     }
 
@@ -8706,6 +9148,10 @@ impl VetraWindow {
             self.set_customize_toolbar_active(false, cx);
             return;
         }
+        if key_canonical == "escape" && self.tab_drag.is_some() {
+            self.finish_tab_drag(cx);
+            return;
+        }
 
         // Address bar editing takes priority for text/selection/clipboard shortcuts.
         if self.address_focused {
@@ -9398,6 +9844,9 @@ impl VetraWindow {
 
         let mut any_favicon_animating = false;
         let mut remaining_extra_dp_tabs = layout.extra_device_px_tabs;
+        let active_tab_drag = self.tab_drag.filter(|d| d.dragging);
+        let strip_vp_bounds = *self.tab_strip_viewport_bounds.borrow();
+        let tab_bounds_snapshot = self.tab_bounds.borrow().clone();
 
         for (idx, tab) in self.state.tabs.iter().enumerate() {
             let is_active = self.state.active_tab == Some(tab.id);
@@ -9467,6 +9916,26 @@ impl VetraWindow {
             }
             let leading_el = self.render_tab_favicon(tab, favicon_opacity);
             let widths_slot = self.tab_widths.clone();
+            let bounds_slot = self.tab_bounds.clone();
+            let is_dragged = active_tab_drag.is_some_and(|d| d.tab_id == tab_id);
+            let visual_dx = if let Some(drag) = active_tab_drag.filter(|d| d.tab_id == tab_id) {
+                let slot_left = tab_bounds_snapshot
+                    .get(&tab_id)
+                    .map(|b| f32::from(b.origin.x))
+                    .unwrap_or(drag.current_x - drag.grab_offset_x);
+                let (vp_left, vp_right) = strip_vp_bounds
+                    .map(|vp| {
+                        let l = f32::from(vp.origin.x);
+                        (l, l + f32::from(vp.size.width))
+                    })
+                    .unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
+                compute_tab_drag_visual_dx(drag, slot_left, rendered_tab_w, vp_left, vp_right)
+            } else {
+                self.tab_slide_offsets
+                    .get(&tab_id)
+                    .map(|s| s.x)
+                    .unwrap_or(0.0)
+            };
 
             let on_close = cx.listener(move |this, _, _, cx| {
                 this.close_tab(tab_id, cx);
@@ -9498,8 +9967,11 @@ impl VetraWindow {
                 })
                 .child(close_btn);
 
-            let on_activate = cx.listener(move |this, _, _, cx| {
+            let on_activate = cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                 this.activate_tab(tab_id, cx);
+                if !this.customize_toolbar_active {
+                    this.begin_tab_drag(tab_id, f32::from(event.position.x), cx);
+                }
                 cx.stop_propagation();
             });
             let on_middle_down = cx.listener(move |this, _, _, _| {
@@ -9568,6 +10040,14 @@ impl VetraWindow {
                 let w = f32::from(bounds.size.width);
                 if w > 12.0 {
                     widths_slot.borrow_mut().insert(tab_id, w);
+                    let resting_x = resolve_toolbar_item_resting_x(
+                        f32::from(bounds.origin.x),
+                        visual_dx,
+                    );
+                    bounds_slot.borrow_mut().insert(
+                        tab_id,
+                        Bounds::new(point(px(resting_x), bounds.origin.y), bounds.size),
+                    );
                 }
             });
 
@@ -9582,6 +10062,21 @@ impl VetraWindow {
                     .mr(px(mr_comp))
                     .opacity(open_factor)
                     .overflow_hidden()
+                    .child(tab_motion)
+                    .into_any_element()
+            } else if is_dragged {
+                let dragged_wrap = div()
+                    .flex_shrink_0()
+                    .relative()
+                    .left(px(visual_dx))
+                    .cursor_grabbing()
+                    .child(tab_motion);
+                deferred(dragged_wrap).with_priority(10).into_any_element()
+            } else if visual_dx.abs() > 0.05 {
+                div()
+                    .flex_shrink_0()
+                    .relative()
+                    .left(px(visual_dx))
                     .child(tab_motion)
                     .into_any_element()
             } else {
@@ -9746,11 +10241,23 @@ impl VetraWindow {
             .track_scroll(&self.tab_bar_scroll)
             .children(tab_items);
 
+        let strip_vp_slot = self.tab_strip_viewport_bounds.clone();
+        let strip_viewport_probe = canvas(
+            move |bounds, _window, _cx| {
+                if f32::from(bounds.size.width) > 4.0 {
+                    *strip_vp_slot.borrow_mut() = Some(bounds);
+                }
+            },
+            |_bounds, (), _window, _cx| {},
+        )
+        .absolute()
+        .inset_0();
         let strip_host = div()
             .relative()
             .w(px(layout.strip_viewport_width_px))
             .flex_shrink_0()
             .overflow_hidden()
+            .child(strip_viewport_probe)
             .child(strip_scroll)
             .child(
                 TabStripScrollOverlay::new(
@@ -11737,11 +12244,27 @@ impl Render for VetraWindow {
         } else {
             Some(now)
         };
+        let tab_slide_dt = self
+            .tab_slide_last_step
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 60.0);
+        let mut tab_slides_settled = true;
+        for state in self.tab_slide_offsets.values_mut() {
+            if !state.step(tab_slide_dt, reduce_motion) {
+                tab_slides_settled = false;
+            }
+        }
+        self.tab_slide_last_step = if tab_slides_settled {
+            None
+        } else {
+            Some(now)
+        };
         if !self.opening_tabs.is_empty()
             || !self.closing_tabs.is_empty()
             || !tab_bar_settled
             || !chrome_reveal_settled
             || !toolbar_slides_settled
+            || !tab_slides_settled
             || (self.customize_toolbar_active && !reduce_motion)
         {
             window.request_animation_frame();
@@ -11995,6 +12518,16 @@ impl Render for VetraWindow {
             } else {
                 #[cfg(target_os = "windows")]
                 update_window_controls_hit_rect(false, 0.0, 0.0, false);
+            }
+            if self.tab_drag.is_some_and(|d| d.dragging) {
+                chrome = chrome.child(
+                    div()
+                        .id("chrome-tab-drag-shield")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .cursor_grabbing(),
+                );
             }
             if chrome_reveal_settled {
                 root = root.child(chrome);
@@ -15591,6 +16124,174 @@ mod tests {
         }
         assert!(settled);
         assert_eq!(slide.x, 0.0);
+    }
+
+    #[test]
+    fn tab_drag_helpers_clamp_reorder_predict_and_autoscroll() {
+        use super::{
+            TAB_DRAG_AUTOSCROLL_EDGE_PX, TabDragState, compute_tab_drag_autoscroll_delta,
+            compute_tab_drag_visual_dx, predict_tab_slot_lefts, step_tab_drag_reorder,
+        };
+        use vetra_core::TabId;
+
+        let t1 = TabId(1);
+        let t2 = TabId(2);
+        let t3 = TabId(3);
+        let vp_left = 10.0;
+        let vp_right = 322.0;
+        let initial_bounds = vec![(t1, 10.0, 100.0), (t2, 116.0, 100.0), (t3, 222.0, 100.0)];
+
+        // Grab t1 at x=50 (grab_offset=40). Clamps cleanly inside [10, 322].
+        let mut clamp_drag = TabDragState {
+            tab_id: t1,
+            start_x: 50.0,
+            grab_offset_x: 40.0,
+            current_x: -50.0,
+            turn_anchor_left: 10.0,
+            move_dir: 0,
+            dragging: true,
+            dirty: false,
+        };
+        assert!(
+            (compute_tab_drag_visual_dx(clamp_drag, 10.0, 100.0, vp_left, vp_right) - 0.0).abs()
+                < 1e-4
+        );
+        clamp_drag.current_x = 500.0;
+        let clamped_dx = compute_tab_drag_visual_dx(clamp_drag, 10.0, 100.0, vp_left, vp_right);
+        assert!((clamped_dx - 212.0).abs() < 1e-4);
+        assert_eq!(
+            step_tab_drag_reorder(
+                &mut clamp_drag,
+                &[t1, t2, t3],
+                &initial_bounds,
+                vp_left,
+                vp_right
+            ),
+            Some(2),
+            "clamped drag must still reach the last slot cleanly"
+        );
+
+        // Full round-trip simulation across arbitrary grab offsets (left edge, center, near close X):
+        // forward 35% -> anti-tremor -> enter slot 1 -> reverse 35% -> anti-tremor -> enter slot 0.
+        for grab_offset in [8.0_f32, 45.0, 92.0] {
+            let mut order = vec![t1, t2, t3];
+            let mut bounds = initial_bounds.clone();
+            let mut drag = TabDragState {
+                tab_id: t1,
+                start_x: 10.0 + grab_offset,
+                grab_offset_x: grab_offset,
+                current_x: 10.0 + grab_offset,
+                turn_anchor_left: 10.0,
+                move_dir: 0,
+                dragging: true,
+                dirty: false,
+            };
+
+            // 1. Move right to 34% overlap onto t2 (t2=[116, 216], 35% threshold=151 -> left=50): no swap.
+            drag.current_x = 50.0 + grab_offset;
+            assert_eq!(
+                step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+                None,
+                "34% rightward overlap must not swap yet (grab_offset={grab_offset})"
+            );
+
+            // 2. Move right to 36% overlap onto t2 (left=52, right=152 > 151): swaps to index 1.
+            drag.current_x = 52.0 + grab_offset;
+            assert_eq!(
+                step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+                Some(1),
+                "36% rightward overlap must swap to slot 1 (grab_offset={grab_offset})"
+            );
+            order = vec![t2, t1, t3];
+            bounds = predict_tab_slot_lefts(&order, &bounds, 6.0);
+
+            // 3. Hand tremor 4px left right after swap (left=48): must NOT bounce back.
+            drag.current_x = 48.0 + grab_offset;
+            assert_eq!(
+                step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+                None,
+                "small 4px leftward tremor right after rightward swap must not bounce back"
+            );
+
+            // 4. Continue dragging t1 fully into slot 1 (left=116).
+            drag.current_x = 116.0 + grab_offset;
+            assert_eq!(
+                step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+                None
+            );
+
+            // 5. Drag back left to 34% overlap onto t2 ([10, 110], 35% threshold=75 -> left=76): no swap.
+            drag.current_x = 76.0 + grab_offset;
+            assert_eq!(
+                step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+                None,
+                "34% leftward overlap must not swap yet (grab_offset={grab_offset})"
+            );
+
+            // 6. Drag back left to 36% overlap onto t2 (left=74 < 75): swaps symmetrically at 35%!
+            drag.current_x = 74.0 + grab_offset;
+            assert_eq!(
+                step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+                Some(0),
+                "36% leftward overlap after entering slot 1 must swap back symmetrically (grab_offset={grab_offset})"
+            );
+            order = vec![t1, t2, t3];
+            bounds = predict_tab_slot_lefts(&order, &bounds, 6.0);
+
+            // 7. Hand tremor 4px right right after leftward swap (left=78): must NOT bounce back.
+            drag.current_x = 78.0 + grab_offset;
+            assert_eq!(
+                step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+                None,
+                "small 4px rightward tremor right after leftward swap must not bounce back"
+            );
+        }
+
+        // Immediate deliberate pullback (>= 6px) right after crossing 36% swaps back without
+        // forcing the user to travel to the far end of the slot first.
+        {
+            let mut order = vec![t1, t2, t3];
+            let mut bounds = initial_bounds.clone();
+            let mut drag = TabDragState {
+                tab_id: t1,
+                start_x: 50.0,
+                grab_offset_x: 40.0,
+                current_x: 92.0, // visual_left = 52 (36% into t2)
+                turn_anchor_left: 10.0,
+                move_dir: 0,
+                dragging: true,
+                dirty: false,
+            };
+            assert_eq!(
+                step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+                Some(1)
+            );
+            order = vec![t2, t1, t3];
+            bounds = predict_tab_slot_lefts(&order, &bounds, 6.0);
+            // Pull back 7px left (visual_left = 45): reverses direction and swaps back to slot 0.
+            drag.current_x = 85.0;
+            assert_eq!(
+                step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+                Some(0)
+            );
+        }
+
+        // Auto-scroll kicks in only inside edge zones.
+        assert_eq!(compute_tab_drag_autoscroll_delta(150.0, vp_left, vp_right), 0.0);
+        assert!(
+            compute_tab_drag_autoscroll_delta(
+                vp_left + TAB_DRAG_AUTOSCROLL_EDGE_PX * 0.5,
+                vp_left,
+                vp_right
+            ) < 0.0
+        );
+        assert!(
+            compute_tab_drag_autoscroll_delta(
+                vp_right - TAB_DRAG_AUTOSCROLL_EDGE_PX * 0.5,
+                vp_left,
+                vp_right
+            ) > 0.0
+        );
     }
 
     #[test]
