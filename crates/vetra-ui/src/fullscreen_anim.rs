@@ -2692,8 +2692,14 @@ mod tests {
     }
 
     #[cfg(target_os = "windows")]
+    static DWM_DESKTOP_CAPTURE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(target_os = "windows")]
     #[test]
     fn offscreen_blur_source_registers_valid_dwm_thumbnail() {
+        let _guard = DWM_DESKTOP_CAPTURE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::Foundation::SIZE;
         use windows_sys::Win32::Graphics::Dwm::{
             DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
@@ -2735,6 +2741,9 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn dxgi_duplicator_captures_primary_monitor_when_desktop_is_available() {
+        let _guard = DWM_DESKTOP_CAPTURE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::Foundation::POINT;
         use windows_sys::Win32::Graphics::Dwm::DwmFlush;
         use windows_sys::Win32::Graphics::Gdi::{
