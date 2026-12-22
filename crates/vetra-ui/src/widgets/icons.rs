@@ -1,0 +1,490 @@
+use gpui::{
+    App, Bounds, DevicePixels, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
+    IntoElement, LayoutId, Pixels, Point, RenderImage, RenderOnce, SharedString, SvgRenderer,
+    SvgSize, TextLayout, TransformationMatrix, Window, canvas, div, img, point, prelude::*, px,
+    size,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Built-in crisp Lucide vector icons rasterized via GPUI's `SvgRenderer` (`resvg` 2x supersampled GPU atlas).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IconGlyph {
+    ArrowLeft,
+    ArrowRight,
+    RotateCw,
+    Plus,
+    Close,
+    Menu,
+    Search,
+    Globe,
+    Settings,
+    Info,
+    History,
+    Trash2,
+    LoaderCircle,
+    Check,
+    Minus,
+    ChevronLeft,
+    ChevronRight,
+    ChevronDown,
+    ChevronUp,
+    ScrollbarCaretUp,
+    ScrollbarCaretDown,
+    FileText,
+    SlidersHorizontal,
+    PanelTop,
+    Keyboard,
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    WindowClose,
+    Spacer,
+}
+
+impl IconGlyph {
+    pub const ALL: &[Self] = &[
+        Self::ArrowLeft,
+        Self::ArrowRight,
+        Self::RotateCw,
+        Self::Plus,
+        Self::Close,
+        Self::Menu,
+        Self::Search,
+        Self::Globe,
+        Self::Settings,
+        Self::Info,
+        Self::History,
+        Self::Trash2,
+        Self::LoaderCircle,
+        Self::Check,
+        Self::Minus,
+        Self::ChevronLeft,
+        Self::ChevronRight,
+        Self::ChevronDown,
+        Self::ChevronUp,
+        Self::ScrollbarCaretUp,
+        Self::ScrollbarCaretDown,
+        Self::FileText,
+        Self::SlidersHorizontal,
+        Self::PanelTop,
+        Self::Keyboard,
+        Self::WindowMinimize,
+        Self::WindowMaximize,
+        Self::WindowRestore,
+        Self::WindowClose,
+        Self::Spacer,
+    ];
+
+    pub const fn cache_key(self) -> &'static str {
+        match self {
+            Self::ArrowLeft => "vetra://icons/arrow-left.svg",
+            Self::ArrowRight => "vetra://icons/arrow-right.svg",
+            Self::RotateCw => "vetra://icons/rotate-cw.svg",
+            Self::Plus => "vetra://icons/plus.svg",
+            Self::Close => "vetra://icons/close.svg",
+            Self::Menu => "vetra://icons/menu.svg",
+            Self::Search => "vetra://icons/search.svg",
+            Self::Globe => "vetra://icons/globe.svg",
+            Self::Settings => "vetra://icons/settings.svg",
+            Self::Info => "vetra://icons/info.svg",
+            Self::History => "vetra://icons/history.svg",
+            Self::Trash2 => "vetra://icons/trash-2.svg",
+            Self::LoaderCircle => "vetra://icons/loader-circle.svg",
+            Self::Check => "vetra://icons/check.svg",
+            Self::Minus => "vetra://icons/minus.svg",
+            Self::ChevronLeft => "vetra://icons/chevron-left.svg",
+            Self::ChevronRight => "vetra://icons/chevron-right.svg",
+            Self::ChevronDown => "vetra://icons/chevron-down.svg",
+            Self::ChevronUp => "vetra://icons/chevron-up.svg",
+            Self::ScrollbarCaretUp => "vetra://icons/scrollbar-caret-up.svg",
+            Self::ScrollbarCaretDown => "vetra://icons/scrollbar-caret-down.svg",
+            Self::FileText => "vetra://icons/file-text.svg",
+            Self::SlidersHorizontal => "vetra://icons/sliders-horizontal.svg",
+            Self::PanelTop => "vetra://icons/panel-top.svg",
+            Self::Keyboard => "vetra://icons/keyboard.svg",
+            Self::WindowMinimize => "vetra://icons/window-minimize.svg",
+            Self::WindowMaximize => "vetra://icons/window-maximize.svg",
+            Self::WindowRestore => "vetra://icons/window-restore.svg",
+            Self::WindowClose => "vetra://icons/window-close.svg",
+            Self::Spacer => "vetra://icons/spacer.svg",
+        }
+    }
+
+    pub const fn svg_bytes(self) -> &'static [u8] {
+        match self {
+            Self::ArrowLeft => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>"##,
+            Self::ArrowRight => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>"##,
+            Self::RotateCw => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>"##,
+            Self::Plus => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>"##,
+            Self::Close => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"##,
+            Self::Menu => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/></svg>"##,
+            Self::Search => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>"##,
+            Self::Globe => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>"##,
+            Self::Settings => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>"##,
+            Self::Info => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>"##,
+            Self::History => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>"##,
+            Self::Trash2 => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>"##,
+            Self::LoaderCircle => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" stroke-opacity="0.24"/><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>"##,
+            Self::Check => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"##,
+            Self::Minus => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg>"##,
+            Self::ChevronLeft => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>"##,
+            Self::ChevronRight => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"##,
+            Self::ChevronDown => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"##,
+            Self::ChevronUp => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>"##,
+            Self::ScrollbarCaretUp => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000"><path d="M9.77 4.19A2.75 2.75 0 0 1 14.23 4.19L23.48 16.97A2.75 2.75 0 0 1 21.25 21.33L2.75 21.33A2.75 2.75 0 0 1 0.52 16.97Z"/></svg>"##,
+            Self::ScrollbarCaretDown => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000"><path d="M14.23 19.81A2.75 2.75 0 0 1 9.77 19.81L0.52 7.03A2.75 2.75 0 0 1 2.75 2.67L21.25 2.67A2.75 2.75 0 0 1 23.48 7.03Z"/></svg>"##,
+            Self::FileText => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>"##,
+            Self::SlidersHorizontal => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>"##,
+            Self::PanelTop => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/></svg>"##,
+            Self::Keyboard => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.01"/><path d="M10 8h.01"/><path d="M14 8h.01"/><path d="M18 8h.01"/><path d="M8 12h.01"/><path d="M12 12h.01"/><path d="M16 12h.01"/><path d="M7 16h10"/></svg>"##,
+            Self::WindowMinimize => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.25" stroke-linecap="square"><path d="M3.5 8.5h9"/></svg>"##,
+            Self::WindowMaximize => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.2" stroke-linejoin="miter"><rect x="3.5" y="3.5" width="9" height="9"/></svg>"##,
+            Self::WindowRestore => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.2" stroke-linejoin="miter"><rect x="3.5" y="5.5" width="7" height="7"/><path d="M5.5 5.5v-2h7v7h-2"/></svg>"##,
+            Self::WindowClose => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.25" stroke-linecap="square"><path d="M3.75 3.75l8.5 8.5"/><path d="M12.25 3.75l-8.5 8.5"/></svg>"##,
+            Self::Spacer => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 17v1c0 .5-.5 1-1 1H3c-.5 0-1-.5-1-1v-1"/><path d="M8 12h8" stroke-dasharray="2 3"/></svg>"##,
+        }
+    }
+}
+
+#[derive(IntoElement)]
+pub struct VectorIcon {
+    glyph: IconGlyph,
+    size_px: f32,
+    color: Option<Hsla>,
+    rotation_rad: f32,
+    scale: f32,
+    opacity: f32,
+}
+
+impl VectorIcon {
+    pub fn new(glyph: IconGlyph) -> Self {
+        Self {
+            glyph,
+            size_px: 16.0,
+            color: None,
+            rotation_rad: 0.0,
+            scale: 1.0,
+            opacity: 1.0,
+        }
+    }
+
+    pub fn size(mut self, size_px: f32) -> Self {
+        self.size_px = size_px;
+        self
+    }
+
+    pub fn stroke_width(self, _stroke_width: f32) -> Self {
+        self
+    }
+
+    pub fn color(mut self, color: impl Into<Hsla>) -> Self {
+        self.color = Some(color.into());
+        self
+    }
+
+    pub fn rotate(mut self, angle_rad: f32) -> Self {
+        self.rotation_rad = angle_rad;
+        self
+    }
+
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+}
+
+impl RenderOnce for VectorIcon {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let glyph = self.glyph;
+        let explicit_color = self.color;
+        let rotation_rad = self.rotation_rad;
+        let scale = self.scale;
+        let opacity = self.opacity.clamp(0.0, 1.0);
+
+        div()
+            .w(px(self.size_px))
+            .h(px(self.size_px))
+            .flex_shrink_0()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        if opacity <= f32::EPSILON || scale <= f32::EPSILON {
+                            return;
+                        }
+                        let mut color = explicit_color.unwrap_or_else(|| window.text_style().color);
+                        color.a *= opacity;
+                        let transformation = icon_transform_matrix(
+                            bounds.center(),
+                            window.scale_factor(),
+                            rotation_rad,
+                            scale,
+                        );
+                        let _ = window.paint_svg(
+                            bounds,
+                            SharedString::from(glyph.cache_key()),
+                            Some(glyph.svg_bytes()),
+                            transformation,
+                            color,
+                            cx,
+                        );
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
+pub const ABOUT_APP_ICON_SIZE_PX: f32 = 64.0;
+const APP_ICON_SVG: &[u8] = include_bytes!("../../../../assets/icon.svg");
+const MAX_CACHED_APP_ICON_SCALES: usize = 8;
+
+/// Crisp DPI-aware full-color brand icon rasterized at exact device-pixel dimensions from `assets/icon.svg`.
+#[derive(IntoElement)]
+pub struct AppIcon {
+    size_px: f32,
+}
+
+impl AppIcon {
+    pub const fn new(size_px: f32) -> Self {
+        Self { size_px }
+    }
+
+    pub const fn size_px(&self) -> f32 {
+        self.size_px
+    }
+
+    pub fn rasterize(
+        &self,
+        scale_factor: f32,
+        svg_renderer: &SvgRenderer,
+    ) -> Option<Arc<RenderImage>> {
+        static CACHE: OnceLock<Mutex<HashMap<i32, Arc<RenderImage>>>> = OnceLock::new();
+
+        if !self.size_px.is_finite() || self.size_px <= 0.0 {
+            return None;
+        }
+        let safe_scale = if scale_factor.is_finite() {
+            scale_factor.max(0.25)
+        } else {
+            1.0
+        };
+        let device_px = (self.size_px * safe_scale).round().clamp(1.0, 2048.0) as i32;
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+        if let Ok(guard) = cache.lock()
+            && let Some(existing) = guard.get(&device_px)
+        {
+            return Some(Arc::clone(existing));
+        }
+
+        let parsed = svg_renderer.parse_svg(APP_ICON_SVG).ok()?;
+        let target_size =
+            SvgSize::ExactSize(size(DevicePixels(device_px), DevicePixels(device_px)));
+        let rendered = svg_renderer.render_parsed(&parsed, target_size).ok()?;
+
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= MAX_CACHED_APP_ICON_SCALES && !guard.contains_key(&device_px) {
+                guard.clear();
+            }
+            let entry = guard
+                .entry(device_px)
+                .or_insert_with(|| Arc::clone(&rendered));
+            return Some(Arc::clone(entry));
+        }
+
+        Some(rendered)
+    }
+}
+
+impl RenderOnce for AppIcon {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let render_img = self.rasterize(window.scale_factor(), &cx.svg_renderer());
+        let size_px = self.size_px;
+        div()
+            .w(px(size_px))
+            .h(px(size_px))
+            .flex_shrink_0()
+            .when_some(render_img, |slot, image| {
+                slot.child(img(image).w(px(size_px)).h(px(size_px)).flex_shrink_0())
+            })
+    }
+}
+
+/// Builds a physical-pixel 2D rotation + uniform scale matrix around `center` for `Window::paint_svg`.
+pub fn icon_transform_matrix(
+    center: Point<Pixels>,
+    scale_factor: f32,
+    angle_rad: f32,
+    scale: f32,
+) -> TransformationMatrix {
+    if angle_rad.abs() <= f32::EPSILON && (scale - 1.0).abs() <= f32::EPSILON {
+        return TransformationMatrix::unit();
+    }
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    let rs = scale * cos_a;
+    let ss = scale * sin_a;
+    let cx_phys = f32::from(center.x) * scale_factor;
+    let cy_phys = f32::from(center.y) * scale_factor;
+    TransformationMatrix {
+        rotation_scale: [[rs, -ss], [ss, rs]],
+        translation: [
+            cx_phys * (1.0 - rs) + cy_phys * ss,
+            cy_phys * (1.0 - rs) - cx_phys * ss,
+        ],
+    }
+}
+
+/// Builds a physical-pixel 2D rotation matrix around `center` for `Window::paint_svg`.
+pub fn icon_rotation_matrix(
+    center: Point<Pixels>,
+    scale_factor: f32,
+    angle_rad: f32,
+) -> TransformationMatrix {
+    icon_transform_matrix(center, scale_factor, angle_rad, 1.0)
+}
+
+/// Computes the vertical offset (`delta_y`) needed so GPUI's `ShapedLine::paint` aligns a
+/// single-line UI control label's optical glyph height (weighted `2:1` between `cap_height`
+/// and `x_height`) with the geometric vertical center of its line box.
+pub fn optical_baseline_delta(
+    ascent: Pixels,
+    descent: Pixels,
+    cap_height: Pixels,
+    x_height: Pixels,
+) -> Pixels {
+    if cap_height <= px(0.0) {
+        return px(0.0);
+    }
+    let optical_height = if x_height > px(0.0) && x_height <= cap_height {
+        (cap_height * 2.0 + x_height) / 3.0
+    } else {
+        cap_height
+    };
+    (optical_height - (ascent - descent)) * 0.5
+}
+
+/// Resolves `cap_height` and `x_height` for a shaped line's primary font (or the active
+/// `window.text_style()` fallback) and returns [`optical_baseline_delta`].
+pub fn resolve_optical_baseline_delta(
+    ascent: Pixels,
+    descent: Pixels,
+    font_size: Pixels,
+    first_run_font_id: Option<gpui::FontId>,
+    window: &Window,
+) -> Pixels {
+    let font_id = first_run_font_id.unwrap_or_else(|| {
+        window
+            .text_system()
+            .resolve_font(&window.text_style().font())
+    });
+    let cap_height = window.text_system().cap_height(font_id, font_size);
+    let x_height = window.text_system().x_height(font_id, font_size);
+    optical_baseline_delta(ascent, descent, cap_height, x_height)
+}
+
+/// Single-line label element for tabs, buttons, dropdown triggers, and menu items.
+///
+/// Preserves GPUI's exact `TextLayout` measurement, truncation, and `:hover` color inheritance
+/// while shifting the painted baseline from DirectWrite's `ascent - descent` box center to the
+/// font's optical `cap_height` / `x_height` center.
+pub struct UiLabel {
+    text: SharedString,
+}
+
+impl UiLabel {
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self { text: text.into() }
+    }
+
+    pub fn shift_bounds(bounds: Bounds<Pixels>, delta_y: Pixels) -> Bounds<Pixels> {
+        Bounds::new(
+            point(bounds.origin.x, bounds.origin.y + delta_y),
+            bounds.size,
+        )
+    }
+}
+
+impl Element for UiLabel {
+    type RequestLayoutState = TextLayout;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        <SharedString as Element>::request_layout(&mut self.text, id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        text_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let delta_y = text_layout
+            .line_layout_for_index(0)
+            .map(|line| {
+                resolve_optical_baseline_delta(
+                    line.ascent(),
+                    line.descent(),
+                    line.font_size(),
+                    line.runs().first().map(|run| run.font_id),
+                    window,
+                )
+            })
+            .unwrap_or(px(0.0));
+        let shifted = Self::shift_bounds(bounds, delta_y);
+        <SharedString as Element>::prepaint(
+            &mut self.text,
+            id,
+            inspector_id,
+            shifted,
+            text_layout,
+            window,
+            cx,
+        )
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        text_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        <SharedString as Element>::paint(
+            &mut self.text,
+            id,
+            inspector_id,
+            bounds,
+            text_layout,
+            prepaint,
+            window,
+            cx,
+        );
+    }
+}

@@ -1,0 +1,713 @@
+use gpui::{App, Context, FocusHandle, IntoElement, Render, RenderImage, SharedString, Window};
+use std::rc::Rc;
+use std::sync::Arc;
+use vetra_core::{BrowserState, Language, ShortcutAction, ShortcutBindings, TabId, TabLifecycle};
+
+use crate::widgets::{
+    IconGlyph, MENU_POPUP_DEFAULT_WIDTH, MenuItem, PopupShell, UiPalette, menu_popup_height,
+    sync_window_hover_state,
+};
+
+pub const MENU_POPUP_WIDTH: f32 = MENU_POPUP_DEFAULT_WIDTH;
+pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(6, 3);
+
+pub const TOOLBAR_CONTEXT_MENU_WIDTH: f32 = 220.0;
+
+pub fn toolbar_context_menu_height(has_remove_item: bool, has_hide_when_empty: bool) -> f32 {
+    if has_remove_item {
+        let items = if has_hide_when_empty { 3 } else { 2 };
+        menu_popup_height(items, 1)
+    } else {
+        menu_popup_height(1, 0)
+    }
+}
+
+pub const TAB_CONTEXT_MENU_WIDTH: f32 = 260.0;
+pub const TAB_CONTEXT_MENU_HEIGHT: f32 = menu_popup_height(10, 3);
+
+pub const NAV_HISTORY_MENU_WIDTH: f32 = 260.0;
+pub const NAV_HISTORY_MENU_MAX_ITEMS: usize = 12;
+
+pub fn compute_nav_history_menu_height(entry_count: usize) -> f32 {
+    let history_rows = if entry_count == 0 {
+        1
+    } else {
+        entry_count.min(NAV_HISTORY_MENU_MAX_ITEMS)
+    };
+    // History rows (or 1 muted "No pages" row) + 1 divider + 1 customize row.
+    menu_popup_height(history_rows + 1, 1)
+}
+
+pub struct MenuPopupView {
+    focus_handle: FocusHandle,
+    palette: UiPalette,
+    language: Language,
+    new_window_hint: Option<SharedString>,
+    history_hint: Option<SharedString>,
+    settings_hint: Option<SharedString>,
+    exit_hint: Option<SharedString>,
+    customizing_toolbar: bool,
+    on_new_window: Rc<dyn Fn(&mut App)>,
+    on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
+    on_open_history: Rc<dyn Fn(&mut App)>,
+    on_open_settings: Rc<dyn Fn(&mut App)>,
+    on_open_about: Rc<dyn Fn(&mut App)>,
+    on_exit: Rc<dyn Fn(&mut App)>,
+}
+
+impl MenuPopupView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        palette: UiPalette,
+        language: Language,
+        new_window_hint: Option<SharedString>,
+        history_hint: Option<SharedString>,
+        settings_hint: Option<SharedString>,
+        exit_hint: Option<SharedString>,
+        customizing_toolbar: bool,
+        on_new_window: Rc<dyn Fn(&mut App)>,
+        on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
+        on_open_history: Rc<dyn Fn(&mut App)>,
+        on_open_settings: Rc<dyn Fn(&mut App)>,
+        on_open_about: Rc<dyn Fn(&mut App)>,
+        on_exit: Rc<dyn Fn(&mut App)>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+
+        Self {
+            focus_handle,
+            palette,
+            language,
+            new_window_hint,
+            history_hint,
+            settings_hint,
+            exit_hint,
+            customizing_toolbar,
+            on_new_window,
+            on_toggle_customize_toolbar,
+            on_open_history,
+            on_open_settings,
+            on_open_about,
+            on_exit,
+        }
+    }
+
+    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        cx.notify();
+    }
+
+    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.language = language;
+        cx.notify();
+    }
+
+    pub fn set_new_window_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
+        self.new_window_hint = hint;
+        cx.notify();
+    }
+
+    pub fn set_history_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
+        self.history_hint = hint;
+        cx.notify();
+    }
+
+    pub fn set_settings_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
+        self.settings_hint = hint;
+        cx.notify();
+    }
+
+    pub fn set_exit_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
+        self.exit_hint = hint;
+        cx.notify();
+    }
+
+    pub fn set_customizing_toolbar(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.customizing_toolbar = active;
+        cx.notify();
+    }
+}
+
+impl Render for MenuPopupView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
+        let p = self.palette;
+        let strings = self.language.strings();
+        let on_new_window = self.on_new_window.clone();
+        let on_customize = self.on_toggle_customize_toolbar.clone();
+        let on_history = self.on_open_history.clone();
+        let on_settings = self.on_open_settings.clone();
+        let on_about = self.on_open_about.clone();
+        let on_exit = self.on_exit.clone();
+        let customize_label = if self.customizing_toolbar {
+            strings.menu_done_customizing
+        } else {
+            strings.menu_customize_toolbar
+        };
+        let mut new_window_item = MenuItem::new("menu-new-window", strings.menu_new_window)
+            .palette(p)
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                window.remove_window();
+                on_new_window(cx);
+            }));
+        if let Some(ref hint) = self.new_window_hint {
+            new_window_item = new_window_item.hint(hint.clone());
+        }
+        let mut history_item = MenuItem::new("menu-history", strings.menu_history)
+            .palette(p)
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                window.remove_window();
+                on_history(cx);
+            }));
+        if let Some(ref hint) = self.history_hint {
+            history_item = history_item.hint(hint.clone());
+        }
+        let mut settings_item = MenuItem::new("menu-settings", strings.menu_settings)
+            .palette(p)
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                window.remove_window();
+                on_settings(cx);
+            }));
+        if let Some(ref hint) = self.settings_hint {
+            settings_item = settings_item.hint(hint.clone());
+        }
+
+        let mut exit_item = MenuItem::new("menu-exit", strings.menu_exit)
+            .palette(p)
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                window.remove_window();
+                on_exit(cx);
+            }));
+        if let Some(ref hint) = self.exit_hint {
+            exit_item = exit_item.hint(hint.clone());
+        }
+
+        PopupShell::new(self.focus_handle.clone())
+            .palette(p)
+            .item(new_window_item)
+            .divider()
+            .item(
+                MenuItem::new("menu-customize-toolbar", customize_label)
+                    .palette(p)
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.remove_window();
+                        on_customize(cx);
+                    })),
+            )
+            .divider()
+            .item(history_item)
+            .item(settings_item)
+            .item(
+                MenuItem::new("menu-about", strings.menu_about)
+                    .palette(p)
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.remove_window();
+                        on_about(cx);
+                    })),
+            )
+            .divider()
+            .item(exit_item)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabContextAction {
+    NewTabRight,
+    Reload,
+    Duplicate,
+    CopyAddress,
+    UnloadTab,
+    UnloadOtherTabs,
+    CloseTab,
+    CloseOtherTabs,
+    CloseTabsToRight,
+    CustomizeToolbar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabContextMenuFlags {
+    pub can_reload: bool,
+    pub can_copy_address: bool,
+    pub can_unload_tab: bool,
+    pub can_unload_others: bool,
+    pub can_close_others: bool,
+    pub can_close_right: bool,
+}
+
+pub fn resolve_tab_context_menu_flags(
+    state: &BrowserState,
+    tab_id: TabId,
+) -> Option<TabContextMenuFlags> {
+    let idx = state.tabs.iter().position(|t| t.id == tab_id)?;
+    let tab = &state.tabs[idx];
+    let is_internal = tab.is_internal();
+    Some(TabContextMenuFlags {
+        can_reload: !is_internal,
+        can_copy_address: !tab.url.trim().is_empty(),
+        can_unload_tab: !is_internal && tab.lifecycle != TabLifecycle::Unloaded,
+        can_unload_others: state.can_unload_other_tabs(tab_id),
+        can_close_others: state.tabs.len() > 1,
+        can_close_right: idx + 1 < state.tabs.len(),
+    })
+}
+
+pub fn clamp_context_menu_origin(
+    cursor_x: f32,
+    cursor_y: f32,
+    popup_w: f32,
+    popup_h: f32,
+    area_x: f32,
+    area_y: f32,
+    area_w: f32,
+    area_h: f32,
+) -> (f32, f32) {
+    const EDGE_MARGIN_PX: f32 = 4.0;
+    let min_x = area_x + EDGE_MARGIN_PX;
+    let min_y = area_y + EDGE_MARGIN_PX;
+    let max_right = area_x + area_w - EDGE_MARGIN_PX;
+    let max_bottom = area_y + area_h - EDGE_MARGIN_PX;
+
+    let x = if cursor_x + popup_w > max_right {
+        (max_right - popup_w).max(min_x)
+    } else {
+        cursor_x.max(min_x)
+    };
+    let y = if cursor_y + popup_h > max_bottom {
+        (cursor_y - popup_h).max(min_y)
+    } else {
+        cursor_y.max(min_y)
+    };
+    (x, y)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TabContextMenuHints {
+    pub reload: Option<SharedString>,
+    pub duplicate: Option<SharedString>,
+    pub unload_tab: Option<SharedString>,
+    pub unload_others: Option<SharedString>,
+    pub close_tab: Option<SharedString>,
+    pub close_others: Option<SharedString>,
+    pub close_right: Option<SharedString>,
+}
+
+pub fn resolve_tab_context_menu_hints(shortcuts: &ShortcutBindings) -> TabContextMenuHints {
+    TabContextMenuHints {
+        reload: shortcuts
+            .primary_display(ShortcutAction::ReloadTab)
+            .map(SharedString::from),
+        duplicate: shortcuts
+            .primary_display(ShortcutAction::DuplicateTab)
+            .map(SharedString::from),
+        unload_tab: shortcuts
+            .primary_display(ShortcutAction::UnloadTab)
+            .map(SharedString::from),
+        unload_others: shortcuts
+            .primary_display(ShortcutAction::UnloadOtherTabs)
+            .map(SharedString::from),
+        close_tab: shortcuts
+            .primary_display(ShortcutAction::CloseTab)
+            .map(SharedString::from),
+        close_others: shortcuts
+            .primary_display(ShortcutAction::CloseOtherTabs)
+            .map(SharedString::from),
+        close_right: shortcuts
+            .primary_display(ShortcutAction::CloseTabsToRight)
+            .map(SharedString::from),
+    }
+}
+
+pub struct TabContextMenuView {
+    focus_handle: FocusHandle,
+    palette: UiPalette,
+    language: Language,
+    flags: TabContextMenuFlags,
+    hints: TabContextMenuHints,
+    customizing_toolbar: bool,
+    on_action: Rc<dyn Fn(TabContextAction, &mut App)>,
+}
+
+impl TabContextMenuView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        palette: UiPalette,
+        language: Language,
+        flags: TabContextMenuFlags,
+        hints: TabContextMenuHints,
+        customizing_toolbar: bool,
+        on_action: Rc<dyn Fn(TabContextAction, &mut App)>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+
+        Self {
+            focus_handle,
+            palette,
+            language,
+            flags,
+            hints,
+            customizing_toolbar,
+            on_action,
+        }
+    }
+
+    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        cx.notify();
+    }
+
+    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.language = language;
+        cx.notify();
+    }
+
+    pub fn set_hints(&mut self, hints: TabContextMenuHints, cx: &mut Context<Self>) {
+        self.hints = hints;
+        cx.notify();
+    }
+}
+
+impl Render for TabContextMenuView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let strings = self.language.strings();
+        let flags = self.flags;
+        let hints = self.hints.clone();
+        let make_item = |id: &'static str,
+                         label: &'static str,
+                         hint: Option<SharedString>,
+                         enabled: bool,
+                         action: TabContextAction| {
+            let cb = self.on_action.clone();
+            let mut item = MenuItem::new(id, label)
+                .palette(p)
+                .disabled(!enabled)
+                .on_click(cx.listener(move |_this, _, window, cx| {
+                    window.remove_window();
+                    cb(action, cx);
+                }));
+            if let Some(h) = hint {
+                item = item.hint(h);
+            }
+            item
+        };
+
+        PopupShell::new(self.focus_handle.clone())
+            .palette(p)
+            .item(make_item(
+                "tab-ctx-new-right",
+                strings.tab_menu_new_tab_right,
+                None,
+                true,
+                TabContextAction::NewTabRight,
+            ))
+            .item(make_item(
+                "tab-ctx-reload",
+                strings.tab_menu_reload,
+                hints.reload,
+                flags.can_reload,
+                TabContextAction::Reload,
+            ))
+            .item(make_item(
+                "tab-ctx-duplicate",
+                strings.tab_menu_duplicate,
+                hints.duplicate,
+                true,
+                TabContextAction::Duplicate,
+            ))
+            .item(make_item(
+                "tab-ctx-copy-url",
+                strings.tab_menu_copy_url,
+                None,
+                flags.can_copy_address,
+                TabContextAction::CopyAddress,
+            ))
+            .divider()
+            .item(make_item(
+                "tab-ctx-unload",
+                strings.tab_menu_unload,
+                hints.unload_tab,
+                flags.can_unload_tab,
+                TabContextAction::UnloadTab,
+            ))
+            .item(make_item(
+                "tab-ctx-unload-others",
+                strings.tab_menu_unload_others,
+                hints.unload_others,
+                flags.can_unload_others,
+                TabContextAction::UnloadOtherTabs,
+            ))
+            .divider()
+            .item(make_item(
+                "tab-ctx-close",
+                strings.tab_menu_close,
+                hints.close_tab,
+                true,
+                TabContextAction::CloseTab,
+            ))
+            .item(make_item(
+                "tab-ctx-close-others",
+                strings.tab_menu_close_others,
+                hints.close_others,
+                flags.can_close_others,
+                TabContextAction::CloseOtherTabs,
+            ))
+            .item(make_item(
+                "tab-ctx-close-right",
+                strings.tab_menu_close_right,
+                hints.close_right,
+                flags.can_close_right,
+                TabContextAction::CloseTabsToRight,
+            ))
+            .divider()
+            .item(make_item(
+                "tab-ctx-customize-toolbar",
+                if self.customizing_toolbar {
+                    strings.menu_done_customizing
+                } else {
+                    strings.menu_customize_toolbar
+                },
+                None,
+                true,
+                TabContextAction::CustomizeToolbar,
+            ))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavHistoryDirection {
+    Back,
+    Forward,
+}
+
+#[derive(Clone)]
+pub struct NavHistoryMenuEntry {
+    pub delta: isize,
+    pub title: SharedString,
+    pub favicon: Option<Arc<RenderImage>>,
+    pub icon: Option<IconGlyph>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavHistoryMenuAction {
+    GoToDelta(isize),
+    CustomizeToolbar,
+}
+
+pub struct NavHistoryMenuView {
+    focus_handle: FocusHandle,
+    palette: UiPalette,
+    language: Language,
+    direction: NavHistoryDirection,
+    entries: Vec<NavHistoryMenuEntry>,
+    on_action: Rc<dyn Fn(NavHistoryMenuAction, &mut App)>,
+}
+
+impl NavHistoryMenuView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        palette: UiPalette,
+        language: Language,
+        direction: NavHistoryDirection,
+        entries: Vec<NavHistoryMenuEntry>,
+        on_action: Rc<dyn Fn(NavHistoryMenuAction, &mut App)>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+
+        Self {
+            focus_handle,
+            palette,
+            language,
+            direction,
+            entries,
+            on_action,
+        }
+    }
+
+    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        cx.notify();
+    }
+
+    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.language = language;
+        cx.notify();
+    }
+
+    pub fn set_entries(&mut self, entries: Vec<NavHistoryMenuEntry>, cx: &mut Context<Self>) {
+        self.entries = entries;
+        cx.notify();
+    }
+}
+
+impl Render for NavHistoryMenuView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
+        let p = self.palette;
+        let strings = self.language.strings();
+        let dir_tag = match self.direction {
+            NavHistoryDirection::Back => "back",
+            NavHistoryDirection::Forward => "forward",
+        };
+        let mut shell = PopupShell::new(self.focus_handle.clone()).palette(p);
+
+        if self.entries.is_empty() {
+            let empty_id =
+                gpui::ElementId::Name(SharedString::from(format!("nav-hist-empty-{dir_tag}")));
+            shell = shell.item(
+                MenuItem::new(empty_id, strings.nav_menu_empty)
+                    .palette(p)
+                    .disabled(true),
+            );
+        } else {
+            for (idx, entry) in self
+                .entries
+                .iter()
+                .take(NAV_HISTORY_MENU_MAX_ITEMS)
+                .enumerate()
+            {
+                let delta = entry.delta;
+                let title = entry.title.clone();
+                let favicon = entry.favicon.clone();
+                let cb = self.on_action.clone();
+                let id =
+                    gpui::ElementId::Name(SharedString::from(format!("nav-hist-{dir_tag}-{idx}")));
+                let on_click = cx.listener(move |_this, _, window, cx| {
+                    window.remove_window();
+                    cb(NavHistoryMenuAction::GoToDelta(delta), cx);
+                });
+                let mut item = MenuItem::new(id, title).palette(p).on_click(on_click);
+                if let Some(fav) = favicon {
+                    item = item.image(fav);
+                } else {
+                    item = item.icon(entry.icon.unwrap_or(IconGlyph::Globe));
+                }
+                shell = shell.item(item);
+            }
+        }
+
+        let customize_cb = self.on_action.clone();
+        let customize_id =
+            gpui::ElementId::Name(SharedString::from(format!("nav-hist-customize-{dir_tag}")));
+        let on_customize = cx.listener(move |_this, _, window, cx| {
+            window.remove_window();
+            customize_cb(NavHistoryMenuAction::CustomizeToolbar, cx);
+        });
+
+        shell.divider().item(
+            MenuItem::new(customize_id, strings.menu_customize_toolbar)
+                .palette(p)
+                .on_click(on_customize),
+        )
+    }
+}
+
+pub struct ToolbarContextMenuView {
+    focus_handle: FocusHandle,
+    palette: UiPalette,
+    language: Language,
+    customizing_toolbar: bool,
+    on_toggle_customize: Rc<dyn Fn(&mut App)>,
+    on_remove_item: Option<Rc<dyn Fn(&mut App)>>,
+    hide_when_empty: Option<(bool, Rc<dyn Fn(&mut App)>)>,
+}
+
+impl ToolbarContextMenuView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        palette: UiPalette,
+        language: Language,
+        customizing_toolbar: bool,
+        on_toggle_customize: Rc<dyn Fn(&mut App)>,
+        on_remove_item: Option<Rc<dyn Fn(&mut App)>>,
+        hide_when_empty: Option<(bool, Rc<dyn Fn(&mut App)>)>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            palette,
+            language,
+            customizing_toolbar,
+            on_toggle_customize,
+            on_remove_item,
+            hide_when_empty,
+        }
+    }
+
+    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        cx.notify();
+    }
+
+    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.language = language;
+        cx.notify();
+    }
+
+    pub fn set_customizing_toolbar(&mut self, customizing_toolbar: bool, cx: &mut Context<Self>) {
+        self.customizing_toolbar = customizing_toolbar;
+        if !customizing_toolbar {
+            self.on_remove_item = None;
+            self.hide_when_empty = None;
+        }
+        cx.notify();
+    }
+}
+
+impl Render for ToolbarContextMenuView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
+        let p = self.palette;
+        let strings = self.language.strings();
+        let on_toggle = self.on_toggle_customize.clone();
+        let toggle_label = if self.customizing_toolbar {
+            strings.menu_done_customizing
+        } else {
+            strings.menu_customize_toolbar
+        };
+
+        let mut shell = PopupShell::new(self.focus_handle.clone()).palette(p);
+        if self.customizing_toolbar
+            && let Some(on_remove) = self.on_remove_item.clone()
+        {
+            shell = shell.item(
+                MenuItem::new("toolbar-menu-remove-item", strings.menu_remove_toolbar_item)
+                    .palette(p)
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.remove_window();
+                        on_remove(cx);
+                    })),
+            );
+            if let Some((checked, on_toggle_hide)) = self.hide_when_empty.clone() {
+                shell = shell.item(
+                    MenuItem::new(
+                        "toolbar-menu-hide-when-empty",
+                        strings.nav_menu_hide_when_empty,
+                    )
+                    .palette(p)
+                    .checked(checked)
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        window.remove_window();
+                        on_toggle_hide(cx);
+                    })),
+                );
+            }
+            shell = shell.divider();
+        }
+
+        shell.item(
+            MenuItem::new("toolbar-menu-customize", toggle_label)
+                .palette(p)
+                .on_click(cx.listener(move |_this, _, window, cx| {
+                    window.remove_window();
+                    on_toggle(cx);
+                })),
+        )
+    }
+}

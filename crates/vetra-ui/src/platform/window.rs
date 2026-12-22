@@ -1,0 +1,961 @@
+use gpui::{Window, WindowBounds};
+#[cfg(target_os = "windows")]
+use raw_window_handle::HasWindowHandle;
+#[cfg(target_os = "windows")]
+use std::cell::{Cell, RefCell};
+use std::sync::Mutex;
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicBool, Ordering};
+use tracing::warn;
+use vetra_core::WindowControlsSide;
+
+use crate::WINDOW_CONTROLS_TOTAL_WIDTH_PX;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SavedWin32Placement {
+    #[cfg(target_os = "windows")]
+    style: isize,
+    #[cfg(target_os = "windows")]
+    x: i32,
+    #[cfg(target_os = "windows")]
+    y: i32,
+    #[cfg(target_os = "windows")]
+    width: i32,
+    #[cfg(target_os = "windows")]
+    height: i32,
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn notify_windows_taskbar_fullscreen(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    fullscreen: bool,
+) {
+    use windows_sys::Win32::Foundation::{BOOL, HWND};
+    use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows_sys::core::{GUID, HRESULT};
+
+    #[repr(C)]
+    struct ITaskbarList2 {
+        lp_vtbl: *const ITaskbarList2Vtbl,
+    }
+
+    #[repr(C)]
+    struct ITaskbarList2Vtbl {
+        query_interface: unsafe extern "system" fn(
+            *mut ITaskbarList2,
+            *const GUID,
+            *mut *mut core::ffi::c_void,
+        ) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut ITaskbarList2) -> u32,
+        release: unsafe extern "system" fn(*mut ITaskbarList2) -> u32,
+        hr_init: unsafe extern "system" fn(*mut ITaskbarList2) -> HRESULT,
+        add_tab: unsafe extern "system" fn(*mut ITaskbarList2, HWND) -> HRESULT,
+        delete_tab: unsafe extern "system" fn(*mut ITaskbarList2, HWND) -> HRESULT,
+        activate_tab: unsafe extern "system" fn(*mut ITaskbarList2, HWND) -> HRESULT,
+        set_active_alt: unsafe extern "system" fn(*mut ITaskbarList2, HWND) -> HRESULT,
+        mark_fullscreen_window:
+            unsafe extern "system" fn(*mut ITaskbarList2, HWND, BOOL) -> HRESULT,
+    }
+
+    const CLSID_TASKBAR_LIST: GUID = GUID {
+        data1: 0x56FD_F344,
+        data2: 0xFD6D,
+        data3: 0x11D0,
+        data4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+    };
+    const IID_ITASKBAR_LIST2: GUID = GUID {
+        data1: 0x602D_4995,
+        data2: 0xB13A,
+        data3: 0x429B,
+        data4: [0xA6, 0x6E, 0x19, 0x35, 0xE4, 0x4F, 0x43, 0x17],
+    };
+
+    struct CachedTaskbarList(*mut ITaskbarList2);
+
+    impl Drop for CachedTaskbarList {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtbl = (*self.0).lp_vtbl;
+                    if !vtbl.is_null() {
+                        let _ = ((*vtbl).release)(self.0);
+                    }
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static TASKBAR_LIST: Cell<Option<*mut ITaskbarList2>> = const { Cell::new(None) };
+        static TASKBAR_LIST_GUARD: RefCell<Option<CachedTaskbarList>> = const { RefCell::new(None) };
+    }
+
+    TASKBAR_LIST.with(|slot| unsafe {
+        let taskbar = match slot.get() {
+            Some(existing) if !existing.is_null() => existing,
+            _ => {
+                let mut raw_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    &CLSID_TASKBAR_LIST,
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    &IID_ITASKBAR_LIST2,
+                    &mut raw_ptr,
+                );
+                if hr < 0 || raw_ptr.is_null() {
+                    return;
+                }
+                let created = raw_ptr.cast::<ITaskbarList2>();
+                let vtbl = (*created).lp_vtbl;
+                if vtbl.is_null() || ((*vtbl).hr_init)(created) < 0 {
+                    if !vtbl.is_null() {
+                        let _ = ((*vtbl).release)(created);
+                    }
+                    return;
+                }
+                slot.set(Some(created));
+                TASKBAR_LIST_GUARD.with(|guard| {
+                    *guard.borrow_mut() = Some(CachedTaskbarList(created));
+                });
+                created
+            }
+        };
+        let vtbl = (*taskbar).lp_vtbl;
+        if !vtbl.is_null() {
+            let _ = ((*vtbl).mark_fullscreen_window)(taskbar, hwnd, i32::from(fullscreen));
+        }
+    });
+}
+
+pub(crate) fn finalize_win32_fullscreen_transition(
+    hwnd_raw: usize,
+    fullscreen: bool,
+    notify_taskbar: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetClientRect, GetWindowLongPtrW, HWND_TOP, IsWindow, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+            WS_MAXIMIZE,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            if fullscreen {
+                // `gpui_platform_windows::toggle_fullscreen` keeps `WS_MAXIMIZE` set if the
+                // window was maximized beforehand; clear it while fullscreen so Windows Shell
+                // treats the window as a true full-monitor surface rather than a maximized frame.
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                if (style & (WS_MAXIMIZE as isize)) != 0 {
+                    let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_MAXIMIZE as isize));
+                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut info: MONITORINFO = std::mem::zeroed();
+                    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(monitor, &mut info) != 0 {
+                        let rc = info.rcMonitor;
+                        let monitor_w = rc.right - rc.left;
+                        let monitor_h = rc.bottom - rc.top;
+                        let mut client_rc = RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        };
+                        let already_sized = GetClientRect(hwnd, &mut client_rc) != 0
+                            && (client_rc.right - client_rc.left) == monitor_w
+                            && (client_rc.bottom - client_rc.top) == monitor_h;
+                        let flags = if already_sized {
+                            SWP_FRAMECHANGED
+                                | SWP_NOACTIVATE
+                                | SWP_NOZORDER
+                                | SWP_NOMOVE
+                                | SWP_NOSIZE
+                        } else {
+                            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER
+                        };
+                        let _ = SetWindowPos(
+                            hwnd, HWND_TOP, rc.left, rc.top, monitor_w, monitor_h, flags,
+                        );
+                    }
+                }
+            }
+            if notify_taskbar {
+                notify_windows_taskbar_fullscreen(hwnd, fullscreen);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, fullscreen, notify_taskbar);
+    }
+}
+
+pub(crate) fn apply_background_test_window_fullscreen(
+    hwnd_raw: usize,
+    fullscreen: bool,
+    saved_slot: &Mutex<Option<SavedWin32Placement>>,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, IsWindow, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_CAPTION,
+            WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            if fullscreen {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if GetWindowRect(hwnd, &mut rc) != 0 {
+                    saved_slot
+                        .lock()
+                        .expect("background test fullscreen placement lock")
+                        .get_or_insert(SavedWin32Placement {
+                            style,
+                            x: rc.left,
+                            y: rc.top,
+                            width: rc.right - rc.left,
+                            height: rc.bottom - rc.top,
+                        });
+                }
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+                let mut info: MONITORINFO = std::mem::zeroed();
+                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(monitor, &mut info) != 0 {
+                    let monitor_w = info.rcMonitor.right - info.rcMonitor.left;
+                    let monitor_h = info.rcMonitor.bottom - info.rcMonitor.top;
+                    let strip_mask = (WS_CAPTION
+                        | WS_THICKFRAME
+                        | WS_SYSMENU
+                        | WS_MINIMIZEBOX
+                        | WS_MAXIMIZEBOX
+                        | WS_MAXIMIZE) as isize;
+                    let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style & !strip_mask);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_BOTTOM,
+                        rc.left,
+                        rc.top,
+                        monitor_w,
+                        monitor_h,
+                        SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                }
+            } else if let Some(saved) = saved_slot
+                .lock()
+                .expect("background test fullscreen placement lock")
+                .take()
+            {
+                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, saved.style);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    saved.x,
+                    saved.y,
+                    saved.width,
+                    saved.height,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, fullscreen, saved_slot);
+    }
+}
+
+pub(crate) fn show_window_in_background_test_mode(hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, HWND_BOTTOM, IsWindow, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_ex_style = (ex_style & !(WS_EX_APPWINDOW as isize))
+                | (WS_EX_TOOLWINDOW as isize)
+                | (WS_EX_NOACTIVATE as isize);
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+            let slot = ((std::process::id() / 4) % 64) as i32;
+            let tile_x = -31_000 + (slot % 8) * 2_800;
+            let tile_y = -31_000 + (slot / 8) * 1_700;
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                tile_x,
+                tile_y,
+                1280,
+                820,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
+pub(crate) fn set_window_enabled(hwnd_raw: usize, enabled: bool) {
+    #[cfg(target_os = "windows")]
+    if hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                let _ = EnableWindow(hwnd, i32::from(enabled));
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (hwnd_raw, enabled);
+}
+
+pub(crate) fn ensure_initial_window_maximized(hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindow, IsZoomed, SW_MAXIMIZE, ShowWindow,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 && IsZoomed(hwnd) == 0 {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
+pub(crate) fn apply_hidden_test_window_bounds(
+    hwnd_raw: usize,
+    resolved_bounds: WindowBounds,
+    scale_factor: f32,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM,
+            IsWindow, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_MAXIMIZE,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_ex_style = (ex_style & !(WS_EX_APPWINDOW as isize))
+                | (WS_EX_TOOLWINDOW as isize)
+                | (WS_EX_NOACTIVATE as isize);
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+
+            let mut win_rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let mut client_rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let _ = GetWindowRect(hwnd, &mut win_rc);
+            let _ = GetClientRect(hwnd, &mut client_rc);
+            let border_w =
+                ((win_rc.right - win_rc.left) - (client_rc.right - client_rc.left)).max(0);
+            let border_h =
+                ((win_rc.bottom - win_rc.top) - (client_rc.bottom - client_rc.top)).max(0);
+            let left_off = border_w / 2;
+            let top_off = border_h / 2;
+
+            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
+                scale_factor
+            } else {
+                1.0
+            };
+            let b = resolved_bounds.get_bounds();
+            let client_x = (b.origin.x.as_f32() * s).round() as i32;
+            let client_y = (b.origin.y.as_f32() * s).round() as i32;
+            let client_w = (b.size.width.as_f32() * s).round().max(1.0) as i32;
+            let client_h = (b.size.height.as_f32() * s).round().max(1.0) as i32;
+            let outer_x = client_x - left_off;
+            let outer_y = client_y - top_off;
+            let outer_w = client_w + border_w;
+            let outer_h = client_h + border_h;
+
+            // Ensure `WS_MAXIMIZE` is cleared first so `SetWindowPos` updates `rcNormalPosition`.
+            let base_style = GetWindowLongPtrW(hwnd, GWL_STYLE) & !(WS_MAXIMIZE as isize);
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, base_style);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                outer_x,
+                outer_y,
+                outer_w,
+                outer_h,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_HIDEWINDOW,
+            );
+
+            if matches!(resolved_bounds, WindowBounds::Maximized(_)) {
+                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, base_style | (WS_MAXIMIZE as isize));
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, resolved_bounds, scale_factor);
+    }
+}
+
+pub(crate) fn raw_window_hwnd_usize(window: &Window) -> usize {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(wh) = HasWindowHandle::window_handle(window)
+            && let raw_window_handle::RawWindowHandle::Win32(win32) = wh.as_raw()
+        {
+            return win32.hwnd.get() as usize;
+        }
+    }
+    let _ = window;
+    0
+}
+
+#[cfg(target_os = "windows")]
+static WINDOW_CONTROLS_ORIG_WNDPROC_PROP: [u16; 27] = [
+    b'V' as u16,
+    b'e' as u16,
+    b't' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'W' as u16,
+    b'i' as u16,
+    b'n' as u16,
+    b'C' as u16,
+    b't' as u16,
+    b'r' as u16,
+    b'l' as u16,
+    b'D' as u16,
+    b'i' as u16,
+    b'a' as u16,
+    b'g' as u16,
+    b'O' as u16,
+    b'r' as u16,
+    b'i' as u16,
+    b'g' as u16,
+    b'W' as u16,
+    b'n' as u16,
+    b'd' as u16,
+    b'P' as u16,
+    b'r' as u16,
+    b'c' as u16,
+    0,
+];
+
+#[cfg(target_os = "windows")]
+static LAST_NCHITTEST_RET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+static WIN_CTRL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static WIN_CTRL_HEIGHT_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(target_os = "windows")]
+static WIN_CTRL_BTN_WIDTH_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(target_os = "windows")]
+static WIN_CTRL_ON_LEFT: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+const WM_APP_START_WINDOW_MOVE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x41;
+#[cfg(target_os = "windows")]
+static WINDOW_CAPTION_DRAGGING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn window_controls_rect_contains_point(
+    x: f32,
+    y: f32,
+    viewport_w: f32,
+    controls_h: f32,
+    side: WindowControlsSide,
+) -> bool {
+    if controls_h <= 0.0 || viewport_w <= 0.0 || y < 0.0 || y >= controls_h {
+        return false;
+    }
+    let left = match side {
+        WindowControlsSide::Left => 0.0,
+        WindowControlsSide::Right => (viewport_w - WINDOW_CONTROLS_TOTAL_WIDTH_PX).max(0.0),
+    };
+    let right = left + WINDOW_CONTROLS_TOTAL_WIDTH_PX;
+    x >= left && x < right
+}
+
+pub(crate) fn request_system_window_move(hwnd_raw: usize, window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window;
+        if hwnd_raw != 0 {
+            let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
+            unsafe {
+                let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd,
+                    WM_APP_START_WINDOW_MOVE,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+        window.start_window_move();
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn update_window_controls_hit_rect(
+    active: bool,
+    height_px: f32,
+    btn_width_px: f32,
+    on_left: bool,
+) {
+    WIN_CTRL_ACTIVE.store(active, Ordering::Relaxed);
+    WIN_CTRL_HEIGHT_PX.store(height_px.round().max(0.0) as i32, Ordering::Relaxed);
+    WIN_CTRL_BTN_WIDTH_PX.store(btn_width_px.round().max(0.0) as i32, Ordering::Relaxed);
+    WIN_CTRL_ON_LEFT.store(on_left, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn hit_test_window_controls_from_client_rect(
+    client_x: i32,
+    client_y: i32,
+    client_w: i32,
+) -> Option<isize> {
+    if !WIN_CTRL_ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let height_px = WIN_CTRL_HEIGHT_PX.load(Ordering::Relaxed);
+    let btn_w = WIN_CTRL_BTN_WIDTH_PX.load(Ordering::Relaxed);
+    if height_px <= 0 || btn_w <= 0 || client_w <= 0 {
+        return None;
+    }
+    let total_w = btn_w * 3;
+    let on_left = WIN_CTRL_ON_LEFT.load(Ordering::Relaxed);
+    let left = if on_left { 0 } else { client_w - total_w };
+    let right = left + total_w;
+    if client_y < 0 || client_y >= height_px || client_x < left || client_x >= right {
+        return None;
+    }
+    let rel_x = client_x - left;
+    if on_left {
+        if rel_x < btn_w {
+            Some(20) // HTCLOSE
+        } else if rel_x < btn_w * 2 {
+            Some(8) // HTMINBUTTON
+        } else {
+            Some(9) // HTMAXBUTTON
+        }
+    } else if rel_x < btn_w {
+        Some(8) // HTMINBUTTON
+    } else if rel_x < btn_w * 2 {
+        Some(9) // HTMAXBUTTON
+    } else {
+        Some(20) // HTCLOSE
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn ht_name(code: isize) -> &'static str {
+    match code {
+        0 => "HTNOWHERE",
+        1 => "HTCLIENT",
+        2 => "HTCAPTION",
+        3 => "HTSYSMENU",
+        8 => "HTMINBUTTON",
+        9 => "HTMAXBUTTON",
+        10 => "HTLEFT",
+        11 => "HTRIGHT",
+        12 => "HTTOP",
+        13 => "HTTOPLEFT",
+        14 => "HTTOPRIGHT",
+        15 => "HTBOTTOM",
+        16 => "HTBOTTOMLEFT",
+        17 => "HTBOTTOMRIGHT",
+        20 => "HTCLOSE",
+        _ => "HT_OTHER",
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn window_controls_diag_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, ReleaseCapture, VK_LBUTTON,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GetClientRect, GetCursorPos, GetPropW, IDC_SIZEALL,
+        IsIconic, IsZoomed, LoadCursorW, RemovePropW, SetCursor, WM_CLOSE, WM_EXITSIZEMOVE,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+        WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_SETCURSOR, WM_SYSCOMMAND,
+    };
+
+    if msg == WM_APP_START_WINDOW_MOVE {
+        let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+        if lbutton_down {
+            let mut pt = POINT { x: 0, y: 0 };
+            unsafe {
+                let _ = ReleaseCapture();
+                if GetCursorPos(&mut pt) != 0 {
+                    let move_lparam =
+                        (((pt.y as i16 as u16) as u32) << 16) | ((pt.x as i16 as u16) as u32);
+                    WINDOW_CAPTION_DRAGGING.store(true, Ordering::Relaxed);
+                    let move_cursor = LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL);
+                    if !move_cursor.is_null() {
+                        SetCursor(move_cursor);
+                    }
+                    // Call DefWindowProcW directly (bypassing gpui's handle_nc_mouse_down_msg)
+                    // so gpui does not re-dispatch this synthetic press as click_count == 2.
+                    DefWindowProcW(hwnd, WM_NCLBUTTONDOWN, 2, move_lparam as isize);
+                    WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+        return 0;
+    }
+
+    if msg == WM_EXITSIZEMOVE || msg == WM_NCLBUTTONUP {
+        WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
+    }
+    if msg == WM_NCLBUTTONDOWN && wparam == 2 {
+        WINDOW_CAPTION_DRAGGING.store(true, Ordering::Relaxed);
+        unsafe {
+            let move_cursor = LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL);
+            if !move_cursor.is_null() {
+                SetCursor(move_cursor);
+            }
+        }
+    }
+    if msg == WM_SETCURSOR
+        && (lparam & 0xffff) == 2
+        && WINDOW_CAPTION_DRAGGING.load(Ordering::Relaxed)
+    {
+        let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+        if lbutton_down {
+            unsafe {
+                let move_cursor = LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL);
+                if !move_cursor.is_null() {
+                    SetCursor(move_cursor);
+                    return 1;
+                }
+            }
+        } else {
+            WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
+        }
+    }
+
+    let orig = unsafe { GetPropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr()) };
+    if msg == WM_NCDESTROY && !orig.is_null() {
+        unsafe {
+            let _ = RemovePropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr());
+        }
+    }
+    let mut ret = if !orig.is_null() {
+        let orig_fn: unsafe extern "system" fn(
+            windows_sys::Win32::Foundation::HWND,
+            u32,
+            windows_sys::Win32::Foundation::WPARAM,
+            windows_sys::Win32::Foundation::LPARAM,
+        ) -> windows_sys::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
+        unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    };
+
+    if msg == WM_NCLBUTTONDOWN && wparam == 2 {
+        // CallWindowProcW runs the modal SC_MOVE loop until mouse-up, so clear the flag once it returns.
+        WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
+    }
+
+    match msg {
+        WM_NCHITTEST => {
+            // `gpui` checks window-control hitboxes by monotonically increasing `HitboxId`
+            // against a potentially stale `mouse_hit_test`, so animations on hover/press can
+            // momentarily flip `WM_NCHITTEST` back to `HTCLIENT` mid-click. Also in windowed mode
+            // `gpui_platform_windows` returns `HTTOP`/`HTTOPRIGHT` across the top `frame_y` pixels
+            // right over the buttons. Resolve caption buttons directly from their anchored box.
+            let sx = (lparam & 0xffff) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut pt = POINT { x: sx, y: sy };
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { ScreenToClient(hwnd, &mut pt) != 0 && GetClientRect(hwnd, &mut rc) != 0 } {
+                if let Some(ht) =
+                    hit_test_window_controls_from_client_rect(pt.x, pt.y, rc.right - rc.left)
+                {
+                    ret = ht;
+                }
+            }
+            LAST_NCHITTEST_RET.store(ret, Ordering::Relaxed);
+        }
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK | WM_NCLBUTTONUP | WM_NCMOUSELEAVE => {
+            let name = match msg {
+                WM_NCLBUTTONDOWN => "WM_NCLBUTTONDOWN",
+                WM_NCLBUTTONDBLCLK => "WM_NCLBUTTONDBLCLK",
+                WM_NCLBUTTONUP => "WM_NCLBUTTONUP",
+                _ => "WM_NCMOUSELEAVE",
+            };
+            let sx = (lparam & 0xffff) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut pt = POINT { x: sx, y: sy };
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            let last_ht = LAST_NCHITTEST_RET.load(Ordering::Relaxed);
+            let zoomed = unsafe { IsZoomed(hwnd) != 0 };
+            let iconic = unsafe { IsIconic(hwnd) != 0 };
+            tracing::debug!(
+                target: "vetra::window_controls",
+                msg = name,
+                ht = wparam,
+                ht_name = ht_name(wparam as isize),
+                last_ht = last_ht,
+                last_ht_name = ht_name(last_ht),
+                screen_x = sx,
+                screen_y = sy,
+                client_x = pt.x,
+                client_y = pt.y,
+                zoomed,
+                iconic,
+                ret,
+                "window control NC message"
+            );
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let cx = (lparam & 0xffff) as i16 as i32;
+            let cy = ((lparam >> 16) & 0xffff) as i16 as i32;
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let has_rc = unsafe { GetClientRect(hwnd, &mut rc) != 0 };
+            if has_rc && cy <= 64 && cx >= (rc.right - rc.left) - 180 {
+                let name = if msg == WM_LBUTTONDOWN {
+                    "WM_LBUTTONDOWN"
+                } else {
+                    "WM_LBUTTONUP"
+                };
+                let last_ht = LAST_NCHITTEST_RET.load(Ordering::Relaxed);
+                let zoomed = unsafe { IsZoomed(hwnd) != 0 };
+                let iconic = unsafe { IsIconic(hwnd) != 0 };
+                tracing::debug!(
+                    target: "vetra::window_controls",
+                    msg = name,
+                    client_x = cx,
+                    client_y = cy,
+                    client_w = rc.right - rc.left,
+                    last_ht = last_ht,
+                    last_ht_name = ht_name(last_ht),
+                    zoomed,
+                    iconic,
+                    ret,
+                    "client click near window controls"
+                );
+            }
+        }
+        WM_SYSCOMMAND => {
+            let cmd = wparam & 0xfff0;
+            if matches!(cmd, 0xf020 | 0xf030 | 0xf060 | 0xf120) {
+                let cmd_name = match cmd {
+                    0xf020 => "SC_MINIMIZE",
+                    0xf030 => "SC_MAXIMIZE",
+                    0xf060 => "SC_CLOSE",
+                    0xf120 => "SC_RESTORE",
+                    _ => "SC_OTHER",
+                };
+                tracing::debug!(
+                    target: "vetra::window_controls",
+                    msg = "WM_SYSCOMMAND",
+                    cmd = cmd_name,
+                    ret,
+                    "window syscommand"
+                );
+            }
+        }
+        WM_CLOSE => {
+            tracing::debug!(
+                target: "vetra::window_controls",
+                msg = "WM_CLOSE",
+                ret,
+                "window close requested"
+            );
+        }
+        _ => {}
+    }
+    ret
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn ensure_window_controls_diag_hook(hwnd_raw: usize) {
+    use windows_sys::Win32::Foundation::{HANDLE, HWND};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWLP_WNDPROC, GetWindowLongPtrW, IsWindow, SetPropW, SetWindowLongPtrW,
+    };
+
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
+        let hook_fn: unsafe extern "system" fn(
+            HWND,
+            u32,
+            windows_sys::Win32::Foundation::WPARAM,
+            windows_sys::Win32::Foundation::LPARAM,
+        ) -> windows_sys::Win32::Foundation::LRESULT = window_controls_diag_wndproc;
+        let hook_addr = hook_fn as usize as isize;
+        let cur_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if cur_proc != 0
+            && cur_proc != hook_addr
+            && SetPropW(
+                hwnd,
+                WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr(),
+                cur_proc as HANDLE,
+            ) != 0
+        {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook_addr);
+        }
+    }
+}
+
+pub(crate) fn bring_restarted_window_to_front(hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    if hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+            SetForegroundWindow, SetWindowPos,
+        };
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = hwnd_raw;
+}
+
+pub(crate) fn spawn_detached_restart() {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            warn!(%err, "Failed to resolve current executable path for restart");
+            return;
+        }
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.env("VETRA_RESTART_FOCUS", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            #[cfg(target_os = "windows")]
+            unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+                let _ = AllowSetForegroundWindow(child.id());
+            }
+            let _ = child;
+        }
+        Err(err) => {
+            warn!(%err, exe = %exe.display(), "Failed to spawn restarted Vetra instance");
+        }
+    }
+}

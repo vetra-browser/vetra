@@ -1,0 +1,1058 @@
+use super::*;
+use gpui::rgba;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
+use vetra_core::TabId;
+use vetra_core::style::{Background, Color, ColorStop, LinearGradient, parse_stylesheet};
+
+#[test]
+fn effects_and_spatial_springs_settle_within_desktop_budget_and_effects_never_overshoot() {
+    for (name, cfg, min_ms, max_ms) in [
+        ("effects_fast", effects_fast_spring(), 70, 145),
+        ("effects_standard", effects_standard_spring(), 110, 195),
+    ] {
+        let mut state = gpui::SpringState {
+            position: 0.0,
+            velocity: 0.0,
+        };
+        for ms in 1..=300 {
+            state = cfg.step(state, 1.0, 0.001);
+            assert!(
+                state.position <= 1.0 + 1e-4,
+                "{name} overshot 1.0 at {ms}ms: {}",
+                state.position
+            );
+        }
+        let settle_ms = cfg
+            .settle_time(
+                gpui::SpringState {
+                    position: 0.0,
+                    velocity: 0.0,
+                },
+                1.0,
+                SPRING_SETTLE_EPSILON,
+            )
+            .as_millis();
+        assert!(
+            (min_ms..=max_ms).contains(&settle_ms),
+            "{name} settle_ms={settle_ms} outside {min_ms}..={max_ms}"
+        );
+    }
+
+    for (name, cfg, min_ms, max_ms) in [
+        ("spatial_fast", spatial_fast_spring(), 95, 175),
+        ("spatial_standard", spatial_standard_spring(), 130, 225),
+    ] {
+        let settle_ms = cfg
+            .settle_time(
+                gpui::SpringState {
+                    position: 0.0,
+                    velocity: 0.0,
+                },
+                1.0,
+                SPRING_SETTLE_EPSILON,
+            )
+            .as_millis();
+        assert!(
+            (min_ms..=max_ms).contains(&settle_ms),
+            "{name} settle_ms={settle_ms} outside {min_ms}..={max_ms}"
+        );
+
+        // Retargeting mid-flight must preserve positive forward velocity without snapping.
+        let mid = cfg.step(
+            gpui::SpringState {
+                position: 0.0,
+                velocity: 0.0,
+            },
+            1.0,
+            0.035,
+        );
+        assert!(mid.position > 0.15 && mid.velocity > 1.0);
+        let after_reverse = cfg.step(mid, 0.0, 0.002);
+        assert!((after_reverse.position - mid.position).abs() < 0.15);
+    }
+}
+
+#[test]
+fn css_transition_specs_map_to_springs_and_honor_none_or_zero_ms() {
+    let css = r#"
+            .fast { transition: background 90ms ease-out; }
+            .slow { transition: all 320ms ease; }
+            .bouncy { transition: all 200ms cubic-bezier(0.2, 1.25, 0.3, 1.0); }
+            .off { transition: none; }
+            .zero { transition: background 0ms linear; }
+        "#;
+    let sheet = parse_stylesheet(css).expect("parse css");
+    let init = gpui::SpringState {
+        position: 0.0,
+        velocity: 0.0,
+    };
+
+    let fast = spring_from_css_declaration(
+        &sheet.resolve(None, &["fast"]),
+        "background",
+        effects_standard_spring(),
+    )
+    .expect("fast spring");
+    let slow = spring_from_css_declaration(
+        &sheet.resolve(None, &["slow"]),
+        "background",
+        effects_standard_spring(),
+    )
+    .expect("slow spring");
+    assert!(
+        slow.settle_time(init, 1.0, SPRING_SETTLE_EPSILON)
+            > fast.settle_time(init, 1.0, SPRING_SETTLE_EPSILON) + Duration::from_millis(120)
+    );
+
+    let bouncy = spring_from_css_declaration(
+        &sheet.resolve(None, &["bouncy"]),
+        "background",
+        effects_standard_spring(),
+    )
+    .expect("bouncy spring");
+    let (_, damping_ratio) = bouncy.canonical();
+    assert!(
+        damping_ratio < 0.95,
+        "overshooting cubic-bezier should map to underdamped spring, got zeta={damping_ratio}"
+    );
+
+    assert!(
+        spring_from_css_declaration(
+            &sheet.resolve(None, &["off"]),
+            "background",
+            effects_standard_spring()
+        )
+        .is_none()
+    );
+    assert!(
+        spring_from_css_declaration(
+            &sheet.resolve(None, &["zero"]),
+            "background",
+            effects_standard_spring()
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn m3_cubic_bezier_curves_are_monotonic_and_asymmetric() {
+    assert!((m3_standard(0.0)).abs() < 1e-4);
+    assert!((m3_standard(1.0) - 1.0).abs() < 1e-4);
+    assert!(
+        m3_emphasized_decelerate(0.25) > 0.60,
+        "decelerate must launch fast, got {}",
+        m3_emphasized_decelerate(0.25)
+    );
+    assert!(
+        m3_emphasized_accelerate(0.50) < 0.30,
+        "accelerate must start slow and exit fast, got {}",
+        m3_emphasized_accelerate(0.50)
+    );
+
+    let mut prev = 0.0;
+    for i in 1..=20 {
+        let t = i as f32 / 20.0;
+        let y = m3_emphasized_decelerate(t);
+        assert!(y >= prev - 1e-4, "non-monotonic at t={t}: {y} < {prev}");
+        prev = y;
+    }
+}
+
+#[test]
+fn transparent_to_solid_and_solid_to_gradient_interpolation_avoid_dark_halos_and_pops() {
+    let hover_bg: gpui::Hsla = rgba(0x3b82f6ff).into();
+    let mid = lerp_optional_hsla(None, Some(hover_bg), 0.5).expect("interpolated color");
+    assert!(
+        (mid.a - 0.5).abs() < 0.02,
+        "expected 0.5 alpha, got {}",
+        mid.a
+    );
+    assert!(
+        (mid.l - hover_bg.l).abs() < 0.03,
+        "transparent->solid must keep target lightness without black halo (got l={}, expected {})",
+        mid.l,
+        hover_bg.l
+    );
+    assert!(lerp_optional_hsla(None, Some(hover_bg), 0.0).is_none());
+
+    let solid = Background::Solid(Color::rgb(0x20, 0x24, 0x30));
+    let grad = Background::LinearGradient(LinearGradient {
+        angle_deg: 135.0,
+        stops: vec![
+            ColorStop {
+                color: Color::rgb(0x33, 0x40, 0x66),
+                position: 0.0,
+            },
+            ColorStop {
+                color: Color::rgb(0x27, 0x32, 0x52),
+                position: 1.0,
+            },
+        ],
+    });
+    let blended = lerp_gpui_background(Some(&solid), Some(&grad), 0.5);
+    assert!(blended.is_some(), "expected blended gradient background");
+}
+
+#[test]
+fn caret_blink_holds_solid_while_typing_then_pulses_smoothly_and_respects_reduce_motion() {
+    assert_eq!(caret_blink_alpha(Duration::from_millis(0), false), 1.0);
+    assert_eq!(caret_blink_alpha(Duration::from_millis(350), false), 1.0);
+
+    let dimmed = caret_blink_alpha(Duration::from_millis(950), false);
+    assert!(
+        dimmed < 0.30,
+        "expected caret to dim smoothly during idle phase, got {dimmed}"
+    );
+    assert_eq!(caret_blink_alpha(Duration::from_millis(950), true), 1.0);
+}
+
+#[test]
+fn tab_bar_slide_expands_cef_immediately_on_reveal_and_defers_cef_collapse_until_hidden() {
+    let t0 = Instant::now();
+    let mut slide = TabBarSlideState::new(false, t0);
+    assert!(!slide.should_render_panel());
+    assert!(!slide.cef_reserves_tab_bar());
+
+    // Reveal: CEF reserves space immediately on frame 1 (single SetWindowPos),
+    // while GPUI slides `#tab-bar` smoothly from 0.0 -> 1.0.
+    slide.set_target(true, t0, false);
+    assert!(slide.should_render_panel());
+    assert!(slide.cef_reserves_tab_bar());
+    let (p_mid, settled_mid) = slide.step(t0 + Duration::from_millis(40), false);
+    assert!(p_mid > 0.1 && p_mid < 0.99 && !settled_mid);
+    let (p_done, settled_done) = slide.step(t0 + Duration::from_millis(220), false);
+    assert!((p_done - 1.0).abs() < 1e-3 && settled_done);
+
+    // Hide: GPUI slides `#tab-bar` up while CEF keeps its offset until slide settles,
+    // then CEF collapses in a single SetWindowPos!
+    let t1 = t0 + Duration::from_millis(300);
+    slide.set_target(false, t1, false);
+    let (p_hiding, settled_hiding) = slide.step(t1 + Duration::from_millis(40), false);
+    assert!(p_hiding > 0.05 && p_hiding < 0.95 && !settled_hiding);
+    assert!(slide.should_render_panel());
+    assert!(
+        slide.cef_reserves_tab_bar(),
+        "CEF must wait for slide-up to finish so child HWND does not clip sliding tab-bar"
+    );
+
+    let (p_hidden, settled_hidden) = slide.step(t1 + Duration::from_millis(220), false);
+    assert!(p_hidden.abs() < 1e-3 && settled_hidden);
+    assert!(!slide.should_render_panel());
+    assert!(!slide.cef_reserves_tab_bar());
+}
+
+#[test]
+fn closing_tab_ghost_collapses_from_measured_width_and_prunes_when_finished() {
+    let t0 = Instant::now();
+    let ghost = ClosingTabGhost {
+        id: TabId(7),
+        visual_index: 1,
+        initial_width_px: 160.0,
+        gap_px: 6.0,
+        started_at: t0,
+    };
+    let (w0, margin0, op0) = ghost.metrics(t0, false);
+    assert!((w0 - 160.0).abs() < 0.1);
+    assert!(margin0.abs() < 0.1);
+    assert!((op0 - 1.0).abs() < 0.01);
+
+    let (w_mid, margin_mid, op_mid) = ghost.metrics(t0 + Duration::from_millis(75), false);
+    assert!(w_mid < 140.0 && w_mid > 5.0);
+    assert!((-6.0..0.0).contains(&margin_mid));
+    assert!(op_mid < 0.9 && op_mid > 0.05);
+    assert!(!ghost.is_finished(t0 + Duration::from_millis(75), false));
+
+    assert!(ghost.is_finished(t0 + Duration::from_millis(180), false));
+    assert!(ghost.is_finished(t0, true));
+}
+
+#[test]
+fn fullscreen_chrome_reveal_slides_in_and_respects_reduce_motion() {
+    let t0 = Instant::now();
+    assert_eq!(fullscreen_chrome_reveal_phase(None, t0, false), (1.0, true));
+    assert_eq!(
+        fullscreen_chrome_reveal_phase(Some(t0), t0, true),
+        (1.0, true)
+    );
+
+    let (p0, s0) = fullscreen_chrome_reveal_phase(Some(t0), t0, false);
+    assert!(p0.abs() < 1e-4 && !s0);
+
+    let (p_mid, s_mid) =
+        fullscreen_chrome_reveal_phase(Some(t0), t0 + Duration::from_millis(70), false);
+    assert!(p_mid > 0.25 && p_mid < 0.99 && !s_mid);
+
+    let (p_end, s_end) =
+        fullscreen_chrome_reveal_phase(Some(t0), t0 + Duration::from_millis(200), false);
+    assert!((p_end - 1.0).abs() < 1e-4 && s_end);
+}
+
+#[test]
+fn fullscreen_toast_slides_in_holds_slides_out_and_respects_reduce_motion() {
+    let (p0, close0) = fullscreen_toast_phase(Duration::ZERO, false);
+    assert!(p0.abs() < 1e-4 && !close0);
+
+    let (p_enter, close_enter) = fullscreen_toast_phase(Duration::from_millis(80), false);
+    assert!(p_enter > 0.2 && p_enter < 0.99 && !close_enter);
+
+    let (p_hold, close_hold) = fullscreen_toast_phase(Duration::from_millis(600), false);
+    assert!((p_hold - 1.0).abs() < 1e-4 && !close_hold);
+
+    let exit_probe = FULLSCREEN_TOAST_ENTER + FULLSCREEN_TOAST_HOLD + Duration::from_millis(85);
+    let (p_exit, close_exit) = fullscreen_toast_phase(exit_probe, false);
+    assert!(p_exit > 0.05 && p_exit < 0.95 && !close_exit);
+
+    let after_total = FULLSCREEN_TOAST_ENTER
+        + FULLSCREEN_TOAST_HOLD
+        + FULLSCREEN_TOAST_EXIT
+        + Duration::from_millis(10);
+    let (p_done, close_done) = fullscreen_toast_phase(after_total, false);
+    assert!(p_done.abs() < 1e-4 && close_done);
+
+    // With `reduce_motion`: static 1.0 during hold, then closes cleanly once hold expires.
+    assert_eq!(
+        fullscreen_toast_phase(Duration::from_millis(20), true),
+        (1.0, false)
+    );
+    assert_eq!(
+        fullscreen_toast_phase(FULLSCREEN_TOAST_ENTER + FULLSCREEN_TOAST_HOLD, true),
+        (0.0, true)
+    );
+}
+
+#[test]
+fn fullscreen_toast_motion_supports_enter_hold_hover_pin_and_midflight_reversal() {
+    let t0 = Instant::now();
+    let mut toast = FullscreenToastMotion::new(false, t0, false);
+    let (p0, anim0, close0) = toast.step(t0, false);
+    assert!(p0.abs() < 1e-4 && anim0 && !close0);
+
+    let (p_mid, anim_mid, close_mid) = toast.step(t0 + Duration::from_millis(70), false);
+    assert!(p_mid > 0.25 && p_mid < 0.99 && anim_mid && !close_mid);
+
+    let t_settled = t0 + Duration::from_millis(260);
+    let (p_hold, anim_hold, close_hold) = toast.step(t_settled, false);
+    assert!((p_hold - 1.0).abs() < 1e-3 && !anim_hold && !close_hold);
+    assert!(toast.auto_hide_deadline().is_some());
+
+    // Once hold expires, it begins sliding back up; entering keep-zone mid-exit reverses smoothly.
+    let t_retract = t0 + FULLSCREEN_TOAST_ENTER + FULLSCREEN_TOAST_HOLD + Duration::from_millis(70);
+    let (p_retract, anim_retract, close_retract) = toast.step(t_retract, false);
+    assert!(p_retract > 0.05 && p_retract < 0.90 && anim_retract && !close_retract);
+
+    assert!(toast.set_cursor_pinned(true, t_retract, false));
+    assert!(toast.auto_hide_deadline().is_none());
+    let (p_rev, _anim_rev, close_rev) = toast.step(t_retract + Duration::from_millis(90), false);
+    assert!(
+        p_rev > p_retract && !close_rev,
+        "re-entering keep-zone must reverse upward retraction back down, got {p_retract} -> {p_rev}"
+    );
+
+    // Stays open indefinitely while cursor remains pinned in keep-zone.
+    let t_pinned_long = t_retract + Duration::from_secs(5);
+    let (p_pinned, anim_pinned, close_pinned) = toast.step(t_pinned_long, false);
+    assert!((p_pinned - 1.0).abs() < 1e-3 && !anim_pinned && !close_pinned);
+
+    // Leaving keep-zone schedules short hover-dismiss delay, then slides up and closes.
+    assert!(toast.set_cursor_pinned(false, t_pinned_long, false));
+    let t_after_leave =
+        t_pinned_long + FULLSCREEN_TOAST_HOVER_DISMISS_DELAY + Duration::from_millis(260);
+    let _ = toast.step(
+        t_pinned_long + FULLSCREEN_TOAST_HOVER_DISMISS_DELAY + Duration::from_millis(20),
+        false,
+    );
+    let (p_closed, anim_closed, close_closed) = toast.step(t_after_leave, false);
+    assert!(p_closed.abs() < 1e-3 && !anim_closed && close_closed);
+
+    // Hover-opened toast with `reduce_motion` snaps to 1.0 and closes cleanly after unpin delay.
+    let mut instant_toast = FullscreenToastMotion::new(true, t0, true);
+    assert_eq!(instant_toast.step(t0, true), (1.0, false, false));
+    assert_eq!(
+        instant_toast.step(t0 + Duration::from_secs(10), true),
+        (1.0, false, false)
+    );
+    assert!(instant_toast.set_cursor_pinned(false, t0 + Duration::from_secs(10), true));
+    assert_eq!(
+        instant_toast.step(
+            t0 + Duration::from_secs(10) + FULLSCREEN_TOAST_HOVER_DISMISS_DELAY,
+            true
+        ),
+        (0.0, false, true)
+    );
+}
+
+#[test]
+fn fullscreen_toast_motion_dismiss_overrides_cursor_pin_and_slides_out() {
+    let t0 = Instant::now();
+    let mut toast = FullscreenToastMotion::new(true, t0, false);
+    let t_open = t0 + Duration::from_millis(260);
+    let (p_open, anim_open, close_open) = toast.step(t_open, false);
+    assert!((p_open - 1.0).abs() < 1e-3 && !anim_open && !close_open);
+
+    // User clicks `×` while cursor is hovering directly over the plaque.
+    toast.dismiss(t_open, false);
+    assert!(!toast.set_cursor_pinned(true, t_open + Duration::from_millis(16), false));
+
+    let (p_mid, anim_mid, close_mid) = toast.step(t_open + Duration::from_millis(70), false);
+    assert!(
+        p_mid > 0.05 && p_mid < 0.90 && anim_mid && !close_mid,
+        "expected smooth upward slide after dismiss, got ({p_mid}, {anim_mid}, {close_mid})"
+    );
+
+    let (p_end, anim_end, close_end) = toast.step(t_open + Duration::from_millis(260), false);
+    assert!(p_end.abs() < 1e-3 && !anim_end && close_end);
+
+    // With `reduce_motion`, dismiss closes immediately.
+    let mut instant = FullscreenToastMotion::new(true, t0, true);
+    instant.dismiss(t0, true);
+    assert!(!instant.set_cursor_pinned(true, t0, true));
+    assert_eq!(instant.step(t0, true), (0.0, false, true));
+}
+
+#[test]
+fn fullscreen_top_center_trigger_is_centered_and_strictly_inside_keep_zone() {
+    let w = 1920.0;
+    let h = 1080.0;
+    let toast_w = 280.0;
+
+    // Top-center triggers; top-left, top-right, and lower screen do not.
+    assert!(is_fullscreen_top_center_trigger(960.0, 0.0, w, h, toast_w));
+    assert!(is_fullscreen_top_center_trigger(960.0, 5.0, w, h, toast_w));
+    assert!(!is_fullscreen_top_center_trigger(120.0, 1.0, w, h, toast_w));
+    assert!(!is_fullscreen_top_center_trigger(
+        1820.0, 1.0, w, h, toast_w
+    ));
+    assert!(!is_fullscreen_top_center_trigger(
+        960.0, 24.0, w, h, toast_w
+    ));
+
+    // Moving down from y=0 onto the toast at y=12..52 stays inside keep-zone.
+    assert!(is_fullscreen_toast_keep_zone(960.0, 0.0, w, h, toast_w));
+    assert!(is_fullscreen_toast_keep_zone(960.0, 32.0, w, h, toast_w));
+    assert!(is_fullscreen_toast_keep_zone(960.0, 64.0, w, h, toast_w));
+    assert!(!is_fullscreen_toast_keep_zone(960.0, 120.0, w, h, toast_w));
+
+    // Every trigger point must be inside keep-zone so toast can never oscillate open/close.
+    for x_step in 0..=192 {
+        let x = x_step as f32 * 10.0;
+        for y in [-2.0_f32, 0.0, 3.0, 6.0] {
+            if is_fullscreen_top_center_trigger(x, y, w, h, toast_w) {
+                assert!(
+                    is_fullscreen_toast_keep_zone(x, y, w, h, toast_w),
+                    "trigger point ({x}, {y}) escaped keep-zone"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tab_scroll_buttons_state_animates_entrance_exit_midflight_reversal_and_edge_opacity() {
+    let t0 = Instant::now();
+    let mut state = TabScrollButtonsState::new(t0);
+    assert_eq!(state.reveal_phase(), 0.0);
+    assert!(!state.should_render());
+    assert!(state.is_settled());
+
+    // Enter overflow: starts smoothly from 0.0 without instant pop, animates to 1.0.
+    let p_start = state.step_reveal(true, t0, false);
+    assert_eq!(p_start, 0.0);
+    assert!(state.should_render());
+    assert!(!state.is_settled());
+
+    let t_mid = t0 + Duration::from_millis(55);
+    let p_mid = state.step_reveal(true, t_mid, false);
+    assert!(
+        p_mid > 0.08 && p_mid < 0.96,
+        "expected smooth scroll-button reveal at 55ms, got {p_mid}"
+    );
+    assert!(!state.is_settled());
+
+    // Enabled/disabled edge opacities interpolate smoothly between 0.38 and 1.0 without overshoot.
+    let (left_op_0, right_op_0) = state.step_enabled(false, true, t_mid, false);
+    assert!((left_op_0 - 0.38).abs() < 1e-3);
+    assert!((0.38..=1.0).contains(&right_op_0));
+
+    let t_open = t0 + Duration::from_millis(220);
+    let p_open = state.step_reveal(true, t_open, false);
+    let (left_op_open, right_op_open) = state.step_enabled(false, true, t_open, false);
+    assert!((p_open - 1.0).abs() < 1e-3);
+    assert!((left_op_open - 0.38).abs() < 1e-3);
+    assert!((right_op_open - 1.0).abs() < 1e-3);
+    assert!(state.is_settled());
+
+    // Scroll away from left edge: left arrow smoothly brightens from 0.38 -> 1.0.
+    let _ = state.step_enabled(true, true, t_open, false);
+    let (left_op_mid, _) =
+        state.step_enabled(true, true, t_open + Duration::from_millis(40), false);
+    assert!(
+        left_op_mid > 0.42 && left_op_mid < 0.99,
+        "expected smooth left-arrow opacity ramp, got {left_op_mid}"
+    );
+    let (left_op_done, _) =
+        state.step_enabled(true, true, t_open + Duration::from_millis(180), false);
+    assert!((left_op_done - 1.0).abs() < 1e-3);
+
+    // Exit overflow with mid-flight check: collapses smoothly to 0.0 and stops rendering once settled.
+    let t_close_0 = t_open + Duration::from_millis(180);
+    let _ = state.step_reveal(false, t_close_0, false);
+    let p_closing = state.step_reveal(false, t_close_0 + Duration::from_millis(55), false);
+    assert!(
+        p_closing > 0.04 && p_closing < 0.92 && state.should_render(),
+        "expected smooth scroll-button collapse at 55ms, got {p_closing}"
+    );
+    let p_closed = state.step_reveal(false, t_close_0 + Duration::from_millis(220), false);
+    assert_eq!(p_closed, 0.0);
+    assert!(!state.should_render());
+    assert!(state.is_settled());
+
+    // `reduce_motion` snaps immediately with zero intermediate frames.
+    let mut reduced = TabScrollButtonsState::new(t0);
+    assert_eq!(reduced.step_reveal(true, t0, true), 1.0);
+    assert_eq!(reduced.step_enabled(true, false, t0, true), (1.0, 0.38));
+    assert!(reduced.is_settled());
+    assert_eq!(reduced.step_reveal(false, t0, true), 0.0);
+    assert!(!reduced.should_render());
+    assert!(reduced.is_settled());
+}
+
+#[test]
+fn reconcile_stationary_hover_highlights_next_close_button_without_mouse_move() {
+    let flags = Cell::new(PointerFlags::default());
+
+    // Next tab's close button slides under stationary in-window cursor after closing a tab:
+    // flips `hovered` to true and requests one animation frame.
+    assert!(reconcile_stationary_hover(&flags, true, true));
+    assert!(flags.get().hovered);
+    // Subsequent settled frames with stationary cursor do not request redundant frames.
+    assert!(!reconcile_stationary_hover(&flags, true, true));
+
+    // Element scrolls away from stationary cursor while pressed: clears `hovered`, keeps `pressed`.
+    flags.set(PointerFlags {
+        hovered: true,
+        pressed: true,
+    });
+    assert!(reconcile_stationary_hover(&flags, true, false));
+    assert_eq!(
+        flags.get(),
+        PointerFlags {
+            hovered: false,
+            pressed: true,
+        }
+    );
+
+    // Cursor outside window never triggers hover even if coordinates match.
+    assert!(!reconcile_stationary_hover(&flags, false, true));
+    assert!(!flags.get().hovered);
+}
+
+#[test]
+fn tab_favicon_opacity_starts_steady_for_cached_tabs_and_springs_between_loaded_and_unloaded() {
+    let t0 = Instant::now();
+    let spring = Some(effects_standard_spring());
+
+    // Restored unloaded background tab with cached favicon starts settled at 0.55 (no boot flash).
+    let mut cached_unloaded = TabFaviconOpacityState::new_settled(true, t0);
+    let (op0, settled0) = cached_unloaded.step(true, spring, t0, false);
+    assert!((op0 - TAB_UNLOADED_FAVICON_OPACITY).abs() < 1e-4);
+    assert!(settled0);
+
+    // Activating it springs smoothly from 0.55 -> 1.0 and settles with zero idle frames.
+    let (op_mid, settled_mid) =
+        cached_unloaded.step(false, spring, t0 + Duration::from_millis(32), false);
+    assert!(op_mid > TAB_UNLOADED_FAVICON_OPACITY + 0.05 && op_mid < 0.99);
+    assert!(!settled_mid);
+
+    let mut now = t0 + Duration::from_millis(32);
+    let mut final_settled = false;
+    let mut final_op = op_mid;
+    for _ in 0..20 {
+        now += Duration::from_millis(16);
+        let (op, s) = cached_unloaded.step(false, spring, now, false);
+        final_op = op;
+        final_settled = s;
+    }
+    assert!((final_op - 1.0).abs() < 1e-4);
+    assert!(final_settled);
+
+    // Unloading the live tab springs smoothly from 1.0 -> 0.55.
+    let (unload_mid, unload_settled) =
+        cached_unloaded.step(true, spring, now + Duration::from_millis(32), false);
+    assert!(unload_mid < 0.95 && unload_mid > TAB_UNLOADED_FAVICON_OPACITY + 0.01);
+    assert!(!unload_settled);
+
+    // Freshly downloaded favicon on a live tab fades in from 0.0 -> 1.0, while `reduce_motion` snaps.
+    let mut fresh = TabFaviconOpacityState::new_entering(false, t0, false);
+    let (f0, f_settled) = fresh.step(false, spring, t0, false);
+    assert!(f0 < 0.01);
+    assert!(!f_settled);
+
+    let mut reduced = TabFaviconOpacityState::new_entering(true, t0, true);
+    assert_eq!(
+        reduced.step(true, spring, t0, true),
+        (TAB_UNLOADED_FAVICON_OPACITY, true)
+    );
+    assert_eq!(reduced.step(false, spring, t0, true), (1.0, true));
+}
+
+#[test]
+fn interactive_motion_first_frame_after_long_idle_does_not_skip_animation() {
+    let t0 = Instant::now();
+    let mut state = InteractiveMotionState::new(false, t0);
+    // Settle idle frame at t0.
+    let idle_motion = InteractiveMotion::new("spoiler-header", |_| gpui::div()).active(false);
+    let (_, settled0) = idle_motion.step_state(&mut state, t0, false);
+    assert!(settled0);
+
+    // User reads the page for 5 seconds, then clicks to activate.
+    let click_at = t0 + Duration::from_secs(5);
+    let active_motion = InteractiveMotion::new("spoiler-header", |_| gpui::div()).active(true);
+    let (first_frame, settled_first) = active_motion.step_state(&mut state, click_at, false);
+    assert!(
+        !settled_first,
+        "first frame after 5s idle must remain unsettled"
+    );
+    assert!(
+        first_frame.active < 0.35,
+        "first frame after 5s idle must start smoothly near 0, got {}",
+        first_frame.active
+    );
+}
+
+#[test]
+fn collapse_motion_animates_both_expand_and_collapse_and_preserves_mid_flight_velocity() {
+    let t0 = Instant::now();
+    let mut state = CollapseMotionState::new(false, t0);
+    assert_eq!(
+        state.step(false, None, t0, false),
+        CollapseFrame {
+            phase: 0.0,
+            content_opacity: 0.0,
+            slide_offset_px: 0.0,
+            settled: true,
+            should_render: false,
+            explicit_extent_px: Some(0.0),
+        }
+    );
+
+    // Expand after 3s idle: frame 0 mounts at 0px to measure natural height without flash.
+    let open_t = t0 + Duration::from_secs(3);
+    let f0 = state.step(true, None, open_t, false);
+    assert!(f0.should_render);
+    assert!(!f0.settled);
+    assert_eq!(f0.explicit_extent_px, Some(0.0));
+
+    // Frame 1 (+16ms) receives measured 400px height and advances smoothly.
+    let f1 = state.step(true, Some(400.0), open_t + Duration::from_millis(16), false);
+    assert!(f1.should_render && !f1.settled);
+    let h1 = f1
+        .explicit_extent_px
+        .expect("animating open uses explicit height");
+    assert!(
+        h1 > 5.0 && h1 < 220.0,
+        "expected smooth open step, got {h1}"
+    );
+
+    // Settle open over ~450ms -> releases explicit height (`None` = natural auto height).
+    let mut now = open_t + Duration::from_millis(16);
+    let mut last = f1;
+    for _ in 0..32 {
+        now += Duration::from_millis(16);
+        last = state.step(true, Some(400.0), now, false);
+    }
+    assert!(last.settled);
+    assert_eq!(last.phase, 1.0);
+    assert_eq!(last.explicit_extent_px, None);
+
+    // Collapse after 2s idle: must stay mounted (`should_render = true`) and shrink smoothly!
+    let close_t = now + Duration::from_secs(2);
+    let c0 = state.step(false, Some(400.0), close_t, false);
+    assert!(
+        c0.should_render && !c0.settled,
+        "collapsing spoiler must stay mounted and animate down instead of vanishing instantly"
+    );
+    let hc0 = c0
+        .explicit_extent_px
+        .expect("collapsing spoiler uses explicit height");
+    assert!(
+        hc0 > 240.0 && hc0 < 400.0,
+        "expected smooth first collapse step, got {hc0}"
+    );
+
+    // Mid-flight reversal: click to re-open halfway through closing.
+    let c_mid = state.step(
+        false,
+        Some(400.0),
+        close_t + Duration::from_millis(48),
+        false,
+    );
+    let h_mid = c_mid.explicit_extent_px.unwrap();
+    assert!(h_mid > 40.0 && h_mid < hc0);
+    let reopen = state.step(
+        true,
+        Some(400.0),
+        close_t + Duration::from_millis(64),
+        false,
+    );
+    let h_reopen = reopen.explicit_extent_px.unwrap();
+    assert!(h_reopen > 20.0 && h_reopen < 395.0 && !reopen.settled);
+
+    // Settle closed completely -> unmounts (`should_render = false`).
+    let mut t_end = close_t + Duration::from_millis(64);
+    let mut closed = reopen;
+    for _ in 0..30 {
+        t_end += Duration::from_millis(16);
+        closed = state.step(false, Some(400.0), t_end, false);
+    }
+    assert!(closed.settled);
+    assert!(!closed.should_render);
+    assert_eq!(closed.explicit_extent_px, Some(0.0));
+}
+
+#[test]
+fn collapse_motion_settles_to_subpixel_accuracy_on_tall_spoilers() {
+    let t0 = Instant::now();
+    let tall_h = 4000.0_f32;
+    let mut state = CollapseMotionState::new(true, t0);
+    let _ = state.step(true, Some(tall_h), t0, false);
+
+    // Step closing at 240Hz (4ms) and record the last pre-settle pixel height: on a 4000px
+    // spoiler, `0.005 * 4000 = 20px` would snap 20px to 0px in one frame unless the settle
+    // threshold scales to subpixel accuracy!
+    let mut now = t0 + Duration::from_secs(1);
+    let mut prev_h = tall_h;
+    let mut settled = false;
+    for _ in 0..160 {
+        now += Duration::from_millis(4);
+        let f = state.step(false, Some(tall_h), now, false);
+        if f.settled {
+            settled = true;
+            break;
+        }
+        prev_h = f.explicit_extent_px.unwrap_or(0.0);
+    }
+    assert!(
+        settled,
+        "tall spoiler must still settle cleanly within ~640ms"
+    );
+    assert!(
+        prev_h <= 1.0,
+        "tall spoiler must glide smoothly through the bottom-corner zone down to <= 1px before settling, last pre-settle height was {prev_h}px"
+    );
+}
+
+#[test]
+fn collapse_motion_spoiler_expands_with_gentle_s_curve_vertical_glide_and_extent_aware_fade() {
+    let t0 = Instant::now();
+    let spoiler_h = 590.0_f32;
+    let mut state = CollapseMotionState::new(false, t0);
+
+    // Frame 0 mounts at 0px to measure extent.
+    let open_t = t0 + Duration::from_secs(2);
+    let f0 = state.step(true, None, open_t, false);
+    assert_eq!(f0.explicit_extent_px, Some(0.0));
+    assert!(!f0.settled);
+
+    // Frame 1 (+16ms) and Frame 2 (+32ms) must gently lift off (unrounding the 9px corners)
+    // instead of blasting past 80..220px in 1-2 frames!
+    let f1 = state.step(
+        true,
+        Some(spoiler_h),
+        open_t + Duration::from_millis(16),
+        false,
+    );
+    let h1 = f1.explicit_extent_px.expect("frame 1 explicit height");
+    assert!(
+        h1 > 0.5 && h1 < 16.0,
+        "frame 1 (+16ms) on 590px spoiler must start gently (< 16px), got {h1}px"
+    );
+    assert!(
+        f1.slide_offset_px > 18.0 && f1.slide_offset_px <= 22.0,
+        "expected ~20..22px initial upward content offset for downward glide, got {}",
+        f1.slide_offset_px
+    );
+
+    let f2 = state.step(
+        true,
+        Some(spoiler_h),
+        open_t + Duration::from_millis(32),
+        false,
+    );
+    let h2 = f2.explicit_extent_px.expect("frame 2 explicit height");
+    assert!(
+        h2 > h1 && h2 < 32.0,
+        "frame 2 (+32ms) on 590px spoiler must remain smooth (< 32px instead of ~220px jump), got {h2}px"
+    );
+
+    // At +100ms, the expanding bottom border must still be visibly sweeping across the top
+    // ~80..170px viewport under the header, while uncovered rows fade rapidly toward crisp
+    // legibility and continue sliding downward.
+    let mut now = open_t + Duration::from_millis(32);
+    let mut f_100 = f2;
+    for _ in 0..4 {
+        now += Duration::from_millis(17);
+        f_100 = state.step(true, Some(spoiler_h), now, false);
+    }
+    let h_100 = f_100.explicit_extent_px.expect("100ms explicit height");
+    assert!(
+        h_100 > 75.0 && h_100 < 175.0,
+        "at ~100ms on 590px spoiler, bottom border must still be inside visible viewport (75..175px), got {h_100}px"
+    );
+    assert!(
+        f_100.content_opacity > f_100.phase + 0.30,
+        "uncovered rows on tall spoilers must reach readable opacity faster than raw height phase ({} vs phase {})",
+        f_100.content_opacity,
+        f_100.phase
+    );
+    assert!(
+        f_100.slide_offset_px > 10.0 && f_100.slide_offset_px < f1.slide_offset_px,
+        "rows must still be actively gliding downward at ~100ms, got {}px",
+        f_100.slide_offset_px
+    );
+
+    // Even at +200ms, the spoiler is still visibly gliding open (around mid-travel), not done!
+    for _ in 0..6 {
+        now += Duration::from_millis(17);
+        f_100 = state.step(true, Some(spoiler_h), now, false);
+    }
+    let h_200 = f_100.explicit_extent_px.expect("200ms explicit height");
+    assert!(
+        !f_100.settled && h_200 > 240.0 && h_200 < 430.0,
+        "at ~200ms on 590px spoiler, reveal must still be mid-glide (240..430px), got {h_200}px"
+    );
+
+    // Settles cleanly to natural height (`None`), opacity 1.0, slide 0.0 around ~420ms.
+    let mut last = f_100;
+    for _ in 0..20 {
+        now += Duration::from_millis(16);
+        last = state.step(true, Some(spoiler_h), now, false);
+    }
+    assert!(last.settled);
+    assert_eq!(last.explicit_extent_px, None);
+    assert_eq!(last.content_opacity, 1.0);
+    assert_eq!(last.slide_offset_px, 0.0);
+
+    // Giant 4000px spoiler (`vetra://credits` "All Rust crates") also lifts off smoothly
+    // (< 25px on Frame 1 instead of jumping 550+px off-screen in 1 frame!).
+    let mut giant = CollapseMotionState::new(false, t0);
+    let _ = giant.step(true, None, open_t, false);
+    let g1 = giant.step(
+        true,
+        Some(4000.0),
+        open_t + Duration::from_millis(16),
+        false,
+    );
+    let gh1 = g1.explicit_extent_px.expect("giant frame 1 height");
+    assert!(
+        gh1 > 1.0 && gh1 < 25.0,
+        "4000px spoiler frame 1 must start smoothly (< 25px), got {gh1}px"
+    );
+
+    // Inline horizontal mode (`AnimatedHorizontalReveal` for `+` / `↻` buttons) keeps zero
+    // vertical slide and crisp ~190ms response.
+    let mut inline = CollapseMotionState::new_inline(false, t0);
+    let _ = inline.step(true, None, open_t, false);
+    let i1 = inline.step(true, Some(34.0), open_t + Duration::from_millis(16), false);
+    assert_eq!(i1.slide_offset_px, 0.0);
+}
+
+#[test]
+fn auto_height_spring_mounts_at_natural_height_then_holds_and_springs_on_wrap_and_unwrap() {
+    let t0 = Instant::now();
+    let mut state = AutoHeightSpringState::new(t0);
+
+    // 1. Initial mount before `prepaint` has measured (`None`) lays out at natural `auto`
+    //    height (`None`) with zero idle frames.
+    assert_eq!(state.step(None, t0, false), (None, true));
+    assert_eq!(state.target_height_px(), None);
+    assert!(!AutoHeightSpringState::needs_reframe(
+        None,
+        Some(30.0),
+        false
+    ));
+
+    // 2. Once `prepaint` has recorded 30.0px (1-line chip row), the next layout locks onto
+    //    `Some(30.0)` while settled so any subsequent `flex_wrap` line break never flashes
+    //    a 1-frame jump before springing.
+    let t1 = t0 + Duration::from_millis(500);
+    assert_eq!(state.step(Some(30.0), t1, false), (Some(30.0), true));
+    assert_eq!(state.target_height_px(), Some(30.0));
+    assert!(!AutoHeightSpringState::needs_reframe(
+        state.target_height_px(),
+        Some(30.0),
+        false
+    ));
+    assert!(AutoHeightSpringState::needs_reframe(
+        state.target_height_px(),
+        Some(64.0),
+        false
+    ));
+
+    // 3. After a 5s idle pause, wrapping to 2 lines (64.0px) caps wake-up `dt <= 1/60s` and
+    //    interpolates smoothly upward without overshoot.
+    let t_wrap = t1 + Duration::from_secs(5);
+    let (h_first, settled_first) = state.step(Some(64.0), t_wrap, false);
+    let h1 = h_first.expect("wrapping row must drive explicit spring height");
+    assert!(
+        !settled_first && h1 > 30.5 && h1 < 38.0,
+        "first frame after wrap must step smoothly from 30px without snapping to 64px, got ({h1}, {settled_first})"
+    );
+
+    let mut now = t_wrap;
+    let mut h_mid = h1;
+    for _ in 0..3 {
+        now += Duration::from_millis(16);
+        let (h_opt, s) = state.step(Some(64.0), now, false);
+        let h = h_opt.expect("mid-flight spring height");
+        assert!(!s && h > h_mid && h <= 64.05);
+        h_mid = h;
+    }
+    assert!(h_mid > 42.0 && h_mid < 62.0);
+
+    // 4. Mid-flight reversal (unwrapping back to 30.0px while still expanding) preserves
+    //    momentum without snapping and settles cleanly back to 30.0px.
+    now += Duration::from_millis(16);
+    let (h_rev_opt, s_rev) = state.step(Some(30.0), now, false);
+    let h_rev = h_rev_opt.expect("reversal must stay spring-controlled");
+    assert!(
+        !s_rev && (h_rev - h_mid).abs() < 10.0,
+        "mid-flight reversal must preserve continuous position from {h_mid}, got {h_rev}"
+    );
+    let mut last = (h_rev_opt, s_rev);
+    for _ in 0..24 {
+        now += Duration::from_millis(16);
+        last = state.step(Some(30.0), now, false);
+    }
+    assert_eq!(last, (Some(30.0), true));
+
+    // 5. Settle at 2-line height (64.0px), then after idle unwrap back to 30.0px smoothly.
+    for _ in 0..24 {
+        now += Duration::from_millis(16);
+        last = state.step(Some(64.0), now, false);
+    }
+    assert_eq!(last, (Some(64.0), true));
+
+    let t_unwrap = now + Duration::from_secs(3);
+    let (hu0_opt, su0) = state.step(Some(30.0), t_unwrap, false);
+    let hu0 = hu0_opt.expect("unwrapping row must drive explicit spring height");
+    assert!(
+        !su0 && hu0 < 63.5 && hu0 > 56.0,
+        "first frame after unwrap must shrink smoothly from 64px without snapping to 30px, got ({hu0}, {su0})"
+    );
+    now = t_unwrap;
+    for _ in 0..24 {
+        now += Duration::from_millis(16);
+        last = state.step(Some(30.0), now, false);
+    }
+    assert_eq!(last, (Some(30.0), true));
+
+    // 6. `reduce_motion` bypasses explicit height holding and never requests animation frames.
+    assert_eq!(state.step(Some(64.0), now, true), (None, true));
+    assert!(!AutoHeightSpringState::needs_reframe(
+        Some(30.0),
+        Some(64.0),
+        true
+    ));
+}
+
+#[test]
+fn modal_motion_state_animates_entrance_settles_zero_idle_and_animates_exit() {
+    let t0 = Instant::now();
+    let mut modal = ModalMotionState::new(t0, false);
+    let f0 = modal.step(t0, false);
+    assert!(f0.phase.abs() < 1e-4);
+    assert!((f0.y_offset_px - MODAL_SLIDE_OFFSET_PX).abs() < 1e-3);
+    assert!(f0.animating && !f0.should_close);
+
+    let mut now = t0;
+    for _ in 0..3 {
+        now += Duration::from_millis(16);
+        let _ = modal.step(now, false);
+    }
+    let f_mid = modal.step(now, false);
+    assert!(
+        f_mid.phase > 0.35 && f_mid.phase < 0.95 && f_mid.animating && !f_mid.should_close,
+        "expected mid-entrance modal frame, got {f_mid:?}"
+    );
+    assert!(f_mid.y_offset_px > 0.2 && f_mid.y_offset_px < MODAL_SLIDE_OFFSET_PX);
+
+    for _ in 0..16 {
+        now += Duration::from_millis(16);
+        let _ = modal.step(now, false);
+    }
+    let f_open = modal.step(now, false);
+    assert!((f_open.phase - 1.0).abs() < 1e-4);
+    assert!(f_open.y_offset_px.abs() < 1e-4);
+    assert!(!f_open.animating && !f_open.should_close);
+
+    // Sitting idle for 8 seconds before closing must cap first-frame wake `dt` and animate out
+    // smoothly rather than snapping straight to 0.0 on the first frame.
+    let t_idle = now + Duration::from_secs(8);
+    assert!(modal.begin_close(t_idle, false));
+    assert!(!modal.begin_close(t_idle, false));
+    assert!(modal.is_closing());
+
+    let f_exit_first = modal.step(t_idle + Duration::from_millis(32), false);
+    assert!(
+        f_exit_first.phase > 0.45
+            && f_exit_first.phase < 0.95
+            && f_exit_first.animating
+            && !f_exit_first.should_close,
+        "first exit frame after idle pause must not snap closed, got {f_exit_first:?}"
+    );
+
+    now = t_idle + Duration::from_millis(32);
+    let mut f_last = f_exit_first;
+    for _ in 0..16 {
+        now += Duration::from_millis(16);
+        f_last = modal.step(now, false);
+    }
+    assert!(
+        f_last.phase.abs() < 1e-4
+            && (f_last.y_offset_px - MODAL_SLIDE_OFFSET_PX).abs() < 1e-3
+            && !f_last.animating
+            && f_last.should_close,
+        "expected settled closed modal frame, got {f_last:?}"
+    );
+}
+
+#[test]
+fn modal_motion_state_reverses_smoothly_when_closed_mid_entrance_and_honors_reduce_motion() {
+    let t0 = Instant::now();
+    let mut modal = ModalMotionState::new(t0, false);
+    let mut now = t0;
+    for _ in 0..3 {
+        now += Duration::from_millis(16);
+        let _ = modal.step(now, false);
+    }
+    let mid = modal.step(now, false);
+    assert!(mid.phase > 0.3 && mid.phase < 0.85);
+
+    assert!(modal.begin_close(now, false));
+    now += Duration::from_millis(16);
+    let rev = modal.step(now, false);
+    assert!(
+        (rev.phase - mid.phase).abs() < 0.28 && rev.animating && !rev.should_close,
+        "mid-flight close must reverse smoothly without jumping to 0 or 1: mid={mid:?}, rev={rev:?}"
+    );
+
+    let mut last = rev;
+    for _ in 0..16 {
+        now += Duration::from_millis(16);
+        last = modal.step(now, false);
+    }
+    assert!(last.phase.abs() < 1e-4 && !last.animating && last.should_close);
+
+    let mut instant = ModalMotionState::new(t0, true);
+    let fi = instant.step(t0, true);
+    assert_eq!(fi.phase, 1.0);
+    assert_eq!(fi.y_offset_px, 0.0);
+    assert!(!fi.animating && !fi.should_close);
+
+    assert!(instant.begin_close(t0, true));
+    let fc = instant.step(t0, true);
+    assert_eq!(fc.phase, 0.0);
+    assert_eq!(fc.y_offset_px, MODAL_SLIDE_OFFSET_PX);
+    assert!(!fc.animating && fc.should_close);
+}

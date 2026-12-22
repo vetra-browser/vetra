@@ -3,37 +3,52 @@ mod dialogs;
 mod fullscreen_anim;
 pub mod motion;
 mod pages;
+mod platform;
 pub mod style_bridge;
+mod tab_layout;
+mod text_input;
+mod toolbar_drag;
 pub mod widgets;
+mod window_placement;
+
+use platform::*;
+pub(crate) use platform::{
+    raw_window_hwnd_usize, sync_fullscreen_toast_hwnd, sync_modal_overlay_hwnds,
+};
+use tab_layout::*;
+use text_input::{TextInputController, TextInputKeyOutcome};
+use toolbar_drag::*;
+use window_placement::*;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Hsla,
     Image as GpuiImage, ImageFormat, IntoElement, KeyDownEvent, MouseMoveEvent, Pixels, Point,
-    Render, RenderImage, ScrollHandle, ShapedLine, SharedString, TextAlign, TextRun,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowDecorations, WindowHandle, WindowId, WindowKind, WindowOptions, bounds, canvas, deferred,
-    div, fill, img, point, prelude::*, px, rgba, size,
+    Render, RenderImage, ScrollHandle, SharedString, TextAlign, TextRun, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowHandle,
+    WindowId, WindowKind, WindowOptions, bounds, canvas, deferred, div, fill, point, prelude::*,
+    px, rgba, size,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use raw_window_handle::HasWindowHandle;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, trace, warn};
+#[cfg(test)]
+use vetra_core::TextInputState;
 use vetra_core::normalize_url;
 use vetra_core::{
     AppSettings, BrowserCommand, BrowserEvent, BrowserState, BrowsingHistory, FaviconCache,
     HistoryClearRange, HistoryEntryId, HistoryRetention, InternalPage, Language, SavedSession,
     SavedWindowPlacement, SavedWindowSession, ScriptEngine, ScriptLogLevel, ShortcutAction,
     ShortcutBindings, StyleSheet, TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle,
-    TabUrlNavPlan, TextInputState, ToolbarItem, WindowControlsSide, civil_datetime_from_unix_ms,
-    days_from_civil, format_shortcut, format_wall_time, is_recordable_history_url,
-    map_key_to_us_qwerty, parse_stylesheet,
+    TabUrlNavPlan, ToolbarItem, WindowControlsSide, civil_datetime_from_unix_ms, days_from_civil,
+    format_shortcut, format_wall_time, is_recordable_history_url, map_key_to_us_qwerty,
+    parse_stylesheet,
 };
 use vetra_engine::{
     EngineEvent, EngineHostId, HostEngine, NavigationHistoryEntry, PumpWakeSignal, ViewportRect,
@@ -53,8 +68,7 @@ use crate::dialogs::{
     toolbar_drag_ghost_size, toolbar_item_icon,
 };
 use crate::fullscreen_anim::{
-    DwmFullscreenAnimator, DwmTransitionRequest, DwmTransitionStyle, PhysicalRect,
-    query_window_visual_geometry,
+    DwmFullscreenAnimator, DwmTransitionRequest, DwmTransitionStyle, query_window_visual_geometry,
 };
 use crate::motion::{
     ClosingTabGhost, FULLSCREEN_TOAST_TOP_OFFSET_PX, ICON_SPIN_DURATION, ICON_SWAP_DURATION,
@@ -255,759 +269,6 @@ struct NavButtonPressState {
     can_nav: bool,
     menu_opened: bool,
     generation: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChromePanel {
-    TabBar,
-    UrlBar,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ToolbarItemKey {
-    item: ToolbarItem,
-    occurrence: usize,
-}
-
-fn available_palette_items(
-    tab_items: &[ToolbarItem],
-    url_items: &[ToolbarItem],
-) -> Vec<ToolbarItem> {
-    ToolbarItem::ALL_ITEMS
-        .into_iter()
-        .filter(|&item| {
-            item.is_repeatable() || (!tab_items.contains(&item) && !url_items.contains(&item))
-        })
-        .collect()
-}
-
-fn build_panel_item_keys(items: &[ToolbarItem]) -> Vec<ToolbarItemKey> {
-    let mut counts: HashMap<ToolbarItem, usize> = HashMap::new();
-    items
-        .iter()
-        .map(|&item| {
-            let occ = if item.is_repeatable() {
-                let c = counts.entry(item).or_insert(0);
-                let out = *c;
-                *c += 1;
-                out
-            } else {
-                0
-            };
-            ToolbarItemKey {
-                item,
-                occurrence: occ,
-            }
-        })
-        .collect()
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ToolbarDragState {
-    panel: ChromePanel,
-    index: usize,
-    /// Cursor distance from the item's left edge when the drag began.
-    grab_offset_x: f32,
-    /// Current pointer X in window coordinates.
-    current_x: f32,
-    dirty: bool,
-    over_palette: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct PaletteDragState {
-    generation: u64,
-    placed: Option<(ChromePanel, usize)>,
-}
-
-fn compute_toolbar_insert_index_by_key(
-    items: &[ToolbarItemKey],
-    cur_x: f32,
-    bounds: &[(ToolbarItemKey, f32, f32)],
-) -> usize {
-    for (idx, key) in items.iter().enumerate() {
-        if let Some(&(_, left, width)) = bounds.iter().find(|(b_key, _, _)| b_key == key)
-            && cur_x < left + width * 0.5
-        {
-            return idx;
-        }
-    }
-    items.len()
-}
-
-fn compute_toolbar_insert_index(
-    items: &[ToolbarItem],
-    cur_x: f32,
-    bounds: &[(ToolbarItem, f32, f32)],
-) -> usize {
-    for (idx, item) in items.iter().enumerate() {
-        if let Some(&(_, left, width)) = bounds.iter().find(|(b_item, _, _)| b_item == item)
-            && cur_x < left + width * 0.5
-        {
-            return idx;
-        }
-    }
-    items.len()
-}
-
-#[derive(Debug, Clone, Copy)]
-struct WindowControlsDragState {
-    grab_offset_x: f32,
-    current_x: f32,
-    initial_side: WindowControlsSide,
-}
-
-fn compute_window_controls_drag_dx(
-    side: WindowControlsSide,
-    viewport_width_px: f32,
-    current_x: f32,
-    grab_offset_x: f32,
-) -> f32 {
-    let max_left = (viewport_width_px - WINDOW_CONTROLS_TOTAL_WIDTH_PX).max(0.0);
-    let anchor_x = match side {
-        WindowControlsSide::Left => 0.0,
-        WindowControlsSide::Right => max_left,
-    };
-    let desired_left = (current_x - grab_offset_x).clamp(0.0, max_left);
-    desired_left - anchor_x
-}
-
-fn resolve_tab_bar_vertical_padding(
-    tab_bar_padding: Option<vetra_core::style::Edges>,
-    url_bar_padding: Option<vetra_core::style::Edges>,
-    tab_bar_above_url_bar: bool,
-) -> (f32, f32) {
-    let tab_pt = tab_bar_padding.map(|p| p.top.max(0.0)).unwrap_or(0.0);
-    let tab_pb = tab_bar_padding.map(|p| p.bottom.max(0.0)).unwrap_or(0.0);
-    if tab_bar_above_url_bar {
-        (tab_pt, tab_pb)
-    } else {
-        // When `#url-bar` is on top and `#tab-bar` is below it, keep `#url-bar`'s symmetric
-        // vertical padding (so its controls stay centered with `#window-controls`) and move
-        // `#tab-bar`'s bottom gap to sit between `#tab-bar` and the web page instead of
-        // stacking `url_bar.pb + tab_bar.pt` in the middle and leaving `0px` at the bottom.
-        let url_pb = url_bar_padding.map(|p| p.bottom.max(0.0)).unwrap_or(6.0);
-        (0.0, url_pb)
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ChromeBarDragState {
-    bar_is_tab_bar: bool,
-    start_y: f32,
-    current_y: f32,
-    dirty: bool,
-}
-
-fn is_toolbar_layout_default(settings: &AppSettings) -> bool {
-    settings.tab_bar_items == ToolbarItem::DEFAULT_TAB_BAR_ORDER
-        && settings.url_bar_items == ToolbarItem::DEFAULT_ORDER
-        && settings.tab_bar_above_url_bar
-        && settings.window_controls_side == WindowControlsSide::Right
-}
-
-const TOOLBAR_CROSSFADE_DURATION: Duration = Duration::from_millis(180);
-
-#[derive(Debug, Clone, Copy)]
-struct ToolbarFadeGhost {
-    item: ToolbarItem,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    started_at: Instant,
-}
-
-fn toolbar_crossfade_progress(started_at: Instant, now: Instant, reduce_motion: bool) -> f32 {
-    if reduce_motion {
-        return 1.0;
-    }
-    let t = (now.saturating_duration_since(started_at).as_secs_f32()
-        / TOOLBAR_CROSSFADE_DURATION.as_secs_f32())
-    .clamp(0.0, 1.0);
-    // Smooth ease-out curve shared by outgoing ghost (1 - p) and incoming item (p).
-    1.0 - (1.0 - t) * (1.0 - t)
-}
-
-impl ToolbarFadeGhost {
-    fn opacity(&self, now: Instant, reduce_motion: bool) -> f32 {
-        (1.0 - toolbar_crossfade_progress(self.started_at, now, reduce_motion)).clamp(0.0, 1.0)
-    }
-
-    fn is_finished(&self, now: Instant, reduce_motion: bool) -> bool {
-        reduce_motion
-            || now.saturating_duration_since(self.started_at) >= TOOLBAR_CROSSFADE_DURATION
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct ToolbarSlideOffset {
-    x: f32,
-    vx: f32,
-    sync_fast: bool,
-}
-
-impl ToolbarSlideOffset {
-    const DRAG_OMEGA: f32 = 26.0;
-    const SYNC_OMEGA: f32 = 44.0;
-
-    fn add_delta(&mut self, delta_x: f32) {
-        self.x += delta_x;
-        self.sync_fast = false;
-    }
-
-    fn add_sync_delta(&mut self, delta_x: f32) {
-        self.x += delta_x;
-        self.sync_fast = true;
-    }
-
-    fn set_exact(&mut self, x: f32) {
-        self.x = x;
-        self.vx = 0.0;
-        self.sync_fast = false;
-    }
-
-    /// Steps a critically damped horizontal spring back toward `0.0` with zero overshoot.
-    /// Background sync moves use a faster spring (`SYNC_OMEGA`, ~170ms visual settle) than local drags.
-    fn step(&mut self, dt_secs: f32, reduce_motion: bool) -> bool {
-        if reduce_motion {
-            self.x = 0.0;
-            self.vx = 0.0;
-            self.sync_fast = false;
-            return true;
-        }
-        if self.x.abs() < 0.08 && self.vx.abs() < 0.5 {
-            self.x = 0.0;
-            self.vx = 0.0;
-            self.sync_fast = false;
-            return true;
-        }
-        let omega = if self.sync_fast {
-            Self::SYNC_OMEGA
-        } else {
-            Self::DRAG_OMEGA
-        };
-        let dt = dt_secs.clamp(0.0, 1.0 / 20.0);
-        let exp = (-omega * dt).exp();
-        // Exact analytical critically-damped solution toward target 0.
-        let c1 = self.x;
-        let c2 = self.vx + omega * self.x;
-        self.x = (c1 + c2 * dt) * exp;
-        self.vx = (self.vx - omega * c2 * dt) * exp;
-        if self.x.abs() < 0.08 && self.vx.abs() < 0.5 {
-            self.x = 0.0;
-            self.vx = 0.0;
-            self.sync_fast = false;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-fn compute_toolbar_drag_visual_dx(drag: ToolbarDragState, current_slot_left: f32) -> f32 {
-    (drag.current_x - drag.grab_offset_x) - current_slot_left
-}
-
-fn resolve_toolbar_item_resting_x(bounds_origin_x: f32, applied_offset_x: f32) -> f32 {
-    bounds_origin_x - applied_offset_x
-}
-
-fn global_panel_keys_for(settings: &AppSettings, panel: ChromePanel) -> Vec<ToolbarItemKey> {
-    let tab_keys = build_panel_item_keys(&settings.tab_bar_items);
-    if panel == ChromePanel::TabBar {
-        return tab_keys;
-    }
-    let tab_spacers = settings
-        .tab_bar_items
-        .iter()
-        .filter(|it| it.is_repeatable())
-        .count();
-    let mut url_keys = build_panel_item_keys(&settings.url_bar_items);
-    for k in &mut url_keys {
-        if k.item.is_repeatable() {
-            k.occurrence += tab_spacers;
-        }
-    }
-    url_keys
-}
-
-fn is_flex_toolbar_item(item: ToolbarItem) -> bool {
-    matches!(item, ToolbarItem::TabStrip | ToolbarItem::AddressBar)
-}
-
-/// Returns the uniquely moved non-flex item when a single item jumped across 2+ slots within a
-/// panel. Returns `None` for unchanged orders, adjacent 2-item swaps (ambiguous), flex containers,
-/// or multi-item resets.
-fn detect_single_moved_toolbar_item(
-    old_keys: &[ToolbarItemKey],
-    next_keys: &[ToolbarItemKey],
-) -> Option<ToolbarItemKey> {
-    if old_keys.len() != next_keys.len() || old_keys == next_keys {
-        return None;
-    }
-    let mut found: Option<ToolbarItemKey> = None;
-    for &candidate in old_keys {
-        let same_rest = old_keys
-            .iter()
-            .filter(|&&k| k != candidate)
-            .eq(next_keys.iter().filter(|&&k| k != candidate));
-        if same_rest {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(candidate);
-        }
-    }
-    found.filter(|k| !is_flex_toolbar_item(k.item))
-}
-
-fn predict_toolbar_panel_sync_lefts(
-    old_keys: &[ToolbarItemKey],
-    old_bounds: &[(ToolbarItemKey, f32, f32)],
-    next_keys: &[ToolbarItemKey],
-    extra_widths: &[(ToolbarItemKey, f32)],
-    gap_px: f32,
-) -> Vec<(ToolbarItemKey, f32)> {
-    if old_keys == next_keys || old_bounds.is_empty() {
-        return Vec::new();
-    }
-    let gap = gap_px.max(0.0);
-    let has_bounds = |key: &ToolbarItemKey| old_bounds.iter().any(|(b_key, _, _)| b_key == key);
-    let is_pure_reorder =
-        old_keys.len() == next_keys.len() && next_keys.iter().all(|k| old_keys.contains(k));
-    if is_pure_reorder {
-        let visible_old: Vec<ToolbarItemKey> =
-            old_keys.iter().copied().filter(has_bounds).collect();
-        let visible_next: Vec<ToolbarItemKey> =
-            next_keys.iter().copied().filter(has_bounds).collect();
-        if visible_old == visible_next || visible_next.is_empty() {
-            return Vec::new();
-        }
-        return predict_toolbar_slot_lefts_by_key(&visible_next, old_bounds, gap)
-            .into_iter()
-            .map(|(key, new_left, _)| (key, new_left))
-            .collect();
-    }
-
-    // Add/remove/cross-panel transfer: anchor items left of the first flex item (plus the flex
-    // item's own left edge) to the panel's left edge, and items right of the last flex item to
-    // the panel's right edge so flex resizing never causes false shifts across the bar.
-    let visible_next: Vec<ToolbarItemKey> = next_keys
-        .iter()
-        .copied()
-        .filter(|k| has_bounds(k) || !old_keys.contains(k))
-        .collect();
-    if visible_next.is_empty() {
-        return Vec::new();
-    }
-    let start_x = old_bounds
-        .iter()
-        .map(|(_, left, _)| *left)
-        .fold(f32::INFINITY, f32::min);
-    let right_edge = old_bounds
-        .iter()
-        .map(|(_, left, width)| *left + *width)
-        .fold(f32::NEG_INFINITY, f32::max);
-    if !start_x.is_finite() || !right_edge.is_finite() {
-        return Vec::new();
-    }
-    let width_of = |key: ToolbarItemKey| -> f32 {
-        old_bounds
-            .iter()
-            .find(|(k, _, _)| *k == key)
-            .map(|(_, _, w)| *w)
-            .or_else(|| {
-                extra_widths
-                    .iter()
-                    .find(|(k, _)| *k == key)
-                    .map(|(_, w)| *w)
-            })
-            .unwrap_or_else(|| toolbar_drag_ghost_size(key.item).0)
-    };
-
-    let first_flex = visible_next
-        .iter()
-        .position(|k| is_flex_toolbar_item(k.item));
-    let last_flex = visible_next
-        .iter()
-        .rposition(|k| is_flex_toolbar_item(k.item));
-    let mut predicted = Vec::new();
-
-    let left_end = first_flex.map(|idx| idx + 1).unwrap_or(visible_next.len());
-    let mut cursor = start_x;
-    for (idx, &key) in visible_next[..left_end].iter().enumerate() {
-        if idx > 0 {
-            cursor += gap;
-        }
-        predicted.push((key, cursor));
-        cursor += width_of(key);
-    }
-
-    if let Some(flex_idx) = last_flex {
-        let mut r_cursor = right_edge;
-        for (offset, &key) in visible_next[flex_idx + 1..].iter().rev().enumerate() {
-            if offset > 0 {
-                r_cursor -= gap;
-            }
-            let w = width_of(key);
-            let new_left = r_cursor - w;
-            predicted.push((key, new_left));
-            r_cursor = new_left;
-        }
-    }
-
-    predicted
-}
-
-fn compute_toolbar_sync_slide_deltas(
-    old_keys: &[ToolbarItemKey],
-    old_bounds: &[(ToolbarItemKey, f32, f32)],
-    next_keys: &[ToolbarItemKey],
-    extra_widths: &[(ToolbarItemKey, f32)],
-    gap_px: f32,
-) -> Vec<(ToolbarItemKey, f32)> {
-    predict_toolbar_panel_sync_lefts(old_keys, old_bounds, next_keys, extra_widths, gap_px)
-        .into_iter()
-        .filter_map(|(key, new_left)| {
-            let &(_, old_left, _) = old_bounds.iter().find(|(b_key, _, _)| *b_key == key)?;
-            let delta = old_left - new_left;
-            (delta.abs() > 0.1).then_some((key, delta))
-        })
-        .collect()
-}
-
-fn predict_toolbar_slot_lefts_by_key(
-    order: &[ToolbarItemKey],
-    bounds: &[(ToolbarItemKey, f32, f32)],
-    gap_px: f32,
-) -> Vec<(ToolbarItemKey, f32, f32)> {
-    let start_x = bounds
-        .iter()
-        .map(|(_, left, _)| *left)
-        .fold(f32::INFINITY, f32::min);
-    if !start_x.is_finite() {
-        return Vec::new();
-    }
-    let mut cursor = start_x;
-    let mut out = Vec::with_capacity(order.len());
-    for (idx, &key) in order.iter().enumerate() {
-        let Some(&(_, _, width)) = bounds.iter().find(|(b_key, _, _)| *b_key == key) else {
-            return Vec::new();
-        };
-        if idx > 0 {
-            cursor += gap_px.max(0.0);
-        }
-        out.push((key, cursor, width));
-        cursor += width;
-    }
-    out
-}
-
-fn predict_toolbar_slot_lefts(
-    order: &[ToolbarItem],
-    bounds: &[(ToolbarItem, f32, f32)],
-    gap_px: f32,
-) -> Vec<(ToolbarItem, f32, f32)> {
-    let start_x = bounds
-        .iter()
-        .map(|(_, left, _)| *left)
-        .fold(f32::INFINITY, f32::min);
-    if !start_x.is_finite() {
-        return Vec::new();
-    }
-    let mut cursor = start_x;
-    let mut out = Vec::with_capacity(order.len());
-    for (idx, &item) in order.iter().enumerate() {
-        let Some(&(_, _, width)) = bounds.iter().find(|(b_item, _, _)| *b_item == item) else {
-            return Vec::new();
-        };
-        if idx > 0 {
-            cursor += gap_px.max(0.0);
-        }
-        out.push((item, cursor, width));
-        cursor += width;
-    }
-    out
-}
-
-fn toolbar_customize_pulse(elapsed_secs: f32, reduce_motion: bool) -> f32 {
-    if reduce_motion {
-        return 0.5;
-    }
-    let wave = (elapsed_secs * std::f32::consts::TAU * 0.45).cos();
-    0.5 - 0.5 * wave
-}
-
-fn compute_toolbar_reorder_by_key(
-    keys: &[ToolbarItemKey],
-    dragged_index: usize,
-    pointer_x: f32,
-    bounds: &[(ToolbarItemKey, f32, f32)],
-) -> Option<(Vec<ToolbarItemKey>, usize)> {
-    if dragged_index >= keys.len() {
-        return None;
-    }
-    let dragged = keys[dragged_index];
-    let mut others_with_x: Vec<(ToolbarItemKey, f32)> = keys
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| *idx != dragged_index)
-        .filter_map(|(_, &key)| {
-            bounds
-                .iter()
-                .find(|(b_key, _, _)| *b_key == key)
-                .map(|(_, left, width)| (key, left + width * 0.5))
-        })
-        .collect();
-    if others_with_x.len() + 1 != keys.len() {
-        return None;
-    }
-    others_with_x.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let insert_idx = others_with_x
-        .iter()
-        .filter(|(_, center_x)| pointer_x > *center_x)
-        .count()
-        .min(others_with_x.len());
-    let mut next: Vec<ToolbarItemKey> = others_with_x.into_iter().map(|(k, _)| k).collect();
-    next.insert(insert_idx, dragged);
-    if next == keys {
-        None
-    } else {
-        Some((next, insert_idx))
-    }
-}
-
-fn compute_toolbar_reorder(
-    items: &[ToolbarItem],
-    dragged: ToolbarItem,
-    pointer_x: f32,
-    bounds: &[(ToolbarItem, f32, f32)],
-) -> Option<Vec<ToolbarItem>> {
-    if !items.contains(&dragged) {
-        return None;
-    }
-    let mut others_with_x: Vec<(ToolbarItem, f32)> = items
-        .iter()
-        .copied()
-        .filter(|&item| item != dragged)
-        .filter_map(|item| {
-            bounds
-                .iter()
-                .find(|(b_item, _, _)| *b_item == item)
-                .map(|(_, left, width)| (item, left + width * 0.5))
-        })
-        .collect();
-    if others_with_x.len() + 1 != items.len() {
-        return None;
-    }
-    others_with_x.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let insert_idx = others_with_x
-        .iter()
-        .filter(|(_, center_x)| pointer_x > *center_x)
-        .count();
-    let mut next: Vec<ToolbarItem> = others_with_x.into_iter().map(|(item, _)| item).collect();
-    next.insert(insert_idx.min(next.len()), dragged);
-    if next == items { None } else { Some(next) }
-}
-
-const TAB_DRAG_THRESHOLD_PX: f32 = 4.0;
-const TAB_DRAG_SWAP_OVERLAP_FRAC: f32 = 0.35;
-const TAB_DRAG_DIRECTION_REVERSE_PX: f32 = 6.0;
-const TAB_DRAG_AUTOSCROLL_EDGE_PX: f32 = 28.0;
-const TAB_DRAG_AUTOSCROLL_MAX_SPEED_PX: f32 = 12.0;
-
-#[derive(Debug, Clone, Copy)]
-struct TabDragState {
-    tab_id: TabId,
-    /// Window-logical X where the left mouse button was pressed down.
-    start_x: f32,
-    /// Cursor distance from the tab's visual left edge when drag was armed.
-    grab_offset_x: f32,
-    /// Current pointer X in window-logical coordinates.
-    current_x: f32,
-    /// Furthest visual left X reached in the active `move_dir` (turning-point anchor).
-    turn_anchor_left: f32,
-    /// Active drag movement direction: `+1` right, `-1` left, `0` not yet established.
-    move_dir: i8,
-    /// True once pointer moved at least `TAB_DRAG_THRESHOLD_PX` horizontally.
-    dragging: bool,
-    /// True if tab order changed at least once during this drag.
-    dirty: bool,
-}
-
-fn compute_tab_drag_visual_left(
-    drag: TabDragState,
-    dragged_width: f32,
-    viewport_left: f32,
-    viewport_right: f32,
-) -> f32 {
-    let desired_left = drag.current_x - drag.grab_offset_x;
-    if viewport_right > viewport_left + dragged_width {
-        desired_left.clamp(viewport_left, viewport_right - dragged_width)
-    } else {
-        desired_left
-    }
-}
-
-fn compute_tab_drag_visual_dx(
-    drag: TabDragState,
-    current_slot_left: f32,
-    dragged_width: f32,
-    viewport_left: f32,
-    viewport_right: f32,
-) -> f32 {
-    compute_tab_drag_visual_left(drag, dragged_width, viewport_left, viewport_right)
-        - current_slot_left
-}
-
-fn step_tab_drag_direction(move_dir: &mut i8, turn_anchor_left: &mut f32, visual_left: f32) {
-    match *move_dir {
-        1 => {
-            if visual_left > *turn_anchor_left {
-                *turn_anchor_left = visual_left;
-            } else if *turn_anchor_left - visual_left >= TAB_DRAG_DIRECTION_REVERSE_PX {
-                *move_dir = -1;
-                *turn_anchor_left = visual_left;
-            }
-        }
-        -1 => {
-            if visual_left < *turn_anchor_left {
-                *turn_anchor_left = visual_left;
-            } else if visual_left - *turn_anchor_left >= TAB_DRAG_DIRECTION_REVERSE_PX {
-                *move_dir = 1;
-                *turn_anchor_left = visual_left;
-            }
-        }
-        _ => {
-            let delta = visual_left - *turn_anchor_left;
-            if delta > 0.05 {
-                *move_dir = 1;
-                *turn_anchor_left = visual_left;
-            } else if delta < -0.05 {
-                *move_dir = -1;
-                *turn_anchor_left = visual_left;
-            }
-        }
-    }
-}
-
-fn step_tab_drag_reorder(
-    drag: &mut TabDragState,
-    tab_ids: &[TabId],
-    bounds: &[(TabId, f32, f32)],
-    viewport_left: f32,
-    viewport_right: f32,
-) -> Option<usize> {
-    let &(_, _, dragged_w) = bounds.iter().find(|(id, _, _)| *id == drag.tab_id)?;
-    let visual_left = compute_tab_drag_visual_left(*drag, dragged_w, viewport_left, viewport_right);
-    step_tab_drag_direction(&mut drag.move_dir, &mut drag.turn_anchor_left, visual_left);
-    compute_tab_reorder_target(
-        tab_ids,
-        drag.tab_id,
-        visual_left,
-        visual_left + dragged_w,
-        drag.move_dir,
-        bounds,
-    )
-}
-
-fn compute_tab_reorder_target(
-    tab_ids: &[TabId],
-    dragged_id: TabId,
-    visual_left: f32,
-    visual_right: f32,
-    move_dir: i8,
-    bounds: &[(TabId, f32, f32)],
-) -> Option<usize> {
-    if move_dir == 0 {
-        return None;
-    }
-    let current_idx = tab_ids.iter().position(|&id| id == dragged_id)?;
-    let mut ordered_others: Vec<(usize, f32, f32)> = tab_ids
-        .iter()
-        .enumerate()
-        .filter(|(_, id)| **id != dragged_id)
-        .filter_map(|(idx, &id)| {
-            bounds
-                .iter()
-                .find(|(b_id, _, _)| *b_id == id)
-                .map(|(_, left, width)| (idx, *left, *width))
-        })
-        .collect();
-    if ordered_others.len() + 1 != tab_ids.len() {
-        return None;
-    }
-    ordered_others.sort_by(|a, b| a.1.total_cmp(&b.1));
-
-    let target_idx = if move_dir > 0 {
-        let right_steps = ordered_others
-            .iter()
-            .filter(|(idx, left, width)| {
-                *idx > current_idx && visual_right > *left + *width * TAB_DRAG_SWAP_OVERLAP_FRAC
-            })
-            .count();
-        current_idx + right_steps
-    } else {
-        let left_steps = ordered_others
-            .iter()
-            .filter(|(idx, left, width)| {
-                *idx < current_idx
-                    && visual_left < (*left + *width) - *width * TAB_DRAG_SWAP_OVERLAP_FRAC
-            })
-            .count();
-        current_idx - left_steps
-    };
-
-    (target_idx != current_idx).then_some(target_idx)
-}
-
-fn predict_tab_slot_lefts(
-    order: &[TabId],
-    bounds: &[(TabId, f32, f32)],
-    gap_px: f32,
-) -> Vec<(TabId, f32, f32)> {
-    let start_x = bounds
-        .iter()
-        .map(|(_, left, _)| *left)
-        .fold(f32::INFINITY, f32::min);
-    if !start_x.is_finite() {
-        return Vec::new();
-    }
-    let mut cursor = start_x;
-    let mut out = Vec::with_capacity(order.len());
-    for (idx, &id) in order.iter().enumerate() {
-        let Some(&(_, _, width)) = bounds.iter().find(|(b_id, _, _)| *b_id == id) else {
-            return Vec::new();
-        };
-        if idx > 0 {
-            cursor += gap_px.max(0.0);
-        }
-        out.push((id, cursor, width));
-        cursor += width;
-    }
-    out
-}
-
-fn compute_tab_drag_autoscroll_delta(
-    pointer_x: f32,
-    viewport_left: f32,
-    viewport_right: f32,
-) -> f32 {
-    if viewport_right <= viewport_left + 1.0 {
-        return 0.0;
-    }
-    let left_edge = viewport_left + TAB_DRAG_AUTOSCROLL_EDGE_PX;
-    let right_edge = viewport_right - TAB_DRAG_AUTOSCROLL_EDGE_PX;
-    if pointer_x < left_edge {
-        let t = ((left_edge - pointer_x) / TAB_DRAG_AUTOSCROLL_EDGE_PX).clamp(0.0, 1.0);
-        -TAB_DRAG_AUTOSCROLL_MAX_SPEED_PX * t
-    } else if pointer_x > right_edge {
-        let t = ((pointer_x - right_edge) / TAB_DRAG_AUTOSCROLL_EDGE_PX).clamp(0.0, 1.0);
-        TAB_DRAG_AUTOSCROLL_MAX_SPEED_PX * t
-    } else {
-        0.0
-    }
 }
 
 fn should_show_nav_button(can_nav: bool, hide_when_empty: bool) -> bool {
@@ -1298,3356 +559,6 @@ fn next_top_edge_state(
     };
     let keep_bottom = expanded_chrome_bottom_y.max(TOP_EDGE_REVEAL_Y);
     (0.0..client_width.max(1.0)).contains(&x) && (-TOP_EDGE_KEEP_SLOP_Y..=keep_bottom).contains(&y)
-}
-
-const CONTENT_FULLSCREEN_EXIT_TIMEOUT: Duration = Duration::from_millis(180);
-const WINDOW_VIEWPORT_TRANSITION_TIMEOUT: Duration = Duration::from_millis(500);
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct FullscreenState {
-    browser_fullscreen: bool,
-    content_tabs: HashSet<TabId>,
-    pending_content_exits: HashMap<TabId, Instant>,
-}
-
-impl FullscreenState {
-    fn is_tab_content_fullscreen(&self, tab_id: Option<TabId>) -> bool {
-        tab_id.is_some_and(|id| self.content_tabs.contains(&id))
-    }
-
-    fn is_active(&self, active_web_tab: Option<TabId>) -> bool {
-        self.browser_fullscreen || self.is_tab_content_fullscreen(active_web_tab)
-    }
-
-    fn on_content_fullscreen_changed(
-        &mut self,
-        tab_id: TabId,
-        fullscreen: bool,
-        active_web_tab: Option<TabId>,
-    ) -> Option<(TabId, bool)> {
-        if !fullscreen {
-            self.content_tabs.remove(&tab_id);
-            self.pending_content_exits.remove(&tab_id);
-            return None;
-        }
-        if active_web_tab != Some(tab_id) {
-            self.content_tabs.remove(&tab_id);
-            self.pending_content_exits.remove(&tab_id);
-            return Some((tab_id, false));
-        }
-        self.pending_content_exits.remove(&tab_id);
-        self.content_tabs.insert(tab_id);
-        None
-    }
-
-    fn request_exit_content_fullscreen(
-        &mut self,
-        tab_id: TabId,
-        active_web_tab: Option<TabId>,
-        now: Instant,
-    ) -> (TabId, bool) {
-        let is_active_tab = active_web_tab == Some(tab_id);
-        let will_cause_resize = !self.browser_fullscreen && is_active_tab;
-        if is_active_tab && self.content_tabs.contains(&tab_id) {
-            self.pending_content_exits
-                .entry(tab_id)
-                .or_insert(now + CONTENT_FULLSCREEN_EXIT_TIMEOUT);
-        } else {
-            self.content_tabs.remove(&tab_id);
-            self.pending_content_exits.remove(&tab_id);
-        }
-        (tab_id, will_cause_resize)
-    }
-
-    fn toggle_f11(&mut self, active_web_tab: Option<TabId>, now: Instant) -> Vec<(TabId, bool)> {
-        if self.is_tab_content_fullscreen(active_web_tab) {
-            let was_browser_fs = self.browser_fullscreen;
-            self.browser_fullscreen = false;
-            let already_pending =
-                active_web_tab.is_some_and(|id| self.pending_content_exits.contains_key(&id));
-            if already_pending && !was_browser_fs {
-                self.pending_content_exits.clear();
-                let mut exits: Vec<(TabId, bool)> =
-                    self.content_tabs.drain().map(|id| (id, true)).collect();
-                exits.sort_by_key(|(id, _)| id.0);
-                return exits;
-            }
-            let mut exits: Vec<(TabId, bool)> = self
-                .content_tabs
-                .iter()
-                .copied()
-                .map(|id| (id, true))
-                .collect();
-            for &(id, _) in &exits {
-                if Some(id) == active_web_tab {
-                    self.pending_content_exits
-                        .insert(id, now + CONTENT_FULLSCREEN_EXIT_TIMEOUT);
-                } else {
-                    self.content_tabs.remove(&id);
-                    self.pending_content_exits.remove(&id);
-                }
-            }
-            exits.sort_by_key(|(id, _)| id.0);
-            return exits;
-        }
-        self.browser_fullscreen = !self.browser_fullscreen;
-        Vec::new()
-    }
-
-    fn expire_pending_exits(&mut self, now: Instant) -> bool {
-        if self.pending_content_exits.is_empty() {
-            return false;
-        }
-        let expired: Vec<TabId> = self
-            .pending_content_exits
-            .iter()
-            .filter_map(|(&id, &deadline)| (now >= deadline).then_some(id))
-            .collect();
-        if expired.is_empty() {
-            return false;
-        }
-        for id in expired {
-            self.pending_content_exits.remove(&id);
-            self.content_tabs.remove(&id);
-        }
-        true
-    }
-
-    fn forget_tab(&mut self, tab_id: TabId) {
-        self.content_tabs.remove(&tab_id);
-        self.pending_content_exits.remove(&tab_id);
-    }
-
-    fn exit_all_for_ui_reveal(&mut self) -> Vec<(TabId, bool)> {
-        self.browser_fullscreen = false;
-        self.pending_content_exits.clear();
-        let mut exits: Vec<(TabId, bool)> =
-            self.content_tabs.drain().map(|id| (id, true)).collect();
-        exits.sort_by_key(|(id, _)| id.0);
-        exits
-    }
-
-    fn reconcile_active_web_tab(&mut self, active_web_tab: Option<TabId>) -> Vec<(TabId, bool)> {
-        let stale: Vec<TabId> = self
-            .content_tabs
-            .iter()
-            .copied()
-            .filter(|&id| Some(id) != active_web_tab)
-            .collect();
-        if stale.is_empty() {
-            return Vec::new();
-        }
-        let will_cause_resize = !self.browser_fullscreen;
-        let mut exits = Vec::with_capacity(stale.len());
-        for id in stale {
-            self.content_tabs.remove(&id);
-            self.pending_content_exits.remove(&id);
-            exits.push((id, will_cause_resize));
-        }
-        exits.sort_by_key(|(id, _)| id.0);
-        exits
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct ViewportTransitionGuard {
-    saved_window_size: Option<(u32, u32)>,
-    saved_windowed_viewport: Option<ViewportRect>,
-    awaiting_window_size: Option<((u32, u32), Instant)>,
-}
-
-impl ViewportTransitionGuard {
-    fn begin_enter_fullscreen(
-        &mut self,
-        current_window_size: (u32, u32),
-        current_viewport: ViewportRect,
-        monitor_size: (u32, u32),
-        now: Instant,
-    ) -> Option<ViewportRect> {
-        if current_window_size.0 > 0 && current_window_size.1 > 0 {
-            self.saved_window_size = Some(current_window_size);
-        }
-        if current_viewport.width > 0 && current_viewport.height > 0 {
-            self.saved_windowed_viewport = Some(current_viewport);
-        }
-        if monitor_size.0 == 0 || monitor_size.1 == 0 {
-            self.awaiting_window_size = None;
-            return None;
-        }
-        if current_window_size != monitor_size {
-            self.awaiting_window_size =
-                Some((monitor_size, now + WINDOW_VIEWPORT_TRANSITION_TIMEOUT));
-        } else {
-            self.awaiting_window_size = None;
-        }
-        Some(ViewportRect {
-            x: 0,
-            y: 0,
-            width: monitor_size.0,
-            height: monitor_size.1,
-        })
-    }
-
-    fn begin_exit_fullscreen(
-        &mut self,
-        current_window_size: (u32, u32),
-        now: Instant,
-    ) -> Option<ViewportRect> {
-        let restored_vp = self.saved_windowed_viewport.take();
-        if let Some(target_win) = self.saved_window_size.take()
-            && target_win != current_window_size
-        {
-            self.awaiting_window_size =
-                Some((target_win, now + WINDOW_VIEWPORT_TRANSITION_TIMEOUT));
-        } else {
-            self.awaiting_window_size = None;
-        }
-        restored_vp
-    }
-
-    fn filter_canvas_viewport(
-        &mut self,
-        window_size: (u32, u32),
-        candidate: ViewportRect,
-        now: Instant,
-    ) -> Option<ViewportRect> {
-        if let Some((expected_win, deadline)) = self.awaiting_window_size {
-            if window_size == expected_win || now >= deadline {
-                self.awaiting_window_size = None;
-            } else {
-                return None;
-            }
-        }
-        Some(candidate)
-    }
-}
-
-fn window_physical_size(window: &Window) -> (u32, u32) {
-    let scale = window.scale_factor();
-    let vp = window.viewport_size();
-    (
-        (f32::from(vp.width) * scale).max(1.0).round() as u32,
-        (f32::from(vp.height) * scale).max(1.0).round() as u32,
-    )
-}
-
-fn window_monitor_physical_size(window: &Window, cx: &App) -> Option<(u32, u32)> {
-    let display = window.display(cx)?;
-    let scale = window.scale_factor();
-    let bounds = display.bounds();
-    let w = (f32::from(bounds.size.width) * scale).round() as u32;
-    let h = (f32::from(bounds.size.height) * scale).round() as u32;
-    (w > 0 && h > 0).then_some((w, h))
-}
-
-async fn wait_for_next_pump_turn(
-    signal: &PumpWakeSignal,
-    executor: &gpui::BackgroundExecutor,
-    max_interval: Duration,
-) {
-    let mut parked_once = false;
-    let mut active_timer: Option<(Instant, gpui::Task<()>)> = None;
-    std::future::poll_fn(|task_cx| {
-        let now = Instant::now();
-        if !parked_once && signal.has_immediate_work(now) {
-            // Yield once behind any foreground tasks queued during `on_tick` (such as
-            // `window.toggle_fullscreen()`), so parent `SetWindowPos` runs right before
-            // `engine.tick()` resizes the child CEF HWND in the very same frame batch.
-            parked_once = true;
-            task_cx.waker().wake_by_ref();
-            return std::task::Poll::Pending;
-        }
-        parked_once = true;
-        let Some(wait) = signal.poll_next_turn(now, max_interval, Some(task_cx.waker())) else {
-            return std::task::Poll::Ready(());
-        };
-        let desired_deadline = now + wait;
-        let needs_new_timer = match &active_timer {
-            None => true,
-            Some((timer_deadline, _)) => {
-                timer_deadline.saturating_duration_since(desired_deadline)
-                    > Duration::from_micros(250)
-            }
-        };
-        if needs_new_timer {
-            active_timer = Some((desired_deadline, executor.timer(wait)));
-        }
-        if let Some((_, ref mut timer_task)) = active_timer
-            && std::pin::Pin::new(timer_task).poll(task_cx).is_ready()
-        {
-            return std::task::Poll::Ready(());
-        }
-        std::task::Poll::Pending
-    })
-    .await;
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SavedWin32Placement {
-    style: isize,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-}
-
-fn is_background_test_mode() -> bool {
-    matches!(
-        std::env::var("VETRA_TEST_BACKGROUND").as_deref(),
-        Ok("1" | "true" | "TRUE" | "yes")
-    )
-}
-
-fn is_persist_window_test_mode() -> bool {
-    matches!(
-        std::env::var("VETRA_TEST_PERSIST_WINDOW").as_deref(),
-        Ok("1" | "true" | "TRUE" | "yes")
-    )
-}
-
-fn should_persist_window_bounds() -> bool {
-    !is_background_test_mode() || is_persist_window_test_mode()
-}
-
-const DEFAULT_WINDOW_X: f32 = 120.0;
-const DEFAULT_WINDOW_Y: f32 = 80.0;
-const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
-const DEFAULT_WINDOW_HEIGHT: f32 = 820.0;
-const MIN_SAVED_WINDOW_WIDTH: f32 = 320.0;
-const MIN_SAVED_WINDOW_HEIGHT: f32 = 240.0;
-const TITLEBAR_VISIBLE_FLOOR_PX: f32 = 48.0;
-const DISPLAY_CENTER_MARGIN_PX: f32 = 2.0;
-
-#[derive(Clone)]
-struct DisplayLayoutSnapshot {
-    display_id: gpui::DisplayId,
-    uuid: Option<String>,
-    bounds: Bounds<Pixels>,
-    visible_bounds: Bounds<Pixels>,
-    is_primary: bool,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-struct ResolvedInitialWindow {
-    window_bounds: WindowBounds,
-    display_id: Option<gpui::DisplayId>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum SampledWindowState {
-    Minimized {
-        restore_to_maximized: bool,
-        restore_bounds: Option<(f32, f32, f32, f32)>,
-    },
-    Fullscreen,
-    Maximized {
-        restore_bounds: (f32, f32, f32, f32),
-    },
-    Windowed {
-        bounds: (f32, f32, f32, f32),
-    },
-}
-
-fn wrap_window_bounds(rect: Bounds<Pixels>, maximized: bool) -> WindowBounds {
-    if maximized {
-        WindowBounds::Maximized(rect)
-    } else {
-        WindowBounds::Windowed(rect)
-    }
-}
-
-fn resolve_initial_window_placement(
-    saved: Option<&SavedWindowPlacement>,
-    displays: &[DisplayLayoutSnapshot],
-    workspace_coords: bool,
-) -> ResolvedInitialWindow {
-    let Some(win) = saved else {
-        return ResolvedInitialWindow {
-            window_bounds: WindowBounds::Windowed(bounds(
-                point(px(DEFAULT_WINDOW_X), px(DEFAULT_WINDOW_Y)),
-                size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
-            )),
-            display_id: None,
-        };
-    };
-
-    if displays.is_empty() {
-        let w = win.width.max(MIN_SAVED_WINDOW_WIDTH);
-        let h = win.height.max(MIN_SAVED_WINDOW_HEIGHT);
-        return ResolvedInitialWindow {
-            window_bounds: wrap_window_bounds(
-                bounds(point(px(win.x), px(win.y)), size(px(w), px(h))),
-                win.maximized,
-            ),
-            display_id: None,
-        };
-    }
-
-    let saved_cx = win.x + win.width * 0.5;
-    let saved_cy = win.y + win.height * 0.5;
-    let matched_by_uuid = win
-        .display_uuid
-        .as_deref()
-        .and_then(|uuid| displays.iter().find(|d| d.uuid.as_deref() == Some(uuid)));
-    let matched_by_center = matched_by_uuid.or_else(|| {
-        displays.iter().find(|d| {
-            let left = d.bounds.origin.x.as_f32();
-            let top = d.bounds.origin.y.as_f32();
-            let right = left + d.bounds.size.width.as_f32();
-            let bottom = top + d.bounds.size.height.as_f32();
-            (left..right).contains(&saved_cx) && (top..bottom).contains(&saved_cy)
-        })
-    });
-    let matched_same_display = matched_by_center.is_some();
-    let target = matched_by_center
-        .or_else(|| displays.iter().find(|d| d.is_primary))
-        .unwrap_or(&displays[0]);
-
-    let mon_left = target.bounds.origin.x.as_f32();
-    let mon_top = target.bounds.origin.y.as_f32();
-    let mon_w = target.bounds.size.width.as_f32().max(1.0);
-    let mon_h = target.bounds.size.height.as_f32().max(1.0);
-
-    // On Windows, `GetWindowPlacement` / `SetWindowPlacement` express `rcNormalPosition` in
-    // workspace coordinates (where `bounds.origin` maps to the top-left of `rcWork`), while
-    // usable dimensions come from `visible_bounds.size`.
-    let work_origin = if workspace_coords {
-        target.bounds.origin
-    } else {
-        target.visible_bounds.origin
-    };
-    let work_left = work_origin.x.as_f32();
-    let work_top = work_origin.y.as_f32();
-    let work_w = target.visible_bounds.size.width.as_f32().max(1.0);
-    let work_h = target.visible_bounds.size.height.as_f32().max(1.0);
-
-    let min_w = MIN_SAVED_WINDOW_WIDTH.min(work_w);
-    let min_h = MIN_SAVED_WINDOW_HEIGHT.min(work_h);
-    let w = win.width.clamp(min_w, work_w);
-    let h = win.height.clamp(min_h, work_h);
-
-    let clamp_into_work = |raw_x: f32, raw_y: f32| -> (f32, f32) {
-        let max_x = (work_left + work_w - w).max(work_left);
-        let max_y = (work_top + work_h - h).max(work_top);
-        (raw_x.clamp(work_left, max_x), raw_y.clamp(work_top, max_y))
-    };
-
-    let (x, y) = if !matched_same_display {
-        clamp_into_work(win.x, win.y)
-    } else {
-        let max_titlebar_y = (work_top + work_h - TITLEBAR_VISIBLE_FLOOR_PX).max(work_top);
-        let candidate_x = win.x;
-        let candidate_y = win.y.clamp(work_top, max_titlebar_y);
-        let center_x = candidate_x + w * 0.5;
-        let center_y = candidate_y + h * 0.5;
-        let margin_x = DISPLAY_CENTER_MARGIN_PX.min(mon_w * 0.25);
-        let margin_y = DISPLAY_CENTER_MARGIN_PX.min(mon_h * 0.25);
-        let center_in_monitor = center_x >= mon_left + margin_x
-            && center_x <= mon_left + mon_w - margin_x
-            && center_y >= mon_top + margin_y
-            && center_y <= mon_top + mon_h - margin_y;
-        if center_in_monitor {
-            (candidate_x, candidate_y)
-        } else {
-            clamp_into_work(candidate_x, candidate_y)
-        }
-    };
-
-    ResolvedInitialWindow {
-        window_bounds: wrap_window_bounds(
-            bounds(point(px(x), px(y)), size(px(w), px(h))),
-            win.maximized,
-        ),
-        display_id: Some(target.display_id),
-    }
-}
-
-fn collect_display_snapshots(cx: &App) -> Vec<DisplayLayoutSnapshot> {
-    let primary_id = cx.primary_display().map(|d| d.id());
-    cx.displays()
-        .into_iter()
-        .map(|d| {
-            let id = d.id();
-            DisplayLayoutSnapshot {
-                display_id: id,
-                uuid: d.uuid().ok().map(|u| u.to_string()),
-                bounds: d.bounds(),
-                visible_bounds: d.visible_bounds(),
-                is_primary: primary_id == Some(id),
-            }
-        })
-        .collect()
-}
-
-fn resolve_initial_window_for_app(
-    saved: Option<&SavedWindowPlacement>,
-    cx: &App,
-) -> ResolvedInitialWindow {
-    let snapshots = collect_display_snapshots(cx);
-    resolve_initial_window_placement(saved, &snapshots, cfg!(target_os = "windows"))
-}
-
-fn next_tracked_window_placement(
-    previous: Option<&SavedWindowPlacement>,
-    sampled: SampledWindowState,
-    display_uuid: Option<String>,
-) -> Option<SavedWindowPlacement> {
-    let fallback_uuid = || {
-        display_uuid
-            .clone()
-            .or_else(|| previous.and_then(|p| p.display_uuid.clone()))
-    };
-    match sampled {
-        SampledWindowState::Fullscreen => previous.cloned(),
-        SampledWindowState::Minimized {
-            restore_to_maximized,
-            restore_bounds,
-        } => {
-            if let Some(prev) = previous {
-                let mut kept = prev.clone();
-                kept.maximized = restore_to_maximized;
-                Some(kept)
-            } else if let Some((x, y, w, h)) = restore_bounds {
-                SavedWindowPlacement::new(x, y, w, h, restore_to_maximized, fallback_uuid())
-            } else {
-                None
-            }
-        }
-        SampledWindowState::Maximized {
-            restore_bounds: (x, y, w, h),
-        } => SavedWindowPlacement::new(x, y, w, h, true, fallback_uuid())
-            .or_else(|| previous.cloned()),
-        SampledWindowState::Windowed {
-            bounds: (x, y, w, h),
-        } => {
-            // Ignore Win32 minimized sentinel (-32000) or off-screen background tile coordinates.
-            if x <= -30_000.0 || y <= -30_000.0 {
-                return previous.cloned();
-            }
-            SavedWindowPlacement::new(x, y, w, h, false, fallback_uuid())
-                .or_else(|| previous.cloned())
-        }
-    }
-}
-
-fn sample_window_placement_state(window: &Window, in_app_fullscreen: bool) -> SampledWindowState {
-    if in_app_fullscreen || window.is_fullscreen() {
-        return SampledWindowState::Fullscreen;
-    }
-
-    let wb = window.window_bounds();
-    let b = wb.get_bounds();
-    let rect_tuple = (
-        b.origin.x.as_f32(),
-        b.origin.y.as_f32(),
-        b.size.width.as_f32(),
-        b.size.height.as_f32(),
-    );
-
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindowPlacement, IsIconic, IsWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
-        };
-
-        let hwnd_raw = raw_window_hwnd_usize(window);
-        if hwnd_raw != 0 {
-            let hwnd = hwnd_raw as HWND;
-            unsafe {
-                if IsWindow(hwnd) != 0 && IsIconic(hwnd) != 0 {
-                    let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
-                    wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-                    let restore_to_maximized = GetWindowPlacement(hwnd, &mut wp) != 0
-                        && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0;
-                    let restore_bounds =
-                        (rect_tuple.2 > 0.0 && rect_tuple.3 > 0.0).then_some(rect_tuple);
-                    return SampledWindowState::Minimized {
-                        restore_to_maximized,
-                        restore_bounds,
-                    };
-                }
-            }
-        }
-    }
-
-    match wb {
-        WindowBounds::Fullscreen(_) => SampledWindowState::Fullscreen,
-        WindowBounds::Maximized(_) => SampledWindowState::Maximized {
-            restore_bounds: rect_tuple,
-        },
-        WindowBounds::Windowed(_) => SampledWindowState::Windowed { bounds: rect_tuple },
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn notify_windows_taskbar_fullscreen(hwnd: windows_sys::Win32::Foundation::HWND, fullscreen: bool) {
-    use windows_sys::Win32::Foundation::{BOOL, HWND};
-    use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-    use windows_sys::core::{GUID, HRESULT};
-
-    #[repr(C)]
-    struct ITaskbarList2 {
-        lp_vtbl: *const ITaskbarList2Vtbl,
-    }
-
-    #[repr(C)]
-    struct ITaskbarList2Vtbl {
-        query_interface: unsafe extern "system" fn(
-            *mut ITaskbarList2,
-            *const GUID,
-            *mut *mut core::ffi::c_void,
-        ) -> HRESULT,
-        add_ref: unsafe extern "system" fn(*mut ITaskbarList2) -> u32,
-        release: unsafe extern "system" fn(*mut ITaskbarList2) -> u32,
-        hr_init: unsafe extern "system" fn(*mut ITaskbarList2) -> HRESULT,
-        add_tab: unsafe extern "system" fn(*mut ITaskbarList2, HWND) -> HRESULT,
-        delete_tab: unsafe extern "system" fn(*mut ITaskbarList2, HWND) -> HRESULT,
-        activate_tab: unsafe extern "system" fn(*mut ITaskbarList2, HWND) -> HRESULT,
-        set_active_alt: unsafe extern "system" fn(*mut ITaskbarList2, HWND) -> HRESULT,
-        mark_fullscreen_window:
-            unsafe extern "system" fn(*mut ITaskbarList2, HWND, BOOL) -> HRESULT,
-    }
-
-    const CLSID_TASKBAR_LIST: GUID = GUID {
-        data1: 0x56FD_F344,
-        data2: 0xFD6D,
-        data3: 0x11D0,
-        data4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
-    };
-    const IID_ITASKBAR_LIST2: GUID = GUID {
-        data1: 0x602D_4995,
-        data2: 0xB13A,
-        data3: 0x429B,
-        data4: [0xA6, 0x6E, 0x19, 0x35, 0xE4, 0x4F, 0x43, 0x17],
-    };
-
-    struct CachedTaskbarList(*mut ITaskbarList2);
-
-    impl Drop for CachedTaskbarList {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let vtbl = (*self.0).lp_vtbl;
-                    if !vtbl.is_null() {
-                        let _ = ((*vtbl).release)(self.0);
-                    }
-                }
-            }
-        }
-    }
-
-    thread_local! {
-        static TASKBAR_LIST: Cell<Option<*mut ITaskbarList2>> = const { Cell::new(None) };
-        static TASKBAR_LIST_GUARD: RefCell<Option<CachedTaskbarList>> = const { RefCell::new(None) };
-    }
-
-    TASKBAR_LIST.with(|slot| unsafe {
-        let taskbar = match slot.get() {
-            Some(existing) if !existing.is_null() => existing,
-            _ => {
-                let mut raw_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-                let hr = CoCreateInstance(
-                    &CLSID_TASKBAR_LIST,
-                    std::ptr::null_mut(),
-                    CLSCTX_INPROC_SERVER,
-                    &IID_ITASKBAR_LIST2,
-                    &mut raw_ptr,
-                );
-                if hr < 0 || raw_ptr.is_null() {
-                    return;
-                }
-                let created = raw_ptr.cast::<ITaskbarList2>();
-                let vtbl = (*created).lp_vtbl;
-                if vtbl.is_null() || ((*vtbl).hr_init)(created) < 0 {
-                    if !vtbl.is_null() {
-                        let _ = ((*vtbl).release)(created);
-                    }
-                    return;
-                }
-                slot.set(Some(created));
-                TASKBAR_LIST_GUARD.with(|guard| {
-                    *guard.borrow_mut() = Some(CachedTaskbarList(created));
-                });
-                created
-            }
-        };
-        let vtbl = (*taskbar).lp_vtbl;
-        if !vtbl.is_null() {
-            let _ = ((*vtbl).mark_fullscreen_window)(taskbar, hwnd, i32::from(fullscreen));
-        }
-    });
-}
-
-fn finalize_win32_fullscreen_transition(hwnd_raw: usize, fullscreen: bool, notify_taskbar: bool) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::{HWND, RECT};
-        use windows_sys::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_STYLE, GetClientRect, GetWindowLongPtrW, HWND_TOP, IsWindow, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
-            WS_MAXIMIZE,
-        };
-
-        if hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
-            }
-            if fullscreen {
-                // `gpui_platform_windows::toggle_fullscreen` keeps `WS_MAXIMIZE` set if the
-                // window was maximized beforehand; clear it while fullscreen so Windows Shell
-                // treats the window as a true full-monitor surface rather than a maximized frame.
-                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                if (style & (WS_MAXIMIZE as isize)) != 0 {
-                    let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_MAXIMIZE as isize));
-                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                    let mut info: MONITORINFO = std::mem::zeroed();
-                    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                    if GetMonitorInfoW(monitor, &mut info) != 0 {
-                        let rc = info.rcMonitor;
-                        let monitor_w = rc.right - rc.left;
-                        let monitor_h = rc.bottom - rc.top;
-                        let mut client_rc = RECT {
-                            left: 0,
-                            top: 0,
-                            right: 0,
-                            bottom: 0,
-                        };
-                        let already_sized = GetClientRect(hwnd, &mut client_rc) != 0
-                            && (client_rc.right - client_rc.left) == monitor_w
-                            && (client_rc.bottom - client_rc.top) == monitor_h;
-                        let flags = if already_sized {
-                            SWP_FRAMECHANGED
-                                | SWP_NOACTIVATE
-                                | SWP_NOZORDER
-                                | SWP_NOMOVE
-                                | SWP_NOSIZE
-                        } else {
-                            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER
-                        };
-                        let _ = SetWindowPos(
-                            hwnd, HWND_TOP, rc.left, rc.top, monitor_w, monitor_h, flags,
-                        );
-                    }
-                }
-            }
-            if notify_taskbar {
-                notify_windows_taskbar_fullscreen(hwnd, fullscreen);
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (hwnd_raw, fullscreen);
-    }
-}
-
-fn apply_background_test_window_fullscreen(
-    hwnd_raw: usize,
-    fullscreen: bool,
-    saved_slot: &Mutex<Option<SavedWin32Placement>>,
-) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::{HWND, RECT};
-        use windows_sys::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_STYLE, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, IsWindow, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_CAPTION,
-            WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
-        };
-
-        if hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
-            }
-            if fullscreen {
-                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                let mut rc = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                if GetWindowRect(hwnd, &mut rc) != 0 {
-                    saved_slot
-                        .lock()
-                        .expect("background test fullscreen placement lock")
-                        .get_or_insert(SavedWin32Placement {
-                            style,
-                            x: rc.left,
-                            y: rc.top,
-                            width: rc.right - rc.left,
-                            height: rc.bottom - rc.top,
-                        });
-                }
-                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
-                let mut info: MONITORINFO = std::mem::zeroed();
-                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                if GetMonitorInfoW(monitor, &mut info) != 0 {
-                    let monitor_w = info.rcMonitor.right - info.rcMonitor.left;
-                    let monitor_h = info.rcMonitor.bottom - info.rcMonitor.top;
-                    let strip_mask = (WS_CAPTION
-                        | WS_THICKFRAME
-                        | WS_SYSMENU
-                        | WS_MINIMIZEBOX
-                        | WS_MAXIMIZEBOX
-                        | WS_MAXIMIZE) as isize;
-                    let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style & !strip_mask);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_BOTTOM,
-                        rc.left,
-                        rc.top,
-                        monitor_w,
-                        monitor_h,
-                        SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-                    );
-                }
-            } else if let Some(saved) = saved_slot
-                .lock()
-                .expect("background test fullscreen placement lock")
-                .take()
-            {
-                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, saved.style);
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_BOTTOM,
-                    saved.x,
-                    saved.y,
-                    saved.width,
-                    saved.height,
-                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-                );
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (hwnd_raw, fullscreen, saved_slot);
-    }
-}
-
-fn show_window_in_background_test_mode(hwnd_raw: usize) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, HWND_BOTTOM, IsWindow, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        };
-
-        if hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
-            }
-            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let new_ex_style = (ex_style & !(WS_EX_APPWINDOW as isize))
-                | (WS_EX_TOOLWINDOW as isize)
-                | (WS_EX_NOACTIVATE as isize);
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
-            let slot = ((std::process::id() / 4) % 64) as i32;
-            let tile_x = -31_000 + (slot % 8) * 2_800;
-            let tile_y = -31_000 + (slot / 8) * 1_700;
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                tile_x,
-                tile_y,
-                1280,
-                820,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-            );
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = hwnd_raw;
-    }
-}
-
-fn align_popup_hwnd_origin_for_cursor(
-    cursor_x: i32,
-    cursor_y: i32,
-    win_w: i32,
-    win_h: i32,
-    area_left: i32,
-    area_top: i32,
-    area_right: i32,
-    area_bottom: i32,
-    offset_px: i32,
-) -> (i32, i32) {
-    let margin = offset_px.max(4);
-    let x = if cursor_x + offset_px + win_w > area_right - margin {
-        (cursor_x - offset_px - win_w).max(area_left + margin)
-    } else {
-        (cursor_x + offset_px).max(area_left + margin)
-    };
-    let y = if cursor_y + offset_px + win_h > area_bottom - margin {
-        (cursor_y - offset_px - win_h).max(area_top + margin)
-    } else {
-        (cursor_y + offset_px).max(area_top + margin)
-    };
-    (x, y)
-}
-
-fn capture_cursor_screen_pos() -> Option<(i32, i32)> {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::POINT;
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-
-        let mut pt = POINT { x: 0, y: 0 };
-        if unsafe { GetCursorPos(&mut pt) } != 0 {
-            return Some((pt.x, pt.y));
-        }
-        None
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        None
-    }
-}
-
-fn client_point_to_screen_px(
-    hwnd_raw: usize,
-    x_logical: f32,
-    y_logical: f32,
-    scale_factor: f32,
-) -> Option<(i32, i32)> {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::{HWND, POINT};
-        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
-
-        if hwnd_raw == 0 {
-            return None;
-        }
-        let hwnd = hwnd_raw as HWND;
-        let s = if scale_factor.is_finite() && scale_factor > 0.01 {
-            scale_factor
-        } else {
-            1.0
-        };
-        let mut pt = POINT {
-            x: (x_logical * s).round() as i32,
-            y: (y_logical * s).round() as i32,
-        };
-        unsafe {
-            if IsWindow(hwnd) == 0 || ClientToScreen(hwnd, &mut pt) == 0 {
-                return None;
-            }
-        }
-        Some((pt.x, pt.y))
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (hwnd_raw, x_logical, y_logical, scale_factor);
-        None
-    }
-}
-
-fn is_point_inside_hwnd_rect(hwnd_raw: usize, x: i32, y: i32) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::{HWND, RECT};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
-
-        if hwnd_raw == 0 {
-            return false;
-        }
-        let hwnd = hwnd_raw as HWND;
-        let mut wr = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        unsafe {
-            if IsWindow(hwnd) == 0 || GetWindowRect(hwnd, &mut wr) == 0 {
-                return false;
-            }
-        }
-        x >= wr.left && x < wr.right && y >= wr.top && y < wr.bottom
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (hwnd_raw, x, y);
-        false
-    }
-}
-
-fn screen_point_to_client_logical(
-    hwnd_raw: usize,
-    screen_x: i32,
-    screen_y: i32,
-    scale_factor: f32,
-) -> Option<(f32, f32)> {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::{HWND, POINT};
-        use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
-
-        if hwnd_raw == 0 {
-            return None;
-        }
-        let hwnd = hwnd_raw as HWND;
-        let s = if scale_factor.is_finite() && scale_factor > 0.01 {
-            scale_factor
-        } else {
-            1.0
-        };
-        let mut pt = POINT {
-            x: screen_x,
-            y: screen_y,
-        };
-        unsafe {
-            if IsWindow(hwnd) == 0 || ScreenToClient(hwnd, &mut pt) == 0 {
-                return None;
-            }
-        }
-        Some((pt.x as f32 / s, pt.y as f32 / s))
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (hwnd_raw, screen_x, screen_y, scale_factor);
-        None
-    }
-}
-
-fn left_mouse_button_down() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-        unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        false
-    }
-}
-
-fn any_mouse_button_down() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
-        };
-
-        unsafe {
-            (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0
-                || (GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0
-                || (GetAsyncKeyState(VK_MBUTTON as i32) as u16 & 0x8000) != 0
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        false
-    }
-}
-
-/// Converts a `WindowKind::PopUp` window created by `gpui_platform_windows 0.3` (which uses
-/// `WS_OVERLAPPED` and leaves an invisible 16x39px non-client frame) into a true frameless
-/// `WS_POPUP` menu with `WS_EX_NOACTIVATE` + `MA_NOACTIVATE`, placed 1:1 at device-pixel bounds.
-#[allow(clippy::too_many_arguments)]
-fn configure_frameless_popup_menu_hwnd(
-    hwnd_raw: usize,
-    target_x_px: i32,
-    target_y_px: i32,
-    width_logical: f32,
-    height_logical: f32,
-    scale_factor: f32,
-    background_test: bool,
-) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_BOTTOM, HWND_TOPMOST, IsWindow,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
-            WS_BORDER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
-        };
-
-        if hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
-            }
-            let frame_bits = (WS_CAPTION
-                | WS_THICKFRAME
-                | WS_BORDER
-                | WS_SYSMENU
-                | WS_MINIMIZEBOX
-                | WS_MAXIMIZEBOX) as isize;
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            let new_style = (style & !frame_bits) | (WS_POPUP as isize);
-            if new_style != style {
-                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
-            }
-
-            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let new_ex_style = (ex_style & !(WS_EX_APPWINDOW as isize))
-                | (WS_EX_TOOLWINDOW as isize)
-                | (WS_EX_NOACTIVATE as isize);
-            if new_ex_style != ex_style {
-                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
-            }
-            ensure_noactivate_popup_hwnd(hwnd);
-
-            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
-                scale_factor
-            } else {
-                1.0
-            };
-            let w_px = (width_logical * s).round().max(1.0) as i32;
-            let h_px = (height_logical * s).round().max(1.0) as i32;
-            let (pos_x, pos_y, z_order) = if background_test {
-                (-30_500, -30_500, HWND_BOTTOM)
-            } else {
-                (target_x_px, target_y_px, HWND_TOPMOST)
-            };
-            let _ = SetWindowPos(
-                hwnd,
-                z_order,
-                pos_x,
-                pos_y,
-                w_px,
-                h_px,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-            );
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (
-        hwnd_raw,
-        target_x_px,
-        target_y_px,
-        width_logical,
-        height_logical,
-        scale_factor,
-        background_test,
-    );
-}
-
-/// Configures a frameless `WS_POPUP` floating tool window owned by `owner_hwnd_raw`
-/// so it stays above the browser window and its CEF child `HWND`s without using
-/// `HWND_TOPMOST` (so switching to another application cleanly covers it).
-#[allow(clippy::too_many_arguments)]
-fn configure_owned_floating_panel_hwnd(
-    hwnd_raw: usize,
-    owner_hwnd_raw: usize,
-    target_x_px: i32,
-    target_y_px: i32,
-    width_logical: f32,
-    height_logical: f32,
-    scale_factor: f32,
-    background_test: bool,
-) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, HWND_BOTTOM,
-            HWND_NOTOPMOST, HWND_TOP, IsWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-            SetWindowLongPtrW, SetWindowPos, WS_BORDER, WS_CAPTION, WS_EX_APPWINDOW,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-            WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
-        };
-
-        if hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
-            }
-            let frame_bits = (WS_CAPTION
-                | WS_THICKFRAME
-                | WS_BORDER
-                | WS_SYSMENU
-                | WS_MINIMIZEBOX
-                | WS_MAXIMIZEBOX) as isize;
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            let new_style = (style & !frame_bits) | (WS_POPUP as isize);
-            if new_style != style {
-                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
-            }
-
-            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let new_ex_style = (ex_style & !(WS_EX_APPWINDOW as isize) & !(WS_EX_TOPMOST as isize))
-                | (WS_EX_TOOLWINDOW as isize)
-                | (WS_EX_NOACTIVATE as isize);
-            if new_ex_style != ex_style {
-                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
-            }
-            if owner_hwnd_raw != 0 {
-                let owner = owner_hwnd_raw as HWND;
-                if IsWindow(owner) != 0 {
-                    let current_owner = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT);
-                    if current_owner != owner as isize {
-                        let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner as isize);
-                    }
-                }
-            }
-            ensure_noactivate_popup_hwnd(hwnd);
-
-            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
-                scale_factor
-            } else {
-                1.0
-            };
-            let w_px = (width_logical * s).round().max(1.0) as i32;
-            let h_px = (height_logical * s).round().max(1.0) as i32;
-            let (pos_x, pos_y, z_order) = if background_test {
-                (-30_500, -30_500, HWND_BOTTOM)
-            } else {
-                (target_x_px, target_y_px, HWND_TOP)
-            };
-            if (ex_style & (WS_EX_TOPMOST as isize)) != 0 {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_NOTOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE
-                        | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                        | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
-                );
-            }
-            let _ = SetWindowPos(
-                hwnd,
-                z_order,
-                pos_x,
-                pos_y,
-                w_px,
-                h_px,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-            );
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (
-        hwnd_raw,
-        owner_hwnd_raw,
-        target_x_px,
-        target_y_px,
-        width_logical,
-        height_logical,
-        scale_factor,
-        background_test,
-    );
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DimmingScrimInput {
-    PassThrough,
-    Block,
-}
-
-#[cfg(target_os = "windows")]
-unsafe extern "system" fn dimming_scrim_wndproc(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    msg: u32,
-    wparam: windows_sys::Win32::Foundation::WPARAM,
-    lparam: windows_sys::Win32::Foundation::LPARAM,
-) -> windows_sys::Win32::Foundation::LRESULT {
-    use windows_sys::Win32::Graphics::Gdi::{
-        BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetStockObject, PAINTSTRUCT,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, MA_NOACTIVATE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT,
-    };
-
-    match msg {
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
-        WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
-            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            if !hdc.is_null() {
-                let brush = unsafe { GetStockObject(BLACK_BRUSH) };
-                unsafe {
-                    FillRect(hdc, &ps.rcPaint, brush);
-                    EndPaint(hwnd, &ps);
-                }
-            }
-            0
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-fn ensure_dimming_scrim_hwnd(
-    existing_raw: usize,
-    owner_hwnd_raw: usize,
-    input: DimmingScrimInput,
-) -> usize {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::Graphics::Dwm::{
-            DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, IDC_ARROW, IsWindow, LoadCursorW, RegisterClassExW, WNDCLASSEXW,
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
-        };
-
-        unsafe {
-            if existing_raw != 0 && IsWindow(existing_raw as HWND) != 0 {
-                return existing_raw;
-            }
-            let owner = if owner_hwnd_raw != 0 && IsWindow(owner_hwnd_raw as HWND) != 0 {
-                owner_hwnd_raw as HWND
-            } else {
-                std::ptr::null_mut()
-            };
-            let class_name: Vec<u16> = "VetraDimmingScrim\0".encode_utf16().collect();
-            let arrow_cursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: 0,
-                lpfnWndProc: Some(dimming_scrim_wndproc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: std::ptr::null_mut(),
-                hIcon: std::ptr::null_mut(),
-                hCursor: arrow_cursor,
-                hbrBackground: std::ptr::null_mut(),
-                lpszMenuName: std::ptr::null(),
-                lpszClassName: class_name.as_ptr(),
-                hIconSm: std::ptr::null_mut(),
-            };
-            let _ = RegisterClassExW(&wc);
-            let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
-            if input == DimmingScrimInput::PassThrough {
-                ex_style |= WS_EX_TRANSPARENT;
-            }
-            let hwnd = CreateWindowExW(
-                ex_style,
-                class_name.as_ptr(),
-                std::ptr::null(),
-                WS_POPUP,
-                -30_500,
-                -30_500,
-                1,
-                1,
-                owner,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            );
-            if hwnd.is_null() {
-                return 0;
-            }
-            let corner_pref = DWMWCP_DONOTROUND as u32;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-                (&raw const corner_pref).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-            let nc_policy = DWMNCRP_DISABLED as u32;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_NCRENDERING_POLICY as u32,
-                (&raw const nc_policy).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-            let border_none = DWMWA_COLOR_NONE;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_BORDER_COLOR as u32,
-                (&raw const border_none).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-            hwnd as usize
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (existing_raw, owner_hwnd_raw, input);
-        0
-    }
-}
-
-fn destroy_dimming_scrim_hwnd(scrim_hwnd_raw: usize) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow};
-        if scrim_hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = scrim_hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) != 0 {
-                let _ = DestroyWindow(hwnd);
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = scrim_hwnd_raw;
-}
-
-const CUSTOMIZE_SCRIM_ALPHA: u8 = 128;
-const MODAL_SCRIM_ALPHA: u8 = 148;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct ModalScrimGeometry {
-    rect: fullscreen_anim::PhysicalRect,
-    top_radius_px: f32,
-    bottom_radius_px: f32,
-}
-
-fn compute_customize_scrim_geometry(
-    full_geom: ModalScrimGeometry,
-    chrome_bottom_screen_y: i32,
-) -> ModalScrimGeometry {
-    let bottom = full_geom.rect.top + full_geom.rect.height;
-    let max_top = (bottom - 1).max(full_geom.rect.top);
-    let top = chrome_bottom_screen_y.clamp(full_geom.rect.top, max_top);
-    let height = (bottom - top).max(1);
-    ModalScrimGeometry {
-        rect: fullscreen_anim::PhysicalRect {
-            left: full_geom.rect.left,
-            top,
-            width: full_geom.rect.width.max(1),
-            height,
-        },
-        top_radius_px: 0.0,
-        bottom_radius_px: full_geom.bottom_radius_px,
-    }
-}
-
-fn compute_modal_scrim_geometry(
-    client_rect: fullscreen_anim::PhysicalRect,
-    extended_frame_rect: Option<fullscreen_anim::PhysicalRect>,
-    scale_factor: f32,
-    system_window_frame: bool,
-    is_maximized: bool,
-    is_fullscreen: bool,
-) -> ModalScrimGeometry {
-    let s = if scale_factor.is_finite() && scale_factor > 0.01 {
-        scale_factor
-    } else {
-        1.0
-    };
-    if is_maximized || is_fullscreen {
-        return ModalScrimGeometry {
-            rect: client_rect,
-            top_radius_px: 0.0,
-            bottom_radius_px: 0.0,
-        };
-    }
-
-    let outer_radius = 8.0 * s;
-    if let Some(ext) = extended_frame_rect {
-        let inferred_border = (client_rect.left - ext.left)
-            .max((ext.left + ext.width) - (client_rect.left + client_rect.width))
-            .max((ext.top + ext.height) - (client_rect.top + client_rect.height));
-        let border_px = if inferred_border > 0 {
-            inferred_border.min((4.0 * s).ceil() as i32)
-        } else {
-            s.round().max(1.0) as i32
-        };
-        let left = client_rect.left.max(ext.left + border_px);
-        let top = client_rect.top.max(ext.top + border_px);
-        let right = (client_rect.left + client_rect.width).min(ext.left + ext.width - border_px);
-        let bottom = (client_rect.top + client_rect.height).min(ext.top + ext.height - border_px);
-        let rect = fullscreen_anim::PhysicalRect::from_ltrb(left, top, right, bottom)
-            .unwrap_or(client_rect);
-        let inner_radius = (outer_radius - border_px as f32).max(0.0);
-        ModalScrimGeometry {
-            rect,
-            top_radius_px: if system_window_frame {
-                0.0
-            } else {
-                inner_radius
-            },
-            bottom_radius_px: inner_radius,
-        }
-    } else {
-        let border_px = s.round().max(1.0) as i32;
-        let top = if system_window_frame {
-            client_rect.top
-        } else {
-            client_rect.top + border_px
-        };
-        let rect = fullscreen_anim::PhysicalRect::from_ltrb(
-            client_rect.left,
-            top,
-            client_rect.left + client_rect.width,
-            client_rect.top + client_rect.height,
-        )
-        .unwrap_or(client_rect);
-        let inner_radius = (outer_radius - border_px as f32).max(0.0);
-        ModalScrimGeometry {
-            rect,
-            top_radius_px: if system_window_frame {
-                0.0
-            } else {
-                inner_radius
-            },
-            bottom_radius_px: inner_radius,
-        }
-    }
-}
-
-fn fill_rounded_scrim_premultiplied_bgra(
-    buf: &mut [u32],
-    width: usize,
-    height: usize,
-    top_radius_px: f32,
-    bottom_radius_px: f32,
-    alpha: u8,
-) {
-    let total = width.saturating_mul(height);
-    if total == 0 || buf.len() < total {
-        return;
-    }
-    let buf = &mut buf[..total];
-    let solid = (alpha as u32) << 24;
-    let max_r = 0.5 * (width.min(height) as f32);
-    let r_top = top_radius_px.clamp(0.0, max_r);
-    let r_bot = bottom_radius_px.clamp(0.0, max_r);
-    if r_top <= 0.01 && r_bot <= 0.01 {
-        buf.fill(solid);
-        return;
-    }
-
-    let paint_corner_row = |row: &mut [u32], dist_y: f32, r: f32| {
-        row.fill(solid);
-        if r <= 0.01 || dist_y >= r {
-            return;
-        }
-        let cols = (r.ceil() as usize).min(width / 2 + 1).min(width);
-        let dy = r - dist_y;
-        for i in 0..cols {
-            let dist_x = i as f32 + 0.5;
-            if dist_x < r {
-                let d = (r - dist_x).hypot(dy);
-                let cov = (r + 0.5 - d).clamp(0.0, 1.0);
-                let a = (alpha as f32 * cov).round() as u8;
-                let px_val = (a as u32) << 24;
-                row[i] = px_val;
-                row[width - 1 - i] = px_val;
-            }
-        }
-    };
-
-    let top_rows = (r_top.ceil() as usize).min(height);
-    let bot_rows = (r_bot.ceil() as usize).min(height.saturating_sub(top_rows));
-    let mid_end = height - bot_rows;
-    if top_rows < mid_end {
-        buf[top_rows * width..mid_end * width].fill(solid);
-    }
-    for y in 0..top_rows {
-        let row = &mut buf[y * width..(y + 1) * width];
-        paint_corner_row(row, y as f32 + 0.5, r_top);
-    }
-    for y in mid_end..height {
-        let row = &mut buf[y * width..(y + 1) * width];
-        let dist_from_bottom = (height - 1 - y) as f32 + 0.5;
-        paint_corner_row(row, dist_from_bottom, r_bot);
-    }
-}
-
-fn query_modal_scrim_geometry(
-    parent_hwnd_raw: usize,
-    fallback_rect: fullscreen_anim::PhysicalRect,
-    scale_factor: f32,
-    system_window_frame: bool,
-    is_fullscreen: bool,
-) -> ModalScrimGeometry {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-        use windows_sys::Win32::Graphics::Dwm::{
-            DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
-        };
-        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow, IsZoomed};
-
-        if parent_hwnd_raw != 0 {
-            let hwnd = parent_hwnd_raw as HWND;
-            unsafe {
-                if IsWindow(hwnd) != 0 {
-                    let is_maximized = !is_fullscreen && IsZoomed(hwnd) != 0;
-                    let mut rc = RECT {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    };
-                    let client_rect = if GetClientRect(hwnd, &mut rc) != 0 {
-                        let mut tl = POINT {
-                            x: rc.left,
-                            y: rc.top,
-                        };
-                        let mut br = POINT {
-                            x: rc.right,
-                            y: rc.bottom,
-                        };
-                        if ClientToScreen(hwnd, &mut tl) != 0 && ClientToScreen(hwnd, &mut br) != 0
-                        {
-                            fullscreen_anim::PhysicalRect::from_ltrb(tl.x, tl.y, br.x, br.y)
-                                .unwrap_or(fallback_rect)
-                        } else {
-                            fallback_rect
-                        }
-                    } else {
-                        fallback_rect
-                    };
-
-                    let mut ext_rc = RECT {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    };
-                    let ext_rect = if DwmGetWindowAttribute(
-                        hwnd,
-                        DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-                        (&raw mut ext_rc).cast(),
-                        std::mem::size_of::<RECT>() as u32,
-                    ) == 0
-                    {
-                        fullscreen_anim::PhysicalRect::from_ltrb(
-                            ext_rc.left,
-                            ext_rc.top,
-                            ext_rc.right,
-                            ext_rc.bottom,
-                        )
-                    } else {
-                        None
-                    };
-
-                    return compute_modal_scrim_geometry(
-                        client_rect,
-                        ext_rect,
-                        scale_factor,
-                        system_window_frame,
-                        is_maximized,
-                        is_fullscreen,
-                    );
-                }
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = parent_hwnd_raw;
-
-    compute_modal_scrim_geometry(
-        fallback_rect,
-        None,
-        scale_factor,
-        system_window_frame,
-        false,
-        is_fullscreen,
-    )
-}
-
-fn present_dimming_scrim_hwnd(
-    scrim_hwnd_raw: usize,
-    geom: ModalScrimGeometry,
-    alpha: u8,
-    background_test: bool,
-) {
-    present_dimming_scrim_hwnd_with_factor(scrim_hwnd_raw, geom, alpha, 255, background_test);
-}
-
-fn present_dimming_scrim_hwnd_with_factor(
-    scrim_hwnd_raw: usize,
-    geom: ModalScrimGeometry,
-    alpha: u8,
-    factor_alpha: u8,
-    background_test: bool,
-) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
-        use windows_sys::Win32::Graphics::Gdi::{
-            AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-            CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-            ReleaseDC, SelectObject,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            HWND_BOTTOM, HWND_TOP, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_SHOWWINDOW, SetWindowPos, ULW_ALPHA, UpdateLayeredWindow,
-        };
-
-        if scrim_hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = scrim_hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
-            }
-            if background_test {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_BOTTOM,
-                    -30_500,
-                    -30_500,
-                    1,
-                    1,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-                return;
-            }
-
-            let w = geom.rect.width.max(1);
-            let h = geom.rect.height.max(1);
-            let screen_dc = GetDC(std::ptr::null_mut());
-            if screen_dc.is_null() {
-                return;
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
-                return;
-            }
-            let mut bmi: BITMAPINFO = std::mem::zeroed();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = w;
-            bmi.bmiHeader.biHeight = -h; // top-down DIB
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let dib = CreateDIBSection(
-                screen_dc,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits,
-                std::ptr::null_mut(),
-                0,
-            );
-            if !dib.is_null() && !bits.is_null() {
-                let old_obj = SelectObject(mem_dc, dib.cast());
-                let pixel_len = (w as usize).saturating_mul(h as usize);
-                let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixel_len);
-                fill_rounded_scrim_premultiplied_bgra(
-                    pixels,
-                    w as usize,
-                    h as usize,
-                    geom.top_radius_px,
-                    geom.bottom_radius_px,
-                    alpha,
-                );
-                let pt_dst = POINT {
-                    x: geom.rect.left,
-                    y: geom.rect.top,
-                };
-                let size = SIZE { cx: w, cy: h };
-                let pt_src = POINT { x: 0, y: 0 };
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: factor_alpha,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                let _ = UpdateLayeredWindow(
-                    hwnd, screen_dc, &pt_dst, &size, mem_dc, &pt_src, 0, &blend, ULW_ALPHA,
-                );
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_TOP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
-                let _ = SelectObject(mem_dc, old_obj);
-                let _ = DeleteObject(dib.cast());
-            } else if !dib.is_null() {
-                let _ = DeleteObject(dib.cast());
-            }
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (scrim_hwnd_raw, geom, alpha, factor_alpha, background_test);
-}
-
-fn set_dimming_scrim_opacity_factor(
-    scrim_hwnd_raw: usize,
-    factor_alpha: u8,
-    background_test: bool,
-) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            IsWindow, ULW_ALPHA, UpdateLayeredWindow,
-        };
-
-        if scrim_hwnd_raw == 0 || background_test {
-            return false;
-        }
-        let hwnd = scrim_hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return false;
-            }
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: factor_alpha,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            UpdateLayeredWindow(
-                hwnd,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                0,
-                &blend,
-                ULW_ALPHA,
-            ) != 0
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (scrim_hwnd_raw, factor_alpha, background_test);
-        false
-    }
-}
-
-fn set_dimming_scrim_passthrough(scrim_hwnd_raw: usize) {
-    #[cfg(target_os = "windows")]
-    if scrim_hwnd_raw != 0 {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, WS_EX_TRANSPARENT,
-        };
-
-        let hwnd = scrim_hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) != 0 {
-                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let next = ex | (WS_EX_TRANSPARENT as isize);
-                if next != ex {
-                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
-                }
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = scrim_hwnd_raw;
-}
-
-pub(crate) fn sync_modal_overlay_hwnds(
-    popup_hwnd_raw: usize,
-    scrim_hwnd_raw: usize,
-    target_x_px: i32,
-    y_px: i32,
-    scrim_factor: u8,
-    background_test: bool,
-) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            IsWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-        };
-
-        if background_test {
-            return;
-        }
-        let _ = set_dimming_scrim_opacity_factor(scrim_hwnd_raw, scrim_factor, false);
-        if popup_hwnd_raw != 0 {
-            let hwnd = popup_hwnd_raw as HWND;
-            unsafe {
-                if IsWindow(hwnd) != 0 {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        std::ptr::null_mut(),
-                        target_x_px,
-                        y_px,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
-                    );
-                }
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (
-        popup_hwnd_raw,
-        scrim_hwnd_raw,
-        target_x_px,
-        y_px,
-        scrim_factor,
-        background_test,
-    );
-}
-
-fn prepare_modal_exit_hwnds(
-    owner_hwnd_raw: usize,
-    scrim_hwnd_raw: usize,
-    popup_hwnd_raw: usize,
-    background_test: bool,
-) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            HWND_TOP, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
-            SetWindowPos,
-        };
-
-        set_window_enabled(owner_hwnd_raw, true);
-        set_dimming_scrim_passthrough(scrim_hwnd_raw);
-        if popup_hwnd_raw != 0 {
-            ensure_clickthrough_popup_hwnd(popup_hwnd_raw as HWND);
-        }
-        if background_test {
-            return;
-        }
-        unsafe {
-            if owner_hwnd_raw != 0 && IsWindow(owner_hwnd_raw as HWND) != 0 {
-                let owner = owner_hwnd_raw as HWND;
-                let _ = SetForegroundWindow(owner);
-                let _ = SetFocus(owner);
-            }
-            if scrim_hwnd_raw != 0 && IsWindow(scrim_hwnd_raw as HWND) != 0 {
-                let _ = SetWindowPos(
-                    scrim_hwnd_raw as HWND,
-                    HWND_TOP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-            }
-            if popup_hwnd_raw != 0 && IsWindow(popup_hwnd_raw as HWND) != 0 {
-                let _ = SetWindowPos(
-                    popup_hwnd_raw as HWND,
-                    HWND_TOP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (
-        owner_hwnd_raw,
-        scrim_hwnd_raw,
-        popup_hwnd_raw,
-        background_test,
-    );
-}
-
-fn set_window_enabled(hwnd_raw: usize, enabled: bool) {
-    #[cfg(target_os = "windows")]
-    if hwnd_raw != 0 {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) != 0 {
-                let _ = EnableWindow(hwnd, i32::from(enabled));
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (hwnd_raw, enabled);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn configure_owned_modal_dialog_hwnd(
-    hwnd_raw: usize,
-    owner_hwnd_raw: usize,
-    target_x_px: i32,
-    target_y_px: i32,
-    width_logical: f32,
-    height_logical: f32,
-    scale_factor: f32,
-    background_test: bool,
-) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, HWND_BOTTOM,
-            HWND_NOTOPMOST, HWND_TOP, IsWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-            WS_BORDER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
-        };
-
-        if hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
-            }
-            let frame_bits = (WS_CAPTION
-                | WS_THICKFRAME
-                | WS_BORDER
-                | WS_SYSMENU
-                | WS_MINIMIZEBOX
-                | WS_MAXIMIZEBOX) as isize;
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            let new_style = (style & !frame_bits) | (WS_POPUP as isize);
-            if new_style != style {
-                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
-            }
-
-            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let new_ex_style = (ex_style
-                & !(WS_EX_APPWINDOW as isize)
-                & !(WS_EX_TOPMOST as isize)
-                & !(WS_EX_NOACTIVATE as isize))
-                | (WS_EX_TOOLWINDOW as isize);
-            if new_ex_style != ex_style {
-                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
-            }
-            if owner_hwnd_raw != 0 {
-                let owner = owner_hwnd_raw as HWND;
-                if IsWindow(owner) != 0 {
-                    let current_owner = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT);
-                    if current_owner != owner as isize {
-                        let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner as isize);
-                    }
-                }
-            }
-            if (ex_style & (WS_EX_TOPMOST as isize)) != 0 {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_NOTOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-            }
-            {
-                use windows_sys::Win32::Graphics::Dwm::{
-                    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DwmSetWindowAttribute,
-                };
-                let border_none = DWMWA_COLOR_NONE;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_BORDER_COLOR as u32,
-                    (&raw const border_none).cast(),
-                    std::mem::size_of::<u32>() as u32,
-                );
-            }
-
-            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
-                scale_factor
-            } else {
-                1.0
-            };
-            let w_px = (width_logical * s).round().max(1.0) as i32;
-            let h_px = (height_logical * s).round().max(1.0) as i32;
-            if background_test {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_BOTTOM,
-                    -30_500,
-                    -30_500,
-                    w_px,
-                    h_px,
-                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-                );
-            } else {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_TOP,
-                    target_x_px,
-                    target_y_px,
-                    w_px,
-                    h_px,
-                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-                );
-                let _ = SetForegroundWindow(hwnd);
-                let _ = SetFocus(hwnd);
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (
-        hwnd_raw,
-        owner_hwnd_raw,
-        target_x_px,
-        target_y_px,
-        width_logical,
-        height_logical,
-        scale_factor,
-        background_test,
-    );
-}
-
-/// Configures a click-through `WS_POPUP` drag ghost owned by `owner_hwnd_raw` and centered
-/// under `(center_x_px, center_y_px)` without `HWND_TOPMOST`.
-#[allow(clippy::too_many_arguments)]
-fn configure_drag_ghost_hwnd(
-    hwnd_raw: usize,
-    owner_hwnd_raw: usize,
-    center_x_px: i32,
-    center_y_px: i32,
-    width_logical: f32,
-    height_logical: f32,
-    scale_factor: f32,
-    background_test: bool,
-) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, HWND_BOTTOM,
-            HWND_NOTOPMOST, HWND_TOP, IsWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_BORDER, WS_CAPTION,
-            WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
-        };
-
-        if hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
-            }
-            let frame_bits = (WS_CAPTION
-                | WS_THICKFRAME
-                | WS_BORDER
-                | WS_SYSMENU
-                | WS_MINIMIZEBOX
-                | WS_MAXIMIZEBOX) as isize;
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            let new_style = (style & !frame_bits) | (WS_POPUP as isize);
-            if new_style != style {
-                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
-            }
-            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let new_ex_style = (ex_style
-                & !(WS_EX_APPWINDOW as isize)
-                & !(WS_EX_TOPMOST as isize)
-                & !(WS_EX_TRANSPARENT as isize))
-                | (WS_EX_TOOLWINDOW as isize)
-                | (WS_EX_NOACTIVATE as isize);
-            if new_ex_style != ex_style {
-                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
-            }
-            if owner_hwnd_raw != 0 {
-                let owner = owner_hwnd_raw as HWND;
-                if IsWindow(owner) != 0 {
-                    let current_owner = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT);
-                    if current_owner != owner as isize {
-                        let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner as isize);
-                    }
-                }
-            }
-            ensure_clickthrough_popup_hwnd(hwnd);
-
-            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
-                scale_factor
-            } else {
-                1.0
-            };
-            let w_px = (width_logical * s).round().max(1.0) as i32;
-            let h_px = (height_logical * s).round().max(1.0) as i32;
-            let (pos_x, pos_y, z_order) = if background_test {
-                (-30_500, -30_500, HWND_BOTTOM)
-            } else {
-                (center_x_px - w_px / 2, center_y_px - h_px / 2, HWND_TOP)
-            };
-            if (ex_style & (WS_EX_TOPMOST as isize)) != 0 {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_NOTOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-            }
-            let _ = SetWindowPos(
-                hwnd,
-                z_order,
-                pos_x,
-                pos_y,
-                w_px,
-                h_px,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-            );
-            tracing::debug!(
-                hwnd = hwnd_raw,
-                owner = owner_hwnd_raw,
-                pos_x,
-                pos_y,
-                w_px,
-                h_px,
-                scale_factor = s,
-                "Configured drag ghost window"
-            );
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (
-        hwnd_raw,
-        owner_hwnd_raw,
-        center_x_px,
-        center_y_px,
-        width_logical,
-        height_logical,
-        scale_factor,
-        background_test,
-    );
-}
-
-fn move_drag_ghost_hwnd(
-    hwnd_raw: usize,
-    center_x_px: i32,
-    center_y_px: i32,
-    width_logical: f32,
-    height_logical: f32,
-    scale_factor: f32,
-    background_test: bool,
-) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            IsWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-        };
-        if hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
-            }
-            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
-                scale_factor
-            } else {
-                1.0
-            };
-            let w_px = (width_logical * s).round().max(1.0) as i32;
-            let h_px = (height_logical * s).round().max(1.0) as i32;
-            let (pos_x, pos_y) = if background_test {
-                (-30_500, -30_500)
-            } else {
-                (center_x_px - w_px / 2, center_y_px - h_px / 2)
-            };
-            let started = Instant::now();
-            let _ = SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                pos_x,
-                pos_y,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
-            );
-            let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
-            if elapsed_ms >= 4.0 {
-                tracing::debug!(pos_x, pos_y, elapsed_ms, "Slow drag ghost SetWindowPos");
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (
-        hwnd_raw,
-        center_x_px,
-        center_y_px,
-        width_logical,
-        height_logical,
-        scale_factor,
-        background_test,
-    );
-}
-
-fn hide_drag_ghost_hwnd(hwnd_raw: usize) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SW_HIDE, ShowWindow};
-        if hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) != 0 {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = hwnd_raw;
-}
-
-fn was_menu_recently_closed(closed_at: Option<Instant>, now: Instant) -> bool {
-    closed_at.is_some_and(|at| now.saturating_duration_since(at) <= NAV_HISTORY_TOGGLE_DEBOUNCE)
-}
-
-fn align_popup_hwnd_origin_for_anchor(
-    anchor_x: i32,
-    anchor_y: i32,
-    win_w: i32,
-    win_h: i32,
-    area_left: i32,
-    area_top: i32,
-    area_right: i32,
-    area_bottom: i32,
-) -> (i32, i32) {
-    let margin = 4;
-    let max_right = area_right - margin;
-    let max_bottom = area_bottom - margin;
-    let x = if anchor_x + win_w > max_right {
-        (max_right - win_w).max(area_left + margin)
-    } else {
-        anchor_x.max(area_left + margin)
-    };
-    let y = if anchor_y + win_h > max_bottom {
-        (anchor_y - win_h).max(area_top + margin)
-    } else {
-        anchor_y.max(area_top + margin)
-    };
-    (x, y)
-}
-
-fn resize_popup_hwnd(hwnd_raw: usize, width_logical: f32, height_logical: f32, scale_factor: f32) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
-        };
-
-        if hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
-            }
-            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
-                scale_factor
-            } else {
-                1.0
-            };
-            let w = (width_logical * s).round().max(1.0) as i32;
-            let h = (height_logical * s).round().max(1.0) as i32;
-            let _ = SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
-            );
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (hwnd_raw, width_logical, height_logical, scale_factor);
-}
-
-fn ensure_initial_window_maximized(hwnd_raw: usize) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            IsWindow, IsZoomed, SW_MAXIMIZE, ShowWindow,
-        };
-
-        if hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) != 0 && IsZoomed(hwnd) == 0 {
-                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = hwnd_raw;
-    }
-}
-
-fn apply_hidden_test_window_bounds(
-    hwnd_raw: usize,
-    resolved_bounds: WindowBounds,
-    scale_factor: f32,
-) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::{HWND, RECT};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM,
-            IsWindow, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_MAXIMIZE,
-        };
-
-        if hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
-            }
-            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let new_ex_style = (ex_style & !(WS_EX_APPWINDOW as isize))
-                | (WS_EX_TOOLWINDOW as isize)
-                | (WS_EX_NOACTIVATE as isize);
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
-
-            let mut win_rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            let mut client_rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            let _ = GetWindowRect(hwnd, &mut win_rc);
-            let _ = GetClientRect(hwnd, &mut client_rc);
-            let border_w =
-                ((win_rc.right - win_rc.left) - (client_rc.right - client_rc.left)).max(0);
-            let border_h =
-                ((win_rc.bottom - win_rc.top) - (client_rc.bottom - client_rc.top)).max(0);
-            let left_off = border_w / 2;
-            let top_off = border_h / 2;
-
-            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
-                scale_factor
-            } else {
-                1.0
-            };
-            let b = resolved_bounds.get_bounds();
-            let client_x = (b.origin.x.as_f32() * s).round() as i32;
-            let client_y = (b.origin.y.as_f32() * s).round() as i32;
-            let client_w = (b.size.width.as_f32() * s).round().max(1.0) as i32;
-            let client_h = (b.size.height.as_f32() * s).round().max(1.0) as i32;
-            let outer_x = client_x - left_off;
-            let outer_y = client_y - top_off;
-            let outer_w = client_w + border_w;
-            let outer_h = client_h + border_h;
-
-            // Ensure `WS_MAXIMIZE` is cleared first so `SetWindowPos` updates `rcNormalPosition`.
-            let base_style = GetWindowLongPtrW(hwnd, GWL_STYLE) & !(WS_MAXIMIZE as isize);
-            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, base_style);
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                outer_x,
-                outer_y,
-                outer_w,
-                outer_h,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_HIDEWINDOW,
-            );
-
-            if matches!(resolved_bounds, WindowBounds::Maximized(_)) {
-                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, base_style | (WS_MAXIMIZE as isize));
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_BOTTOM,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE,
-                );
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (hwnd_raw, resolved_bounds, scale_factor);
-    }
-}
-
-pub(crate) fn raw_window_hwnd_usize(window: &Window) -> usize {
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(wh) = HasWindowHandle::window_handle(window)
-            && let raw_window_handle::RawWindowHandle::Win32(win32) = wh.as_raw()
-        {
-            return win32.hwnd.get() as usize;
-        }
-    }
-    let _ = window;
-    0
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ClientCursorPoll {
-    x: f32,
-    y: f32,
-    client_width: f32,
-    client_height: f32,
-    app_foreground: bool,
-}
-
-fn poll_client_cursor_logical(hwnd_raw: usize, scale: f32) -> Option<ClientCursorPoll> {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-        use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
-        };
-
-        if hwnd_raw == 0 {
-            return None;
-        }
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return None;
-            }
-            let mut pt = POINT { x: 0, y: 0 };
-            if GetCursorPos(&mut pt) == 0 {
-                return None;
-            }
-            if ScreenToClient(hwnd, &mut pt) == 0 {
-                return None;
-            }
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if GetClientRect(hwnd, &mut rc) == 0 {
-                return None;
-            }
-            let fg = GetForegroundWindow();
-            let mut fg_pid: u32 = 0;
-            let app_foreground = (fg as usize) != 0
-                && GetWindowThreadProcessId(fg, &mut fg_pid) != 0
-                && fg_pid == std::process::id();
-            let s = if scale.is_finite() && scale > 0.01 {
-                scale
-            } else {
-                1.0
-            };
-            Some(ClientCursorPoll {
-                x: pt.x as f32 / s,
-                y: pt.y as f32 / s,
-                client_width: ((rc.right - rc.left).max(1) as f32) / s,
-                client_height: ((rc.bottom - rc.top).max(1) as f32) / s,
-                app_foreground,
-            })
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (hwnd_raw, scale);
-        None
-    }
-}
-
-#[cfg(target_os = "windows")]
-const NOACTIVATE_ORIG_WNDPROC_PROP: &[u16] = &[
-    b'V' as u16,
-    b'e' as u16,
-    b't' as u16,
-    b'r' as u16,
-    b'a' as u16,
-    b'N' as u16,
-    b'o' as u16,
-    b'A' as u16,
-    b'c' as u16,
-    b't' as u16,
-    b'P' as u16,
-    b'r' as u16,
-    b'o' as u16,
-    b'c' as u16,
-    0,
-];
-
-#[cfg(target_os = "windows")]
-unsafe extern "system" fn noactivate_popup_wndproc(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    msg: u32,
-    wparam: windows_sys::Win32::Foundation::WPARAM,
-    lparam: windows_sys::Win32::Foundation::LPARAM,
-) -> windows_sys::Win32::Foundation::LRESULT {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, GetPropW, MA_NOACTIVATE, RemovePropW, WM_MOUSEACTIVATE,
-        WM_NCDESTROY,
-    };
-
-    if msg == WM_MOUSEACTIVATE {
-        return MA_NOACTIVATE as _;
-    }
-    let orig = unsafe { GetPropW(hwnd, NOACTIVATE_ORIG_WNDPROC_PROP.as_ptr()) };
-    if msg == WM_NCDESTROY && !orig.is_null() {
-        unsafe {
-            let _ = RemovePropW(hwnd, NOACTIVATE_ORIG_WNDPROC_PROP.as_ptr());
-        }
-    }
-    if !orig.is_null() {
-        let orig_fn: unsafe extern "system" fn(
-            windows_sys::Win32::Foundation::HWND,
-            u32,
-            windows_sys::Win32::Foundation::WPARAM,
-            windows_sys::Win32::Foundation::LPARAM,
-        ) -> windows_sys::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
-        unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) }
-    } else {
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    }
-}
-
-#[cfg(target_os = "windows")]
-const CLICKTHROUGH_ORIG_WNDPROC_PROP: &[u16] = &[
-    b'V' as u16,
-    b'e' as u16,
-    b't' as u16,
-    b'r' as u16,
-    b'a' as u16,
-    b'C' as u16,
-    b'l' as u16,
-    b'k' as u16,
-    b'T' as u16,
-    b'h' as u16,
-    b'r' as u16,
-    b'u' as u16,
-    b'P' as u16,
-    b'r' as u16,
-    b'o' as u16,
-    b'c' as u16,
-    0,
-];
-
-#[cfg(target_os = "windows")]
-unsafe extern "system" fn clickthrough_popup_wndproc(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    msg: u32,
-    wparam: windows_sys::Win32::Foundation::WPARAM,
-    lparam: windows_sys::Win32::Foundation::LPARAM,
-) -> windows_sys::Win32::Foundation::LRESULT {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, GetPropW, HTTRANSPARENT, MA_NOACTIVATE, RemovePropW,
-        WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST,
-    };
-
-    if msg == WM_MOUSEACTIVATE {
-        return MA_NOACTIVATE as _;
-    }
-    if msg == WM_NCHITTEST {
-        return HTTRANSPARENT as _;
-    }
-    let orig = unsafe { GetPropW(hwnd, CLICKTHROUGH_ORIG_WNDPROC_PROP.as_ptr()) };
-    if msg == WM_NCDESTROY && !orig.is_null() {
-        unsafe {
-            let _ = RemovePropW(hwnd, CLICKTHROUGH_ORIG_WNDPROC_PROP.as_ptr());
-        }
-    }
-    if !orig.is_null() {
-        let orig_fn: unsafe extern "system" fn(
-            windows_sys::Win32::Foundation::HWND,
-            u32,
-            windows_sys::Win32::Foundation::WPARAM,
-            windows_sys::Win32::Foundation::LPARAM,
-        ) -> windows_sys::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
-        unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) }
-    } else {
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn ensure_clickthrough_popup_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) {
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWLP_WNDPROC, GetWindowLongPtrW, IsWindow, SetPropW, SetWindowLongPtrW,
-    };
-
-    if hwnd.is_null() {
-        return;
-    }
-    unsafe {
-        if IsWindow(hwnd) == 0 {
-            return;
-        }
-        let hook_fn: unsafe extern "system" fn(
-            windows_sys::Win32::Foundation::HWND,
-            u32,
-            windows_sys::Win32::Foundation::WPARAM,
-            windows_sys::Win32::Foundation::LPARAM,
-        ) -> windows_sys::Win32::Foundation::LRESULT = clickthrough_popup_wndproc;
-        let hook_addr = hook_fn as usize as isize;
-        let cur_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-        if cur_proc != 0
-            && cur_proc != hook_addr
-            && SetPropW(
-                hwnd,
-                CLICKTHROUGH_ORIG_WNDPROC_PROP.as_ptr(),
-                cur_proc as HANDLE,
-            ) != 0
-        {
-            let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook_addr);
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-static WINDOW_CONTROLS_ORIG_WNDPROC_PROP: [u16; 27] = [
-    b'V' as u16,
-    b'e' as u16,
-    b't' as u16,
-    b'r' as u16,
-    b'a' as u16,
-    b'W' as u16,
-    b'i' as u16,
-    b'n' as u16,
-    b'C' as u16,
-    b't' as u16,
-    b'r' as u16,
-    b'l' as u16,
-    b'D' as u16,
-    b'i' as u16,
-    b'a' as u16,
-    b'g' as u16,
-    b'O' as u16,
-    b'r' as u16,
-    b'i' as u16,
-    b'g' as u16,
-    b'W' as u16,
-    b'n' as u16,
-    b'd' as u16,
-    b'P' as u16,
-    b'r' as u16,
-    b'c' as u16,
-    0,
-];
-
-#[cfg(target_os = "windows")]
-static LAST_NCHITTEST_RET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-#[cfg(target_os = "windows")]
-static WIN_CTRL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(target_os = "windows")]
-static WIN_CTRL_HEIGHT_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-#[cfg(target_os = "windows")]
-static WIN_CTRL_BTN_WIDTH_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-#[cfg(target_os = "windows")]
-static WIN_CTRL_ON_LEFT: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "windows")]
-const WM_APP_START_WINDOW_MOVE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x41;
-#[cfg(target_os = "windows")]
-static WINDOW_CAPTION_DRAGGING: AtomicBool = AtomicBool::new(false);
-
-fn window_controls_rect_contains_point(
-    x: f32,
-    y: f32,
-    viewport_w: f32,
-    controls_h: f32,
-    side: WindowControlsSide,
-) -> bool {
-    if controls_h <= 0.0 || viewport_w <= 0.0 || y < 0.0 || y >= controls_h {
-        return false;
-    }
-    let left = match side {
-        WindowControlsSide::Left => 0.0,
-        WindowControlsSide::Right => (viewport_w - WINDOW_CONTROLS_TOTAL_WIDTH_PX).max(0.0),
-    };
-    let right = left + WINDOW_CONTROLS_TOTAL_WIDTH_PX;
-    x >= left && x < right
-}
-
-fn request_system_window_move(hwnd_raw: usize, window: &Window) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = window;
-        if hwnd_raw != 0 {
-            let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
-            unsafe {
-                let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    hwnd,
-                    WM_APP_START_WINDOW_MOVE,
-                    0,
-                    0,
-                );
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = hwnd_raw;
-        window.start_window_move();
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn update_window_controls_hit_rect(active: bool, height_px: f32, btn_width_px: f32, on_left: bool) {
-    WIN_CTRL_ACTIVE.store(active, Ordering::Relaxed);
-    WIN_CTRL_HEIGHT_PX.store(height_px.round().max(0.0) as i32, Ordering::Relaxed);
-    WIN_CTRL_BTN_WIDTH_PX.store(btn_width_px.round().max(0.0) as i32, Ordering::Relaxed);
-    WIN_CTRL_ON_LEFT.store(on_left, Ordering::Relaxed);
-}
-
-#[cfg(target_os = "windows")]
-fn hit_test_window_controls_from_client_rect(
-    client_x: i32,
-    client_y: i32,
-    client_w: i32,
-) -> Option<isize> {
-    if !WIN_CTRL_ACTIVE.load(Ordering::Relaxed) {
-        return None;
-    }
-    let height_px = WIN_CTRL_HEIGHT_PX.load(Ordering::Relaxed);
-    let btn_w = WIN_CTRL_BTN_WIDTH_PX.load(Ordering::Relaxed);
-    if height_px <= 0 || btn_w <= 0 || client_w <= 0 {
-        return None;
-    }
-    let total_w = btn_w * 3;
-    let on_left = WIN_CTRL_ON_LEFT.load(Ordering::Relaxed);
-    let left = if on_left { 0 } else { client_w - total_w };
-    let right = left + total_w;
-    if client_y < 0 || client_y >= height_px || client_x < left || client_x >= right {
-        return None;
-    }
-    let rel_x = client_x - left;
-    if on_left {
-        if rel_x < btn_w {
-            Some(20) // HTCLOSE
-        } else if rel_x < btn_w * 2 {
-            Some(8) // HTMINBUTTON
-        } else {
-            Some(9) // HTMAXBUTTON
-        }
-    } else if rel_x < btn_w {
-        Some(8) // HTMINBUTTON
-    } else if rel_x < btn_w * 2 {
-        Some(9) // HTMAXBUTTON
-    } else {
-        Some(20) // HTCLOSE
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn ht_name(code: isize) -> &'static str {
-    match code {
-        0 => "HTNOWHERE",
-        1 => "HTCLIENT",
-        2 => "HTCAPTION",
-        3 => "HTSYSMENU",
-        8 => "HTMINBUTTON",
-        9 => "HTMAXBUTTON",
-        10 => "HTLEFT",
-        11 => "HTRIGHT",
-        12 => "HTTOP",
-        13 => "HTTOPLEFT",
-        14 => "HTTOPRIGHT",
-        15 => "HTBOTTOM",
-        16 => "HTBOTTOMLEFT",
-        17 => "HTBOTTOMRIGHT",
-        20 => "HTCLOSE",
-        _ => "HT_OTHER",
-    }
-}
-
-#[cfg(target_os = "windows")]
-unsafe extern "system" fn window_controls_diag_wndproc(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    msg: u32,
-    wparam: windows_sys::Win32::Foundation::WPARAM,
-    lparam: windows_sys::Win32::Foundation::LPARAM,
-) -> windows_sys::Win32::Foundation::LRESULT {
-    use windows_sys::Win32::Foundation::{POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, ReleaseCapture, VK_LBUTTON,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, GetClientRect, GetCursorPos, GetPropW, IDC_SIZEALL,
-        IsIconic, IsZoomed, LoadCursorW, RemovePropW, SetCursor, WM_CLOSE, WM_EXITSIZEMOVE,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-        WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_SETCURSOR, WM_SYSCOMMAND,
-    };
-
-    if msg == WM_APP_START_WINDOW_MOVE {
-        let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
-        if lbutton_down {
-            let mut pt = POINT { x: 0, y: 0 };
-            unsafe {
-                let _ = ReleaseCapture();
-                if GetCursorPos(&mut pt) != 0 {
-                    let move_lparam =
-                        (((pt.y as i16 as u16) as u32) << 16) | ((pt.x as i16 as u16) as u32);
-                    WINDOW_CAPTION_DRAGGING.store(true, Ordering::Relaxed);
-                    let move_cursor = LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL);
-                    if !move_cursor.is_null() {
-                        SetCursor(move_cursor);
-                    }
-                    // Call DefWindowProcW directly (bypassing gpui's handle_nc_mouse_down_msg)
-                    // so gpui does not re-dispatch this synthetic press as click_count == 2.
-                    DefWindowProcW(hwnd, WM_NCLBUTTONDOWN, 2, move_lparam as isize);
-                    WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
-                }
-            }
-        }
-        return 0;
-    }
-
-    if msg == WM_EXITSIZEMOVE || msg == WM_NCLBUTTONUP {
-        WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
-    }
-    if msg == WM_NCLBUTTONDOWN && wparam == 2 {
-        WINDOW_CAPTION_DRAGGING.store(true, Ordering::Relaxed);
-        unsafe {
-            let move_cursor = LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL);
-            if !move_cursor.is_null() {
-                SetCursor(move_cursor);
-            }
-        }
-    }
-    if msg == WM_SETCURSOR
-        && (lparam & 0xffff) == 2
-        && WINDOW_CAPTION_DRAGGING.load(Ordering::Relaxed)
-    {
-        let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
-        if lbutton_down {
-            unsafe {
-                let move_cursor = LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL);
-                if !move_cursor.is_null() {
-                    SetCursor(move_cursor);
-                    return 1;
-                }
-            }
-        } else {
-            WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
-        }
-    }
-
-    let orig = unsafe { GetPropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr()) };
-    if msg == WM_NCDESTROY && !orig.is_null() {
-        unsafe {
-            let _ = RemovePropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr());
-        }
-    }
-    let mut ret = if !orig.is_null() {
-        let orig_fn: unsafe extern "system" fn(
-            windows_sys::Win32::Foundation::HWND,
-            u32,
-            windows_sys::Win32::Foundation::WPARAM,
-            windows_sys::Win32::Foundation::LPARAM,
-        ) -> windows_sys::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
-        unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) }
-    } else {
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    };
-
-    if msg == WM_NCLBUTTONDOWN && wparam == 2 {
-        // CallWindowProcW runs the modal SC_MOVE loop until mouse-up, so clear the flag once it returns.
-        WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
-    }
-
-    match msg {
-        WM_NCHITTEST => {
-            // `gpui` checks window-control hitboxes by monotonically increasing `HitboxId`
-            // against a potentially stale `mouse_hit_test`, so animations on hover/press can
-            // momentarily flip `WM_NCHITTEST` back to `HTCLIENT` mid-click. Also in windowed mode
-            // `gpui_platform_windows` returns `HTTOP`/`HTTOPRIGHT` across the top `frame_y` pixels
-            // right over the buttons. Resolve caption buttons directly from their anchored box.
-            let sx = (lparam & 0xffff) as i16 as i32;
-            let sy = ((lparam >> 16) & 0xffff) as i16 as i32;
-            let mut pt = POINT { x: sx, y: sy };
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if unsafe { ScreenToClient(hwnd, &mut pt) != 0 && GetClientRect(hwnd, &mut rc) != 0 } {
-                if let Some(ht) =
-                    hit_test_window_controls_from_client_rect(pt.x, pt.y, rc.right - rc.left)
-                {
-                    ret = ht;
-                }
-            }
-            LAST_NCHITTEST_RET.store(ret, Ordering::Relaxed);
-        }
-        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK | WM_NCLBUTTONUP | WM_NCMOUSELEAVE => {
-            let name = match msg {
-                WM_NCLBUTTONDOWN => "WM_NCLBUTTONDOWN",
-                WM_NCLBUTTONDBLCLK => "WM_NCLBUTTONDBLCLK",
-                WM_NCLBUTTONUP => "WM_NCLBUTTONUP",
-                _ => "WM_NCMOUSELEAVE",
-            };
-            let sx = (lparam & 0xffff) as i16 as i32;
-            let sy = ((lparam >> 16) & 0xffff) as i16 as i32;
-            let mut pt = POINT { x: sx, y: sy };
-            unsafe {
-                let _ = ScreenToClient(hwnd, &mut pt);
-            }
-            let last_ht = LAST_NCHITTEST_RET.load(Ordering::Relaxed);
-            let zoomed = unsafe { IsZoomed(hwnd) != 0 };
-            let iconic = unsafe { IsIconic(hwnd) != 0 };
-            tracing::debug!(
-                target: "vetra::window_controls",
-                msg = name,
-                ht = wparam,
-                ht_name = ht_name(wparam as isize),
-                last_ht = last_ht,
-                last_ht_name = ht_name(last_ht),
-                screen_x = sx,
-                screen_y = sy,
-                client_x = pt.x,
-                client_y = pt.y,
-                zoomed,
-                iconic,
-                ret,
-                "window control NC message"
-            );
-        }
-        WM_LBUTTONDOWN | WM_LBUTTONUP => {
-            let cx = (lparam & 0xffff) as i16 as i32;
-            let cy = ((lparam >> 16) & 0xffff) as i16 as i32;
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            let has_rc = unsafe { GetClientRect(hwnd, &mut rc) != 0 };
-            if has_rc && cy <= 64 && cx >= (rc.right - rc.left) - 180 {
-                let name = if msg == WM_LBUTTONDOWN {
-                    "WM_LBUTTONDOWN"
-                } else {
-                    "WM_LBUTTONUP"
-                };
-                let last_ht = LAST_NCHITTEST_RET.load(Ordering::Relaxed);
-                let zoomed = unsafe { IsZoomed(hwnd) != 0 };
-                let iconic = unsafe { IsIconic(hwnd) != 0 };
-                tracing::debug!(
-                    target: "vetra::window_controls",
-                    msg = name,
-                    client_x = cx,
-                    client_y = cy,
-                    client_w = rc.right - rc.left,
-                    last_ht = last_ht,
-                    last_ht_name = ht_name(last_ht),
-                    zoomed,
-                    iconic,
-                    ret,
-                    "client click near window controls"
-                );
-            }
-        }
-        WM_SYSCOMMAND => {
-            let cmd = wparam & 0xfff0;
-            if matches!(cmd, 0xf020 | 0xf030 | 0xf060 | 0xf120) {
-                let cmd_name = match cmd {
-                    0xf020 => "SC_MINIMIZE",
-                    0xf030 => "SC_MAXIMIZE",
-                    0xf060 => "SC_CLOSE",
-                    0xf120 => "SC_RESTORE",
-                    _ => "SC_OTHER",
-                };
-                tracing::debug!(
-                    target: "vetra::window_controls",
-                    msg = "WM_SYSCOMMAND",
-                    cmd = cmd_name,
-                    ret,
-                    "window syscommand"
-                );
-            }
-        }
-        WM_CLOSE => {
-            tracing::debug!(
-                target: "vetra::window_controls",
-                msg = "WM_CLOSE",
-                ret,
-                "window close requested"
-            );
-        }
-        _ => {}
-    }
-    ret
-}
-
-#[cfg(target_os = "windows")]
-fn ensure_window_controls_diag_hook(hwnd_raw: usize) {
-    use windows_sys::Win32::Foundation::{HANDLE, HWND};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWLP_WNDPROC, GetWindowLongPtrW, IsWindow, SetPropW, SetWindowLongPtrW,
-    };
-
-    if hwnd_raw == 0 {
-        return;
-    }
-    let hwnd = hwnd_raw as HWND;
-    unsafe {
-        if IsWindow(hwnd) == 0 {
-            return;
-        }
-        let hook_fn: unsafe extern "system" fn(
-            HWND,
-            u32,
-            windows_sys::Win32::Foundation::WPARAM,
-            windows_sys::Win32::Foundation::LPARAM,
-        ) -> windows_sys::Win32::Foundation::LRESULT = window_controls_diag_wndproc;
-        let hook_addr = hook_fn as usize as isize;
-        let cur_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-        if cur_proc != 0
-            && cur_proc != hook_addr
-            && SetPropW(
-                hwnd,
-                WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr(),
-                cur_proc as HANDLE,
-            ) != 0
-        {
-            let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook_addr);
-        }
-    }
-}
-
-/// Marks a `WindowKind::PopUp` `HWND` as `WS_EX_NOACTIVATE` and overrides `gpui_platform_windows`'s
-/// `WM_MOUSEACTIVATE => MA_ACTIVATE` with `MA_NOACTIVATE` so clicking the popup neither darkens its
-/// Windows 11 DWM shadow to active-window shadow nor steals Win32 keyboard focus from CEF / host.
-#[cfg(target_os = "windows")]
-fn ensure_noactivate_popup_hwnd(toast_hwnd: windows_sys::Win32::Foundation::HWND) {
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GWLP_WNDPROC, GetWindowLongPtrW, IsWindow, SetPropW, SetWindowLongPtrW,
-        WS_EX_NOACTIVATE,
-    };
-
-    if toast_hwnd.is_null() {
-        return;
-    }
-    unsafe {
-        if IsWindow(toast_hwnd) == 0 {
-            return;
-        }
-        let ex_style = GetWindowLongPtrW(toast_hwnd, GWL_EXSTYLE);
-        let noactivate_bit = WS_EX_NOACTIVATE as isize;
-        if (ex_style & noactivate_bit) == 0 {
-            let _ = SetWindowLongPtrW(toast_hwnd, GWL_EXSTYLE, ex_style | noactivate_bit);
-        }
-
-        let hook_fn: unsafe extern "system" fn(
-            windows_sys::Win32::Foundation::HWND,
-            u32,
-            windows_sys::Win32::Foundation::WPARAM,
-            windows_sys::Win32::Foundation::LPARAM,
-        ) -> windows_sys::Win32::Foundation::LRESULT = noactivate_popup_wndproc;
-        let hook_addr = hook_fn as usize as isize;
-        let cur_proc = GetWindowLongPtrW(toast_hwnd, GWLP_WNDPROC);
-        if cur_proc != 0
-            && cur_proc != hook_addr
-            && SetPropW(
-                toast_hwnd,
-                NOACTIVATE_ORIG_WNDPROC_PROP.as_ptr(),
-                cur_proc as HANDLE,
-            ) != 0
-        {
-            let _ = SetWindowLongPtrW(toast_hwnd, GWLP_WNDPROC, hook_addr);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn sync_fullscreen_toast_hwnd(
-    toast_hwnd_raw: usize,
-    parent_hwnd_raw: usize,
-    width_logical_px: f32,
-    height_logical_px: f32,
-    phase: f32,
-    top_offset_logical_px: f32,
-    scale_factor: f32,
-    show: bool,
-) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-        use windows_sys::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
-            MonitorFromPoint, MonitorFromWindow,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetClientRect, GetWindowRect, HWND_TOPMOST, IsWindow, SWP_NOACTIVATE, SWP_NOSIZE,
-            SWP_SHOWWINDOW, SetWindowPos,
-        };
-
-        if toast_hwnd_raw == 0 {
-            return;
-        }
-        let toast_hwnd = toast_hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(toast_hwnd) == 0 {
-                return;
-            }
-            ensure_noactivate_popup_hwnd(toast_hwnd);
-            let ref_hwnd = if parent_hwnd_raw != 0 && IsWindow(parent_hwnd_raw as HWND) != 0 {
-                parent_hwnd_raw as HWND
-            } else {
-                toast_hwnd
-            };
-            let monitor = MonitorFromWindow(ref_hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut info: MONITORINFO = std::mem::zeroed();
-            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if GetMonitorInfoW(monitor, &mut info) == 0 {
-                return;
-            }
-            let mut toast_rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            let mut client_rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if GetWindowRect(toast_hwnd, &mut toast_rc) == 0
-                || GetClientRect(toast_hwnd, &mut client_rc) == 0
-            {
-                return;
-            }
-
-            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
-                scale_factor
-            } else {
-                1.0
-            };
-            let cur_win_w = (toast_rc.right - toast_rc.left).max(0);
-            let cur_win_h = (toast_rc.bottom - toast_rc.top).max(0);
-            let cur_client_w = (client_rc.right - client_rc.left).max(0);
-            let cur_client_h = (client_rc.bottom - client_rc.top).max(0);
-            let border_w = (cur_win_w - cur_client_w).max(0);
-            let border_h = (cur_win_h - cur_client_h).max(0);
-            let left_offset = border_w / 2;
-            let top_offset = border_h / 2;
-
-            let target_client_w = (width_logical_px * s).round().max(1.0) as i32;
-            let target_client_h = (height_logical_px * s).round().max(1.0) as i32;
-            let target_win_w = target_client_w + border_w;
-            let target_win_h = target_client_h + border_h;
-
-            let rc = info.rcMonitor;
-            let monitor_w = (rc.right - rc.left).max(1);
-            let client_x = rc.left + (monitor_w - target_client_w) / 2;
-
-            let above_pt = POINT {
-                x: rc.left + monitor_w / 2,
-                y: rc.top - 4,
-            };
-            let monitor_above = MonitorFromPoint(above_pt, MONITOR_DEFAULTTONULL);
-            let has_monitor_above = (monitor_above as usize) != 0 && monitor_above != monitor;
-
-            let visible_client_y = rc.top + (top_offset_logical_px * s).round() as i32;
-            let shadow_pad = (10.0 * s).round() as i32;
-            let hidden_client_y = if has_monitor_above {
-                rc.top
-            } else {
-                rc.top - target_client_h - shadow_pad
-            };
-            let clamped = phase.clamp(0.0, 1.0);
-            let client_y = ((hidden_client_y as f32)
-                + ((visible_client_y - hidden_client_y) as f32) * clamped)
-                .round() as i32;
-
-            let phys_x = client_x - left_offset;
-            let phys_y = client_y - top_offset;
-
-            let mut flags = SWP_NOACTIVATE;
-            if cur_win_w == target_win_w && cur_win_h == target_win_h {
-                flags |= SWP_NOSIZE;
-            }
-            if show && !is_background_test_mode() {
-                flags |= SWP_SHOWWINDOW;
-            }
-            let _ = SetWindowPos(
-                toast_hwnd,
-                HWND_TOPMOST,
-                phys_x,
-                phys_y,
-                target_win_w,
-                target_win_h,
-                flags,
-            );
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (
-            toast_hwnd_raw,
-            parent_hwnd_raw,
-            width_logical_px,
-            height_logical_px,
-            phase,
-            top_offset_logical_px,
-            scale_factor,
-            show,
-        );
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PreFullscreenGeometry {
-    client_rect: PhysicalRect,
-    monitor_rect: PhysicalRect,
 }
 
 fn emit_script_log(level: ScriptLogLevel, message: &str) {
@@ -5339,61 +1250,6 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     }
 }
 
-fn bring_restarted_window_to_front(hwnd_raw: usize) {
-    #[cfg(target_os = "windows")]
-    if hwnd_raw != 0 {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            BringWindowToTop, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-            SetForegroundWindow, SetWindowPos,
-        };
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
-            let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-            let _ = BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = hwnd_raw;
-}
-
-fn spawn_detached_restart() {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(err) => {
-            warn!(%err, "Failed to resolve current executable path for restart");
-            return;
-        }
-    };
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.env("VETRA_RESTART_FOCUS", "1")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    match cmd.spawn() {
-        Ok(child) => {
-            #[cfg(target_os = "windows")]
-            unsafe {
-                use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
-                let _ = AllowSetForegroundWindow(child.id());
-            }
-            let _ = child;
-        }
-        Err(err) => {
-            warn!(%err, exe = %exe.display(), "Failed to spawn restarted Vetra instance");
-        }
-    }
-}
-
 #[derive(Clone)]
 struct ClosingTabVisual {
     ghost: ClosingTabGhost,
@@ -5412,12 +1268,7 @@ struct VetraWindow {
     host_attached: Rc<RefCell<bool>>,
     last_viewport: Rc<RefCell<ViewportRect>>,
     config: AppConfig,
-    address_input: TextInputState,
-    address_focused: bool,
-    address_dragging: bool,
-    address_caret_active_at: Instant,
-    address_line: Rc<RefCell<Option<ShapedLine>>>,
-    address_text_origin_x: Rc<RefCell<f32>>,
+    address: TextInputController,
     focus_handle: FocusHandle,
     theme_dirty: Arc<AtomicBool>,
     script_dirty: Arc<AtomicBool>,
@@ -5456,18 +1307,8 @@ struct VetraWindow {
     window_scale_bits: Arc<AtomicU32>,
     settings: AppSettings,
     settings_section: SettingsSection,
-    settings_search_input: TextInputState,
-    settings_search_focused: bool,
-    settings_search_dragging: bool,
-    settings_search_caret_active_at: Instant,
-    settings_search_line: Rc<RefCell<Option<ShapedLine>>>,
-    settings_search_text_origin_x: Rc<RefCell<f32>>,
-    history_search_input: TextInputState,
-    history_search_focused: bool,
-    history_search_dragging: bool,
-    history_search_caret_active_at: Instant,
-    history_search_line: Rc<RefCell<Option<ShapedLine>>>,
-    history_search_text_origin_x: Rc<RefCell<f32>>,
+    settings_search: TextInputController,
+    history_search: TextInputController,
     history_scroll: ScrollHandle,
     history_smooth_scroll: SmoothScrollHandle,
     history_clear_range: HistoryClearRange,
@@ -5829,12 +1670,7 @@ impl VetraWindow {
             host_attached,
             last_viewport,
             config,
-            address_input: TextInputState::new(initial_addr),
-            address_focused: false,
-            address_dragging: false,
-            address_caret_active_at: initial_now,
-            address_line: Rc::new(RefCell::new(None)),
-            address_text_origin_x: Rc::new(RefCell::new(0.0)),
+            address: TextInputController::new(initial_addr, initial_now),
             focus_handle,
             theme_dirty,
             script_dirty,
@@ -5873,18 +1709,8 @@ impl VetraWindow {
             window_scale_bits,
             settings,
             settings_section: SettingsSection::default(),
-            settings_search_input: TextInputState::new(""),
-            settings_search_focused: false,
-            settings_search_dragging: false,
-            settings_search_caret_active_at: initial_now,
-            settings_search_line: Rc::new(RefCell::new(None)),
-            settings_search_text_origin_x: Rc::new(RefCell::new(0.0)),
-            history_search_input: TextInputState::new(""),
-            history_search_focused: false,
-            history_search_dragging: false,
-            history_search_caret_active_at: initial_now,
-            history_search_line: Rc::new(RefCell::new(None)),
-            history_search_text_origin_x: Rc::new(RefCell::new(0.0)),
+            settings_search: TextInputController::new("", initial_now),
+            history_search: TextInputController::new("", initial_now),
             history_scroll: ScrollHandle::new(),
             history_smooth_scroll: new_smooth_scroll_handle(),
             history_clear_range: HistoryClearRange::default(),
@@ -6314,8 +2140,7 @@ impl VetraWindow {
         if desired {
             self.chrome_reveal_started_at = None;
             self.select_state.dismiss();
-            self.address_focused = false;
-            self.address_dragging = false;
+            self.address.blur();
             if let Some(existing) = self.menu_window.take() {
                 let _ = existing.update(cx, |_, win, _| {
                     win.remove_window();
@@ -6487,8 +2312,8 @@ impl VetraWindow {
                     }
                     if updated {
                         self.record_or_redirect_tab_visit(tab_id, &url, Instant::now());
-                        if self.state.active_tab == Some(tab_id) && !self.address_focused {
-                            self.address_input.set_text(url);
+                        if self.state.active_tab == Some(tab_id) && !self.address.focused {
+                            self.address.input.set_text(url);
                         }
                         needs_redraw = true;
                     }
@@ -6611,9 +2436,9 @@ impl VetraWindow {
                                 if url_changed {
                                     self.refresh_tab_cached_favicon(tab_id, Some(cx));
                                     if self.state.active_tab == Some(tab_id)
-                                        && !self.address_focused
+                                        && !self.address.focused
                                     {
-                                        self.address_input.set_text(addr_text);
+                                        self.address.input.set_text(addr_text);
                                     }
                                 }
                                 if url_changed || nav_changed {
@@ -7066,9 +2891,9 @@ impl VetraWindow {
         let outcome = TabSwitchCtx {
             state: &mut self.state,
             select_state: &mut self.select_state,
-            address_input: &mut self.address_input,
-            address_focused: &mut self.address_focused,
-            address_dragging: &mut self.address_dragging,
+            address_input: &mut self.address.input,
+            address_focused: &mut self.address.focused,
+            address_dragging: &mut self.address.dragging,
             pending_reveal_tab: &self.pending_reveal_tab,
             engine: self.engine.as_ref(),
             host_attached: *self.host_attached.borrow(),
@@ -7277,9 +3102,8 @@ impl VetraWindow {
             self.select_state.dismiss();
             self.pending_reveal_tab.set(self.state.active_tab);
             if let Some(tab) = self.state.active_tab() {
-                self.address_input.set_text(address_bar_text_for_tab(tab));
-                self.address_focused = false;
-                self.address_dragging = false;
+                self.address.input.set_text(address_bar_text_for_tab(tab));
+                self.address.blur();
             }
             self.sync_active_tab_with_engine();
             if let Some(active_id) = self.state.active_tab
@@ -7433,9 +3257,9 @@ impl VetraWindow {
         let outcome = TabSwitchCtx {
             state: &mut self.state,
             select_state: &mut self.select_state,
-            address_input: &mut self.address_input,
-            address_focused: &mut self.address_focused,
-            address_dragging: &mut self.address_dragging,
+            address_input: &mut self.address.input,
+            address_focused: &mut self.address.focused,
+            address_dragging: &mut self.address.dragging,
             pending_reveal_tab: &self.pending_reveal_tab,
             engine: self.engine.as_ref(),
             host_attached: *self.host_attached.borrow(),
@@ -7928,7 +3752,7 @@ impl VetraWindow {
         }
         let now_ms = current_unix_ms();
         let offset_min = local_utc_offset_minutes_for_unix_ms(now_ms);
-        let query = self.history_search_input.text();
+        let query = self.history_search.input.text();
         self.shared_history
             .lock()
             .map(|guard| {
@@ -8231,10 +4055,10 @@ impl VetraWindow {
         }
 
         if is_selected
-            && !self.address_focused
+            && !self.address.focused
             && let Some(tab) = self.state.active_tab()
         {
-            self.address_input.set_text(address_bar_text_for_tab(tab));
+            self.address.input.set_text(address_bar_text_for_tab(tab));
         }
         self.sync_session_persistence(Instant::now(), false);
         cx.notify();
@@ -8250,9 +4074,8 @@ impl VetraWindow {
         } else {
             url.clone()
         };
-        self.address_input.set_text(display_text);
-        self.address_focused = false;
-        self.address_dragging = false;
+        self.address.input.set_text(display_text);
+        self.address.blur();
         if let Some(active_id) = self.state.active_tab {
             self.navigate_tab_normalized(active_id, url, Some(cx));
         }
@@ -8895,48 +4718,58 @@ impl VetraWindow {
         }
     }
 
-    fn is_menu_popup_open(&self, cx: &App) -> bool {
-        if self.menu_popup_opening {
-            return true;
+    fn is_popup_window_open<V: 'static>(
+        opening: bool,
+        handle: Option<WindowHandle<V>>,
+        cx: &App,
+    ) -> bool {
+        opening
+            || handle.is_some_and(|h| {
+                cx.windows()
+                    .iter()
+                    .any(|win| win.window_id() == h.window_id())
+            })
+    }
+
+    fn close_popup_window<V: 'static>(
+        opening: &mut bool,
+        handle: &mut Option<WindowHandle<V>>,
+        cx: &mut Context<Self>,
+    ) {
+        *opening = false;
+        if let Some(existing) = handle.take() {
+            let _ = existing.update(cx, |_, win, _| {
+                win.remove_window();
+            });
         }
-        self.menu_window.is_some_and(|handle| {
-            cx.windows()
-                .iter()
-                .any(|win| win.window_id() == handle.window_id())
-        })
+    }
+
+    fn is_menu_popup_open(&self, cx: &App) -> bool {
+        Self::is_popup_window_open(self.menu_popup_opening, self.menu_window, cx)
     }
 
     fn is_tab_context_menu_open(&self, cx: &App) -> bool {
-        if self.tab_context_menu_opening {
-            return true;
-        }
-        self.tab_context_menu_window.is_some_and(|handle| {
-            cx.windows()
-                .iter()
-                .any(|win| win.window_id() == handle.window_id())
-        })
+        Self::is_popup_window_open(
+            self.tab_context_menu_opening,
+            self.tab_context_menu_window,
+            cx,
+        )
     }
 
     fn is_nav_history_menu_open(&self, cx: &App) -> bool {
-        if self.nav_history_menu_opening {
-            return true;
-        }
-        self.nav_history_menu_window.is_some_and(|handle| {
-            cx.windows()
-                .iter()
-                .any(|win| win.window_id() == handle.window_id())
-        })
+        Self::is_popup_window_open(
+            self.nav_history_menu_opening,
+            self.nav_history_menu_window,
+            cx,
+        )
     }
 
     fn is_toolbar_context_menu_open(&self, cx: &App) -> bool {
-        if self.toolbar_context_menu_opening {
-            return true;
-        }
-        self.toolbar_context_menu_window.is_some_and(|handle| {
-            cx.windows()
-                .iter()
-                .any(|win| win.window_id() == handle.window_id())
-        })
+        Self::is_popup_window_open(
+            self.toolbar_context_menu_opening,
+            self.toolbar_context_menu_window,
+            cx,
+        )
     }
 
     fn is_any_popup_menu_open(&self, cx: &App) -> bool {
@@ -8947,40 +4780,32 @@ impl VetraWindow {
     }
 
     fn close_menu_popup(&mut self, cx: &mut Context<Self>) {
-        self.menu_popup_opening = false;
-        if let Some(existing) = self.menu_window.take() {
-            let _ = existing.update(cx, |_, win, _| {
-                win.remove_window();
-            });
-        }
+        Self::close_popup_window(&mut self.menu_popup_opening, &mut self.menu_window, cx);
     }
 
     fn close_tab_context_menu(&mut self, cx: &mut Context<Self>) {
-        self.tab_context_menu_opening = false;
-        if let Some(existing) = self.tab_context_menu_window.take() {
-            let _ = existing.update(cx, |_, win, _| {
-                win.remove_window();
-            });
-        }
+        Self::close_popup_window(
+            &mut self.tab_context_menu_opening,
+            &mut self.tab_context_menu_window,
+            cx,
+        );
     }
 
     fn close_nav_history_menu(&mut self, cx: &mut Context<Self>) {
-        self.nav_history_menu_opening = false;
         self.nav_history_menu_context = None;
-        if let Some(existing) = self.nav_history_menu_window.take() {
-            let _ = existing.update(cx, |_, win, _| {
-                win.remove_window();
-            });
-        }
+        Self::close_popup_window(
+            &mut self.nav_history_menu_opening,
+            &mut self.nav_history_menu_window,
+            cx,
+        );
     }
 
     fn close_toolbar_context_menu(&mut self, cx: &mut Context<Self>) {
-        self.toolbar_context_menu_opening = false;
-        if let Some(existing) = self.toolbar_context_menu_window.take() {
-            let _ = existing.update(cx, |_, win, _| {
-                win.remove_window();
-            });
-        }
+        Self::close_popup_window(
+            &mut self.toolbar_context_menu_opening,
+            &mut self.toolbar_context_menu_window,
+            cx,
+        );
     }
 
     fn close_all_popup_menus(&mut self, cx: &mut Context<Self>) {
@@ -9869,8 +5694,7 @@ impl VetraWindow {
         self.hide_drag_ghost(cx);
         if active {
             self.customize_toolbar_started_at = Some(Instant::now());
-            self.address_focused = false;
-            self.address_dragging = false;
+            self.address.blur();
             self.nav_press_state = None;
             *self.nav_hold_task.borrow_mut() = None;
             let _ = self.engine.focus_host();
@@ -10352,7 +6176,6 @@ impl VetraWindow {
         self.toolbar_drag = Some(ToolbarDragState {
             panel,
             index,
-            grab_offset_x: pointer_x - item_left,
             current_x: pointer_x,
             dirty: false,
             over_palette: false,
@@ -11729,7 +7552,7 @@ impl VetraWindow {
                         let _ = self.engine.unload_tab(dead_id);
                     }
                     if let Some(tab) = self.state.active_tab() {
-                        self.address_input.set_text(address_bar_text_for_tab(tab));
+                        self.address.input.set_text(address_bar_text_for_tab(tab));
                     }
                     self.sync_active_tab_with_engine();
                 }
@@ -11761,7 +7584,7 @@ impl VetraWindow {
                         }
                         self.pending_reveal_tab.set(self.state.active_tab);
                         if let Some(tab) = self.state.active_tab() {
-                            self.address_input.set_text(address_bar_text_for_tab(tab));
+                            self.address.input.set_text(address_bar_text_for_tab(tab));
                         }
                         self.sync_active_tab_with_engine();
                     }
@@ -11772,7 +7595,7 @@ impl VetraWindow {
                         self.navigate_tab_normalized(active_id, normalized, None);
                     }
                     if let Some(tab) = self.state.active_tab() {
-                        self.address_input.set_text(address_bar_text_for_tab(tab));
+                        self.address.input.set_text(address_bar_text_for_tab(tab));
                     }
                 }
                 BrowserCommand::ActivateTab { index } => {
@@ -11790,9 +7613,8 @@ impl VetraWindow {
                             let _ = self.engine.unload_tab(dead_id);
                         }
                         if let Some(tab) = self.state.active_tab() {
-                            self.address_input.set_text(address_bar_text_for_tab(tab));
-                            self.address_focused = false;
-                            self.address_dragging = false;
+                            self.address.input.set_text(address_bar_text_for_tab(tab));
+                            self.address.blur();
                         }
                         self.sync_active_tab_with_engine();
                     }
@@ -11821,10 +7643,7 @@ impl VetraWindow {
         }
         self.shortcut_edit = ShortcutEditState::Idle;
         self.select_state.dismiss();
-        self.address_focused = true;
-        self.address_dragging = false;
-        self.address_caret_active_at = Instant::now();
-        self.address_input.select_all();
+        self.address.focus_select_all(Instant::now());
         self.focus_handle.focus(window, cx);
         let _ = self.engine.focus_host();
     }
@@ -11994,36 +7813,6 @@ impl VetraWindow {
         true
     }
 
-    fn address_index_for_x(&self, window_x: f32) -> usize {
-        let origin_x = *self.address_text_origin_x.borrow();
-        let rel_x = (window_x - origin_x).max(0.0);
-        if let Some(ref line) = *self.address_line.borrow() {
-            line.closest_index_for_x(px(rel_x))
-        } else {
-            self.address_input.text().len()
-        }
-    }
-
-    fn settings_search_index_for_x(&self, window_x: f32) -> usize {
-        let origin_x = *self.settings_search_text_origin_x.borrow();
-        let rel_x = (window_x - origin_x).max(0.0);
-        if let Some(ref line) = *self.settings_search_line.borrow() {
-            line.closest_index_for_x(px(rel_x))
-        } else {
-            self.settings_search_input.text().len()
-        }
-    }
-
-    fn history_search_index_for_x(&self, window_x: f32) -> usize {
-        let origin_x = *self.history_search_text_origin_x.borrow();
-        let rel_x = (window_x - origin_x).max(0.0);
-        if let Some(ref line) = *self.history_search_line.borrow() {
-            line.closest_index_for_x(px(rel_x))
-        } else {
-            self.history_search_input.text().len()
-        }
-    }
-
     fn reset_settings_scroll(&self) {
         self.settings_smooth_scroll.borrow_mut().sync_direct(0.0);
         self.settings_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -12086,385 +7875,90 @@ impl VetraWindow {
         }
 
         // Address bar editing takes priority for text/selection/clipboard shortcuts.
-        if self.address_focused {
-            self.address_caret_active_at = Instant::now();
-            if ctrl && !alt {
-                match key_canonical.as_str() {
-                    "a" => {
-                        self.address_input.select_all();
-                        cx.notify();
-                        return;
-                    }
-                    "c" => {
-                        if self.address_input.has_selection() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                self.address_input.selected_text().to_string(),
-                            ));
-                        }
-                        return;
-                    }
-                    "x" => {
-                        if let Some(cut) = self.address_input.cut_selected() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(cut));
-                            cx.notify();
-                        }
-                        return;
-                    }
-                    "v" => {
-                        if let Some(item) = cx.read_from_clipboard()
-                            && let Some(text) = item.text()
-                        {
-                            self.address_input.insert_str(&text);
-                            cx.notify();
-                        }
-                        return;
-                    }
-                    "left" => {
-                        self.address_input.move_left(shift, true);
-                        cx.notify();
-                        return;
-                    }
-                    "right" => {
-                        self.address_input.move_right(shift, true);
-                        cx.notify();
-                        return;
-                    }
-                    "backspace" => {
-                        self.address_input.backspace(true);
-                        cx.notify();
-                        return;
-                    }
-                    "delete" => {
-                        self.address_input.delete(true);
-                        cx.notify();
-                        return;
-                    }
-                    _ => {}
+        if self.address.focused {
+            match self.address.handle_key_down(event, &key_canonical, cx) {
+                TextInputKeyOutcome::Submitted => {
+                    let target = self.address.input.text().to_string();
+                    self.navigate_active(&target, cx);
+                    return;
                 }
-            } else if !ctrl && !alt {
-                match key_canonical.as_str() {
-                    "enter" => {
-                        let target = self.address_input.text().to_string();
-                        self.navigate_active(&target, cx);
-                        return;
+                TextInputKeyOutcome::Escaped => {
+                    self.address.blur();
+                    if let Some(tab) = self.state.active_tab() {
+                        self.address.input.set_text(address_bar_text_for_tab(tab));
                     }
-                    "escape" => {
-                        self.address_focused = false;
-                        self.address_dragging = false;
-                        if let Some(tab) = self.state.active_tab() {
-                            self.address_input.set_text(address_bar_text_for_tab(tab));
-                        }
-                        cx.notify();
-                        return;
-                    }
-                    "left" => {
-                        self.address_input.move_left(shift, false);
-                        cx.notify();
-                        return;
-                    }
-                    "right" => {
-                        self.address_input.move_right(shift, false);
-                        cx.notify();
-                        return;
-                    }
-                    "home" => {
-                        self.address_input.move_home(shift);
-                        cx.notify();
-                        return;
-                    }
-                    "end" => {
-                        self.address_input.move_end(shift);
-                        cx.notify();
-                        return;
-                    }
-                    "backspace" => {
-                        self.address_input.backspace(false);
-                        cx.notify();
-                        return;
-                    }
-                    "delete" => {
-                        self.address_input.delete(false);
-                        cx.notify();
-                        return;
-                    }
-                    _ => {
-                        if let Some(ref ch) = ks.key_char
-                            && !ch.chars().any(char::is_control)
-                        {
-                            self.address_input.insert_str(ch);
-                            cx.notify();
-                            return;
-                        }
-                    }
+                    cx.notify();
+                    return;
                 }
+                TextInputKeyOutcome::Handled | TextInputKeyOutcome::TextChanged => {
+                    cx.notify();
+                    return;
+                }
+                TextInputKeyOutcome::Ignored => {}
             }
         }
 
-        if self.settings_search_focused {
-            self.settings_search_caret_active_at = Instant::now();
-            if ctrl && !alt {
-                match key_canonical.as_str() {
-                    "a" => {
-                        self.settings_search_input.select_all();
-                        cx.notify();
-                        return;
-                    }
-                    "c" => {
-                        if self.settings_search_input.has_selection() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                self.settings_search_input.selected_text().to_string(),
-                            ));
-                        }
-                        return;
-                    }
-                    "x" => {
-                        if let Some(cut) = self.settings_search_input.cut_selected() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(cut));
-                            self.select_state.dismiss();
-                            self.shortcut_edit = ShortcutEditState::Idle;
-                            self.reset_settings_scroll();
-                            cx.notify();
-                        }
-                        return;
-                    }
-                    "v" => {
-                        if let Some(item) = cx.read_from_clipboard()
-                            && let Some(text) = item.text()
-                        {
-                            self.settings_search_input.insert_str(&text);
-                            self.select_state.dismiss();
-                            self.shortcut_edit = ShortcutEditState::Idle;
-                            self.reset_settings_scroll();
-                            cx.notify();
-                        }
-                        return;
-                    }
-                    "left" => {
-                        self.settings_search_input.move_left(shift, true);
-                        cx.notify();
-                        return;
-                    }
-                    "right" => {
-                        self.settings_search_input.move_right(shift, true);
-                        cx.notify();
-                        return;
-                    }
-                    "backspace" => {
-                        self.settings_search_input.backspace(true);
+        if self.settings_search.focused {
+            match self
+                .settings_search
+                .handle_key_down(event, &key_canonical, cx)
+            {
+                TextInputKeyOutcome::Escaped => {
+                    if !self.settings_search.input.is_empty() {
+                        self.settings_search.input.set_text("");
                         self.select_state.dismiss();
                         self.shortcut_edit = ShortcutEditState::Idle;
                         self.reset_settings_scroll();
-                        cx.notify();
-                        return;
+                    } else {
+                        self.settings_search.blur();
                     }
-                    "delete" => {
-                        self.settings_search_input.delete(true);
-                        self.select_state.dismiss();
-                        self.shortcut_edit = ShortcutEditState::Idle;
-                        self.reset_settings_scroll();
-                        cx.notify();
-                        return;
-                    }
-                    _ => {}
+                    cx.notify();
+                    return;
                 }
-            } else if !ctrl && !alt {
-                match key_canonical.as_str() {
-                    "escape" => {
-                        if !self.settings_search_input.is_empty() {
-                            self.settings_search_input.set_text("");
-                            self.select_state.dismiss();
-                            self.shortcut_edit = ShortcutEditState::Idle;
-                            self.reset_settings_scroll();
-                        } else {
-                            self.settings_search_focused = false;
-                            self.settings_search_dragging = false;
-                        }
-                        cx.notify();
-                        return;
-                    }
-                    "left" => {
-                        self.settings_search_input.move_left(shift, false);
-                        cx.notify();
-                        return;
-                    }
-                    "right" => {
-                        self.settings_search_input.move_right(shift, false);
-                        cx.notify();
-                        return;
-                    }
-                    "home" => {
-                        self.settings_search_input.move_home(shift);
-                        cx.notify();
-                        return;
-                    }
-                    "end" => {
-                        self.settings_search_input.move_end(shift);
-                        cx.notify();
-                        return;
-                    }
-                    "backspace" => {
-                        self.settings_search_input.backspace(false);
-                        self.select_state.dismiss();
-                        self.shortcut_edit = ShortcutEditState::Idle;
-                        self.reset_settings_scroll();
-                        cx.notify();
-                        return;
-                    }
-                    "delete" => {
-                        self.settings_search_input.delete(false);
-                        self.select_state.dismiss();
-                        self.shortcut_edit = ShortcutEditState::Idle;
-                        self.reset_settings_scroll();
-                        cx.notify();
-                        return;
-                    }
-                    _ => {
-                        if let Some(ref ch) = ks.key_char
-                            && !ch.chars().any(char::is_control)
-                        {
-                            self.settings_search_input.insert_str(ch);
-                            self.select_state.dismiss();
-                            self.shortcut_edit = ShortcutEditState::Idle;
-                            self.reset_settings_scroll();
-                            cx.notify();
-                            return;
-                        }
-                    }
+                TextInputKeyOutcome::TextChanged => {
+                    self.select_state.dismiss();
+                    self.shortcut_edit = ShortcutEditState::Idle;
+                    self.reset_settings_scroll();
+                    cx.notify();
+                    return;
                 }
+                TextInputKeyOutcome::Handled => {
+                    cx.notify();
+                    return;
+                }
+                TextInputKeyOutcome::Submitted | TextInputKeyOutcome::Ignored => {}
             }
         }
 
-        if self.history_search_focused {
-            self.history_search_caret_active_at = Instant::now();
-            if ctrl && !alt {
-                match key_canonical.as_str() {
-                    "a" => {
-                        self.history_search_input.select_all();
-                        cx.notify();
-                        return;
-                    }
-                    "c" => {
-                        if self.history_search_input.has_selection() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                self.history_search_input.selected_text().to_string(),
-                            ));
-                        }
-                        return;
-                    }
-                    "x" => {
-                        if let Some(cut) = self.history_search_input.cut_selected() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(cut));
-                            self.select_state.dismiss();
-                            self.history_visible_limit = HISTORY_PAGE_INITIAL_LIMIT;
-                            self.reset_history_scroll();
-                            cx.notify();
-                        }
-                        return;
-                    }
-                    "v" => {
-                        if let Some(item) = cx.read_from_clipboard()
-                            && let Some(text) = item.text()
-                        {
-                            self.history_search_input.insert_str(&text);
-                            self.select_state.dismiss();
-                            self.history_visible_limit = HISTORY_PAGE_INITIAL_LIMIT;
-                            self.reset_history_scroll();
-                            cx.notify();
-                        }
-                        return;
-                    }
-                    "left" => {
-                        self.history_search_input.move_left(shift, true);
-                        cx.notify();
-                        return;
-                    }
-                    "right" => {
-                        self.history_search_input.move_right(shift, true);
-                        cx.notify();
-                        return;
-                    }
-                    "backspace" => {
-                        self.history_search_input.backspace(true);
+        if self.history_search.focused {
+            match self
+                .history_search
+                .handle_key_down(event, &key_canonical, cx)
+            {
+                TextInputKeyOutcome::Escaped => {
+                    if !self.history_search.input.is_empty() {
+                        self.history_search.input.set_text("");
                         self.select_state.dismiss();
                         self.history_visible_limit = HISTORY_PAGE_INITIAL_LIMIT;
                         self.reset_history_scroll();
-                        cx.notify();
-                        return;
+                    } else {
+                        self.history_search.blur();
                     }
-                    "delete" => {
-                        self.history_search_input.delete(true);
-                        self.select_state.dismiss();
-                        self.history_visible_limit = HISTORY_PAGE_INITIAL_LIMIT;
-                        self.reset_history_scroll();
-                        cx.notify();
-                        return;
-                    }
-                    _ => {}
+                    cx.notify();
+                    return;
                 }
-            } else if !ctrl && !alt {
-                match key_canonical.as_str() {
-                    "escape" => {
-                        if !self.history_search_input.is_empty() {
-                            self.history_search_input.set_text("");
-                            self.select_state.dismiss();
-                            self.history_visible_limit = HISTORY_PAGE_INITIAL_LIMIT;
-                            self.reset_history_scroll();
-                        } else {
-                            self.history_search_focused = false;
-                            self.history_search_dragging = false;
-                        }
-                        cx.notify();
-                        return;
-                    }
-                    "left" => {
-                        self.history_search_input.move_left(shift, false);
-                        cx.notify();
-                        return;
-                    }
-                    "right" => {
-                        self.history_search_input.move_right(shift, false);
-                        cx.notify();
-                        return;
-                    }
-                    "home" => {
-                        self.history_search_input.move_home(shift);
-                        cx.notify();
-                        return;
-                    }
-                    "end" => {
-                        self.history_search_input.move_end(shift);
-                        cx.notify();
-                        return;
-                    }
-                    "backspace" => {
-                        self.history_search_input.backspace(false);
-                        self.select_state.dismiss();
-                        self.history_visible_limit = HISTORY_PAGE_INITIAL_LIMIT;
-                        self.reset_history_scroll();
-                        cx.notify();
-                        return;
-                    }
-                    "delete" => {
-                        self.history_search_input.delete(false);
-                        self.select_state.dismiss();
-                        self.history_visible_limit = HISTORY_PAGE_INITIAL_LIMIT;
-                        self.reset_history_scroll();
-                        cx.notify();
-                        return;
-                    }
-                    _ => {
-                        if let Some(ref ch) = ks.key_char
-                            && !ch.chars().any(char::is_control)
-                        {
-                            self.history_search_input.insert_str(ch);
-                            self.select_state.dismiss();
-                            self.history_visible_limit = HISTORY_PAGE_INITIAL_LIMIT;
-                            self.reset_history_scroll();
-                            cx.notify();
-                            return;
-                        }
-                    }
+                TextInputKeyOutcome::TextChanged => {
+                    self.select_state.dismiss();
+                    self.history_visible_limit = HISTORY_PAGE_INITIAL_LIMIT;
+                    self.reset_history_scroll();
+                    cx.notify();
+                    return;
                 }
+                TextInputKeyOutcome::Handled => {
+                    cx.notify();
+                    return;
+                }
+                TextInputKeyOutcome::Submitted | TextInputKeyOutcome::Ignored => {}
             }
         }
 
@@ -12475,24 +7969,16 @@ impl VetraWindow {
             && let Some(page) = self.state.active_tab().and_then(|t| t.internal_page())
             && matches!(page, InternalPage::Settings | InternalPage::History)
         {
-            self.address_focused = false;
-            self.address_dragging = false;
+            self.address.blur();
             self.select_state.dismiss();
             self.shortcut_edit = ShortcutEditState::Idle;
+            let now = Instant::now();
             if page == InternalPage::Settings {
-                self.history_search_focused = false;
-                self.history_search_dragging = false;
-                self.settings_search_focused = true;
-                self.settings_search_dragging = false;
-                self.settings_search_caret_active_at = Instant::now();
-                self.settings_search_input.select_all();
+                self.history_search.blur();
+                self.settings_search.focus_select_all(now);
             } else {
-                self.settings_search_focused = false;
-                self.settings_search_dragging = false;
-                self.history_search_focused = true;
-                self.history_search_dragging = false;
-                self.history_search_caret_active_at = Instant::now();
-                self.history_search_input.select_all();
+                self.settings_search.blur();
+                self.history_search.focus_select_all(now);
             }
             self.focus_handle.focus(window, cx);
             cx.notify();
@@ -12632,22 +8118,12 @@ impl VetraWindow {
             return;
         }
 
-        if self.address_dragging && self.address_focused {
-            let idx = self.address_index_for_x(f32::from(event.position.x));
-            self.address_input.set_cursor(idx, true);
-            self.address_caret_active_at = Instant::now();
-            cx.notify();
-        }
-        if self.settings_search_dragging && self.settings_search_focused {
-            let idx = self.settings_search_index_for_x(f32::from(event.position.x));
-            self.settings_search_input.set_cursor(idx, true);
-            self.settings_search_caret_active_at = Instant::now();
-            cx.notify();
-        }
-        if self.history_search_dragging && self.history_search_focused {
-            let idx = self.history_search_index_for_x(f32::from(event.position.x));
-            self.history_search_input.set_cursor(idx, true);
-            self.history_search_caret_active_at = Instant::now();
+        let drag_x = f32::from(event.position.x);
+        let drag_now = Instant::now();
+        if self.address.handle_drag_move(drag_x, drag_now)
+            || self.settings_search.handle_drag_move(drag_x, drag_now)
+            || self.history_search.handle_drag_move(drag_x, drag_now)
+        {
             cx.notify();
         }
 
@@ -14217,19 +9693,19 @@ impl VetraWindow {
                     bar_items.push(wrap_item(slot.into_any_element(), false));
                 }
                 ToolbarItem::AddressBar => {
-                    let focused = !customizing && self.address_focused;
-                    let caret_active_at = self.address_caret_active_at;
-                    let text_value = self.address_input.text().to_string();
+                    let focused = !customizing && self.address.focused;
+                    let caret_active_at = self.address.caret_active_at;
+                    let text_value = self.address.input.text().to_string();
                     let is_placeholder = !focused && text_value.is_empty();
                     let display_text: SharedString = if is_placeholder {
                         SharedString::from(strings.address_placeholder)
                     } else {
                         SharedString::from(text_value)
                     };
-                    let sel_range = self.address_input.selected_range();
-                    let cursor_idx = self.address_input.cursor();
-                    let address_line = self.address_line.clone();
-                    let address_origin_x = self.address_text_origin_x.clone();
+                    let sel_range = self.address.input.selected_range();
+                    let cursor_idx = self.address.input.cursor();
+                    let address_line = self.address.shaped_line.clone();
+                    let address_origin_x = self.address.text_origin_x.clone();
                     let bounds_probe = make_bounds_probe(key, visual_dx, None);
                     let drag_start =
                         cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
@@ -14359,30 +9835,16 @@ impl VetraWindow {
                                 this.shortcut_edit = ShortcutEditState::Idle;
                             }
                             this.select_state.dismiss();
-                            this.settings_search_focused = false;
-                            this.settings_search_dragging = false;
-                            this.history_search_focused = false;
-                            this.history_search_dragging = false;
+                            this.settings_search.blur();
+                            this.history_search.blur();
                             this.focus_handle.focus(window, cx);
                             let _ = this.engine.focus_host();
-                            this.address_caret_active_at = Instant::now();
-                            if !this.address_focused {
-                                this.address_focused = true;
-                                this.address_dragging = false;
-                                this.address_input.select_all();
-                            } else {
-                                let idx = this.address_index_for_x(f32::from(event.position.x));
-                                if event.click_count >= 3 {
-                                    this.address_input.select_all();
-                                    this.address_dragging = false;
-                                } else if event.click_count == 2 {
-                                    this.address_input.select_word_at(idx);
-                                    this.address_dragging = false;
-                                } else {
-                                    this.address_input.set_cursor(idx, event.modifiers.shift);
-                                    this.address_dragging = true;
-                                }
-                            }
+                            this.address.handle_mouse_down(
+                                f32::from(event.position.x),
+                                event.click_count,
+                                event.modifiers.shift,
+                                Instant::now(),
+                            );
                             cx.notify();
                         });
 
@@ -15000,19 +10462,16 @@ impl VetraWindow {
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     let mut changed = false;
-                    if this.address_focused {
-                        this.address_focused = false;
-                        this.address_dragging = false;
+                    if this.address.focused {
+                        this.address.blur();
                         changed = true;
                     }
-                    if this.settings_search_focused {
-                        this.settings_search_focused = false;
-                        this.settings_search_dragging = false;
+                    if this.settings_search.focused {
+                        this.settings_search.blur();
                         changed = true;
                     }
-                    if this.history_search_focused {
-                        this.history_search_focused = false;
-                        this.history_search_dragging = false;
+                    if this.history_search.focused {
+                        this.history_search.blur();
                         changed = true;
                     }
                     if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. }) {
@@ -15036,7 +10495,7 @@ impl VetraWindow {
                 InternalPage::History => {
                     let now_ms = current_unix_ms();
                     let offset_min = local_utc_offset_minutes_for_unix_ms(now_ms);
-                    let search_query = self.history_search_input.text().to_string();
+                    let search_query = self.history_search.input.text().to_string();
                     let (total_entries_count, raw_groups) = self
                         .shared_history
                         .lock()
@@ -15121,52 +10580,36 @@ impl VetraWindow {
                         remaining_hidden_count,
                         groups: group_views,
                         search_query,
-                        search_focused: self.history_search_focused,
-                        search_cursor: self.history_search_input.cursor(),
-                        search_selection: self.history_search_input.selected_range(),
-                        search_caret_active_at: self.history_search_caret_active_at,
-                        search_text_line: self.history_search_line.clone(),
-                        search_text_origin_x: self.history_search_text_origin_x.clone(),
+                        search_focused: self.history_search.focused,
+                        search_cursor: self.history_search.input.cursor(),
+                        search_selection: self.history_search.input.selected_range(),
+                        search_caret_active_at: self.history_search.caret_active_at,
+                        search_text_line: self.history_search.shaped_line.clone(),
+                        search_text_origin_x: self.history_search.text_origin_x.clone(),
                     };
 
                     let page_actions = HistoryPageActions {
                         on_search_mouse_down: Box::new(cx.listener(
                             |this, event: &gpui::MouseDownEvent, window, cx| {
-                                this.address_focused = false;
-                                this.address_dragging = false;
-                                this.settings_search_focused = false;
-                                this.settings_search_dragging = false;
+                                this.address.blur();
+                                this.settings_search.blur();
                                 this.select_state.dismiss();
                                 this.focus_handle.focus(window, cx);
-                                this.history_search_caret_active_at = Instant::now();
-                                if !this.history_search_focused {
-                                    this.history_search_focused = true;
-                                    this.history_search_dragging = false;
-                                    this.history_search_input.select_all();
-                                } else {
-                                    let idx = this
-                                        .history_search_index_for_x(f32::from(event.position.x));
-                                    if event.click_count >= 3 {
-                                        this.history_search_input.select_all();
-                                        this.history_search_dragging = false;
-                                    } else if event.click_count == 2 {
-                                        this.history_search_input.select_word_at(idx);
-                                        this.history_search_dragging = false;
-                                    } else {
-                                        this.history_search_input
-                                            .set_cursor(idx, event.modifiers.shift);
-                                        this.history_search_dragging = true;
-                                    }
-                                }
+                                this.history_search.handle_mouse_down(
+                                    f32::from(event.position.x),
+                                    event.click_count,
+                                    event.modifiers.shift,
+                                    Instant::now(),
+                                );
                                 cx.stop_propagation();
                                 cx.notify();
                             },
                         )),
                         on_clear_search: Box::new(cx.listener(|this, _, window, cx| {
-                            this.history_search_input.set_text("");
-                            this.history_search_focused = true;
-                            this.history_search_dragging = false;
-                            this.history_search_caret_active_at = Instant::now();
+                            this.history_search.input.set_text("");
+                            this.history_search.focused = true;
+                            this.history_search.dragging = false;
+                            this.history_search.caret_active_at = Instant::now();
                             this.history_visible_limit = HISTORY_PAGE_INITIAL_LIMIT;
                             this.select_state.dismiss();
                             this.reset_history_scroll();
@@ -15175,10 +10618,8 @@ impl VetraWindow {
                         })),
                         on_toggle_clear_range_select: Box::new(cx.listener(
                             |this, _, window, cx| {
-                                this.address_focused = false;
-                                this.address_dragging = false;
-                                this.history_search_focused = false;
-                                this.history_search_dragging = false;
+                                this.address.blur();
+                                this.history_search.blur();
                                 this.focus_handle.focus(window, cx);
                                 this.select_state.toggle("history-clear-range-select");
                                 cx.notify();
@@ -15207,9 +10648,8 @@ impl VetraWindow {
                                 if *in_new_tab {
                                     this.open_new_tab_after(this.state.active_tab, url.clone(), cx);
                                 } else if let Some(active_id) = this.state.active_tab {
-                                    this.address_input.set_text(url.clone());
-                                    this.address_focused = false;
-                                    this.address_dragging = false;
+                                    this.address.input.set_text(url.clone());
+                                    this.address.blur();
                                     this.navigate_tab_normalized(active_id, url.clone(), Some(cx));
                                     this.sync_session_persistence(Instant::now(), false);
                                     cx.notify();
@@ -15242,7 +10682,7 @@ impl VetraWindow {
                             this.request_delete_selected_history_entries(window, cx);
                         })),
                         on_clear_selection: Box::new(cx.listener(|this, _, _, cx| {
-                            if this.history_search_input.text().trim().is_empty() {
+                            if this.history_search.input.text().trim().is_empty() {
                                 this.history_selected_ids.clear();
                             } else {
                                 let matching = this.matching_selected_history_ids();
@@ -15293,23 +10733,21 @@ impl VetraWindow {
                         numbered_shortcuts_expanded: self.numbered_shortcuts_expanded,
                         restart_required: self.settings_require_restart(),
                         settings_path,
-                        search_query: self.settings_search_input.text().to_string(),
-                        search_focused: self.settings_search_focused,
-                        search_cursor: self.settings_search_input.cursor(),
-                        search_selection: self.settings_search_input.selected_range(),
-                        search_caret_active_at: self.settings_search_caret_active_at,
-                        search_text_line: self.settings_search_line.clone(),
-                        search_text_origin_x: self.settings_search_text_origin_x.clone(),
+                        search_query: self.settings_search.input.text().to_string(),
+                        search_focused: self.settings_search.focused,
+                        search_cursor: self.settings_search.input.cursor(),
+                        search_selection: self.settings_search.input.selected_range(),
+                        search_caret_active_at: self.settings_search.caret_active_at,
+                        search_text_line: self.settings_search.shaped_line.clone(),
+                        search_text_origin_x: self.settings_search.text_origin_x.clone(),
                     };
                     let page_actions = SettingsPageActions {
                         on_select_section: Rc::new(cx.listener(|this, &section, window, cx| {
-                            this.address_focused = false;
-                            this.address_dragging = false;
-                            this.settings_search_focused = false;
-                            this.settings_search_dragging = false;
-                            let had_search = !this.settings_search_input.is_empty();
+                            this.address.blur();
+                            this.settings_search.blur();
+                            let had_search = !this.settings_search.input.is_empty();
                             if had_search {
-                                this.settings_search_input.set_text("");
+                                this.settings_search.input.set_text("");
                             }
                             this.focus_handle.focus(window, cx);
                             let switched = apply_settings_section_switch(
@@ -15327,43 +10765,28 @@ impl VetraWindow {
                         })),
                         on_search_mouse_down: Box::new(cx.listener(
                             |this, event: &gpui::MouseDownEvent, window, cx| {
-                                this.address_focused = false;
-                                this.address_dragging = false;
+                                this.address.blur();
                                 this.select_state.dismiss();
                                 if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. })
                                 {
                                     this.shortcut_edit = ShortcutEditState::Idle;
                                 }
                                 this.focus_handle.focus(window, cx);
-                                this.settings_search_caret_active_at = Instant::now();
-                                if !this.settings_search_focused {
-                                    this.settings_search_focused = true;
-                                    this.settings_search_dragging = false;
-                                    this.settings_search_input.select_all();
-                                } else {
-                                    let idx = this
-                                        .settings_search_index_for_x(f32::from(event.position.x));
-                                    if event.click_count >= 3 {
-                                        this.settings_search_input.select_all();
-                                        this.settings_search_dragging = false;
-                                    } else if event.click_count == 2 {
-                                        this.settings_search_input.select_word_at(idx);
-                                        this.settings_search_dragging = false;
-                                    } else {
-                                        this.settings_search_input
-                                            .set_cursor(idx, event.modifiers.shift);
-                                        this.settings_search_dragging = true;
-                                    }
-                                }
+                                this.settings_search.handle_mouse_down(
+                                    f32::from(event.position.x),
+                                    event.click_count,
+                                    event.modifiers.shift,
+                                    Instant::now(),
+                                );
                                 cx.stop_propagation();
                                 cx.notify();
                             },
                         )),
                         on_clear_search: Box::new(cx.listener(|this, _, window, cx| {
-                            this.settings_search_input.set_text("");
-                            this.settings_search_focused = true;
-                            this.settings_search_dragging = false;
-                            this.settings_search_caret_active_at = Instant::now();
+                            this.settings_search.input.set_text("");
+                            this.settings_search.focused = true;
+                            this.settings_search.dragging = false;
+                            this.settings_search.caret_active_at = Instant::now();
                             this.select_state.dismiss();
                             this.shortcut_edit = ShortcutEditState::Idle;
                             this.reset_settings_scroll();
@@ -15371,10 +10794,8 @@ impl VetraWindow {
                             cx.notify();
                         })),
                         on_toggle_language_select: Box::new(cx.listener(|this, _, window, cx| {
-                            this.address_focused = false;
-                            this.address_dragging = false;
-                            this.settings_search_focused = false;
-                            this.settings_search_dragging = false;
+                            this.address.blur();
+                            this.settings_search.blur();
                             this.shortcut_edit = ShortcutEditState::Idle;
                             this.focus_handle.focus(window, cx);
                             this.select_state.toggle("setting-language-select");
@@ -15404,10 +10825,8 @@ impl VetraWindow {
                         })),
                         on_toggle_history_retention_select: Box::new(cx.listener(
                             |this, _, window, cx| {
-                                this.address_focused = false;
-                                this.address_dragging = false;
-                                this.settings_search_focused = false;
-                                this.settings_search_dragging = false;
+                                this.address.blur();
+                                this.settings_search.blur();
                                 this.shortcut_edit = ShortcutEditState::Idle;
                                 this.focus_handle.focus(window, cx);
                                 this.select_state.toggle("setting-history-retention-select");
@@ -15449,10 +10868,8 @@ impl VetraWindow {
                         )),
                         on_start_record_shortcut: Rc::new(cx.listener(
                             |this, &(action, replace_index), window, cx| {
-                                this.address_focused = false;
-                                this.address_dragging = false;
-                                this.settings_search_focused = false;
-                                this.settings_search_dragging = false;
+                                this.address.blur();
+                                this.settings_search.blur();
                                 this.select_state.dismiss();
                                 this.shortcut_edit = ShortcutEditState::Recording {
                                     action,
@@ -15598,9 +11015,8 @@ impl VetraWindow {
             let page_overlay = div().absolute().inset_0().on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.address_focused {
-                        this.address_focused = false;
-                        this.address_dragging = false;
+                    if this.address.focused {
+                        this.address.blur();
                         cx.notify();
                     }
                 }),
@@ -15674,9 +11090,9 @@ impl Render for VetraWindow {
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.address_dragging = false;
-                    this.settings_search_dragging = false;
-                    this.history_search_dragging = false;
+                    this.address.dragging = false;
+                    this.settings_search.dragging = false;
+                    this.history_search.dragging = false;
                     this.nav_press_state = None;
                     *this.nav_hold_task.borrow_mut() = None;
                     *this.tab_scroll_hold_task.borrow_mut() = None;
@@ -16220,635 +11636,6 @@ fn style_horizontal_margin(decl: &vetra_core::style::StyleDeclaration) -> f32 {
 
 fn style_horizontal_outer_insets(decl: &vetra_core::style::StyleDeclaration) -> f32 {
     style_horizontal_pad_and_border(decl) + style_horizontal_margin(decl)
-}
-
-fn gpui_round_half_toward_zero(value: f32) -> f32 {
-    (value.abs() - 0.5).ceil().copysign(value)
-}
-
-fn sanitize_scale_factor(scale_factor: f32) -> f32 {
-    if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor
-    } else {
-        1.0
-    }
-}
-
-fn gpui_round_to_device_px(logical: f32, scale_factor: f32) -> f32 {
-    gpui_round_half_toward_zero(logical * sanitize_scale_factor(scale_factor))
-}
-
-fn snap_to_device_px(logical: f32, scale_factor: f32) -> f32 {
-    let sf = sanitize_scale_factor(scale_factor);
-    gpui_round_half_toward_zero(logical * sf) / sf
-}
-
-fn snap_stroke_to_device_px(logical: f32, scale_factor: f32) -> f32 {
-    if logical <= 0.0 {
-        0.0
-    } else {
-        let sf = sanitize_scale_factor(scale_factor);
-        gpui_round_half_toward_zero(logical * sf).max(1.0) / sf
-    }
-}
-
-fn estimate_snapped_control_outer_width(
-    decl: &vetra_core::style::StyleDeclaration,
-    inner_width_px: f32,
-    scale_factor: f32,
-) -> f32 {
-    let box_w = match decl.width {
-        Some(vetra_core::style::Length::Px(w)) if w > 0.0 => snap_to_device_px(w, scale_factor),
-        _ => {
-            let pad_x = decl
-                .padding
-                .map(|p| {
-                    snap_to_device_px(p.left.max(0.0), scale_factor)
-                        + snap_to_device_px(p.right.max(0.0), scale_factor)
-                })
-                .unwrap_or(0.0);
-            let border_l = decl
-                .border_left
-                .or(decl.border)
-                .map(|b| snap_stroke_to_device_px(b.width.max(0.0), scale_factor))
-                .unwrap_or(0.0);
-            let border_r = decl
-                .border_right
-                .or(decl.border)
-                .map(|b| snap_stroke_to_device_px(b.width.max(0.0), scale_factor))
-                .unwrap_or(0.0);
-            snap_to_device_px(inner_width_px, scale_factor) + pad_x + border_l + border_r
-        }
-    };
-    let margin_x = decl
-        .margin
-        .map(|m| snap_to_device_px(m.left, scale_factor) + snap_to_device_px(m.right, scale_factor))
-        .unwrap_or(0.0);
-    box_w + margin_x
-}
-
-fn resolve_tab_bar_fade_color(
-    bar_style: &vetra_core::style::StyleDeclaration,
-    chrome_style: &vetra_core::style::StyleDeclaration,
-    stylesheet: &StyleSheet,
-) -> Hsla {
-    let pick_bg = |bg: &vetra_core::style::Background| -> Option<Hsla> {
-        match bg {
-            vetra_core::style::Background::Solid(c) => Some(crate::style_bridge::to_hsla(*c)),
-            vetra_core::style::Background::LinearGradient(g) => {
-                let first = g
-                    .stops
-                    .first()
-                    .map(|s| crate::style_bridge::to_hsla(s.color))?;
-                let last = g
-                    .stops
-                    .last()
-                    .map(|s| crate::style_bridge::to_hsla(s.color))
-                    .unwrap_or(first);
-                Some(lerp_hsla(first, last, 0.3))
-            }
-        }
-    };
-    bar_style
-        .background
-        .as_ref()
-        .and_then(pick_bg)
-        .or_else(|| chrome_style.background.as_ref().and_then(pick_bg))
-        .unwrap_or_else(|| UiPalette::from_stylesheet(stylesheet).window_bg)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct TabBarLayout {
-    base_tab_width_px: f32,
-    extra_device_px_tabs: usize,
-    scale_factor: f32,
-    snapped_gap_px: f32,
-    is_overflowing: bool,
-    is_scrollable: bool,
-    wants_scroll_buttons: bool,
-    show_scroll_buttons: bool,
-    arrow_button_clip_width_px: f32,
-    arrow_button_neg_margin_px: f32,
-    arrow_slot_width_px: f32,
-    strip_viewport_width_px: f32,
-    settled_strip_viewport_width_px: f32,
-    strip_content_width_px: f32,
-    max_scroll_px: f32,
-    settled_max_scroll_px: f32,
-}
-
-impl TabBarLayout {
-    fn tab_width_plus_one_dp(&self) -> f32 {
-        let sf = sanitize_scale_factor(self.scale_factor);
-        (gpui_round_to_device_px(self.base_tab_width_px, sf) + 1.0) / sf
-    }
-
-    #[cfg(test)]
-    fn tab_width_for_index(&self, idx: usize) -> f32 {
-        if idx < self.extra_device_px_tabs {
-            self.tab_width_plus_one_dp()
-        } else {
-            self.base_tab_width_px
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct TabBarLayoutInput<'a> {
-    bar_inner_width_px: f32,
-    scale_factor: f32,
-    live_tab_factors: &'a [f32],
-    closing_ghosts_width_px: f32,
-    min_tab_width_px: f32,
-    max_tab_width_px: f32,
-    gap_px: f32,
-    new_tab_btn_width_px: f32,
-    scroll_btn_width_px: f32,
-    arrows_phase: Option<f32>,
-}
-
-fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayout {
-    let sf = sanitize_scale_factor(input.scale_factor);
-    let gap_dp = gpui_round_to_device_px(input.gap_px.max(0.0), sf).max(0.0);
-    let snapped_gap_px = gap_dp / sf;
-    let min_w_dp = (input.min_tab_width_px.max(24.0) * sf - 1e-4)
-        .ceil()
-        .max(1.0);
-    let min_w = min_w_dp / sf;
-    let max_w_dp = gpui_round_to_device_px(input.max_tab_width_px, sf).max(min_w_dp);
-    let max_w = max_w_dp / sf;
-
-    let bar_dp = (input.bar_inner_width_px.max(0.0) * sf + 1e-4)
-        .floor()
-        .max(0.0);
-    let new_tab_dp = gpui_round_to_device_px(input.new_tab_btn_width_px.max(0.0), sf).max(0.0);
-    let scroll_btn_dp = gpui_round_to_device_px(input.scroll_btn_width_px.max(0.0), sf).max(0.0);
-    let avail_without_arrows_dp = (bar_dp - new_tab_dp - gap_dp).max(0.0);
-    let n = input.live_tab_factors.len();
-
-    if n == 0 {
-        return TabBarLayout {
-            base_tab_width_px: max_w,
-            extra_device_px_tabs: 0,
-            scale_factor: sf,
-            snapped_gap_px,
-            is_overflowing: false,
-            is_scrollable: false,
-            wants_scroll_buttons: false,
-            show_scroll_buttons: false,
-            arrow_button_clip_width_px: 0.0,
-            arrow_button_neg_margin_px: 0.0,
-            arrow_slot_width_px: 0.0,
-            strip_viewport_width_px: 0.0,
-            settled_strip_viewport_width_px: 0.0,
-            strip_content_width_px: 0.0,
-            max_scroll_px: 0.0,
-            settled_max_scroll_px: 0.0,
-        };
-    }
-
-    let n_eff: f32 = input
-        .live_tab_factors
-        .iter()
-        .map(|f| f.clamp(0.0, 1.0))
-        .sum();
-    let opening_gap_discount_dp: f32 = if n > 1 {
-        input
-            .live_tab_factors
-            .iter()
-            .map(|f| (1.0 - f.clamp(0.0, 1.0)) * gap_dp)
-            .sum()
-    } else {
-        0.0
-    };
-    let settled_live_gaps_dp = (n.saturating_sub(1) as f32) * gap_dp;
-    let live_gaps_dp = (settled_live_gaps_dp - opening_gap_discount_dp).max(0.0);
-    let closing_dp = gpui_round_to_device_px(input.closing_ghosts_width_px.max(0.0), sf).max(0.0);
-    let all_tabs_settled = closing_dp <= 0.5 && input.live_tab_factors.iter().all(|&f| f >= 0.999);
-
-    let min_live_content_dp = n_eff * min_w_dp + live_gaps_dp + closing_dp;
-    let min_settled_content_dp = (n as f32) * min_w_dp + settled_live_gaps_dp;
-    let is_overflowing = min_live_content_dp > avail_without_arrows_dp + 0.5
-        || min_settled_content_dp > avail_without_arrows_dp + 0.5;
-
-    let full_arrow_slot_dp = scroll_btn_dp + gap_dp;
-    let wants_scroll_buttons =
-        is_overflowing && avail_without_arrows_dp >= 2.0 * full_arrow_slot_dp + min_w_dp;
-    let phase = input
-        .arrows_phase
-        .unwrap_or(if wants_scroll_buttons { 1.0 } else { 0.0 })
-        .clamp(0.0, 1.0);
-    let show_scroll_buttons = wants_scroll_buttons || phase > crate::motion::SPRING_SETTLE_EPSILON;
-
-    let (arrow_slot_dp, arrow_clip_dp, arrow_neg_margin_dp) = if show_scroll_buttons {
-        let slot_dp =
-            gpui_round_half_toward_zero(full_arrow_slot_dp * phase).clamp(0.0, full_arrow_slot_dp);
-        let clip_dp = slot_dp.min(scroll_btn_dp);
-        let neg_margin_dp = slot_dp - gap_dp - clip_dp;
-        (slot_dp, clip_dp, neg_margin_dp)
-    } else {
-        (0.0, 0.0, 0.0)
-    };
-    let avail_for_strip_dp = (avail_without_arrows_dp - 2.0 * arrow_slot_dp).max(0.0);
-    let settled_arrow_slot_dp = if wants_scroll_buttons {
-        full_arrow_slot_dp
-    } else {
-        0.0
-    };
-    let settled_avail_for_strip_dp =
-        (avail_without_arrows_dp - 2.0 * settled_arrow_slot_dp).max(0.0);
-
-    if !is_overflowing && min_live_content_dp <= avail_for_strip_dp + 0.5 {
-        if all_tabs_settled || input.live_tab_factors.iter().all(|&f| f >= 0.999) {
-            let avail_tabs_i32 =
-                (avail_for_strip_dp - settled_live_gaps_dp - closing_dp).max(0.0) as i32;
-            let n_i32 = n as i32;
-            let min_i32 = min_w_dp as i32;
-            let max_i32 = max_w_dp as i32;
-            let (base_i32, extra_device_px_tabs) = if n_i32 * max_i32 <= avail_tabs_i32 {
-                (max_i32, 0)
-            } else {
-                let base = (avail_tabs_i32 / n_i32).clamp(min_i32, max_i32);
-                let rem = (avail_tabs_i32 - n_i32 * base).clamp(0, n_i32 - 1) as usize;
-                (base, if base < max_i32 { rem } else { 0 })
-            };
-            let content_dp = (n * (base_i32 as usize) + extra_device_px_tabs) as f32
-                + settled_live_gaps_dp
-                + closing_dp;
-            let viewport_dp = content_dp.min(avail_for_strip_dp);
-            TabBarLayout {
-                base_tab_width_px: (base_i32 as f32) / sf,
-                extra_device_px_tabs,
-                scale_factor: sf,
-                snapped_gap_px,
-                is_overflowing: false,
-                is_scrollable: false,
-                wants_scroll_buttons,
-                show_scroll_buttons,
-                arrow_button_clip_width_px: arrow_clip_dp / sf,
-                arrow_button_neg_margin_px: arrow_neg_margin_dp / sf,
-                arrow_slot_width_px: arrow_slot_dp / sf,
-                strip_viewport_width_px: viewport_dp / sf,
-                settled_strip_viewport_width_px: settled_avail_for_strip_dp / sf,
-                strip_content_width_px: content_dp / sf,
-                max_scroll_px: 0.0,
-                settled_max_scroll_px: 0.0,
-            }
-        } else {
-            let avail_tabs_dp = (avail_for_strip_dp - live_gaps_dp - closing_dp).max(0.0);
-            let mut base_dp = if n_eff > 1e-3 {
-                (avail_tabs_dp / n_eff).floor().clamp(min_w_dp, max_w_dp)
-            } else {
-                max_w_dp
-            };
-            let eval_animated_tabs_dp = |candidate_base_dp: f32| -> f32 {
-                let mut total = 0.0_f32;
-                for &raw_f in input.live_tab_factors {
-                    let f = raw_f.clamp(0.0, 1.0);
-                    if f >= 0.999 {
-                        total += candidate_base_dp;
-                    } else {
-                        let w_dp = gpui_round_half_toward_zero(candidate_base_dp * f);
-                        let mr_dp = if n > 1 {
-                            gpui_round_half_toward_zero(-gap_dp * (1.0 - f))
-                        } else {
-                            0.0
-                        };
-                        total += w_dp + mr_dp;
-                    }
-                }
-                total
-            };
-            let mut animated_tabs_dp = eval_animated_tabs_dp(base_dp);
-            let mut raw_content_dp = animated_tabs_dp + settled_live_gaps_dp + closing_dp;
-            while base_dp + 1.0 <= max_w_dp {
-                let next_tabs_dp = eval_animated_tabs_dp(base_dp + 1.0);
-                let next_content_dp = next_tabs_dp + settled_live_gaps_dp + closing_dp;
-                if next_content_dp <= avail_for_strip_dp + 1e-3 {
-                    base_dp += 1.0;
-                    animated_tabs_dp = next_tabs_dp;
-                    raw_content_dp = next_content_dp;
-                } else {
-                    break;
-                }
-            }
-            let settled_count = input
-                .live_tab_factors
-                .iter()
-                .filter(|&&f| f >= 0.999)
-                .count();
-            let extra_device_px_tabs = if base_dp < max_w_dp && settled_count > 0 {
-                let rem_dp = (avail_for_strip_dp - raw_content_dp).floor().max(0.0) as usize;
-                rem_dp.min(settled_count)
-            } else {
-                0
-            };
-            let content_dp = (animated_tabs_dp
-                + extra_device_px_tabs as f32
-                + settled_live_gaps_dp
-                + closing_dp)
-                .clamp(0.0, avail_for_strip_dp);
-            TabBarLayout {
-                base_tab_width_px: base_dp / sf,
-                extra_device_px_tabs,
-                scale_factor: sf,
-                snapped_gap_px,
-                is_overflowing: false,
-                is_scrollable: false,
-                wants_scroll_buttons,
-                show_scroll_buttons,
-                arrow_button_clip_width_px: arrow_clip_dp / sf,
-                arrow_button_neg_margin_px: arrow_neg_margin_dp / sf,
-                arrow_slot_width_px: arrow_slot_dp / sf,
-                strip_viewport_width_px: content_dp / sf,
-                settled_strip_viewport_width_px: settled_avail_for_strip_dp / sf,
-                strip_content_width_px: content_dp / sf,
-                max_scroll_px: 0.0,
-                settled_max_scroll_px: 0.0,
-            }
-        }
-    } else {
-        let strip_content_dp = min_live_content_dp;
-        let max_scroll_dp = (strip_content_dp - avail_for_strip_dp).max(0.0);
-        let settled_max_scroll_dp = if is_overflowing {
-            (min_settled_content_dp - settled_avail_for_strip_dp).max(0.0)
-        } else {
-            0.0
-        };
-        TabBarLayout {
-            base_tab_width_px: min_w,
-            extra_device_px_tabs: 0,
-            scale_factor: sf,
-            snapped_gap_px,
-            is_overflowing,
-            is_scrollable: true,
-            wants_scroll_buttons,
-            show_scroll_buttons,
-            arrow_button_clip_width_px: arrow_clip_dp / sf,
-            arrow_button_neg_margin_px: arrow_neg_margin_dp / sf,
-            arrow_slot_width_px: arrow_slot_dp / sf,
-            strip_viewport_width_px: avail_for_strip_dp / sf,
-            settled_strip_viewport_width_px: settled_avail_for_strip_dp / sf,
-            strip_content_width_px: strip_content_dp / sf,
-            max_scroll_px: max_scroll_dp / sf,
-            settled_max_scroll_px: settled_max_scroll_dp / sf,
-        }
-    }
-}
-
-fn compute_reveal_tab_scroll_target(
-    tab_index: usize,
-    tab_count: usize,
-    base_tab_width_px: f32,
-    gap_px: f32,
-    strip_viewport_width_px: f32,
-    current_scroll_px: f32,
-) -> f32 {
-    if tab_count == 0 || strip_viewport_width_px <= 0.5 {
-        return 0.0;
-    }
-    let idx = tab_index.min(tab_count - 1);
-    let step = base_tab_width_px + gap_px.max(0.0);
-    let content_w = (tab_count as f32) * base_tab_width_px
-        + (tab_count.saturating_sub(1) as f32) * gap_px.max(0.0);
-    let max_scroll = (content_w - strip_viewport_width_px).max(0.0);
-    if max_scroll <= 0.5 {
-        return 0.0;
-    }
-    let cur = current_scroll_px.clamp(0.0, max_scroll);
-    let tab_left = (idx as f32) * step;
-    let tab_right = tab_left + base_tab_width_px;
-    if tab_left < cur {
-        tab_left.clamp(0.0, max_scroll)
-    } else if tab_right > cur + strip_viewport_width_px {
-        (tab_right - strip_viewport_width_px).clamp(0.0, max_scroll)
-    } else {
-        cur
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TabCompactChrome {
-    show_title: bool,
-}
-
-fn resolve_tab_compact_chrome(
-    tab_width_px: f32,
-    pad_border_x: f32,
-    tab_gap_px: f32,
-    font_size_px: f32,
-) -> TabCompactChrome {
-    let gap = tab_gap_px.max(0.0);
-    let fs = font_size_px.max(10.0);
-    let mandatory_px =
-        pad_border_x.max(0.0) + TAB_FAVICON_SIZE_PX + gap + TAB_CONTROL_INNER_HEIGHT_PX;
-    let extra_inner_px = tab_width_px - mandatory_px;
-    let min_title_px = (fs * 0.85).max(10.0);
-    let show_title = extra_inner_px >= gap + min_title_px;
-    TabCompactChrome { show_title }
-}
-
-fn render_static_tab_leading_visual(
-    tab_id: TabId,
-    leading: TabLeadingVisual,
-    favicon: Option<Arc<RenderImage>>,
-    favicon_opacity: f32,
-    animate_spinner: bool,
-) -> gpui::Div {
-    let slot = div()
-        .w(px(TAB_FAVICON_SIZE_PX))
-        .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center();
-
-    match leading {
-        TabLeadingVisual::Internal(glyph) => slot.child(VectorIcon::new(glyph).size(14.0)),
-        TabLeadingVisual::LoadingSpinner => {
-            if animate_spinner {
-                slot.child(
-                    VectorIcon::new(IconGlyph::LoaderCircle)
-                        .size(14.0)
-                        .with_animation(
-                            ("tab-loading-spinner", tab_id.0),
-                            Animation::new(Duration::from_millis(TAB_SPINNER_PERIOD_MS))
-                                .repeat_synced(),
-                            |icon, delta| icon.rotate(delta * std::f32::consts::TAU),
-                        ),
-                )
-            } else {
-                slot.child(VectorIcon::new(IconGlyph::LoaderCircle).size(14.0))
-            }
-        }
-        TabLeadingVisual::SiteFavicon => {
-            if let Some(render_img) = favicon {
-                slot.child(
-                    img(render_img)
-                        .w(px(TAB_FAVICON_SIZE_PX))
-                        .h(px(TAB_FAVICON_SIZE_PX))
-                        .flex_shrink_0()
-                        .opacity(favicon_opacity.clamp(0.0, 1.0)),
-                )
-            } else {
-                slot.child(VectorIcon::new(IconGlyph::Globe).size(14.0))
-            }
-        }
-        TabLeadingVisual::FallbackGlobe => slot.child(VectorIcon::new(IconGlyph::Globe).size(14.0)),
-    }
-}
-
-fn is_tab_already_active(state: &BrowserState, id: TabId) -> bool {
-    state.active_tab == Some(id) && state.tabs.iter().any(|t| t.id == id)
-}
-
-fn sync_active_tab_to_engine(state: &BrowserState, engine: &dyn WebEngine, host_attached: bool) {
-    if !host_attached {
-        return;
-    }
-    if let Some(tab) = state.active_tab() {
-        if tab.is_internal() || tab.lifecycle == TabLifecycle::Unloaded {
-            let _ = engine.set_active_tab(None);
-            let _ = engine.focus_host();
-        } else {
-            let _ = engine.ensure_tab_loaded(tab.id, &tab.url);
-            let _ = engine.set_active_tab(Some(tab.id));
-        }
-    } else {
-        let _ = engine.set_active_tab(None);
-    }
-}
-
-struct TabActivationOutcome {
-    switched: bool,
-    needs_notify: bool,
-    script_commands: Vec<BrowserCommand>,
-}
-
-struct TabSwitchCtx<'a> {
-    state: &'a mut BrowserState,
-    select_state: &'a mut SelectState,
-    address_input: &'a mut TextInputState,
-    address_focused: &'a mut bool,
-    address_dragging: &'a mut bool,
-    pending_reveal_tab: &'a Cell<Option<TabId>>,
-    engine: &'a dyn WebEngine,
-    host_attached: bool,
-    script_engine: &'a mut Option<ScriptEngine>,
-}
-
-impl TabSwitchCtx<'_> {
-    #[cfg(test)]
-    fn activate(&mut self, id: TabId) -> TabActivationOutcome {
-        self.activate_with_policy(id, true)
-    }
-
-    fn activate_with_policy(
-        &mut self,
-        id: TabId,
-        auto_load_unloaded: bool,
-    ) -> TabActivationOutcome {
-        if is_tab_already_active(self.state, id) {
-            let select_dismissed = self.select_state.dismiss();
-            let focus_cleared = *self.address_focused || *self.address_dragging;
-            *self.address_focused = false;
-            *self.address_dragging = false;
-            return TabActivationOutcome {
-                switched: false,
-                needs_notify: select_dismissed || focus_cleared,
-                script_commands: Vec::new(),
-            };
-        }
-
-        let _ = self.select_state.dismiss();
-        let unloaded = self.state.activate_tab_with_policy(id, auto_load_unloaded);
-        self.finish_activated_tab(id, unloaded)
-    }
-
-    #[cfg(test)]
-    fn close_and_sync(&mut self, id: TabId) -> Option<TabActivationOutcome> {
-        self.close_and_sync_with_policy(id, true)
-    }
-
-    fn close_and_sync_with_policy(
-        &mut self,
-        id: TabId,
-        auto_load_unloaded: bool,
-    ) -> Option<TabActivationOutcome> {
-        let prev_active = self.state.active_tab;
-        let _ = self.engine.unload_tab(id);
-        let next_id = self.state.close_tab_with_policy(id, auto_load_unloaded)?;
-        if prev_active != Some(next_id) {
-            let _ = self.select_state.dismiss();
-            Some(self.finish_activated_tab(next_id, Vec::new()))
-        } else {
-            Some(TabActivationOutcome {
-                switched: false,
-                needs_notify: true,
-                script_commands: Vec::new(),
-            })
-        }
-    }
-
-    fn finish_activated_tab(&mut self, id: TabId, unloaded: Vec<TabId>) -> TabActivationOutcome {
-        debug!(tab_id = ?id, "Activated tab");
-        self.pending_reveal_tab.set(self.state.active_tab);
-        if let Some(tab) = self.state.active_tab() {
-            self.address_input.set_text(address_bar_text_for_tab(tab));
-            *self.address_focused = false;
-            *self.address_dragging = false;
-        }
-        for dead_id in unloaded {
-            let _ = self.engine.unload_tab(dead_id);
-        }
-        sync_active_tab_to_engine(self.state, self.engine, self.host_attached);
-        let script_commands = if let Some(se) = self.script_engine {
-            se.emit_event(BrowserEvent::TabActivated(id.0))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        TabActivationOutcome {
-            switched: true,
-            needs_notify: true,
-            script_commands,
-        }
-    }
-}
-
-fn configure_tab_motion(
-    motion: InteractiveMotion,
-    is_active: bool,
-    hover_spring: Option<gpui::SpringConfig>,
-    active_spring: Option<gpui::SpringConfig>,
-) -> InteractiveMotion {
-    motion
-        .active(is_active)
-        .pressable(false)
-        .hover_spring(hover_spring)
-        .active_spring(active_spring)
-}
-
-fn tab_icon_slot(glyph: IconGlyph) -> gpui::Div {
-    div()
-        .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
-        .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(VectorIcon::new(glyph).size(14.0))
-}
-
-fn nav_icon_slot(glyph: IconGlyph) -> gpui::Div {
-    div()
-        .w(px(14.0))
-        .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(VectorIcon::new(glyph).size(14.0))
 }
 
 fn load_stylesheet_file(path: &PathBuf) -> StyleSheet {
@@ -19661,112 +14448,107 @@ mod tests {
 
     #[test]
     fn compute_toolbar_reorder_moves_items_across_midpoints() {
-        use super::compute_toolbar_reorder;
+        use super::{ToolbarItemKey, compute_toolbar_reorder_by_key};
         use vetra_core::ToolbarItem;
 
-        let items = vec![
-            ToolbarItem::Back,
-            ToolbarItem::Forward,
-            ToolbarItem::Reload,
-            ToolbarItem::AddressBar,
-            ToolbarItem::Menu,
+        let k = |item| ToolbarItemKey {
+            item,
+            occurrence: 0,
+        };
+        let keys = vec![
+            k(ToolbarItem::Back),
+            k(ToolbarItem::Forward),
+            k(ToolbarItem::Reload),
+            k(ToolbarItem::AddressBar),
+            k(ToolbarItem::Menu),
         ];
         let bounds = vec![
-            (ToolbarItem::Back, 0.0, 32.0),
-            (ToolbarItem::Forward, 38.0, 32.0),
-            (ToolbarItem::Reload, 76.0, 32.0),
-            (ToolbarItem::AddressBar, 114.0, 400.0),
-            (ToolbarItem::Menu, 520.0, 32.0),
+            (k(ToolbarItem::Back), 0.0, 32.0),
+            (k(ToolbarItem::Forward), 38.0, 32.0),
+            (k(ToolbarItem::Reload), 76.0, 32.0),
+            (k(ToolbarItem::AddressBar), 114.0, 400.0),
+            (k(ToolbarItem::Menu), 520.0, 32.0),
         ];
 
         // Staying inside its own region yields no change.
         assert_eq!(
-            compute_toolbar_reorder(&items, ToolbarItem::Back, 20.0, &bounds),
+            compute_toolbar_reorder_by_key(&keys, 0, 20.0, &bounds),
             None
         );
 
         // Dragging Back past Forward's center (54) puts Back after Forward.
         assert_eq!(
-            compute_toolbar_reorder(&items, ToolbarItem::Back, 60.0, &bounds),
-            Some(vec![
-                ToolbarItem::Forward,
-                ToolbarItem::Back,
-                ToolbarItem::Reload,
-                ToolbarItem::AddressBar,
-                ToolbarItem::Menu,
-            ])
+            compute_toolbar_reorder_by_key(&keys, 0, 60.0, &bounds),
+            Some((
+                vec![
+                    k(ToolbarItem::Forward),
+                    k(ToolbarItem::Back),
+                    k(ToolbarItem::Reload),
+                    k(ToolbarItem::AddressBar),
+                    k(ToolbarItem::Menu),
+                ],
+                1,
+            ))
         );
 
         // Dragging Menu all the way left past Back's center (16) puts Menu first.
         assert_eq!(
-            compute_toolbar_reorder(&items, ToolbarItem::Menu, 10.0, &bounds),
-            Some(vec![
-                ToolbarItem::Menu,
-                ToolbarItem::Back,
-                ToolbarItem::Forward,
-                ToolbarItem::Reload,
-                ToolbarItem::AddressBar,
-            ])
+            compute_toolbar_reorder_by_key(&keys, 4, 10.0, &bounds),
+            Some((
+                vec![
+                    k(ToolbarItem::Menu),
+                    k(ToolbarItem::Back),
+                    k(ToolbarItem::Forward),
+                    k(ToolbarItem::Reload),
+                    k(ToolbarItem::AddressBar),
+                ],
+                0,
+            ))
         );
 
         // Dragging AddressBar left past Reload's center (92) puts AddressBar before Reload.
         assert_eq!(
-            compute_toolbar_reorder(&items, ToolbarItem::AddressBar, 80.0, &bounds),
-            Some(vec![
-                ToolbarItem::Back,
-                ToolbarItem::Forward,
-                ToolbarItem::AddressBar,
-                ToolbarItem::Reload,
-                ToolbarItem::Menu,
-            ])
+            compute_toolbar_reorder_by_key(&keys, 3, 80.0, &bounds),
+            Some((
+                vec![
+                    k(ToolbarItem::Back),
+                    k(ToolbarItem::Forward),
+                    k(ToolbarItem::AddressBar),
+                    k(ToolbarItem::Reload),
+                    k(ToolbarItem::Menu),
+                ],
+                2,
+            ))
         );
     }
 
     #[test]
     fn toolbar_drag_visual_offset_stays_glued_across_swaps_and_slide_spring_settles() {
-        use super::{
-            ChromePanel, ToolbarDragState, ToolbarSlideOffset, compute_toolbar_drag_visual_dx,
-            predict_toolbar_slot_lefts,
-        };
+        use super::{ToolbarItemKey, ToolbarSlideOffset, predict_toolbar_slot_lefts_by_key};
         use vetra_core::ToolbarItem;
 
-        // Grab Back (left=8, width=32) at cursor x=20 (grab_offset=12).
-        let mut drag = ToolbarDragState {
-            panel: ChromePanel::UrlBar,
-            index: 0,
-            grab_offset_x: 12.0,
-            current_x: 65.0,
-            dirty: false,
-            over_palette: false,
+        let k = |item| ToolbarItemKey {
+            item,
+            occurrence: 0,
         };
-        let old_slot_left = 8.0;
-        let old_visual_left = old_slot_left + compute_toolbar_drag_visual_dx(drag, old_slot_left);
-
-        // After swapping right past Forward (width=32, gap=6), Back's slot is now 46.
-        let new_slot_left = 46.0;
-        let new_visual_left = new_slot_left + compute_toolbar_drag_visual_dx(drag, new_slot_left);
-        assert!((old_visual_left - new_visual_left).abs() < 1e-4);
-        assert!((new_visual_left - (drag.current_x - drag.grab_offset_x)).abs() < 1e-4);
-
-        // Moving further right keeps exact 1:1 tracking with no clamping jump.
-        drag.current_x = 300.0;
-        let tracked = new_slot_left + compute_toolbar_drag_visual_dx(drag, new_slot_left);
-        assert!((tracked - 288.0).abs() < 1e-4);
-
         // Predicted slot positions after reorder preserve exact spacing.
-        let next_order = vec![ToolbarItem::Forward, ToolbarItem::Back, ToolbarItem::Reload];
-        let old_bounds = vec![
-            (ToolbarItem::Back, 8.0, 32.0),
-            (ToolbarItem::Forward, 46.0, 32.0),
-            (ToolbarItem::Reload, 84.0, 32.0),
+        let next_order = vec![
+            k(ToolbarItem::Forward),
+            k(ToolbarItem::Back),
+            k(ToolbarItem::Reload),
         ];
-        let predicted = predict_toolbar_slot_lefts(&next_order, &old_bounds, 6.0);
+        let old_bounds = vec![
+            (k(ToolbarItem::Back), 8.0, 32.0),
+            (k(ToolbarItem::Forward), 46.0, 32.0),
+            (k(ToolbarItem::Reload), 84.0, 32.0),
+        ];
+        let predicted = predict_toolbar_slot_lefts_by_key(&next_order, &old_bounds, 6.0);
         assert_eq!(
             predicted,
             vec![
-                (ToolbarItem::Forward, 8.0, 32.0),
-                (ToolbarItem::Back, 46.0, 32.0),
-                (ToolbarItem::Reload, 84.0, 32.0),
+                (k(ToolbarItem::Forward), 8.0, 32.0),
+                (k(ToolbarItem::Back), 46.0, 32.0),
+                (k(ToolbarItem::Reload), 84.0, 32.0),
             ]
         );
 
@@ -20275,52 +15057,52 @@ mod tests {
 
     #[test]
     fn compute_toolbar_insert_index_finds_slot_across_panel_bounds() {
-        use super::compute_toolbar_insert_index;
+        use super::{ToolbarItemKey, compute_toolbar_insert_index_by_key};
         use vetra_core::ToolbarItem;
 
-        let items = vec![ToolbarItem::Back, ToolbarItem::TabStrip, ToolbarItem::Menu];
+        let k = |item| ToolbarItemKey {
+            item,
+            occurrence: 0,
+        };
+        let items = vec![
+            k(ToolbarItem::Back),
+            k(ToolbarItem::TabStrip),
+            k(ToolbarItem::Menu),
+        ];
         let bounds = vec![
-            (ToolbarItem::Back, 8.0, 32.0),
-            (ToolbarItem::TabStrip, 46.0, 400.0),
-            (ToolbarItem::Menu, 452.0, 32.0),
+            (k(ToolbarItem::Back), 8.0, 32.0),
+            (k(ToolbarItem::TabStrip), 46.0, 400.0),
+            (k(ToolbarItem::Menu), 452.0, 32.0),
         ];
 
-        assert_eq!(compute_toolbar_insert_index(&items, 10.0, &bounds), 0);
-        assert_eq!(compute_toolbar_insert_index(&items, 100.0, &bounds), 1);
-        assert_eq!(compute_toolbar_insert_index(&items, 460.0, &bounds), 2);
-        assert_eq!(compute_toolbar_insert_index(&items, 600.0, &bounds), 3);
+        assert_eq!(
+            compute_toolbar_insert_index_by_key(&items, 10.0, &bounds),
+            0
+        );
+        assert_eq!(
+            compute_toolbar_insert_index_by_key(&items, 100.0, &bounds),
+            1
+        );
+        assert_eq!(
+            compute_toolbar_insert_index_by_key(&items, 460.0, &bounds),
+            2
+        );
+        assert_eq!(
+            compute_toolbar_insert_index_by_key(&items, 600.0, &bounds),
+            3
+        );
     }
 
     #[test]
     fn toolbar_resting_x_recovers_actual_slot_after_cross_panel_move() {
-        use super::{
-            ChromePanel, ToolbarDragState, compute_toolbar_drag_visual_dx,
-            resolve_toolbar_item_resting_x,
-        };
+        use super::resolve_toolbar_item_resting_x;
 
-        // Spacer was grabbed at x=820 on the bottom bar (old slot_left=808, grab_offset=12).
-        let drag = ToolbarDragState {
-            panel: ChromePanel::TabBar,
-            index: 0,
-            grab_offset_x: 12.0,
-            current_x: 820.0,
-            dirty: true,
-            over_palette: false,
-        };
-        let stale_slot_left = 808.0;
-        let stale_visual_dx = compute_toolbar_drag_visual_dx(drag, stale_slot_left);
-        // After transferring onto the top bar next to a flex TabStrip, GPUI placed the slot at x=612.
+        let applied_offset_x = 196.0;
         let actual_slot_left = 612.0;
-        let painted_x = actual_slot_left + stale_visual_dx;
+        let painted_x = actual_slot_left + applied_offset_x;
 
-        // Subtracting the exact applied offset recovers the true new slot coordinate (612),
-        // so the next frame's visual_dx pins the item exactly under the cursor (808).
-        let recovered_slot_left = resolve_toolbar_item_resting_x(painted_x, stale_visual_dx);
+        let recovered_slot_left = resolve_toolbar_item_resting_x(painted_x, applied_offset_x);
         assert!((recovered_slot_left - actual_slot_left).abs() < 1e-4);
-
-        let corrected_visual_dx = compute_toolbar_drag_visual_dx(drag, recovered_slot_left);
-        let corrected_painted_x = actual_slot_left + corrected_visual_dx;
-        assert!((corrected_painted_x - (drag.current_x - drag.grab_offset_x)).abs() < 1e-4);
     }
 
     #[test]

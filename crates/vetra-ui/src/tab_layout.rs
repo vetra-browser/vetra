@@ -1,0 +1,856 @@
+use gpui::{Animation, AnimationExt, Hsla, RenderImage, div, img, prelude::*, px};
+use std::cell::Cell;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::debug;
+use vetra_core::{
+    BrowserCommand, BrowserEvent, BrowserState, ScriptEngine, StyleSheet, TabId, TabLifecycle,
+    TextInputState,
+};
+use vetra_engine::WebEngine;
+
+use crate::motion::{InteractiveMotion, lerp_hsla};
+use crate::widgets::{IconGlyph, SelectState, UiPalette, VectorIcon};
+use crate::{
+    NAV_CONTROL_INNER_HEIGHT_PX, TAB_CONTROL_INNER_HEIGHT_PX, TAB_FAVICON_SIZE_PX,
+    TAB_SPINNER_PERIOD_MS, TabLeadingVisual, address_bar_text_for_tab,
+};
+
+pub(crate) const TAB_DRAG_THRESHOLD_PX: f32 = 4.0;
+const TAB_DRAG_SWAP_OVERLAP_FRAC: f32 = 0.35;
+const TAB_DRAG_DIRECTION_REVERSE_PX: f32 = 6.0;
+#[cfg(test)]
+pub(crate) const TAB_DRAG_AUTOSCROLL_EDGE_PX: f32 = 28.0;
+#[cfg(not(test))]
+const TAB_DRAG_AUTOSCROLL_EDGE_PX: f32 = 28.0;
+const TAB_DRAG_AUTOSCROLL_MAX_SPEED_PX: f32 = 12.0;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TabDragState {
+    pub(crate) tab_id: TabId,
+    /// Window-logical X where the left mouse button was pressed down.
+    pub(crate) start_x: f32,
+    /// Cursor distance from the tab's visual left edge when drag was armed.
+    pub(crate) grab_offset_x: f32,
+    /// Current pointer X in window-logical coordinates.
+    pub(crate) current_x: f32,
+    /// Furthest visual left X reached in the active `move_dir` (turning-point anchor).
+    pub(crate) turn_anchor_left: f32,
+    /// Active drag movement direction: `+1` right, `-1` left, `0` not yet established.
+    pub(crate) move_dir: i8,
+    /// True once pointer moved at least `TAB_DRAG_THRESHOLD_PX` horizontally.
+    pub(crate) dragging: bool,
+    /// True if tab order changed at least once during this drag.
+    pub(crate) dirty: bool,
+}
+
+pub(crate) fn compute_tab_drag_visual_left(
+    drag: TabDragState,
+    dragged_width: f32,
+    viewport_left: f32,
+    viewport_right: f32,
+) -> f32 {
+    let desired_left = drag.current_x - drag.grab_offset_x;
+    if viewport_right > viewport_left + dragged_width {
+        desired_left.clamp(viewport_left, viewport_right - dragged_width)
+    } else {
+        desired_left
+    }
+}
+
+pub(crate) fn compute_tab_drag_visual_dx(
+    drag: TabDragState,
+    current_slot_left: f32,
+    dragged_width: f32,
+    viewport_left: f32,
+    viewport_right: f32,
+) -> f32 {
+    compute_tab_drag_visual_left(drag, dragged_width, viewport_left, viewport_right)
+        - current_slot_left
+}
+
+pub(crate) fn step_tab_drag_direction(
+    move_dir: &mut i8,
+    turn_anchor_left: &mut f32,
+    visual_left: f32,
+) {
+    match *move_dir {
+        1 => {
+            if visual_left > *turn_anchor_left {
+                *turn_anchor_left = visual_left;
+            } else if *turn_anchor_left - visual_left >= TAB_DRAG_DIRECTION_REVERSE_PX {
+                *move_dir = -1;
+                *turn_anchor_left = visual_left;
+            }
+        }
+        -1 => {
+            if visual_left < *turn_anchor_left {
+                *turn_anchor_left = visual_left;
+            } else if visual_left - *turn_anchor_left >= TAB_DRAG_DIRECTION_REVERSE_PX {
+                *move_dir = 1;
+                *turn_anchor_left = visual_left;
+            }
+        }
+        _ => {
+            let delta = visual_left - *turn_anchor_left;
+            if delta > 0.05 {
+                *move_dir = 1;
+                *turn_anchor_left = visual_left;
+            } else if delta < -0.05 {
+                *move_dir = -1;
+                *turn_anchor_left = visual_left;
+            }
+        }
+    }
+}
+
+pub(crate) fn step_tab_drag_reorder(
+    drag: &mut TabDragState,
+    tab_ids: &[TabId],
+    bounds: &[(TabId, f32, f32)],
+    viewport_left: f32,
+    viewport_right: f32,
+) -> Option<usize> {
+    let &(_, _, dragged_w) = bounds.iter().find(|(id, _, _)| *id == drag.tab_id)?;
+    let visual_left = compute_tab_drag_visual_left(*drag, dragged_w, viewport_left, viewport_right);
+    step_tab_drag_direction(&mut drag.move_dir, &mut drag.turn_anchor_left, visual_left);
+    compute_tab_reorder_target(
+        tab_ids,
+        drag.tab_id,
+        visual_left,
+        visual_left + dragged_w,
+        drag.move_dir,
+        bounds,
+    )
+}
+
+pub(crate) fn compute_tab_reorder_target(
+    tab_ids: &[TabId],
+    dragged_id: TabId,
+    visual_left: f32,
+    visual_right: f32,
+    move_dir: i8,
+    bounds: &[(TabId, f32, f32)],
+) -> Option<usize> {
+    if move_dir == 0 {
+        return None;
+    }
+    let current_idx = tab_ids.iter().position(|&id| id == dragged_id)?;
+    let mut ordered_others: Vec<(usize, f32, f32)> = tab_ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| **id != dragged_id)
+        .filter_map(|(idx, &id)| {
+            bounds
+                .iter()
+                .find(|(b_id, _, _)| *b_id == id)
+                .map(|(_, left, width)| (idx, *left, *width))
+        })
+        .collect();
+    if ordered_others.len() + 1 != tab_ids.len() {
+        return None;
+    }
+    ordered_others.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    let target_idx = if move_dir > 0 {
+        let right_steps = ordered_others
+            .iter()
+            .filter(|(idx, left, width)| {
+                *idx > current_idx && visual_right > *left + *width * TAB_DRAG_SWAP_OVERLAP_FRAC
+            })
+            .count();
+        current_idx + right_steps
+    } else {
+        let left_steps = ordered_others
+            .iter()
+            .filter(|(idx, left, width)| {
+                *idx < current_idx
+                    && visual_left < (*left + *width) - *width * TAB_DRAG_SWAP_OVERLAP_FRAC
+            })
+            .count();
+        current_idx - left_steps
+    };
+
+    (target_idx != current_idx).then_some(target_idx)
+}
+
+pub(crate) fn predict_tab_slot_lefts(
+    order: &[TabId],
+    bounds: &[(TabId, f32, f32)],
+    gap_px: f32,
+) -> Vec<(TabId, f32, f32)> {
+    let start_x = bounds
+        .iter()
+        .map(|(_, left, _)| *left)
+        .fold(f32::INFINITY, f32::min);
+    if !start_x.is_finite() {
+        return Vec::new();
+    }
+    let mut cursor = start_x;
+    let mut out = Vec::with_capacity(order.len());
+    for (idx, &id) in order.iter().enumerate() {
+        let Some(&(_, _, width)) = bounds.iter().find(|(b_id, _, _)| *b_id == id) else {
+            return Vec::new();
+        };
+        if idx > 0 {
+            cursor += gap_px.max(0.0);
+        }
+        out.push((id, cursor, width));
+        cursor += width;
+    }
+    out
+}
+
+pub(crate) fn compute_tab_drag_autoscroll_delta(
+    pointer_x: f32,
+    viewport_left: f32,
+    viewport_right: f32,
+) -> f32 {
+    if viewport_right <= viewport_left + 1.0 {
+        return 0.0;
+    }
+    let left_edge = viewport_left + TAB_DRAG_AUTOSCROLL_EDGE_PX;
+    let right_edge = viewport_right - TAB_DRAG_AUTOSCROLL_EDGE_PX;
+    if pointer_x < left_edge {
+        let t = ((left_edge - pointer_x) / TAB_DRAG_AUTOSCROLL_EDGE_PX).clamp(0.0, 1.0);
+        -TAB_DRAG_AUTOSCROLL_MAX_SPEED_PX * t
+    } else if pointer_x > right_edge {
+        let t = ((pointer_x - right_edge) / TAB_DRAG_AUTOSCROLL_EDGE_PX).clamp(0.0, 1.0);
+        TAB_DRAG_AUTOSCROLL_MAX_SPEED_PX * t
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn gpui_round_half_toward_zero(value: f32) -> f32 {
+    (value.abs() - 0.5).ceil().copysign(value)
+}
+
+pub(crate) fn sanitize_scale_factor(scale_factor: f32) -> f32 {
+    if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    }
+}
+
+pub(crate) fn gpui_round_to_device_px(logical: f32, scale_factor: f32) -> f32 {
+    gpui_round_half_toward_zero(logical * sanitize_scale_factor(scale_factor))
+}
+
+pub(crate) fn snap_to_device_px(logical: f32, scale_factor: f32) -> f32 {
+    let sf = sanitize_scale_factor(scale_factor);
+    gpui_round_half_toward_zero(logical * sf) / sf
+}
+
+pub(crate) fn snap_stroke_to_device_px(logical: f32, scale_factor: f32) -> f32 {
+    if logical <= 0.0 {
+        0.0
+    } else {
+        let sf = sanitize_scale_factor(scale_factor);
+        gpui_round_half_toward_zero(logical * sf).max(1.0) / sf
+    }
+}
+
+pub(crate) fn estimate_snapped_control_outer_width(
+    decl: &vetra_core::style::StyleDeclaration,
+    inner_width_px: f32,
+    scale_factor: f32,
+) -> f32 {
+    let box_w = match decl.width {
+        Some(vetra_core::style::Length::Px(w)) if w > 0.0 => snap_to_device_px(w, scale_factor),
+        _ => {
+            let pad_x = decl
+                .padding
+                .map(|p| {
+                    snap_to_device_px(p.left.max(0.0), scale_factor)
+                        + snap_to_device_px(p.right.max(0.0), scale_factor)
+                })
+                .unwrap_or(0.0);
+            let border_l = decl
+                .border_left
+                .or(decl.border)
+                .map(|b| snap_stroke_to_device_px(b.width.max(0.0), scale_factor))
+                .unwrap_or(0.0);
+            let border_r = decl
+                .border_right
+                .or(decl.border)
+                .map(|b| snap_stroke_to_device_px(b.width.max(0.0), scale_factor))
+                .unwrap_or(0.0);
+            snap_to_device_px(inner_width_px, scale_factor) + pad_x + border_l + border_r
+        }
+    };
+    let margin_x = decl
+        .margin
+        .map(|m| snap_to_device_px(m.left, scale_factor) + snap_to_device_px(m.right, scale_factor))
+        .unwrap_or(0.0);
+    box_w + margin_x
+}
+
+pub(crate) fn resolve_tab_bar_fade_color(
+    bar_style: &vetra_core::style::StyleDeclaration,
+    chrome_style: &vetra_core::style::StyleDeclaration,
+    stylesheet: &StyleSheet,
+) -> Hsla {
+    let pick_bg = |bg: &vetra_core::style::Background| -> Option<Hsla> {
+        match bg {
+            vetra_core::style::Background::Solid(c) => Some(crate::style_bridge::to_hsla(*c)),
+            vetra_core::style::Background::LinearGradient(g) => {
+                let first = g
+                    .stops
+                    .first()
+                    .map(|s| crate::style_bridge::to_hsla(s.color))?;
+                let last = g
+                    .stops
+                    .last()
+                    .map(|s| crate::style_bridge::to_hsla(s.color))
+                    .unwrap_or(first);
+                Some(lerp_hsla(first, last, 0.3))
+            }
+        }
+    };
+    bar_style
+        .background
+        .as_ref()
+        .and_then(pick_bg)
+        .or_else(|| chrome_style.background.as_ref().and_then(pick_bg))
+        .unwrap_or_else(|| UiPalette::from_stylesheet(stylesheet).window_bg)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TabBarLayout {
+    pub(crate) base_tab_width_px: f32,
+    pub(crate) extra_device_px_tabs: usize,
+    pub(crate) scale_factor: f32,
+    pub(crate) snapped_gap_px: f32,
+    pub(crate) is_overflowing: bool,
+    pub(crate) is_scrollable: bool,
+    pub(crate) wants_scroll_buttons: bool,
+    pub(crate) show_scroll_buttons: bool,
+    pub(crate) arrow_button_clip_width_px: f32,
+    pub(crate) arrow_button_neg_margin_px: f32,
+    pub(crate) arrow_slot_width_px: f32,
+    pub(crate) strip_viewport_width_px: f32,
+    pub(crate) settled_strip_viewport_width_px: f32,
+    pub(crate) strip_content_width_px: f32,
+    pub(crate) max_scroll_px: f32,
+    pub(crate) settled_max_scroll_px: f32,
+}
+
+impl TabBarLayout {
+    pub(crate) fn tab_width_plus_one_dp(&self) -> f32 {
+        let sf = sanitize_scale_factor(self.scale_factor);
+        (gpui_round_to_device_px(self.base_tab_width_px, sf) + 1.0) / sf
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tab_width_for_index(&self, idx: usize) -> f32 {
+        if idx < self.extra_device_px_tabs {
+            self.tab_width_plus_one_dp()
+        } else {
+            self.base_tab_width_px
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TabBarLayoutInput<'a> {
+    pub(crate) bar_inner_width_px: f32,
+    pub(crate) scale_factor: f32,
+    pub(crate) live_tab_factors: &'a [f32],
+    pub(crate) closing_ghosts_width_px: f32,
+    pub(crate) min_tab_width_px: f32,
+    pub(crate) max_tab_width_px: f32,
+    pub(crate) gap_px: f32,
+    pub(crate) new_tab_btn_width_px: f32,
+    pub(crate) scroll_btn_width_px: f32,
+    pub(crate) arrows_phase: Option<f32>,
+}
+
+pub(crate) fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayout {
+    let sf = sanitize_scale_factor(input.scale_factor);
+    let gap_dp = gpui_round_to_device_px(input.gap_px.max(0.0), sf).max(0.0);
+    let snapped_gap_px = gap_dp / sf;
+    let min_w_dp = (input.min_tab_width_px.max(24.0) * sf - 1e-4)
+        .ceil()
+        .max(1.0);
+    let min_w = min_w_dp / sf;
+    let max_w_dp = gpui_round_to_device_px(input.max_tab_width_px, sf).max(min_w_dp);
+    let max_w = max_w_dp / sf;
+
+    let bar_dp = (input.bar_inner_width_px.max(0.0) * sf + 1e-4)
+        .floor()
+        .max(0.0);
+    let new_tab_dp = gpui_round_to_device_px(input.new_tab_btn_width_px.max(0.0), sf).max(0.0);
+    let scroll_btn_dp = gpui_round_to_device_px(input.scroll_btn_width_px.max(0.0), sf).max(0.0);
+    let avail_without_arrows_dp = (bar_dp - new_tab_dp - gap_dp).max(0.0);
+    let n = input.live_tab_factors.len();
+
+    if n == 0 {
+        return TabBarLayout {
+            base_tab_width_px: max_w,
+            extra_device_px_tabs: 0,
+            scale_factor: sf,
+            snapped_gap_px,
+            is_overflowing: false,
+            is_scrollable: false,
+            wants_scroll_buttons: false,
+            show_scroll_buttons: false,
+            arrow_button_clip_width_px: 0.0,
+            arrow_button_neg_margin_px: 0.0,
+            arrow_slot_width_px: 0.0,
+            strip_viewport_width_px: 0.0,
+            settled_strip_viewport_width_px: 0.0,
+            strip_content_width_px: 0.0,
+            max_scroll_px: 0.0,
+            settled_max_scroll_px: 0.0,
+        };
+    }
+
+    let n_eff: f32 = input
+        .live_tab_factors
+        .iter()
+        .map(|f| f.clamp(0.0, 1.0))
+        .sum();
+    let opening_gap_discount_dp: f32 = if n > 1 {
+        input
+            .live_tab_factors
+            .iter()
+            .map(|f| (1.0 - f.clamp(0.0, 1.0)) * gap_dp)
+            .sum()
+    } else {
+        0.0
+    };
+    let settled_live_gaps_dp = (n.saturating_sub(1) as f32) * gap_dp;
+    let live_gaps_dp = (settled_live_gaps_dp - opening_gap_discount_dp).max(0.0);
+    let closing_dp = gpui_round_to_device_px(input.closing_ghosts_width_px.max(0.0), sf).max(0.0);
+    let all_tabs_settled = closing_dp <= 0.5 && input.live_tab_factors.iter().all(|&f| f >= 0.999);
+
+    let min_live_content_dp = n_eff * min_w_dp + live_gaps_dp + closing_dp;
+    let min_settled_content_dp = (n as f32) * min_w_dp + settled_live_gaps_dp;
+    let is_overflowing = min_live_content_dp > avail_without_arrows_dp + 0.5
+        || min_settled_content_dp > avail_without_arrows_dp + 0.5;
+
+    let full_arrow_slot_dp = scroll_btn_dp + gap_dp;
+    let wants_scroll_buttons =
+        is_overflowing && avail_without_arrows_dp >= 2.0 * full_arrow_slot_dp + min_w_dp;
+    let phase = input
+        .arrows_phase
+        .unwrap_or(if wants_scroll_buttons { 1.0 } else { 0.0 })
+        .clamp(0.0, 1.0);
+    let show_scroll_buttons = wants_scroll_buttons || phase > crate::motion::SPRING_SETTLE_EPSILON;
+
+    let (arrow_slot_dp, arrow_clip_dp, arrow_neg_margin_dp) = if show_scroll_buttons {
+        let slot_dp =
+            gpui_round_half_toward_zero(full_arrow_slot_dp * phase).clamp(0.0, full_arrow_slot_dp);
+        let clip_dp = slot_dp.min(scroll_btn_dp);
+        let neg_margin_dp = slot_dp - gap_dp - clip_dp;
+        (slot_dp, clip_dp, neg_margin_dp)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let avail_for_strip_dp = (avail_without_arrows_dp - 2.0 * arrow_slot_dp).max(0.0);
+    let settled_arrow_slot_dp = if wants_scroll_buttons {
+        full_arrow_slot_dp
+    } else {
+        0.0
+    };
+    let settled_avail_for_strip_dp =
+        (avail_without_arrows_dp - 2.0 * settled_arrow_slot_dp).max(0.0);
+
+    if !is_overflowing && min_live_content_dp <= avail_for_strip_dp + 0.5 {
+        if all_tabs_settled || input.live_tab_factors.iter().all(|&f| f >= 0.999) {
+            let avail_tabs_i32 =
+                (avail_for_strip_dp - settled_live_gaps_dp - closing_dp).max(0.0) as i32;
+            let n_i32 = n as i32;
+            let min_i32 = min_w_dp as i32;
+            let max_i32 = max_w_dp as i32;
+            let (base_i32, extra_device_px_tabs) = if n_i32 * max_i32 <= avail_tabs_i32 {
+                (max_i32, 0)
+            } else {
+                let base = (avail_tabs_i32 / n_i32).clamp(min_i32, max_i32);
+                let rem = (avail_tabs_i32 - n_i32 * base).clamp(0, n_i32 - 1) as usize;
+                (base, if base < max_i32 { rem } else { 0 })
+            };
+            let content_dp = (n * (base_i32 as usize) + extra_device_px_tabs) as f32
+                + settled_live_gaps_dp
+                + closing_dp;
+            let viewport_dp = content_dp.min(avail_for_strip_dp);
+            TabBarLayout {
+                base_tab_width_px: (base_i32 as f32) / sf,
+                extra_device_px_tabs,
+                scale_factor: sf,
+                snapped_gap_px,
+                is_overflowing: false,
+                is_scrollable: false,
+                wants_scroll_buttons,
+                show_scroll_buttons,
+                arrow_button_clip_width_px: arrow_clip_dp / sf,
+                arrow_button_neg_margin_px: arrow_neg_margin_dp / sf,
+                arrow_slot_width_px: arrow_slot_dp / sf,
+                strip_viewport_width_px: viewport_dp / sf,
+                settled_strip_viewport_width_px: settled_avail_for_strip_dp / sf,
+                strip_content_width_px: content_dp / sf,
+                max_scroll_px: 0.0,
+                settled_max_scroll_px: 0.0,
+            }
+        } else {
+            let avail_tabs_dp = (avail_for_strip_dp - live_gaps_dp - closing_dp).max(0.0);
+            let mut base_dp = if n_eff > 1e-3 {
+                (avail_tabs_dp / n_eff).floor().clamp(min_w_dp, max_w_dp)
+            } else {
+                max_w_dp
+            };
+            let eval_animated_tabs_dp = |candidate_base_dp: f32| -> f32 {
+                let mut total = 0.0_f32;
+                for &raw_f in input.live_tab_factors {
+                    let f = raw_f.clamp(0.0, 1.0);
+                    if f >= 0.999 {
+                        total += candidate_base_dp;
+                    } else {
+                        let w_dp = gpui_round_half_toward_zero(candidate_base_dp * f);
+                        let mr_dp = if n > 1 {
+                            gpui_round_half_toward_zero(-gap_dp * (1.0 - f))
+                        } else {
+                            0.0
+                        };
+                        total += w_dp + mr_dp;
+                    }
+                }
+                total
+            };
+            let mut animated_tabs_dp = eval_animated_tabs_dp(base_dp);
+            let mut raw_content_dp = animated_tabs_dp + settled_live_gaps_dp + closing_dp;
+            while base_dp + 1.0 <= max_w_dp {
+                let next_tabs_dp = eval_animated_tabs_dp(base_dp + 1.0);
+                let next_content_dp = next_tabs_dp + settled_live_gaps_dp + closing_dp;
+                if next_content_dp <= avail_for_strip_dp + 1e-3 {
+                    base_dp += 1.0;
+                    animated_tabs_dp = next_tabs_dp;
+                    raw_content_dp = next_content_dp;
+                } else {
+                    break;
+                }
+            }
+            let settled_count = input
+                .live_tab_factors
+                .iter()
+                .filter(|&&f| f >= 0.999)
+                .count();
+            let extra_device_px_tabs = if base_dp < max_w_dp && settled_count > 0 {
+                let rem_dp = (avail_for_strip_dp - raw_content_dp).floor().max(0.0) as usize;
+                rem_dp.min(settled_count)
+            } else {
+                0
+            };
+            let content_dp = (animated_tabs_dp
+                + extra_device_px_tabs as f32
+                + settled_live_gaps_dp
+                + closing_dp)
+                .clamp(0.0, avail_for_strip_dp);
+            TabBarLayout {
+                base_tab_width_px: base_dp / sf,
+                extra_device_px_tabs,
+                scale_factor: sf,
+                snapped_gap_px,
+                is_overflowing: false,
+                is_scrollable: false,
+                wants_scroll_buttons,
+                show_scroll_buttons,
+                arrow_button_clip_width_px: arrow_clip_dp / sf,
+                arrow_button_neg_margin_px: arrow_neg_margin_dp / sf,
+                arrow_slot_width_px: arrow_slot_dp / sf,
+                strip_viewport_width_px: content_dp / sf,
+                settled_strip_viewport_width_px: settled_avail_for_strip_dp / sf,
+                strip_content_width_px: content_dp / sf,
+                max_scroll_px: 0.0,
+                settled_max_scroll_px: 0.0,
+            }
+        }
+    } else {
+        let strip_content_dp = min_live_content_dp;
+        let max_scroll_dp = (strip_content_dp - avail_for_strip_dp).max(0.0);
+        let settled_max_scroll_dp = if is_overflowing {
+            (min_settled_content_dp - settled_avail_for_strip_dp).max(0.0)
+        } else {
+            0.0
+        };
+        TabBarLayout {
+            base_tab_width_px: min_w,
+            extra_device_px_tabs: 0,
+            scale_factor: sf,
+            snapped_gap_px,
+            is_overflowing,
+            is_scrollable: true,
+            wants_scroll_buttons,
+            show_scroll_buttons,
+            arrow_button_clip_width_px: arrow_clip_dp / sf,
+            arrow_button_neg_margin_px: arrow_neg_margin_dp / sf,
+            arrow_slot_width_px: arrow_slot_dp / sf,
+            strip_viewport_width_px: avail_for_strip_dp / sf,
+            settled_strip_viewport_width_px: settled_avail_for_strip_dp / sf,
+            strip_content_width_px: strip_content_dp / sf,
+            max_scroll_px: max_scroll_dp / sf,
+            settled_max_scroll_px: settled_max_scroll_dp / sf,
+        }
+    }
+}
+
+pub(crate) fn compute_reveal_tab_scroll_target(
+    tab_index: usize,
+    tab_count: usize,
+    base_tab_width_px: f32,
+    gap_px: f32,
+    strip_viewport_width_px: f32,
+    current_scroll_px: f32,
+) -> f32 {
+    if tab_count == 0 || strip_viewport_width_px <= 0.5 {
+        return 0.0;
+    }
+    let idx = tab_index.min(tab_count - 1);
+    let step = base_tab_width_px + gap_px.max(0.0);
+    let content_w = (tab_count as f32) * base_tab_width_px
+        + (tab_count.saturating_sub(1) as f32) * gap_px.max(0.0);
+    let max_scroll = (content_w - strip_viewport_width_px).max(0.0);
+    if max_scroll <= 0.5 {
+        return 0.0;
+    }
+    let cur = current_scroll_px.clamp(0.0, max_scroll);
+    let tab_left = (idx as f32) * step;
+    let tab_right = tab_left + base_tab_width_px;
+    if tab_left < cur {
+        tab_left.clamp(0.0, max_scroll)
+    } else if tab_right > cur + strip_viewport_width_px {
+        (tab_right - strip_viewport_width_px).clamp(0.0, max_scroll)
+    } else {
+        cur
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TabCompactChrome {
+    pub(crate) show_title: bool,
+}
+
+pub(crate) fn resolve_tab_compact_chrome(
+    tab_width_px: f32,
+    pad_border_x: f32,
+    tab_gap_px: f32,
+    font_size_px: f32,
+) -> TabCompactChrome {
+    let gap = tab_gap_px.max(0.0);
+    let fs = font_size_px.max(10.0);
+    let mandatory_px =
+        pad_border_x.max(0.0) + TAB_FAVICON_SIZE_PX + gap + TAB_CONTROL_INNER_HEIGHT_PX;
+    let extra_inner_px = tab_width_px - mandatory_px;
+    let min_title_px = (fs * 0.85).max(10.0);
+    let show_title = extra_inner_px >= gap + min_title_px;
+    TabCompactChrome { show_title }
+}
+
+pub(crate) fn render_static_tab_leading_visual(
+    tab_id: TabId,
+    leading: TabLeadingVisual,
+    favicon: Option<Arc<RenderImage>>,
+    favicon_opacity: f32,
+    animate_spinner: bool,
+) -> gpui::Div {
+    let slot = div()
+        .w(px(TAB_FAVICON_SIZE_PX))
+        .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center();
+
+    match leading {
+        TabLeadingVisual::Internal(glyph) => slot.child(VectorIcon::new(glyph).size(14.0)),
+        TabLeadingVisual::LoadingSpinner => {
+            if animate_spinner {
+                slot.child(
+                    VectorIcon::new(IconGlyph::LoaderCircle)
+                        .size(14.0)
+                        .with_animation(
+                            ("tab-loading-spinner", tab_id.0),
+                            Animation::new(Duration::from_millis(TAB_SPINNER_PERIOD_MS))
+                                .repeat_synced(),
+                            |icon, delta| icon.rotate(delta * std::f32::consts::TAU),
+                        ),
+                )
+            } else {
+                slot.child(VectorIcon::new(IconGlyph::LoaderCircle).size(14.0))
+            }
+        }
+        TabLeadingVisual::SiteFavicon => {
+            if let Some(render_img) = favicon {
+                slot.child(
+                    img(render_img)
+                        .w(px(TAB_FAVICON_SIZE_PX))
+                        .h(px(TAB_FAVICON_SIZE_PX))
+                        .flex_shrink_0()
+                        .opacity(favicon_opacity.clamp(0.0, 1.0)),
+                )
+            } else {
+                slot.child(VectorIcon::new(IconGlyph::Globe).size(14.0))
+            }
+        }
+        TabLeadingVisual::FallbackGlobe => slot.child(VectorIcon::new(IconGlyph::Globe).size(14.0)),
+    }
+}
+
+pub(crate) fn is_tab_already_active(state: &BrowserState, id: TabId) -> bool {
+    state.active_tab == Some(id) && state.tabs.iter().any(|t| t.id == id)
+}
+
+pub(crate) fn sync_active_tab_to_engine(
+    state: &BrowserState,
+    engine: &dyn WebEngine,
+    host_attached: bool,
+) {
+    if !host_attached {
+        return;
+    }
+    if let Some(tab) = state.active_tab() {
+        if tab.is_internal() || tab.lifecycle == TabLifecycle::Unloaded {
+            let _ = engine.set_active_tab(None);
+            let _ = engine.focus_host();
+        } else {
+            let _ = engine.ensure_tab_loaded(tab.id, &tab.url);
+            let _ = engine.set_active_tab(Some(tab.id));
+        }
+    } else {
+        let _ = engine.set_active_tab(None);
+    }
+}
+
+pub(crate) struct TabActivationOutcome {
+    pub(crate) switched: bool,
+    pub(crate) needs_notify: bool,
+    pub(crate) script_commands: Vec<BrowserCommand>,
+}
+
+pub(crate) struct TabSwitchCtx<'a> {
+    pub(crate) state: &'a mut BrowserState,
+    pub(crate) select_state: &'a mut SelectState,
+    pub(crate) address_input: &'a mut TextInputState,
+    pub(crate) address_focused: &'a mut bool,
+    pub(crate) address_dragging: &'a mut bool,
+    pub(crate) pending_reveal_tab: &'a Cell<Option<TabId>>,
+    pub(crate) engine: &'a dyn WebEngine,
+    pub(crate) host_attached: bool,
+    pub(crate) script_engine: &'a mut Option<ScriptEngine>,
+}
+
+impl TabSwitchCtx<'_> {
+    #[cfg(test)]
+    pub(crate) fn activate(&mut self, id: TabId) -> TabActivationOutcome {
+        self.activate_with_policy(id, true)
+    }
+
+    pub(crate) fn activate_with_policy(
+        &mut self,
+        id: TabId,
+        auto_load_unloaded: bool,
+    ) -> TabActivationOutcome {
+        if is_tab_already_active(self.state, id) {
+            let select_dismissed = self.select_state.dismiss();
+            let focus_cleared = *self.address_focused || *self.address_dragging;
+            *self.address_focused = false;
+            *self.address_dragging = false;
+            return TabActivationOutcome {
+                switched: false,
+                needs_notify: select_dismissed || focus_cleared,
+                script_commands: Vec::new(),
+            };
+        }
+
+        let _ = self.select_state.dismiss();
+        let unloaded = self.state.activate_tab_with_policy(id, auto_load_unloaded);
+        self.finish_activated_tab(id, unloaded)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_and_sync(&mut self, id: TabId) -> Option<TabActivationOutcome> {
+        self.close_and_sync_with_policy(id, true)
+    }
+
+    pub(crate) fn close_and_sync_with_policy(
+        &mut self,
+        id: TabId,
+        auto_load_unloaded: bool,
+    ) -> Option<TabActivationOutcome> {
+        let prev_active = self.state.active_tab;
+        let _ = self.engine.unload_tab(id);
+        let next_id = self.state.close_tab_with_policy(id, auto_load_unloaded)?;
+        if prev_active != Some(next_id) {
+            let _ = self.select_state.dismiss();
+            Some(self.finish_activated_tab(next_id, Vec::new()))
+        } else {
+            Some(TabActivationOutcome {
+                switched: false,
+                needs_notify: true,
+                script_commands: Vec::new(),
+            })
+        }
+    }
+
+    fn finish_activated_tab(&mut self, id: TabId, unloaded: Vec<TabId>) -> TabActivationOutcome {
+        debug!(tab_id = ?id, "Activated tab");
+        self.pending_reveal_tab.set(self.state.active_tab);
+        if let Some(tab) = self.state.active_tab() {
+            self.address_input.set_text(address_bar_text_for_tab(tab));
+            *self.address_focused = false;
+            *self.address_dragging = false;
+        }
+        for dead_id in unloaded {
+            let _ = self.engine.unload_tab(dead_id);
+        }
+        sync_active_tab_to_engine(self.state, self.engine, self.host_attached);
+        let script_commands = if let Some(se) = self.script_engine {
+            se.emit_event(BrowserEvent::TabActivated(id.0))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        TabActivationOutcome {
+            switched: true,
+            needs_notify: true,
+            script_commands,
+        }
+    }
+}
+
+pub(crate) fn configure_tab_motion(
+    motion: InteractiveMotion,
+    is_active: bool,
+    hover_spring: Option<gpui::SpringConfig>,
+    active_spring: Option<gpui::SpringConfig>,
+) -> InteractiveMotion {
+    motion
+        .active(is_active)
+        .pressable(false)
+        .hover_spring(hover_spring)
+        .active_spring(active_spring)
+}
+
+pub(crate) fn tab_icon_slot(glyph: IconGlyph) -> gpui::Div {
+    div()
+        .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
+        .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(VectorIcon::new(glyph).size(14.0))
+}
+
+pub(crate) fn nav_icon_slot(glyph: IconGlyph) -> gpui::Div {
+    div()
+        .w(px(14.0))
+        .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(VectorIcon::new(glyph).size(14.0))
+}

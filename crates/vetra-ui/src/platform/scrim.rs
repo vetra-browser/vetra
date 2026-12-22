@@ -1,0 +1,722 @@
+use crate::fullscreen_anim;
+
+#[cfg(target_os = "windows")]
+use super::popups::ensure_clickthrough_popup_hwnd;
+#[cfg(target_os = "windows")]
+use super::window::set_window_enabled;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DimmingScrimInput {
+    PassThrough,
+    Block,
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn dimming_scrim_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetStockObject, PAINTSTRUCT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, MA_NOACTIVATE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT,
+    };
+
+    match msg {
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if !hdc.is_null() {
+                let brush = unsafe { GetStockObject(BLACK_BRUSH) };
+                unsafe {
+                    FillRect(hdc, &ps.rcPaint, brush);
+                    EndPaint(hwnd, &ps);
+                }
+            }
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+pub(crate) fn ensure_dimming_scrim_hwnd(
+    existing_raw: usize,
+    owner_hwnd_raw: usize,
+    input: DimmingScrimInput,
+) -> usize {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, IDC_ARROW, IsWindow, LoadCursorW, RegisterClassExW, WNDCLASSEXW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+        };
+
+        unsafe {
+            if existing_raw != 0 && IsWindow(existing_raw as HWND) != 0 {
+                return existing_raw;
+            }
+            let owner = if owner_hwnd_raw != 0 && IsWindow(owner_hwnd_raw as HWND) != 0 {
+                owner_hwnd_raw as HWND
+            } else {
+                std::ptr::null_mut()
+            };
+            let class_name: Vec<u16> = "VetraDimmingScrim\0".encode_utf16().collect();
+            let arrow_cursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(dimming_scrim_wndproc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: std::ptr::null_mut(),
+                hIcon: std::ptr::null_mut(),
+                hCursor: arrow_cursor,
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+                hIconSm: std::ptr::null_mut(),
+            };
+            let _ = RegisterClassExW(&wc);
+            let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+            if input == DimmingScrimInput::PassThrough {
+                ex_style |= WS_EX_TRANSPARENT;
+            }
+            let hwnd = CreateWindowExW(
+                ex_style,
+                class_name.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                -30_500,
+                -30_500,
+                1,
+                1,
+                owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                return 0;
+            }
+            let corner_pref = DWMWCP_DONOTROUND as u32;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&raw const corner_pref).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let nc_policy = DWMNCRP_DISABLED as u32;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY as u32,
+                (&raw const nc_policy).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let border_none = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                (&raw const border_none).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            hwnd as usize
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (existing_raw, owner_hwnd_raw, input);
+        0
+    }
+}
+
+pub(crate) fn destroy_dimming_scrim_hwnd(scrim_hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow};
+        if scrim_hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = scrim_hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = scrim_hwnd_raw;
+}
+
+pub(crate) const CUSTOMIZE_SCRIM_ALPHA: u8 = 128;
+pub(crate) const MODAL_SCRIM_ALPHA: u8 = 148;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ModalScrimGeometry {
+    pub(crate) rect: fullscreen_anim::PhysicalRect,
+    pub(crate) top_radius_px: f32,
+    pub(crate) bottom_radius_px: f32,
+}
+
+pub(crate) fn compute_customize_scrim_geometry(
+    full_geom: ModalScrimGeometry,
+    chrome_bottom_screen_y: i32,
+) -> ModalScrimGeometry {
+    let bottom = full_geom.rect.top + full_geom.rect.height;
+    let max_top = (bottom - 1).max(full_geom.rect.top);
+    let top = chrome_bottom_screen_y.clamp(full_geom.rect.top, max_top);
+    let height = (bottom - top).max(1);
+    ModalScrimGeometry {
+        rect: fullscreen_anim::PhysicalRect {
+            left: full_geom.rect.left,
+            top,
+            width: full_geom.rect.width.max(1),
+            height,
+        },
+        top_radius_px: 0.0,
+        bottom_radius_px: full_geom.bottom_radius_px,
+    }
+}
+
+pub(crate) fn compute_modal_scrim_geometry(
+    client_rect: fullscreen_anim::PhysicalRect,
+    extended_frame_rect: Option<fullscreen_anim::PhysicalRect>,
+    scale_factor: f32,
+    system_window_frame: bool,
+    is_maximized: bool,
+    is_fullscreen: bool,
+) -> ModalScrimGeometry {
+    let s = if scale_factor.is_finite() && scale_factor > 0.01 {
+        scale_factor
+    } else {
+        1.0
+    };
+    if is_maximized || is_fullscreen {
+        return ModalScrimGeometry {
+            rect: client_rect,
+            top_radius_px: 0.0,
+            bottom_radius_px: 0.0,
+        };
+    }
+
+    let outer_radius = 8.0 * s;
+    if let Some(ext) = extended_frame_rect {
+        let inferred_border = (client_rect.left - ext.left)
+            .max((ext.left + ext.width) - (client_rect.left + client_rect.width))
+            .max((ext.top + ext.height) - (client_rect.top + client_rect.height));
+        let border_px = if inferred_border > 0 {
+            inferred_border.min((4.0 * s).ceil() as i32)
+        } else {
+            s.round().max(1.0) as i32
+        };
+        let left = client_rect.left.max(ext.left + border_px);
+        let top = client_rect.top.max(ext.top + border_px);
+        let right = (client_rect.left + client_rect.width).min(ext.left + ext.width - border_px);
+        let bottom = (client_rect.top + client_rect.height).min(ext.top + ext.height - border_px);
+        let rect = fullscreen_anim::PhysicalRect::from_ltrb(left, top, right, bottom)
+            .unwrap_or(client_rect);
+        let inner_radius = (outer_radius - border_px as f32).max(0.0);
+        ModalScrimGeometry {
+            rect,
+            top_radius_px: if system_window_frame {
+                0.0
+            } else {
+                inner_radius
+            },
+            bottom_radius_px: inner_radius,
+        }
+    } else {
+        let border_px = s.round().max(1.0) as i32;
+        let top = if system_window_frame {
+            client_rect.top
+        } else {
+            client_rect.top + border_px
+        };
+        let rect = fullscreen_anim::PhysicalRect::from_ltrb(
+            client_rect.left,
+            top,
+            client_rect.left + client_rect.width,
+            client_rect.top + client_rect.height,
+        )
+        .unwrap_or(client_rect);
+        let inner_radius = (outer_radius - border_px as f32).max(0.0);
+        ModalScrimGeometry {
+            rect,
+            top_radius_px: if system_window_frame {
+                0.0
+            } else {
+                inner_radius
+            },
+            bottom_radius_px: inner_radius,
+        }
+    }
+}
+
+pub(crate) fn fill_rounded_scrim_premultiplied_bgra(
+    buf: &mut [u32],
+    width: usize,
+    height: usize,
+    top_radius_px: f32,
+    bottom_radius_px: f32,
+    alpha: u8,
+) {
+    let total = width.saturating_mul(height);
+    if total == 0 || buf.len() < total {
+        return;
+    }
+    let buf = &mut buf[..total];
+    let solid = (alpha as u32) << 24;
+    let max_r = 0.5 * (width.min(height) as f32);
+    let r_top = top_radius_px.clamp(0.0, max_r);
+    let r_bot = bottom_radius_px.clamp(0.0, max_r);
+    if r_top <= 0.01 && r_bot <= 0.01 {
+        buf.fill(solid);
+        return;
+    }
+
+    let paint_corner_row = |row: &mut [u32], dist_y: f32, r: f32| {
+        row.fill(solid);
+        if r <= 0.01 || dist_y >= r {
+            return;
+        }
+        let cols = (r.ceil() as usize).min(width / 2 + 1).min(width);
+        let dy = r - dist_y;
+        for i in 0..cols {
+            let dist_x = i as f32 + 0.5;
+            if dist_x < r {
+                let d = (r - dist_x).hypot(dy);
+                let cov = (r + 0.5 - d).clamp(0.0, 1.0);
+                let a = (alpha as f32 * cov).round() as u8;
+                let px_val = (a as u32) << 24;
+                row[i] = px_val;
+                row[width - 1 - i] = px_val;
+            }
+        }
+    };
+
+    let top_rows = (r_top.ceil() as usize).min(height);
+    let bot_rows = (r_bot.ceil() as usize).min(height.saturating_sub(top_rows));
+    let mid_end = height - bot_rows;
+    if top_rows < mid_end {
+        buf[top_rows * width..mid_end * width].fill(solid);
+    }
+    for y in 0..top_rows {
+        let row = &mut buf[y * width..(y + 1) * width];
+        paint_corner_row(row, y as f32 + 0.5, r_top);
+    }
+    for y in mid_end..height {
+        let row = &mut buf[y * width..(y + 1) * width];
+        let dist_from_bottom = (height - 1 - y) as f32 + 0.5;
+        paint_corner_row(row, dist_from_bottom, r_bot);
+    }
+}
+
+pub(crate) fn query_modal_scrim_geometry(
+    parent_hwnd_raw: usize,
+    fallback_rect: fullscreen_anim::PhysicalRect,
+    scale_factor: f32,
+    system_window_frame: bool,
+    is_fullscreen: bool,
+) -> ModalScrimGeometry {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+        };
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow, IsZoomed};
+
+        if parent_hwnd_raw != 0 {
+            let hwnd = parent_hwnd_raw as HWND;
+            unsafe {
+                if IsWindow(hwnd) != 0 {
+                    let is_maximized = !is_fullscreen && IsZoomed(hwnd) != 0;
+                    let mut rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    let client_rect = if GetClientRect(hwnd, &mut rc) != 0 {
+                        let mut tl = POINT {
+                            x: rc.left,
+                            y: rc.top,
+                        };
+                        let mut br = POINT {
+                            x: rc.right,
+                            y: rc.bottom,
+                        };
+                        if ClientToScreen(hwnd, &mut tl) != 0 && ClientToScreen(hwnd, &mut br) != 0
+                        {
+                            fullscreen_anim::PhysicalRect::from_ltrb(tl.x, tl.y, br.x, br.y)
+                                .unwrap_or(fallback_rect)
+                        } else {
+                            fallback_rect
+                        }
+                    } else {
+                        fallback_rect
+                    };
+
+                    let mut ext_rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    let ext_rect = if DwmGetWindowAttribute(
+                        hwnd,
+                        DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                        (&raw mut ext_rc).cast(),
+                        std::mem::size_of::<RECT>() as u32,
+                    ) == 0
+                    {
+                        fullscreen_anim::PhysicalRect::from_ltrb(
+                            ext_rc.left,
+                            ext_rc.top,
+                            ext_rc.right,
+                            ext_rc.bottom,
+                        )
+                    } else {
+                        None
+                    };
+
+                    return compute_modal_scrim_geometry(
+                        client_rect,
+                        ext_rect,
+                        scale_factor,
+                        system_window_frame,
+                        is_maximized,
+                        is_fullscreen,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = parent_hwnd_raw;
+
+    compute_modal_scrim_geometry(
+        fallback_rect,
+        None,
+        scale_factor,
+        system_window_frame,
+        false,
+        is_fullscreen,
+    )
+}
+
+pub(crate) fn present_dimming_scrim_hwnd(
+    scrim_hwnd_raw: usize,
+    geom: ModalScrimGeometry,
+    alpha: u8,
+    background_test: bool,
+) {
+    present_dimming_scrim_hwnd_with_factor(scrim_hwnd_raw, geom, alpha, 255, background_test);
+}
+
+pub(crate) fn present_dimming_scrim_hwnd_with_factor(
+    scrim_hwnd_raw: usize,
+    geom: ModalScrimGeometry,
+    alpha: u8,
+    factor_alpha: u8,
+    background_test: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
+        use windows_sys::Win32::Graphics::Gdi::{
+            AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+            CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+            ReleaseDC, SelectObject,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HWND_BOTTOM, HWND_TOP, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SetWindowPos, ULW_ALPHA, UpdateLayeredWindow,
+        };
+
+        if scrim_hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = scrim_hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            if background_test {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    -30_500,
+                    -30_500,
+                    1,
+                    1,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                return;
+            }
+
+            let w = geom.rect.width.max(1);
+            let h = geom.rect.height.max(1);
+            let screen_dc = GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                return;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return;
+            }
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h; // top-down DIB
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let dib = CreateDIBSection(
+                screen_dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
+            if !dib.is_null() && !bits.is_null() {
+                let old_obj = SelectObject(mem_dc, dib.cast());
+                let pixel_len = (w as usize).saturating_mul(h as usize);
+                let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixel_len);
+                fill_rounded_scrim_premultiplied_bgra(
+                    pixels,
+                    w as usize,
+                    h as usize,
+                    geom.top_radius_px,
+                    geom.bottom_radius_px,
+                    alpha,
+                );
+                let pt_dst = POINT {
+                    x: geom.rect.left,
+                    y: geom.rect.top,
+                };
+                let size = SIZE { cx: w, cy: h };
+                let pt_src = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: factor_alpha,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let _ = UpdateLayeredWindow(
+                    hwnd, screen_dc, &pt_dst, &size, mem_dc, &pt_src, 0, &blend, ULW_ALPHA,
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SelectObject(mem_dc, old_obj);
+                let _ = DeleteObject(dib.cast());
+            } else if !dib.is_null() {
+                let _ = DeleteObject(dib.cast());
+            }
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (scrim_hwnd_raw, geom, alpha, factor_alpha, background_test);
+}
+
+pub(crate) fn set_dimming_scrim_opacity_factor(
+    scrim_hwnd_raw: usize,
+    factor_alpha: u8,
+    background_test: bool,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindow, ULW_ALPHA, UpdateLayeredWindow,
+        };
+
+        if scrim_hwnd_raw == 0 || background_test {
+            return false;
+        }
+        let hwnd = scrim_hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return false;
+            }
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: factor_alpha,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(
+                hwnd,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                &blend,
+                ULW_ALPHA,
+            ) != 0
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (scrim_hwnd_raw, factor_alpha, background_test);
+        false
+    }
+}
+
+pub(crate) fn set_dimming_scrim_passthrough(scrim_hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    if scrim_hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, WS_EX_TRANSPARENT,
+        };
+
+        let hwnd = scrim_hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let next = ex | (WS_EX_TRANSPARENT as isize);
+                if next != ex {
+                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = scrim_hwnd_raw;
+}
+
+pub(crate) fn sync_modal_overlay_hwnds(
+    popup_hwnd_raw: usize,
+    scrim_hwnd_raw: usize,
+    target_x_px: i32,
+    y_px: i32,
+    scrim_factor: u8,
+    background_test: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        };
+
+        if background_test {
+            return;
+        }
+        let _ = set_dimming_scrim_opacity_factor(scrim_hwnd_raw, scrim_factor, false);
+        if popup_hwnd_raw != 0 {
+            let hwnd = popup_hwnd_raw as HWND;
+            unsafe {
+                if IsWindow(hwnd) != 0 {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        target_x_px,
+                        y_px,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (
+        popup_hwnd_raw,
+        scrim_hwnd_raw,
+        target_x_px,
+        y_px,
+        scrim_factor,
+        background_test,
+    );
+}
+
+pub(crate) fn prepare_modal_exit_hwnds(
+    owner_hwnd_raw: usize,
+    scrim_hwnd_raw: usize,
+    popup_hwnd_raw: usize,
+    background_test: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HWND_TOP, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+            SetWindowPos,
+        };
+
+        set_window_enabled(owner_hwnd_raw, true);
+        set_dimming_scrim_passthrough(scrim_hwnd_raw);
+        if popup_hwnd_raw != 0 {
+            ensure_clickthrough_popup_hwnd(popup_hwnd_raw as HWND);
+        }
+        if background_test {
+            return;
+        }
+        unsafe {
+            if owner_hwnd_raw != 0 && IsWindow(owner_hwnd_raw as HWND) != 0 {
+                let owner = owner_hwnd_raw as HWND;
+                let _ = SetForegroundWindow(owner);
+                let _ = SetFocus(owner);
+            }
+            if scrim_hwnd_raw != 0 && IsWindow(scrim_hwnd_raw as HWND) != 0 {
+                let _ = SetWindowPos(
+                    scrim_hwnd_raw as HWND,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+            if popup_hwnd_raw != 0 && IsWindow(popup_hwnd_raw as HWND) != 0 {
+                let _ = SetWindowPos(
+                    popup_hwnd_raw as HWND,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (
+        owner_hwnd_raw,
+        scrim_hwnd_raw,
+        popup_hwnd_raw,
+        background_test,
+    );
+}

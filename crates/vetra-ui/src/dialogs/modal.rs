@@ -1,0 +1,447 @@
+use gpui::{App, Context, FocusHandle, IntoElement, KeyDownEvent, Render, SharedString, Window};
+use std::rc::Rc;
+use std::time::Instant;
+use vetra_core::{Language, map_key_to_us_qwerty};
+
+use crate::motion::{MODAL_SLIDE_OFFSET_PX, ModalMotionFrame, ModalMotionState};
+use crate::widgets::{Button, ButtonSize, ButtonVariant, DialogShell, UiPalette};
+use crate::{raw_window_hwnd_usize, sync_modal_overlay_hwnds};
+
+pub const MODAL_CONFIRM_DIALOG_WIDTH: f32 = 420.0;
+pub const MODAL_CONFIRM_DIALOG_HEIGHT: f32 = 172.0;
+pub const CLOSE_CONFIRM_DIALOG_WIDTH: f32 = MODAL_CONFIRM_DIALOG_WIDTH;
+pub const CLOSE_CONFIRM_DIALOG_HEIGHT: f32 = MODAL_CONFIRM_DIALOG_HEIGHT;
+
+#[derive(Clone)]
+pub struct ModalConfirmActionSpec {
+    pub id: &'static str,
+    pub label: SharedString,
+    pub variant: ButtonVariant,
+    pub on_confirm: Rc<dyn Fn(&mut App)>,
+}
+
+#[derive(Clone)]
+pub struct ModalConfirmSpec {
+    pub dialog_id: &'static str,
+    pub title: SharedString,
+    pub message: SharedString,
+    pub cancel_id: &'static str,
+    pub cancel_label: SharedString,
+    pub on_cancel: Rc<dyn Fn(&mut App)>,
+    pub actions: Vec<ModalConfirmActionSpec>,
+    /// Index across `[Cancel (0), actions[0] (1), actions[1] (2), ...]`.
+    pub initial_focus: usize,
+}
+
+impl ModalConfirmSpec {
+    pub fn close_multiple_windows(
+        language: Language,
+        on_close_window: Rc<dyn Fn(&mut App)>,
+        on_exit_browser: Rc<dyn Fn(&mut App)>,
+        on_cancel: Rc<dyn Fn(&mut App)>,
+    ) -> Self {
+        let strings = language.strings();
+        Self {
+            dialog_id: "close-confirm-dialog",
+            title: SharedString::from(strings.close_confirm_title),
+            message: SharedString::from(strings.close_confirm_message),
+            cancel_id: "close-confirm-cancel",
+            cancel_label: SharedString::from(strings.close_confirm_cancel),
+            on_cancel,
+            actions: vec![
+                ModalConfirmActionSpec {
+                    id: "close-confirm-window",
+                    label: SharedString::from(strings.close_confirm_close_window),
+                    variant: ButtonVariant::Secondary,
+                    on_confirm: on_close_window,
+                },
+                ModalConfirmActionSpec {
+                    id: "close-confirm-exit",
+                    label: SharedString::from(strings.close_confirm_exit_browser),
+                    variant: ButtonVariant::Danger,
+                    on_confirm: on_exit_browser,
+                },
+            ],
+            initial_focus: 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalConfirmKeyOutcome {
+    Focus(usize),
+    Trigger(usize),
+    Cancel,
+}
+
+pub fn resolve_modal_confirm_key(
+    current: usize,
+    button_count: usize,
+    key: &str,
+    shift: bool,
+    ctrl_or_alt_or_platform: bool,
+) -> Option<ModalConfirmKeyOutcome> {
+    if ctrl_or_alt_or_platform || button_count == 0 {
+        return None;
+    }
+    let cur = current % button_count;
+    let next = (cur + 1) % button_count;
+    let prev = (cur + button_count - 1) % button_count;
+    let canonical = map_key_to_us_qwerty(key).unwrap_or_else(|| key.to_ascii_lowercase());
+    match canonical.as_str() {
+        "escape" => Some(ModalConfirmKeyOutcome::Cancel),
+        "tab" => Some(ModalConfirmKeyOutcome::Focus(if shift {
+            prev
+        } else {
+            next
+        })),
+        "right" if !shift => Some(ModalConfirmKeyOutcome::Focus(next)),
+        "left" if !shift => Some(ModalConfirmKeyOutcome::Focus(prev)),
+        "enter" | "space" | " " if !shift => Some(ModalConfirmKeyOutcome::Trigger(cur)),
+        _ => None,
+    }
+}
+
+/// Reusable entrance/exit coordinator for owned modal `WindowKind::PopUp` views (`DialogShell` +
+/// per-pixel rounded backdrop dimming scrim). Synchronizes card opacity, off-borrow `HWND`
+/// vertical glide, scrim `SourceConstantAlpha`, single-dispatch action locking, and final window
+/// teardown across all modal dialogs.
+pub struct ModalOverlayDriver {
+    motion: ModalMotionState,
+    popup_hwnd_raw: usize,
+    scrim_hwnd_raw: usize,
+    host_attached: bool,
+    target_x_px: i32,
+    target_y_px: i32,
+    scale_factor: f32,
+    background_test: bool,
+    action_dispatched: bool,
+    last_synced: Option<(i32, u8)>,
+    on_exit_complete: Option<Rc<dyn Fn(&mut App)>>,
+}
+
+impl ModalOverlayDriver {
+    pub fn new(window: &Window, reduce_motion: bool) -> Self {
+        let scale_factor = window.scale_factor();
+        Self {
+            motion: ModalMotionState::new(Instant::now(), reduce_motion),
+            popup_hwnd_raw: raw_window_hwnd_usize(window),
+            scrim_hwnd_raw: 0,
+            host_attached: false,
+            target_x_px: 0,
+            target_y_px: 0,
+            scale_factor: if scale_factor.is_finite() && scale_factor > 0.01 {
+                scale_factor
+            } else {
+                1.0
+            },
+            background_test: false,
+            action_dispatched: false,
+            last_synced: None,
+            on_exit_complete: None,
+        }
+    }
+
+    pub fn initial_y_offset_px(reduce_motion: bool) -> f32 {
+        if reduce_motion {
+            0.0
+        } else {
+            MODAL_SLIDE_OFFSET_PX
+        }
+    }
+
+    pub fn attach_host(
+        &mut self,
+        popup_hwnd_raw: usize,
+        scrim_hwnd_raw: usize,
+        target_x_px: i32,
+        target_y_px: i32,
+        scale_factor: f32,
+        background_test: bool,
+        reduce_motion: bool,
+    ) {
+        if popup_hwnd_raw != 0 {
+            self.popup_hwnd_raw = popup_hwnd_raw;
+        }
+        self.scrim_hwnd_raw = scrim_hwnd_raw;
+        self.target_x_px = target_x_px;
+        self.target_y_px = target_y_px;
+        if scale_factor.is_finite() && scale_factor > 0.01 {
+            self.scale_factor = scale_factor;
+        }
+        self.background_test = background_test;
+        self.host_attached = true;
+        self.last_synced = None;
+        self.motion.restart_entrance(Instant::now(), reduce_motion);
+    }
+
+    pub fn can_accept_input(&self) -> bool {
+        !self.action_dispatched && !self.motion.is_closing()
+    }
+
+    pub fn try_dispatch_action(&mut self) -> bool {
+        if !self.can_accept_input() {
+            return false;
+        }
+        self.action_dispatched = true;
+        true
+    }
+
+    pub fn disarm_exit_callback(&mut self) {
+        self.on_exit_complete = None;
+    }
+
+    pub fn begin_exit<V: 'static>(
+        &mut self,
+        scrim_hwnd_raw: usize,
+        on_exit_complete: Rc<dyn Fn(&mut App)>,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> (bool, usize) {
+        self.action_dispatched = true;
+        if scrim_hwnd_raw != 0 {
+            self.scrim_hwnd_raw = scrim_hwnd_raw;
+        }
+        if self.popup_hwnd_raw == 0 {
+            self.popup_hwnd_raw = raw_window_hwnd_usize(window);
+        }
+        let reduce_motion = cx.reduce_motion();
+        let _ = self.motion.begin_close(Instant::now(), reduce_motion);
+        let frame = self.motion.step(Instant::now(), reduce_motion);
+        if frame.should_close {
+            self.on_exit_complete = None;
+            return (false, self.popup_hwnd_raw);
+        }
+        self.on_exit_complete = Some(on_exit_complete);
+        self.last_synced = None;
+        window.refresh();
+        cx.notify();
+        (true, self.popup_hwnd_raw)
+    }
+
+    pub fn step_in_render<V: 'static>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> ModalMotionFrame {
+        let frame = self.motion.step(Instant::now(), cx.reduce_motion());
+        if frame.should_close {
+            let cb = self.on_exit_complete.take();
+            window.remove_window();
+            if let Some(cb) = cb {
+                cb(cx);
+            }
+            return frame;
+        }
+
+        if self.host_attached {
+            let y_px = self.target_y_px + (frame.y_offset_px * self.scale_factor).round() as i32;
+            let scrim_factor = (frame.phase * 255.0).round().clamp(0.0, 255.0) as u8;
+            let key = (y_px, scrim_factor);
+            if self.last_synced != Some(key) {
+                self.last_synced = Some(key);
+                let popup_hwnd = self.popup_hwnd_raw;
+                let scrim_hwnd = self.scrim_hwnd_raw;
+                let x_px = self.target_x_px;
+                let bg_test = self.background_test;
+                cx.foreground_executor()
+                    .spawn(async move {
+                        sync_modal_overlay_hwnds(
+                            popup_hwnd,
+                            scrim_hwnd,
+                            x_px,
+                            y_px,
+                            scrim_factor,
+                            bg_test,
+                        );
+                    })
+                    .detach();
+            }
+        }
+
+        if frame.animating {
+            window.request_animation_frame();
+        }
+        frame
+    }
+}
+
+pub struct ModalConfirmDialogView {
+    focus_handle: FocusHandle,
+    palette: UiPalette,
+    spec: ModalConfirmSpec,
+    focused_button: usize,
+    overlay: ModalOverlayDriver,
+}
+
+pub type CloseConfirmDialogView = ModalConfirmDialogView;
+
+impl ModalConfirmDialogView {
+    pub fn new(
+        palette: UiPalette,
+        spec: ModalConfirmSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        let total = 1 + spec.actions.len();
+        let focused_button = spec.initial_focus.min(total.saturating_sub(1));
+        let overlay = ModalOverlayDriver::new(window, cx.reduce_motion());
+        Self {
+            focus_handle,
+            palette,
+            spec,
+            focused_button,
+            overlay,
+        }
+    }
+
+    pub fn focus_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.can_accept_input() {
+            self.focus_handle.focus(window, cx);
+        }
+    }
+
+    pub fn attach_host_overlay(
+        &mut self,
+        popup_hwnd_raw: usize,
+        scrim_hwnd_raw: usize,
+        target_x_px: i32,
+        target_y_px: i32,
+        scale_factor: f32,
+        background_test: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlay.attach_host(
+            popup_hwnd_raw,
+            scrim_hwnd_raw,
+            target_x_px,
+            target_y_px,
+            scale_factor,
+            background_test,
+            cx.reduce_motion(),
+        );
+    }
+
+    pub fn begin_exit_animation(
+        &mut self,
+        scrim_hwnd_raw: usize,
+        on_exit_complete: Rc<dyn Fn(&mut App)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (bool, usize) {
+        self.overlay
+            .begin_exit(scrim_hwnd_raw, on_exit_complete, window, cx)
+    }
+
+    pub fn disarm_exit_callback(&mut self) {
+        self.overlay.disarm_exit_callback();
+    }
+}
+
+impl Render for ModalConfirmDialogView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame = self.overlay.step_in_render(window, cx);
+        let closing = !self.overlay.can_accept_input();
+        let p = self.palette;
+        let total_buttons = 1 + self.spec.actions.len();
+        let focused_btn = self.focused_button.min(total_buttons.saturating_sub(1));
+        let on_cancel = self.spec.on_cancel.clone();
+        let on_cancel_key = on_cancel.clone();
+        let key_actions: Vec<Rc<dyn Fn(&mut App)>> = self
+            .spec
+            .actions
+            .iter()
+            .map(|a| a.on_confirm.clone())
+            .collect();
+
+        let cancel_btn = Button::new(self.spec.cancel_id, self.spec.cancel_label.clone())
+            .palette(p)
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Md)
+            .focused(focused_btn == 0)
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                if this.overlay.try_dispatch_action() {
+                    on_cancel(cx);
+                }
+            }));
+
+        let weak_entity = cx.entity().downgrade();
+        let mut shell = DialogShell::new(
+            self.spec.dialog_id,
+            self.focus_handle.clone(),
+            self.spec.title.clone(),
+        )
+        .description(self.spec.message.clone())
+        .palette(p)
+        .phase(frame.phase)
+        .closing(closing)
+        .on_key_down(move |event: &KeyDownEvent, _window, cx| {
+            let ks = &event.keystroke;
+            let has_mods = ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt;
+            let current = weak_entity
+                .read_with(cx, |this, _| this.focused_button)
+                .unwrap_or(0);
+            let Some(outcome) = resolve_modal_confirm_key(
+                current,
+                total_buttons,
+                &ks.key,
+                ks.modifiers.shift,
+                has_mods,
+            ) else {
+                return;
+            };
+            cx.stop_propagation();
+            match outcome {
+                ModalConfirmKeyOutcome::Focus(next) => {
+                    let _ = weak_entity.update(cx, |this, cx| {
+                        if this.overlay.can_accept_input() {
+                            this.focused_button = next;
+                            cx.notify();
+                        }
+                    });
+                }
+                ModalConfirmKeyOutcome::Cancel => {
+                    let allowed = weak_entity
+                        .update(cx, |this, _| this.overlay.try_dispatch_action())
+                        .unwrap_or(false);
+                    if allowed {
+                        on_cancel_key(cx);
+                    }
+                }
+                ModalConfirmKeyOutcome::Trigger(target) => {
+                    let allowed = weak_entity
+                        .update(cx, |this, _| this.overlay.try_dispatch_action())
+                        .unwrap_or(false);
+                    if allowed {
+                        if target == 0 {
+                            on_cancel_key(cx);
+                        } else if let Some(cb) = key_actions.get(target - 1) {
+                            cb(cx);
+                        }
+                    }
+                }
+            }
+        })
+        .footer_action(cancel_btn);
+
+        for (idx, action) in self.spec.actions.iter().enumerate() {
+            let slot = idx + 1;
+            let cb = action.on_confirm.clone();
+            let btn = Button::new(action.id, action.label.clone())
+                .palette(p)
+                .variant(action.variant)
+                .size(ButtonSize::Md)
+                .focused(focused_btn == slot)
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    if this.overlay.try_dispatch_action() {
+                        cb(cx);
+                    }
+                }));
+            shell = shell.footer_action(btn);
+        }
+
+        shell
+    }
+}
