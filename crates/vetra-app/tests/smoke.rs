@@ -442,11 +442,7 @@ fn launches_with_cef_engine_without_panics_or_extension_errors() {
     let (stayed_alive, stdout, stderr) = run_smoke_ext(
         "cef",
         Duration::from_secs(12),
-        &[
-            "CEF initialized",
-            "GPUI window opened",
-            "Ensuring initial tab loaded",
-        ],
+        &["CEF initialized", "GPUI window opened"],
         false,
     );
     assert!(
@@ -460,10 +456,6 @@ fn launches_with_cef_engine_without_panics_or_extension_errors() {
     assert!(
         stdout.contains("GPUI window opened"),
         "expected GPUI window to open\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
-    );
-    assert!(
-        stdout.contains("Ensuring initial tab loaded"),
-        "expected initial tab load\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         !stdout.contains("RefCell") && !stderr.contains("panicked") && !stderr.contains("FATAL"),
@@ -481,6 +473,13 @@ fn closes_tab_with_cef_engine_without_crash_or_hang() {
     let _live_guard = lock_live_smoke();
     let bin = env!("CARGO_BIN_EXE_vetra");
     let work_dir = unique_work_dir("close");
+    let profile_dir = work_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+    std::fs::write(
+        profile_dir.join("session.cfg"),
+        "active_index = 0\ntab = 0\tabout:blank\tBlank\n",
+    )
+    .expect("seed initial web tab");
 
     let stdout_path = work_dir.join("stdout.log");
     let stderr_path = work_dir.join("stderr.log");
@@ -504,7 +503,7 @@ fn closes_tab_with_cef_engine_without_crash_or_hang() {
     let ready_deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < ready_deadline {
         let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
-        if log.contains("GPUI window opened") {
+        if log.contains("GPUI window opened") && log.contains("TabId(1) loading=false") {
             break;
         }
         std::thread::sleep(Duration::from_millis(80));
@@ -588,6 +587,13 @@ fn full_tab_lifecycle_and_clean_exit_with_cef() {
     let _live_guard = lock_live_smoke();
     let bin = env!("CARGO_BIN_EXE_vetra");
     let work_dir = unique_work_dir("lifecycle");
+    let profile_dir = work_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+    std::fs::write(
+        profile_dir.join("session.cfg"),
+        "active_index = 0\ntab = 0\tabout:blank\tBlank\n",
+    )
+    .expect("seed initial web tab");
 
     let stdout_path = work_dir.join("stdout.log");
     let stderr_path = work_dir.join("stderr.log");
@@ -609,7 +615,7 @@ fn full_tab_lifecycle_and_clean_exit_with_cef() {
     let ready_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < ready_deadline {
         let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
-        if log.contains("GPUI window opened") {
+        if log.contains("GPUI window opened") && log.contains("TabId(1) loading=false") {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -784,6 +790,11 @@ fn intercepts_hotkey_right_after_launch_when_cef_child_hwnd_receives_key_event()
 
     // Pre-seed init.js before launching vetra so we test initial startup registration
     // (without any Alt-Tab or hot-reload) when the CEF child HWND receives key events.
+    std::fs::write(
+        profile_dir.join("session.cfg"),
+        "active_index = 0\ntab = 0\tabout:blank\tBlank\n",
+    )
+    .expect("seed initial web tab");
     std::fs::write(
         profile_dir.join("init.js"),
         r#"
@@ -975,6 +986,11 @@ fn starts_with_tab_bar_hidden_when_auto_hide_enabled_in_settings() {
     std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
     std::fs::write(profile_dir.join("settings.cfg"), "auto_hide_tabs = true\n")
         .expect("write startup settings.cfg");
+    std::fs::write(
+        profile_dir.join("session.cfg"),
+        "active_index = 0\ntab = 0\tabout:blank\tBlank\n",
+    )
+    .expect("seed initial web tab");
 
     let stdout_path = work_dir.join("stdout.log");
     let stderr_path = work_dir.join("stderr.log");
@@ -1084,6 +1100,11 @@ fn opens_settings_and_about_as_tabs_and_hides_cef_child_hwnd() {
     let work_dir = unique_work_dir("internal-tabs");
     let profile_dir = work_dir.join("profile");
     std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+    std::fs::write(
+        profile_dir.join("session.cfg"),
+        "active_index = 0\ntab = 0\tabout:blank\tBlank\n",
+    )
+    .expect("seed initial web tab");
 
     let stdout_path = work_dir.join("stdout.log");
     let stderr_path = work_dir.join("stderr.log");
@@ -1224,7 +1245,7 @@ vetra.log("smoke-internal-credits");
     std::fs::write(
         profile_dir.join("init.js"),
         r#"
-vetra.tabs.activate(3);
+vetra.tabs.activate(2);
 vetra.log("smoke-internal-about-ru");
 "#,
     )
@@ -1247,7 +1268,7 @@ vetra.log("smoke-internal-about-ru");
     std::fs::write(
         profile_dir.join("init.js"),
         r#"
-vetra.tabs.activate(2);
+vetra.tabs.activate(1);
 vetra.log("smoke-internal-settings-ru");
 "#,
     )
@@ -1554,14 +1575,14 @@ vetra.log("smoke-favicon-svg-opened");
         "expected post-onload dynamic iframe to be fetched by CEF\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert_eq!(
-        stdout.matches("Tab TabId(3) loading=true").count(),
+        stdout.matches("Tab TabId(2) loading=true").count(),
         1,
-        "expected TabId(3) spinner to start once for main frame and NOT re-trigger on post-onload iframe\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "expected TabId(2) spinner to start once for main frame and NOT re-trigger on post-onload iframe\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert_eq!(
-        stdout.matches("Tab TabId(3) loading=false").count(),
+        stdout.matches("Tab TabId(2) loading=false").count(),
         1,
-        "expected TabId(3) spinner to finish once for main frame without iframe flicker\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "expected TabId(2) spinner to finish once for main frame without iframe flicker\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         !stdout.contains("RefCell")
@@ -1727,6 +1748,11 @@ document.addEventListener('fullscreenchange', () => {
     let work_dir = unique_work_dir("fullscreen");
     let profile_dir = work_dir.join("profile");
     std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+    std::fs::write(
+        profile_dir.join("session.cfg"),
+        "active_index = 0\ntab = 0\tabout:blank\tBlank\n",
+    )
+    .expect("seed initial web tab");
 
     let stdout_path = work_dir.join("stdout.log");
     let stderr_path = work_dir.join("stderr.log");
@@ -2419,7 +2445,7 @@ fn restores_previous_tabs_on_startup_by_default_and_skips_when_disabled_in_cef()
 vetra.tabs.navigate("http://127.0.0.1:{port}/alpha");
 vetra.tabs.open("http://127.0.0.1:{port}/beta");
 vetra.tabs.open("vetra://about");
-vetra.tabs.activate(2);
+vetra.tabs.activate(1);
 vetra.log("smoke-session-seeded");
 "#
         ),
@@ -2526,18 +2552,18 @@ vetra.log("smoke-restored-tab0");
     std::fs::write(
         profile_dir.join("init.js"),
         r#"
-vetra.tabs.activate(3);
-vetra.log("smoke-restored-tab3");
+vetra.tabs.activate(2);
+vetra.log("smoke-restored-tab2");
 "#,
     )
-    .expect("activate tab 3");
+    .expect("activate tab 2");
 
-    let mut restored_tab3_about = false;
+    let mut restored_tab2_about = false;
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
         let log = std::fs::read_to_string(&stdout2_path).unwrap_or_default();
-        if log.contains("smoke-restored-tab3") && read_window_title(hwnd2) == "About • Vetra" {
-            restored_tab3_about = true;
+        if log.contains("smoke-restored-tab2") && read_window_title(hwnd2) == "About • Vetra" {
+            restored_tab2_about = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(80));
@@ -2588,11 +2614,11 @@ vetra.log("smoke-restored-tab3");
         std::thread::sleep(Duration::from_millis(80));
     }
 
-    // Try activating index 3 (which existed only in the 4-tab saved session).
+    // Try activating index 2 (which existed only in the 3-tab saved session).
     std::fs::write(
         profile_dir.join("init.js"),
         r#"
-vetra.tabs.activate(3);
+vetra.tabs.activate(2);
 vetra.log("smoke-disabled-restore-checked");
 "#,
     )
@@ -2638,11 +2664,11 @@ vetra.log("smoke-disabled-restore-checked");
         "launch 1 failed to seed session or close cleanly (seeded={seeded_beta_title}, clean1={clean1})\nSESSION:\n{saved_session_raw}\nSTDOUT1:\n{stdout1}\nSTDERR1:\n{stderr1}"
     );
     assert!(
-        saved_session_raw.contains("active_index = 2")
+        saved_session_raw.contains("active_index = 1")
             && saved_session_raw.contains("/alpha")
             && saved_session_raw.contains("/beta")
             && saved_session_raw.contains("vetra://about"),
-        "expected session.cfg to persist all tabs and active_index = 2, got:\n{saved_session_raw}"
+        "expected session.cfg to persist all tabs and active_index = 1, got:\n{saved_session_raw}"
     );
     assert!(
         cached_alpha_favicon,
@@ -2652,9 +2678,9 @@ vetra.log("smoke-disabled-restore-checked");
         restored_active_beta
             && alpha_stayed_unloaded_on_boot
             && restored_tab0_alpha
-            && restored_tab3_about
+            && restored_tab2_about
             && clean2,
-        "launch 2 restore checks failed (active_beta={restored_active_beta}, alpha_lazy={alpha_stayed_unloaded_on_boot}, tab0={restored_tab0_alpha}, tab3_about={restored_tab3_about}, clean2={clean2})\nSTDOUT2:\n{stdout2}\nSTDERR2:\n{stderr2}"
+        "launch 2 restore checks failed (active_beta={restored_active_beta}, alpha_lazy={alpha_stayed_unloaded_on_boot}, tab0={restored_tab0_alpha}, tab2_about={restored_tab2_about}, clean2={clean2})\nSTDOUT2:\n{stdout2}\nSTDERR2:\n{stderr2}"
     );
     assert!(
         disabled_probe_ran
@@ -3659,6 +3685,11 @@ fn switches_live_cef_tabs_with_overlapped_z_order_and_unclipped_host() {
     let work_dir = unique_work_dir("tab-switch-flicker");
     let profile_dir = work_dir.join("profile");
     std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+    std::fs::write(
+        profile_dir.join("session.cfg"),
+        "active_index = 0\ntab = 0\tabout:blank\tBlank\n",
+    )
+    .expect("seed initial web tab");
 
     let stdout_path = work_dir.join("stdout.log");
     let stderr_path = work_dir.join("stderr.log");
@@ -3716,14 +3747,10 @@ fn switches_live_cef_tabs_with_overlapped_z_order_and_unclipped_host() {
         let host_style = unsafe { GetWindowLongPtrW(gpui_hwnd, GWL_STYLE) };
         host_clips_children = (host_style & (WS_CLIPCHILDREN as isize)) != 0;
 
-        // Open a second live web tab (`chrome://version` loads locally with zero network dependency)
-        // and remove the default unloaded middle tab so closing either live tab switches directly
-        // to the other live tab.
+        // Open a second live web tab (`chrome://version` loads locally with zero network dependency).
         std::fs::write(
             profile_dir.join("init.js"),
             r#"
-vetra.tabs.activate(1);
-vetra.tabs.closeActive();
 vetra.tabs.open("chrome://version");
 vetra.log("smoke-switch-opened-tab1");
 "#,
@@ -3926,6 +3953,11 @@ fn tab_context_menu_unloads_active_tab_to_placeholder_reloads_and_respects_auto_
     let work_dir = unique_work_dir("tab-context-menu");
     let profile_dir = work_dir.join("profile");
     std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
+    std::fs::write(
+        profile_dir.join("session.cfg"),
+        "active_index = 0\ntab = 0\tabout:blank\tBlank\n",
+    )
+    .expect("seed initial web tab");
 
     let stdout_path = work_dir.join("stdout.log");
     let stderr_path = work_dir.join("stderr.log");
@@ -4189,6 +4221,11 @@ fn custom_shortcut_settings_intercept_in_cef_and_hot_reload_live() {
         "auto_load_unloaded_tabs = false\nshortcut.new_tab = F9\n",
     )
     .expect("write initial settings.cfg");
+    std::fs::write(
+        profile_dir.join("session.cfg"),
+        "active_index = 0\ntab = 0\tabout:blank\tBlank\n",
+    )
+    .expect("seed initial web tab");
 
     let stdout_path = work_dir.join("stdout.log");
     let stderr_path = work_dir.join("stderr.log");
@@ -4291,28 +4328,29 @@ fn custom_shortcut_settings_intercept_in_cef_and_hot_reload_live() {
         );
     };
 
-    // 1. Press custom `shortcut.new_tab = F9` inside focused CEF child HWND -> opens TabId(3)
-    //    (TabId(1) and TabId(2) are the two initial startup tabs).
+    // 1. Press custom `shortcut.new_tab = F9` inside focused CEF child HWND -> opens TabId(2)
+    //    (`vetra://newtab`, hiding TabId(1)'s CEF child HWND).
     std::thread::sleep(Duration::from_millis(120));
     focus_and_press(VK_F9, 0x0043_0001);
 
-    let tab3_deadline = Instant::now() + Duration::from_secs(8);
-    let mut tab3_ready = false;
-    while Instant::now() < tab3_deadline {
+    let tab2_deadline = Instant::now() + Duration::from_secs(8);
+    let mut tab2_ready = false;
+    while Instant::now() < tab2_deadline {
         if child.try_wait().expect("poll child").is_some() {
             break;
         }
         let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
-        if log.contains("TabId(3) loading=false") {
-            let cur_cef = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
-            if !cur_cef.is_null() {
-                tab3_ready = true;
-                break;
-            }
+        if log.contains("Intercepted browser shortcut in CEF")
+            && log.contains("f9")
+            && log.contains("Activated tab")
+            && log.contains("TabId(2)")
+        {
+            tab2_ready = true;
+            break;
         }
         std::thread::sleep(Duration::from_millis(80));
     }
-    if !tab3_ready {
+    if !tab2_ready {
         let _ = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .stdout(Stdio::null())
@@ -4322,14 +4360,14 @@ fn custom_shortcut_settings_intercept_in_cef_and_hot_reload_live() {
         let _ = child.wait();
     }
     assert!(
-        tab3_ready,
-        "expected custom shortcut.new_tab = F9 intercepted in CEF to open and load TabId(3)!\nSTDOUT:\n{}\nSTDERR:\n{}",
+        tab2_ready,
+        "expected custom shortcut.new_tab = F9 intercepted in CEF to open TabId(2) (vetra://newtab)!\nSTDOUT:\n{}\nSTDERR:\n{}",
         std::fs::read_to_string(&stdout_path).unwrap_or_default(),
         std::fs::read_to_string(&stderr_path).unwrap_or_default(),
     );
 
-    // 2. Hot-reload `settings.cfg` adding `shortcut.unload_tab = F8`, wait for reload,
-    //    then press F8 inside TabId(3)'s CEF child HWND -> unloads TabId(3) into placeholder.
+    // 2. Hot-reload `settings.cfg` adding `shortcut.unload_tab = F8`, switch back to live TabId(1),
+    //    then press F8 inside TabId(1)'s CEF child HWND -> unloads TabId(1) into placeholder.
     std::fs::write(
         &settings_path,
         "auto_load_unloaded_tabs = false\nshortcut.new_tab = F9\nshortcut.unload_tab = F8\n",
@@ -4360,7 +4398,28 @@ fn custom_shortcut_settings_intercept_in_cef_and_hot_reload_live() {
         "expected settings.cfg hot-reload after updating shortcuts"
     );
 
-    // Wait past TAB_SWITCH_HIDE_GRACE (120ms) so outgoing TabId(1) is hidden and TabId(3) is sole visible CEF HWND.
+    std::fs::write(
+        profile_dir.join("init.js"),
+        "vetra.tabs.activate(0);\nvetra.log(\"smoke-reactivated-tab0\");\n",
+    )
+    .expect("reactivate live tab 0");
+    let reactivate_deadline = Instant::now() + Duration::from_secs(5);
+    let mut tab0_visible_again = false;
+    while Instant::now() < reactivate_deadline {
+        let log = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        if log.contains("smoke-reactivated-tab0")
+            && !find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid)).is_null()
+        {
+            tab0_visible_again = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(
+        tab0_visible_again,
+        "expected TabId(1) CEF child HWND to reappear after reactivating tab 0"
+    );
+
     std::thread::sleep(Duration::from_millis(200));
     focus_and_press(VK_F8, 0x0042_0001);
 
