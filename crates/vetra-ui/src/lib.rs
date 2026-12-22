@@ -32,13 +32,15 @@ use vetra_core::{
     ShortcutBindings, StyleSheet, TabId, TabLifecycle, TextInputState, format_shortcut,
     map_key_to_us_qwerty, parse_stylesheet,
 };
-use vetra_engine::{EngineEvent, PumpWakeSignal, ViewportRect, WebEngine};
+use vetra_engine::{EngineEvent, NavigationHistoryEntry, PumpWakeSignal, ViewportRect, WebEngine};
 
 use crate::dialogs::{
     FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH,
-    MenuPopupView, TAB_CONTEXT_MENU_HEIGHT, TAB_CONTEXT_MENU_WIDTH, TabContextAction,
-    TabContextMenuView, clamp_context_menu_origin, fullscreen_toast_copy,
-    measure_fullscreen_toast_width, resolve_tab_context_menu_flags, resolve_tab_context_menu_hints,
+    MenuPopupView, NAV_HISTORY_MENU_WIDTH, NavHistoryDirection, NavHistoryMenuAction,
+    NavHistoryMenuEntry, NavHistoryMenuView, TAB_CONTEXT_MENU_HEIGHT, TAB_CONTEXT_MENU_WIDTH,
+    TabContextAction, TabContextMenuView, clamp_context_menu_origin,
+    compute_nav_history_menu_height, fullscreen_toast_copy, measure_fullscreen_toast_width,
+    resolve_tab_context_menu_flags, resolve_tab_context_menu_hints,
 };
 use crate::fullscreen_anim::{
     DwmFullscreenAnimator, DwmTransitionRequest, DwmTransitionStyle, PhysicalRect,
@@ -62,9 +64,10 @@ use crate::style_bridge::{
     resolve_css_motion_springs, resolve_interactive_style,
 };
 use crate::widgets::{
-    IconGlyph, SelectState, SliderChangeEvent, SmoothScrollHandle, TabStripScrollOverlay, UiLabel,
-    UiPalette, VectorIcon, keyboard_scroll_target_top, new_smooth_scroll_handle,
-    resolve_optical_baseline_delta, sync_window_hover_state, system_prefers_overlay_scrollbars,
+    AnimatedHorizontalReveal, IconGlyph, SelectState, SliderChangeEvent, SmoothScrollHandle,
+    TabStripScrollOverlay, UiLabel, UiPalette, VectorIcon, keyboard_scroll_target_top,
+    new_smooth_scroll_handle, resolve_optical_baseline_delta, sync_window_hover_state,
+    system_prefers_overlay_scrollbars,
 };
 
 const APP_NAME: &str = "Vetra";
@@ -88,7 +91,39 @@ const TAB_SCROLL_HOLD_INITIAL_DELAY: Duration = Duration::from_millis(300);
 const TAB_SCROLL_HOLD_REPEAT_INTERVAL: Duration = Duration::from_millis(60);
 const TAB_SPINNER_PERIOD_MS: u64 = 800;
 const NAV_CONTROL_INNER_HEIGHT_PX: f32 = 18.0;
+const NAV_HISTORY_HOLD_DELAY: Duration = Duration::from_millis(380);
+const NAV_HISTORY_DRAG_DOWN_THRESHOLD_PX: f32 = 6.0;
+const NAV_HISTORY_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(250);
+const NAV_HISTORY_CONTEXT_CURSOR_OFFSET_PX: f32 = 2.0;
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, Copy)]
+struct NavButtonPressState {
+    direction: NavHistoryDirection,
+    start_pos: Point<Pixels>,
+    tab_id: Option<TabId>,
+    can_nav: bool,
+    menu_opened: bool,
+    generation: u64,
+}
+
+fn should_show_nav_button(can_nav: bool, hide_when_empty: bool) -> bool {
+    !hide_when_empty || can_nav
+}
+
+fn should_trigger_nav_drag_menu(start_y: f32, current_y: f32) -> bool {
+    (current_y - start_y) >= NAV_HISTORY_DRAG_DOWN_THRESHOLD_PX
+}
+
+fn was_nav_menu_recently_closed(
+    closed_at: Option<(NavHistoryDirection, Instant)>,
+    direction: NavHistoryDirection,
+    now: Instant,
+) -> bool {
+    closed_at.is_some_and(|(dir, at)| {
+        dir == direction && now.saturating_duration_since(at) <= NAV_HISTORY_TOGGLE_DEBOUNCE
+    })
+}
 
 fn stylesheet_has_base_id_rule(stylesheet: &StyleSheet, id: &str) -> bool {
     stylesheet.rules.iter().any(|rule| {
@@ -1193,19 +1228,158 @@ fn show_window_in_background_test_mode(hwnd_raw: usize) {
     }
 }
 
-fn show_popup_in_background_test_mode(
+fn align_popup_hwnd_origin_for_cursor(
+    cursor_x: i32,
+    cursor_y: i32,
+    win_w: i32,
+    win_h: i32,
+    area_left: i32,
+    area_top: i32,
+    area_right: i32,
+    area_bottom: i32,
+    offset_px: i32,
+) -> (i32, i32) {
+    let margin = offset_px.max(4);
+    let x = if cursor_x + offset_px + win_w > area_right - margin {
+        (cursor_x - offset_px - win_w).max(area_left + margin)
+    } else {
+        (cursor_x + offset_px).max(area_left + margin)
+    };
+    let y = if cursor_y + offset_px + win_h > area_bottom - margin {
+        (cursor_y - offset_px - win_h).max(area_top + margin)
+    } else {
+        (cursor_y + offset_px).max(area_top + margin)
+    };
+    (x, y)
+}
+
+fn capture_cursor_screen_pos() -> Option<(i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+        let mut pt = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            return Some((pt.x, pt.y));
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+fn client_point_to_screen_px(
     hwnd_raw: usize,
+    x_logical: f32,
+    y_logical: f32,
+    scale_factor: f32,
+) -> Option<(i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, POINT};
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+
+        if hwnd_raw == 0 {
+            return None;
+        }
+        let hwnd = hwnd_raw as HWND;
+        let s = if scale_factor.is_finite() && scale_factor > 0.01 {
+            scale_factor
+        } else {
+            1.0
+        };
+        let mut pt = POINT {
+            x: (x_logical * s).round() as i32,
+            y: (y_logical * s).round() as i32,
+        };
+        unsafe {
+            if IsWindow(hwnd) == 0 || ClientToScreen(hwnd, &mut pt) == 0 {
+                return None;
+            }
+        }
+        Some((pt.x, pt.y))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, x_logical, y_logical, scale_factor);
+        None
+    }
+}
+
+fn is_point_inside_hwnd_rect(hwnd_raw: usize, x: i32, y: i32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
+
+        if hwnd_raw == 0 {
+            return false;
+        }
+        let hwnd = hwnd_raw as HWND;
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            if IsWindow(hwnd) == 0 || GetWindowRect(hwnd, &mut wr) == 0 {
+                return false;
+            }
+        }
+        x >= wr.left && x < wr.right && y >= wr.top && y < wr.bottom
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, x, y);
+        false
+    }
+}
+
+fn any_mouse_button_down() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+        };
+
+        unsafe {
+            (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0
+                || (GetAsyncKeyState(VK_MBUTTON as i32) as u16 & 0x8000) != 0
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Converts a `WindowKind::PopUp` window created by `gpui_platform_windows 0.3` (which uses
+/// `WS_OVERLAPPED` and leaves an invisible 16x39px non-client frame) into a true frameless
+/// `WS_POPUP` menu with `WS_EX_NOACTIVATE` + `MA_NOACTIVATE`, placed 1:1 at device-pixel bounds.
+#[allow(clippy::too_many_arguments)]
+fn configure_frameless_popup_menu_hwnd(
+    hwnd_raw: usize,
+    target_x_px: i32,
+    target_y_px: i32,
     width_logical: f32,
     height_logical: f32,
     scale_factor: f32,
+    background_test: bool,
 ) {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, HWND_BOTTOM, IsWindow, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_BOTTOM, HWND_TOPMOST, IsWindow,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
+            WS_BORDER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
         };
 
         if hwnd_raw == 0 {
@@ -1216,12 +1390,108 @@ fn show_popup_in_background_test_mode(
             if IsWindow(hwnd) == 0 {
                 return;
             }
-            ensure_noactivate_popup_hwnd(hwnd);
+            let frame_bits = (WS_CAPTION
+                | WS_THICKFRAME
+                | WS_BORDER
+                | WS_SYSMENU
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX) as isize;
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let new_style = (style & !frame_bits) | (WS_POPUP as isize);
+            if new_style != style {
+                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
+            }
+
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let new_ex_style = (ex_style & !(WS_EX_APPWINDOW as isize))
                 | (WS_EX_TOOLWINDOW as isize)
                 | (WS_EX_NOACTIVATE as isize);
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+            if new_ex_style != ex_style {
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+            }
+            ensure_noactivate_popup_hwnd(hwnd);
+
+            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
+                scale_factor
+            } else {
+                1.0
+            };
+            let w_px = (width_logical * s).round().max(1.0) as i32;
+            let h_px = (height_logical * s).round().max(1.0) as i32;
+            let (pos_x, pos_y, z_order) = if background_test {
+                (-30_500, -30_500, HWND_BOTTOM)
+            } else {
+                (target_x_px, target_y_px, HWND_TOPMOST)
+            };
+            let _ = SetWindowPos(
+                hwnd,
+                z_order,
+                pos_x,
+                pos_y,
+                w_px,
+                h_px,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (
+        hwnd_raw,
+        target_x_px,
+        target_y_px,
+        width_logical,
+        height_logical,
+        scale_factor,
+        background_test,
+    );
+}
+
+fn was_menu_recently_closed(closed_at: Option<Instant>, now: Instant) -> bool {
+    closed_at.is_some_and(|at| now.saturating_duration_since(at) <= NAV_HISTORY_TOGGLE_DEBOUNCE)
+}
+
+fn align_popup_hwnd_origin_for_anchor(
+    anchor_x: i32,
+    anchor_y: i32,
+    win_w: i32,
+    win_h: i32,
+    area_left: i32,
+    area_top: i32,
+    area_right: i32,
+    area_bottom: i32,
+) -> (i32, i32) {
+    let margin = 4;
+    let max_right = area_right - margin;
+    let max_bottom = area_bottom - margin;
+    let x = if anchor_x + win_w > max_right {
+        (max_right - win_w).max(area_left + margin)
+    } else {
+        anchor_x.max(area_left + margin)
+    };
+    let y = if anchor_y + win_h > max_bottom {
+        (anchor_y - win_h).max(area_top + margin)
+    } else {
+        anchor_y.max(area_top + margin)
+    };
+    (x, y)
+}
+
+fn resize_popup_hwnd(hwnd_raw: usize, width_logical: f32, height_logical: f32, scale_factor: f32) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
             let s = if scale_factor.is_finite() && scale_factor > 0.01 {
                 scale_factor
             } else {
@@ -1231,19 +1501,17 @@ fn show_popup_in_background_test_mode(
             let h = (height_logical * s).round().max(1.0) as i32;
             let _ = SetWindowPos(
                 hwnd,
-                HWND_BOTTOM,
-                -30_500,
-                -30_500,
+                std::ptr::null_mut(),
+                0,
+                0,
                 w,
                 h,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
             );
         }
     }
     #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (hwnd_raw, width_logical, height_logical, scale_factor);
-    }
+    let _ = (hwnd_raw, width_logical, height_logical, scale_factor);
 }
 
 fn ensure_initial_window_maximized(hwnd_raw: usize) {
@@ -2442,10 +2710,23 @@ struct VetraWindow {
     menu_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     menu_popup_opening: bool,
     menu_window: Option<WindowHandle<MenuPopupView>>,
+    menu_popup_closed_at: Option<Instant>,
+    popup_dismiss_watcher_gen: u64,
     right_pressed_tab: Option<TabId>,
     middle_pressed_tab: Option<TabId>,
     tab_context_menu_opening: bool,
     tab_context_menu_window: Option<WindowHandle<TabContextMenuView>>,
+    nav_back_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    nav_fwd_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    right_pressed_nav: Option<NavHistoryDirection>,
+    nav_press_state: Option<NavButtonPressState>,
+    nav_press_generation: u64,
+    nav_hold_task: Rc<RefCell<Option<gpui::Task<()>>>>,
+    nav_history_menu_opening: bool,
+    nav_history_menu_window: Option<WindowHandle<NavHistoryMenuView>>,
+    nav_history_menu_context: Option<(Option<TabId>, NavHistoryDirection)>,
+    nav_history_menu_closed_at: Option<(NavHistoryDirection, Instant)>,
+    nav_history_cache: HashMap<TabId, (Vec<NavigationHistoryEntry>, Vec<NavigationHistoryEntry>)>,
     fullscreen_toast_opening: bool,
     fullscreen_toast_dismissed_in_trigger: bool,
     fullscreen_toast_width_px: f32,
@@ -2596,8 +2877,15 @@ impl VetraWindow {
         focus_handle.focus(window, cx);
 
         cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() && this.select_state.dismiss() {
-                cx.notify();
+            if !window.is_window_active() {
+                let mut changed = this.select_state.dismiss();
+                if this.is_any_popup_menu_open(cx) {
+                    this.close_all_popup_menus(cx);
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
             }
         })
         .detach();
@@ -2766,10 +3054,23 @@ impl VetraWindow {
             menu_btn_bounds: Rc::new(RefCell::new(None)),
             menu_popup_opening: false,
             menu_window: None,
+            menu_popup_closed_at: None,
+            popup_dismiss_watcher_gen: 0,
             right_pressed_tab: None,
             middle_pressed_tab: None,
             tab_context_menu_opening: false,
             tab_context_menu_window: None,
+            nav_back_btn_bounds: Rc::new(RefCell::new(None)),
+            nav_fwd_btn_bounds: Rc::new(RefCell::new(None)),
+            right_pressed_nav: None,
+            nav_press_state: None,
+            nav_press_generation: 0,
+            nav_hold_task: Rc::new(RefCell::new(None)),
+            nav_history_menu_opening: false,
+            nav_history_menu_window: None,
+            nav_history_menu_context: None,
+            nav_history_menu_closed_at: None,
+            nav_history_cache: HashMap::new(),
             fullscreen_toast_opening: false,
             fullscreen_toast_dismissed_in_trigger: false,
             fullscreen_toast_width_px: 280.0,
@@ -3324,13 +3625,41 @@ impl VetraWindow {
                             || tab.can_go_forward != can_go_forward)
                     {
                         let loading_changed = tab.is_loading != is_loading;
+                        let nav_state_changed = tab.can_go_back != can_go_back
+                            || tab.can_go_forward != can_go_forward;
                         tab.is_loading = is_loading;
                         tab.can_go_back = can_go_back;
                         tab.can_go_forward = can_go_forward;
                         if loading_changed {
                             debug!("Tab {tab_id:?} loading={is_loading}");
                         }
+                        if nav_state_changed || (loading_changed && !is_loading) {
+                            let _ = self.engine.request_history(tab_id);
+                        }
                         needs_redraw = true;
+                    }
+                }
+                EngineEvent::HistoryEntriesReceived {
+                    tab_id,
+                    back,
+                    forward,
+                } => {
+                    self.nav_history_cache
+                        .insert(tab_id, (back, forward));
+                    if let Some((Some(menu_tab_id), dir)) = self.nav_history_menu_context
+                        && menu_tab_id == tab_id
+                        && let Some(handle) = self.nav_history_menu_window
+                    {
+                        let entries = self.build_nav_history_menu_entries(tab_id, dir, cx);
+                        let new_h = compute_nav_history_menu_height(entries.len());
+                        let mut hwnd_info = None;
+                        let _ = handle.update(cx, |view, win, cx| {
+                            view.set_entries(entries, cx);
+                            hwnd_info = Some((raw_window_hwnd_usize(win), win.scale_factor()));
+                        });
+                        if let Some((hwnd_raw, sf)) = hwnd_info {
+                            resize_popup_hwnd(hwnd_raw, NAV_HISTORY_MENU_WIDTH, new_h, sf);
+                        }
                     }
                 }
                 EngineEvent::FaviconChanged { tab_id, png_bytes } => {
@@ -4111,6 +4440,9 @@ impl VetraWindow {
             if let Some(tab_menu) = self.tab_context_menu_window {
                 let _ = tab_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
             }
+            if let Some(nav_menu) = self.nav_history_menu_window {
+                let _ = nav_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+            }
             if let Some(toast) = self.fullscreen_toast_window {
                 let mut new_w = None;
                 let _ = toast.update(cx, |view, win, cx| {
@@ -4150,6 +4482,9 @@ impl VetraWindow {
         }
         if let Some(tab_menu) = self.tab_context_menu_window {
             let _ = tab_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(nav_menu) = self.nav_history_menu_window {
+            let _ = nav_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
         if let Some(toast) = self.fullscreen_toast_window {
             let mut new_w = None;
@@ -4381,8 +4716,30 @@ impl VetraWindow {
         })
     }
 
+    fn is_nav_history_menu_open(&self, cx: &App) -> bool {
+        if self.nav_history_menu_opening {
+            return true;
+        }
+        self.nav_history_menu_window.is_some_and(|handle| {
+            cx.windows()
+                .iter()
+                .any(|win| win.window_id() == handle.window_id())
+        })
+    }
+
     fn is_any_popup_menu_open(&self, cx: &App) -> bool {
-        self.is_menu_popup_open(cx) || self.is_tab_context_menu_open(cx)
+        self.is_menu_popup_open(cx)
+            || self.is_tab_context_menu_open(cx)
+            || self.is_nav_history_menu_open(cx)
+    }
+
+    fn close_menu_popup(&mut self, cx: &mut Context<Self>) {
+        self.menu_popup_opening = false;
+        if let Some(existing) = self.menu_window.take() {
+            let _ = existing.update(cx, |_, win, _| {
+                win.remove_window();
+            });
+        }
     }
 
     fn close_tab_context_menu(&mut self, cx: &mut Context<Self>) {
@@ -4392,6 +4749,427 @@ impl VetraWindow {
                 win.remove_window();
             });
         }
+    }
+
+    fn close_nav_history_menu(&mut self, cx: &mut Context<Self>) {
+        self.nav_history_menu_opening = false;
+        self.nav_history_menu_context = None;
+        if let Some(existing) = self.nav_history_menu_window.take() {
+            let _ = existing.update(cx, |_, win, _| {
+                win.remove_window();
+            });
+        }
+    }
+
+    fn close_all_popup_menus(&mut self, cx: &mut Context<Self>) {
+        self.popup_dismiss_watcher_gen = self.popup_dismiss_watcher_gen.wrapping_add(1);
+        self.close_menu_popup(cx);
+        self.close_tab_context_menu(cx);
+        self.close_nav_history_menu(cx);
+    }
+
+    fn dismiss_all_popup_menus_from_outside_click(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if self.is_menu_popup_open(cx) {
+            self.menu_popup_closed_at = Some(now);
+        }
+        if let Some((_, dir)) = self.nav_history_menu_context
+            && self.is_nav_history_menu_open(cx)
+        {
+            self.nav_history_menu_closed_at = Some((dir, now));
+        }
+        self.close_all_popup_menus(cx);
+        cx.notify();
+    }
+
+    fn spawn_popup_dismiss_watcher(&mut self, popup_hwnd: usize, cx: &mut Context<Self>) {
+        if popup_hwnd == 0 || !cfg!(target_os = "windows") {
+            return;
+        }
+        self.popup_dismiss_watcher_gen = self.popup_dismiss_watcher_gen.wrapping_add(1);
+        let watcher_gen = self.popup_dismiss_watcher_gen;
+        let initial_pressed = any_mouse_button_down();
+        cx.spawn(async move |this, cx| {
+            let mut prev_pressed = initial_pressed;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let pressed = any_mouse_button_down();
+                let rising_edge = pressed && !prev_pressed;
+                prev_pressed = pressed;
+                let cursor = if rising_edge {
+                    capture_cursor_screen_pos()
+                } else {
+                    None
+                };
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if view.popup_dismiss_watcher_gen != watcher_gen
+                            || !view.is_any_popup_menu_open(cx)
+                        {
+                            return false;
+                        }
+                        if let Some((cx_px, cy_px)) = cursor
+                            && !is_point_inside_hwnd_rect(popup_hwnd, cx_px, cy_px)
+                        {
+                            view.dismiss_all_popup_menus_from_outside_click(cx);
+                            return false;
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn dismiss_open_nav_history_menu(
+        &mut self,
+        direction: NavHistoryDirection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_open_for_dir = self
+            .nav_history_menu_context
+            .is_some_and(|(_, d)| d == direction)
+            && self.is_nav_history_menu_open(cx);
+        if is_open_for_dir {
+            self.close_nav_history_menu(cx);
+            self.nav_history_menu_closed_at = Some((direction, Instant::now()));
+            cx.notify();
+            return true;
+        }
+        if was_nav_menu_recently_closed(
+            self.nav_history_menu_closed_at,
+            direction,
+            Instant::now(),
+        ) {
+            self.nav_history_menu_closed_at = None;
+            return true;
+        }
+        false
+    }
+
+    fn build_nav_history_menu_entries(
+        &self,
+        tab_id: TabId,
+        direction: NavHistoryDirection,
+        cx: &App,
+    ) -> Vec<NavHistoryMenuEntry> {
+        let Some((back, forward)) = self.nav_history_cache.get(&tab_id) else {
+            return Vec::new();
+        };
+        let source = match direction {
+            NavHistoryDirection::Back => back,
+            NavHistoryDirection::Forward => forward,
+        };
+        source
+            .iter()
+            .map(|entry| {
+                let favicon = self
+                    .favicon_cache
+                    .get(&entry.url)
+                    .and_then(|bytes| decode_favicon_render_image(&bytes, cx));
+                NavHistoryMenuEntry {
+                    delta: entry.delta,
+                    title: SharedString::from(entry.title.clone()),
+                    favicon,
+                }
+            })
+            .collect()
+    }
+
+    fn execute_nav_history_action(
+        &mut self,
+        tab_id: Option<TabId>,
+        direction: NavHistoryDirection,
+        action: NavHistoryMenuAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            NavHistoryMenuAction::GoToDelta(delta) => {
+                if let Some(id) = tab_id {
+                    let _ = self.engine.go_to_history_delta(id, delta);
+                }
+            }
+            NavHistoryMenuAction::ToggleHideWhenEmpty => {
+                match direction {
+                    NavHistoryDirection::Back => {
+                        self.settings.hide_back_when_empty = !self.settings.hide_back_when_empty;
+                    }
+                    NavHistoryDirection::Forward => {
+                        self.settings.hide_forward_when_empty =
+                            !self.settings.hide_forward_when_empty;
+                    }
+                }
+                if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+                    warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_nav_history_menu(
+        &mut self,
+        direction: NavHistoryDirection,
+        cursor_pos: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.shortcut_edit, ShortcutEditState::Recording { .. }) {
+            self.shortcut_edit = ShortcutEditState::Idle;
+        }
+        self.select_state.dismiss();
+        self.menu_popup_opening = false;
+        if let Some(existing) = self.menu_window.take() {
+            let _ = existing.update(cx, |_, win, _| {
+                win.remove_window();
+            });
+        }
+        self.close_tab_context_menu(cx);
+        self.close_nav_history_menu(cx);
+
+        let active_tab = self.state.active_tab();
+        let web_tab_id = active_tab
+            .filter(|t| !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded)
+            .map(|t| t.id);
+        let can_nav = active_tab.is_some_and(|t| {
+            !t.is_internal()
+                && t.lifecycle != TabLifecycle::Unloaded
+                && match direction {
+                    NavHistoryDirection::Back => t.can_go_back,
+                    NavHistoryDirection::Forward => t.can_go_forward,
+                }
+        });
+        let entries = if can_nav && let Some(tid) = web_tab_id {
+            let _ = self.engine.request_history(tid);
+            self.build_nav_history_menu_entries(tid, direction, cx)
+        } else {
+            Vec::new()
+        };
+        let popup_h = compute_nav_history_menu_height(entries.len());
+
+        let parent_bounds = window.bounds();
+        let area_bounds = window
+            .display(cx)
+            .map(|d| d.bounds())
+            .unwrap_or(parent_bounds);
+        let (raw_x, raw_y) = if let Some(pos) = cursor_pos {
+            (
+                f32::from(parent_bounds.origin.x + pos.x) + NAV_HISTORY_CONTEXT_CURSOR_OFFSET_PX,
+                f32::from(parent_bounds.origin.y + pos.y) + NAV_HISTORY_CONTEXT_CURSOR_OFFSET_PX,
+            )
+        } else {
+            let bounds_opt = match direction {
+                NavHistoryDirection::Back => *self.nav_back_btn_bounds.borrow(),
+                NavHistoryDirection::Forward => *self.nav_fwd_btn_bounds.borrow(),
+            };
+            if let Some(b) = bounds_opt {
+                (
+                    f32::from(parent_bounds.origin.x + b.origin.x),
+                    f32::from(parent_bounds.origin.y + b.origin.y + b.size.height) + 4.0,
+                )
+            } else {
+                (
+                    f32::from(parent_bounds.origin.x) + 8.0,
+                    f32::from(parent_bounds.origin.y) + DEFAULT_EXPANDED_CHROME_BOTTOM_Y,
+                )
+            }
+        };
+        let (clamped_x, clamped_y) = clamp_context_menu_origin(
+            raw_x,
+            raw_y,
+            NAV_HISTORY_MENU_WIDTH,
+            popup_h,
+            f32::from(area_bounds.origin.x),
+            f32::from(area_bounds.origin.y),
+            f32::from(area_bounds.size.width),
+            f32::from(area_bounds.size.height),
+        );
+        let popup_bounds = bounds(
+            point(px(clamped_x), px(clamped_y)),
+            size(px(NAV_HISTORY_MENU_WIDTH), px(popup_h)),
+        );
+
+        let hide_when_empty = match direction {
+            NavHistoryDirection::Back => self.settings.hide_back_when_empty,
+            NavHistoryDirection::Forward => self.settings.hide_forward_when_empty,
+        };
+        let weak_self = cx.entity().downgrade();
+        let on_action = Rc::new(move |action: NavHistoryMenuAction, app: &mut App| {
+            let weak = weak_self.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.popup_dismiss_watcher_gen =
+                        this.popup_dismiss_watcher_gen.wrapping_add(1);
+                    this.nav_history_menu_window = None;
+                    this.nav_history_menu_context = None;
+                    this.nav_history_menu_closed_at = None;
+                    this.execute_nav_history_action(web_tab_id, direction, action, cx);
+                });
+            })
+            .detach();
+        });
+
+        self.nav_history_menu_opening = true;
+        self.nav_history_menu_closed_at = None;
+        self.nav_history_menu_context = Some((web_tab_id, direction));
+        cx.notify();
+        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let language = self.settings.language;
+        let bg_test = is_background_test_mode();
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
+                titlebar: None,
+                focus: false,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                app_id: Some("vetra-nav-history-menu".to_string()),
+                ..Default::default()
+            },
+            move |win, cx| {
+                cx.new(|cx| {
+                    NavHistoryMenuView::new(
+                        palette,
+                        language,
+                        direction,
+                        entries,
+                        hide_when_empty,
+                        on_action,
+                        win,
+                        cx,
+                    )
+                })
+            },
+        );
+
+        let parent_hwnd_raw = raw_window_hwnd_usize(window);
+        let parent_scale = window.scale_factor();
+        let cursor_screen_px = if cursor_pos.is_some() {
+            capture_cursor_screen_pos()
+        } else {
+            None
+        };
+        let btn_anchor_screen_px = if cursor_pos.is_none() {
+            let bounds_opt = match direction {
+                NavHistoryDirection::Back => *self.nav_back_btn_bounds.borrow(),
+                NavHistoryDirection::Forward => *self.nav_fwd_btn_bounds.borrow(),
+            };
+            bounds_opt.and_then(|b| {
+                client_point_to_screen_px(
+                    parent_hwnd_raw,
+                    f32::from(b.origin.x),
+                    f32::from(b.origin.y + b.size.height) + 4.0,
+                    parent_scale,
+                )
+            })
+        } else {
+            None
+        };
+        let area_left_px = (f32::from(area_bounds.origin.x) * parent_scale).round() as i32;
+        let area_top_px = (f32::from(area_bounds.origin.y) * parent_scale).round() as i32;
+        let area_right_px =
+            (f32::from(area_bounds.origin.x + area_bounds.size.width) * parent_scale).round()
+                as i32;
+        let area_bottom_px =
+            (f32::from(area_bounds.origin.y + area_bounds.size.height) * parent_scale).round()
+                as i32;
+
+        cx.spawn(async move |this, cx| match open_task.await {
+            Ok(handle) => {
+                let (popup_hwnd, sf) = handle
+                    .update(cx, |_, win, _| {
+                        (raw_window_hwnd_usize(win), win.scale_factor())
+                    })
+                    .unwrap_or((0, parent_scale));
+                let mut synced_entries: Option<Vec<NavHistoryMenuEntry>> = None;
+                let _ = this.update(cx, |view, cx| {
+                    view.nav_history_menu_opening = false;
+                    view.nav_history_menu_window = Some(handle);
+                    if let Some((Some(menu_tid), menu_dir)) = view.nav_history_menu_context {
+                        synced_entries =
+                            Some(view.build_nav_history_menu_entries(menu_tid, menu_dir, cx));
+                    }
+                    if !bg_test {
+                        view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
+                    }
+                });
+                let final_h = if let Some(latest_entries) = synced_entries {
+                    let h = compute_nav_history_menu_height(latest_entries.len());
+                    let _ = handle.update(cx, |menu_view, win, cx| {
+                        menu_view.set_entries(latest_entries, cx);
+                        win.refresh();
+                        cx.notify();
+                    });
+                    h
+                } else {
+                    let _ = handle.update(cx, |_, win, cx| {
+                        win.refresh();
+                        cx.notify();
+                    });
+                    popup_h
+                };
+                let w_px = (NAV_HISTORY_MENU_WIDTH * sf).round().max(1.0) as i32;
+                let h_px = (final_h * sf).round().max(1.0) as i32;
+                let (target_x_px, target_y_px) = if let Some((cx_px, cy_px)) = cursor_screen_px {
+                    let offset_px =
+                        (NAV_HISTORY_CONTEXT_CURSOR_OFFSET_PX * sf).round().max(1.0) as i32;
+                    align_popup_hwnd_origin_for_cursor(
+                        cx_px,
+                        cy_px,
+                        w_px,
+                        h_px,
+                        area_left_px,
+                        area_top_px,
+                        area_right_px,
+                        area_bottom_px,
+                        offset_px,
+                    )
+                } else if let Some((ax_px, ay_px)) = btn_anchor_screen_px {
+                    align_popup_hwnd_origin_for_anchor(
+                        ax_px,
+                        ay_px,
+                        w_px,
+                        h_px,
+                        area_left_px,
+                        area_top_px,
+                        area_right_px,
+                        area_bottom_px,
+                    )
+                } else {
+                    (
+                        (clamped_x * sf).round() as i32,
+                        (clamped_y * sf).round() as i32,
+                    )
+                };
+                configure_frameless_popup_menu_hwnd(
+                    popup_hwnd,
+                    target_x_px,
+                    target_y_px,
+                    NAV_HISTORY_MENU_WIDTH,
+                    final_h,
+                    sf,
+                    bg_test,
+                );
+            }
+            Err(err) => {
+                let _ = this.update(cx, |view, cx| {
+                    view.nav_history_menu_opening = false;
+                    view.nav_history_menu_context = None;
+                    cx.notify();
+                });
+                warn!(%err, "Failed to open navigation history menu popup");
+            }
+        })
+        .detach();
     }
 
     fn open_tab_context_menu(
@@ -4443,6 +5221,8 @@ impl VetraWindow {
             let weak = weak_self.clone();
             app.spawn(async move |cx| {
                 let _ = weak.update(cx, |this, cx| {
+                    this.popup_dismiss_watcher_gen =
+                        this.popup_dismiss_watcher_gen.wrapping_add(1);
                     this.tab_context_menu_window = None;
                     this.execute_tab_context_action(tab_id, action, cx);
                 });
@@ -4456,12 +5236,22 @@ impl VetraWindow {
         let language = self.settings.language;
         let hints = resolve_tab_context_menu_hints(&self.settings.shortcuts);
         let bg_test = is_background_test_mode();
+        let cursor_screen_px = capture_cursor_screen_pos();
+        let parent_scale = window.scale_factor();
+        let area_left_px = (f32::from(area_bounds.origin.x) * parent_scale).round() as i32;
+        let area_top_px = (f32::from(area_bounds.origin.y) * parent_scale).round() as i32;
+        let area_right_px =
+            (f32::from(area_bounds.origin.x + area_bounds.size.width) * parent_scale).round()
+                as i32;
+        let area_bottom_px =
+            (f32::from(area_bounds.origin.y + area_bounds.size.height) * parent_scale).round()
+                as i32;
         let open_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
                 titlebar: None,
-                focus: !bg_test,
-                show: !bg_test,
+                focus: false,
+                show: false,
                 kind: WindowKind::PopUp,
                 is_resizable: false,
                 is_minimizable: false,
@@ -4478,26 +5268,52 @@ impl VetraWindow {
 
         cx.spawn(async move |this, cx| match open_task.await {
             Ok(handle) => {
-                if bg_test {
-                    let (popup_hwnd, sf) = handle
-                        .update(cx, |_, win, _| {
-                            (raw_window_hwnd_usize(win), win.scale_factor())
-                        })
-                        .unwrap_or((0, 1.0));
-                    show_popup_in_background_test_mode(
-                        popup_hwnd,
-                        TAB_CONTEXT_MENU_WIDTH,
-                        TAB_CONTEXT_MENU_HEIGHT,
-                        sf,
-                    );
-                    let _ = handle.update(cx, |_, win, cx| {
-                        win.refresh();
-                        cx.notify();
-                    });
-                }
-                let _ = this.update(cx, |view, _| {
+                let (popup_hwnd, sf) = handle
+                    .update(cx, |_, win, _| {
+                        (raw_window_hwnd_usize(win), win.scale_factor())
+                    })
+                    .unwrap_or((0, parent_scale));
+                let w_px = (TAB_CONTEXT_MENU_WIDTH * sf).round().max(1.0) as i32;
+                let h_px = (TAB_CONTEXT_MENU_HEIGHT * sf).round().max(1.0) as i32;
+                let (target_x_px, target_y_px) = if let Some((cx_px, cy_px)) = cursor_screen_px {
+                    let offset_px =
+                        (NAV_HISTORY_CONTEXT_CURSOR_OFFSET_PX * sf).round().max(1.0) as i32;
+                    align_popup_hwnd_origin_for_cursor(
+                        cx_px,
+                        cy_px,
+                        w_px,
+                        h_px,
+                        area_left_px,
+                        area_top_px,
+                        area_right_px,
+                        area_bottom_px,
+                        offset_px,
+                    )
+                } else {
+                    (
+                        (clamped_x * sf).round() as i32,
+                        (clamped_y * sf).round() as i32,
+                    )
+                };
+                configure_frameless_popup_menu_hwnd(
+                    popup_hwnd,
+                    target_x_px,
+                    target_y_px,
+                    TAB_CONTEXT_MENU_WIDTH,
+                    TAB_CONTEXT_MENU_HEIGHT,
+                    sf,
+                    bg_test,
+                );
+                let _ = handle.update(cx, |_, win, cx| {
+                    win.refresh();
+                    cx.notify();
+                });
+                let _ = this.update(cx, |view, cx| {
                     view.tab_context_menu_opening = false;
                     view.tab_context_menu_window = Some(handle);
+                    if !bg_test {
+                        view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
+                    }
                 });
             }
             Err(err) => {
@@ -4540,41 +5356,60 @@ impl VetraWindow {
             self.shortcut_edit = ShortcutEditState::Idle;
         }
         self.select_state.dismiss();
-        self.close_tab_context_menu(cx);
-        if let Some(existing) = self.menu_window.take() {
-            let was_open = existing
-                .update(cx, |_, win, _| {
-                    win.remove_window();
-                })
-                .is_ok();
-            if was_open {
-                self.menu_popup_opening = false;
-                cx.notify();
-                return;
-            }
+        let was_open = self.is_menu_popup_open(cx);
+        let recently_closed = was_menu_recently_closed(self.menu_popup_closed_at, Instant::now());
+        self.menu_popup_closed_at = None;
+        self.close_all_popup_menus(cx);
+        if was_open || recently_closed {
+            cx.notify();
+            return;
         }
 
         let parent_bounds = window.bounds();
+        let area_bounds = window
+            .display(cx)
+            .map(|d| d.bounds())
+            .unwrap_or(parent_bounds);
+        let parent_hwnd_raw = raw_window_hwnd_usize(window);
+        let parent_scale = window.scale_factor();
         let popup_w = MENU_POPUP_WIDTH;
         let popup_h = MENU_POPUP_HEIGHT;
-        let (popup_x, popup_y) = if let Some(btn_bounds) = *self.menu_btn_bounds.borrow() {
+        let (local_x, local_y) = if let Some(btn_bounds) = *self.menu_btn_bounds.borrow() {
             let right_edge = btn_bounds.origin.x + btn_bounds.size.width;
-            let x = parent_bounds.origin.x + (right_edge - px(popup_w)).max(px(4.0));
-            let y = parent_bounds.origin.y + btn_bounds.origin.y + btn_bounds.size.height + px(4.0);
+            let x = (right_edge - px(popup_w)).max(px(4.0));
+            let y = btn_bounds.origin.y + btn_bounds.size.height + px(4.0);
             (x, y)
         } else {
             (
-                parent_bounds.origin.x + parent_bounds.size.width - px(popup_w + 8.0),
-                parent_bounds.origin.y + fallback_y + px(20.0),
+                parent_bounds.size.width - px(popup_w + 8.0),
+                fallback_y + px(20.0),
             )
         };
+        let popup_x = parent_bounds.origin.x + local_x;
+        let popup_y = parent_bounds.origin.y + local_y;
         let popup_bounds = bounds(point(popup_x, popup_y), size(px(popup_w), px(popup_h)));
+        let anchor_screen_px = client_point_to_screen_px(
+            parent_hwnd_raw,
+            f32::from(local_x),
+            f32::from(local_y),
+            parent_scale,
+        );
+        let area_left_px = (f32::from(area_bounds.origin.x) * parent_scale).round() as i32;
+        let area_top_px = (f32::from(area_bounds.origin.y) * parent_scale).round() as i32;
+        let area_right_px =
+            (f32::from(area_bounds.origin.x + area_bounds.size.width) * parent_scale).round()
+                as i32;
+        let area_bottom_px =
+            (f32::from(area_bounds.origin.y + area_bounds.size.height) * parent_scale).round()
+                as i32;
 
         let weak_for_settings = cx.entity().downgrade();
         let on_open_settings = Rc::new(move |app: &mut App| {
             let weak = weak_for_settings.clone();
             app.spawn(async move |cx| {
                 let _ = weak.update(cx, |this, cx| {
+                    this.popup_dismiss_watcher_gen =
+                        this.popup_dismiss_watcher_gen.wrapping_add(1);
                     this.menu_window = None;
                     this.open_internal_tab(InternalPage::Settings, cx);
                 });
@@ -4587,6 +5422,8 @@ impl VetraWindow {
             let weak = weak_for_about.clone();
             app.spawn(async move |cx| {
                 let _ = weak.update(cx, |this, cx| {
+                    this.popup_dismiss_watcher_gen =
+                        this.popup_dismiss_watcher_gen.wrapping_add(1);
                     this.menu_window = None;
                     this.open_internal_tab(InternalPage::About, cx);
                 });
@@ -4598,6 +5435,7 @@ impl VetraWindow {
         cx.notify();
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
         let language = self.settings.language;
+        let bg_test = is_background_test_mode();
         let settings_hint = self
             .settings
             .shortcuts
@@ -4607,8 +5445,8 @@ impl VetraWindow {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
                 titlebar: None,
-                focus: true,
-                show: true,
+                focus: false,
+                show: false,
                 kind: WindowKind::PopUp,
                 is_resizable: false,
                 is_minimizable: false,
@@ -4633,9 +5471,49 @@ impl VetraWindow {
 
         cx.spawn(async move |this, cx| match open_task.await {
             Ok(handle) => {
-                let _ = this.update(cx, |view, _| {
+                let (popup_hwnd, sf) = handle
+                    .update(cx, |_, win, _| {
+                        (raw_window_hwnd_usize(win), win.scale_factor())
+                    })
+                    .unwrap_or((0, parent_scale));
+                let w_px = (popup_w * sf).round().max(1.0) as i32;
+                let h_px = (popup_h * sf).round().max(1.0) as i32;
+                let (target_x_px, target_y_px) = if let Some((ax_px, ay_px)) = anchor_screen_px {
+                    align_popup_hwnd_origin_for_anchor(
+                        ax_px,
+                        ay_px,
+                        w_px,
+                        h_px,
+                        area_left_px,
+                        area_top_px,
+                        area_right_px,
+                        area_bottom_px,
+                    )
+                } else {
+                    (
+                        (f32::from(popup_x) * sf).round() as i32,
+                        (f32::from(popup_y) * sf).round() as i32,
+                    )
+                };
+                configure_frameless_popup_menu_hwnd(
+                    popup_hwnd,
+                    target_x_px,
+                    target_y_px,
+                    popup_w,
+                    popup_h,
+                    sf,
+                    bg_test,
+                );
+                let _ = handle.update(cx, |_, win, cx| {
+                    win.refresh();
+                    cx.notify();
+                });
+                let _ = this.update(cx, |view, cx| {
                     view.menu_popup_opening = false;
                     view.menu_window = Some(handle);
+                    if !bg_test {
+                        view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
+                    }
                 });
             }
             Err(err) => {
@@ -4656,6 +5534,9 @@ impl VetraWindow {
         }
         if let Some(tab_menu) = self.tab_context_menu_window {
             let _ = tab_menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
+        if let Some(nav_menu) = self.nav_history_menu_window {
+            let _ = nav_menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
         if let Some(toast) = self.fullscreen_toast_window {
             let _ = toast.update(cx, |view, _win, cx| view.set_palette(palette, cx));
@@ -5218,6 +6099,12 @@ impl VetraWindow {
 
         let key_canonical = map_key_to_us_qwerty(&ks.key).unwrap_or_else(|| ks.key.to_lowercase());
 
+        if key_canonical == "escape" && self.is_any_popup_menu_open(cx) {
+            self.close_all_popup_menus(cx);
+            cx.notify();
+            return;
+        }
+
         // Address bar editing takes priority for text/selection/clipboard shortcuts.
         if self.address_focused {
             self.address_caret_active_at = Instant::now();
@@ -5587,6 +6474,20 @@ impl VetraWindow {
             self.settings_search_input.set_cursor(idx, true);
             self.settings_search_caret_active_at = Instant::now();
             cx.notify();
+        }
+
+        if let Some(mut press) = self.nav_press_state
+            && !press.menu_opened
+            && should_trigger_nav_drag_menu(
+                f32::from(press.start_pos.y),
+                f32::from(event.position.y),
+            )
+        {
+            press.menu_opened = true;
+            self.nav_press_state = Some(press);
+            *self.nav_hold_task.borrow_mut() = None;
+            self.open_nav_history_menu(press.direction, None, window, cx);
+            return;
         }
 
         if self.is_fullscreen() {
@@ -6343,35 +7244,108 @@ impl VetraWindow {
         let (input_hover_spring, input_active_spring) =
             resolve_css_motion_springs(&input_style.base);
 
-        let make_icon_btn = |id: &'static str,
-                             glyph: IconGlyph,
-                             spin_nonce: u64,
-                             on_click: crate::widgets::ClickHandler| {
-            let st = nav_btn_style.clone();
-            InteractiveMotion::new(id, move |frame| {
-                let icon_slot = if spin_nonce > 0 {
-                    div()
-                        .w(px(14.0))
-                        .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            VectorIcon::new(glyph).size(14.0).with_animation(
-                                (id, spin_nonce),
-                                Animation::new(ICON_SPIN_DURATION)
-                                    .with_easing(m3_emphasized_decelerate),
-                                |icon, t| icon.rotate(t * std::f32::consts::TAU),
-                            ),
-                        )
-                } else {
-                    nav_icon_slot(glyph)
-                };
+        let active_tab = self.state.active_tab();
+        let active_web_tab_id = active_tab
+            .filter(|t| !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded)
+            .map(|t| t.id);
+        let can_go_back = active_tab
+            .is_some_and(|t| !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded && t.can_go_back);
+        let can_go_forward = active_tab.is_some_and(|t| {
+            !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded && t.can_go_forward
+        });
+        let show_back = should_show_nav_button(can_go_back, self.settings.hide_back_when_empty);
+        let show_forward =
+            should_show_nav_button(can_go_forward, self.settings.hide_forward_when_empty);
+        let bar_gap_px = bar_style.gap.unwrap_or(6.0).max(0.0);
 
-                apply_animated_interactive_style(
+        let make_nav_history_btn = |id: &'static str,
+                                    glyph: IconGlyph,
+                                    direction: NavHistoryDirection,
+                                    can_nav: bool,
+                                    bounds_slot: Rc<RefCell<Option<Bounds<Pixels>>>>| {
+            let st = nav_btn_style.clone();
+            let bounds_probe = canvas(
+                move |bounds, _window, _cx| {
+                    *bounds_slot.borrow_mut() = Some(bounds);
+                },
+                |_bounds, (), _window, _cx| {},
+            )
+            .absolute()
+            .inset_0();
+            let on_left_down =
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    if this.dismiss_open_nav_history_menu(direction, cx) {
+                        this.nav_press_state = None;
+                        *this.nav_hold_task.borrow_mut() = None;
+                        return;
+                    }
+                    let generation = this.nav_press_generation.wrapping_add(1);
+                    this.nav_press_generation = generation;
+                    this.nav_press_state = Some(NavButtonPressState {
+                        direction,
+                        start_pos: event.position,
+                        tab_id: active_web_tab_id,
+                        can_nav,
+                        menu_opened: false,
+                        generation,
+                    });
+                    if can_nav && let Some(tid) = active_web_tab_id {
+                        let _ = this.engine.request_history(tid);
+                    }
+                    let task = cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(NAV_HISTORY_HOLD_DELAY).await;
+                        let _ = this.update_in(cx, |this, win, cx| {
+                            if let Some(mut press) = this.nav_press_state
+                                && press.generation == generation
+                                && !press.menu_opened
+                            {
+                                press.menu_opened = true;
+                                this.nav_press_state = Some(press);
+                                this.open_nav_history_menu(direction, None, win, cx);
+                            }
+                        });
+                    });
+                    *this.nav_hold_task.borrow_mut() = Some(task);
+                });
+            let on_left_up =
+                cx.listener(move |this, _event: &gpui::MouseUpEvent, _window, _cx| {
+                    *this.nav_hold_task.borrow_mut() = None;
+                    if let Some(press) = this.nav_press_state.take()
+                        && press.direction == direction
+                        && !press.menu_opened
+                        && press.can_nav
+                        && let Some(tid) = press.tab_id
+                    {
+                        match direction {
+                            NavHistoryDirection::Back => {
+                                let _ = this.engine.go_back(tid);
+                            }
+                            NavHistoryDirection::Forward => {
+                                let _ = this.engine.go_forward(tid);
+                            }
+                        }
+                    }
+                });
+            let on_right_down =
+                cx.listener(move |this, _event: &gpui::MouseDownEvent, _window, cx| {
+                    if this.dismiss_open_nav_history_menu(direction, cx) {
+                        this.right_pressed_nav = None;
+                        return;
+                    }
+                    this.right_pressed_nav = Some(direction);
+                });
+            let on_right_up =
+                cx.listener(move |this, event: &gpui::MouseUpEvent, window, cx| {
+                    if this.right_pressed_nav.take() == Some(direction) {
+                        this.open_nav_history_menu(direction, Some(event.position), window, cx);
+                    }
+                });
+
+            InteractiveMotion::new(id, move |frame| {
+                let mut btn = apply_animated_interactive_style(
                     div()
                         .id(id)
+                        .relative()
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -6380,36 +7354,40 @@ impl VetraWindow {
                     None,
                     frame,
                 )
-                .on_click(on_click)
-                .child(icon_slot)
+                .on_mouse_down(gpui::MouseButton::Left, on_left_down)
+                .on_mouse_up(gpui::MouseButton::Left, on_left_up)
+                .on_mouse_down(gpui::MouseButton::Right, on_right_down)
+                .on_mouse_up(gpui::MouseButton::Right, on_right_up)
+                .child(bounds_probe)
+                .child(nav_icon_slot(glyph));
+                if !can_nav {
+                    btn = btn.opacity(0.38);
+                }
+                btn
             })
+            .disabled(!can_nav)
             .hover_spring(btn_hover_spring)
         };
 
-        let back_btn = make_icon_btn(
+        let back_btn = make_nav_history_btn(
             "nav-back",
             IconGlyph::ArrowLeft,
-            0,
-            Box::new(cx.listener(|this, _, _, _| {
-                if let Some(tab) = this.state.active_tab()
-                    && !tab.is_internal()
-                {
-                    let _ = this.engine.go_back(tab.id);
-                }
-            })),
+            NavHistoryDirection::Back,
+            can_go_back,
+            self.nav_back_btn_bounds.clone(),
         );
-        let fwd_btn = make_icon_btn(
+        let fwd_btn = make_nav_history_btn(
             "nav-forward",
             IconGlyph::ArrowRight,
-            0,
-            Box::new(cx.listener(|this, _, _, _| {
-                if let Some(tab) = this.state.active_tab()
-                    && !tab.is_internal()
-                {
-                    let _ = this.engine.go_forward(tab.id);
-                }
-            })),
+            NavHistoryDirection::Forward,
+            can_go_forward,
+            self.nav_fwd_btn_bounds.clone(),
         );
+        let back_reveal =
+            AnimatedHorizontalReveal::new("nav-back-reveal", show_back, move || back_btn);
+        let fwd_reveal =
+            AnimatedHorizontalReveal::new("nav-forward-reveal", show_forward, move || fwd_btn)
+                .leading_gap_px(if show_back { bar_gap_px } else { 0.0 });
         let is_stop = active_tab_shows_stop_button(self.state.active_tab());
         if self.reload_btn_was_stop.replace(is_stop) != is_stop {
             let next_nonce = self.reload_btn_swap_nonce.get().wrapping_add(1);
@@ -6744,13 +7722,29 @@ impl VetraWindow {
         .absolute()
         .inset_0();
 
+        let nav_group = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .child(back_reveal)
+            .child(fwd_reveal)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .pl(px(if show_back || show_forward {
+                        bar_gap_px
+                    } else {
+                        0.0
+                    }))
+                    .child(reload_btn),
+            );
+
         let mut url_bar = apply_style(div().id("url-bar"), &bar_style)
             .relative()
             .items_center()
             .child(url_height_probe)
-            .child(back_btn)
-            .child(fwd_btn)
-            .child(reload_btn)
+            .child(nav_group)
             .child(addr_box)
             .child(menu_btn);
         if reserve_window_controls {
@@ -7397,6 +8391,8 @@ impl Render for VetraWindow {
                 cx.listener(|this, _, _, _| {
                     this.address_dragging = false;
                     this.settings_search_dragging = false;
+                    this.nav_press_state = None;
+                    *this.nav_hold_task.borrow_mut() = None;
                     *this.tab_scroll_hold_task.borrow_mut() = None;
                 }),
             )
@@ -7410,6 +8406,7 @@ impl Render for VetraWindow {
                 gpui::MouseButton::Right,
                 cx.listener(|this, _, _, _| {
                     this.right_pressed_tab = None;
+                    this.right_pressed_nav = None;
                 }),
             );
         let visual_fullscreen = self.visual_fullscreen();
@@ -10943,5 +11940,75 @@ mod tests {
             }
         );
         assert_eq!(f32::from(scroll.offset().y), -96.0);
+    }
+
+    #[test]
+    fn nav_button_visibility_drag_and_menu_height_rules() {
+        use super::{
+            compute_nav_history_menu_height, should_show_nav_button,
+            should_trigger_nav_drag_menu,
+        };
+        assert!(should_show_nav_button(false, false));
+        assert!(!should_show_nav_button(false, true));
+        assert!(should_show_nav_button(true, true));
+        assert!(should_show_nav_button(true, false));
+
+        assert!(!should_trigger_nav_drag_menu(20.0, 20.0));
+        assert!(!should_trigger_nav_drag_menu(20.0, 25.9));
+        assert!(should_trigger_nav_drag_menu(20.0, 26.0));
+        assert!(should_trigger_nav_drag_menu(20.0, 40.0));
+
+        // Empty state still reserves 1 row for the muted placeholder + divider + toggle row.
+        assert_eq!(
+            compute_nav_history_menu_height(0),
+            compute_nav_history_menu_height(1)
+        );
+        assert!(compute_nav_history_menu_height(3) > compute_nav_history_menu_height(1));
+        // Capped at NAV_HISTORY_MENU_MAX_ITEMS.
+        assert_eq!(
+            compute_nav_history_menu_height(50),
+            compute_nav_history_menu_height(12)
+        );
+    }
+
+    #[test]
+    fn nav_menu_toggle_debounce_guards_same_direction_only() {
+        use super::{NAV_HISTORY_TOGGLE_DEBOUNCE, NavHistoryDirection, was_nav_menu_recently_closed};
+        let t0 = Instant::now();
+        let closed = Some((NavHistoryDirection::Back, t0));
+        assert!(was_nav_menu_recently_closed(
+            closed,
+            NavHistoryDirection::Back,
+            t0 + Duration::from_millis(20)
+        ));
+        assert!(!was_nav_menu_recently_closed(
+            closed,
+            NavHistoryDirection::Forward,
+            t0 + Duration::from_millis(20)
+        ));
+        assert!(!was_nav_menu_recently_closed(
+            closed,
+            NavHistoryDirection::Back,
+            t0 + NAV_HISTORY_TOGGLE_DEBOUNCE + Duration::from_millis(1)
+        ));
+        assert!(!was_nav_menu_recently_closed(
+            None,
+            NavHistoryDirection::Back,
+            t0
+        ));
+    }
+
+    #[test]
+    fn align_popup_origin_avoids_cursor_pixel() {
+        use super::align_popup_hwnd_origin_for_cursor;
+        // Normal placement opens strictly to the right/below the cursor pixel.
+        assert_eq!(
+            align_popup_hwnd_origin_for_cursor(20, 60, 260, 120, 0, 0, 1920, 1080, 2),
+            (22, 62)
+        );
+        // Near right/bottom edges, flips strictly left/above the cursor pixel.
+        let (x, y) = align_popup_hwnd_origin_for_cursor(1900, 1050, 260, 120, 0, 0, 1920, 1080, 2);
+        assert!(x + 260 < 1900);
+        assert!(y + 120 < 1050);
     }
 }

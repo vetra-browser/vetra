@@ -8,15 +8,16 @@ use cef::{
     CommandLine, DisplayHandler, DownloadImageCallback, Errorcode, Frame, Image, ImplApp,
     ImplBinaryValue, ImplBrowser, ImplBrowserHost, ImplBrowserProcessHandler, ImplClient,
     ImplCommandLine, ImplDisplayHandler, ImplDownloadImageCallback, ImplFrame, ImplImage,
-    ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler, ImplRequestHandler, KeyEvent,
-    KeyEventType, KeyboardHandler, LifeSpanHandler, LoadHandler, Rect, Request, RequestHandler,
-    RuntimeStyle, Settings, TransitionType, WindowInfo, WrapApp, WrapBrowserProcessHandler,
-    WrapClient, WrapDisplayHandler, WrapDownloadImageCallback, WrapKeyboardHandler,
-    WrapLifeSpanHandler, WrapLoadHandler, WrapRequestHandler, api_hash,
-    browser_host_create_browser, do_message_loop_work, execute_process, initialize, shutdown,
-    wrap_app, wrap_browser_process_handler, wrap_client, wrap_display_handler,
-    wrap_download_image_callback, wrap_keyboard_handler, wrap_life_span_handler, wrap_load_handler,
-    wrap_request_handler,
+    ImplKeyboardHandler, ImplLifeSpanHandler, ImplLoadHandler, ImplNavigationEntry,
+    ImplNavigationEntryVisitor, ImplRequestHandler, KeyEvent, KeyEventType, KeyboardHandler,
+    LifeSpanHandler, LoadHandler, NavigationEntry, NavigationEntryVisitor, Rect, Request,
+    RequestHandler, RuntimeStyle, Settings, TransitionType, WindowInfo, WrapApp,
+    WrapBrowserProcessHandler, WrapClient, WrapDisplayHandler, WrapDownloadImageCallback,
+    WrapKeyboardHandler, WrapLifeSpanHandler, WrapLoadHandler, WrapNavigationEntryVisitor,
+    WrapRequestHandler, api_hash, browser_host_create_browser, do_message_loop_work,
+    execute_process, initialize, shutdown, wrap_app, wrap_browser_process_handler, wrap_client,
+    wrap_display_handler, wrap_download_image_callback, wrap_keyboard_handler,
+    wrap_life_span_handler, wrap_load_handler, wrap_navigation_entry_visitor, wrap_request_handler,
 };
 use raw_window_handle::RawWindowHandle;
 use std::cell::Cell;
@@ -26,7 +27,8 @@ use std::sync::{Arc, Mutex, Weak};
 use tracing::{debug, info, warn};
 use vetra_core::TabId;
 use vetra_engine::{
-    EngineBuildInfo, EngineError, EngineEvent, PumpWakeSignal, ViewportRect, WebEngine,
+    EngineBuildInfo, EngineError, EngineEvent, NavigationHistoryEntry, PumpWakeSignal,
+    ViewportRect, WebEngine,
 };
 
 #[cfg(target_os = "windows")]
@@ -189,6 +191,13 @@ enum EngineOp {
     },
     StopLoad {
         tab_id: TabId,
+    },
+    RequestHistory {
+        tab_id: TabId,
+    },
+    GoToHistoryDelta {
+        tab_id: TabId,
+        delta: isize,
     },
     UnloadTab {
         tab_id: TabId,
@@ -646,6 +655,89 @@ fn is_main_cef_frame(frame: Option<&mut Frame>) -> bool {
 
 fn browser_nav_caps(browser: Option<&mut Browser>) -> Option<(bool, bool)> {
     browser.map(|b| (b.can_go_back() != 0, b.can_go_forward() != 0))
+}
+
+#[derive(Debug, Clone)]
+struct RawNavigationEntry {
+    index: i32,
+    is_current: bool,
+    url: String,
+    title: String,
+}
+
+fn split_navigation_history(
+    raw: Vec<RawNavigationEntry>,
+) -> (Vec<NavigationHistoryEntry>, Vec<NavigationHistoryEntry>) {
+    let Some(current_idx) = raw.iter().find(|e| e.is_current).map(|e| e.index) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut back: Vec<(i32, NavigationHistoryEntry)> = Vec::new();
+    let mut forward: Vec<(i32, NavigationHistoryEntry)> = Vec::new();
+    for entry in raw {
+        if entry.index == current_idx {
+            continue;
+        }
+        let delta = entry.index.saturating_sub(current_idx) as isize;
+        let title = if entry.title.trim().is_empty() {
+            entry.url.clone()
+        } else {
+            entry.title
+        };
+        let item = NavigationHistoryEntry {
+            delta,
+            url: entry.url,
+            title,
+        };
+        if entry.index < current_idx {
+            back.push((entry.index, item));
+        } else {
+            forward.push((entry.index, item));
+        }
+    }
+    back.sort_by(|a, b| b.0.cmp(&a.0));
+    forward.sort_by(|a, b| a.0.cmp(&b.0));
+    (
+        back.into_iter().map(|(_, e)| e).collect(),
+        forward.into_iter().map(|(_, e)| e).collect(),
+    )
+}
+
+wrap_navigation_entry_visitor! {
+    struct VetraNavigationEntryVisitor {
+        entries: Arc<Mutex<Vec<RawNavigationEntry>>>,
+    }
+
+    impl NavigationEntryVisitor {
+        fn visit(
+            &self,
+            entry: Option<&mut NavigationEntry>,
+            current: ::std::os::raw::c_int,
+            index: ::std::os::raw::c_int,
+            _total: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            if let Some(entry) = entry
+                && entry.is_valid() != 0
+            {
+                let url = CefString::from(&entry.url()).to_string();
+                let display_url = CefString::from(&entry.display_url()).to_string();
+                let title = CefString::from(&entry.title()).to_string();
+                let resolved_url = if !url.trim().is_empty() {
+                    url
+                } else {
+                    display_url
+                };
+                if let Ok(mut list) = self.entries.lock() {
+                    list.push(RawNavigationEntry {
+                        index,
+                        is_current: current != 0,
+                        url: resolved_url,
+                        title,
+                    });
+                }
+            }
+            1
+        }
+    }
 }
 
 wrap_request_handler! {
@@ -1427,6 +1519,66 @@ impl CefEngine {
                         browser.stop_load();
                     }
                 }
+                EngineOp::RequestHistory { tab_id } => {
+                    let browser = self
+                        .shared
+                        .lock()
+                        .expect("cef state lock")
+                        .browsers
+                        .get(&tab_id)
+                        .cloned();
+                    let (back, forward) = if let Some(browser) = browser
+                        && let Some(host) = browser.host()
+                    {
+                        let collected = Arc::new(Mutex::new(Vec::new()));
+                        let mut visitor = VetraNavigationEntryVisitor::new(collected.clone());
+                        host.navigation_entries(Some(&mut visitor), 0);
+                        let raw = collected.lock().expect("history entries lock").clone();
+                        let raw_len = raw.len();
+                        let (back, forward) = split_navigation_history(raw);
+                        tracing::debug!(
+                            ?tab_id,
+                            raw_len,
+                            back_len = back.len(),
+                            forward_len = forward.len(),
+                            "Navigation history entries collected"
+                        );
+                        (back, forward)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    let mut state = self.shared.lock().expect("cef state lock");
+                    state.events.push(EngineEvent::HistoryEntriesReceived {
+                        tab_id,
+                        back,
+                        forward,
+                    });
+                    drop(state);
+                    notify_pump_wake_ui(&self.pump_wake);
+                }
+                EngineOp::GoToHistoryDelta { tab_id, delta } => {
+                    let browser = self
+                        .shared
+                        .lock()
+                        .expect("cef state lock")
+                        .browsers
+                        .get(&tab_id)
+                        .cloned();
+                    if let Some(browser) = browser {
+                        match delta {
+                            0 => {}
+                            -1 => browser.go_back(),
+                            1 => browser.go_forward(),
+                            d => {
+                                if let Some(frame) = browser.main_frame() {
+                                    let script = format!("window.history.go({d});");
+                                    let code = CefString::from(script.as_str());
+                                    frame.execute_java_script(Some(&code), None, 0);
+                                }
+                            }
+                        }
+                    }
+                }
                 EngineOp::UnloadTab { tab_id } => {
                     if self.unload_tab_now(tab_id) {
                         needs_sync = true;
@@ -1573,6 +1725,29 @@ impl WebEngine for CefEngine {
         if queue_stop_load(&self.shared, tab_id) {
             notify_pump_wake_ui(&self.pump_wake);
         }
+        Ok(())
+    }
+
+    fn request_history(&self, tab_id: TabId) -> Result<(), EngineError> {
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.pending_ops.push(EngineOp::RequestHistory { tab_id });
+        }
+        notify_pump_wake_ui(&self.pump_wake);
+        Ok(())
+    }
+
+    fn go_to_history_delta(&self, tab_id: TabId, delta: isize) -> Result<(), EngineError> {
+        if delta == 0 {
+            return Ok(());
+        }
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state
+                .pending_ops
+                .push(EngineOp::GoToHistoryDelta { tab_id, delta });
+        }
+        notify_pump_wake_ui(&self.pump_wake);
         Ok(())
     }
 
@@ -2772,5 +2947,62 @@ mod tests {
             Some(other_live),
             false,
         ));
+    }
+
+    #[test]
+    fn splits_navigation_history_nearest_first_with_signed_deltas() {
+        let raw = vec![
+            RawNavigationEntry {
+                index: 0,
+                is_current: false,
+                url: "https://a.example".to_string(),
+                title: "Page A".to_string(),
+            },
+            RawNavigationEntry {
+                index: 1,
+                is_current: false,
+                url: "https://b.example".to_string(),
+                title: "   ".to_string(),
+            },
+            RawNavigationEntry {
+                index: 2,
+                is_current: true,
+                url: "https://c.example".to_string(),
+                title: "Page C".to_string(),
+            },
+            RawNavigationEntry {
+                index: 3,
+                is_current: false,
+                url: "https://d.example".to_string(),
+                title: "Page D".to_string(),
+            },
+            RawNavigationEntry {
+                index: 4,
+                is_current: false,
+                url: "https://e.example".to_string(),
+                title: "Page E".to_string(),
+            },
+        ];
+        let (back, forward) = split_navigation_history(raw);
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].delta, -1);
+        assert_eq!(back[0].title, "https://b.example");
+        assert_eq!(back[1].delta, -2);
+        assert_eq!(back[1].title, "Page A");
+
+        assert_eq!(forward.len(), 2);
+        assert_eq!(forward[0].delta, 1);
+        assert_eq!(forward[0].title, "Page D");
+        assert_eq!(forward[1].delta, 2);
+        assert_eq!(forward[1].title, "Page E");
+
+        let (empty_back, empty_fwd) = split_navigation_history(vec![RawNavigationEntry {
+            index: 0,
+            is_current: false,
+            url: "https://only.example".to_string(),
+            title: "Only".to_string(),
+        }]);
+        assert!(empty_back.is_empty());
+        assert!(empty_fwd.is_empty());
     }
 }

@@ -217,6 +217,15 @@ pub struct ViewportRect {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavigationHistoryEntry {
+    /// Relative offset from the active entry (`-1` = previous page, `-2` = two back,
+    /// `+1` = next page, `+2` = two forward).
+    pub delta: isize,
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
     UrlChanged {
         tab_id: TabId,
@@ -231,6 +240,13 @@ pub enum EngineEvent {
         is_loading: bool,
         can_go_back: bool,
         can_go_forward: bool,
+    },
+    HistoryEntriesReceived {
+        tab_id: TabId,
+        /// Entries behind the active page, ordered nearest-first (`delta = -1, -2, ...`).
+        back: Vec<NavigationHistoryEntry>,
+        /// Entries ahead of the active page, ordered nearest-first (`delta = +1, +2, ...`).
+        forward: Vec<NavigationHistoryEntry>,
     },
     FaviconChanged {
         tab_id: TabId,
@@ -298,6 +314,22 @@ pub trait WebEngine {
     fn stop_load(&self, tab_id: TabId) -> Result<(), EngineError> {
         let _ = tab_id;
         Ok(())
+    }
+
+    /// Requests back/forward session history entries for `tab_id`.
+    /// Results arrive via `EngineEvent::HistoryEntriesReceived`.
+    fn request_history(&self, tab_id: TabId) -> Result<(), EngineError> {
+        let _ = tab_id;
+        Ok(())
+    }
+
+    /// Navigates `tab_id` relative to the current history entry (`-1` = back, `+1` = forward).
+    fn go_to_history_delta(&self, tab_id: TabId, delta: isize) -> Result<(), EngineError> {
+        match delta {
+            -1 => self.go_back(tab_id),
+            1 => self.go_forward(tab_id),
+            _ => Ok(()),
+        }
     }
 
     /// Destroys the underlying web view / renderer process resources for `tab_id`.
@@ -410,6 +442,18 @@ impl WebEngine for StubEngine {
     }
 
     fn reload(&self, _tab_id: TabId) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn request_history(&self, tab_id: TabId) -> Result<(), EngineError> {
+        self.state
+            .borrow_mut()
+            .events
+            .push(EngineEvent::HistoryEntriesReceived {
+                tab_id,
+                back: Vec::new(),
+                forward: Vec::new(),
+            });
         Ok(())
     }
 

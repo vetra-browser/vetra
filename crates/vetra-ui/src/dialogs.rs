@@ -1,8 +1,9 @@
 use gpui::{
-    App, Context, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Render, SharedString, Task,
-    TextRun, Window, div, prelude::*, px,
+    App, Context, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Render, RenderImage,
+    SharedString, Task, TextRun, Window, div, img, prelude::*, px,
 };
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vetra_core::{
     BrowserState, Language, ShortcutAction, ShortcutBindings, TabId, TabLifecycle, format_shortcut,
@@ -11,10 +12,12 @@ use vetra_core::{
 
 use crate::motion::{
     FULLSCREEN_TOAST_HEIGHT_PX, FULLSCREEN_TOAST_TOP_OFFSET_PX, FullscreenToastMotion,
+    InteractiveMotion, apply_press_tint, lerp_hsla, lerp_optional_hsla,
 };
 use crate::widgets::{
-    Divider, IconButton, IconGlyph, MENU_POPUP_DEFAULT_WIDTH, MenuItem, PopupShell, TextLink,
-    UiLabel, UiPalette, menu_popup_height, sync_window_hover_state,
+    Divider, IconButton, IconGlyph, MENU_ITEM_HEIGHT_PX, MENU_POPUP_DEFAULT_WIDTH, MenuItem,
+    PopupShell, TextLink, UiLabel, UiPalette, VectorIcon, menu_popup_height,
+    sync_window_hover_state,
 };
 use crate::{raw_window_hwnd_usize, sync_fullscreen_toast_hwnd};
 
@@ -23,6 +26,19 @@ pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(2, 0);
 
 pub const TAB_CONTEXT_MENU_WIDTH: f32 = 260.0;
 pub const TAB_CONTEXT_MENU_HEIGHT: f32 = menu_popup_height(9, 2);
+
+pub const NAV_HISTORY_MENU_WIDTH: f32 = 260.0;
+pub const NAV_HISTORY_MENU_MAX_ITEMS: usize = 12;
+
+pub fn compute_nav_history_menu_height(entry_count: usize) -> f32 {
+    let history_rows = if entry_count == 0 {
+        1
+    } else {
+        entry_count.min(NAV_HISTORY_MENU_MAX_ITEMS)
+    };
+    // History rows (or 1 muted "No pages" row) + 1 divider + 1 checkbox row.
+    menu_popup_height(history_rows + 1, 1)
+}
 
 pub const FULLSCREEN_TOAST_HEIGHT: f32 = FULLSCREEN_TOAST_HEIGHT_PX;
 const FULLSCREEN_TOAST_TEXT_SIZE_PX: f32 = 14.0;
@@ -83,7 +99,6 @@ pub fn measure_fullscreen_toast_width(copy: &FullscreenToastCopy, window: &Windo
 
 pub struct MenuPopupView {
     focus_handle: FocusHandle,
-    was_active: bool,
     palette: UiPalette,
     language: Language,
     settings_hint: Option<SharedString>,
@@ -98,25 +113,13 @@ impl MenuPopupView {
         settings_hint: Option<SharedString>,
         on_open_settings: Rc<dyn Fn(&mut App)>,
         on_open_about: Rc<dyn Fn(&mut App)>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-        let was_active = window.is_window_active();
-
-        cx.observe_window_activation(window, |this, window, _cx| {
-            if window.is_window_active() {
-                this.was_active = true;
-            } else if this.was_active {
-                window.remove_window();
-            }
-        })
-        .detach();
 
         Self {
             focus_handle,
-            was_active,
             palette,
             language,
             settings_hint,
@@ -149,8 +152,7 @@ impl Render for MenuPopupView {
         let on_about = self.on_open_about.clone();
         let mut settings_item = MenuItem::new("menu-settings", strings.menu_settings)
             .palette(p)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.was_active = false;
+            .on_click(cx.listener(move |_this, _, window, cx| {
                 window.remove_window();
                 on_settings(cx);
             }));
@@ -164,8 +166,7 @@ impl Render for MenuPopupView {
             .child(
                 MenuItem::new("menu-about", strings.menu_about)
                     .palette(p)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.was_active = false;
+                    .on_click(cx.listener(move |_this, _, window, cx| {
                         window.remove_window();
                         on_about(cx);
                     })),
@@ -281,7 +282,6 @@ pub fn resolve_tab_context_menu_hints(shortcuts: &ShortcutBindings) -> TabContex
 
 pub struct TabContextMenuView {
     focus_handle: FocusHandle,
-    was_active: bool,
     palette: UiPalette,
     language: Language,
     flags: TabContextMenuFlags,
@@ -296,25 +296,13 @@ impl TabContextMenuView {
         flags: TabContextMenuFlags,
         hints: TabContextMenuHints,
         on_action: Rc<dyn Fn(TabContextAction, &mut App)>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-        let was_active = window.is_window_active();
-
-        cx.observe_window_activation(window, |this, window, _cx| {
-            if window.is_window_active() {
-                this.was_active = true;
-            } else if this.was_active {
-                window.remove_window();
-            }
-        })
-        .detach();
 
         Self {
             focus_handle,
-            was_active,
             palette,
             language,
             flags,
@@ -354,8 +342,7 @@ impl Render for TabContextMenuView {
             let mut item = MenuItem::new(id, label)
                 .palette(p)
                 .disabled(!enabled)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.was_active = false;
+                .on_click(cx.listener(move |_this, _, window, cx| {
                     window.remove_window();
                     cb(action, cx);
                 }));
@@ -432,6 +419,229 @@ impl Render for TabContextMenuView {
                 flags.can_close_right,
                 TabContextAction::CloseTabsToRight,
             ))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavHistoryDirection {
+    Back,
+    Forward,
+}
+
+#[derive(Clone)]
+pub struct NavHistoryMenuEntry {
+    pub delta: isize,
+    pub title: SharedString,
+    pub favicon: Option<Arc<RenderImage>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavHistoryMenuAction {
+    GoToDelta(isize),
+    ToggleHideWhenEmpty,
+}
+
+pub struct NavHistoryMenuView {
+    focus_handle: FocusHandle,
+    palette: UiPalette,
+    language: Language,
+    direction: NavHistoryDirection,
+    entries: Vec<NavHistoryMenuEntry>,
+    hide_when_empty: bool,
+    on_action: Rc<dyn Fn(NavHistoryMenuAction, &mut App)>,
+}
+
+impl NavHistoryMenuView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        palette: UiPalette,
+        language: Language,
+        direction: NavHistoryDirection,
+        entries: Vec<NavHistoryMenuEntry>,
+        hide_when_empty: bool,
+        on_action: Rc<dyn Fn(NavHistoryMenuAction, &mut App)>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+
+        Self {
+            focus_handle,
+            palette,
+            language,
+            direction,
+            entries,
+            hide_when_empty,
+            on_action,
+        }
+    }
+
+    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        cx.notify();
+    }
+
+    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        self.language = language;
+        cx.notify();
+    }
+
+    pub fn set_entries(&mut self, entries: Vec<NavHistoryMenuEntry>, cx: &mut Context<Self>) {
+        self.entries = entries;
+        cx.notify();
+    }
+}
+
+impl Render for NavHistoryMenuView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
+        let p = self.palette;
+        let strings = self.language.strings();
+        let dir_tag = match self.direction {
+            NavHistoryDirection::Back => "back",
+            NavHistoryDirection::Forward => "forward",
+        };
+        let mut shell = PopupShell::new(self.focus_handle.clone()).palette(p);
+
+        if self.entries.is_empty() {
+            let empty_id = gpui::ElementId::Name(SharedString::from(format!(
+                "nav-hist-empty-{dir_tag}"
+            )));
+            shell = shell.child(
+                MenuItem::new(empty_id, strings.nav_menu_empty)
+                    .palette(p)
+                    .disabled(true),
+            );
+        } else {
+            for (idx, entry) in self.entries.iter().take(NAV_HISTORY_MENU_MAX_ITEMS).enumerate() {
+                let delta = entry.delta;
+                let title = entry.title.clone();
+                let favicon = entry.favicon.clone();
+                let cb = self.on_action.clone();
+                let id = gpui::ElementId::Name(SharedString::from(format!(
+                    "nav-hist-{dir_tag}-{idx}"
+                )));
+                let on_click = cx.listener(move |_this, _, window, cx| {
+                    window.remove_window();
+                    cb(NavHistoryMenuAction::GoToDelta(delta), cx);
+                });
+                shell = shell.child(
+                    InteractiveMotion::new(id.clone(), move |frame| {
+                        let cur_fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
+                        let cur_bg = lerp_optional_hsla(None, Some(p.popup_item_hover_bg), frame.hover)
+                            .map(|c| apply_press_tint(c, frame.press));
+                        let leading = if let Some(fav) = favicon.clone() {
+                            div()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    img(fav)
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .rounded(px(2.0)),
+                                )
+                        } else {
+                            div()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(VectorIcon::new(IconGlyph::Globe).size(13.0))
+                        };
+                        let mut row = div()
+                            .id(id)
+                            .w_full()
+                            .h(px(MENU_ITEM_HEIGHT_PX))
+                            .px(px(10.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .rounded(px(5.0))
+                            .text_size(px(13.0))
+                            .line_height(px(18.0))
+                            .text_color(cur_fg)
+                            .child(leading)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .child(UiLabel::new(title)),
+                            )
+                            .on_click(on_click);
+                        if let Some(bg_c) = cur_bg {
+                            row = row.bg(bg_c);
+                        }
+                        row
+                    }),
+                );
+            }
+        }
+
+        let toggle_cb = self.on_action.clone();
+        let checked = self.hide_when_empty;
+        let toggle_id = gpui::ElementId::Name(SharedString::from(format!(
+            "nav-hist-hide-{dir_tag}"
+        )));
+        let on_toggle = cx.listener(move |_this, _, window, cx| {
+            window.remove_window();
+            toggle_cb(NavHistoryMenuAction::ToggleHideWhenEmpty, cx);
+        });
+
+        shell = shell.child(Divider::menu().palette(p)).child(
+            InteractiveMotion::new(toggle_id.clone(), move |frame| {
+                let cur_fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
+                let cur_bg = lerp_optional_hsla(None, Some(p.popup_item_hover_bg), frame.hover)
+                    .map(|c| apply_press_tint(c, frame.press));
+                let mut leading = div()
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center();
+                if checked {
+                    leading = leading.child(VectorIcon::new(IconGlyph::Check).size(13.0));
+                }
+                let mut row = div()
+                    .id(toggle_id)
+                    .w_full()
+                    .h(px(MENU_ITEM_HEIGHT_PX))
+                    .px(px(10.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .rounded(px(5.0))
+                    .text_size(px(13.0))
+                    .line_height(px(18.0))
+                    .text_color(cur_fg)
+                    .child(leading)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .child(UiLabel::new(strings.nav_menu_hide_when_empty)),
+                    )
+                    .on_click(on_toggle);
+                if let Some(bg_c) = cur_bg {
+                    row = row.bg(bg_c);
+                }
+                row
+            }),
+        );
+
+        shell
     }
 }
 

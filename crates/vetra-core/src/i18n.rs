@@ -111,6 +111,8 @@ pub struct UiStrings {
     pub tab_menu_close_right: &'static str,
     pub unloaded_tab_description: &'static str,
     pub unloaded_tab_load_button: &'static str,
+    pub nav_menu_empty: &'static str,
+    pub nav_menu_hide_when_empty: &'static str,
 }
 
 const EN_STRINGS: UiStrings = UiStrings {
@@ -216,6 +218,8 @@ const EN_STRINGS: UiStrings = UiStrings {
     tab_menu_close_right: "Close tabs to the right",
     unloaded_tab_description: "This page was unloaded from memory. Load it again whenever you need it.",
     unloaded_tab_load_button: "Load",
+    nav_menu_empty: "No pages",
+    nav_menu_hide_when_empty: "Hide when empty",
 };
 
 const RU_STRINGS: UiStrings = UiStrings {
@@ -321,6 +325,8 @@ const RU_STRINGS: UiStrings = UiStrings {
     tab_menu_close_right: "Закрыть вкладки справа",
     unloaded_tab_description: "Страница выгружена из памяти. Загрузите её снова, когда она понадобится.",
     unloaded_tab_load_button: "Загрузить",
+    nav_menu_empty: "Нет страниц",
+    nav_menu_hide_when_empty: "Скрывать, когда пусто",
 };
 
 impl Language {

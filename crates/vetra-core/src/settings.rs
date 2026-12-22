@@ -566,6 +566,8 @@ pub struct AppSettings {
     pub auto_hide_tabs: bool,
     pub restore_previous_tabs: bool,
     pub auto_load_unloaded_tabs: bool,
+    pub hide_back_when_empty: bool,
+    pub hide_forward_when_empty: bool,
     pub tab_min_width: TabMinWidth,
     pub tab_max_width_px: u16,
     pub shortcuts: ShortcutBindings,
@@ -580,6 +582,8 @@ impl Default for AppSettings {
             auto_hide_tabs: false,
             restore_previous_tabs: true,
             auto_load_unloaded_tabs: true,
+            hide_back_when_empty: false,
+            hide_forward_when_empty: false,
             tab_min_width: TabMinWidth::default(),
             tab_max_width_px: DEFAULT_TAB_MAX_WIDTH_PX,
             shortcuts: ShortcutBindings::default(),
@@ -642,6 +646,14 @@ impl AppSettings {
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.auto_load_unloaded_tabs = parsed;
+                } else if key == "hide_back_when_empty"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.hide_back_when_empty = parsed;
+                } else if key == "hide_forward_when_empty"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.hide_forward_when_empty = parsed;
                 } else if key == "tab_min_width" {
                     if value.eq_ignore_ascii_case("auto") {
                         settings.tab_min_width = TabMinWidth::Auto;
@@ -700,13 +712,15 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
-            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nauto_load_unloaded_tabs = {}\ntab_min_width = {}\ntab_max_width = {}\n",
+            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nauto_load_unloaded_tabs = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_min_width = {}\ntab_max_width = {}\n",
             self.language.code(),
             self.animations,
             self.system_window_frame,
             self.auto_hide_tabs,
             self.restore_previous_tabs,
             self.auto_load_unloaded_tabs,
+            self.hide_back_when_empty,
+            self.hide_forward_when_empty,
             min_str,
             self.tab_max_width_px,
         );
@@ -856,12 +870,16 @@ mod tests {
             auto_hide_tabs: true,
             restore_previous_tabs: true,
             auto_load_unloaded_tabs: true,
+            hide_back_when_empty: true,
+            hide_forward_when_empty: false,
             tab_min_width: TabMinWidth::Auto,
             tab_max_width_px: 280,
             shortcuts: super::ShortcutBindings::default(),
         };
         let en_text = en_enabled.serialize();
         assert!(en_text.contains("tab_min_width = auto\n"));
+        assert!(en_text.contains("hide_back_when_empty = true\n"));
+        assert!(en_text.contains("hide_forward_when_empty = false\n"));
         assert_eq!(AppSettings::parse(&en_text), en_enabled);
 
         let ru_disabled = AppSettings {
@@ -871,6 +889,8 @@ mod tests {
             auto_hide_tabs: false,
             restore_previous_tabs: false,
             auto_load_unloaded_tabs: false,
+            hide_back_when_empty: false,
+            hide_forward_when_empty: true,
             tab_min_width: TabMinWidth::Px(110),
             tab_max_width_px: 200,
             shortcuts: super::ShortcutBindings::default(),
