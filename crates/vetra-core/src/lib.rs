@@ -21,7 +21,7 @@ pub use script::{
     format_shortcut_display, map_key_to_us_qwerty, migrate_or_seed_user_script_js,
     normalize_shortcut, parse_browser_shortcut, resolve_log_filter,
 };
-pub use session::{SavedSession, SavedTab, SavedWindowPlacement};
+pub use session::{SavedSession, SavedTab, SavedWindowPlacement, SavedWindowSession};
 pub use settings::{
     AppSettings, DEFAULT_TAB_MAX_WIDTH_PX, DEFAULT_TAB_MIN_WIDTH_PX, ProfileHostOs, ShortcutAction,
     ShortcutBindings, ShortcutGroup, TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX,

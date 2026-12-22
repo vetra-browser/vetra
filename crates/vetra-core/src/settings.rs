@@ -152,6 +152,7 @@ pub enum ShortcutAction {
     FocusAddressBar,
     ToggleFullscreen,
     OpenSettings,
+    NewWindow,
     ExitApp,
     DuplicateTab,
     UnloadTab,
@@ -195,6 +196,7 @@ impl ShortcutAction {
         Self::FocusAddressBar,
         Self::ToggleFullscreen,
         Self::OpenSettings,
+        Self::NewWindow,
         Self::ExitApp,
     ];
 
@@ -215,6 +217,7 @@ impl ShortcutAction {
             | Self::FocusAddressBar
             | Self::ToggleFullscreen
             | Self::OpenSettings
+            | Self::NewWindow
             | Self::ExitApp => ShortcutGroup::NavigationAndWindow,
             Self::SelectTab1
             | Self::SelectTab2
@@ -240,6 +243,7 @@ impl ShortcutAction {
             Self::FocusAddressBar => "focus_address_bar",
             Self::ToggleFullscreen => "toggle_fullscreen",
             Self::OpenSettings => "open_settings",
+            Self::NewWindow => "new_window",
             Self::ExitApp => "exit_app",
             Self::DuplicateTab => "duplicate_tab",
             Self::UnloadTab => "unload_tab",
@@ -278,6 +282,7 @@ impl ShortcutAction {
             Self::FocusAddressBar => &["ctrl+l", "alt+d", "f6"],
             Self::ToggleFullscreen => &["f11"],
             Self::OpenSettings => &["ctrl+,"],
+            Self::NewWindow => &["ctrl+n"],
             Self::ExitApp => &["ctrl+shift+q"],
             Self::DuplicateTab
             | Self::UnloadTab
@@ -309,6 +314,7 @@ impl ShortcutAction {
             Self::FocusAddressBar => s.shortcut_focus_address_bar,
             Self::ToggleFullscreen => s.shortcut_toggle_fullscreen,
             Self::OpenSettings => s.shortcut_open_settings,
+            Self::NewWindow => s.shortcut_new_window,
             Self::ExitApp => s.shortcut_exit_app,
             Self::DuplicateTab => s.shortcut_duplicate_tab,
             Self::UnloadTab => s.shortcut_unload_tab,
@@ -1311,6 +1317,16 @@ mod tests {
             &["ctrl+,".to_string()]
         );
         assert_eq!(
+            bindings.shortcuts_for(ShortcutAction::NewWindow),
+            &["ctrl+n".to_string()]
+        );
+        assert_eq!(
+            bindings
+                .primary_display(ShortcutAction::NewWindow)
+                .as_deref(),
+            Some("Ctrl+N")
+        );
+        assert_eq!(
             bindings.shortcuts_for(ShortcutAction::ExitApp),
             &["ctrl+shift+q".to_string()]
         );
@@ -1479,6 +1495,7 @@ mod tests {
                 ShortcutAction::FocusAddressBar,
                 ShortcutAction::ToggleFullscreen,
                 ShortcutAction::OpenSettings,
+                ShortcutAction::NewWindow,
                 ShortcutAction::ExitApp,
             ]
         );

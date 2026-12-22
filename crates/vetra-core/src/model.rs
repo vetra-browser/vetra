@@ -3,6 +3,7 @@ use crate::session::SavedSession;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -188,6 +189,7 @@ impl Default for UnloadPolicy {
 #[derive(Debug, Clone)]
 pub struct BrowserState {
     next_tab_id: u64,
+    tab_id_allocator: Option<Arc<AtomicU64>>,
     next_group_id: u64,
     pub tabs: Vec<Tab>,
     pub groups: HashMap<GroupId, TabGroup>,
@@ -207,6 +209,7 @@ impl BrowserState {
     pub fn new(unload_policy: UnloadPolicy) -> Self {
         Self {
             next_tab_id: 1,
+            tab_id_allocator: None,
             next_group_id: 1,
             tabs: Vec::new(),
             groups: HashMap::new(),
@@ -214,6 +217,26 @@ impl BrowserState {
             unload_policy,
             hidden_panels: HashSet::new(),
             language: Language::default(),
+        }
+    }
+
+    pub fn with_tab_id_allocator(
+        unload_policy: UnloadPolicy,
+        allocator: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            tab_id_allocator: Some(allocator),
+            ..Self::new(unload_policy)
+        }
+    }
+
+    fn alloc_tab_id(&mut self) -> TabId {
+        if let Some(ref allocator) = self.tab_id_allocator {
+            TabId(allocator.fetch_add(1, Ordering::Relaxed))
+        } else {
+            let id = TabId(self.next_tab_id);
+            self.next_tab_id += 1;
+            id
         }
     }
 
@@ -227,8 +250,7 @@ impl BrowserState {
         url: impl Into<String>,
         activate: bool,
     ) -> TabId {
-        let id = TabId(self.next_tab_id);
-        self.next_tab_id += 1;
+        let id = self.alloc_tab_id();
         let mut tab = Tab::new_localized(id, url, self.language);
         if activate {
             tab.lifecycle = TabLifecycle::Active;
@@ -263,8 +285,7 @@ impl BrowserState {
                 src.is_internal(),
             )
         };
-        let new_id = TabId(self.next_tab_id);
-        self.next_tab_id += 1;
+        let new_id = self.alloc_tab_id();
         let mut dup = Tab::new_localized(new_id, url, self.language);
         if !is_internal && !title.is_empty() {
             dup.title = title;
@@ -646,8 +667,7 @@ impl BrowserState {
         let mut target_id = None;
 
         for (idx, saved) in session.tabs.iter().enumerate() {
-            let id = TabId(self.next_tab_id);
-            self.next_tab_id += 1;
+            let id = self.alloc_tab_id();
             let mut tab = Tab::new_localized(id, saved.url.clone(), self.language);
             tab.pinned = saved.pinned;
             if tab.internal_page().is_none() {
@@ -1014,6 +1034,7 @@ mod tests {
         let saved = SavedSession {
             active_index: 1,
             window: None,
+            additional_windows: Vec::new(),
             tabs: vec![
                 SavedTab {
                     url: "https://rust-lang.org".to_string(),

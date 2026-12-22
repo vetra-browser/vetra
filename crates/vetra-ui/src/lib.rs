@@ -21,18 +21,22 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, trace, warn};
 use vetra_core::model::normalize_url;
 use vetra_core::{
     AppSettings, BrowserCommand, BrowserEvent, BrowserState, FaviconCache, InternalPage, Language,
-    SavedSession, SavedWindowPlacement, ScriptEngine, ScriptLogLevel, ShortcutAction,
+    SavedSession, SavedWindowPlacement, SavedWindowSession, ScriptEngine, ScriptLogLevel,
+    ShortcutAction,
     ShortcutBindings, StyleSheet, TabId, TabLifecycle, TextInputState, ToolbarItem,
     WindowControlsSide, format_shortcut, map_key_to_us_qwerty, parse_stylesheet,
 };
-use vetra_engine::{EngineEvent, NavigationHistoryEntry, PumpWakeSignal, ViewportRect, WebEngine};
+use vetra_engine::{
+    EngineEvent, EngineHostId, HostEngine, NavigationHistoryEntry, PumpWakeSignal, ViewportRect,
+    WebEngine,
+};
 
 use crate::dialogs::{
     CUSTOMIZE_TOOLBAR_PALETTE_WIDTH, CustomizeToolbarBarView, FULLSCREEN_TOAST_HEIGHT,
@@ -814,19 +818,22 @@ fn hydrate_tabs_from_favicon_cache(state: &mut BrowserState, cache: &FaviconCach
     }
 }
 
-fn populate_initial_tabs(
+fn populate_initial_tabs_from_window(
     state: &mut BrowserState,
     settings: &AppSettings,
     session_path: &Path,
     initial_urls: &[String],
+    restored_window: Option<&SavedWindowSession>,
 ) -> FaviconCache {
     let cache = FaviconCache::load_from_file(&favicons_cache_path(session_path));
     if settings.restore_previous_tabs
-        && let Some(saved) = SavedSession::load_from_file(session_path)
-        && state.restore_session(&saved)
+        && let Some(saved_win) = restored_window
     {
-        hydrate_tabs_from_favicon_cache(state, &cache);
-        return cache;
+        let single = SavedSession::from_windows(vec![saved_win.clone()]);
+        if state.restore_session(&single) {
+            hydrate_tabs_from_favicon_cache(state, &cache);
+            return cache;
+        }
     }
     for (idx, url) in initial_urls.iter().enumerate() {
         state.open_tab(url.clone(), idx == 0);
@@ -838,9 +845,31 @@ fn populate_initial_tabs(
     cache
 }
 
+#[cfg(test)]
+fn populate_initial_tabs(
+    state: &mut BrowserState,
+    settings: &AppSettings,
+    session_path: &Path,
+    initial_urls: &[String],
+) -> FaviconCache {
+    let restored = SavedSession::load_from_file(session_path).map(|saved| SavedWindowSession {
+        tabs: saved.tabs,
+        active_index: saved.active_index,
+        window: saved.window,
+    });
+    populate_initial_tabs_from_window(
+        state,
+        settings,
+        session_path,
+        initial_urls,
+        restored.as_ref(),
+    )
+}
+
 fn flush_unsaved_session_slot(slot: &Mutex<Option<SavedSession>>, path: &Path) {
     let pending = slot.lock().ok().and_then(|mut guard| guard.take());
     if let Some(session) = pending
+        && !session.all_windows().is_empty()
         && let Err(err) = session.save_to_file(path)
     {
         warn!(%err, path = %path.display(), "Failed to flush session on shutdown");
@@ -3712,6 +3741,266 @@ pub struct AppConfig {
     pub initial_urls: Vec<String>,
 }
 
+const NEW_WINDOW_CASCADE_PX: f32 = 28.0;
+
+struct BrowserWindowEntry {
+    window_id: WindowId,
+    handle: WindowHandle<VetraWindow>,
+    host_id: EngineHostId,
+    snapshot: SavedWindowSession,
+}
+
+struct WindowHub {
+    shared_engine: Rc<dyn WebEngine>,
+    quitting: Arc<AtomicBool>,
+    restart_requested: Arc<AtomicBool>,
+    unsaved_session: Arc<Mutex<Option<SavedSession>>>,
+    unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
+    config: AppConfig,
+    tab_id_allocator: Arc<AtomicU64>,
+    next_host_id: u64,
+    windows: Vec<BrowserWindowEntry>,
+    exiting_all: bool,
+    last_saved_session: SavedSession,
+}
+
+impl WindowHub {
+    fn alloc_host_id(&mut self) -> EngineHostId {
+        let id = EngineHostId(self.next_host_id);
+        self.next_host_id += 1;
+        id
+    }
+
+    fn aggregate_session(&self) -> SavedSession {
+        SavedSession::from_windows(
+            self.windows
+                .iter()
+                .map(|entry| entry.snapshot.clone())
+                .collect(),
+        )
+    }
+
+    fn update_window_snapshot(&mut self, host_id: EngineHostId, snapshot: SavedWindowSession) {
+        if let Some(entry) = self.windows.iter_mut().find(|w| w.host_id == host_id) {
+            entry.snapshot = snapshot;
+        }
+    }
+
+    fn save_updated_snapshots(&mut self, snapshots: Vec<(EngineHostId, SavedWindowSession)>) {
+        for (hid, snap) in snapshots {
+            self.update_window_snapshot(hid, snap);
+        }
+        let session = self.aggregate_session();
+        self.save_session_now(session);
+    }
+
+    fn save_session_now(&mut self, session: SavedSession) {
+        if let Ok(mut guard) = self.unsaved_session.lock() {
+            *guard = None;
+        }
+        if session.all_windows().is_empty() {
+            return;
+        }
+        if session != self.last_saved_session {
+            match session.save_to_file(&self.config.session_path) {
+                Ok(()) => {
+                    self.last_saved_session = session;
+                }
+                Err(err) => {
+                    warn!(
+                        %err,
+                        path = %self.config.session_path.display(),
+                        "Failed to save session"
+                    );
+                }
+            }
+        }
+    }
+
+    fn stage_aggregate_unsaved(&self, session: SavedSession) {
+        if let Ok(mut guard) = self.unsaved_session.lock() {
+            if self.exiting_all
+                || session.all_windows().is_empty()
+                || session == self.last_saved_session
+            {
+                *guard = None;
+            } else {
+                *guard = Some(session);
+            }
+        }
+    }
+}
+
+fn cascade_window_placement(base: Option<&SavedWindowPlacement>) -> Option<SavedWindowPlacement> {
+    let base = base?;
+    if base.maximized {
+        return Some(base.clone());
+    }
+    SavedWindowPlacement::new(
+        base.x + NEW_WINDOW_CASCADE_PX,
+        base.y + NEW_WINDOW_CASCADE_PX,
+        base.width,
+        base.height,
+        false,
+        base.display_uuid.clone(),
+    )
+}
+
+fn open_browser_window(
+    hub: Rc<RefCell<WindowHub>>,
+    restored_window: Option<SavedWindowSession>,
+    initial_urls: Vec<String>,
+    resolved_initial_window: ResolvedInitialWindow,
+    background_test: bool,
+    persist_window_test: bool,
+    focus_after_restart: bool,
+    focus_address_bar: bool,
+    cx: &mut App,
+) -> gpui::Task<Option<usize>> {
+    let (
+        host_id,
+        engine_for_window,
+        quitting_for_window,
+        restart_for_window,
+        unsaved_fav_for_window,
+        tab_id_allocator,
+        cfg,
+        system_window_frame,
+    ) = {
+        let mut inner = hub.borrow_mut();
+        let host_id = inner.alloc_host_id();
+        let engine_for_window: Rc<dyn WebEngine> =
+            Rc::new(HostEngine::new(inner.shared_engine.clone(), host_id));
+        let initial_settings = AppSettings::load_from_file(&inner.config.settings_path);
+        let cfg = AppConfig {
+            theme_path: inner.config.theme_path.clone(),
+            script_path: inner.config.script_path.clone(),
+            settings_path: inner.config.settings_path.clone(),
+            session_path: inner.config.session_path.clone(),
+            app_version: inner.config.app_version.clone(),
+            initial_urls,
+        };
+        (
+            host_id,
+            engine_for_window,
+            inner.quitting.clone(),
+            inner.restart_requested.clone(),
+            inner.unsaved_favicons.clone(),
+            inner.tab_id_allocator.clone(),
+            cfg,
+            initial_settings.system_window_frame,
+        )
+    };
+
+    let initial_window_bounds = resolved_initial_window.window_bounds;
+    let open_maximized = matches!(initial_window_bounds, WindowBounds::Maximized(_));
+    let hub_for_view = hub.clone();
+    let hub_for_register = hub.clone();
+    let initial_snapshot = restored_window.clone().unwrap_or_default();
+
+    info!(?host_id, "Opening GPUI window");
+    let open_task = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(initial_window_bounds),
+            display_id: resolved_initial_window.display_id,
+            titlebar: Some(TitlebarOptions {
+                title: Some(SharedString::from(APP_NAME)),
+                appears_transparent: !system_window_frame,
+                ..Default::default()
+            }),
+            window_decorations: Some(if system_window_frame {
+                WindowDecorations::Server
+            } else {
+                WindowDecorations::Client
+            }),
+            focus: !background_test,
+            show: !background_test,
+            app_id: Some("vetra".to_string()),
+            ..Default::default()
+        },
+        move |window, cx| {
+            cx.new(|cx| {
+                VetraWindow::new(
+                    hub_for_view,
+                    host_id,
+                    tab_id_allocator,
+                    restored_window,
+                    engine_for_window,
+                    quitting_for_window,
+                    restart_for_window,
+                    unsaved_fav_for_window,
+                    cfg,
+                    window,
+                    cx,
+                )
+            })
+        },
+    );
+    cx.spawn(async move |cx| match open_task.await {
+        Ok(handle) => {
+            let window_id = handle.window_id();
+            {
+                let mut inner = hub_for_register.borrow_mut();
+                inner.windows.push(BrowserWindowEntry {
+                    window_id,
+                    handle,
+                    host_id,
+                    snapshot: initial_snapshot,
+                });
+            }
+            let hwnd_raw = handle
+                .update(cx, |_, window, _| raw_window_hwnd_usize(window))
+                .unwrap_or(0);
+            if background_test {
+                let scale_factor = handle
+                    .update(cx, |_, window, _| window.scale_factor())
+                    .unwrap_or(1.0);
+                if persist_window_test {
+                    apply_hidden_test_window_bounds(
+                        hwnd_raw,
+                        initial_window_bounds,
+                        scale_factor,
+                    );
+                    let _ = handle.update(cx, |view, window, cx| {
+                        view.refresh_tracked_window_placement(window, cx);
+                        view.stage_unsaved_session_snapshot(Instant::now());
+                    });
+                } else {
+                    show_window_in_background_test_mode(hwnd_raw);
+                }
+            } else if open_maximized {
+                ensure_initial_window_maximized(hwnd_raw);
+                let _ = handle.update(cx, |view, window, cx| {
+                    view.refresh_tracked_window_placement(window, cx);
+                    view.stage_unsaved_session_snapshot(Instant::now());
+                });
+            } else {
+                let _ = handle.update(cx, |view, _, _| {
+                    view.stage_unsaved_session_snapshot(Instant::now());
+                });
+            }
+            if focus_address_bar {
+                let _ = handle.update(cx, |view, window, cx| {
+                    view.focus_address_bar(window, cx);
+                    cx.notify();
+                });
+            }
+            if !background_test && focus_after_restart {
+                let _ = handle.update(cx, |_, _, cx| {
+                    cx.activate(true);
+                });
+                bring_restarted_window_to_front(hwnd_raw);
+            }
+            info!(?host_id, "GPUI window opened");
+            (hwnd_raw != 0).then_some(hwnd_raw)
+        }
+        Err(err) => {
+            tracing::error!(%err, ?host_id, "Failed to open GPUI window");
+            None
+        }
+    })
+}
+
 pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     // Keep a handle to the engine outside GPUI's run loop so `CefEngine::shutdown()`
     // never runs mid-loop and consumes GPUI's `WM_QUIT` message.
@@ -3731,56 +4020,65 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     gpui_platform::application().run(move |cx: &mut App| {
         let background_test = is_background_test_mode();
         let persist_window_test = is_persist_window_test_mode();
-        let resolved_initial_window = if background_test && !persist_window_test {
-            ResolvedInitialWindow {
-                window_bounds: WindowBounds::Windowed(bounds(
-                    point(px(-10_000.0), px(-10_000.0)),
-                    size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
-                )),
-                display_id: None,
-            }
-        } else {
-            let saved_window = SavedSession::load_window_from_file(&config.session_path);
-            resolve_initial_window_for_app(saved_window.as_ref(), cx)
-        };
-        let initial_window_bounds = resolved_initial_window.window_bounds;
-        let open_maximized = matches!(initial_window_bounds, WindowBounds::Maximized(_));
-        let engine_for_window = engine_for_app.clone();
-        let quitting_for_window = quitting_for_app.clone();
-        let quitting_for_close = quitting_for_app.clone();
-        let restart_for_window = restart_for_app.clone();
-        let unsaved_for_window = unsaved_for_app.clone();
-        let unsaved_for_close = unsaved_for_app.clone();
-        let session_path_for_close = config.session_path.clone();
-        let unsaved_fav_for_window = unsaved_favicons_for_app.clone();
-        let unsaved_fav_for_close = unsaved_favicons_for_app.clone();
-        let favicons_path_for_close = favicons_cache_path(&config.session_path);
-        let cfg = AppConfig {
-            theme_path: config.theme_path.clone(),
-            script_path: config.script_path.clone(),
-            settings_path: config.settings_path.clone(),
-            session_path: config.session_path.clone(),
-            app_version: config.app_version.clone(),
-            initial_urls: config.initial_urls.clone(),
-        };
-        let main_window_id: Rc<RefCell<Option<WindowId>>> = Rc::new(RefCell::new(None));
-        let main_window_id_for_close = main_window_id.clone();
-        let main_window_id_for_open = main_window_id.clone();
+        let initial_settings = AppSettings::load_from_file(&config.settings_path);
+        let existing_session =
+            SavedSession::load_from_file(&config.session_path).unwrap_or_default();
+        let hub = Rc::new(RefCell::new(WindowHub {
+            shared_engine: engine_for_app.clone(),
+            quitting: quitting_for_app.clone(),
+            restart_requested: restart_for_app.clone(),
+            unsaved_session: unsaved_for_app.clone(),
+            unsaved_favicons: unsaved_favicons_for_app.clone(),
+            config: AppConfig {
+                theme_path: config.theme_path.clone(),
+                script_path: config.script_path.clone(),
+                settings_path: config.settings_path.clone(),
+                session_path: config.session_path.clone(),
+                app_version: config.app_version.clone(),
+                initial_urls: config.initial_urls.clone(),
+            },
+            tab_id_allocator: Arc::new(AtomicU64::new(1)),
+            next_host_id: 1,
+            windows: Vec::new(),
+            exiting_all: false,
+            last_saved_session: existing_session.clone(),
+        }));
 
+        let hub_for_close = hub.clone();
+        let favicons_path_for_close = favicons_cache_path(&config.session_path);
+        let quitting_for_close = quitting_for_app.clone();
+        let unsaved_fav_for_close = unsaved_favicons_for_app.clone();
         cx.on_window_closed(move |cx, window_id| {
-            let is_main = *main_window_id_for_close.borrow() == Some(window_id);
-            if is_main {
-                flush_unsaved_session_slot(&unsaved_for_close, &session_path_for_close);
-                flush_unsaved_favicons_slot(&unsaved_fav_for_close, &favicons_path_for_close);
-                for handle in cx.windows() {
-                    let _ = handle.update(cx, |_, window, _| {
-                        window.remove_window();
-                    });
+            let (removed, remaining_browser_windows, exiting_all, shared_engine) = {
+                let mut inner = hub_for_close.borrow_mut();
+                let Some(pos) = inner.windows.iter().position(|w| w.window_id == window_id) else {
+                    return;
+                };
+                let entry = inner.windows.remove(pos);
+                let exiting_all = inner.exiting_all;
+                if !exiting_all {
+                    let to_save = if inner.windows.is_empty() {
+                        SavedSession::from_windows(vec![entry.snapshot.clone()])
+                    } else {
+                        inner.aggregate_session()
+                    };
+                    inner.save_session_now(to_save);
                 }
-            }
-            info!(remaining = cx.windows().len(), "GPUI window closed");
-            if is_main || cx.windows().is_empty() {
-                flush_unsaved_session_slot(&unsaved_for_close, &session_path_for_close);
+                (
+                    entry,
+                    inner.windows.len(),
+                    exiting_all,
+                    inner.shared_engine.clone(),
+                )
+            };
+            let _ = shared_engine.detach_host(removed.host_id);
+            info!(
+                host_id = ?removed.host_id,
+                remaining = remaining_browser_windows,
+                exiting_all,
+                "Browser window closed"
+            );
+            if remaining_browser_windows == 0 {
                 flush_unsaved_favicons_slot(&unsaved_fav_for_close, &favicons_path_for_close);
                 quitting_for_close.store(true, Ordering::Release);
                 cx.quit();
@@ -3788,90 +4086,93 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         })
         .detach();
 
-        let initial_settings = AppSettings::load_from_file(&config.settings_path);
-        let system_window_frame = initial_settings.system_window_frame;
+        let focus_after_restart =
+            !background_test && std::env::var_os("VETRA_RESTART_FOCUS").is_some();
+        let saved_windows = existing_session.all_windows();
+        let windows_to_open: Vec<Option<SavedWindowSession>> =
+            if initial_settings.restore_previous_tabs && !saved_windows.is_empty() {
+                saved_windows.into_iter().map(Some).collect()
+            } else {
+                vec![None]
+            };
 
-        info!("Opening GPUI window");
-        let open_task = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(initial_window_bounds),
-                display_id: resolved_initial_window.display_id,
-                titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from(APP_NAME)),
-                    appears_transparent: !system_window_frame,
-                    ..Default::default()
-                }),
-                window_decorations: Some(if system_window_frame {
-                    WindowDecorations::Server
-                } else {
-                    WindowDecorations::Client
-                }),
-                focus: !background_test,
-                show: !background_test,
-                app_id: Some("vetra".to_string()),
-                ..Default::default()
-            },
-            move |window, cx| {
-                cx.new(|cx| {
-                    VetraWindow::new(
-                        engine_for_window,
-                        quitting_for_window,
-                        restart_for_window,
-                        unsaved_for_window,
-                        unsaved_fav_for_window,
-                        cfg,
-                        window,
-                        cx,
-                    )
-                })
-            },
-        );
-        cx.spawn(async move |cx| match open_task.await {
-            Ok(handle) => {
-                *main_window_id_for_open.borrow_mut() = Some(handle.window_id());
-                if background_test {
-                    let (hwnd_raw, scale_factor) = handle
-                        .update(cx, |_, window, _| {
-                            (raw_window_hwnd_usize(window), window.scale_factor())
-                        })
-                        .unwrap_or((0, 1.0));
-                    if persist_window_test {
-                        apply_hidden_test_window_bounds(
-                            hwnd_raw,
-                            initial_window_bounds,
-                            scale_factor,
-                        );
-                        let _ = handle.update(cx, |view, window, cx| {
-                            view.refresh_tracked_window_placement(window, cx);
-                            view.stage_unsaved_session_snapshot(Instant::now());
-                        });
-                    } else {
-                        show_window_in_background_test_mode(hwnd_raw);
+        let mut windows_to_launch: std::collections::VecDeque<(
+            Option<SavedWindowSession>,
+            Vec<String>,
+            ResolvedInitialWindow,
+        )> = windows_to_open
+            .into_iter()
+            .enumerate()
+            .map(|(idx, restored_win)| {
+                let resolved_initial_window = if background_test && !persist_window_test {
+                    ResolvedInitialWindow {
+                        window_bounds: WindowBounds::Windowed(bounds(
+                            point(px(-10_000.0), px(-10_000.0)),
+                            size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+                        )),
+                        display_id: None,
                     }
-                } else if open_maximized {
-                    let hwnd_raw = handle
-                        .update(cx, |_, window, _| raw_window_hwnd_usize(window))
-                        .unwrap_or(0);
-                    ensure_initial_window_maximized(hwnd_raw);
-                    let _ = handle.update(cx, |view, window, cx| {
-                        view.refresh_tracked_window_placement(window, cx);
-                        view.stage_unsaved_session_snapshot(Instant::now());
-                    });
-                }
-                if !background_test && std::env::var_os("VETRA_RESTART_FOCUS").is_some() {
-                    let hwnd_raw = handle
-                        .update(cx, |_, window, cx| {
-                            cx.activate(true);
-                            raw_window_hwnd_usize(window)
-                        })
-                        .unwrap_or(0);
-                    bring_restarted_window_to_front(hwnd_raw);
-                }
-                info!("GPUI window opened");
+                } else {
+                    let placement = restored_win
+                        .as_ref()
+                        .and_then(|w| w.window.as_ref())
+                        .or(existing_session.window.as_ref());
+                    resolve_initial_window_for_app(placement, cx)
+                };
+                let urls = if idx == 0 {
+                    config.initial_urls.clone()
+                } else {
+                    vec![InternalPage::NewTab.url().to_string()]
+                };
+                (restored_win, urls, resolved_initial_window)
+            })
+            .collect();
+
+        if let Some((first_win, first_urls, first_bounds)) = windows_to_launch.pop_front() {
+            let first_task = open_browser_window(
+                hub.clone(),
+                first_win,
+                first_urls,
+                first_bounds,
+                background_test,
+                persist_window_test,
+                focus_after_restart && windows_to_launch.is_empty(),
+                false,
+                cx,
+            );
+            if windows_to_launch.is_empty() {
+                first_task.detach();
+            } else {
+                let hub_for_launch = hub.clone();
+                cx.spawn(async move |cx| {
+                    let first_hwnd = first_task.await;
+                    for (restored_win, urls, resolved_initial_window) in windows_to_launch {
+                        let next_task = cx.update(|app| {
+                            open_browser_window(
+                                hub_for_launch.clone(),
+                                restored_win,
+                                urls,
+                                resolved_initial_window,
+                                background_test,
+                                persist_window_test,
+                                false,
+                                false,
+                                app,
+                            )
+                        });
+                        let _ = next_task.await;
+                    }
+                    if !background_test && focus_after_restart {
+                        if let Some(hwnd_raw) = first_hwnd {
+                            cx.update(|app| app.activate(true));
+                            bring_restarted_window_to_front(hwnd_raw);
+                        }
+                    }
+                })
+                .detach();
             }
-            Err(err) => tracing::error!(%err, "Failed to open GPUI window"),
-        })
-        .detach();
+        }
+
         if !background_test {
             cx.activate(true);
         }
@@ -4013,6 +4314,7 @@ struct VetraWindow {
     prefers_overlay_scrollbars: bool,
     select_state: SelectState,
     pending_focus_address_bar: bool,
+    pending_close_window: bool,
     settings_scroll: ScrollHandle,
     settings_smooth_scroll: SmoothScrollHandle,
     about_scroll: ScrollHandle,
@@ -4090,17 +4392,22 @@ struct VetraWindow {
     last_saved_session: SavedSession,
     pending_session: SavedSession,
     session_dirty_since: Option<Instant>,
-    unsaved_session: Arc<Mutex<Option<SavedSession>>>,
+    window_hub: Rc<RefCell<WindowHub>>,
+    host_id: EngineHostId,
     last_sweep: Instant,
     last_window_title: String,
 }
 
 impl VetraWindow {
+    #[allow(clippy::too_many_arguments)]
     fn new(
+        window_hub: Rc<RefCell<WindowHub>>,
+        host_id: EngineHostId,
+        tab_id_allocator: Arc<AtomicU64>,
+        restored_window: Option<SavedWindowSession>,
         engine_rc: Rc<dyn WebEngine>,
         quitting: Arc<AtomicBool>,
         restart_requested: Arc<AtomicBool>,
-        unsaved_session: Arc<Mutex<Option<SavedSession>>>,
         unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
         config: AppConfig,
         window: &mut Window,
@@ -4110,15 +4417,19 @@ impl VetraWindow {
         let settings = AppSettings::load_from_file(&config.settings_path);
         let startup_system_window_frame = settings.system_window_frame;
         cx.set_reduce_motion(should_reduce_motion(&settings));
-        let mut state = BrowserState::default();
+        let mut state = BrowserState::with_tab_id_allocator(Default::default(), tab_id_allocator);
         state.set_language(settings.language);
         let existing_disk_session =
             SavedSession::load_from_file(&config.session_path).unwrap_or_default();
-        let initial_tracked_window_placement = if existing_disk_session.window.is_some()
+        let initial_window_hint = restored_window
+            .as_ref()
+            .and_then(|w| w.window.clone())
+            .or_else(|| existing_disk_session.window.clone());
+        let initial_tracked_window_placement = if initial_window_hint.is_some()
             || !should_persist_window_bounds()
             || is_background_test_mode()
         {
-            existing_disk_session.window.clone()
+            initial_window_hint
         } else {
             let sampled = sample_window_placement_state(window, false);
             let display_uuid = window
@@ -4128,11 +4439,12 @@ impl VetraWindow {
             next_tracked_window_placement(None, sampled, display_uuid)
         };
         let favicons_path = favicons_cache_path(&config.session_path);
-        let favicon_cache = populate_initial_tabs(
+        let favicon_cache = populate_initial_tabs_from_window(
             &mut state,
             &settings,
             &config.session_path,
             &config.initial_urls,
+            restored_window.as_ref(),
         );
         let now_init = Instant::now();
         let mut initial_tab_favicons = HashMap::new();
@@ -4154,9 +4466,6 @@ impl VetraWindow {
             initial_tracked_window_placement.clone(),
         );
         let session_dirty_since = if initial_session != existing_disk_session {
-            if let Ok(mut guard) = unsaved_session.lock() {
-                *guard = Some(initial_session.clone());
-            }
             Some(Instant::now())
         } else {
             None
@@ -4381,6 +4690,7 @@ impl VetraWindow {
             prefers_overlay_scrollbars: system_prefers_overlay_scrollbars(),
             select_state: SelectState::new(),
             pending_focus_address_bar: false,
+            pending_close_window: false,
             settings_scroll: ScrollHandle::new(),
             settings_smooth_scroll: new_smooth_scroll_handle(),
             about_scroll: ScrollHandle::new(),
@@ -4458,7 +4768,8 @@ impl VetraWindow {
             last_saved_session: existing_disk_session,
             pending_session: initial_session,
             session_dirty_since,
-            unsaved_session,
+            window_hub,
+            host_id,
             last_sweep: Instant::now(),
             last_window_title: initial_window_title,
         }
@@ -5231,27 +5542,35 @@ impl VetraWindow {
         }
     }
 
-    fn current_saved_session(&self) -> SavedSession {
-        SavedSession::from_browser_state_and_window(
+    fn current_window_session(&self) -> SavedWindowSession {
+        SavedWindowSession::from_browser_state_and_window(
             &self.state,
             self.tracked_window_placement.clone(),
         )
     }
 
     fn stage_unsaved_session_snapshot(&mut self, now: Instant) {
-        let current = self.current_saved_session();
+        let mine = self.current_window_session();
+        let current = {
+            let mut hub = self.window_hub.borrow_mut();
+            if hub.exiting_all {
+                return;
+            }
+            hub.update_window_snapshot(self.host_id, mine.clone());
+            let agg = if hub.windows.is_empty() {
+                SavedSession::from_windows(vec![mine])
+            } else {
+                hub.aggregate_session()
+            };
+            hub.stage_aggregate_unsaved(agg.clone());
+            agg
+        };
         if current != self.pending_session {
             self.pending_session = current.clone();
-            if current == self.last_saved_session {
+            if current == self.window_hub.borrow().last_saved_session {
                 self.session_dirty_since = None;
-                if let Ok(mut guard) = self.unsaved_session.lock() {
-                    *guard = None;
-                }
             } else {
                 self.session_dirty_since.get_or_insert(now);
-                if let Ok(mut guard) = self.unsaved_session.lock() {
-                    *guard = Some(current);
-                }
             }
         }
     }
@@ -5259,27 +5578,18 @@ impl VetraWindow {
     fn sync_session_persistence(&mut self, now: Instant, force: bool) {
         self.stage_unsaved_session_snapshot(now);
 
+        let exiting_all = self.window_hub.borrow().exiting_all;
+        if exiting_all {
+            return;
+        }
         if let Some(since) = self.session_dirty_since
             && (force || now.saturating_duration_since(since) >= SESSION_SAVE_DEBOUNCE)
         {
             self.session_dirty_since = None;
-            if let Ok(mut guard) = self.unsaved_session.lock() {
-                *guard = None;
-            }
-            if self.pending_session != self.last_saved_session {
-                match self.pending_session.save_to_file(&self.config.session_path) {
-                    Ok(()) => {
-                        self.last_saved_session = self.pending_session.clone();
-                    }
-                    Err(err) => {
-                        warn!(
-                            %err,
-                            path = %self.config.session_path.display(),
-                            "Failed to save session"
-                        );
-                    }
-                }
-            }
+            let mut hub = self.window_hub.borrow_mut();
+            let agg = hub.aggregate_session();
+            hub.save_session_now(agg.clone());
+            self.last_saved_session = agg;
         }
     }
 
@@ -5682,6 +5992,11 @@ impl VetraWindow {
             self.tab_drag_generation = self.tab_drag_generation.wrapping_add(1);
         }
         self.fullscreen.forget_tab(id);
+        if self.state.tabs.len() <= 1 && self.state.tabs.iter().any(|t| t.id == id) {
+            let _ = self.engine.unload_tab(id);
+            self.close_current_window(cx);
+            return;
+        }
         let outcome = TabSwitchCtx {
             state: &mut self.state,
             select_state: &mut self.select_state,
@@ -5703,9 +6018,24 @@ impl VetraWindow {
             if outcome.needs_notify {
                 cx.notify();
             }
-        } else {
-            self.open_new_tab(InternalPage::NewTab.url().to_string(), cx);
-            self.pending_focus_address_bar = true;
+        }
+    }
+
+    fn close_current_window(&self, cx: &mut Context<Self>) {
+        let handle = {
+            let hub = self.window_hub.borrow();
+            hub.windows
+                .iter()
+                .find(|entry| entry.host_id == self.host_id)
+                .map(|entry| entry.handle)
+        };
+        if let Some(handle) = handle {
+            cx.spawn(async move |_, cx| {
+                let _ = handle.update(cx, |_, win, _| {
+                    win.remove_window();
+                });
+            })
+            .detach();
         }
     }
 
@@ -5929,22 +6259,122 @@ impl VetraWindow {
         self.refresh_tracked_window_placement(window, cx);
         self.close_customize_toolbar_bar(cx);
         let close_now = Instant::now();
-        self.sync_session_persistence(close_now, true);
+        let mine = self.current_window_session();
+        {
+            let mut hub = self.window_hub.borrow_mut();
+            hub.update_window_snapshot(self.host_id, mine);
+        }
         self.sync_favicons_persistence(close_now, true);
     }
 
-    fn exit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_new_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_tracked_window_placement(window, cx);
+        let background_test = is_background_test_mode();
+        let persist_window_test = is_persist_window_test_mode();
+        let resolved_initial_window = if background_test && !persist_window_test {
+            ResolvedInitialWindow {
+                window_bounds: WindowBounds::Windowed(bounds(
+                    point(px(-10_000.0), px(-10_000.0)),
+                    size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+                )),
+                display_id: None,
+            }
+        } else {
+            let cascaded = cascade_window_placement(self.tracked_window_placement.as_ref());
+            resolve_initial_window_for_app(cascaded.as_ref(), cx)
+        };
+        let hub = self.window_hub.clone();
+        open_browser_window(
+            hub,
+            None,
+            vec![InternalPage::NewTab.url().to_string()],
+            resolved_initial_window,
+            background_test,
+            persist_window_test,
+            false,
+            true,
+            cx,
+        )
+        .detach();
+    }
+
+    fn exit_all_windows(&mut self, restart: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let already_exiting = {
+            let mut hub = self.window_hub.borrow_mut();
+            if hub.exiting_all {
+                true
+            } else {
+                hub.exiting_all = true;
+                false
+            }
+        };
+        if already_exiting {
+            return;
+        }
+        if restart {
+            self.restart_requested.store(true, Ordering::Release);
+        }
         self.prepare_for_window_close(window, cx);
-        window.remove_window();
+        let other_windows: Vec<(EngineHostId, WindowHandle<VetraWindow>)> = {
+            let hub = self.window_hub.borrow();
+            hub.windows
+                .iter()
+                .filter(|entry| entry.host_id != self.host_id)
+                .map(|entry| (entry.host_id, entry.handle))
+                .collect()
+        };
+        let my_snapshot = self.current_window_session();
+        if other_windows.is_empty() {
+            {
+                let mut hub = self.window_hub.borrow_mut();
+                hub.update_window_snapshot(self.host_id, my_snapshot.clone());
+                let session = SavedSession::from_windows(vec![my_snapshot]);
+                hub.save_session_now(session);
+            }
+            window.remove_window();
+            return;
+        }
+        let hub_for_exit = self.window_hub.clone();
+        let my_host_id = self.host_id;
+        let my_handle = Window::window_handle(window).downcast::<VetraWindow>();
+        cx.spawn(async move |_, cx| {
+            let mut snapshots = Vec::with_capacity(1 + other_windows.len());
+            snapshots.push((my_host_id, my_snapshot));
+            for (hid, handle) in &other_windows {
+                if let Ok(snap) = handle.update(cx, |view, win, cx| {
+                    view.prepare_for_window_close(win, cx);
+                    view.current_window_session()
+                }) {
+                    snapshots.push((*hid, snap));
+                }
+            }
+            {
+                let mut hub = hub_for_exit.borrow_mut();
+                hub.save_updated_snapshots(snapshots);
+            }
+            for (_, handle) in other_windows {
+                let _ = handle.update(cx, |_, win, _| {
+                    win.remove_window();
+                });
+            }
+            if let Some(handle) = my_handle {
+                let _ = handle.update(cx, |_, win, _| {
+                    win.remove_window();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn exit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.exit_all_windows(false, window, cx);
     }
 
     fn restart_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
             warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings before restart");
         }
-        self.prepare_for_window_close(window, cx);
-        self.restart_requested.store(true, Ordering::Release);
-        window.remove_window();
+        self.exit_all_windows(true, window, cx);
     }
 
     fn set_restore_previous_tabs(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -6892,6 +7322,21 @@ impl VetraWindow {
         });
 
         let main_window_handle = Window::window_handle(window).downcast::<VetraWindow>();
+        let main_handle_for_new_win = main_window_handle;
+        let on_new_window = Rc::new(move |app: &mut App| {
+            let Some(main_handle) = main_handle_for_new_win else {
+                return;
+            };
+            app.spawn(async move |cx| {
+                let _ = main_handle.update(cx, |this, main_win, cx| {
+                    this.popup_dismiss_watcher_gen =
+                        this.popup_dismiss_watcher_gen.wrapping_add(1);
+                    this.menu_window = None;
+                    this.open_new_window(main_win, cx);
+                });
+            })
+            .detach();
+        });
         let on_exit = Rc::new(move |app: &mut App| {
             let Some(main_handle) = main_window_handle else {
                 app.quit();
@@ -6914,6 +7359,11 @@ impl VetraWindow {
         let language = self.settings.language;
         let customizing_toolbar = self.customize_toolbar_active;
         let bg_test = is_background_test_mode();
+        let new_window_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::NewWindow)
+            .map(SharedString::from);
         let settings_hint = self
             .settings
             .shortcuts
@@ -6942,9 +7392,11 @@ impl VetraWindow {
                     MenuPopupView::new(
                         palette,
                         language,
+                        new_window_hint,
                         settings_hint,
                         exit_hint,
                         customizing_toolbar,
+                        on_new_window,
                         on_toggle_customize,
                         on_open_settings,
                         on_open_about,
@@ -8627,6 +9079,11 @@ impl VetraWindow {
     }
 
     fn sync_dialog_shortcut_hints(&mut self, cx: &mut Context<Self>) {
+        let new_window_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::NewWindow)
+            .map(SharedString::from);
         let settings_hint = self
             .settings
             .shortcuts
@@ -8639,6 +9096,7 @@ impl VetraWindow {
             .map(SharedString::from);
         if let Some(menu) = self.menu_window {
             let _ = menu.update(cx, |view, _win, cx| {
+                view.set_new_window_hint(new_window_hint, cx);
                 view.set_settings_hint(settings_hint, cx);
                 view.set_exit_hint(exit_hint, cx);
             });
@@ -8870,15 +9328,20 @@ impl VetraWindow {
                 BrowserCommand::CloseActiveTab => {
                     if let Some(active) = self.state.active_tab {
                         self.select_state.dismiss();
+                        if self.state.tabs.len() <= 1 {
+                            let _ = self.engine.unload_tab(active);
+                            self.pending_close_window = true;
+                            continue;
+                        }
                         self.record_closing_tab(active);
                         self.tab_favicons.remove(&active);
                         self.tab_favicon_opacity.borrow_mut().remove(&active);
                         self.fullscreen.forget_tab(active);
                         let _ = self.engine.unload_tab(active);
-                        let next = self
+                        if let Some(next_id) = self
                             .state
-                            .close_tab_with_policy(active, self.settings.auto_load_unloaded_tabs);
-                        if let Some(next_id) = next {
+                            .close_tab_with_policy(active, self.settings.auto_load_unloaded_tabs)
+                        {
                             let unloaded = self.state.activate_tab_with_policy(
                                 next_id,
                                 self.settings.auto_load_unloaded_tabs,
@@ -8887,16 +9350,6 @@ impl VetraWindow {
                                 let _ = self.engine.unload_tab(dead_id);
                             }
                             debug!(tab_id = ?next_id, "Activated tab");
-                        } else {
-                            let id = self
-                                .state
-                                .open_tab(InternalPage::NewTab.url().to_string(), false);
-                            if self.settings.animations {
-                                self.opening_tabs.insert(id, None);
-                            }
-                            let _ = self.state.activate_tab(id);
-                            self.pending_focus_address_bar = true;
-                            debug!(tab_id = ?id, "Activated tab");
                         }
                         self.pending_reveal_tab.set(self.state.active_tab);
                         if let Some(tab) = self.state.active_tab() {
@@ -9033,6 +9486,9 @@ impl VetraWindow {
             }
             ShortcutAction::OpenSettings => {
                 self.open_internal_tab(InternalPage::Settings, cx);
+            }
+            ShortcutAction::NewWindow => {
+                self.open_new_window(window, cx);
             }
             ShortcutAction::ExitApp => {
                 self.exit_app(window, cx);
@@ -12173,6 +12629,10 @@ impl VetraWindow {
 impl Render for VetraWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_window_hover_state(window, cx);
+        if self.pending_close_window {
+            self.pending_close_window = false;
+            self.close_current_window(cx);
+        }
         if self.pending_focus_address_bar {
             self.pending_focus_address_bar = false;
             self.focus_address_bar(window, cx);
@@ -14113,6 +14573,7 @@ mod tests {
         let saved = SavedSession {
             active_index: 1,
             window: None,
+            additional_windows: Vec::new(),
             tabs: vec![
                 SavedTab {
                     url: "https://first.test/one".to_string(),
@@ -15625,6 +16086,7 @@ mod tests {
             ],
             active_index: 1,
             window: None,
+            additional_windows: Vec::new(),
         };
         saved.save_to_file(&session_path).expect("save session.cfg");
 

@@ -1,6 +1,7 @@
 use raw_window_handle::RawWindowHandle;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
 use std::time::{Duration, Instant};
@@ -208,6 +209,9 @@ pub enum EngineError {
     UnsupportedHandle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct EngineHostId(pub u64);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ViewportRect {
     pub x: i32,
@@ -295,15 +299,64 @@ pub trait WebEngine {
         viewport: ViewportRect,
     ) -> Result<(), EngineError>;
 
+    /// Attaches a specific host window (`host_id`) for multi-window engines.
+    fn attach_host_for(
+        &self,
+        host_id: EngineHostId,
+        handle: RawWindowHandle,
+        viewport: ViewportRect,
+    ) -> Result<(), EngineError> {
+        let _ = host_id;
+        self.attach_host(handle, viewport)
+    }
+
+    /// Detaches a host window and closes all live web views owned by it without shutting down
+    /// the shared engine process.
+    fn detach_host(&self, host_id: EngineHostId) -> Result<(), EngineError> {
+        let _ = host_id;
+        Ok(())
+    }
+
     /// Ensures a live web view exists for `tab_id` and navigates it if newly created.
     fn ensure_tab_loaded(&self, tab_id: TabId, initial_url: &str) -> Result<(), EngineError>;
+
+    /// Ensures a live web view exists for `tab_id` attached to `host_id`.
+    fn ensure_tab_loaded_for(
+        &self,
+        host_id: EngineHostId,
+        tab_id: TabId,
+        initial_url: &str,
+    ) -> Result<(), EngineError> {
+        let _ = host_id;
+        self.ensure_tab_loaded(tab_id, initial_url)
+    }
 
     /// Shows `tab_id` in the host viewport and hides other live tabs.
     /// Passing `None` hides all web views (e.g. when a native internal tab is active).
     fn set_active_tab(&self, tab_id: Option<TabId>) -> Result<(), EngineError>;
 
+    /// Shows `tab_id` in `host_id`'s viewport and hides other live tabs in that host.
+    fn set_active_tab_for(
+        &self,
+        host_id: EngineHostId,
+        tab_id: Option<TabId>,
+    ) -> Result<(), EngineError> {
+        let _ = host_id;
+        self.set_active_tab(tab_id)
+    }
+
     /// Updates the viewport rectangle of the active web view inside the host window.
     fn set_viewport(&self, rect: ViewportRect) -> Result<(), EngineError>;
+
+    /// Updates the viewport rectangle for `host_id`.
+    fn set_viewport_for(
+        &self,
+        host_id: EngineHostId,
+        rect: ViewportRect,
+    ) -> Result<(), EngineError> {
+        let _ = host_id;
+        self.set_viewport(rect)
+    }
 
     fn navigate(&self, tab_id: TabId, url: &str) -> Result<(), EngineError>;
     fn go_back(&self, tab_id: TabId) -> Result<(), EngineError>;
@@ -341,6 +394,12 @@ pub trait WebEngine {
         Ok(())
     }
 
+    /// Returns native keyboard focus back to `host_id`.
+    fn focus_host_for(&self, host_id: EngineHostId) -> Result<(), EngineError> {
+        let _ = host_id;
+        self.focus_host()
+    }
+
     /// Requests the web view of `tab_id` to exit HTML5 content fullscreen.
     /// `will_cause_resize` tells the engine whether exiting fullscreen will resize the viewport.
     fn exit_fullscreen(&self, tab_id: TabId, will_cause_resize: bool) -> Result<(), EngineError> {
@@ -361,6 +420,16 @@ pub trait WebEngine {
         let _ = signal;
     }
 
+    /// Attaches or clears the wakeup signal for a specific host window (`host_id`).
+    fn set_pump_wake_signal_for(
+        &self,
+        host_id: EngineHostId,
+        signal: Option<Arc<PumpWakeSignal>>,
+    ) {
+        let _ = host_id;
+        self.set_pump_wake_signal(signal);
+    }
+
     /// Pumps the engine message loop (no-op for backends running on their own thread).
     /// Must never hold internal locks across OS message dispatch.
     fn tick(&self);
@@ -368,7 +437,124 @@ pub trait WebEngine {
     /// Drains pending events emitted by the engine since the last call.
     fn drain_events(&self) -> Vec<EngineEvent>;
 
+    /// Drains pending events destined for `host_id`.
+    fn drain_events_for(&self, host_id: EngineHostId) -> Vec<EngineEvent> {
+        let _ = host_id;
+        self.drain_events()
+    }
+
     fn shutdown(&self);
+}
+
+/// Per-window facade over a shared multi-window `WebEngine`.
+///
+/// Scopes host attachment, viewport updates, active-tab visibility, focus return,
+/// wakeup signals, and event draining to `host_id`. Dropping or calling `shutdown()`
+/// on a `HostEngine` never shuts down the underlying shared engine process.
+pub struct HostEngine {
+    inner: Rc<dyn WebEngine>,
+    host_id: EngineHostId,
+}
+
+impl HostEngine {
+    pub fn new(inner: Rc<dyn WebEngine>, host_id: EngineHostId) -> Self {
+        Self { inner, host_id }
+    }
+
+    pub fn host_id(&self) -> EngineHostId {
+        self.host_id
+    }
+}
+
+impl WebEngine for HostEngine {
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+
+    fn build_info(&self) -> EngineBuildInfo {
+        self.inner.build_info()
+    }
+
+    fn attach_host(
+        &self,
+        handle: RawWindowHandle,
+        viewport: ViewportRect,
+    ) -> Result<(), EngineError> {
+        self.inner.attach_host_for(self.host_id, handle, viewport)
+    }
+
+    fn ensure_tab_loaded(&self, tab_id: TabId, initial_url: &str) -> Result<(), EngineError> {
+        self.inner
+            .ensure_tab_loaded_for(self.host_id, tab_id, initial_url)
+    }
+
+    fn set_active_tab(&self, tab_id: Option<TabId>) -> Result<(), EngineError> {
+        self.inner.set_active_tab_for(self.host_id, tab_id)
+    }
+
+    fn set_viewport(&self, rect: ViewportRect) -> Result<(), EngineError> {
+        self.inner.set_viewport_for(self.host_id, rect)
+    }
+
+    fn navigate(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
+        self.inner.navigate(tab_id, url)
+    }
+
+    fn go_back(&self, tab_id: TabId) -> Result<(), EngineError> {
+        self.inner.go_back(tab_id)
+    }
+
+    fn go_forward(&self, tab_id: TabId) -> Result<(), EngineError> {
+        self.inner.go_forward(tab_id)
+    }
+
+    fn reload(&self, tab_id: TabId) -> Result<(), EngineError> {
+        self.inner.reload(tab_id)
+    }
+
+    fn stop_load(&self, tab_id: TabId) -> Result<(), EngineError> {
+        self.inner.stop_load(tab_id)
+    }
+
+    fn request_history(&self, tab_id: TabId) -> Result<(), EngineError> {
+        self.inner.request_history(tab_id)
+    }
+
+    fn go_to_history_delta(&self, tab_id: TabId, delta: isize) -> Result<(), EngineError> {
+        self.inner.go_to_history_delta(tab_id, delta)
+    }
+
+    fn unload_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
+        self.inner.unload_tab(tab_id)
+    }
+
+    fn focus_host(&self) -> Result<(), EngineError> {
+        self.inner.focus_host_for(self.host_id)
+    }
+
+    fn exit_fullscreen(&self, tab_id: TabId, will_cause_resize: bool) -> Result<(), EngineError> {
+        self.inner.exit_fullscreen(tab_id, will_cause_resize)
+    }
+
+    fn set_intercepted_shortcuts(&self, shortcuts: &[String]) -> Result<(), EngineError> {
+        self.inner.set_intercepted_shortcuts(shortcuts)
+    }
+
+    fn set_pump_wake_signal(&self, signal: Option<Arc<PumpWakeSignal>>) {
+        self.inner.set_pump_wake_signal_for(self.host_id, signal);
+    }
+
+    fn tick(&self) {
+        self.inner.tick();
+    }
+
+    fn drain_events(&self) -> Vec<EngineEvent> {
+        self.inner.drain_events_for(self.host_id)
+    }
+
+    fn shutdown(&self) {
+        let _ = self.inner.detach_host(self.host_id);
+    }
 }
 
 #[derive(Default)]

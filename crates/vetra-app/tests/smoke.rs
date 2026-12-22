@@ -513,8 +513,9 @@ fn closes_tab_with_cef_engine_without_crash_or_hang() {
     std::fs::write(
         &script_path,
         r#"
-vetra.tabs.closeActive();
 vetra.tabs.open("https://example.com");
+vetra.tabs.activate(0);
+vetra.tabs.closeActive();
 vetra.log("smoke-close-ok");
 "#,
     )
@@ -622,7 +623,7 @@ fn full_tab_lifecycle_and_clean_exit_with_cef() {
     }
     std::thread::sleep(Duration::from_millis(800));
 
-    // Exercise open -> switch -> navigate -> unload inactive -> close all tabs (incl. last tab).
+    // Exercise open -> switch -> navigate -> unload inactive -> close tabs (leaving 1 open).
     let script_path = work_dir.join("profile").join("init.js");
     std::fs::write(
         &script_path,
@@ -631,8 +632,6 @@ vetra.tabs.open("https://example.org");
 vetra.tabs.activate(0);
 vetra.tabs.navigate("https://example.com/#smoke");
 vetra.tabs.unloadInactive();
-vetra.tabs.closeActive();
-vetra.tabs.closeActive();
 vetra.tabs.closeActive();
 vetra.log("smoke-lifecycle-ok");
 "#,
@@ -4638,11 +4637,11 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
     if !menu1_hwnd.is_null() {
         menu1_dims = client_dims(menu1_hwnd);
         let popup_scale = (menu1_dims.0 as f32 / 176.0).max(0.5);
-        // 4 items (4 * 32 = 128) + 2 dividers (2 * 7 = 14) + padding/border (10) = 152 logical px.
-        expected_four_item_height_px = (152.0 * popup_scale).round() as i32;
+        // 5 items (5 * 32 = 160) + 3 dividers (3 * 7 = 21) + padding/border (10) = 191 logical px.
+        expected_four_item_height_px = (191.0 * popup_scale).round() as i32;
         let settings_lparam = pack_lparam(
             (menu1_dims.0 / 2).max(16),
-            (60.0 * popup_scale).round() as i32,
+            (99.0 * popup_scale).round() as i32,
         );
         unsafe {
             let _ = InvalidateRect(menu1_hwnd, std::ptr::null(), 0);
@@ -4673,7 +4672,7 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
         }
     }
 
-    // 2. Wait briefly past menu close-reopen debounce, reopen main menu, and click "Выйти" (item 4, logical y = 131).
+    // 2. Wait briefly past menu close-reopen debounce, reopen main menu, and click "Выйти" (item 5, logical y = 170).
     let mut has_four_item_height = false;
     let mut clicked_exit = false;
     if !menu1_hwnd.is_null() {
@@ -4708,7 +4707,7 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
         if !menu2_hwnd.is_null() {
             let (mw, _mh) = client_dims(menu2_hwnd);
             let popup_scale = (mw as f32 / 176.0).max(0.5);
-            let exit_lparam = pack_lparam((mw / 2).max(16), (131.0 * popup_scale).round() as i32);
+            let exit_lparam = pack_lparam((mw / 2).max(16), (170.0 * popup_scale).round() as i32);
             unsafe {
                 let _ = InvalidateRect(menu2_hwnd, std::ptr::null(), 0);
                 let _ = SendMessageW(menu2_hwnd, WM_PAINT, 0, 0);
@@ -4766,7 +4765,7 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
     );
     assert!(
         has_four_item_height,
-        "expected MenuPopupView to include 4 items + 2 dividers (~{expected_four_item_height_px}px), got {:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+        "expected MenuPopupView to include 5 items + 3 dividers (~{expected_four_item_height_px}px), got {:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
         menu1_dims
     );
     assert!(

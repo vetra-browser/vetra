@@ -22,7 +22,7 @@ use crate::widgets::{
 use crate::{raw_window_hwnd_usize, sync_fullscreen_toast_hwnd};
 
 pub const MENU_POPUP_WIDTH: f32 = MENU_POPUP_DEFAULT_WIDTH;
-pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(4, 2);
+pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(5, 3);
 
 pub const TOOLBAR_CONTEXT_MENU_WIDTH: f32 = 220.0;
 
@@ -152,9 +152,11 @@ pub struct MenuPopupView {
     focus_handle: FocusHandle,
     palette: UiPalette,
     language: Language,
+    new_window_hint: Option<SharedString>,
     settings_hint: Option<SharedString>,
     exit_hint: Option<SharedString>,
     customizing_toolbar: bool,
+    on_new_window: Rc<dyn Fn(&mut App)>,
     on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
     on_open_settings: Rc<dyn Fn(&mut App)>,
     on_open_about: Rc<dyn Fn(&mut App)>,
@@ -166,9 +168,11 @@ impl MenuPopupView {
     pub fn new(
         palette: UiPalette,
         language: Language,
+        new_window_hint: Option<SharedString>,
         settings_hint: Option<SharedString>,
         exit_hint: Option<SharedString>,
         customizing_toolbar: bool,
+        on_new_window: Rc<dyn Fn(&mut App)>,
         on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
         on_open_settings: Rc<dyn Fn(&mut App)>,
         on_open_about: Rc<dyn Fn(&mut App)>,
@@ -182,9 +186,11 @@ impl MenuPopupView {
             focus_handle,
             palette,
             language,
+            new_window_hint,
             settings_hint,
             exit_hint,
             customizing_toolbar,
+            on_new_window,
             on_toggle_customize_toolbar,
             on_open_settings,
             on_open_about,
@@ -199,6 +205,11 @@ impl MenuPopupView {
 
     pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
         self.language = language;
+        cx.notify();
+    }
+
+    pub fn set_new_window_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
+        self.new_window_hint = hint;
         cx.notify();
     }
 
@@ -223,6 +234,7 @@ impl Render for MenuPopupView {
         sync_window_hover_state(window, cx);
         let p = self.palette;
         let strings = self.language.strings();
+        let on_new_window = self.on_new_window.clone();
         let on_customize = self.on_toggle_customize_toolbar.clone();
         let on_settings = self.on_open_settings.clone();
         let on_about = self.on_open_about.clone();
@@ -232,6 +244,15 @@ impl Render for MenuPopupView {
         } else {
             strings.menu_customize_toolbar
         };
+        let mut new_window_item = MenuItem::new("menu-new-window", strings.menu_new_window)
+            .palette(p)
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                window.remove_window();
+                on_new_window(cx);
+            }));
+        if let Some(ref hint) = self.new_window_hint {
+            new_window_item = new_window_item.hint(hint.clone());
+        }
         let mut settings_item = MenuItem::new("menu-settings", strings.menu_settings)
             .palette(p)
             .on_click(cx.listener(move |_this, _, window, cx| {
@@ -254,6 +275,8 @@ impl Render for MenuPopupView {
 
         PopupShell::new(self.focus_handle.clone())
             .palette(p)
+            .child(new_window_item)
+            .child(Divider::menu().palette(p))
             .child(
                 MenuItem::new("menu-customize-toolbar", customize_label)
                     .palette(p)
@@ -1595,8 +1618,8 @@ mod tests {
     use crate::widgets::menu_popup_height;
 
     #[test]
-    fn main_menu_popup_height_accounts_for_four_items_and_two_dividers() {
-        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(4, 2));
-        assert_eq!(MENU_POPUP_HEIGHT, 152.0);
+    fn main_menu_popup_height_accounts_for_five_items_and_three_dividers() {
+        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(5, 3));
+        assert_eq!(MENU_POPUP_HEIGHT, 191.0);
     }
 }

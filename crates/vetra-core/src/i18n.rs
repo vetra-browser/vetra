@@ -11,6 +11,7 @@ pub enum Language {
 pub struct UiStrings {
     pub new_tab: &'static str,
     pub address_placeholder: &'static str,
+    pub menu_new_window: &'static str,
     pub menu_settings: &'static str,
     pub menu_about: &'static str,
     pub menu_exit: &'static str,
@@ -60,6 +61,7 @@ pub struct UiStrings {
     pub shortcut_focus_address_bar: &'static str,
     pub shortcut_toggle_fullscreen: &'static str,
     pub shortcut_open_settings: &'static str,
+    pub shortcut_new_window: &'static str,
     pub shortcut_exit_app: &'static str,
     pub shortcut_duplicate_tab: &'static str,
     pub shortcut_unload_tab: &'static str,
@@ -136,6 +138,7 @@ pub struct UiStrings {
 const EN_STRINGS: UiStrings = UiStrings {
     new_tab: "New Tab",
     address_placeholder: "Enter URL or search...",
+    menu_new_window: "New window",
     menu_settings: "Settings",
     menu_about: "About",
     menu_exit: "Exit",
@@ -185,6 +188,7 @@ const EN_STRINGS: UiStrings = UiStrings {
     shortcut_focus_address_bar: "Focus address bar",
     shortcut_toggle_fullscreen: "Full screen",
     shortcut_open_settings: "Open settings",
+    shortcut_new_window: "New window",
     shortcut_exit_app: "Exit browser",
     shortcut_duplicate_tab: "Duplicate tab",
     shortcut_unload_tab: "Unload tab",
@@ -261,6 +265,7 @@ const EN_STRINGS: UiStrings = UiStrings {
 const RU_STRINGS: UiStrings = UiStrings {
     new_tab: "Новая вкладка",
     address_placeholder: "Введите адрес или поисковый запрос...",
+    menu_new_window: "Новое окно",
     menu_settings: "Настройки",
     menu_about: "О программе",
     menu_exit: "Выйти",
@@ -310,6 +315,7 @@ const RU_STRINGS: UiStrings = UiStrings {
     shortcut_focus_address_bar: "Фокус на адресную строку",
     shortcut_toggle_fullscreen: "Полноэкранный режим",
     shortcut_open_settings: "Открыть настройки",
+    shortcut_new_window: "Новое окно",
     shortcut_exit_app: "Выйти из браузера",
     shortcut_duplicate_tab: "Дублировать вкладку",
     shortcut_unload_tab: "Выгрузить вкладку",
@@ -486,6 +492,7 @@ mod tests {
         let fields = [
             s.new_tab,
             s.address_placeholder,
+            s.menu_new_window,
             s.menu_settings,
             s.menu_about,
             s.menu_exit,
@@ -536,6 +543,7 @@ mod tests {
             s.shortcut_focus_address_bar,
             s.shortcut_toggle_fullscreen,
             s.shortcut_open_settings,
+            s.shortcut_new_window,
             s.shortcut_exit_app,
             s.shortcut_duplicate_tab,
             s.shortcut_unload_tab,
@@ -640,6 +648,8 @@ mod tests {
 
     #[test]
     fn main_menu_exit_labels_match_languages() {
+        assert_eq!(Language::English.strings().menu_new_window, "New window");
+        assert_eq!(Language::Russian.strings().menu_new_window, "Новое окно");
         assert_eq!(Language::English.strings().menu_exit, "Exit");
         assert_eq!(Language::Russian.strings().menu_exit, "Выйти");
     }

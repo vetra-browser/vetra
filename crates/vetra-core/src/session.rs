@@ -55,17 +55,13 @@ impl SavedWindowPlacement {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SavedSession {
+pub struct SavedWindowSession {
     pub tabs: Vec<SavedTab>,
     pub active_index: usize,
     pub window: Option<SavedWindowPlacement>,
 }
 
-impl SavedSession {
-    pub fn from_browser_state(state: &BrowserState) -> Self {
-        Self::from_browser_state_and_window(state, None)
-    }
-
+impl SavedWindowSession {
     pub fn from_browser_state_and_window(
         state: &BrowserState,
         window: Option<SavedWindowPlacement>,
@@ -91,43 +87,11 @@ impl SavedSession {
         }
     }
 
-    pub fn load_from_file(path: &Path) -> Option<Self> {
-        let content = std::fs::read_to_string(path).ok()?;
-        let parsed = Self::parse(&content);
-        if parsed.tabs.is_empty() && parsed.window.is_none() {
-            None
-        } else {
-            Some(parsed)
-        }
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty() && self.window.is_none()
     }
 
-    pub fn load_window_from_file(path: &Path) -> Option<SavedWindowPlacement> {
-        let content = std::fs::read_to_string(path).ok()?;
-        Self::parse(&content).window
-    }
-
-    pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let serialized = self.serialize();
-        let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(name) => format!("{name}.tmp"),
-            None => "session.cfg.tmp".to_string(),
-        };
-        let tmp_path = path.with_file_name(tmp_name);
-        if std::fs::write(&tmp_path, &serialized).is_ok() {
-            if std::fs::rename(&tmp_path, path).is_ok() {
-                return Ok(());
-            }
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-        std::fs::write(path, serialized)
-    }
-
-    pub fn parse(content: &str) -> Self {
+    fn parse_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Self {
         let mut tabs = Vec::new();
         let mut active_index = 0usize;
         let mut window_x: Option<f32> = None;
@@ -137,7 +101,7 @@ impl SavedSession {
         let mut window_maximized = false;
         let mut window_display: Option<String> = None;
 
-        for raw_line in content.lines() {
+        for raw_line in lines {
             let trimmed_start = raw_line.trim_start();
             if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
                 continue;
@@ -203,9 +167,9 @@ impl SavedSession {
         }
     }
 
-    pub fn serialize(&self) -> String {
+    fn serialize_into(&self, out: &mut String) {
         let clamped_active = self.active_index.min(self.tabs.len().saturating_sub(1));
-        let mut out = format!("active_index = {clamped_active}\n");
+        out.push_str(&format!("active_index = {clamped_active}\n"));
         if let Some(ref win) = self.window {
             out.push_str(&format!(
                 "window_x = {}\nwindow_y = {}\nwindow_width = {}\nwindow_height = {}\nwindow_maximized = {}\n",
@@ -225,6 +189,140 @@ impl SavedSession {
             let url = escape_field(&tab.url);
             let title = escape_field(&tab.title);
             out.push_str(&format!("tab = {pinned}\t{url}\t{title}\n"));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSession {
+    pub tabs: Vec<SavedTab>,
+    pub active_index: usize,
+    pub window: Option<SavedWindowPlacement>,
+    #[serde(default)]
+    pub additional_windows: Vec<SavedWindowSession>,
+}
+
+impl SavedSession {
+    pub fn from_browser_state(state: &BrowserState) -> Self {
+        Self::from_browser_state_and_window(state, None)
+    }
+
+    pub fn from_browser_state_and_window(
+        state: &BrowserState,
+        window: Option<SavedWindowPlacement>,
+    ) -> Self {
+        let primary = SavedWindowSession::from_browser_state_and_window(state, window);
+        Self {
+            tabs: primary.tabs,
+            active_index: primary.active_index,
+            window: primary.window,
+            additional_windows: Vec::new(),
+        }
+    }
+
+    pub fn from_windows(windows: Vec<SavedWindowSession>) -> Self {
+        let mut iter = windows.into_iter().filter(|w| !w.is_empty());
+        let Some(first) = iter.next() else {
+            return Self::default();
+        };
+        Self {
+            tabs: first.tabs,
+            active_index: first.active_index,
+            window: first.window,
+            additional_windows: iter.collect(),
+        }
+    }
+
+    pub fn all_windows(&self) -> Vec<SavedWindowSession> {
+        let mut windows = Vec::with_capacity(1 + self.additional_windows.len());
+        let first = SavedWindowSession {
+            tabs: self.tabs.clone(),
+            active_index: self.active_index,
+            window: self.window.clone(),
+        };
+        if !first.is_empty() {
+            windows.push(first);
+        }
+        for win in &self.additional_windows {
+            if !win.is_empty() {
+                windows.push(win.clone());
+            }
+        }
+        windows
+    }
+
+    pub fn load_from_file(path: &Path) -> Option<Self> {
+        let content = std::fs::read_to_string(path).ok()?;
+        let parsed = Self::parse(&content);
+        if parsed.all_windows().is_empty() {
+            None
+        } else {
+            Some(parsed)
+        }
+    }
+
+    pub fn load_window_from_file(path: &Path) -> Option<SavedWindowPlacement> {
+        let content = std::fs::read_to_string(path).ok()?;
+        Self::parse(&content).window
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let serialized = self.serialize();
+        let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(name) => format!("{name}.tmp"),
+            None => "session.cfg.tmp".to_string(),
+        };
+        let tmp_path = path.with_file_name(tmp_name);
+        if std::fs::write(&tmp_path, &serialized).is_ok() {
+            if std::fs::rename(&tmp_path, path).is_ok() {
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        std::fs::write(path, serialized)
+    }
+
+    pub fn parse(content: &str) -> Self {
+        let mut sections: Vec<Vec<&str>> = vec![Vec::new()];
+        for raw_line in content.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed == "[window]" {
+                if !sections.last().is_some_and(Vec::is_empty) {
+                    sections.push(Vec::new());
+                }
+                continue;
+            }
+            if let Some(section) = sections.last_mut() {
+                section.push(raw_line);
+            }
+        }
+        let windows: Vec<SavedWindowSession> = sections
+            .into_iter()
+            .map(SavedWindowSession::parse_lines)
+            .filter(|w| !w.is_empty())
+            .collect();
+        Self::from_windows(windows)
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::new();
+        let primary = SavedWindowSession {
+            tabs: self.tabs.clone(),
+            active_index: self.active_index,
+            window: self.window.clone(),
+        };
+        primary.serialize_into(&mut out);
+        for extra in &self.additional_windows {
+            if extra.is_empty() {
+                continue;
+            }
+            out.push_str("\n[window]\n");
+            extra.serialize_into(&mut out);
         }
         out
     }
@@ -373,6 +471,7 @@ mod tests {
                 SavedWindowPlacement::new(-1600.0, 40.0, 1200.0, 780.0, false, None)
                     .expect("valid negative-x placement"),
             ),
+            additional_windows: Vec::new(),
         };
         let unique = format!(
             "vetra-session-win-test-{}-{}",
@@ -399,5 +498,39 @@ mod tests {
         );
         assert_eq!(corrupt.window, None);
         assert_eq!(corrupt.tabs.len(), 1);
+    }
+
+    #[test]
+    fn round_trips_multiple_windows_in_session_file() {
+        use super::{SavedWindowPlacement, SavedWindowSession};
+
+        let mut s1 = BrowserState::default();
+        s1.open_tab("https://one.test", true);
+        let w1 = SavedWindowSession::from_browser_state_and_window(
+            &s1,
+            SavedWindowPlacement::new(10.0, 20.0, 1000.0, 700.0, false, None),
+        );
+
+        let mut s2 = BrowserState::default();
+        s2.open_tab("https://two-a.test", true);
+        let t2b = s2.open_tab("https://two-b.test", false);
+        s2.activate_tab(t2b);
+        let w2 = SavedWindowSession::from_browser_state_and_window(
+            &s2,
+            SavedWindowPlacement::new(40.0, 50.0, 1100.0, 750.0, true, None),
+        );
+
+        let mut s3 = BrowserState::default();
+        s3.open_tab("https://three.test", true);
+        let w3 = SavedWindowSession::from_browser_state_and_window(
+            &s3,
+            SavedWindowPlacement::new(70.0, 80.0, 1200.0, 800.0, false, None),
+        );
+
+        let multi = SavedSession::from_windows(vec![w1.clone(), w2.clone(), w3.clone()]);
+        let serialized = multi.serialize();
+        let parsed = SavedSession::parse(&serialized);
+        assert_eq!(parsed, multi);
+        assert_eq!(parsed.all_windows(), vec![w1, w2, w3]);
     }
 }
