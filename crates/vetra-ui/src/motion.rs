@@ -132,6 +132,9 @@ pub const POPUP_ENTER_DURATION: Duration = Duration::from_millis(140);
 /// Duration of internal `vetra://...` page and modal dialog entrance animations.
 pub const PAGE_ENTER_DURATION: Duration = Duration::from_millis(180);
 
+/// Vertical slide distance (in logical pixels) for modal dialog entrance and exit transitions.
+pub const MODAL_SLIDE_OFFSET_PX: f32 = 8.0;
+
 /// Duration of closing-tab collapse animation (fast M3 accelerate exit).
 pub const TAB_CLOSE_DURATION: Duration = Duration::from_millis(145);
 
@@ -225,6 +228,18 @@ pub const fn spatial_fast_spring() -> SpringConfig {
 pub const fn spatial_standard_spring() -> SpringConfig {
     // omega_0 = 38.0, zeta = 0.94 -> k = 1444.0, c = 2 * 0.94 * 38.0 = 71.44
     SpringConfig::new(1444.0, 71.44, 1.0)
+}
+
+/// Critically damped ($\zeta = 1.0$, ~165ms settle) spring for modal dialog and scrim entrances.
+pub const fn modal_enter_spring() -> SpringConfig {
+    // omega_0 = 45.0 -> settle ~= 7.43 / 45.0 ~= 165ms, c = 2 * 1.0 * 45.0 = 90.0
+    SpringConfig::new(2025.0, 90.0, 1.0)
+}
+
+/// Critically damped ($\zeta = 1.0$, ~125ms settle) spring for crisp modal dialog and scrim exits.
+pub const fn modal_exit_spring() -> SpringConfig {
+    // omega_0 = 59.4 -> settle ~= 7.43 / 59.4 ~= 125ms, c = 2 * 1.0 * 59.4 = 118.8
+    SpringConfig::new(3528.36, 118.8, 1.0)
 }
 
 /// Builds a physical `SpringConfig` calibrated to settle within `duration_ms` at `SPRING_SETTLE_EPSILON`.
@@ -656,6 +671,149 @@ pub fn is_fullscreen_toast_keep_zone(
         ))
         .min(client_width);
     (x - center_x).abs() <= keep_w * 0.5
+}
+
+/// Sampled frame channels for an animated modal dialog card and its backdrop dimming scrim.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModalMotionFrame {
+    /// Normalized visibility (`0.0..=1.0`) driving card opacity and backdrop scrim alpha factor.
+    pub phase: f32,
+    /// Downward vertical slide offset in logical pixels (`MODAL_SLIDE_OFFSET_PX -> 0.0` on enter).
+    pub y_offset_px: f32,
+    /// `true` while `window.request_animation_frame()` must continue ticking.
+    pub animating: bool,
+    /// `true` once a closing modal has settled at `0.0` and its window/scrim can be destroyed.
+    pub should_close: bool,
+}
+
+/// Asymmetric critically damped spring controller for modal dialogs and their backdrop scrims,
+/// supporting zero-flash entrance, zero idle frames while open, first-frame `dt` capping after
+/// long user reading pauses, smooth mid-flight reversal, and `reduce_motion`.
+#[derive(Clone, Debug)]
+pub struct ModalMotionState {
+    target_open: bool,
+    spring: SpringState,
+    settled: bool,
+    was_animating: bool,
+    updated_at: Instant,
+}
+
+impl ModalMotionState {
+    pub fn new(now: Instant, reduce_motion: bool) -> Self {
+        let initial = if reduce_motion { 1.0 } else { 0.0 };
+        Self {
+            target_open: true,
+            spring: SpringState {
+                position: initial,
+                velocity: 0.0,
+            },
+            settled: reduce_motion,
+            was_animating: false,
+            updated_at: now,
+        }
+    }
+
+    pub fn is_closing(&self) -> bool {
+        !self.target_open
+    }
+
+    /// Re-anchors the entrance timestamp right when the hidden `WindowKind::PopUp` is revealed on
+    /// screen so swapchain/window setup time does not eat the initial frames of the entrance curve.
+    pub fn restart_entrance(&mut self, now: Instant, reduce_motion: bool) {
+        if !self.target_open {
+            return;
+        }
+        self.updated_at = now;
+        if reduce_motion {
+            self.spring = SpringState {
+                position: 1.0,
+                velocity: 0.0,
+            };
+            self.settled = true;
+            self.was_animating = false;
+        }
+    }
+
+    /// Transitions the modal toward its closed state (`0.0`). Returns `true` on the first close
+    /// transition and `false` if already closing.
+    pub fn begin_close(&mut self, now: Instant, reduce_motion: bool) -> bool {
+        if !self.target_open {
+            return false;
+        }
+        if !reduce_motion && !self.settled {
+            let _ = self.step(now, false);
+        }
+        let was_midflight = !self.settled && self.was_animating;
+        self.target_open = false;
+        self.updated_at = now;
+        if reduce_motion || self.spring.position <= SPRING_SETTLE_EPSILON {
+            self.spring = SpringState {
+                position: 0.0,
+                velocity: 0.0,
+            };
+            self.settled = true;
+            self.was_animating = false;
+        } else {
+            self.settled = false;
+            self.was_animating = was_midflight;
+        }
+        true
+    }
+
+    pub fn step(&mut self, now: Instant, reduce_motion: bool) -> ModalMotionFrame {
+        let target = if self.target_open { 1.0 } else { 0.0 };
+        if reduce_motion {
+            self.spring = SpringState {
+                position: target,
+                velocity: 0.0,
+            };
+            self.settled = true;
+            self.was_animating = false;
+            self.updated_at = now;
+            return ModalMotionFrame {
+                phase: target,
+                y_offset_px: (1.0 - target) * MODAL_SLIDE_OFFSET_PX,
+                animating: false,
+                should_close: !self.target_open,
+            };
+        }
+
+        let raw_dt = now
+            .saturating_duration_since(self.updated_at)
+            .as_secs_f32()
+            .min(0.05);
+        let dt = if self.was_animating {
+            raw_dt
+        } else {
+            raw_dt.min(1.0 / 60.0)
+        };
+        self.updated_at = now;
+
+        if dt > 0.0 && !self.settled {
+            let cfg = if self.target_open {
+                modal_enter_spring()
+            } else {
+                modal_exit_spring()
+            };
+            self.spring = cfg.step(self.spring, target, dt);
+            if cfg.is_settled(self.spring, target, SPRING_SETTLE_EPSILON) {
+                self.spring = SpringState {
+                    position: target,
+                    velocity: 0.0,
+                };
+                self.settled = true;
+            }
+        }
+        self.was_animating = !self.settled && dt > 0.0;
+
+        let phase = self.spring.position.clamp(0.0, 1.0);
+        ModalMotionFrame {
+            phase,
+            y_offset_px: (1.0 - phase) * MODAL_SLIDE_OFFSET_PX,
+            animating: !self.settled,
+            should_close: !self.target_open && self.settled,
+        }
+    }
 }
 
 /// Spring-driven slide & hold controller for the fullscreen exit banner, supporting automatic
@@ -1104,8 +1262,7 @@ impl CollapseMotionState {
                 CollapseDynamicsKind::FastFilter => {
                     self.pending_kick = false;
                     self.lead_target = target;
-                    let cfg =
-                        spring_for_duration_ms(135, 1.0).unwrap_or_else(effects_fast_spring);
+                    let cfg = spring_for_duration_ms(135, 1.0).unwrap_or_else(effects_fast_spring);
                     self.spring = cfg.step(self.spring, target, dt);
                     if cfg.is_settled(self.spring, target, settle_eps) {
                         self.spring = SpringState {
@@ -2929,5 +3086,110 @@ mod tests {
             Some(64.0),
             true
         ));
+    }
+
+    #[test]
+    fn modal_motion_state_animates_entrance_settles_zero_idle_and_animates_exit() {
+        use super::{MODAL_SLIDE_OFFSET_PX, ModalMotionState};
+
+        let t0 = Instant::now();
+        let mut modal = ModalMotionState::new(t0, false);
+        let f0 = modal.step(t0, false);
+        assert!(f0.phase.abs() < 1e-4);
+        assert!((f0.y_offset_px - MODAL_SLIDE_OFFSET_PX).abs() < 1e-3);
+        assert!(f0.animating && !f0.should_close);
+
+        let mut now = t0;
+        for _ in 0..3 {
+            now += Duration::from_millis(16);
+            let _ = modal.step(now, false);
+        }
+        let f_mid = modal.step(now, false);
+        assert!(
+            f_mid.phase > 0.35 && f_mid.phase < 0.95 && f_mid.animating && !f_mid.should_close,
+            "expected mid-entrance modal frame, got {f_mid:?}"
+        );
+        assert!(f_mid.y_offset_px > 0.2 && f_mid.y_offset_px < MODAL_SLIDE_OFFSET_PX);
+
+        for _ in 0..16 {
+            now += Duration::from_millis(16);
+            let _ = modal.step(now, false);
+        }
+        let f_open = modal.step(now, false);
+        assert!((f_open.phase - 1.0).abs() < 1e-4);
+        assert!(f_open.y_offset_px.abs() < 1e-4);
+        assert!(!f_open.animating && !f_open.should_close);
+
+        // Sitting idle for 8 seconds before closing must cap first-frame wake `dt` and animate out
+        // smoothly rather than snapping straight to 0.0 on the first frame.
+        let t_idle = now + Duration::from_secs(8);
+        assert!(modal.begin_close(t_idle, false));
+        assert!(!modal.begin_close(t_idle, false));
+        assert!(modal.is_closing());
+
+        let f_exit_first = modal.step(t_idle + Duration::from_millis(32), false);
+        assert!(
+            f_exit_first.phase > 0.45
+                && f_exit_first.phase < 0.95
+                && f_exit_first.animating
+                && !f_exit_first.should_close,
+            "first exit frame after idle pause must not snap closed, got {f_exit_first:?}"
+        );
+
+        now = t_idle + Duration::from_millis(32);
+        let mut f_last = f_exit_first;
+        for _ in 0..16 {
+            now += Duration::from_millis(16);
+            f_last = modal.step(now, false);
+        }
+        assert!(
+            f_last.phase.abs() < 1e-4
+                && (f_last.y_offset_px - MODAL_SLIDE_OFFSET_PX).abs() < 1e-3
+                && !f_last.animating
+                && f_last.should_close,
+            "expected settled closed modal frame, got {f_last:?}"
+        );
+    }
+
+    #[test]
+    fn modal_motion_state_reverses_smoothly_when_closed_mid_entrance_and_honors_reduce_motion() {
+        use super::{MODAL_SLIDE_OFFSET_PX, ModalMotionState};
+
+        let t0 = Instant::now();
+        let mut modal = ModalMotionState::new(t0, false);
+        let mut now = t0;
+        for _ in 0..3 {
+            now += Duration::from_millis(16);
+            let _ = modal.step(now, false);
+        }
+        let mid = modal.step(now, false);
+        assert!(mid.phase > 0.3 && mid.phase < 0.85);
+
+        assert!(modal.begin_close(now, false));
+        now += Duration::from_millis(16);
+        let rev = modal.step(now, false);
+        assert!(
+            (rev.phase - mid.phase).abs() < 0.28 && rev.animating && !rev.should_close,
+            "mid-flight close must reverse smoothly without jumping to 0 or 1: mid={mid:?}, rev={rev:?}"
+        );
+
+        let mut last = rev;
+        for _ in 0..16 {
+            now += Duration::from_millis(16);
+            last = modal.step(now, false);
+        }
+        assert!(last.phase.abs() < 1e-4 && !last.animating && last.should_close);
+
+        let mut instant = ModalMotionState::new(t0, true);
+        let fi = instant.step(t0, true);
+        assert_eq!(fi.phase, 1.0);
+        assert_eq!(fi.y_offset_px, 0.0);
+        assert!(!fi.animating && !fi.should_close);
+
+        assert!(instant.begin_close(t0, true));
+        let fc = instant.step(t0, true);
+        assert_eq!(fc.phase, 0.0);
+        assert_eq!(fc.y_offset_px, MODAL_SLIDE_OFFSET_PX);
+        assert!(!fc.animating && fc.should_close);
     }
 }

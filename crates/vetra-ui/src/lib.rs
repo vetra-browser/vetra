@@ -40,10 +40,10 @@ use vetra_engine::{
 
 use crate::dialogs::{
     CLOSE_CONFIRM_DIALOG_HEIGHT, CLOSE_CONFIRM_DIALOG_WIDTH, CUSTOMIZE_TOOLBAR_PALETTE_WIDTH,
-    CloseConfirmDialogView, CustomizeToolbarBarView, FULLSCREEN_TOAST_HEIGHT,
-    FullscreenToastView, MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView,
-    NAV_HISTORY_MENU_WIDTH, NavHistoryDirection, NavHistoryMenuAction, NavHistoryMenuEntry,
-    NavHistoryMenuView, TAB_CONTEXT_MENU_HEIGHT, TAB_CONTEXT_MENU_WIDTH,
+    CloseConfirmDialogView, CustomizeToolbarBarView, FULLSCREEN_TOAST_HEIGHT, FullscreenToastView,
+    MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView, ModalConfirmSpec,
+    ModalOverlayDriver, NAV_HISTORY_MENU_WIDTH, NavHistoryDirection, NavHistoryMenuAction,
+    NavHistoryMenuEntry, NavHistoryMenuView, TAB_CONTEXT_MENU_HEIGHT, TAB_CONTEXT_MENU_WIDTH,
     TOOLBAR_CONTEXT_MENU_WIDTH, TabContextAction, TabContextMenuView, ToolbarContextMenuView,
     ToolbarDragGhostView, clamp_context_menu_origin, compute_customize_palette_height,
     compute_nav_history_menu_height, fullscreen_toast_copy, measure_fullscreen_toast_width,
@@ -2802,6 +2802,16 @@ fn present_dimming_scrim_hwnd(
     alpha: u8,
     background_test: bool,
 ) {
+    present_dimming_scrim_hwnd_with_factor(scrim_hwnd_raw, geom, alpha, 255, background_test);
+}
+
+fn present_dimming_scrim_hwnd_with_factor(
+    scrim_hwnd_raw: usize,
+    geom: ModalScrimGeometry,
+    alpha: u8,
+    factor_alpha: u8,
+    background_test: bool,
+) {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
@@ -2884,19 +2894,11 @@ fn present_dimming_scrim_hwnd(
                 let blend = BLENDFUNCTION {
                     BlendOp: AC_SRC_OVER as u8,
                     BlendFlags: 0,
-                    SourceConstantAlpha: 255,
+                    SourceConstantAlpha: factor_alpha,
                     AlphaFormat: AC_SRC_ALPHA as u8,
                 };
                 let _ = UpdateLayeredWindow(
-                    hwnd,
-                    screen_dc,
-                    &pt_dst,
-                    &size,
-                    mem_dc,
-                    &pt_src,
-                    0,
-                    &blend,
-                    ULW_ALPHA,
+                    hwnd, screen_dc, &pt_dst, &size, mem_dc, &pt_src, 0, &blend, ULW_ALPHA,
                 );
                 let _ = SetWindowPos(
                     hwnd,
@@ -2917,7 +2919,186 @@ fn present_dimming_scrim_hwnd(
         }
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = (scrim_hwnd_raw, geom, alpha, background_test);
+    let _ = (scrim_hwnd_raw, geom, alpha, factor_alpha, background_test);
+}
+
+fn set_dimming_scrim_opacity_factor(
+    scrim_hwnd_raw: usize,
+    factor_alpha: u8,
+    background_test: bool,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindow, ULW_ALPHA, UpdateLayeredWindow,
+        };
+
+        if scrim_hwnd_raw == 0 || background_test {
+            return false;
+        }
+        let hwnd = scrim_hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return false;
+            }
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: factor_alpha,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(
+                hwnd,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                &blend,
+                ULW_ALPHA,
+            ) != 0
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (scrim_hwnd_raw, factor_alpha, background_test);
+        false
+    }
+}
+
+fn set_dimming_scrim_passthrough(scrim_hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    if scrim_hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, WS_EX_TRANSPARENT,
+        };
+
+        let hwnd = scrim_hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let next = ex | (WS_EX_TRANSPARENT as isize);
+                if next != ex {
+                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = scrim_hwnd_raw;
+}
+
+pub(crate) fn sync_modal_overlay_hwnds(
+    popup_hwnd_raw: usize,
+    scrim_hwnd_raw: usize,
+    target_x_px: i32,
+    y_px: i32,
+    scrim_factor: u8,
+    background_test: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        };
+
+        if background_test {
+            return;
+        }
+        let _ = set_dimming_scrim_opacity_factor(scrim_hwnd_raw, scrim_factor, false);
+        if popup_hwnd_raw != 0 {
+            let hwnd = popup_hwnd_raw as HWND;
+            unsafe {
+                if IsWindow(hwnd) != 0 {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        target_x_px,
+                        y_px,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (
+        popup_hwnd_raw,
+        scrim_hwnd_raw,
+        target_x_px,
+        y_px,
+        scrim_factor,
+        background_test,
+    );
+}
+
+fn prepare_modal_exit_hwnds(
+    owner_hwnd_raw: usize,
+    scrim_hwnd_raw: usize,
+    popup_hwnd_raw: usize,
+    background_test: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HWND_TOP, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+            SetWindowPos,
+        };
+
+        set_window_enabled(owner_hwnd_raw, true);
+        set_dimming_scrim_passthrough(scrim_hwnd_raw);
+        if popup_hwnd_raw != 0 {
+            ensure_clickthrough_popup_hwnd(popup_hwnd_raw as HWND);
+        }
+        if background_test {
+            return;
+        }
+        unsafe {
+            if owner_hwnd_raw != 0 && IsWindow(owner_hwnd_raw as HWND) != 0 {
+                let owner = owner_hwnd_raw as HWND;
+                let _ = SetForegroundWindow(owner);
+                let _ = SetFocus(owner);
+            }
+            if scrim_hwnd_raw != 0 && IsWindow(scrim_hwnd_raw as HWND) != 0 {
+                let _ = SetWindowPos(
+                    scrim_hwnd_raw as HWND,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+            if popup_hwnd_raw != 0 && IsWindow(popup_hwnd_raw as HWND) != 0 {
+                let _ = SetWindowPos(
+                    popup_hwnd_raw as HWND,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (
+        owner_hwnd_raw,
+        scrim_hwnd_raw,
+        popup_hwnd_raw,
+        background_test,
+    );
 }
 
 fn set_window_enabled(hwnd_raw: usize, enabled: bool) {
@@ -3007,6 +3188,18 @@ fn configure_owned_modal_dialog_hwnd(
                     0,
                     0,
                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+            {
+                use windows_sys::Win32::Graphics::Dwm::{
+                    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DwmSetWindowAttribute,
+                };
+                let border_none = DWMWA_COLOR_NONE;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR as u32,
+                    (&raw const border_none).cast(),
+                    std::mem::size_of::<u32>() as u32,
                 );
             }
 
@@ -5051,6 +5244,8 @@ struct VetraWindow {
     close_confirm_opening: bool,
     close_confirm_window: Option<WindowHandle<CloseConfirmDialogView>>,
     close_confirm_scrim_hwnd: usize,
+    closing_confirm_window: Option<WindowHandle<CloseConfirmDialogView>>,
+    closing_confirm_scrim_cell: Option<Rc<Cell<usize>>>,
     confirmed_single_window_close: bool,
     popup_dismiss_watcher_gen: u64,
     right_pressed_tab: Option<TabId>,
@@ -5446,6 +5641,8 @@ impl VetraWindow {
             close_confirm_opening: false,
             close_confirm_window: None,
             close_confirm_scrim_hwnd: 0,
+            closing_confirm_window: None,
+            closing_confirm_scrim_cell: None,
             confirmed_single_window_close: false,
             popup_dismiss_watcher_gen: 0,
             right_pressed_tab: None,
@@ -6792,22 +6989,183 @@ impl VetraWindow {
         }
     }
 
+    fn take_closing_confirm_modal_parts(
+        &mut self,
+    ) -> (Option<WindowHandle<CloseConfirmDialogView>>, usize) {
+        let win = self.closing_confirm_window.take();
+        let scrim = self
+            .closing_confirm_scrim_cell
+            .take()
+            .map(|c| c.replace(0))
+            .unwrap_or(0);
+        (win, scrim)
+    }
+
+    fn finish_closing_confirm_modal_immediately(&mut self, cx: &mut Context<Self>) {
+        let (closing_win, closing_scrim) = self.take_closing_confirm_modal_parts();
+        if let Some(handle) = closing_win {
+            let _ = handle.update(cx, |view, win, _| {
+                view.disarm_exit_callback();
+                win.remove_window();
+            });
+        }
+        if closing_scrim != 0 {
+            cx.foreground_executor()
+                .spawn(async move {
+                    destroy_dimming_scrim_hwnd(closing_scrim);
+                })
+                .detach();
+        }
+    }
+
     fn close_close_confirm_dialog(&mut self, cx: &mut Context<Self>) {
         self.close_confirm_opening = false;
         let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
+        let active_scrim = std::mem::replace(&mut self.close_confirm_scrim_hwnd, 0);
+        let active_win = self.close_confirm_window.take();
+        let (closing_win, closing_scrim) = self.take_closing_confirm_modal_parts();
+
         set_window_enabled(parent_hwnd_raw, true);
-        if self.close_confirm_scrim_hwnd != 0 {
-            destroy_dimming_scrim_hwnd(self.close_confirm_scrim_hwnd);
-            self.close_confirm_scrim_hwnd = 0;
+        if active_scrim != 0 {
+            destroy_dimming_scrim_hwnd(active_scrim);
         }
-        if let Some(existing) = self.close_confirm_window.take() {
-            let _ = existing.update(cx, |_, win, _| {
+        if closing_scrim != 0 {
+            destroy_dimming_scrim_hwnd(closing_scrim);
+        }
+        if let Some(existing) = active_win {
+            let _ = existing.update(cx, |view, win, _| {
+                view.disarm_exit_callback();
+                win.remove_window();
+            });
+        }
+        if let Some(closing) = closing_win {
+            let _ = closing.update(cx, |view, win, _| {
+                view.disarm_exit_callback();
                 win.remove_window();
             });
         }
     }
 
-    fn open_close_confirm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn dismiss_modal_confirm_dialog(&mut self, cx: &mut Context<Self>) {
+        self.close_confirm_opening = false;
+        let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
+        let scrim_hwnd = std::mem::replace(&mut self.close_confirm_scrim_hwnd, 0);
+        let Some(modal_handle) = self.close_confirm_window.take() else {
+            if scrim_hwnd != 0 {
+                cx.foreground_executor()
+                    .spawn(async move {
+                        set_window_enabled(parent_hwnd_raw, true);
+                        destroy_dimming_scrim_hwnd(scrim_hwnd);
+                    })
+                    .detach();
+            } else {
+                cx.foreground_executor()
+                    .spawn(async move {
+                        set_window_enabled(parent_hwnd_raw, true);
+                    })
+                    .detach();
+            }
+            return;
+        };
+
+        let bg_test = is_background_test_mode();
+        let should_animate = self.settings.animations && !bg_test;
+        let (prev_closing_win, prev_closing_scrim) = self.take_closing_confirm_modal_parts();
+        if let Some(prev) = prev_closing_win {
+            let _ = prev.update(cx, |view, win, _| {
+                view.disarm_exit_callback();
+                win.remove_window();
+            });
+        }
+
+        if !should_animate {
+            cx.spawn(async move |_, cx| {
+                set_window_enabled(parent_hwnd_raw, true);
+                if prev_closing_scrim != 0 {
+                    destroy_dimming_scrim_hwnd(prev_closing_scrim);
+                }
+                if scrim_hwnd != 0 {
+                    destroy_dimming_scrim_hwnd(scrim_hwnd);
+                }
+                let _ = modal_handle.update(cx, |view, win, _| {
+                    view.disarm_exit_callback();
+                    win.remove_window();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let scrim_cell = Rc::new(Cell::new(scrim_hwnd));
+        let scrim_cell_for_done = scrim_cell.clone();
+        let weak_this = cx.entity().downgrade();
+        let on_done: Rc<dyn Fn(&mut App)> = Rc::new(move |app: &mut App| {
+            let finished_scrim = scrim_cell_for_done.replace(0);
+            let weak = weak_this.clone();
+            app.spawn(async move |cx| {
+                if finished_scrim != 0 {
+                    destroy_dimming_scrim_hwnd(finished_scrim);
+                }
+                let _ = weak.update(cx, |this, _| {
+                    let matches = this
+                        .closing_confirm_scrim_cell
+                        .as_ref()
+                        .is_some_and(|c| c.get() == 0);
+                    if matches {
+                        this.closing_confirm_scrim_cell = None;
+                        this.closing_confirm_window = None;
+                    }
+                });
+            })
+            .detach();
+        });
+
+        self.closing_confirm_window = Some(modal_handle);
+        self.closing_confirm_scrim_cell = Some(scrim_cell.clone());
+
+        cx.spawn(async move |this, cx| {
+            if prev_closing_scrim != 0 {
+                destroy_dimming_scrim_hwnd(prev_closing_scrim);
+            }
+            let (started, popup_hwnd) = modal_handle
+                .update(cx, |view, win, cx| {
+                    view.begin_exit_animation(scrim_hwnd, on_done, win, cx)
+                })
+                .unwrap_or((false, 0));
+
+            if started {
+                prepare_modal_exit_hwnds(parent_hwnd_raw, scrim_hwnd, popup_hwnd, bg_test);
+            } else {
+                set_window_enabled(parent_hwnd_raw, true);
+                let leftover = scrim_cell.replace(0);
+                if leftover != 0 {
+                    destroy_dimming_scrim_hwnd(leftover);
+                }
+                let _ = modal_handle.update(cx, |view, win, _| {
+                    view.disarm_exit_callback();
+                    win.remove_window();
+                });
+                let _ = this.update(cx, |view, _| {
+                    let matches = view
+                        .closing_confirm_scrim_cell
+                        .as_ref()
+                        .is_some_and(|c| c.get() == 0);
+                    if matches {
+                        view.closing_confirm_scrim_cell = None;
+                        view.closing_confirm_window = None;
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_modal_confirm_dialog(
+        &mut self,
+        spec: ModalConfirmSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.close_confirm_opening {
             return;
         }
@@ -6824,6 +7182,10 @@ impl VetraWindow {
             self.close_confirm_window = None;
         }
         self.close_all_popup_menus(cx);
+        self.select_state.dismiss();
+        self.finish_closing_confirm_modal_immediately(cx);
+
+        let reduce_motion = !self.settings.animations;
 
         let parent_bounds = window.bounds();
         let parent_vp = window.viewport_size();
@@ -6840,13 +7202,126 @@ impl VetraWindow {
         let popup_bounds = bounds(point(px(popup_x), px(popup_y)), size(px(dlg_w), px(dlg_h)));
         let anchor_screen_px =
             client_point_to_screen_px(parent_hwnd_raw, local_x, local_y, parent_scale);
-        let client_origin_px =
-            client_point_to_screen_px(parent_hwnd_raw, 0.0, 0.0, parent_scale);
+        let client_origin_px = client_point_to_screen_px(parent_hwnd_raw, 0.0, 0.0, parent_scale);
         let client_w_px = (parent_w * parent_scale).round().max(1.0) as i32;
         let client_h_px = (parent_h * parent_scale).round().max(1.0) as i32;
         let system_window_frame = self.startup_system_window_frame;
         let is_fullscreen = self.is_fullscreen() || window.is_fullscreen();
 
+        self.close_confirm_opening = true;
+        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let bg_test = is_background_test_mode();
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
+                titlebar: None,
+                focus: !bg_test,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                app_id: Some("vetra-dialog".to_string()),
+                ..Default::default()
+            },
+            move |win, cx| cx.new(|cx| CloseConfirmDialogView::new(palette, spec, win, cx)),
+        );
+
+        cx.spawn(async move |this, cx| match open_task.await {
+            Ok(handle) => {
+                let (popup_hwnd, sf) = handle
+                    .update(cx, |_, win, _| {
+                        (raw_window_hwnd_usize(win), win.scale_factor())
+                    })
+                    .unwrap_or((0, parent_scale));
+                let (scrim_x_px, scrim_y_px) = client_origin_px.unwrap_or((
+                    (f32::from(parent_bounds.origin.x) * sf).round() as i32,
+                    (f32::from(parent_bounds.origin.y) * sf).round() as i32,
+                ));
+                let fallback_scrim_rect = fullscreen_anim::PhysicalRect {
+                    left: scrim_x_px,
+                    top: scrim_y_px,
+                    width: client_w_px,
+                    height: client_h_px,
+                };
+                let scrim_geom = query_modal_scrim_geometry(
+                    parent_hwnd_raw,
+                    fallback_scrim_rect,
+                    sf,
+                    system_window_frame,
+                    is_fullscreen,
+                );
+                let scrim_hwnd =
+                    ensure_dimming_scrim_hwnd(0, parent_hwnd_raw, DimmingScrimInput::Block);
+                let initial_scrim_factor = if reduce_motion { 255 } else { 0 };
+                present_dimming_scrim_hwnd_with_factor(
+                    scrim_hwnd,
+                    scrim_geom,
+                    MODAL_SCRIM_ALPHA,
+                    initial_scrim_factor,
+                    bg_test,
+                );
+                let (target_x_px, target_y_px) = anchor_screen_px
+                    .unwrap_or(((popup_x * sf).round() as i32, (popup_y * sf).round() as i32));
+                let initial_y_px = target_y_px
+                    + (ModalOverlayDriver::initial_y_offset_px(reduce_motion) * sf).round() as i32;
+                configure_owned_modal_dialog_hwnd(
+                    popup_hwnd,
+                    parent_hwnd_raw,
+                    target_x_px,
+                    initial_y_px,
+                    dlg_w,
+                    dlg_h,
+                    sf,
+                    bg_test,
+                );
+                if !bg_test {
+                    set_window_enabled(parent_hwnd_raw, false);
+                }
+                let _ = handle.update(cx, |view, win, cx| {
+                    view.attach_host_overlay(
+                        popup_hwnd,
+                        scrim_hwnd,
+                        target_x_px,
+                        target_y_px,
+                        sf,
+                        bg_test,
+                        cx,
+                    );
+                    if !bg_test {
+                        win.activate_window();
+                        view.focus_dialog(win, cx);
+                    }
+                    win.refresh();
+                    cx.notify();
+                });
+                let attached = this
+                    .update(cx, |view, _| {
+                        view.close_confirm_opening = false;
+                        view.close_confirm_scrim_hwnd = scrim_hwnd;
+                        view.close_confirm_window = Some(handle);
+                    })
+                    .is_ok();
+                if !attached {
+                    set_window_enabled(parent_hwnd_raw, true);
+                    destroy_dimming_scrim_hwnd(scrim_hwnd);
+                    let _ = handle.update(cx, |_, win, _| {
+                        win.remove_window();
+                    });
+                }
+            }
+            Err(err) => {
+                let _ = this.update(cx, |view, cx| {
+                    view.close_confirm_opening = false;
+                    cx.notify();
+                });
+                warn!(%err, "Failed to open confirmation dialog");
+            }
+        })
+        .detach();
+    }
+
+    fn open_close_confirm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let weak_close_win = cx.entity().downgrade();
         let on_close_window = Rc::new(move |app: &mut App| {
             let weak = weak_close_win.clone();
@@ -6885,122 +7360,22 @@ impl VetraWindow {
             let weak = weak_cancel.clone();
             app.spawn(async move |cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.close_close_confirm_dialog(cx);
+                    this.dismiss_modal_confirm_dialog(cx);
                     cx.notify();
                 });
             })
             .detach();
         });
 
-        self.close_confirm_opening = true;
-        let palette = UiPalette::from_stylesheet(&self.stylesheet);
-        let language = self.settings.language;
-        let bg_test = is_background_test_mode();
-        let open_task = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
-                titlebar: None,
-                focus: !bg_test,
-                show: false,
-                kind: WindowKind::PopUp,
-                is_resizable: false,
-                is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
-                app_id: Some("vetra-dialog".to_string()),
-                ..Default::default()
-            },
-            move |win, cx| {
-                cx.new(|cx| {
-                    CloseConfirmDialogView::new(
-                        palette,
-                        language,
-                        on_close_window,
-                        on_exit_browser,
-                        on_cancel,
-                        win,
-                        cx,
-                    )
-                })
-            },
+        let spec = ModalConfirmSpec::close_multiple_windows(
+            self.settings.language,
+            on_close_window,
+            on_exit_browser,
+            on_cancel,
         );
-
-        cx.spawn(async move |this, cx| match open_task.await {
-            Ok(handle) => {
-                let (popup_hwnd, sf) = handle
-                    .update(cx, |_, win, _| {
-                        (raw_window_hwnd_usize(win), win.scale_factor())
-                    })
-                    .unwrap_or((0, parent_scale));
-                let (scrim_x_px, scrim_y_px) = client_origin_px.unwrap_or((
-                    (f32::from(parent_bounds.origin.x) * sf).round() as i32,
-                    (f32::from(parent_bounds.origin.y) * sf).round() as i32,
-                ));
-                let fallback_scrim_rect = fullscreen_anim::PhysicalRect {
-                    left: scrim_x_px,
-                    top: scrim_y_px,
-                    width: client_w_px,
-                    height: client_h_px,
-                };
-                let scrim_geom = query_modal_scrim_geometry(
-                    parent_hwnd_raw,
-                    fallback_scrim_rect,
-                    sf,
-                    system_window_frame,
-                    is_fullscreen,
-                );
-                let scrim_hwnd =
-                    ensure_dimming_scrim_hwnd(0, parent_hwnd_raw, DimmingScrimInput::Block);
-                present_dimming_scrim_hwnd(scrim_hwnd, scrim_geom, MODAL_SCRIM_ALPHA, bg_test);
-                let (target_x_px, target_y_px) = anchor_screen_px.unwrap_or((
-                    (popup_x * sf).round() as i32,
-                    (popup_y * sf).round() as i32,
-                ));
-                configure_owned_modal_dialog_hwnd(
-                    popup_hwnd,
-                    parent_hwnd_raw,
-                    target_x_px,
-                    target_y_px,
-                    dlg_w,
-                    dlg_h,
-                    sf,
-                    bg_test,
-                );
-                if !bg_test {
-                    set_window_enabled(parent_hwnd_raw, false);
-                }
-                let _ = handle.update(cx, |view, win, cx| {
-                    if !bg_test {
-                        win.activate_window();
-                        view.focus_dialog(win, cx);
-                    }
-                    win.refresh();
-                    cx.notify();
-                });
-                let attached = this
-                    .update(cx, |view, _| {
-                        view.close_confirm_opening = false;
-                        view.close_confirm_scrim_hwnd = scrim_hwnd;
-                        view.close_confirm_window = Some(handle);
-                    })
-                    .is_ok();
-                if !attached {
-                    set_window_enabled(parent_hwnd_raw, true);
-                    destroy_dimming_scrim_hwnd(scrim_hwnd);
-                    let _ = handle.update(cx, |_, win, _| {
-                        win.remove_window();
-                    });
-                }
-            }
-            Err(err) => {
-                let _ = this.update(cx, |view, cx| {
-                    view.close_confirm_opening = false;
-                    cx.notify();
-                });
-                warn!(%err, "Failed to open close confirmation dialog");
-            }
-        })
-        .detach();
+        self.open_modal_confirm_dialog(spec, window, cx);
     }
+
 
     fn navigate_tab_normalized(&mut self, tab_id: TabId, url: String) {
         self.select_state.dismiss();
@@ -18762,5 +19137,47 @@ mod tests {
         let cust_max = compute_customize_scrim_geometry(full_max, 178);
         assert_eq!(cust_max.top_radius_px, 0.0);
         assert_eq!(cust_max.bottom_radius_px, 0.0);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dimming_scrim_hwnd_supports_zero_copy_opacity_factor_updates_and_passthrough_transition() {
+        use super::{
+            DimmingScrimInput, MODAL_SCRIM_ALPHA, ModalScrimGeometry, destroy_dimming_scrim_hwnd,
+            ensure_dimming_scrim_hwnd, present_dimming_scrim_hwnd_with_factor,
+            set_dimming_scrim_opacity_factor, set_dimming_scrim_passthrough,
+        };
+        use crate::fullscreen_anim::PhysicalRect;
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_TRANSPARENT,
+        };
+
+        let scrim = ensure_dimming_scrim_hwnd(0, 0, DimmingScrimInput::Block);
+        assert_ne!(scrim, 0);
+
+        let ex_before = unsafe { GetWindowLongPtrW(scrim as HWND, GWL_EXSTYLE) };
+        assert_eq!(ex_before & (WS_EX_TRANSPARENT as isize), 0);
+
+        let geom = ModalScrimGeometry {
+            rect: PhysicalRect {
+                left: -30_500,
+                top: -30_500,
+                width: 24,
+                height: 24,
+            },
+            top_radius_px: 7.0,
+            bottom_radius_px: 7.0,
+        };
+        present_dimming_scrim_hwnd_with_factor(scrim, geom, MODAL_SCRIM_ALPHA, 0, false);
+        assert!(set_dimming_scrim_opacity_factor(scrim, 128, false));
+        assert!(set_dimming_scrim_opacity_factor(scrim, 255, false));
+        assert!(set_dimming_scrim_opacity_factor(scrim, 0, false));
+
+        set_dimming_scrim_passthrough(scrim);
+        let ex_after = unsafe { GetWindowLongPtrW(scrim as HWND, GWL_EXSTYLE) };
+        assert_ne!(ex_after & (WS_EX_TRANSPARENT as isize), 0);
+
+        destroy_dimming_scrim_hwnd(scrim);
     }
 }

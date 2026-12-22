@@ -31,9 +31,9 @@ use vetra_core::style::Background;
 
 use crate::motion::{
     AutoHeightSpringState, CollapseMotionState, InteractiveMotion, MotionFrame,
-    PAGE_ENTER_DURATION, POPUP_ENTER_DURATION, SPRING_SETTLE_EPSILON, apply_press_tint,
-    caret_blink_alpha, effects_fast_spring, effects_standard_spring, lerp_hsla,
-    lerp_optional_hsla, m3_emphasized_decelerate, spatial_fast_spring, spring_for_duration_ms,
+    POPUP_ENTER_DURATION, SPRING_SETTLE_EPSILON, apply_press_tint, caret_blink_alpha,
+    effects_fast_spring, effects_standard_spring, lerp_hsla, lerp_optional_hsla,
+    m3_emphasized_decelerate, spatial_fast_spring, spring_for_duration_ms,
 };
 use crate::style_bridge::to_hsla;
 
@@ -2443,14 +2443,19 @@ impl RenderOnce for PopupShell {
     }
 }
 
-/// Framed full-window container for modal/utility dialogs ("Settings", "About", etc.).
+/// Shared 1:1 `WindowKind::PopUp` container for modal dialogs, providing consistent rounded card
+/// framing, typography, hover tracking, entrance/exit opacity driven by `ModalMotionState`, and
+/// automatic keyboard lockout while the dialog is animating closed.
 #[derive(IntoElement)]
 pub struct DialogShell {
+    id: ElementId,
     focus_handle: FocusHandle,
     title: SharedString,
-    subtitle: Option<SharedString>,
+    description: Option<SharedString>,
     title_size_px: f32,
     body_gap_px: f32,
+    phase: f32,
+    closing: bool,
     close_on_escape: bool,
     palette: UiPalette,
     on_key_down: Option<KeyDownHandler>,
@@ -2459,14 +2464,21 @@ pub struct DialogShell {
 }
 
 impl DialogShell {
-    pub fn new(focus_handle: FocusHandle, title: impl Into<SharedString>) -> Self {
+    pub fn new(
+        id: impl Into<ElementId>,
+        focus_handle: FocusHandle,
+        title: impl Into<SharedString>,
+    ) -> Self {
         Self {
+            id: id.into(),
             focus_handle,
             title: title.into(),
-            subtitle: None,
-            title_size_px: 18.0,
-            body_gap_px: 14.0,
-            close_on_escape: true,
+            description: None,
+            title_size_px: 16.0,
+            body_gap_px: 8.0,
+            phase: 1.0,
+            closing: false,
+            close_on_escape: false,
             palette: UiPalette::default(),
             on_key_down: None,
             body: Vec::new(),
@@ -2474,9 +2486,13 @@ impl DialogShell {
         }
     }
 
-    pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
-        self.subtitle = Some(subtitle.into());
+    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
         self
+    }
+
+    pub fn subtitle(self, subtitle: impl Into<SharedString>) -> Self {
+        self.description(subtitle)
     }
 
     pub fn title_size(mut self, title_size_px: f32) -> Self {
@@ -2486,6 +2502,16 @@ impl DialogShell {
 
     pub fn body_gap(mut self, body_gap_px: f32) -> Self {
         self.body_gap_px = body_gap_px;
+        self
+    }
+
+    pub fn phase(mut self, phase: f32) -> Self {
+        self.phase = phase.clamp(0.0, 1.0);
+        self
+    }
+
+    pub fn closing(mut self, closing: bool) -> Self {
+        self.closing = closing;
         self
     }
 
@@ -2522,43 +2548,56 @@ impl RenderOnce for DialogShell {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         sync_window_hover_state(window, cx);
         let p = self.palette;
+        let closing = self.closing;
         let close_on_escape = self.close_on_escape;
         let extra_handler = self.on_key_down;
 
-        let header = if let Some(subtitle) = self.subtitle {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_size(px(self.title_size_px))
-                        .text_color(p.text_strong)
-                        .child(self.title),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(p.text_secondary)
-                        .child(subtitle),
-                )
-        } else {
-            div()
-                .text_size(px(self.title_size_px))
-                .text_color(p.text_strong)
-                .child(self.title)
-        };
+        let mut content_col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(self.body_gap_px))
+            .child(
+                div()
+                    .text_size(px(self.title_size_px))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(p.text_strong)
+                    .child(UiLabel::new(self.title)),
+            );
+
+        if let Some(description) = self.description {
+            content_col = content_col.child(
+                div()
+                    .text_size(px(13.5))
+                    .text_color(p.text_muted)
+                    .child(UiLabel::new(description)),
+            );
+        }
+
+        if !self.body.is_empty() {
+            content_col = content_col.children(self.body);
+        }
 
         let mut root = div()
+            .id(self.id)
+            .track_focus(&self.focus_handle)
             .size_full()
-            .p(px(20.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(lerp_hsla(p.popup_border, p.text_strong, 0.28))
+            .bg(lerp_hsla(p.popup_bg, p.text_strong, 0.04))
+            .p(px(18.0))
             .flex()
             .flex_col()
             .justify_between()
-            .bg(p.window_bg)
+            .gap(px(12.0))
             .text_color(p.text_primary)
-            .track_focus(&self.focus_handle)
+            .opacity(self.phase)
             .on_key_down(move |event, window, cx| {
+                if closing {
+                    cx.stop_propagation();
+                    return;
+                }
                 if close_on_escape && event.keystroke.key.eq_ignore_ascii_case("escape") {
                     window.remove_window();
                     return;
@@ -2567,15 +2606,7 @@ impl RenderOnce for DialogShell {
                     handler(event, window, cx);
                 }
             })
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(self.body_gap_px))
-                    .child(header)
-                    .children(self.body),
-            );
+            .child(content_col);
 
         if !self.footer.is_empty() {
             root = root.child(
@@ -2583,17 +2614,14 @@ impl RenderOnce for DialogShell {
                     .w_full()
                     .flex()
                     .flex_row()
+                    .items_center()
                     .justify_end()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
                     .children(self.footer),
             );
         }
 
-        root.with_animation(
-            "dialog-shell-enter",
-            Animation::new(PAGE_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
-            |el, t| el.opacity(t).mt(px(6.0 * (1.0 - t))),
-        )
+        root
     }
 }
 
