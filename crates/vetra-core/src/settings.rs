@@ -591,6 +591,10 @@ impl ToolbarItem {
         Self::Spacer,
     ];
 
+    pub const fn is_repeatable(self) -> bool {
+        matches!(self, Self::Spacer)
+    }
+
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::TabStrip => "tab_strip",
@@ -647,11 +651,15 @@ impl ToolbarItem {
         items
     }
 
-    /// Deduplicates items across both chrome panels and appends any missing defaults
-    /// back to their home panel so no control can be lost or duplicated.
+    /// Deduplicates non-repeatable items across both chrome panels while allowing
+    /// multiple repeatable items (such as `Spacer`) and preserving intentionally
+    /// removed items so they stay in the customize palette instead of reappearing.
     pub fn reconcile_panels(tab_items: &mut Vec<Self>, url_items: &mut Vec<Self>) {
         let mut seen = Vec::with_capacity(Self::ALL_ITEMS.len());
         tab_items.retain(|item| {
+            if item.is_repeatable() {
+                return true;
+            }
             if seen.contains(item) {
                 false
             } else {
@@ -660,6 +668,9 @@ impl ToolbarItem {
             }
         });
         url_items.retain(|item| {
+            if item.is_repeatable() {
+                return true;
+            }
             if seen.contains(item) {
                 false
             } else {
@@ -667,18 +678,6 @@ impl ToolbarItem {
                 true
             }
         });
-        for &default_item in &Self::DEFAULT_TAB_BAR_ORDER {
-            if !seen.contains(&default_item) {
-                tab_items.push(default_item);
-                seen.push(default_item);
-            }
-        }
-        for &default_item in &Self::DEFAULT_ORDER {
-            if !seen.contains(&default_item) {
-                url_items.push(default_item);
-                seen.push(default_item);
-            }
-        }
     }
 
     pub fn format_order(items: &[Self]) -> String {
@@ -1537,36 +1536,36 @@ mod tests {
         let partial = AppSettings::parse("url_bar_items = menu, unknown, menu, address_bar\n");
         assert_eq!(
             partial.url_bar_items,
-            vec![
-                ToolbarItem::Menu,
-                ToolbarItem::AddressBar,
-                ToolbarItem::Back,
-                ToolbarItem::Forward,
-                ToolbarItem::Reload,
-                ToolbarItem::Spacer,
-            ]
+            vec![ToolbarItem::Menu, ToolbarItem::AddressBar]
         );
         assert_eq!(partial.tab_bar_items, vec![ToolbarItem::TabStrip]);
     }
 
     #[test]
-    fn reconciles_items_across_tab_bar_and_url_bar_without_duplicates_or_losses() {
+    fn reconciles_items_allowing_multiple_spacers_and_removed_items() {
         let parsed = AppSettings::parse(
-            "tab_bar_items = menu, tab_strip, spacer, menu\nurl_bar_items = tab_strip, address_bar, back\n",
+            "tab_bar_items = menu, tab_strip, spacer, menu, spacer\nurl_bar_items = tab_strip, address_bar, spacer, back\n",
         );
         assert_eq!(
             parsed.tab_bar_items,
-            vec![ToolbarItem::Menu, ToolbarItem::TabStrip, ToolbarItem::Spacer]
+            vec![
+                ToolbarItem::Menu,
+                ToolbarItem::TabStrip,
+                ToolbarItem::Spacer,
+                ToolbarItem::Spacer,
+            ]
         );
         assert_eq!(
             parsed.url_bar_items,
             vec![
                 ToolbarItem::AddressBar,
+                ToolbarItem::Spacer,
                 ToolbarItem::Back,
-                ToolbarItem::Forward,
-                ToolbarItem::Reload,
             ]
         );
+        let cleared = AppSettings::parse("tab_bar_items = \nurl_bar_items = \n");
+        assert!(cleared.tab_bar_items.is_empty());
+        assert!(cleared.url_bar_items.is_empty());
     }
 
     #[test]

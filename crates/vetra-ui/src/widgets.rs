@@ -273,6 +273,7 @@ pub enum IconGlyph {
     WindowMaximize,
     WindowRestore,
     WindowClose,
+    Spacer,
 }
 
 impl IconGlyph {
@@ -303,6 +304,7 @@ impl IconGlyph {
         Self::WindowMaximize,
         Self::WindowRestore,
         Self::WindowClose,
+        Self::Spacer,
     ];
 
     pub const fn cache_key(self) -> &'static str {
@@ -333,6 +335,7 @@ impl IconGlyph {
             Self::WindowMaximize => "vetra://icons/window-maximize.svg",
             Self::WindowRestore => "vetra://icons/window-restore.svg",
             Self::WindowClose => "vetra://icons/window-close.svg",
+            Self::Spacer => "vetra://icons/spacer.svg",
         }
     }
 
@@ -364,6 +367,7 @@ impl IconGlyph {
             Self::WindowMaximize => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.2" stroke-linejoin="miter"><rect x="3.5" y="3.5" width="9" height="9"/></svg>"##,
             Self::WindowRestore => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.2" stroke-linejoin="miter"><rect x="3.5" y="5.5" width="7" height="7"/><path d="M5.5 5.5v-2h7v7h-2"/></svg>"##,
             Self::WindowClose => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.25" stroke-linecap="square"><path d="M3.75 3.75l8.5 8.5"/><path d="M12.25 3.75l-8.5 8.5"/></svg>"##,
+            Self::Spacer => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 17v1c0 .5-.5 1-1 1H3c-.5 0-1-.5-1-1v-1"/><path d="M8 12h8" stroke-dasharray="2 3"/></svg>"##,
         }
     }
 }
