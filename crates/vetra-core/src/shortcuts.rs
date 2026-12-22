@@ -1,0 +1,745 @@
+use crate::i18n::Language;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+fn russian_char_to_qwerty(ch: char) -> Option<&'static str> {
+    match ch {
+        'й' | 'Й' => Some("q"),
+        'ц' | 'Ц' => Some("w"),
+        'у' | 'У' => Some("e"),
+        'к' | 'К' => Some("r"),
+        'е' | 'Е' => Some("t"),
+        'н' | 'Н' => Some("y"),
+        'г' | 'Г' => Some("u"),
+        'ш' | 'Ш' => Some("i"),
+        'щ' | 'Щ' => Some("o"),
+        'з' | 'З' => Some("p"),
+        'х' | 'Х' => Some("["),
+        'ъ' | 'Ъ' => Some("]"),
+        'ф' | 'Ф' => Some("a"),
+        'ы' | 'Ы' => Some("s"),
+        'в' | 'В' => Some("d"),
+        'а' | 'А' => Some("f"),
+        'п' | 'П' => Some("g"),
+        'р' | 'Р' => Some("h"),
+        'о' | 'О' => Some("j"),
+        'л' | 'Л' => Some("k"),
+        'д' | 'Д' => Some("l"),
+        'ж' | 'Ж' => Some(";"),
+        'э' | 'Э' => Some("'"),
+        'я' | 'Я' => Some("z"),
+        'ч' | 'Ч' => Some("x"),
+        'с' | 'С' => Some("c"),
+        'м' | 'М' => Some("v"),
+        'и' | 'И' => Some("b"),
+        'т' | 'Т' => Some("n"),
+        'ь' | 'Ь' => Some("m"),
+        'б' | 'Б' => Some(","),
+        'ю' | 'Ю' => Some("."),
+        'ё' | 'Ё' => Some("`"),
+        _ => None,
+    }
+}
+
+fn is_function_key(key: &str) -> bool {
+    let Some(num) = key.strip_prefix('f') else {
+        return false;
+    };
+    matches!(num.parse::<u8>(), Ok(1..=24))
+}
+
+/// Maps a key token (from GPUI `Keystroke::key`, Win32/CEF key names, or user `init.js`)
+/// to a canonical lowercased US-QWERTY key identifier.
+pub fn map_key_to_us_qwerty(raw_key: &str) -> Option<String> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut chars = trimmed.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        if let Some(mapped) = russian_char_to_qwerty(ch) {
+            return Some(mapped.to_string());
+        }
+        if ch.is_ascii_graphic() {
+            return Some(ch.to_ascii_lowercase().to_string());
+        }
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "esc" => Some("escape".to_string()),
+        "return" => Some("enter".to_string()),
+        "del" => Some("delete".to_string()),
+        "ins" => Some("insert".to_string()),
+        "pgup" => Some("pageup".to_string()),
+        "pgdn" | "pgdown" => Some("pagedown".to_string()),
+        "space" | "backspace" | "tab" | "enter" | "escape" | "up" | "down" | "left" | "right"
+        | "home" | "end" | "pageup" | "pagedown" | "insert" | "delete" | "back" | "forward"
+        | "menu" => Some(lower),
+        _ if is_function_key(&lower) => Some(lower),
+        _ => None,
+    }
+}
+
+fn compose_canonical_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> String {
+    let mut parts = Vec::with_capacity(4);
+    if ctrl {
+        parts.push("ctrl");
+    }
+    if shift {
+        parts.push("shift");
+    }
+    if alt {
+        parts.push("alt");
+    }
+    parts.push(key);
+    parts.join("+")
+}
+
+/// Formats a keyboard event into a canonical lowercased shortcut (e.g. `"ctrl+shift+b"`, `"f9"`).
+/// Returns `None` for unmodified non-function keys so ordinary typing is never treated as a hotkey.
+pub fn format_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<String> {
+    let canonical_key = map_key_to_us_qwerty(key)?;
+    if !ctrl && !alt && !is_function_key(&canonical_key) {
+        return None;
+    }
+    Some(compose_canonical_shortcut(ctrl, shift, alt, &canonical_key))
+}
+
+fn parse_shortcut_parts(raw: &str) -> Option<(bool, bool, bool, String)> {
+    let mut rest = raw.trim();
+    if rest.is_empty() {
+        return None;
+    }
+
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+
+    const MODIFIER_PREFIXES: &[(&str, u8)] = &[
+        ("control", 1),
+        ("ctrl", 1),
+        ("command", 1),
+        ("cmd", 1),
+        ("meta", 1),
+        ("super", 1),
+        ("win", 1),
+        ("shift", 2),
+        ("alt", 3),
+        ("option", 3),
+        ("opt", 3),
+    ];
+
+    'outer: loop {
+        let trimmed = rest.trim_start();
+        for &(name, kind) in MODIFIER_PREFIXES {
+            if trimmed
+                .get(..name.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(name))
+            {
+                let after_mod = trimmed[name.len()..].trim_start();
+                if let Some(after_sep) = after_mod
+                    .strip_prefix('+')
+                    .or_else(|| after_mod.strip_prefix('-'))
+                {
+                    let next = after_sep.trim_start();
+                    if !next.is_empty() {
+                        match kind {
+                            1 => ctrl = true,
+                            2 => shift = true,
+                            3 => alt = true,
+                            _ => {}
+                        }
+                        rest = next;
+                        continue 'outer;
+                    }
+                }
+            }
+        }
+        rest = trimmed;
+        break;
+    }
+
+    let canonical_key = map_key_to_us_qwerty(rest)?;
+    Some((ctrl, shift, alt, canonical_key))
+}
+
+/// Parses a human-written or engine-emitted shortcut string (supporting `+` or `-` separators,
+/// arbitrary modifier order, and Cyrillic layout keys) into canonical `"ctrl+shift+alt+<key>"`.
+pub fn normalize_shortcut(raw: &str) -> Option<String> {
+    let (ctrl, shift, alt, canonical_key) = parse_shortcut_parts(raw)?;
+    Some(compose_canonical_shortcut(ctrl, shift, alt, &canonical_key))
+}
+
+/// Parses a shortcut intended as a browser-level hotkey, rejecting unmodified typing keys
+/// (such as bare `"t"` or `"Shift+T"`) while allowing `Ctrl`/`Alt` chords and `F1`–`F24`.
+pub fn parse_browser_shortcut(raw: &str) -> Option<String> {
+    let (ctrl, shift, alt, canonical_key) = parse_shortcut_parts(raw)?;
+    if !ctrl && !alt && !is_function_key(&canonical_key) {
+        return None;
+    }
+    Some(compose_canonical_shortcut(ctrl, shift, alt, &canonical_key))
+}
+
+/// Formats a shortcut string into human-readable display casing (e.g. `"Ctrl+Shift+Tab"`,
+/// `"Alt+Left"`, `"Ctrl+,"`, `"F11"`).
+pub fn format_shortcut_display(raw: &str) -> Option<String> {
+    let (ctrl, shift, alt, canonical_key) = parse_shortcut_parts(raw)?;
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    if ctrl {
+        parts.push("Ctrl".to_string());
+    }
+    if shift {
+        parts.push("Shift".to_string());
+    }
+    if alt {
+        parts.push("Alt".to_string());
+    }
+    let key_label = match canonical_key.as_str() {
+        "escape" => "Esc".to_string(),
+        "enter" => "Enter".to_string(),
+        "tab" => "Tab".to_string(),
+        "space" => "Space".to_string(),
+        "backspace" => "Backspace".to_string(),
+        "delete" => "Delete".to_string(),
+        "insert" => "Insert".to_string(),
+        "home" => "Home".to_string(),
+        "end" => "End".to_string(),
+        "pageup" => "PageUp".to_string(),
+        "pagedown" => "PageDown".to_string(),
+        "up" => "Up".to_string(),
+        "down" => "Down".to_string(),
+        "left" => "Left".to_string(),
+        "right" => "Right".to_string(),
+        "back" => "Back".to_string(),
+        "forward" => "Forward".to_string(),
+        "menu" => "Menu".to_string(),
+        k if is_function_key(k) => k.to_ascii_uppercase(),
+        k if k.len() == 1 => k.to_ascii_uppercase(),
+        k => k.to_string(),
+    };
+    parts.push(key_label);
+    Some(parts.join("+"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ShortcutGroup {
+    Tabs,
+    NumberedTabs,
+    NavigationAndWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ShortcutAction {
+    NewTab,
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    ReloadTab,
+    GoBack,
+    GoForward,
+    FocusAddressBar,
+    ToggleFullscreen,
+    OpenHistory,
+    OpenSettings,
+    NewWindow,
+    ExitApp,
+    DuplicateTab,
+    UnloadTab,
+    UnloadOtherTabs,
+    CloseOtherTabs,
+    CloseTabsToRight,
+    SelectTab1,
+    SelectTab2,
+    SelectTab3,
+    SelectTab4,
+    SelectTab5,
+    SelectTab6,
+    SelectTab7,
+    SelectTab8,
+    SelectLastTab,
+}
+
+impl ShortcutAction {
+    pub const ALL: &'static [Self] = &[
+        Self::NewTab,
+        Self::CloseTab,
+        Self::NextTab,
+        Self::PreviousTab,
+        Self::DuplicateTab,
+        Self::UnloadTab,
+        Self::UnloadOtherTabs,
+        Self::CloseOtherTabs,
+        Self::CloseTabsToRight,
+        Self::SelectTab1,
+        Self::SelectTab2,
+        Self::SelectTab3,
+        Self::SelectTab4,
+        Self::SelectTab5,
+        Self::SelectTab6,
+        Self::SelectTab7,
+        Self::SelectTab8,
+        Self::SelectLastTab,
+        Self::GoBack,
+        Self::GoForward,
+        Self::ReloadTab,
+        Self::FocusAddressBar,
+        Self::ToggleFullscreen,
+        Self::OpenHistory,
+        Self::OpenSettings,
+        Self::NewWindow,
+        Self::ExitApp,
+    ];
+
+    pub const fn group(self) -> ShortcutGroup {
+        match self {
+            Self::NewTab
+            | Self::CloseTab
+            | Self::NextTab
+            | Self::PreviousTab
+            | Self::DuplicateTab
+            | Self::UnloadTab
+            | Self::UnloadOtherTabs
+            | Self::CloseOtherTabs
+            | Self::CloseTabsToRight => ShortcutGroup::Tabs,
+            Self::GoBack
+            | Self::GoForward
+            | Self::ReloadTab
+            | Self::FocusAddressBar
+            | Self::ToggleFullscreen
+            | Self::OpenHistory
+            | Self::OpenSettings
+            | Self::NewWindow
+            | Self::ExitApp => ShortcutGroup::NavigationAndWindow,
+            Self::SelectTab1
+            | Self::SelectTab2
+            | Self::SelectTab3
+            | Self::SelectTab4
+            | Self::SelectTab5
+            | Self::SelectTab6
+            | Self::SelectTab7
+            | Self::SelectTab8
+            | Self::SelectLastTab => ShortcutGroup::NumberedTabs,
+        }
+    }
+
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::NewTab => "new_tab",
+            Self::CloseTab => "close_tab",
+            Self::NextTab => "next_tab",
+            Self::PreviousTab => "previous_tab",
+            Self::ReloadTab => "reload_tab",
+            Self::GoBack => "go_back",
+            Self::GoForward => "go_forward",
+            Self::FocusAddressBar => "focus_address_bar",
+            Self::ToggleFullscreen => "toggle_fullscreen",
+            Self::OpenHistory => "open_history",
+            Self::OpenSettings => "open_settings",
+            Self::NewWindow => "new_window",
+            Self::ExitApp => "exit_app",
+            Self::DuplicateTab => "duplicate_tab",
+            Self::UnloadTab => "unload_tab",
+            Self::UnloadOtherTabs => "unload_other_tabs",
+            Self::CloseOtherTabs => "close_other_tabs",
+            Self::CloseTabsToRight => "close_tabs_to_right",
+            Self::SelectTab1 => "select_tab_1",
+            Self::SelectTab2 => "select_tab_2",
+            Self::SelectTab3 => "select_tab_3",
+            Self::SelectTab4 => "select_tab_4",
+            Self::SelectTab5 => "select_tab_5",
+            Self::SelectTab6 => "select_tab_6",
+            Self::SelectTab7 => "select_tab_7",
+            Self::SelectTab8 => "select_tab_8",
+            Self::SelectLastTab => "select_last_tab",
+        }
+    }
+
+    pub fn from_config_key(key: &str) -> Option<Self> {
+        let trimmed = key.trim();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|action| action.config_key().eq_ignore_ascii_case(trimmed))
+    }
+
+    pub const fn default_shortcuts(self) -> &'static [&'static str] {
+        match self {
+            Self::NewTab => &["ctrl+t"],
+            Self::CloseTab => &["ctrl+w", "ctrl+f4"],
+            Self::NextTab => &["ctrl+tab", "ctrl+pagedown"],
+            Self::PreviousTab => &["ctrl+shift+tab", "ctrl+pageup"],
+            Self::ReloadTab => &["ctrl+r", "f5"],
+            Self::GoBack => &["alt+left"],
+            Self::GoForward => &["alt+right"],
+            Self::FocusAddressBar => &["ctrl+l", "alt+d", "f6"],
+            Self::ToggleFullscreen => &["f11"],
+            Self::OpenHistory => &["ctrl+h"],
+            Self::OpenSettings => &["ctrl+,"],
+            Self::NewWindow => &["ctrl+n"],
+            Self::ExitApp => &["ctrl+shift+q"],
+            Self::DuplicateTab
+            | Self::UnloadTab
+            | Self::UnloadOtherTabs
+            | Self::CloseOtherTabs
+            | Self::CloseTabsToRight => &[],
+            Self::SelectTab1 => &["ctrl+1"],
+            Self::SelectTab2 => &["ctrl+2"],
+            Self::SelectTab3 => &["ctrl+3"],
+            Self::SelectTab4 => &["ctrl+4"],
+            Self::SelectTab5 => &["ctrl+5"],
+            Self::SelectTab6 => &["ctrl+6"],
+            Self::SelectTab7 => &["ctrl+7"],
+            Self::SelectTab8 => &["ctrl+8"],
+            Self::SelectLastTab => &["ctrl+9"],
+        }
+    }
+
+    pub const fn title(self, language: Language) -> &'static str {
+        let s = language.strings();
+        match self {
+            Self::NewTab => s.shortcut_new_tab,
+            Self::CloseTab => s.shortcut_close_tab,
+            Self::NextTab => s.shortcut_next_tab,
+            Self::PreviousTab => s.shortcut_previous_tab,
+            Self::ReloadTab => s.shortcut_reload_tab,
+            Self::GoBack => s.shortcut_go_back,
+            Self::GoForward => s.shortcut_go_forward,
+            Self::FocusAddressBar => s.shortcut_focus_address_bar,
+            Self::ToggleFullscreen => s.shortcut_toggle_fullscreen,
+            Self::OpenHistory => s.shortcut_open_history,
+            Self::OpenSettings => s.shortcut_open_settings,
+            Self::NewWindow => s.shortcut_new_window,
+            Self::ExitApp => s.shortcut_exit_app,
+            Self::DuplicateTab => s.shortcut_duplicate_tab,
+            Self::UnloadTab => s.shortcut_unload_tab,
+            Self::UnloadOtherTabs => s.shortcut_unload_other_tabs,
+            Self::CloseOtherTabs => s.shortcut_close_other_tabs,
+            Self::CloseTabsToRight => s.shortcut_close_tabs_to_right,
+            Self::SelectTab1 => s.shortcut_select_tab_1,
+            Self::SelectTab2 => s.shortcut_select_tab_2,
+            Self::SelectTab3 => s.shortcut_select_tab_3,
+            Self::SelectTab4 => s.shortcut_select_tab_4,
+            Self::SelectTab5 => s.shortcut_select_tab_5,
+            Self::SelectTab6 => s.shortcut_select_tab_6,
+            Self::SelectTab7 => s.shortcut_select_tab_7,
+            Self::SelectTab8 => s.shortcut_select_tab_8,
+            Self::SelectLastTab => s.shortcut_select_last_tab,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutBindings {
+    entries: Vec<(ShortcutAction, Vec<String>)>,
+}
+
+impl Default for ShortcutBindings {
+    fn default() -> Self {
+        let entries = ShortcutAction::ALL
+            .iter()
+            .copied()
+            .map(|action| {
+                let defaults = action
+                    .default_shortcuts()
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                (action, defaults)
+            })
+            .collect();
+        Self { entries }
+    }
+}
+
+pub(crate) fn split_shortcut_list(raw: &str) -> Vec<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut seg_start = 0usize;
+    let mut last_non_ws: Option<char> = None;
+
+    for (byte_idx, ch) in trimmed.char_indices() {
+        if (ch == '|' || ch == ',')
+            && matches!(last_non_ws, Some(prev) if prev != '+' && prev != '-')
+        {
+            let segment = trimmed[seg_start..byte_idx].trim();
+            if !segment.is_empty() {
+                parts.push(segment);
+            }
+            seg_start = byte_idx + ch.len_utf8();
+            last_non_ws = None;
+        } else if !ch.is_whitespace() {
+            last_non_ws = Some(ch);
+        }
+    }
+
+    let tail = trimmed[seg_start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+impl ShortcutBindings {
+    pub(crate) fn from_explicit_overrides(overrides: &[(ShortcutAction, Vec<String>)]) -> Self {
+        let mut result = Self::default();
+        if overrides.is_empty() {
+            return result;
+        }
+
+        let mut claimed = HashSet::new();
+        let mut explicit_actions = HashSet::new();
+        let mut deduped_overrides: Vec<(ShortcutAction, Vec<String>)> =
+            Vec::with_capacity(overrides.len());
+
+        for (action, list) in overrides {
+            explicit_actions.insert(*action);
+            let mut clean = Vec::with_capacity(list.len());
+            for item in list {
+                if claimed.insert(item.clone()) {
+                    clean.push(item.clone());
+                }
+            }
+            deduped_overrides.push((*action, clean));
+        }
+
+        for (action, slots) in &mut result.entries {
+            if let Some((_, custom)) = deduped_overrides.iter().find(|(a, _)| a == action) {
+                *slots = custom.clone();
+            } else if !explicit_actions.contains(action) {
+                slots.retain(|s| !claimed.contains(s));
+            }
+        }
+        result
+    }
+
+    fn slot_mut(&mut self, action: ShortcutAction) -> &mut Vec<String> {
+        if let Some(pos) = self.entries.iter().position(|(a, _)| *a == action) {
+            return &mut self.entries[pos].1;
+        }
+        self.entries.push((action, Vec::new()));
+        &mut self.entries.last_mut().expect("pushed entry").1
+    }
+
+    pub fn shortcuts_for(&self, action: ShortcutAction) -> &[String] {
+        self.entries
+            .iter()
+            .find(|(a, _)| *a == action)
+            .map(|(_, list)| list.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn action_for_shortcut(&self, shortcut: &str) -> Option<ShortcutAction> {
+        let canonical = parse_browser_shortcut(shortcut)?;
+        self.entries
+            .iter()
+            .find(|(_, list)| list.iter().any(|s| s == &canonical))
+            .map(|(action, _)| *action)
+    }
+
+    pub fn all_canonical_shortcuts(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (_, list) in &self.entries {
+            for sc in list {
+                if !out.contains(sc) {
+                    out.push(sc.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn primary_display(&self, action: ShortcutAction) -> Option<String> {
+        self.shortcuts_for(action)
+            .first()
+            .and_then(|sc| format_shortcut_display(sc))
+    }
+
+    pub fn is_action_default(&self, action: ShortcutAction) -> bool {
+        let current = self.shortcuts_for(action);
+        let defaults = action.default_shortcuts();
+        current.len() == defaults.len() && current.iter().zip(defaults).all(|(a, b)| a == b)
+    }
+
+    pub fn is_all_default(&self) -> bool {
+        ShortcutAction::ALL
+            .iter()
+            .copied()
+            .all(|action| self.is_action_default(action))
+    }
+
+    pub fn find_conflict(
+        &self,
+        target_action: ShortcutAction,
+        shortcut: &str,
+    ) -> Option<ShortcutAction> {
+        let canonical = parse_browser_shortcut(shortcut)?;
+        self.entries
+            .iter()
+            .find(|(action, list)| {
+                *action != target_action && list.iter().any(|existing| existing == &canonical)
+            })
+            .map(|(action, _)| *action)
+    }
+
+    pub fn assign_shortcut(
+        &mut self,
+        action: ShortcutAction,
+        replace_index: Option<usize>,
+        shortcut: &str,
+        force_steal: bool,
+    ) -> Result<(), ShortcutAction> {
+        let Some(canonical) = parse_browser_shortcut(shortcut) else {
+            return Ok(());
+        };
+        if let Some(conflicting) = self.find_conflict(action, &canonical) {
+            if !force_steal {
+                return Err(conflicting);
+            }
+            self.slot_mut(conflicting).retain(|s| s != &canonical);
+        }
+
+        let slots = self.slot_mut(action);
+        if let Some(idx) = replace_index
+            && idx < slots.len()
+        {
+            slots[idx] = canonical.clone();
+            let mut i = 0;
+            while i < slots.len() {
+                if i != idx && slots[i] == canonical {
+                    slots.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+        } else if !slots.contains(&canonical) {
+            slots.push(canonical);
+        }
+        Ok(())
+    }
+
+    pub fn remove_shortcut_at(&mut self, action: ShortcutAction, index: usize) -> bool {
+        let slots = self.slot_mut(action);
+        if index < slots.len() {
+            slots.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn find_reset_conflict(&self, action: ShortcutAction) -> Option<(String, ShortcutAction)> {
+        for &default_sc in action.default_shortcuts() {
+            if let Some(other) = self.find_conflict(action, default_sc) {
+                return Some((default_sc.to_string(), other));
+            }
+        }
+        None
+    }
+
+    pub fn reset_action(
+        &mut self,
+        action: ShortcutAction,
+        force_steal: bool,
+    ) -> Result<(), (String, ShortcutAction)> {
+        if !force_steal && let Some(conflict) = self.find_reset_conflict(action) {
+            return Err(conflict);
+        }
+        let defaults: Vec<String> = action
+            .default_shortcuts()
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        for (_, slots) in &mut self.entries {
+            slots.retain(|s| !defaults.contains(s));
+        }
+        *self.slot_mut(action) = defaults;
+        Ok(())
+    }
+
+    pub fn reset_all(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_shortcuts_across_separators_modifier_order_and_russian_layout() {
+        assert_eq!(normalize_shortcut("Ctrl+B").as_deref(), Some("ctrl+b"));
+        assert_eq!(normalize_shortcut("Ctrl-B").as_deref(), Some("ctrl+b"));
+        assert_eq!(
+            normalize_shortcut("Ctrl-Shift-B").as_deref(),
+            Some("ctrl+shift+b")
+        );
+        assert_eq!(
+            normalize_shortcut("Shift+Ctrl+b").as_deref(),
+            Some("ctrl+shift+b")
+        );
+        assert_eq!(normalize_shortcut("Ctrl+И").as_deref(), Some("ctrl+b"));
+        assert_eq!(
+            normalize_shortcut("Ctrl+Shift+И").as_deref(),
+            Some("ctrl+shift+b")
+        );
+        assert_eq!(
+            normalize_shortcut("Ctrl+Shift+В").as_deref(),
+            Some("ctrl+shift+d")
+        );
+        assert_eq!(normalize_shortcut("Ctrl+-").as_deref(), Some("ctrl+-"));
+        assert_eq!(
+            format_shortcut(true, false, false, "И").as_deref(),
+            Some("ctrl+b")
+        );
+        assert_eq!(
+            format_shortcut(true, true, false, "и").as_deref(),
+            Some("ctrl+shift+b")
+        );
+        assert_eq!(format_shortcut(false, false, false, "b"), None);
+        assert_eq!(
+            format_shortcut(false, false, false, "f9").as_deref(),
+            Some("f9")
+        );
+    }
+
+    #[test]
+    fn browser_shortcut_parser_and_display_formatter_handle_punctuation_cyrillic_and_reject_typing_keys()
+     {
+        assert_eq!(parse_browser_shortcut("t"), None);
+        assert_eq!(parse_browser_shortcut("Shift+T"), None);
+        assert_eq!(parse_browser_shortcut("Space"), None);
+
+        assert_eq!(parse_browser_shortcut("Ctrl+Ц"), Some("ctrl+w".to_string()));
+        assert_eq!(parse_browser_shortcut("Ctrl+,"), Some("ctrl+,".to_string()));
+        assert_eq!(parse_browser_shortcut("F5"), Some("f5".to_string()));
+        assert_eq!(
+            parse_browser_shortcut("Shift+F5"),
+            Some("shift+f5".to_string())
+        );
+        assert_eq!(
+            parse_browser_shortcut("ctrl+shift+tab"),
+            Some("ctrl+shift+tab".to_string())
+        );
+
+        assert_eq!(
+            format_shortcut_display("ctrl+shift+tab").as_deref(),
+            Some("Ctrl+Shift+Tab")
+        );
+        assert_eq!(
+            format_shortcut_display("alt+left").as_deref(),
+            Some("Alt+Left")
+        );
+        assert_eq!(format_shortcut_display("ctrl+,").as_deref(), Some("Ctrl+,"));
+        assert_eq!(format_shortcut_display("f11").as_deref(), Some("F11"));
+        assert_eq!(
+            format_shortcut_display("ctrl+pagedown").as_deref(),
+            Some("Ctrl+PageDown")
+        );
+    }
+}

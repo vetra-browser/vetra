@@ -1,12 +1,16 @@
+mod calendar;
+
+pub use calendar::{
+    CivilDate, CivilDateTime, DAY_MS, HOUR_MS, civil_datetime_from_unix_ms, civil_from_days,
+    days_from_civil, format_history_day_heading, format_wall_time, local_day_start_unix_ms,
+};
+
 use crate::i18n::Language;
-use crate::model::InternalPage;
+use crate::storage::{escape_field, unescape_field, write_atomic};
+pub use crate::url::is_recordable_history_url;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
-
-pub const DAY_MS: i64 = 86_400_000;
-pub const HOUR_MS: i64 = 3_600_000;
-const MINUTE_MS: i64 = 60_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HistoryEntryId(pub u64);
@@ -119,139 +123,6 @@ impl HistoryClearRange {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CivilDate {
-    pub year: i32,
-    pub month: u8,
-    pub day: u8,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CivilDateTime {
-    pub date: CivilDate,
-    pub hour: u8,
-    pub minute: u8,
-}
-
-pub fn civil_from_days(days_since_unix_epoch: i64) -> CivilDate {
-    let z = days_since_unix_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u32;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = i64::from(yoe) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = (y + i64::from(m <= 2)) as i32;
-    CivilDate {
-        year,
-        month: m as u8,
-        day: d as u8,
-    }
-}
-
-pub fn days_from_civil(date: CivilDate) -> i64 {
-    let y = i64::from(date.year) - i64::from(date.month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u32;
-    let m = u32::from(date.month);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u32::from(date.day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + i64::from(doe) - 719_468
-}
-
-pub fn civil_datetime_from_unix_ms(unix_ms: i64, utc_offset_minutes: i32) -> CivilDateTime {
-    let local_ms = unix_ms.saturating_add(i64::from(utc_offset_minutes) * MINUTE_MS);
-    let days = local_ms.div_euclid(DAY_MS);
-    let ms_of_day = local_ms.rem_euclid(DAY_MS);
-    let total_minutes = (ms_of_day / MINUTE_MS) as u32;
-    let hour = ((total_minutes / 60) % 24) as u8;
-    let minute = (total_minutes % 60) as u8;
-    CivilDateTime {
-        date: civil_from_days(days),
-        hour,
-        minute,
-    }
-}
-
-pub fn local_day_start_unix_ms(now_ms: i64, utc_offset_minutes: i32) -> i64 {
-    let offset_ms = i64::from(utc_offset_minutes) * MINUTE_MS;
-    let local_ms = now_ms.saturating_add(offset_ms);
-    let local_days = local_ms.div_euclid(DAY_MS);
-    (local_days * DAY_MS).saturating_sub(offset_ms)
-}
-
-const EN_MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-
-const RU_MONTHS_GENITIVE: [&str; 12] = [
-    "января",
-    "февраля",
-    "марта",
-    "апреля",
-    "мая",
-    "июня",
-    "июля",
-    "августа",
-    "сентября",
-    "октября",
-    "ноября",
-    "декабря",
-];
-
-pub fn format_history_day_heading(date: CivilDate, today: CivilDate, language: Language) -> String {
-    let today_days = days_from_civil(today);
-    let target_days = days_from_civil(date);
-    if target_days == today_days {
-        return match language {
-            Language::English => "Today".to_string(),
-            Language::Russian => "Сегодня".to_string(),
-        };
-    }
-    if target_days == today_days - 1 {
-        return match language {
-            Language::English => "Yesterday".to_string(),
-            Language::Russian => "Вчера".to_string(),
-        };
-    }
-    let m_idx = usize::from(date.month.clamp(1, 12) - 1);
-    match language {
-        Language::English => {
-            let month = EN_MONTHS[m_idx];
-            if date.year == today.year {
-                format!("{month} {}", date.day)
-            } else {
-                format!("{month} {}, {}", date.day, date.year)
-            }
-        }
-        Language::Russian => {
-            let month = RU_MONTHS_GENITIVE[m_idx];
-            if date.year == today.year {
-                format!("{} {month}", date.day)
-            } else {
-                format!("{} {month} {}", date.day, date.year)
-            }
-        }
-    }
-}
-
-pub fn format_wall_time(hour: u8, minute: u8) -> String {
-    format!("{hour:02}:{minute:02}")
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub id: HistoryEntryId,
@@ -265,18 +136,6 @@ pub struct HistoryDayGroup {
     pub date: CivilDate,
     pub heading: String,
     pub entries: Vec<HistoryEntry>,
-}
-
-pub fn is_recordable_history_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("about:blank")
-        || InternalPage::parse(trimmed).is_some()
-    {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    !lower.starts_with("vetra://") && !lower.starts_with("javascript:")
 }
 
 fn normalize_search_query(raw: &str) -> Vec<String> {
@@ -645,62 +504,8 @@ impl BrowsingHistory {
     }
 
     pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let serialized = self.serialize();
-        let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(name) => format!("{name}.tmp"),
-            None => "history.cfg.tmp".to_string(),
-        };
-        let tmp_path = path.with_file_name(tmp_name);
-        if std::fs::write(&tmp_path, &serialized).is_ok() {
-            if std::fs::rename(&tmp_path, path).is_ok() {
-                return Ok(());
-            }
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-        std::fs::write(path, serialized)
+        write_atomic(path, self.serialize(), "history.cfg.tmp")
     }
-}
-
-fn escape_field(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn unescape_field(escaped: &str) -> String {
-    let mut out = String::with_capacity(escaped.len());
-    let mut chars = escaped.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 #[cfg(test)]

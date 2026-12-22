@@ -1,4 +1,6 @@
-use crate::model::{BrowserState, TabHistoryItem};
+use crate::i18n::Language;
+use crate::storage::{escape_field, unescape_field, write_atomic};
+use crate::tabs::{BrowserState, Tab, TabHistoryItem, TabLifecycle};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -384,24 +386,54 @@ impl SavedSession {
     }
 
     pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = std::fs::create_dir_all(parent);
+        write_atomic(path, self.serialize(), "session.cfg.tmp")
+    }
+
+    pub fn restore_into(&self, state: &mut BrowserState) -> bool {
+        if self.tabs.is_empty() {
+            return false;
         }
-        let serialized = self.serialize();
-        let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(name) => format!("{name}.tmp"),
-            None => "session.cfg.tmp".to_string(),
-        };
-        let tmp_path = path.with_file_name(tmp_name);
-        if std::fs::write(&tmp_path, &serialized).is_ok() {
-            if std::fs::rename(&tmp_path, path).is_ok() {
-                return Ok(());
+        state.tabs.clear();
+        state.active_tab = None;
+
+        let target_idx = self.active_index.min(self.tabs.len() - 1);
+        let mut target_id = None;
+
+        for (idx, saved) in self.tabs.iter().enumerate() {
+            let id = state.alloc_tab_id();
+            let mut tab = Tab::new_localized(id, saved.url.clone(), state.language);
+            tab.pinned = saved.pinned;
+            if tab.internal_page().is_none() {
+                let is_blank_default = tab.url.is_empty()
+                    && (saved.title.is_empty()
+                        || Language::ALL
+                            .iter()
+                            .any(|l| saved.title == l.strings().new_tab));
+                if !is_blank_default && !saved.title.is_empty() {
+                    tab.title = saved.title.clone();
+                    if tab.nav_entries.len() == 1 {
+                        tab.nav_entries[0].title = saved.title.clone();
+                    }
+                }
             }
-            let _ = std::fs::remove_file(&tmp_path);
+            if !saved.history.is_empty() {
+                tab.restore_nav_history(saved.history.clone(), saved.history_index, state.language);
+            }
+            tab.lifecycle = if tab.is_internal() {
+                TabLifecycle::Loaded
+            } else {
+                TabLifecycle::Unloaded
+            };
+            if idx == target_idx {
+                target_id = Some(id);
+            }
+            state.tabs.push(tab);
         }
-        std::fs::write(path, serialized)
+
+        if let Some(active_id) = target_id {
+            state.activate_tab(active_id);
+        }
+        true
     }
 
     pub fn parse(content: &str) -> Self {
@@ -445,47 +477,12 @@ impl SavedSession {
     }
 }
 
-fn escape_field(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn unescape_field(escaped: &str) -> String {
-    let mut out = String::with_capacity(escaped.len());
-    let mut chars = escaped.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::{SavedSession, SavedTab};
-    use crate::model::{BrowserState, InternalPage};
+    use crate::i18n::Language;
+    use crate::tabs::{BrowserState, TabLifecycle};
+    use crate::url::InternalPage;
 
     #[test]
     fn captures_browser_state_and_round_trips_escaped_session_text() {
@@ -693,5 +690,110 @@ mod tests {
         assert!(wins[0].tabs[0].history.is_empty());
         assert_eq!(wins[1].tabs[0].url, "https://two-b.test");
         assert!(wins[1].tabs[0].history.is_empty());
+    }
+
+    #[test]
+    fn restore_session_preserves_order_titles_pinned_and_keeps_inactive_web_tabs_unloaded() {
+        let mut empty_state = BrowserState::default();
+        assert!(!SavedSession::default().restore_into(&mut empty_state));
+        assert!(empty_state.tabs.is_empty());
+
+        let saved = SavedSession {
+            active_index: 1,
+            window: None,
+            additional_windows: Vec::new(),
+            tabs: vec![
+                SavedTab::new("https://rust-lang.org", "Rust Programming Language", true),
+                SavedTab::new("https://docs.rs/gpui", "gpui - Rust", false),
+                SavedTab::new("vetra://settings", "Settings", false),
+            ],
+        };
+
+        let mut state = BrowserState::default();
+        state.set_language(Language::Russian);
+        assert!(saved.restore_into(&mut state));
+        assert_eq!(state.tabs.len(), 3);
+
+        assert_eq!(state.tabs[0].url, "https://rust-lang.org");
+        assert_eq!(state.tabs[0].title, "Rust Programming Language");
+        assert!(state.tabs[0].pinned);
+        assert_eq!(state.tabs[0].lifecycle, TabLifecycle::Unloaded);
+
+        assert_eq!(state.tabs[1].url, "https://docs.rs/gpui");
+        assert_eq!(state.tabs[1].title, "gpui - Rust");
+        assert!(!state.tabs[1].pinned);
+        assert_eq!(state.tabs[1].lifecycle, TabLifecycle::Active);
+        assert_eq!(state.active_tab, Some(state.tabs[1].id));
+
+        assert_eq!(state.tabs[2].url, "vetra://settings");
+        assert_eq!(state.tabs[2].title, "Настройки");
+        assert_eq!(state.tabs[2].lifecycle, TabLifecycle::Loaded);
+
+        assert_eq!(state.live_tab_count(), 1);
+    }
+
+    #[test]
+    fn tab_navigation_stack_branches_steps_caps_duplicates_and_survives_session_restore() {
+        let mut state = BrowserState::default();
+        let tid = state.open_tab("vetra://newtab", true);
+        {
+            let tab = state.tab_mut(tid).unwrap();
+            assert!(!tab.can_go_back);
+            assert!(!tab.can_go_forward);
+
+            tab.push_nav_entry("https://a.example", "Site A");
+            tab.push_nav_entry("https://b.example", "Site B");
+            tab.push_nav_entry("vetra://history", "History");
+            assert_eq!(tab.nav_index, 3);
+            assert!(tab.can_go_back);
+            assert!(!tab.can_go_forward);
+            assert_eq!(tab.back_nav_entries().len(), 3);
+            assert_eq!(tab.back_nav_entries()[0].0, -1);
+            assert_eq!(tab.back_nav_entries()[0].1.url, "https://b.example");
+
+            let stepped = tab.step_nav_delta(-2).expect("step -2");
+            assert_eq!(stepped.url, "https://a.example");
+            assert_eq!(tab.url, "https://a.example");
+            assert_eq!(tab.title, "Site A");
+            assert!(tab.can_go_back);
+            assert!(tab.can_go_forward);
+            assert_eq!(tab.forward_nav_entries().len(), 2);
+            assert_eq!(tab.forward_nav_entries()[0].0, 1);
+            assert_eq!(tab.forward_nav_entries()[0].1.url, "https://b.example");
+        }
+
+        let dup_id = state.duplicate_tab(tid, false).expect("duplicate");
+        assert!(state.unload_tab(tid));
+        {
+            let unloaded = state.tab_mut(tid).unwrap();
+            assert_eq!(unloaded.lifecycle, TabLifecycle::Unloaded);
+            assert!(unloaded.can_go_back);
+            assert!(unloaded.can_go_forward);
+        }
+        {
+            let dup = state.tab_mut(dup_id).unwrap();
+            assert_eq!(dup.nav_index, 1);
+            assert!(dup.can_go_back);
+            assert!(dup.can_go_forward);
+        }
+
+        let saved = SavedSession::from_browser_state(&state);
+        let reparsed = SavedSession::parse(&saved.serialize());
+        assert_eq!(reparsed, saved);
+
+        let mut restored = BrowserState::default();
+        restored.set_language(Language::Russian);
+        assert!(reparsed.restore_into(&mut restored));
+        assert_eq!(restored.tabs[0].nav_index, 1);
+        assert!(restored.tabs[0].can_go_back);
+        assert!(restored.tabs[0].can_go_forward);
+        assert_eq!(restored.tabs[0].nav_entries[0].title, "Новая вкладка");
+        assert_eq!(restored.tabs[0].nav_entries[3].title, "История");
+
+        let rtab = &mut restored.tabs[0];
+        rtab.push_nav_entry("https://c.example", "Site C");
+        assert_eq!(rtab.nav_entries.len(), 3);
+        assert_eq!(rtab.nav_index, 2);
+        assert!(!rtab.can_go_forward);
     }
 }

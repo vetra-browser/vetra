@@ -1,4 +1,5 @@
-use crate::model::url_origin_key;
+use crate::storage::write_atomic;
+use crate::url::{normalize_favicon_url_key, url_origin_key};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -7,20 +8,6 @@ const CACHE_MAGIC: &[u8; 5] = b"VFIC\x01";
 const MAX_FAVICON_PNG_BYTES: usize = 128 * 1024;
 const MAX_URL_ENTRIES: usize = 1024;
 const MAX_ORIGIN_ENTRIES: usize = 512;
-
-/// Normalizes an HTTP(S) URL for favicon lookup by lowercasing `scheme://authority` and
-/// stripping any `#fragment` while preserving the path and query string.
-pub fn normalize_favicon_url_key(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    let without_frag = trimmed.split('#').next()?.trim();
-    let origin = url_origin_key(without_frag)?;
-    let (_, rest) = without_frag.split_once("://")?;
-    let suffix = match rest.find(['/', '?']) {
-        Some(idx) => &rest[idx..],
-        None => "/",
-    };
-    Some(format!("{origin}{suffix}"))
-}
 
 fn hash_favicon_bytes(bytes: &[u8]) -> u128 {
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
@@ -179,24 +166,7 @@ impl FaviconCache {
     }
 
     pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let bytes = self.serialize();
-        let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(name) => format!("{name}.tmp"),
-            None => "favicons.cache.tmp".to_string(),
-        };
-        let tmp_path = path.with_file_name(tmp_name);
-        if std::fs::write(&tmp_path, &bytes).is_ok() {
-            if std::fs::rename(&tmp_path, path).is_ok() {
-                return Ok(());
-            }
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-        std::fs::write(path, bytes)
+        write_atomic(path, self.serialize(), "favicons.cache.tmp")
     }
 
     pub fn serialize(&self) -> Vec<u8> {

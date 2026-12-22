@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, trace, warn};
-use vetra_core::model::normalize_url;
+use vetra_core::normalize_url;
 use vetra_core::{
     AppSettings, BrowserCommand, BrowserEvent, BrowserState, BrowsingHistory, FaviconCache,
     HistoryClearRange, HistoryEntryId, HistoryRetention, InternalPage, Language, SavedSession,
@@ -1214,7 +1214,7 @@ fn populate_initial_tabs_from_window(
             saved_win.clone()
         };
         let single = SavedSession::from_windows(vec![win]);
-        if state.restore_session(&single) {
+        if single.restore_into(state) {
             hydrate_tabs_from_favicon_cache(state, &cache);
             return cache;
         }

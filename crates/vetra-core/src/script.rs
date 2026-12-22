@@ -1,3 +1,5 @@
+use crate::shortcuts::normalize_shortcut;
+use crate::storage::ensure_seeded_profile_file;
 use rquickjs::{Context, Function, Object, Runtime};
 use std::cell::RefCell;
 use std::path::Path;
@@ -142,19 +144,7 @@ pub fn migrate_or_seed_user_script_js(existing: Option<&str>) -> Option<String> 
 }
 
 pub fn ensure_user_script_file(path: &Path) -> std::io::Result<bool> {
-    let existing = match std::fs::read_to_string(path) {
-        Ok(contents) => Some(contents),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err),
-    };
-    if let Some(updated) = migrate_or_seed_user_script_js(existing.as_deref()) {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, updated)?;
-        return Ok(true);
-    }
-    Ok(false)
+    ensure_seeded_profile_file(path, migrate_or_seed_user_script_js)
 }
 
 #[derive(Debug, Error)]
@@ -170,51 +160,6 @@ pub enum ScriptLogLevel {
     Info,
     Warn,
     Error,
-}
-
-pub const DEFAULT_LOG_FILTER: &str = "vetra=info,warn";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedLogFilter {
-    pub directive: String,
-    pub invalid_vetra_log: Option<String>,
-}
-
-pub fn resolve_log_filter(vetra_log: Option<&str>, rust_log: Option<&str>) -> ResolvedLogFilter {
-    let fallback_directive = || {
-        rust_log
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_LOG_FILTER)
-            .to_string()
-    };
-
-    let Some(raw) = vetra_log.map(str::trim).filter(|s| !s.is_empty()) else {
-        return ResolvedLogFilter {
-            directive: fallback_directive(),
-            invalid_vetra_log: None,
-        };
-    };
-
-    let directive = match raw.to_ascii_lowercase().as_str() {
-        "trace" => "vetra=trace,warn",
-        "debug" => "vetra=debug,warn",
-        "info" => "vetra=info,warn",
-        "warn" | "warning" => "warn",
-        "error" => "error",
-        "off" | "none" => "off",
-        _ => {
-            return ResolvedLogFilter {
-                directive: fallback_directive(),
-                invalid_vetra_log: Some(raw.to_string()),
-            };
-        }
-    };
-
-    ResolvedLogFilter {
-        directive: directive.to_string(),
-        invalid_vetra_log: None,
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,228 +189,6 @@ pub enum BrowserCommand {
 pub enum BrowserEvent {
     PointerTopEdge(bool),
     TabActivated(u64),
-}
-
-fn russian_char_to_qwerty(ch: char) -> Option<&'static str> {
-    match ch {
-        'й' | 'Й' => Some("q"),
-        'ц' | 'Ц' => Some("w"),
-        'у' | 'У' => Some("e"),
-        'к' | 'К' => Some("r"),
-        'е' | 'Е' => Some("t"),
-        'н' | 'Н' => Some("y"),
-        'г' | 'Г' => Some("u"),
-        'ш' | 'Ш' => Some("i"),
-        'щ' | 'Щ' => Some("o"),
-        'з' | 'З' => Some("p"),
-        'х' | 'Х' => Some("["),
-        'ъ' | 'Ъ' => Some("]"),
-        'ф' | 'Ф' => Some("a"),
-        'ы' | 'Ы' => Some("s"),
-        'в' | 'В' => Some("d"),
-        'а' | 'А' => Some("f"),
-        'п' | 'П' => Some("g"),
-        'р' | 'Р' => Some("h"),
-        'о' | 'О' => Some("j"),
-        'л' | 'Л' => Some("k"),
-        'д' | 'Д' => Some("l"),
-        'ж' | 'Ж' => Some(";"),
-        'э' | 'Э' => Some("'"),
-        'я' | 'Я' => Some("z"),
-        'ч' | 'Ч' => Some("x"),
-        'с' | 'С' => Some("c"),
-        'м' | 'М' => Some("v"),
-        'и' | 'И' => Some("b"),
-        'т' | 'Т' => Some("n"),
-        'ь' | 'Ь' => Some("m"),
-        'б' | 'Б' => Some(","),
-        'ю' | 'Ю' => Some("."),
-        'ё' | 'Ё' => Some("`"),
-        _ => None,
-    }
-}
-
-fn is_function_key(key: &str) -> bool {
-    let Some(num) = key.strip_prefix('f') else {
-        return false;
-    };
-    matches!(num.parse::<u8>(), Ok(1..=24))
-}
-
-/// Maps a key token (from GPUI `Keystroke::key`, Win32/CEF key names, or user `init.js`)
-/// to a canonical lowercased US-QWERTY key identifier.
-pub fn map_key_to_us_qwerty(raw_key: &str) -> Option<String> {
-    let trimmed = raw_key.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let mut chars = trimmed.chars();
-    if let (Some(ch), None) = (chars.next(), chars.next()) {
-        if let Some(mapped) = russian_char_to_qwerty(ch) {
-            return Some(mapped.to_string());
-        }
-        if ch.is_ascii_graphic() {
-            return Some(ch.to_ascii_lowercase().to_string());
-        }
-        return None;
-    }
-
-    let lower = trimmed.to_ascii_lowercase();
-    match lower.as_str() {
-        "esc" => Some("escape".to_string()),
-        "return" => Some("enter".to_string()),
-        "del" => Some("delete".to_string()),
-        "ins" => Some("insert".to_string()),
-        "pgup" => Some("pageup".to_string()),
-        "pgdn" | "pgdown" => Some("pagedown".to_string()),
-        "space" | "backspace" | "tab" | "enter" | "escape" | "up" | "down" | "left" | "right"
-        | "home" | "end" | "pageup" | "pagedown" | "insert" | "delete" | "back" | "forward"
-        | "menu" => Some(lower),
-        _ if is_function_key(&lower) => Some(lower),
-        _ => None,
-    }
-}
-
-fn compose_canonical_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> String {
-    let mut parts = Vec::with_capacity(4);
-    if ctrl {
-        parts.push("ctrl");
-    }
-    if shift {
-        parts.push("shift");
-    }
-    if alt {
-        parts.push("alt");
-    }
-    parts.push(key);
-    parts.join("+")
-}
-
-/// Formats a keyboard event into a canonical lowercased shortcut (e.g. `"ctrl+shift+b"`, `"f9"`).
-/// Returns `None` for unmodified non-function keys so ordinary typing is never treated as a hotkey.
-pub fn format_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<String> {
-    let canonical_key = map_key_to_us_qwerty(key)?;
-    if !ctrl && !alt && !is_function_key(&canonical_key) {
-        return None;
-    }
-    Some(compose_canonical_shortcut(ctrl, shift, alt, &canonical_key))
-}
-
-fn parse_shortcut_parts(raw: &str) -> Option<(bool, bool, bool, String)> {
-    let mut rest = raw.trim();
-    if rest.is_empty() {
-        return None;
-    }
-
-    let mut ctrl = false;
-    let mut shift = false;
-    let mut alt = false;
-
-    const MODIFIER_PREFIXES: &[(&str, u8)] = &[
-        ("control", 1),
-        ("ctrl", 1),
-        ("command", 1),
-        ("cmd", 1),
-        ("meta", 1),
-        ("super", 1),
-        ("win", 1),
-        ("shift", 2),
-        ("alt", 3),
-        ("option", 3),
-        ("opt", 3),
-    ];
-
-    'outer: loop {
-        let trimmed = rest.trim_start();
-        for &(name, kind) in MODIFIER_PREFIXES {
-            if trimmed
-                .get(..name.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(name))
-            {
-                let after_mod = trimmed[name.len()..].trim_start();
-                if let Some(after_sep) = after_mod
-                    .strip_prefix('+')
-                    .or_else(|| after_mod.strip_prefix('-'))
-                {
-                    let next = after_sep.trim_start();
-                    if !next.is_empty() {
-                        match kind {
-                            1 => ctrl = true,
-                            2 => shift = true,
-                            3 => alt = true,
-                            _ => {}
-                        }
-                        rest = next;
-                        continue 'outer;
-                    }
-                }
-            }
-        }
-        rest = trimmed;
-        break;
-    }
-
-    let canonical_key = map_key_to_us_qwerty(rest)?;
-    Some((ctrl, shift, alt, canonical_key))
-}
-
-/// Parses a human-written or engine-emitted shortcut string (supporting `+` or `-` separators,
-/// arbitrary modifier order, and Cyrillic layout keys) into canonical `"ctrl+shift+alt+<key>"`.
-pub fn normalize_shortcut(raw: &str) -> Option<String> {
-    let (ctrl, shift, alt, canonical_key) = parse_shortcut_parts(raw)?;
-    Some(compose_canonical_shortcut(ctrl, shift, alt, &canonical_key))
-}
-
-/// Parses a shortcut intended as a browser-level hotkey, rejecting unmodified typing keys
-/// (such as bare `"t"` or `"Shift+T"`) while allowing `Ctrl`/`Alt` chords and `F1`–`F24`.
-pub fn parse_browser_shortcut(raw: &str) -> Option<String> {
-    let (ctrl, shift, alt, canonical_key) = parse_shortcut_parts(raw)?;
-    if !ctrl && !alt && !is_function_key(&canonical_key) {
-        return None;
-    }
-    Some(compose_canonical_shortcut(ctrl, shift, alt, &canonical_key))
-}
-
-/// Formats a shortcut string into human-readable display casing (e.g. `"Ctrl+Shift+Tab"`,
-/// `"Alt+Left"`, `"Ctrl+,"`, `"F11"`).
-pub fn format_shortcut_display(raw: &str) -> Option<String> {
-    let (ctrl, shift, alt, canonical_key) = parse_shortcut_parts(raw)?;
-    let mut parts: Vec<String> = Vec::with_capacity(4);
-    if ctrl {
-        parts.push("Ctrl".to_string());
-    }
-    if shift {
-        parts.push("Shift".to_string());
-    }
-    if alt {
-        parts.push("Alt".to_string());
-    }
-    let key_label = match canonical_key.as_str() {
-        "escape" => "Esc".to_string(),
-        "enter" => "Enter".to_string(),
-        "tab" => "Tab".to_string(),
-        "space" => "Space".to_string(),
-        "backspace" => "Backspace".to_string(),
-        "delete" => "Delete".to_string(),
-        "insert" => "Insert".to_string(),
-        "home" => "Home".to_string(),
-        "end" => "End".to_string(),
-        "pageup" => "PageUp".to_string(),
-        "pagedown" => "PageDown".to_string(),
-        "up" => "Up".to_string(),
-        "down" => "Down".to_string(),
-        "left" => "Left".to_string(),
-        "right" => "Right".to_string(),
-        "back" => "Back".to_string(),
-        "forward" => "Forward".to_string(),
-        "menu" => "Menu".to_string(),
-        k if is_function_key(k) => k.to_ascii_uppercase(),
-        k if k.len() == 1 => k.to_ascii_uppercase(),
-        k => k.to_string(),
-    };
-    parts.push(key_label);
-    Some(parts.join("+"))
 }
 
 pub struct ScriptEngine {
@@ -785,43 +508,6 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_shortcuts_across_separators_modifier_order_and_russian_layout() {
-        assert_eq!(normalize_shortcut("Ctrl+B").as_deref(), Some("ctrl+b"));
-        assert_eq!(normalize_shortcut("Ctrl-B").as_deref(), Some("ctrl+b"));
-        assert_eq!(
-            normalize_shortcut("Ctrl-Shift-B").as_deref(),
-            Some("ctrl+shift+b")
-        );
-        assert_eq!(
-            normalize_shortcut("Shift+Ctrl+b").as_deref(),
-            Some("ctrl+shift+b")
-        );
-        assert_eq!(normalize_shortcut("Ctrl+И").as_deref(), Some("ctrl+b"));
-        assert_eq!(
-            normalize_shortcut("Ctrl+Shift+И").as_deref(),
-            Some("ctrl+shift+b")
-        );
-        assert_eq!(
-            normalize_shortcut("Ctrl+Shift+В").as_deref(),
-            Some("ctrl+shift+d")
-        );
-        assert_eq!(normalize_shortcut("Ctrl+-").as_deref(), Some("ctrl+-"));
-        assert_eq!(
-            format_shortcut(true, false, false, "И").as_deref(),
-            Some("ctrl+b")
-        );
-        assert_eq!(
-            format_shortcut(true, true, false, "и").as_deref(),
-            Some("ctrl+shift+b")
-        );
-        assert_eq!(format_shortcut(false, false, false, "b"), None);
-        assert_eq!(
-            format_shortcut(false, false, false, "f9").as_deref(),
-            Some("f9")
-        );
-    }
-
-    #[test]
     fn binds_and_lists_hotkeys_with_hyphen_and_russian_trigger() {
         let mut engine = ScriptEngine::new().expect("QuickJS init");
         engine
@@ -910,73 +596,6 @@ mod tests {
                     message: "error-msg".into(),
                 },
             ]
-        );
-    }
-
-    #[test]
-    fn resolves_vetra_log_env_levels_with_rust_log_fallback() {
-        assert_eq!(
-            resolve_log_filter(Some("debug"), Some("trace")),
-            ResolvedLogFilter {
-                directive: "vetra=debug,warn".into(),
-                invalid_vetra_log: None,
-            }
-        );
-        assert_eq!(
-            resolve_log_filter(Some("  TRACE "), None),
-            ResolvedLogFilter {
-                directive: "vetra=trace,warn".into(),
-                invalid_vetra_log: None,
-            }
-        );
-        assert_eq!(
-            resolve_log_filter(Some("Info"), None),
-            ResolvedLogFilter {
-                directive: "vetra=info,warn".into(),
-                invalid_vetra_log: None,
-            }
-        );
-        assert_eq!(
-            resolve_log_filter(Some("warn"), None),
-            ResolvedLogFilter {
-                directive: "warn".into(),
-                invalid_vetra_log: None,
-            }
-        );
-        assert_eq!(
-            resolve_log_filter(Some("error"), None),
-            ResolvedLogFilter {
-                directive: "error".into(),
-                invalid_vetra_log: None,
-            }
-        );
-        assert_eq!(
-            resolve_log_filter(Some("off"), None),
-            ResolvedLogFilter {
-                directive: "off".into(),
-                invalid_vetra_log: None,
-            }
-        );
-        assert_eq!(
-            resolve_log_filter(None, Some("vetra_ui=trace,warn")),
-            ResolvedLogFilter {
-                directive: "vetra_ui=trace,warn".into(),
-                invalid_vetra_log: None,
-            }
-        );
-        assert_eq!(
-            resolve_log_filter(Some("   "), None),
-            ResolvedLogFilter {
-                directive: "vetra=info,warn".into(),
-                invalid_vetra_log: None,
-            }
-        );
-        assert_eq!(
-            resolve_log_filter(Some("bogus"), None),
-            ResolvedLogFilter {
-                directive: "vetra=info,warn".into(),
-                invalid_vetra_log: Some("bogus".into()),
-            }
         );
     }
 
@@ -1095,43 +714,6 @@ mod tests {
             migrate_or_seed_user_script_js(Some(&prev_default)).as_deref(),
             Some(DEFAULT_INIT_JS),
             "previous untouched default_init.js with discardInactive() must auto-migrate"
-        );
-    }
-
-    #[test]
-    fn browser_shortcut_parser_and_display_formatter_handle_punctuation_cyrillic_and_reject_typing_keys()
-     {
-        use super::{format_shortcut_display, parse_browser_shortcut};
-
-        assert_eq!(parse_browser_shortcut("t"), None);
-        assert_eq!(parse_browser_shortcut("Shift+T"), None);
-        assert_eq!(parse_browser_shortcut("Space"), None);
-
-        assert_eq!(parse_browser_shortcut("Ctrl+Ц"), Some("ctrl+w".to_string()));
-        assert_eq!(parse_browser_shortcut("Ctrl+,"), Some("ctrl+,".to_string()));
-        assert_eq!(parse_browser_shortcut("F5"), Some("f5".to_string()));
-        assert_eq!(
-            parse_browser_shortcut("Shift+F5"),
-            Some("shift+f5".to_string())
-        );
-        assert_eq!(
-            parse_browser_shortcut("ctrl+shift+tab"),
-            Some("ctrl+shift+tab".to_string())
-        );
-
-        assert_eq!(
-            format_shortcut_display("ctrl+shift+tab").as_deref(),
-            Some("Ctrl+Shift+Tab")
-        );
-        assert_eq!(
-            format_shortcut_display("alt+left").as_deref(),
-            Some("Alt+Left")
-        );
-        assert_eq!(format_shortcut_display("ctrl+,").as_deref(), Some("Ctrl+,"));
-        assert_eq!(format_shortcut_display("f11").as_deref(), Some("F11"));
-        assert_eq!(
-            format_shortcut_display("ctrl+pagedown").as_deref(),
-            Some("Ctrl+PageDown")
         );
     }
 }

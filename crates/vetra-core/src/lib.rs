@@ -1,12 +1,17 @@
 pub mod favicons;
 pub mod history;
 pub mod i18n;
-pub mod model;
+pub mod logging;
+pub mod paths;
 pub mod script;
 pub mod session;
 pub mod settings;
+pub mod shortcuts;
+mod storage;
 pub mod style;
+pub mod tabs;
 pub mod text_input;
+pub mod url;
 
 pub use favicons::FaviconCache;
 pub use history::{
@@ -15,26 +20,22 @@ pub use history::{
     days_from_civil, format_history_day_heading, format_wall_time, is_recordable_history_url,
     local_day_start_unix_ms,
 };
-
 pub use i18n::{Language, UiStrings};
-
-pub use model::{
-    BrowserState, InternalPage, MAX_TAB_HISTORY_ENTRIES, PanelId, SplitDirection, Tab,
-    TabEngineNavBridge, TabGroup, TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle,
-    TabUrlNavPlan, UnloadPolicy,
-};
+pub use logging::{DEFAULT_LOG_FILTER, ResolvedLogFilter, resolve_log_filter};
+pub use paths::{ProfileHostOs, default_profile_dir, resolve_profile_dir_from_env};
 pub use script::{
-    BrowserCommand, BrowserEvent, DEFAULT_INIT_JS, DEFAULT_LOG_FILTER, ResolvedLogFilter,
-    ScriptEngine, ScriptError, ScriptLogLevel, ensure_user_script_file, format_shortcut,
-    format_shortcut_display, map_key_to_us_qwerty, migrate_or_seed_user_script_js,
-    normalize_shortcut, parse_browser_shortcut, resolve_log_filter,
+    BrowserCommand, BrowserEvent, DEFAULT_INIT_JS, ScriptEngine, ScriptError, ScriptLogLevel,
+    ensure_user_script_file, migrate_or_seed_user_script_js,
 };
 pub use session::{SavedSession, SavedTab, SavedWindowPlacement, SavedWindowSession};
 pub use settings::{
-    AppSettings, DEFAULT_TAB_MAX_WIDTH_PX, DEFAULT_TAB_MIN_WIDTH_PX, ProfileHostOs, ShortcutAction,
-    ShortcutBindings, ShortcutGroup, TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX,
-    TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabMinWidth, ToolbarItem, WindowControlsSide,
-    default_profile_dir, resolve_profile_dir_from_env,
+    AppSettings, DEFAULT_TAB_MAX_WIDTH_PX, DEFAULT_TAB_MIN_WIDTH_PX, TAB_MAX_WIDTH_LOWER_PX,
+    TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabMinWidth,
+    ToolbarItem, WindowControlsSide,
+};
+pub use shortcuts::{
+    ShortcutAction, ShortcutBindings, ShortcutGroup, format_shortcut, format_shortcut_display,
+    map_key_to_us_qwerty, normalize_shortcut, parse_browser_shortcut,
 };
 pub use style::{
     Color, ColorStop, DEFAULT_THEME_CSS, DisplayMode, Edges, FlexDirection, Length, LinearGradient,
@@ -42,4 +43,9 @@ pub use style::{
     default_user_theme_template, ensure_user_theme_file, migrate_or_seed_user_theme_css,
     parse_stylesheet, parse_theme_with_defaults,
 };
+pub use tabs::{
+    BrowserState, MAX_TAB_HISTORY_ENTRIES, Tab, TabEngineNavBridge, TabHistoryDeltaPlan,
+    TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan, UnloadPolicy,
+};
 pub use text_input::TextInputState;
+pub use url::{InternalPage, normalize_favicon_url_key, normalize_url, url_origin_key};
