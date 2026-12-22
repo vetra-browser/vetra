@@ -30,7 +30,7 @@ use vetra_core::{
     AppSettings, BrowserCommand, BrowserEvent, BrowserState, FaviconCache, InternalPage, Language,
     SavedSession, SavedWindowPlacement, ScriptEngine, ScriptLogLevel, ShortcutAction,
     ShortcutBindings, StyleSheet, TabId, TabLifecycle, TextInputState, ToolbarItem,
-    format_shortcut, map_key_to_us_qwerty, parse_stylesheet,
+    WindowControlsSide, format_shortcut, map_key_to_us_qwerty, parse_stylesheet,
 };
 use vetra_engine::{EngineEvent, NavigationHistoryEntry, PumpWakeSignal, ViewportRect, WebEngine};
 
@@ -109,14 +109,92 @@ struct NavButtonPressState {
     generation: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChromePanel {
+    TabBar,
+    UrlBar,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ToolbarDragState {
     item: ToolbarItem,
+    panel: ChromePanel,
     /// Cursor distance from the item's left edge when the drag began.
     grab_offset_x: f32,
     /// Current pointer X in window coordinates.
     current_x: f32,
     dirty: bool,
+}
+
+fn compute_toolbar_insert_index(
+    items: &[ToolbarItem],
+    cur_x: f32,
+    bounds: &[(ToolbarItem, f32, f32)],
+) -> usize {
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(&(_, left, width)) = bounds.iter().find(|(b_item, _, _)| b_item == item)
+            && cur_x < left + width * 0.5
+        {
+            return idx;
+        }
+    }
+    items.len()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WindowControlsDragState {
+    grab_offset_x: f32,
+    current_x: f32,
+    initial_side: WindowControlsSide,
+}
+
+fn compute_window_controls_drag_dx(
+    side: WindowControlsSide,
+    viewport_width_px: f32,
+    current_x: f32,
+    grab_offset_x: f32,
+) -> f32 {
+    let max_left = (viewport_width_px - WINDOW_CONTROLS_TOTAL_WIDTH_PX).max(0.0);
+    let anchor_x = match side {
+        WindowControlsSide::Left => 0.0,
+        WindowControlsSide::Right => max_left,
+    };
+    let desired_left = (current_x - grab_offset_x).clamp(0.0, max_left);
+    desired_left - anchor_x
+}
+
+fn resolve_tab_bar_vertical_padding(
+    tab_bar_padding: Option<vetra_core::style::Edges>,
+    url_bar_padding: Option<vetra_core::style::Edges>,
+    tab_bar_above_url_bar: bool,
+) -> (f32, f32) {
+    let tab_pt = tab_bar_padding.map(|p| p.top.max(0.0)).unwrap_or(0.0);
+    let tab_pb = tab_bar_padding.map(|p| p.bottom.max(0.0)).unwrap_or(0.0);
+    if tab_bar_above_url_bar {
+        (tab_pt, tab_pb)
+    } else {
+        // When `#url-bar` is on top and `#tab-bar` is below it, keep `#url-bar`'s symmetric
+        // vertical padding (so its controls stay centered with `#window-controls`) and move
+        // `#tab-bar`'s bottom gap to sit between `#tab-bar` and the web page instead of
+        // stacking `url_bar.pb + tab_bar.pt` in the middle and leaving `0px` at the bottom.
+        let url_pb = url_bar_padding.map(|p| p.bottom.max(0.0)).unwrap_or(6.0);
+        (0.0, url_pb)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChromeBarDragState {
+    bar_is_tab_bar: bool,
+    start_y: f32,
+    current_y: f32,
+    dirty: bool,
+}
+
+fn is_toolbar_layout_default(settings: &AppSettings) -> bool {
+    settings.tab_bar_items == ToolbarItem::DEFAULT_TAB_BAR_ORDER
+        && settings.url_bar_items == ToolbarItem::DEFAULT_ORDER
+        && settings.tab_bar_above_url_bar
+        && settings.window_controls_side == WindowControlsSide::Right
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -167,6 +245,10 @@ impl ToolbarSlideOffset {
 
 fn compute_toolbar_drag_visual_dx(drag: ToolbarDragState, current_slot_left: f32) -> f32 {
     (drag.current_x - drag.grab_offset_x) - current_slot_left
+}
+
+fn resolve_toolbar_item_resting_x(bounds_origin_x: f32, applied_offset_x: f32) -> f32 {
+    bounds_origin_x - applied_offset_x
 }
 
 fn predict_toolbar_slot_lefts(
@@ -1939,12 +2021,66 @@ static WIN_CTRL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 static WIN_CTRL_HEIGHT_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 #[cfg(target_os = "windows")]
 static WIN_CTRL_BTN_WIDTH_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(target_os = "windows")]
+static WIN_CTRL_ON_LEFT: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+const WM_APP_START_WINDOW_MOVE: u32 =
+    windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x41;
+#[cfg(target_os = "windows")]
+static WINDOW_CAPTION_DRAGGING: AtomicBool = AtomicBool::new(false);
+
+fn window_controls_rect_contains_point(
+    x: f32,
+    y: f32,
+    viewport_w: f32,
+    controls_h: f32,
+    side: WindowControlsSide,
+) -> bool {
+    if controls_h <= 0.0 || viewport_w <= 0.0 || y < 0.0 || y >= controls_h {
+        return false;
+    }
+    let left = match side {
+        WindowControlsSide::Left => 0.0,
+        WindowControlsSide::Right => (viewport_w - WINDOW_CONTROLS_TOTAL_WIDTH_PX).max(0.0),
+    };
+    let right = left + WINDOW_CONTROLS_TOTAL_WIDTH_PX;
+    x >= left && x < right
+}
+
+fn request_system_window_move(hwnd_raw: usize, window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window;
+        if hwnd_raw != 0 {
+            let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
+            unsafe {
+                let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd,
+                    WM_APP_START_WINDOW_MOVE,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+        window.start_window_move();
+    }
+}
 
 #[cfg(target_os = "windows")]
-fn update_window_controls_hit_rect(active: bool, height_px: f32, btn_width_px: f32) {
+fn update_window_controls_hit_rect(
+    active: bool,
+    height_px: f32,
+    btn_width_px: f32,
+    on_left: bool,
+) {
     WIN_CTRL_ACTIVE.store(active, Ordering::Relaxed);
     WIN_CTRL_HEIGHT_PX.store(height_px.round().max(0.0) as i32, Ordering::Relaxed);
     WIN_CTRL_BTN_WIDTH_PX.store(btn_width_px.round().max(0.0) as i32, Ordering::Relaxed);
+    WIN_CTRL_ON_LEFT.store(on_left, Ordering::Relaxed);
 }
 
 #[cfg(target_os = "windows")]
@@ -1962,12 +2098,22 @@ fn hit_test_window_controls_from_client_rect(
         return None;
     }
     let total_w = btn_w * 3;
-    let left = client_w - total_w;
-    if client_y < 0 || client_y >= height_px || client_x < left || client_x >= client_w {
+    let on_left = WIN_CTRL_ON_LEFT.load(Ordering::Relaxed);
+    let left = if on_left { 0 } else { client_w - total_w };
+    let right = left + total_w;
+    if client_y < 0 || client_y >= height_px || client_x < left || client_x >= right {
         return None;
     }
     let rel_x = client_x - left;
-    if rel_x < btn_w {
+    if on_left {
+        if rel_x < btn_w {
+            Some(20) // HTCLOSE
+        } else if rel_x < btn_w * 2 {
+            Some(8) // HTMINBUTTON
+        } else {
+            Some(9) // HTMAXBUTTON
+        }
+    } else if rel_x < btn_w {
         Some(8) // HTMINBUTTON
     } else if rel_x < btn_w * 2 {
         Some(9) // HTMAXBUTTON
@@ -2007,11 +2153,67 @@ unsafe extern "system" fn window_controls_diag_wndproc(
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, GetClientRect, GetPropW, IsIconic, IsZoomed, RemovePropW,
-        WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-        WM_NCLBUTTONUP, WM_NCDESTROY, WM_NCMOUSELEAVE, WM_SYSCOMMAND,
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, ReleaseCapture, VK_LBUTTON,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GetClientRect, GetCursorPos, GetPropW, IDC_SIZEALL,
+        IsIconic, IsZoomed, LoadCursorW, RemovePropW, SetCursor, WM_CLOSE, WM_EXITSIZEMOVE,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+        WM_NCLBUTTONUP, WM_NCDESTROY, WM_NCMOUSELEAVE, WM_SETCURSOR, WM_SYSCOMMAND,
+    };
+
+    if msg == WM_APP_START_WINDOW_MOVE {
+        let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+        if lbutton_down {
+            let mut pt = POINT { x: 0, y: 0 };
+            unsafe {
+                let _ = ReleaseCapture();
+                if GetCursorPos(&mut pt) != 0 {
+                    let move_lparam =
+                        (((pt.y as i16 as u16) as u32) << 16) | ((pt.x as i16 as u16) as u32);
+                    WINDOW_CAPTION_DRAGGING.store(true, Ordering::Relaxed);
+                    let move_cursor = LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL);
+                    if !move_cursor.is_null() {
+                        SetCursor(move_cursor);
+                    }
+                    // Call DefWindowProcW directly (bypassing gpui's handle_nc_mouse_down_msg)
+                    // so gpui does not re-dispatch this synthetic press as click_count == 2.
+                    DefWindowProcW(hwnd, WM_NCLBUTTONDOWN, 2, move_lparam as isize);
+                    WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+        return 0;
+    }
+
+    if msg == WM_EXITSIZEMOVE || msg == WM_NCLBUTTONUP {
+        WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
+    }
+    if msg == WM_NCLBUTTONDOWN && wparam == 2 {
+        WINDOW_CAPTION_DRAGGING.store(true, Ordering::Relaxed);
+        unsafe {
+            let move_cursor = LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL);
+            if !move_cursor.is_null() {
+                SetCursor(move_cursor);
+            }
+        }
+    }
+    if msg == WM_SETCURSOR && (lparam & 0xffff) == 2 && WINDOW_CAPTION_DRAGGING.load(Ordering::Relaxed)
+    {
+        let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+        if lbutton_down {
+            unsafe {
+                let move_cursor = LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL);
+                if !move_cursor.is_null() {
+                    SetCursor(move_cursor);
+                    return 1;
+                }
+            }
+        } else {
+            WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
+        }
+    }
 
     let orig = unsafe { GetPropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr()) };
     if msg == WM_NCDESTROY && !orig.is_null() {
@@ -2031,6 +2233,11 @@ unsafe extern "system" fn window_controls_diag_wndproc(
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     };
 
+    if msg == WM_NCLBUTTONDOWN && wparam == 2 {
+        // CallWindowProcW runs the modal SC_MOVE loop until mouse-up, so clear the flag once it returns.
+        WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
+    }
+
     match msg {
         WM_NCHITTEST => {
             // `gpui` checks window-control hitboxes by monotonically increasing `HitboxId`
@@ -2047,11 +2254,12 @@ unsafe extern "system" fn window_controls_diag_wndproc(
                 right: 0,
                 bottom: 0,
             };
-            if unsafe { ScreenToClient(hwnd, &mut pt) != 0 && GetClientRect(hwnd, &mut rc) != 0 }
-                && let Some(ht) =
+            if unsafe { ScreenToClient(hwnd, &mut pt) != 0 && GetClientRect(hwnd, &mut rc) != 0 } {
+                if let Some(ht) =
                     hit_test_window_controls_from_client_rect(pt.x, pt.y, rc.right - rc.left)
-            {
-                ret = ht;
+                {
+                    ret = ht;
+                }
             }
             LAST_NCHITTEST_RET.store(ret, Ordering::Relaxed);
         }
@@ -2860,6 +3068,8 @@ struct VetraWindow {
     customize_toolbar_active: bool,
     customize_toolbar_started_at: Option<Instant>,
     toolbar_drag: Option<ToolbarDragState>,
+    window_controls_drag: Option<WindowControlsDragState>,
+    chrome_bar_drag: Option<ChromeBarDragState>,
     toolbar_item_bounds: HashMap<ToolbarItem, Rc<RefCell<Option<Bounds<Pixels>>>>>,
     toolbar_slide_offsets: HashMap<ToolbarItem, ToolbarSlideOffset>,
     toolbar_slide_last_step: Option<Instant>,
@@ -3218,11 +3428,13 @@ impl VetraWindow {
             customize_toolbar_active: false,
             customize_toolbar_started_at: None,
             toolbar_drag: None,
-            toolbar_item_bounds: ToolbarItem::DEFAULT_ORDER
+            window_controls_drag: None,
+            chrome_bar_drag: None,
+            toolbar_item_bounds: ToolbarItem::ALL_ITEMS
                 .into_iter()
                 .map(|item| (item, Rc::new(RefCell::new(None))))
                 .collect(),
-            toolbar_slide_offsets: ToolbarItem::DEFAULT_ORDER
+            toolbar_slide_offsets: ToolbarItem::ALL_ITEMS
                 .into_iter()
                 .map(|item| (item, ToolbarSlideOffset::default()))
                 .collect(),
@@ -5759,12 +5971,15 @@ impl VetraWindow {
         }
         self.customize_toolbar_active = active;
         self.toolbar_drag = None;
+        self.window_controls_drag = None;
+        self.chrome_bar_drag = None;
         if active {
             self.customize_toolbar_started_at = Some(Instant::now());
             self.address_focused = false;
             self.address_dragging = false;
             self.nav_press_state = None;
             *self.nav_hold_task.borrow_mut() = None;
+            let _ = self.engine.focus_host();
         } else {
             self.customize_toolbar_started_at = None;
             self.close_customize_toolbar_bar(cx);
@@ -5782,6 +5997,28 @@ impl VetraWindow {
         cx.notify();
     }
 
+    fn panel_items(&self, panel: ChromePanel) -> &[ToolbarItem] {
+        match panel {
+            ChromePanel::TabBar => &self.settings.tab_bar_items,
+            ChromePanel::UrlBar => &self.settings.url_bar_items,
+        }
+    }
+
+    fn panel_items_mut(&mut self, panel: ChromePanel) -> &mut Vec<ToolbarItem> {
+        match panel {
+            ChromePanel::TabBar => &mut self.settings.tab_bar_items,
+            ChromePanel::UrlBar => &mut self.settings.url_bar_items,
+        }
+    }
+
+    fn panel_for_item(&self, item: ToolbarItem) -> ChromePanel {
+        if self.settings.tab_bar_items.contains(&item) {
+            ChromePanel::TabBar
+        } else {
+            ChromePanel::UrlBar
+        }
+    }
+
     fn begin_toolbar_drag(
         &mut self,
         item: ToolbarItem,
@@ -5789,6 +6026,8 @@ impl VetraWindow {
         cx: &mut Context<Self>,
     ) {
         self.close_all_popup_menus(cx);
+        let _ = self.engine.focus_host();
+        let panel = self.panel_for_item(item);
         let item_left = self
             .toolbar_item_bounds
             .get(&item)
@@ -5797,6 +6036,7 @@ impl VetraWindow {
             .unwrap_or(pointer_x);
         self.toolbar_drag = Some(ToolbarDragState {
             item,
+            panel,
             grab_offset_x: pointer_x - item_left,
             current_x: pointer_x,
             dirty: false,
@@ -5804,20 +6044,24 @@ impl VetraWindow {
         cx.notify();
     }
 
-    fn apply_toolbar_reorder_with_flip(
+    fn apply_toolbar_reorder_in_panel(
         &mut self,
+        panel: ChromePanel,
         next_order: Vec<ToolbarItem>,
         dragged: Option<ToolbarItem>,
     ) {
+        let selector = match panel {
+            ChromePanel::TabBar => "tab-bar",
+            ChromePanel::UrlBar => "url-bar",
+        };
         let gap_px = self
             .stylesheet
-            .resolve(Some("url-bar"), &[])
+            .resolve(Some(selector), &[])
             .gap
             .unwrap_or(6.0)
             .max(0.0);
         let old_bounds: Vec<(ToolbarItem, f32, f32)> = self
-            .settings
-            .url_bar_items
+            .panel_items(panel)
             .iter()
             .copied()
             .filter_map(|item| {
@@ -5859,7 +6103,142 @@ impl VetraWindow {
             }
             self.toolbar_slide_last_step = None;
         }
-        self.settings.url_bar_items = next_order;
+        *self.panel_items_mut(panel) = next_order;
+    }
+
+    fn apply_toolbar_panel_transfer(
+        &mut self,
+        source_panel: ChromePanel,
+        target_panel: ChromePanel,
+        dragged: ToolbarItem,
+        insert_idx: usize,
+        controls_on_target_left: bool,
+    ) {
+        let panel_selector = |panel: ChromePanel| match panel {
+            ChromePanel::TabBar => "tab-bar",
+            ChromePanel::UrlBar => "url-bar",
+        };
+        let panel_gap_and_pl = |panel: ChromePanel| {
+            let st = self.stylesheet.resolve(Some(panel_selector(panel)), &[]);
+            let gap = st.gap.unwrap_or(6.0).max(0.0);
+            let pl = st.padding.map(|p| p.left.max(0.0)).unwrap_or(8.0);
+            (gap, pl)
+        };
+        let (source_gap, _) = panel_gap_and_pl(source_panel);
+        let (target_gap, target_pl) = panel_gap_and_pl(target_panel);
+
+        let old_source_bounds: Vec<(ToolbarItem, f32, f32)> = self
+            .panel_items(source_panel)
+            .iter()
+            .copied()
+            .filter_map(|item| {
+                self.toolbar_item_bounds
+                    .get(&item)
+                    .and_then(|slot| *slot.borrow())
+                    .map(|b| (item, f32::from(b.origin.x), f32::from(b.size.width)))
+            })
+            .collect();
+        let old_target_bounds: Vec<(ToolbarItem, f32, f32)> = self
+            .panel_items(target_panel)
+            .iter()
+            .copied()
+            .filter_map(|item| {
+                self.toolbar_item_bounds
+                    .get(&item)
+                    .and_then(|slot| *slot.borrow())
+                    .map(|b| (item, f32::from(b.origin.x), f32::from(b.size.width)))
+            })
+            .collect();
+        let dragged_width = self
+            .toolbar_item_bounds
+            .get(&dragged)
+            .and_then(|slot| *slot.borrow())
+            .map(|b| f32::from(b.size.width))
+            .unwrap_or(32.0);
+
+        let mut next_source_order = self.panel_items(source_panel).to_vec();
+        next_source_order.retain(|&it| it != dragged);
+        let mut next_target_order = self.panel_items(target_panel).to_vec();
+        let clamped_idx = insert_idx.min(next_target_order.len());
+        next_target_order.insert(clamped_idx, dragged);
+
+        let update_panel_bounds_and_slides =
+            |this: &mut Self,
+             order: &[ToolbarItem],
+             old_bounds: &[(ToolbarItem, f32, f32)],
+             lookup_bounds: &[(ToolbarItem, f32, f32)],
+             gap_px: f32,
+             skip_slide: Option<ToolbarItem>| {
+                let predicted = predict_toolbar_slot_lefts(order, lookup_bounds, gap_px);
+                for (item, new_left, new_width) in predicted {
+                    if let Some(&(_, old_left, _)) =
+                        old_bounds.iter().find(|(b_item, _, _)| *b_item == item)
+                        && skip_slide != Some(item)
+                    {
+                        let delta = old_left - new_left;
+                        if delta.abs() > 0.1 {
+                            this.toolbar_slide_offsets
+                                .entry(item)
+                                .or_default()
+                                .add_delta(delta);
+                        }
+                    }
+                    if let Some(slot) = this.toolbar_item_bounds.get(&item) {
+                        let prev_y = slot
+                            .borrow()
+                            .map(|b| b.origin.y)
+                            .unwrap_or_else(|| px(0.0));
+                        let prev_h = slot
+                            .borrow()
+                            .map(|b| b.size.height)
+                            .unwrap_or_else(|| px(0.0));
+                        *slot.borrow_mut() = Some(Bounds::new(
+                            point(px(new_left), prev_y),
+                            size(px(new_width), prev_h),
+                        ));
+                    }
+                }
+            };
+
+        update_panel_bounds_and_slides(
+            self,
+            &next_source_order,
+            &old_source_bounds,
+            &old_source_bounds,
+            source_gap,
+            Some(dragged),
+        );
+
+        let fallback_start_x = if controls_on_target_left {
+            WINDOW_CONTROLS_TOTAL_WIDTH_PX + target_pl
+        } else {
+            target_pl
+        };
+        let mut target_lookup_bounds = old_target_bounds.clone();
+        if !target_lookup_bounds.iter().any(|(it, _, _)| *it == dragged) {
+            let seed_left = old_target_bounds
+                .iter()
+                .map(|(_, left, _)| *left)
+                .fold(f32::INFINITY, f32::min);
+            let seed_x = if seed_left.is_finite() {
+                seed_left
+            } else {
+                fallback_start_x
+            };
+            target_lookup_bounds.push((dragged, seed_x, dragged_width));
+        }
+        update_panel_bounds_and_slides(
+            self,
+            &next_target_order,
+            &old_target_bounds,
+            &target_lookup_bounds,
+            target_gap,
+            Some(dragged),
+        );
+
+        self.toolbar_slide_last_step = None;
+        *self.panel_items_mut(source_panel) = next_source_order;
+        *self.panel_items_mut(target_panel) = next_target_order;
     }
 
     fn close_customize_toolbar_bar(&mut self, cx: &mut Context<Self>) {
@@ -5948,6 +6327,7 @@ impl VetraWindow {
         if self.customize_toolbar_bar_opening {
             return;
         }
+        self.focus_handle.focus(window, cx);
         self.customize_toolbar_bar_opening = true;
         self.customize_toolbar_bar_last_anchor = Some(anchor);
 
@@ -5959,7 +6339,7 @@ impl VetraWindow {
         );
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
         let language = self.settings.language;
-        let is_default_order = self.settings.url_bar_items == ToolbarItem::DEFAULT_ORDER;
+        let is_default_order = is_toolbar_layout_default(&self.settings);
         let bg_test = is_background_test_mode();
 
         let weak_reset = cx.entity().downgrade();
@@ -6062,9 +6442,18 @@ impl VetraWindow {
     }
 
     fn reset_toolbar_items(&mut self, cx: &mut Context<Self>) {
-        if self.settings.url_bar_items != ToolbarItem::DEFAULT_ORDER {
-            self.apply_toolbar_reorder_with_flip(ToolbarItem::default_order(), None);
+        if self.settings.tab_bar_items != ToolbarItem::DEFAULT_TAB_BAR_ORDER {
+            self.settings.tab_bar_items = ToolbarItem::default_tab_bar_order();
         }
+        if self.settings.url_bar_items != ToolbarItem::DEFAULT_ORDER {
+            self.apply_toolbar_reorder_in_panel(
+                ChromePanel::UrlBar,
+                ToolbarItem::default_order(),
+                None,
+            );
+        }
+        self.settings.tab_bar_above_url_bar = true;
+        self.settings.window_controls_side = WindowControlsSide::Right;
         if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
             warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
         }
@@ -7173,29 +7562,110 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(mut drag) = self.toolbar_drag {
+        if let Some(mut drag) = self.window_controls_drag {
             let cur_x = f32::from(event.position.x);
             drag.current_x = cur_x;
-            let bounds_list: Vec<(ToolbarItem, f32, f32)> = self
-                .settings
-                .url_bar_items
-                .iter()
-                .copied()
-                .filter_map(|item| {
-                    self.toolbar_item_bounds
-                        .get(&item)
-                        .and_then(|slot| *slot.borrow())
-                        .map(|b| (item, f32::from(b.origin.x), f32::from(b.size.width)))
-                })
-                .collect();
-            if let Some(next_order) = compute_toolbar_reorder(
-                &self.settings.url_bar_items,
-                drag.item,
-                cur_x,
-                &bounds_list,
-            ) {
-                self.apply_toolbar_reorder_with_flip(next_order, Some(drag.item));
+            let vp_w = f32::from(window.viewport_size().width);
+            let target_side = if cur_x < vp_w * 0.5 {
+                WindowControlsSide::Left
+            } else {
+                WindowControlsSide::Right
+            };
+            if self.settings.window_controls_side != target_side {
+                self.settings.window_controls_side = target_side;
+            }
+            self.window_controls_drag = Some(drag);
+            cx.notify();
+            return;
+        }
+
+        if let Some(mut drag) = self.chrome_bar_drag {
+            let cur_y = f32::from(event.position.y);
+            drag.current_y = cur_y;
+            let tab_h = self.measured_tab_bar_height.get();
+            let url_h = self.measured_url_bar_height.get();
+            let mid_y = ((tab_h + url_h) * 0.5).max(16.0);
+            let want_tab_above = if drag.bar_is_tab_bar {
+                cur_y < mid_y
+            } else {
+                cur_y >= mid_y
+            };
+            if self.settings.tab_bar_above_url_bar != want_tab_above {
+                self.settings.tab_bar_above_url_bar = want_tab_above;
+                drag.start_y = cur_y;
                 drag.dirty = true;
+            }
+            self.chrome_bar_drag = Some(drag);
+            cx.notify();
+            return;
+        }
+
+        if let Some(mut drag) = self.toolbar_drag {
+            let cur_x = f32::from(event.position.x);
+            let cur_y = f32::from(event.position.y);
+            drag.current_x = cur_x;
+
+            let tab_h = self.measured_tab_bar_height.get();
+            let url_h = self.measured_url_bar_height.get();
+            let (top_panel, bottom_panel, split_y) = if self.settings.tab_bar_above_url_bar {
+                (ChromePanel::TabBar, ChromePanel::UrlBar, tab_h.max(24.0))
+            } else {
+                (ChromePanel::UrlBar, ChromePanel::TabBar, url_h.max(24.0))
+            };
+            let target_panel = if cur_y < split_y {
+                top_panel
+            } else {
+                bottom_panel
+            };
+
+            if target_panel != drag.panel {
+                let source_panel = drag.panel;
+                let target_items = self.panel_items(target_panel).to_vec();
+                let target_bounds: Vec<(ToolbarItem, f32, f32)> = target_items
+                    .iter()
+                    .copied()
+                    .filter_map(|item| {
+                        self.toolbar_item_bounds
+                            .get(&item)
+                            .and_then(|slot| *slot.borrow())
+                            .map(|b| (item, f32::from(b.origin.x), f32::from(b.size.width)))
+                    })
+                    .collect();
+                let insert_idx =
+                    compute_toolbar_insert_index(&target_items, cur_x, &target_bounds);
+                let controls_on_target_left =
+                    self.settings.window_controls_side == WindowControlsSide::Left
+                        && target_panel == top_panel;
+                self.apply_toolbar_panel_transfer(
+                    source_panel,
+                    target_panel,
+                    drag.item,
+                    insert_idx,
+                    controls_on_target_left,
+                );
+                drag.panel = target_panel;
+                drag.dirty = true;
+            } else {
+                let bounds_list: Vec<(ToolbarItem, f32, f32)> = self
+                    .panel_items(drag.panel)
+                    .iter()
+                    .copied()
+                    .filter_map(|item| {
+                        self.toolbar_item_bounds
+                            .get(&item)
+                            .and_then(|slot| *slot.borrow())
+                            .map(|b| (item, f32::from(b.origin.x), f32::from(b.size.width)))
+                    })
+                    .collect();
+                if let Some(next_order) = compute_toolbar_reorder(
+                    self.panel_items(drag.panel),
+                    drag.item,
+                    cur_x,
+                    &bounds_list,
+                ) {
+                    self.apply_toolbar_reorder_in_panel(drag.panel, next_order, Some(drag.item));
+                    drag.dirty = true;
+                }
             }
             self.toolbar_drag = Some(drag);
             cx.notify();
@@ -7248,31 +7718,27 @@ impl VetraWindow {
         }
     }
 
-    fn render_tab_bar(
+    fn render_tab_strip_widget(
         &self,
         viewport_width_px: f32,
         scale_factor: f32,
         now: Instant,
         reduce_motion: bool,
-        tab_bar_settled: bool,
-        reserve_window_controls: bool,
+        controls_side: Option<WindowControlsSide>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> AnyElement {
         let bar_style = self.stylesheet.resolve(Some("tab-bar"), &[]);
         let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
         let root_style = self.stylesheet.resolve(Some("root"), &[]);
         let gap_px = bar_style.gap.unwrap_or(6.0);
+        let reserve_window_controls = controls_side.is_some();
         let controls_reserve_px = if reserve_window_controls {
             WINDOW_CONTROLS_TOTAL_WIDTH_PX
         } else {
             0.0
         };
-        let drag_reserve_px = if reserve_window_controls {
-            WINDOW_DRAG_HANDLE_MIN_WIDTH_PX + gap_px
-        } else {
-            0.0
-        };
+        let drag_reserve_px = 0.0;
         let bar_pad_border_x = style_horizontal_pad_and_border(&bar_style) + controls_reserve_px;
         let bar_pad = bar_style.padding;
 
@@ -7287,29 +7753,12 @@ impl VetraWindow {
             (viewport_width_px - outer_insets - drag_reserve_px).max(0.0)
         };
 
-        let height_slot = self.measured_tab_bar_height.clone();
         let width_sample_slot = self.tab_bar_width_sample.clone();
-        let height_probe = canvas(
+        let strip_width_probe = canvas(
             move |bounds, window, _cx| {
                 let measured_w = f32::from(bounds.size.width);
                 if measured_w > 4.0 {
-                    let sf = window.scale_factor();
-                    // `inset_0()` spans `#tab-bar`'s padding box (inside its border), so subtract
-                    // only device-snapped left/right padding without double-subtracting border.
-                    let snapped_pad_x = bar_pad
-                        .map(|p| {
-                            snap_to_device_px(p.left.max(0.0), sf)
-                                + snap_to_device_px((p.right.max(0.0)) + controls_reserve_px, sf)
-                        })
-                        .unwrap_or_else(|| snap_to_device_px(controls_reserve_px, sf));
-                    let inner_w = (measured_w - snapped_pad_x).max(0.0);
-                    width_sample_slot.set((f32::from(window.viewport_size().width), inner_w));
-                }
-                if tab_bar_settled {
-                    let h = f32::from(bounds.size.height);
-                    if h > 4.0 {
-                        height_slot.set(h);
-                    }
+                    width_sample_slot.set((f32::from(window.viewport_size().width), measured_w));
                 }
             },
             |_bounds, (), _window, _cx| {},
@@ -7494,11 +7943,16 @@ impl VetraWindow {
             }
         }
 
-        let mut bar = apply_style(div().id("tab-bar").relative(), &bar_style)
+        let mut bar = div()
+            .id("tab-strip")
+            .relative()
             .w_full()
+            .flex()
+            .flex_row()
+            .gap(px(gap_px))
             .overflow_hidden()
             .items_center()
-            .child(height_probe);
+            .child(strip_width_probe);
 
         let total_tab_count = self.state.tabs.len();
         let mut tab_items: Vec<AnyElement> =
@@ -7608,6 +8062,7 @@ impl VetraWindow {
 
             let on_activate = cx.listener(move |this, _, _, cx| {
                 this.activate_tab(tab_id, cx);
+                cx.stop_propagation();
             });
             let on_middle_down = cx.listener(move |this, _, _, _| {
                 this.middle_pressed_tab = Some(tab_id);
@@ -7617,12 +8072,14 @@ impl VetraWindow {
                     this.close_tab(tab_id, cx);
                 }
             });
-            let on_right_down = cx.listener(move |this, _, _, _| {
+            let on_right_down = cx.listener(move |this, _, _, cx| {
                 this.right_pressed_tab = Some(tab_id);
+                cx.stop_propagation();
             });
             let on_right_up = cx.listener(move |this, event: &gpui::MouseUpEvent, window, cx| {
                 if this.right_pressed_tab.take() == Some(tab_id) {
                     this.open_tab_context_menu(tab_id, event.position, window, cx);
+                    cx.stop_propagation();
                 }
             });
             let tab_motion = configure_tab_motion(
@@ -7796,6 +8253,7 @@ impl VetraWindow {
             let max_s = layout.settled_max_scroll_px;
             let on_left_down = cx.listener(move |this, _, _, cx| {
                 this.start_tab_bar_scroll_hold(-1.0, scroll_step_px, max_s, cx);
+                cx.stop_propagation();
             });
             let scroll_left_btn = InteractiveMotion::new("tab-scroll-left", move |frame| {
                 let mut btn = apply_animated_interactive_style(
@@ -7873,6 +8331,7 @@ impl VetraWindow {
             let max_s = layout.settled_max_scroll_px;
             let on_right_down = cx.listener(move |this, _, _, cx| {
                 this.start_tab_bar_scroll_hold(1.0, scroll_step_px, max_s, cx);
+                cx.stop_propagation();
             });
             let scroll_right_btn = InteractiveMotion::new("tab-scroll-right", move |frame| {
                 let mut btn = apply_animated_interactive_style(
@@ -7932,6 +8391,9 @@ impl VetraWindow {
                 None,
                 frame,
             )
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .on_click(on_new_tab)
             .child(tab_icon_slot(IconGlyph::Plus))
         })
@@ -7943,21 +8405,8 @@ impl VetraWindow {
             }
         });
 
-        let mut bar = bar.child(new_tab_btn);
-        if reserve_window_controls {
-            let orig_pr = bar_pad.map(|p| p.right.max(0.0)).unwrap_or(0.0);
-            bar = bar
-                .pr(px(orig_pr + WINDOW_CONTROLS_TOTAL_WIDTH_PX))
-                .child(
-                    div()
-                        .id("window-drag-area")
-                        .flex_1()
-                        .min_w(px(WINDOW_DRAG_HANDLE_MIN_WIDTH_PX))
-                        .h_full()
-                        .window_control_area(WindowControlArea::Drag),
-                );
-        }
-        bar
+        let _ = bar_pad;
+        bar.child(new_tab_btn).into_any_element()
     }
 
     fn render_tab_favicon(&self, tab: &vetra_core::Tab, favicon_opacity: f32) -> gpui::Div {
@@ -7971,14 +8420,20 @@ impl VetraWindow {
         )
     }
 
-    fn render_url_bar(
+    fn render_chrome_panel(
         &self,
-        reserve_window_controls: bool,
+        panel: ChromePanel,
+        mut tab_strip_el: Option<AnyElement>,
+        controls_side: Option<WindowControlsSide>,
+        tab_bar_settled: bool,
         now: Instant,
         reduce_motion: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let bar_style = self.stylesheet.resolve(Some("url-bar"), &[]);
+        let is_tab_bar = panel == ChromePanel::TabBar;
+        let selector = if is_tab_bar { "tab-bar" } else { "url-bar" };
+        let bar_style = self.stylesheet.resolve(Some(selector), &[]);
+        let panel_items = self.panel_items(panel);
         let nav_btn_style = resolve_interactive_style(&self.stylesheet, None, &["nav-btn"]);
         let (btn_hover_spring, btn_active_spring) = resolve_css_motion_springs(&nav_btn_style.base);
         let input_style = resolve_interactive_style(&self.stylesheet, Some("address-input"), &[]);
@@ -8039,40 +8494,23 @@ impl VetraWindow {
         let menu_active_style =
             resolve_interactive_style(&self.stylesheet, Some("nav-menu"), &["nav-btn", "active"]);
 
-        let mut bar_items: Vec<AnyElement> = Vec::with_capacity(self.settings.url_bar_items.len());
+        let mut bar_items: Vec<AnyElement> = Vec::with_capacity(panel_items.len());
         let mut any_visible_before = false;
 
         let toolbar_item_bounds = &self.toolbar_item_bounds;
-        let make_bounds_probe = |item: ToolbarItem, extra_slot: Option<Rc<RefCell<Option<Bounds<Pixels>>>>>| {
+        let make_bounds_probe = |item: ToolbarItem,
+                                 applied_offset_x: f32,
+                                 extra_slot: Option<Rc<RefCell<Option<Bounds<Pixels>>>>>| {
             let item_slot = toolbar_item_bounds.get(&item).cloned();
-            let slide_x = self
-                .toolbar_slide_offsets
-                .get(&item)
-                .map(|s| s.x)
-                .unwrap_or(0.0);
-            let is_dragged_item = active_drag.is_some_and(|d| d.item == item);
-            let drag_snapshot = active_drag;
             canvas(
                 move |bounds, _window, _cx| {
                     // Bounds of an element inside the visually-shifted wrapper include the
-                    // temporary drag/slide offset. Subtract it so `toolbar_item_bounds` always
-                    // stores the item's true, resting layout slot coordinate.
-                    let resting_x = if is_dragged_item {
-                        if let Some(drag) = drag_snapshot {
-                            // `bounds.origin.x == current_x - grab_offset_x` when glued;
-                            // keep previous predicted slot_left instead of feeding back.
-                            let _ = drag;
-                            item_slot
-                                .as_ref()
-                                .and_then(|s| *s.borrow())
-                                .map(|b| b.origin.x)
-                                .unwrap_or(bounds.origin.x)
-                        } else {
-                            bounds.origin.x
-                        }
-                    } else {
-                        bounds.origin.x - px(slide_x)
-                    };
+                    // temporary drag/slide offset. Subtract the exact offset applied on this
+                    // frame so `toolbar_item_bounds` always stores the element's true resting
+                    // layout slot coordinate — even after transferring across panels or when
+                    // flex siblings resize.
+                    let resting_x =
+                        px(resolve_toolbar_item_resting_x(f32::from(bounds.origin.x), applied_offset_x));
                     let resting = Bounds::new(point(resting_x, bounds.origin.y), bounds.size);
                     if let Some(ref slot) = item_slot {
                         *slot.borrow_mut() = Some(resting);
@@ -8087,7 +8525,7 @@ impl VetraWindow {
             .inset_0()
         };
 
-        for &item in &self.settings.url_bar_items {
+        for &item in panel_items {
             let is_dragged = active_drag.is_some_and(|d| d.item == item);
             let slot_left_x = self
                 .toolbar_item_bounds
@@ -8119,7 +8557,11 @@ impl VetraWindow {
             let item_visible = match item {
                 ToolbarItem::Back => show_back,
                 ToolbarItem::Forward => show_forward,
-                ToolbarItem::Reload | ToolbarItem::AddressBar | ToolbarItem::Menu => true,
+                ToolbarItem::TabStrip
+                | ToolbarItem::Reload
+                | ToolbarItem::AddressBar
+                | ToolbarItem::Menu
+                | ToolbarItem::Spacer => true,
             };
             let leading_gap = if any_visible_before { bar_gap_px } else { 0.0 };
 
@@ -8149,6 +8591,40 @@ impl VetraWindow {
             };
 
             match item {
+                ToolbarItem::TabStrip => {
+                    let Some(strip) = tab_strip_el.take() else {
+                        continue;
+                    };
+                    let bounds_probe = make_bounds_probe(item, visual_dx, None);
+                    let drag_start =
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                            this.begin_toolbar_drag(item, f32::from(event.position.x), cx);
+                            cx.stop_propagation();
+                        });
+                    let strip_wrap = div()
+                        .id("chrome-tab-strip-slot")
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .when(customizing, |el| {
+                            el.border_1()
+                                .when(!is_dragged, |e| e.border_dashed())
+                                .border_color(item_customize_border)
+                                .on_mouse_down(gpui::MouseButton::Left, drag_start)
+                        })
+                        .child(bounds_probe)
+                        .child(strip);
+                    let strip_slot = div()
+                        .w_full()
+                        .min_w_0()
+                        .pl(px(leading_gap))
+                        .child(strip_wrap);
+                    bar_items.push(wrap_item(strip_slot.into_any_element(), true));
+                }
                 ToolbarItem::Back | ToolbarItem::Forward => {
                     let (id, glyph, direction, can_nav, extra_slot) = if item == ToolbarItem::Back {
                         (
@@ -8173,7 +8649,7 @@ impl VetraWindow {
                         "nav-forward-reveal"
                     };
                     let st = nav_btn_style.clone();
-                    let bounds_probe = make_bounds_probe(item, Some(extra_slot));
+                    let bounds_probe = make_bounds_probe(item, visual_dx, Some(extra_slot));
                     let drag_start =
                         cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
                             this.begin_toolbar_drag(item, f32::from(event.position.x), cx);
@@ -8194,6 +8670,7 @@ impl VetraWindow {
                         });
                     let on_left_down =
                         cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
                             if this.dismiss_open_nav_history_menu(direction, cx) {
                                 this.nav_press_state = None;
                                 *this.nav_hold_task.borrow_mut() = None;
@@ -8250,6 +8727,7 @@ impl VetraWindow {
                         cx.listener(move |this, _event: &gpui::MouseDownEvent, _window, cx| {
                             if this.dismiss_open_nav_history_menu(direction, cx) {
                                 this.right_pressed_nav = None;
+                                cx.stop_propagation();
                                 return;
                             }
                             this.right_pressed_nav = Some(direction);
@@ -8315,7 +8793,7 @@ impl VetraWindow {
                 }
                 ToolbarItem::Reload => {
                     let st = nav_btn_style.clone();
-                    let bounds_probe = make_bounds_probe(item, None);
+                    let bounds_probe = make_bounds_probe(item, visual_dx, None);
                     let drag_start =
                         cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
                             this.begin_toolbar_drag(item, f32::from(event.position.x), cx);
@@ -8449,6 +8927,9 @@ impl VetraWindow {
                                 .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
                         } else {
                             el = el
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .on_click(on_click)
                                 .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
                                 .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
@@ -8466,7 +8947,7 @@ impl VetraWindow {
                 ToolbarItem::Menu => {
                     let inactive_st = menu_inactive_style.clone();
                     let active_st = menu_active_style.clone();
-                    let bounds_probe = make_bounds_probe(item, Some(self.menu_btn_bounds.clone()));
+                    let bounds_probe = make_bounds_probe(item, visual_dx, Some(self.menu_btn_bounds.clone()));
                     let drag_start =
                         cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
                             this.begin_toolbar_drag(item, f32::from(event.position.x), cx);
@@ -8488,6 +8969,7 @@ impl VetraWindow {
                     let on_menu_down =
                         cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                             this.toggle_menu_popup(event.position.y, window, cx);
+                            cx.stop_propagation();
                         });
                     let btn = InteractiveMotion::new("nav-menu", move |frame| {
                         let mut el = apply_animated_interactive_style(
@@ -8546,7 +9028,7 @@ impl VetraWindow {
                     let cursor_idx = self.address_input.cursor();
                     let address_line = self.address_line.clone();
                     let address_origin_x = self.address_text_origin_x.clone();
-                    let bounds_probe = make_bounds_probe(item, None);
+                    let bounds_probe = make_bounds_probe(item, visual_dx, None);
                     let drag_start =
                         cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
                             this.begin_toolbar_drag(item, f32::from(event.position.x), cx);
@@ -8660,6 +9142,7 @@ impl VetraWindow {
                     let focus_border_target: Hsla = rgba(0x60a5faff).into();
                     let on_addr_down =
                         cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
                             if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. }) {
                                 this.shortcut_edit = ShortcutEditState::Idle;
                             }
@@ -8747,6 +9230,51 @@ impl VetraWindow {
                     );
                     bar_items.push(wrap_item(addr_box.into_any_element(), true));
                 }
+                ToolbarItem::Spacer => {
+                    let bounds_probe = make_bounds_probe(item, visual_dx, None);
+                    let drag_start =
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                            this.begin_toolbar_drag(item, f32::from(event.position.x), cx);
+                            cx.stop_propagation();
+                        });
+                    let tb_right_down =
+                        cx.listener(|this, _event: &gpui::MouseDownEvent, _window, cx| {
+                            this.right_pressed_toolbar = true;
+                            cx.stop_propagation();
+                        });
+                    let tb_right_up =
+                        cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                            if this.right_pressed_toolbar {
+                                this.right_pressed_toolbar = false;
+                                this.open_toolbar_context_menu(event.position, window, cx);
+                                cx.stop_propagation();
+                            }
+                        });
+                    let spacer = div()
+                        .id("nav-spacer")
+                        .relative()
+                        .w(px(WINDOW_DRAG_HANDLE_MIN_WIDTH_PX))
+                        .h(px(NAV_CONTROL_INNER_HEIGHT_PX + 10.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
+                        .on_mouse_up(gpui::MouseButton::Right, tb_right_up)
+                        .when(customizing, |el| {
+                            el.border_1()
+                                .when(!is_dragged, |e| e.border_dashed())
+                                .border_color(item_customize_border)
+                                .bg(customize_border.opacity(if is_dragged { 0.14 } else { 0.06 }))
+                                .on_mouse_down(gpui::MouseButton::Left, drag_start)
+                        })
+                        .child(bounds_probe);
+                    let slot = div()
+                        .flex_shrink_0()
+                        .pl(px(leading_gap))
+                        .child(spacer);
+                    bar_items.push(wrap_item(slot.into_any_element(), false));
+                }
             }
 
             if item_visible {
@@ -8754,12 +9282,19 @@ impl VetraWindow {
             }
         }
 
-        let url_height_slot = self.measured_url_bar_height.clone();
-        let url_height_probe = canvas(
+        let bar_height_slot = if is_tab_bar {
+            self.measured_tab_bar_height.clone()
+        } else {
+            self.measured_url_bar_height.clone()
+        };
+        let should_measure_height = !is_tab_bar || tab_bar_settled;
+        let bar_height_probe = canvas(
             move |bounds, _window, _cx| {
-                let h = f32::from(bounds.size.height);
-                if h > 4.0 {
-                    url_height_slot.set(h);
+                if should_measure_height {
+                    let h = f32::from(bounds.size.height);
+                    if h > 4.0 {
+                        bar_height_slot.set(h);
+                    }
                 }
             },
             |_bounds, (), _window, _cx| {},
@@ -8781,37 +9316,135 @@ impl VetraWindow {
                 }
             });
 
-        let mut url_bar = apply_style(div().id("url-bar"), &bar_style)
+        let bar_id = if is_tab_bar { "tab-bar" } else { "url-bar" };
+        let mut chrome_bar = apply_style(div().id(bar_id), &bar_style)
             .relative()
+            .w_full()
             .gap(px(0.0))
             .items_center()
+            .when(is_tab_bar, |el| {
+                let url_bar_style = self.stylesheet.resolve(Some("url-bar"), &[]);
+                let (tab_pt, tab_pb) = resolve_tab_bar_vertical_padding(
+                    bar_style.padding,
+                    url_bar_style.padding,
+                    self.settings.tab_bar_above_url_bar,
+                );
+                el.pt(px(tab_pt)).pb(px(tab_pb)).overflow_hidden()
+            })
+            .when(customizing && panel_items.is_empty(), |el| {
+                el.min_h(px(36.0))
+            })
             .on_mouse_down(gpui::MouseButton::Right, bar_right_down)
             .on_mouse_up(gpui::MouseButton::Right, bar_right_up)
-            .child(url_height_probe);
-        for el in bar_items {
-            url_bar = url_bar.child(el);
-        }
-        if reserve_window_controls {
-            let orig_pr = bar_style.padding.map(|p| p.right.max(0.0)).unwrap_or(0.0);
-            url_bar = url_bar
-                .pr(px(orig_pr + WINDOW_CONTROLS_TOTAL_WIDTH_PX))
-                .child(
-                    div()
-                        .id("url-bar-window-drag-area")
-                        .w(px(WINDOW_DRAG_HANDLE_MIN_WIDTH_PX))
-                        .h_full()
-                        .flex_shrink_0()
-                        .window_control_area(WindowControlArea::Drag),
+            .child(bar_height_probe);
+        if customizing {
+            let pulse = toolbar_customize_pulse(elapsed_secs, reduce_motion);
+            let is_dragging_bar = self
+                .chrome_bar_drag
+                .is_some_and(|d| d.bar_is_tab_bar == is_tab_bar);
+            chrome_bar = chrome_bar
+                .border_1()
+                .when(is_dragging_bar, |el| {
+                    el.border_color(customize_drag_border)
+                        .bg(customize_border.opacity(0.08))
+                        .cursor_grabbing()
+                })
+                .when(!is_dragging_bar, |el| {
+                    el.border_dashed()
+                        .border_color(customize_border.opacity(0.32 + 0.36 * pulse))
+                        .cursor_grab()
+                })
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                        let y = f32::from(event.position.y);
+                        this.chrome_bar_drag = Some(ChromeBarDragState {
+                            bar_is_tab_bar: is_tab_bar,
+                            start_y: y,
+                            current_y: y,
+                            dirty: false,
+                        });
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
                 );
+        } else if !self.startup_system_window_frame {
+            let controls_side_for_drag = controls_side;
+            let controls_h_slot = if is_tab_bar {
+                self.measured_tab_bar_height.clone()
+            } else {
+                self.measured_url_bar_height.clone()
+            };
+            chrome_bar = chrome_bar.on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    if this.visual_fullscreen() {
+                        return;
+                    }
+                    if let Some(side) = controls_side_for_drag {
+                        let vp_w = f32::from(window.viewport_size().width);
+                        let ch = controls_h_slot.get().max(24.0);
+                        if window_controls_rect_contains_point(
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            vp_w,
+                            ch,
+                            side,
+                        ) {
+                            // Leave event propagating so gpui passes WM_NCLBUTTONDOWN to DefWindowProcW.
+                            return;
+                        }
+                    }
+                    if event.click_count == 2 {
+                        window.zoom_window();
+                    } else {
+                        request_system_window_move(
+                            this.window_hwnd.load(Ordering::Relaxed),
+                            window,
+                        );
+                    }
+                    cx.stop_propagation();
+                }),
+            );
         }
-        url_bar
+        for el in bar_items {
+            chrome_bar = chrome_bar.child(el);
+        }
+        if let Some(side) = controls_side {
+            match side {
+                WindowControlsSide::Right => {
+                    let orig_pr = bar_style.padding.map(|p| p.right.max(0.0)).unwrap_or(0.0);
+                    chrome_bar = chrome_bar.pr(px(orig_pr + WINDOW_CONTROLS_TOTAL_WIDTH_PX));
+                }
+                WindowControlsSide::Left => {
+                    let orig_pl = bar_style.padding.map(|p| p.left.max(0.0)).unwrap_or(0.0);
+                    chrome_bar = chrome_bar.pl(px(orig_pl + WINDOW_CONTROLS_TOTAL_WIDTH_PX));
+                }
+            }
+            let has_flex_grow_item = panel_items.contains(&ToolbarItem::AddressBar)
+                || panel_items.contains(&ToolbarItem::TabStrip);
+            if is_tab_bar && !has_flex_grow_item {
+                chrome_bar = chrome_bar.child(
+                    div()
+                        .id("window-drag-area")
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h_full(),
+                );
+            }
+        }
+        chrome_bar
     }
 
     fn render_window_controls(
         &self,
         height_px: f32,
+        side: WindowControlsSide,
+        customizing: bool,
+        pulse: f32,
         window: &Window,
-    ) -> gpui::Stateful<gpui::Div> {
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
         let is_light = palette.window_bg.l > 0.5;
         let icon_rest = if is_light {
@@ -8840,6 +9473,9 @@ impl VetraWindow {
         let transparent_bg: Hsla = rgba(0x00000000).into();
         let hover_spring = crate::motion::effects_fast_spring();
         let is_maximized = window.is_maximized();
+        let is_dragging = self.window_controls_drag.is_some();
+        let customize_border: Hsla = rgba(0x60a5faff).into();
+        let customize_drag_border: Hsla = rgba(0x93c5fdff).into();
 
         let make_btn = |id: &'static str,
                         glyph: IconGlyph,
@@ -8856,20 +9492,28 @@ impl VetraWindow {
                 } else {
                     neutral_press_bg
                 };
-                let bg = lerp_hsla(
-                    lerp_hsla(transparent_bg, target_hover_bg, frame.hover),
-                    target_press_bg,
-                    frame.press,
-                );
-                let fg = lerp_hsla(
-                    icon_rest,
-                    if is_close {
-                        close_icon_hover
-                    } else {
-                        icon_hover
-                    },
-                    frame.hover.max(frame.press),
-                );
+                let bg = if customizing {
+                    transparent_bg
+                } else {
+                    lerp_hsla(
+                        lerp_hsla(transparent_bg, target_hover_bg, frame.hover),
+                        target_press_bg,
+                        frame.press,
+                    )
+                };
+                let fg = if customizing {
+                    icon_rest
+                } else {
+                    lerp_hsla(
+                        icon_rest,
+                        if is_close {
+                            close_icon_hover
+                        } else {
+                            icon_hover
+                        },
+                        frame.hover.max(frame.press),
+                    )
+                };
                 #[allow(unused_mut)]
                 let mut btn = div()
                     .id(id)
@@ -8881,50 +9525,109 @@ impl VetraWindow {
                     .justify_center()
                     .bg(bg)
                     .text_color(fg)
-                    .window_control_area(area)
+                    .when(!customizing, |el| el.window_control_area(area))
                     .child(VectorIcon::new(glyph).size(12.0));
                 #[cfg(not(target_os = "windows"))]
-                {
-                    btn = btn.on_click(move |_, window, _| match area {
-                        WindowControlArea::Min => window.minimize_window(),
-                        WindowControlArea::Max => window.zoom_window(),
-                        WindowControlArea::Close => window.remove_window(),
-                        WindowControlArea::Drag => {}
-                    });
+                if !customizing {
+                    btn = btn
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, _| match area {
+                            WindowControlArea::Min => window.minimize_window(),
+                            WindowControlArea::Max => window.zoom_window(),
+                            WindowControlArea::Close => window.remove_window(),
+                            WindowControlArea::Drag => {}
+                        });
                 }
                 btn
             })
             .hover_spring(Some(hover_spring))
         };
 
-        div()
+        let btn_min = make_btn(
+            "window-btn-min",
+            IconGlyph::WindowMinimize,
+            WindowControlArea::Min,
+            false,
+        );
+        let btn_max = make_btn(
+            "window-btn-max",
+            if is_maximized {
+                IconGlyph::WindowRestore
+            } else {
+                IconGlyph::WindowMaximize
+            },
+            WindowControlArea::Max,
+            false,
+        );
+        let btn_close = make_btn(
+            "window-btn-close",
+            IconGlyph::WindowClose,
+            WindowControlArea::Close,
+            true,
+        );
+
+        let mut container = div()
             .id("window-controls")
             .h(px(height_px.max(24.0)))
             .flex()
             .flex_row()
-            .items_center()
-            .child(make_btn(
-                "window-btn-min",
-                IconGlyph::WindowMinimize,
-                WindowControlArea::Min,
-                false,
-            ))
-            .child(make_btn(
-                "window-btn-max",
-                if is_maximized {
-                    IconGlyph::WindowRestore
-                } else {
-                    IconGlyph::WindowMaximize
-                },
-                WindowControlArea::Max,
-                false,
-            ))
-            .child(make_btn(
-                "window-btn-close",
-                IconGlyph::WindowClose,
-                WindowControlArea::Close,
-                true,
-            ))
+            .items_center();
+        container = match side {
+            WindowControlsSide::Right => container.child(btn_min).child(btn_max).child(btn_close),
+            WindowControlsSide::Left => container.child(btn_close).child(btn_min).child(btn_max),
+        };
+
+        if customizing {
+            container = container
+                .rounded(px(6.0))
+                .border_1()
+                .when(is_dragging, |el| {
+                    el.border_color(customize_drag_border)
+                        .bg(customize_border.opacity(0.12))
+                        .cursor_grabbing()
+                })
+                .when(!is_dragging, |el| {
+                    el.border_dashed()
+                        .border_color(customize_border.opacity(0.42 + 0.44 * pulse))
+                        .cursor_grab()
+                })
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                        let x = f32::from(event.position.x);
+                        let vp_w = f32::from(window.viewport_size().width);
+                        let side = this.settings.window_controls_side;
+                        let anchor_x = match side {
+                            WindowControlsSide::Left => 0.0,
+                            WindowControlsSide::Right => {
+                                (vp_w - WINDOW_CONTROLS_TOTAL_WIDTH_PX).max(0.0)
+                            }
+                        };
+                        let grab_offset_x = (x - anchor_x).clamp(0.0, WINDOW_CONTROLS_TOTAL_WIDTH_PX);
+                        this.window_controls_drag = Some(WindowControlsDragState {
+                            grab_offset_x,
+                            current_x: x,
+                            initial_side: side,
+                        });
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                );
+            if let Some(drag) = self.window_controls_drag {
+                let vp_w = f32::from(window.viewport_size().width);
+                let dx = compute_window_controls_drag_dx(
+                    side,
+                    vp_w,
+                    drag.current_x,
+                    drag.grab_offset_x,
+                );
+                container = container.relative().left(px(dx));
+                return deferred(container).with_priority(6).into_any_element();
+            }
+        }
+        container.into_any_element()
     }
 
     fn render_viewport_slot(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -9438,6 +10141,38 @@ impl Render for VetraWindow {
                     this.nav_press_state = None;
                     *this.nav_hold_task.borrow_mut() = None;
                     *this.tab_scroll_hold_task.borrow_mut() = None;
+                    if let Some(drag) = this.window_controls_drag.take() {
+                        if drag.initial_side != this.settings.window_controls_side {
+                            if let Err(err) =
+                                this.settings.save_to_file(&this.config.settings_path)
+                            {
+                                warn!(%err, path = %this.config.settings_path.display(), "Failed to save settings");
+                            }
+                            if let Some(bar) = this.customize_toolbar_bar_window {
+                                let is_default = is_toolbar_layout_default(&this.settings);
+                                let _ = bar.update(cx, |view, _win, cx| {
+                                    view.set_is_default_order(is_default, cx);
+                                });
+                            }
+                        }
+                        cx.notify();
+                    }
+                    if let Some(drag) = this.chrome_bar_drag.take() {
+                        if drag.dirty {
+                            if let Err(err) =
+                                this.settings.save_to_file(&this.config.settings_path)
+                            {
+                                warn!(%err, path = %this.config.settings_path.display(), "Failed to save settings");
+                            }
+                            if let Some(bar) = this.customize_toolbar_bar_window {
+                                let is_default = is_toolbar_layout_default(&this.settings);
+                                let _ = bar.update(cx, |view, _win, cx| {
+                                    view.set_is_default_order(is_default, cx);
+                                });
+                            }
+                        }
+                        cx.notify();
+                    }
                     if let Some(drag) = this.toolbar_drag.take() {
                         if let Some(slot_left) = this
                             .toolbar_item_bounds
@@ -9461,8 +10196,7 @@ impl Render for VetraWindow {
                                 warn!(%err, path = %this.config.settings_path.display(), "Failed to save settings");
                             }
                             if let Some(bar) = this.customize_toolbar_bar_window {
-                                let is_default =
-                                    this.settings.url_bar_items == ToolbarItem::DEFAULT_ORDER;
+                                let is_default = is_toolbar_layout_default(&this.settings);
                                 let _ = bar.update(cx, |view, _win, cx| {
                                     view.set_is_default_order(is_default, cx);
                                 });
@@ -9544,34 +10278,76 @@ impl Render for VetraWindow {
             let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
             let tab_bar_visible = self.state.is_panel_visible("tab-bar");
 
-            // Respect CSS `order` on panels (#tab-bar vs #url-bar).
+            // Respect user-chosen panel order (settings.tab_bar_above_url_bar) with CSS fallback.
             let tab_bar_rendered = self.tab_bar_slide.should_render_panel();
-            let tab_bar_order = self
-                .stylesheet
-                .resolve(Some("tab-bar"), &[])
-                .order
-                .unwrap_or(1);
+            let (default_tab_order, default_url_order) = if self.settings.tab_bar_above_url_bar {
+                (1, 2)
+            } else {
+                (2, 1)
+            };
+            let tab_bar_order = default_tab_order;
             let url_bar_visible = self.state.is_panel_visible("url-bar");
-            let url_bar_order = self
-                .stylesheet
-                .resolve(Some("url-bar"), &[])
-                .order
-                .unwrap_or(2);
+            let url_bar_order = default_url_order;
             let frameless = !self.startup_system_window_frame;
-            let tab_bar_is_top = tab_bar_rendered && (!url_bar_visible || tab_bar_order <= url_bar_order);
+            let tab_bar_is_top =
+                tab_bar_rendered && (!url_bar_visible || tab_bar_order <= url_bar_order);
             let controls_on_tab_bar = frameless && tab_bar_is_top;
             let controls_on_url_bar = frameless && !tab_bar_is_top && url_bar_visible;
+            let active_controls_side = if frameless {
+                Some(self.settings.window_controls_side)
+            } else {
+                None
+            };
+            let tab_bar_controls_side = if controls_on_tab_bar {
+                active_controls_side
+            } else {
+                None
+            };
+            let url_bar_controls_side = if controls_on_url_bar {
+                active_controls_side
+            } else {
+                None
+            };
 
-            let mut chrome_panels: Vec<(i32, AnyElement)> = Vec::new();
-            if tab_bar_rendered {
-                let tab_bar_el = self.render_tab_bar(
+            let tab_strip_in_tab_bar = self.settings.tab_bar_items.contains(&ToolbarItem::TabStrip);
+            let tab_strip_in_url_bar = self.settings.url_bar_items.contains(&ToolbarItem::TabStrip);
+            let tab_strip_controls_side = if tab_strip_in_tab_bar {
+                tab_bar_controls_side
+            } else if tab_strip_in_url_bar {
+                url_bar_controls_side
+            } else {
+                None
+            };
+            let built_tab_strip = if (tab_bar_rendered && tab_strip_in_tab_bar)
+                || (url_bar_visible && tab_strip_in_url_bar)
+            {
+                Some(self.render_tab_strip_widget(
                     viewport_width_px,
                     scale_factor,
                     now,
                     reduce_motion,
-                    tab_bar_settled,
-                    controls_on_tab_bar,
+                    tab_strip_controls_side,
                     window,
+                    cx,
+                ))
+            } else {
+                None
+            };
+            let (tab_bar_strip, url_bar_strip) = if tab_strip_in_tab_bar {
+                (built_tab_strip, None)
+            } else {
+                (None, built_tab_strip)
+            };
+
+            let mut chrome_panels: Vec<(i32, AnyElement)> = Vec::new();
+            if tab_bar_rendered {
+                let tab_bar_el = self.render_chrome_panel(
+                    ChromePanel::TabBar,
+                    tab_bar_strip,
+                    tab_bar_controls_side,
+                    tab_bar_settled,
+                    now,
+                    reduce_motion,
                     cx,
                 );
                 let panel_el: AnyElement = if tab_bar_settled {
@@ -9596,8 +10372,16 @@ impl Render for VetraWindow {
             if url_bar_visible {
                 chrome_panels.push((
                     url_bar_order,
-                    self.render_url_bar(controls_on_url_bar, now, reduce_motion, cx)
-                        .into_any_element(),
+                    self.render_chrome_panel(
+                        ChromePanel::UrlBar,
+                        url_bar_strip,
+                        url_bar_controls_side,
+                        tab_bar_settled,
+                        now,
+                        reduce_motion,
+                        cx,
+                    )
+                    .into_any_element(),
                 ));
             }
             chrome_panels.sort_by_key(|(order, _)| *order);
@@ -9622,8 +10406,54 @@ impl Render for VetraWindow {
             .absolute()
             .inset_0();
 
+            let chrome_controls_side = if frameless {
+                Some(self.settings.window_controls_side)
+            } else {
+                None
+            };
+            let chrome_controls_h = if controls_on_tab_bar {
+                if tab_bar_settled {
+                    self.measured_tab_bar_height.get()
+                } else {
+                    self.measured_url_bar_height.get()
+                        + (self.measured_tab_bar_height.get() - self.measured_url_bar_height.get())
+                            * tab_bar_phase
+                }
+            } else {
+                self.measured_url_bar_height.get()
+            }
+            .max(24.0);
             let mut chrome = apply_style(div(), &chrome_style)
                 .relative()
+                .when(!self.customize_toolbar_active && frameless && !visual_fullscreen, |el| {
+                    el.on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            if let Some(side) = chrome_controls_side {
+                                let vp_w = f32::from(window.viewport_size().width);
+                                if window_controls_rect_contains_point(
+                                    f32::from(event.position.x),
+                                    f32::from(event.position.y),
+                                    vp_w,
+                                    chrome_controls_h,
+                                    side,
+                                ) {
+                                    // Leave event propagating so gpui passes WM_NCLBUTTONDOWN to DefWindowProcW.
+                                    return;
+                                }
+                            }
+                            if event.click_count == 2 {
+                                window.zoom_window();
+                            } else {
+                                request_system_window_move(
+                                    this.window_hwnd.load(Ordering::Relaxed),
+                                    window,
+                                );
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                })
                 .child(chrome_bounds_probe);
             for (_, panel) in chrome_panels {
                 chrome = chrome.child(panel);
@@ -9647,25 +10477,42 @@ impl Render for VetraWindow {
                 } else {
                     url_h
                 };
+                let side = self.settings.window_controls_side;
                 #[cfg(target_os = "windows")]
                 {
                     let sf = window.scale_factor();
                     update_window_controls_hit_rect(
-                        !visual_fullscreen,
+                        !visual_fullscreen && !self.customize_toolbar_active,
                         controls_h.max(24.0) * sf,
                         WINDOW_CONTROL_BTN_WIDTH_PX * sf,
+                        side == WindowControlsSide::Left,
                     );
                 }
-                chrome = chrome.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .child(self.render_window_controls(controls_h, window)),
-                );
+                let controls_pulse = if self.customize_toolbar_active {
+                    let elapsed = self
+                        .customize_toolbar_started_at
+                        .map(|start| now.saturating_duration_since(start).as_secs_f32())
+                        .unwrap_or(0.0);
+                    toolbar_customize_pulse(elapsed, reduce_motion)
+                } else {
+                    0.5
+                };
+                let mut controls_anchor = div().absolute().top_0();
+                controls_anchor = match side {
+                    WindowControlsSide::Right => controls_anchor.right_0(),
+                    WindowControlsSide::Left => controls_anchor.left_0(),
+                };
+                chrome = chrome.child(controls_anchor.child(self.render_window_controls(
+                    controls_h,
+                    side,
+                    self.customize_toolbar_active,
+                    controls_pulse,
+                    window,
+                    cx,
+                )));
             } else {
                 #[cfg(target_os = "windows")]
-                update_window_controls_hit_rect(false, 0.0, 0.0);
+                update_window_controls_hit_rect(false, 0.0, 0.0, false);
             }
             if chrome_reveal_settled {
                 root = root.child(chrome);
@@ -13198,7 +14045,7 @@ mod tests {
     #[test]
     fn toolbar_drag_visual_offset_stays_glued_across_swaps_and_slide_spring_settles() {
         use super::{
-            ToolbarDragState, ToolbarSlideOffset, compute_toolbar_drag_visual_dx,
+            ChromePanel, ToolbarDragState, ToolbarSlideOffset, compute_toolbar_drag_visual_dx,
             predict_toolbar_slot_lefts,
         };
         use vetra_core::ToolbarItem;
@@ -13206,6 +14053,7 @@ mod tests {
         // Grab Back (left=8, width=32) at cursor x=20 (grab_offset=12).
         let mut drag = ToolbarDragState {
             item: ToolbarItem::Back,
+            panel: ChromePanel::UrlBar,
             grab_offset_x: 12.0,
             current_x: 65.0,
             dirty: false,
@@ -13260,5 +14108,179 @@ mod tests {
         }
         assert!(settled);
         assert_eq!(slide.x, 0.0);
+    }
+
+    #[test]
+    fn window_controls_drag_stays_glued_across_side_flip() {
+        use super::{WINDOW_CONTROLS_TOTAL_WIDTH_PX, compute_window_controls_drag_dx};
+        use vetra_core::WindowControlsSide;
+
+        let vp_w = 1000.0;
+        let max_left = vp_w - WINDOW_CONTROLS_TOTAL_WIDTH_PX;
+        // Grab controls near their center (offset = 68px from left edge).
+        let grab_offset_x = 68.0;
+
+        // Just before crossing midpoint (side = Right, anchor = max_left).
+        let cur_before = 501.0;
+        let dx_before = compute_window_controls_drag_dx(
+            WindowControlsSide::Right,
+            vp_w,
+            cur_before,
+            grab_offset_x,
+        );
+        let visual_before = max_left + dx_before;
+
+        // Just after crossing midpoint (side flips to Left, anchor = 0).
+        let cur_after = 499.0;
+        let dx_after = compute_window_controls_drag_dx(
+            WindowControlsSide::Left,
+            vp_w,
+            cur_after,
+            grab_offset_x,
+        );
+        let visual_after = 0.0 + dx_after;
+
+        // Visual left tracks the cursor 1:1 across the anchor flip with zero teleport.
+        assert!((visual_before - (cur_before - grab_offset_x)).abs() < 1e-4);
+        assert!((visual_after - (cur_after - grab_offset_x)).abs() < 1e-4);
+        assert!((visual_before - visual_after - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn tab_bar_vertical_padding_swaps_cleanly_when_below_url_bar() {
+        use super::resolve_tab_bar_vertical_padding;
+        use vetra_core::style::Edges;
+
+        let tab_pad = Some(Edges {
+            top: 8.0,
+            right: 8.0,
+            bottom: 0.0,
+            left: 8.0,
+        });
+        let url_pad = Some(Edges {
+            top: 6.0,
+            right: 8.0,
+            bottom: 6.0,
+            left: 8.0,
+        });
+
+        assert_eq!(
+            resolve_tab_bar_vertical_padding(tab_pad, url_pad, true),
+            (8.0, 0.0)
+        );
+        assert_eq!(
+            resolve_tab_bar_vertical_padding(tab_pad, url_pad, false),
+            (0.0, 6.0)
+        );
+    }
+
+    #[test]
+    fn compute_toolbar_insert_index_finds_slot_across_panel_bounds() {
+        use super::compute_toolbar_insert_index;
+        use vetra_core::ToolbarItem;
+
+        let items = vec![ToolbarItem::Back, ToolbarItem::TabStrip, ToolbarItem::Menu];
+        let bounds = vec![
+            (ToolbarItem::Back, 8.0, 32.0),
+            (ToolbarItem::TabStrip, 46.0, 400.0),
+            (ToolbarItem::Menu, 452.0, 32.0),
+        ];
+
+        assert_eq!(compute_toolbar_insert_index(&items, 10.0, &bounds), 0);
+        assert_eq!(compute_toolbar_insert_index(&items, 100.0, &bounds), 1);
+        assert_eq!(compute_toolbar_insert_index(&items, 460.0, &bounds), 2);
+        assert_eq!(compute_toolbar_insert_index(&items, 600.0, &bounds), 3);
+    }
+
+    #[test]
+    fn toolbar_resting_x_recovers_actual_slot_after_cross_panel_move() {
+        use super::{
+            ChromePanel, ToolbarDragState, compute_toolbar_drag_visual_dx,
+            resolve_toolbar_item_resting_x,
+        };
+        use vetra_core::ToolbarItem;
+
+        // Spacer was grabbed at x=820 on the bottom bar (old slot_left=808, grab_offset=12).
+        let drag = ToolbarDragState {
+            item: ToolbarItem::Spacer,
+            panel: ChromePanel::TabBar,
+            grab_offset_x: 12.0,
+            current_x: 820.0,
+            dirty: true,
+        };
+        let stale_slot_left = 808.0;
+        let stale_visual_dx = compute_toolbar_drag_visual_dx(drag, stale_slot_left);
+        // After transferring onto the top bar next to a flex TabStrip, GPUI placed the slot at x=612.
+        let actual_slot_left = 612.0;
+        let painted_x = actual_slot_left + stale_visual_dx;
+
+        // Subtracting the exact applied offset recovers the true new slot coordinate (612),
+        // so the next frame's visual_dx pins the item exactly under the cursor (808).
+        let recovered_slot_left = resolve_toolbar_item_resting_x(painted_x, stale_visual_dx);
+        assert!((recovered_slot_left - actual_slot_left).abs() < 1e-4);
+
+        let corrected_visual_dx = compute_toolbar_drag_visual_dx(drag, recovered_slot_left);
+        let corrected_painted_x = actual_slot_left + corrected_visual_dx;
+        assert!((corrected_painted_x - (drag.current_x - drag.grab_offset_x)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn window_controls_rect_excludes_clicks_from_empty_area_drag() {
+        use super::{WINDOW_CONTROLS_TOTAL_WIDTH_PX, window_controls_rect_contains_point};
+        use vetra_core::WindowControlsSide;
+
+        let vp_w = 1000.0;
+        let ch = 36.0;
+        let right_left = vp_w - WINDOW_CONTROLS_TOTAL_WIDTH_PX;
+        assert!(window_controls_rect_contains_point(
+            right_left,
+            0.0,
+            vp_w,
+            ch,
+            WindowControlsSide::Right
+        ));
+        assert!(window_controls_rect_contains_point(
+            vp_w - 1.0,
+            ch - 1.0,
+            vp_w,
+            ch,
+            WindowControlsSide::Right
+        ));
+        assert!(!window_controls_rect_contains_point(
+            right_left - 1.0,
+            10.0,
+            vp_w,
+            ch,
+            WindowControlsSide::Right
+        ));
+        assert!(!window_controls_rect_contains_point(
+            right_left + 10.0,
+            ch,
+            vp_w,
+            ch,
+            WindowControlsSide::Right
+        ));
+
+        assert!(window_controls_rect_contains_point(
+            0.0,
+            0.0,
+            vp_w,
+            ch,
+            WindowControlsSide::Left
+        ));
+        assert!(window_controls_rect_contains_point(
+            WINDOW_CONTROLS_TOTAL_WIDTH_PX - 1.0,
+            ch - 1.0,
+            vp_w,
+            ch,
+            WindowControlsSide::Left
+        ));
+        assert!(!window_controls_rect_contains_point(
+            WINDOW_CONTROLS_TOTAL_WIDTH_PX,
+            10.0,
+            vp_w,
+            ch,
+            WindowControlsSide::Left
+        ));
     }
 }

@@ -789,6 +789,7 @@ impl Render for ToolbarContextMenuView {
 /// buttons shown while toolbar customization mode is active, so entering/exiting customization
 /// never shifts the page.
 pub struct CustomizeToolbarBarView {
+    focus_handle: FocusHandle,
     palette: UiPalette,
     language: Language,
     is_default_order: bool,
@@ -804,9 +805,10 @@ impl CustomizeToolbarBarView {
         on_reset: Rc<dyn Fn(&mut App)>,
         on_done: Rc<dyn Fn(&mut App)>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            focus_handle: cx.focus_handle(),
             palette,
             language,
             is_default_order,
@@ -860,6 +862,7 @@ impl Render for CustomizeToolbarBarView {
             }));
         }
 
+        let on_done_key = on_done.clone();
         let done_btn = Button::new("customize-toolbar-done", strings.toolbar_customize_done)
             .palette(p)
             .primary()
@@ -871,6 +874,20 @@ impl Render for CustomizeToolbarBarView {
 
         div()
             .id("customize-toolbar-floating-bar")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(move |_this, event: &KeyDownEvent, window, cx| {
+                let ks = &event.keystroke;
+                if !ks.modifiers.control
+                    && !ks.modifiers.platform
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.shift
+                    && ks.key.eq_ignore_ascii_case("escape")
+                {
+                    window.remove_window();
+                    on_done_key(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .size_full()
             .rounded(px(8.0))
             .border_1()
