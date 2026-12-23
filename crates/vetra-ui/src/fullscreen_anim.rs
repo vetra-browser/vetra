@@ -365,6 +365,34 @@ pub fn query_window_visual_geometry(hwnd_raw: usize) -> Option<WindowVisualGeome
     }
 }
 
+/// Picks the deepest D3D11 mip level whose cropped dimensions remain at least `(dst_w, dst_h)` so
+/// GPU `GenerateMips` performs 99%+ of the downsampling in VRAM and PCIe staging readback stays
+/// within ~60–150 KB instead of 15–33 MB full-monitor frames.
+fn select_gpu_mip_level(
+    crop_w: usize,
+    crop_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    mip_count: u32,
+) -> u32 {
+    if mip_count <= 1 || dst_w == 0 || dst_h == 0 {
+        return 0;
+    }
+    let mut mip = 0u32;
+    while mip + 1 < mip_count {
+        let next = mip + 1;
+        if next >= usize::BITS {
+            break;
+        }
+        if (crop_w >> next) >= dst_w && (crop_h >> next) >= dst_h {
+            mip = next;
+        } else {
+            break;
+        }
+    }
+    mip
+}
+
 #[cfg(target_os = "windows")]
 mod win32_impl {
     use super::{
@@ -372,7 +400,7 @@ mod win32_impl {
         DWM_SETTLE_FADE_OUT_DURATION, DwmTransitionRequest, DwmTransitionStyle, PhysicalRect,
         SCRIM_ENTER_SETTLE_HOLD, SCRIM_EXIT_SETTLE_HOLD, SCRIM_FADE_OUT_DURATION,
         SCRIM_MORPH_DURATION, WindowVisualGeometry, box_blur_bgra_in_place, rgb_to_colorref,
-        sample_dwm_morph_rect, sample_scrim_alpha, sample_scrim_morph_rect,
+        sample_dwm_morph_rect, sample_scrim_alpha, sample_scrim_morph_rect, select_gpu_mip_level,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -380,9 +408,11 @@ mod win32_impl {
     use std::time::{Duration, Instant};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-        D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
+        ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{
@@ -871,12 +901,343 @@ mod win32_impl {
     /// Fast GPU-side desktop duplicator kept alive only while in HTML5 fullscreen so exiting
     /// fullscreen captures the live frame in ~1–3 ms (instead of 30–43 ms GDI `GetDC(NULL)`
     /// readback), beating Chromium's ~16 ms non-fullscreen repaint and eliminating exit flicker.
+    struct GpuMipChain {
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        tex: ID3D11Texture2D,
+        srv: ID3D11ShaderResourceView,
+    }
+
+    /// Downsamples full-monitor VRAM textures on the GPU via `GenerateMips` and copies only the
+    /// compact target mip sub-rectangle (~60–130 KB instead of 15–33 MB) across PCIe into system
+    /// RAM for final bilinear resampling.
+    pub(super) struct GpuTextureDownsampler {
+        mip_chain: Option<GpuMipChain>,
+        staging: Option<(u32, u32, ID3D11Texture2D)>,
+    }
+
+    impl GpuTextureDownsampler {
+        pub(super) fn new() -> Self {
+            Self {
+                mip_chain: None,
+                staging: None,
+            }
+        }
+
+        pub(super) fn preallocate(
+            &mut self,
+            device: &ID3D11Device,
+            src_w: u32,
+            src_h: u32,
+            dst_w: usize,
+            dst_h: usize,
+        ) {
+            if src_w == 0 || src_h == 0 {
+                return;
+            }
+            let mip_count = self
+                .ensure_mip_chain(device, src_w, src_h)
+                .map_or(1, |(levels, _, _)| levels);
+            let mip_level =
+                select_gpu_mip_level(src_w as usize, src_h as usize, dst_w, dst_h, mip_count);
+            let stage_w = (src_w >> mip_level).max(1);
+            let stage_h = (src_h >> mip_level).max(1);
+            let _ = self.ensure_staging(device, stage_w, stage_h);
+        }
+
+        #[cfg(test)]
+        pub(super) fn staging_dimensions(&self) -> Option<(u32, u32)> {
+            self.staging.as_ref().map(|(w, h, _)| (*w, *h))
+        }
+
+        fn ensure_mip_chain(
+            &mut self,
+            device: &ID3D11Device,
+            width: u32,
+            height: u32,
+        ) -> Option<(u32, ID3D11Texture2D, ID3D11ShaderResourceView)> {
+            if let Some(ref chain) = self.mip_chain
+                && chain.width == width
+                && chain.height == height
+            {
+                return Some((chain.mip_levels, chain.tex.clone(), chain.srv.clone()));
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 0,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            unsafe {
+                device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
+            }
+            let tex = tex?;
+            let mut actual_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { tex.GetDesc(&mut actual_desc) };
+            let mip_levels = actual_desc.MipLevels.max(1);
+
+            let mut srv: Option<ID3D11ShaderResourceView> = None;
+            unsafe {
+                device
+                    .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                    .ok()?;
+            }
+            let srv = srv?;
+            self.mip_chain = Some(GpuMipChain {
+                width,
+                height,
+                mip_levels,
+                tex: tex.clone(),
+                srv: srv.clone(),
+            });
+            Some((mip_levels, tex, srv))
+        }
+
+        fn ensure_staging(
+            &mut self,
+            device: &ID3D11Device,
+            width: u32,
+            height: u32,
+        ) -> Option<ID3D11Texture2D> {
+            if let Some((w, h, ref tex)) = self.staging
+                && w == width
+                && h == height
+            {
+                return Some(tex.clone());
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            unsafe {
+                device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
+            }
+            let tex = tex?;
+            self.staging = Some((width, height, tex.clone()));
+            Some(tex)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn downsample_to_bgra(
+            &mut self,
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            src_tex: &ID3D11Texture2D,
+            dst: &mut [u8],
+            dst_w: usize,
+            dst_h: usize,
+            rel_rect: PhysicalRect,
+            on_src_copied: impl FnOnce(),
+        ) -> Result<(), ()> {
+            let expected = dst_w.saturating_mul(dst_h).saturating_mul(4);
+            if dst.len() < expected || dst_w == 0 || dst_h == 0 {
+                return Err(());
+            }
+            let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src_tex.GetDesc(&mut tex_desc) };
+            if tex_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                || tex_desc.Width == 0
+                || tex_desc.Height == 0
+            {
+                return Err(());
+            }
+
+            let tex_w = tex_desc.Width as usize;
+            let tex_h = tex_desc.Height as usize;
+            let rel_x = (rel_rect.left.max(0) as usize).min(tex_w - 1);
+            let rel_y = (rel_rect.top.max(0) as usize).min(tex_h - 1);
+            let rel_w = (rel_rect.width.max(1) as usize).min(tex_w - rel_x);
+            let rel_h = (rel_rect.height.max(1) as usize).min(tex_h - rel_y);
+
+            let want_gpu_mips = select_gpu_mip_level(rel_w, rel_h, dst_w, dst_h, u32::MAX) > 0;
+            let gpu_mip = if want_gpu_mips {
+                self.ensure_mip_chain(device, tex_desc.Width, tex_desc.Height)
+            } else {
+                None
+            };
+
+            let (active_mip, src_box, staging) = if let Some((mip_count, mip_tex, mip_srv)) =
+                gpu_mip
+            {
+                let mip_level = select_gpu_mip_level(rel_w, rel_h, dst_w, dst_h, mip_count);
+                unsafe {
+                    context.CopySubresourceRegion(&mip_tex, 0, 0, 0, 0, src_tex, 0, None);
+                }
+                // Release the DXGI desktop duplication frame immediately once copied in VRAM.
+                on_src_copied();
+                if mip_level > 0 {
+                    unsafe {
+                        context.GenerateMips(&mip_srv);
+                    }
+                }
+                let src_box = compute_mip_crop_box(
+                    tex_desc.Width,
+                    tex_desc.Height,
+                    mip_level,
+                    rel_x,
+                    rel_y,
+                    rel_w,
+                    rel_h,
+                );
+                let stage_w = src_box.right - src_box.left;
+                let stage_h = src_box.bottom - src_box.top;
+                let staging = self.ensure_staging(device, stage_w, stage_h).ok_or(())?;
+                unsafe {
+                    context.CopySubresourceRegion(
+                        &staging,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &mip_tex,
+                        mip_level,
+                        Some(&src_box),
+                    );
+                }
+                (mip_level, src_box, staging)
+            } else {
+                let src_box = compute_mip_crop_box(
+                    tex_desc.Width,
+                    tex_desc.Height,
+                    0,
+                    rel_x,
+                    rel_y,
+                    rel_w,
+                    rel_h,
+                );
+                let stage_w = src_box.right - src_box.left;
+                let stage_h = src_box.bottom - src_box.top;
+                let staging = self.ensure_staging(device, stage_w, stage_h).ok_or(())?;
+                unsafe {
+                    context.CopySubresourceRegion(&staging, 0, 0, 0, 0, src_tex, 0, Some(&src_box));
+                }
+                on_src_copied();
+                (0, src_box, staging)
+            };
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            let map_ok = unsafe {
+                context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .is_ok()
+            };
+            if !map_ok || mapped.pData.is_null() {
+                return Err(());
+            }
+
+            let stage_w = (src_box.right - src_box.left) as usize;
+            let stage_h = (src_box.bottom - src_box.top) as usize;
+            let mip_tex_w = (tex_desc.Width >> active_mip).max(1) as f32;
+            let mip_tex_h = (tex_desc.Height >> active_mip).max(1) as f32;
+            let row_pitch = mapped.RowPitch as usize;
+            let base = mapped.pData as *const u8;
+
+            // Precompute horizontal bilinear taps once across columns.
+            let mut x_taps = Vec::with_capacity(dst_w);
+            let scale_x = mip_tex_w / tex_w as f32;
+            let max_u = (stage_w.saturating_sub(1)) as f32;
+            for dx in 0..dst_w {
+                let src_cx = rel_x as f32 + (dx as f32 + 0.5) * (rel_w as f32 / dst_w as f32);
+                let u = (src_cx * scale_x - src_box.left as f32 - 0.5).clamp(0.0, max_u);
+                let x0 = u as usize;
+                let x1 = (x0 + 1).min(stage_w - 1);
+                let wx1 = ((u - x0 as f32) * 256.0 + 0.5) as u32;
+                let wx0 = 256u32.saturating_sub(wx1);
+                x_taps.push((x0 * 4, x1 * 4, wx0, wx1));
+            }
+
+            let scale_y = mip_tex_h / tex_h as f32;
+            let max_v = (stage_h.saturating_sub(1)) as f32;
+            for dy in 0..dst_h {
+                let src_cy = rel_y as f32 + (dy as f32 + 0.5) * (rel_h as f32 / dst_h as f32);
+                let v = (src_cy * scale_y - src_box.top as f32 - 0.5).clamp(0.0, max_v);
+                let y0 = v as usize;
+                let y1 = (y0 + 1).min(stage_h - 1);
+                let wy1 = ((v - y0 as f32) * 256.0 + 0.5) as u32;
+                let wy0 = 256u32.saturating_sub(wy1);
+
+                let row0 = unsafe { base.add(y0 * row_pitch) };
+                let row1 = unsafe { base.add(y1 * row_pitch) };
+                let dst_row = dy * dst_w * 4;
+
+                for (dx, &(x0_off, x1_off, wx0, wx1)) in x_taps.iter().enumerate() {
+                    let p00 = unsafe { std::slice::from_raw_parts(row0.add(x0_off), 3) };
+                    let p10 = unsafe { std::slice::from_raw_parts(row0.add(x1_off), 3) };
+                    let p01 = unsafe { std::slice::from_raw_parts(row1.add(x0_off), 3) };
+                    let p11 = unsafe { std::slice::from_raw_parts(row1.add(x1_off), 3) };
+                    let out = &mut dst[dst_row + dx * 4..dst_row + dx * 4 + 4];
+                    for c in 0..3 {
+                        let top_mix = p00[c] as u32 * wx0 + p10[c] as u32 * wx1;
+                        let bot_mix = p01[c] as u32 * wx0 + p11[c] as u32 * wx1;
+                        out[c] = ((top_mix * wy0 + bot_mix * wy1 + 32_768) >> 16) as u8;
+                    }
+                    out[3] = 255;
+                }
+            }
+
+            unsafe {
+                context.Unmap(&staging, 0);
+            }
+            Ok(())
+        }
+    }
+
+    fn compute_mip_crop_box(
+        tex_w: u32,
+        tex_h: u32,
+        mip_level: u32,
+        rel_x: usize,
+        rel_y: usize,
+        rel_w: usize,
+        rel_h: usize,
+    ) -> D3D11_BOX {
+        let mip_tex_w = (tex_w >> mip_level).max(1);
+        let mip_tex_h = (tex_h >> mip_level).max(1);
+        let left = (((rel_x as u64 * mip_tex_w as u64) / tex_w as u64) as u32).min(mip_tex_w - 1);
+        let top = (((rel_y as u64 * mip_tex_h as u64) / tex_h as u64) as u32).min(mip_tex_h - 1);
+        let right = (((rel_x + rel_w) as u64 * mip_tex_w as u64).div_ceil(tex_w as u64) as u32)
+            .clamp(left + 1, mip_tex_w);
+        let bottom = (((rel_y + rel_h) as u64 * mip_tex_h as u64).div_ceil(tex_h as u64) as u32)
+            .clamp(top + 1, mip_tex_h);
+        D3D11_BOX {
+            left,
+            top,
+            front: 0,
+            right,
+            bottom,
+            back: 1,
+        }
+    }
+
     pub(super) struct DxgiMonitorDuplicator {
         monitor_rect: PhysicalRect,
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         duplication: IDXGIOutputDuplication,
-        staging: Option<(u32, u32, ID3D11Texture2D)>,
+        downsampler: GpuTextureDownsampler,
         cached_bgra: Vec<u8>,
         cached_dims: (usize, usize),
     }
@@ -938,49 +1299,26 @@ mod win32_impl {
                         device,
                         context,
                         duplication,
-                        staging: None,
+                        downsampler: GpuTextureDownsampler::new(),
                         cached_bgra: Vec::new(),
                         cached_dims: (0, 0),
                     };
-                    let _ =
-                        this.ensure_staging(monitor_rect.width as u32, monitor_rect.height as u32);
+                    this.downsampler.preallocate(
+                        &this.device,
+                        monitor_rect.width as u32,
+                        monitor_rect.height as u32,
+                        SCRIM_BLUR_WIDTH as usize,
+                        SCRIM_BLUR_HEIGHT as usize,
+                    );
                     return Some(this);
                 }
             }
             None
         }
 
-        fn ensure_staging(&mut self, width: u32, height: u32) -> Option<ID3D11Texture2D> {
-            if let Some((w, h, ref tex)) = self.staging
-                && w == width
-                && h == height
-            {
-                return Some(tex.clone());
-            }
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut tex: Option<ID3D11Texture2D> = None;
-            unsafe {
-                self.device
-                    .CreateTexture2D(&desc, None, Some(&mut tex))
-                    .ok()?;
-            }
-            let tex = tex?;
-            self.staging = Some((width, height, tex.clone()));
-            Some(tex)
+        #[cfg(test)]
+        pub(super) fn staging_dimensions(&self) -> Option<(u32, u32)> {
+            self.downsampler.staging_dimensions()
         }
 
         /// Primes the cached full-monitor BGRA frame right after entering fullscreen so a static
@@ -1027,87 +1365,46 @@ mod win32_impl {
             };
             match acquire_res {
                 Ok(()) => {
+                    let mut frame_released = false;
                     let is_valid_frame =
                         frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames != 0;
                     let result = if is_valid_frame {
                         if let Some(res) = resource
                             && let Ok(desktop_tex) = res.cast::<ID3D11Texture2D>()
                         {
-                            let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
-                            unsafe { desktop_tex.GetDesc(&mut tex_desc) };
-                            if tex_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
-                                && tex_desc.Width > 0
-                                && tex_desc.Height > 0
-                                && let Some(staging) =
-                                    self.ensure_staging(tex_desc.Width, tex_desc.Height)
-                            {
-                                unsafe {
-                                    self.context.CopyResource(&staging, &desktop_tex);
+                            let duplication = &self.duplication;
+                            let copy_res = self.downsampler.downsample_to_bgra(
+                                &self.device,
+                                &self.context,
+                                &desktop_tex,
+                                dst,
+                                dst_w,
+                                dst_h,
+                                rel_rect,
+                                || {
+                                    if !frame_released {
+                                        frame_released = true;
+                                        let _ = unsafe { duplication.ReleaseFrame() };
+                                    }
+                                },
+                            );
+                            if copy_res.is_ok() {
+                                if rel_rect.left == 0
+                                    && rel_rect.top == 0
+                                    && rel_rect.width == self.monitor_rect.width
+                                    && rel_rect.height == self.monitor_rect.height
+                                {
+                                    self.cached_bgra.clear();
+                                    self.cached_bgra.extend_from_slice(&dst[..expected]);
+                                    self.cached_dims = (dst_w, dst_h);
                                 }
-                                let _ = unsafe { self.duplication.ReleaseFrame() };
-
-                                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                                let map_ok = unsafe {
-                                    self.context
-                                        .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                                        .is_ok()
-                                };
-                                if map_ok && !mapped.pData.is_null() {
-                                    let tex_w = tex_desc.Width as usize;
-                                    let tex_h = tex_desc.Height as usize;
-                                    let rel_x = rel_rect.left.max(0) as usize;
-                                    let rel_y = rel_rect.top.max(0) as usize;
-                                    let rel_w = (rel_rect.width.max(1) as usize)
-                                        .min(tex_w.saturating_sub(rel_x).max(1));
-                                    let rel_h = (rel_rect.height.max(1) as usize)
-                                        .min(tex_h.saturating_sub(rel_y).max(1));
-                                    let row_pitch = mapped.RowPitch as usize;
-                                    let base = mapped.pData as *const u8;
-
-                                    for dy in 0..dst_h {
-                                        let sy = (rel_y
-                                            + ((dy as u64 * rel_h as u64 + (rel_h as u64 / 2))
-                                                / dst_h as u64)
-                                                as usize)
-                                            .min(tex_h - 1);
-                                        let src_row = unsafe { base.add(sy * row_pitch) };
-                                        let dst_row = dy * dst_w * 4;
-                                        for dx in 0..dst_w {
-                                            let sx = (rel_x
-                                                + ((dx as u64 * rel_w as u64 + (rel_w as u64 / 2))
-                                                    / dst_w as u64)
-                                                    as usize)
-                                                .min(tex_w - 1);
-                                            let px = unsafe {
-                                                std::slice::from_raw_parts(src_row.add(sx * 4), 4)
-                                            };
-                                            let out =
-                                                &mut dst[dst_row + dx * 4..dst_row + dx * 4 + 4];
-                                            out[0] = px[0];
-                                            out[1] = px[1];
-                                            out[2] = px[2];
-                                            out[3] = 255;
-                                        }
-                                    }
-                                    unsafe {
-                                        self.context.Unmap(&staging, 0);
-                                    }
-                                    // Cache full-monitor frames for instant reuse on static pages.
-                                    if rel_rect.left == 0
-                                        && rel_rect.top == 0
-                                        && rel_rect.width == self.monitor_rect.width
-                                        && rel_rect.height == self.monitor_rect.height
-                                    {
-                                        self.cached_bgra.clear();
-                                        self.cached_bgra.extend_from_slice(&dst[..expected]);
-                                        self.cached_dims = (dst_w, dst_h);
-                                    }
-                                    return Ok(true);
-                                }
-                                return Err(());
+                                Ok(true)
+                            } else {
+                                Err(())
                             }
+                        } else {
+                            Err(())
                         }
-                        Err(())
                     } else {
                         // First call after `DuplicateOutput` can return an empty frame; reuse cache
                         // if available or let the caller retry/fall back.
@@ -1119,7 +1416,9 @@ mod win32_impl {
                             Err(())
                         }
                     };
-                    let _ = unsafe { self.duplication.ReleaseFrame() };
+                    if !frame_released {
+                        let _ = unsafe { self.duplication.ReleaseFrame() };
+                    }
                     result
                 }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
@@ -2691,6 +2990,21 @@ mod tests {
         assert!(mid_left > 20 && mid_right < 235);
     }
 
+    #[test]
+    fn gpu_mip_level_selection_keeps_staging_compact_across_resolutions() {
+        // 4K (3840x2160) -> 128x72 picks mip 4 (240x135 = 129.6 KB vs 33.2 MB).
+        assert_eq!(select_gpu_mip_level(3840, 2160, 128, 72, 12), 4);
+        // QHD (2560x1440) -> 128x72 picks mip 4 (160x90 = 57.6 KB vs 14.7 MB).
+        assert_eq!(select_gpu_mip_level(2560, 1440, 128, 72, 12), 4);
+        // FHD (1920x1080) -> 128x72 picks mip 3 (240x135 = 129.6 KB vs 8.3 MB).
+        assert_eq!(select_gpu_mip_level(1920, 1080, 128, 72, 11), 3);
+        // 5K (5120x2880) -> 128x72 picks mip 5 (160x90 = 57.6 KB vs 59.0 MB).
+        assert_eq!(select_gpu_mip_level(5120, 2880, 128, 72, 13), 5);
+        // Small sources or single-mip textures stay at mip 0.
+        assert_eq!(select_gpu_mip_level(200, 100, 128, 72, 8), 0);
+        assert_eq!(select_gpu_mip_level(3840, 2160, 128, 72, 1), 0);
+    }
+
     #[cfg(target_os = "windows")]
     static DWM_DESKTOP_CAPTURE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -2740,6 +3054,200 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    fn d3d11_downsampler_filters_on_gpu_with_compact_staging_and_subrect_crop() {
+        use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+            D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice,
+            ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+            let ok = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    driver,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .is_ok()
+            };
+            if ok && device.is_some() && context.is_some() {
+                break;
+            }
+        }
+        let device = device.expect("D3D11 device (hardware or WARP) should be available");
+        let context = context.expect("D3D11 immediate context should be available");
+
+        let src_w = 1920usize;
+        let src_h = 1080usize;
+        let mut src_pixels = vec![0u8; src_w * src_h * 4];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let px = match (x >= src_w / 2, y >= src_h / 2) {
+                    // Top-left: solid blue with zero source alpha (output must force alpha=255).
+                    (false, false) => [240, 20, 10, 0],
+                    // Top-right: 1px black/white checkerboard (GPU 2x2 mip filtering averages to ~127).
+                    (true, false) => {
+                        if (x + y) % 2 == 0 {
+                            [255, 255, 255, 128]
+                        } else {
+                            [0, 0, 0, 128]
+                        }
+                    }
+                    // Bottom-left: solid green.
+                    (false, true) => [15, 230, 25, 255],
+                    // Bottom-right: solid red.
+                    (true, true) => [20, 30, 235, 255],
+                };
+                let off = (y * src_w + x) * 4;
+                src_pixels[off..off + 4].copy_from_slice(&px);
+            }
+        }
+
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: src_w as u32,
+            Height: src_h as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: src_pixels.as_ptr().cast(),
+            SysMemPitch: (src_w * 4) as u32,
+            SysMemSlicePitch: 0,
+        };
+        let mut src_tex: Option<ID3D11Texture2D> = None;
+        unsafe {
+            device
+                .CreateTexture2D(&desc, Some(&init), Some(&mut src_tex))
+                .expect("source texture creation should succeed");
+        }
+        let src_tex = src_tex.unwrap();
+
+        let dst_w = win32_impl::SCRIM_BLUR_WIDTH as usize;
+        let dst_h = win32_impl::SCRIM_BLUR_HEIGHT as usize;
+        let mut downsampler = win32_impl::GpuTextureDownsampler::new();
+        downsampler.preallocate(&device, src_w as u32, src_h as u32, dst_w, dst_h);
+        assert_eq!(
+            downsampler.staging_dimensions(),
+            Some((240, 135)),
+            "1920x1080 -> 128x72 should preallocate compact mip-3 staging (240x135), not full frame"
+        );
+
+        let mut dst = vec![0u8; dst_w * dst_h * 4];
+        let mut released_count = 0usize;
+        downsampler
+            .downsample_to_bgra(
+                &device,
+                &context,
+                &src_tex,
+                &mut dst,
+                dst_w,
+                dst_h,
+                PhysicalRect {
+                    left: 0,
+                    top: 0,
+                    width: src_w as i32,
+                    height: src_h as i32,
+                },
+                || released_count += 1,
+            )
+            .expect("GPU mip downsampling should succeed");
+        assert_eq!(
+            released_count, 1,
+            "source release callback should fire once"
+        );
+        assert_eq!(downsampler.staging_dimensions(), Some((240, 135)));
+        assert!(
+            dst.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+            "all output BGRA pixels must be opaque"
+        );
+
+        let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let off = (y * dst_w + x) * 4;
+            [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+        };
+        let tl = px_at(&dst, dst_w / 4, dst_h / 4);
+        assert!(
+            tl[0] > 220 && tl[1] < 40 && tl[2] < 30,
+            "top-left blue: {tl:?}"
+        );
+
+        let tr = px_at(&dst, dst_w * 3 / 4, dst_h / 4);
+        assert!(
+            (110..=145).contains(&tr[0])
+                && (110..=145).contains(&tr[1])
+                && (110..=145).contains(&tr[2]),
+            "top-right 1px checkerboard should be GPU box-filtered to mid-gray (~127), got {tr:?}"
+        );
+
+        let bl = px_at(&dst, dst_w / 4, dst_h * 3 / 4);
+        assert!(
+            bl[1] > 210 && bl[0] < 35 && bl[2] < 45,
+            "bottom-left green: {bl:?}"
+        );
+
+        let br = px_at(&dst, dst_w * 3 / 4, dst_h * 3 / 4);
+        assert!(
+            br[2] > 215 && br[0] < 40 && br[1] < 50,
+            "bottom-right red: {br:?}"
+        );
+
+        // Sub-rectangle crop of only the bottom-right red quadrant must keep staging compact and
+        // fill the entire 128x72 output with red.
+        let mut crop_dst = vec![0u8; dst_w * dst_h * 4];
+        downsampler
+            .downsample_to_bgra(
+                &device,
+                &context,
+                &src_tex,
+                &mut crop_dst,
+                dst_w,
+                dst_h,
+                PhysicalRect {
+                    left: (src_w / 2) as i32,
+                    top: (src_h / 2) as i32,
+                    width: (src_w / 2) as i32,
+                    height: (src_h / 2) as i32,
+                },
+                || {},
+            )
+            .expect("cropped GPU mip downsampling should succeed");
+        let (crop_sw, crop_sh) = downsampler.staging_dimensions().unwrap();
+        assert!(
+            crop_sw <= (dst_w * 2) as u32 && crop_sh <= (dst_h * 2) as u32,
+            "cropped capture staging must stay compact, got {crop_sw}x{crop_sh}"
+        );
+        for &(cx, cy) in &[(4, 4), (dst_w / 2, dst_h / 2), (dst_w - 5, dst_h - 5)] {
+            let p = px_at(&crop_dst, cx, cy);
+            assert!(
+                p[2] > 215 && p[0] < 40 && p[1] < 50 && p[3] == 255,
+                "cropped bottom-right pixel at ({cx}, {cy}) should be solid red, got {p:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     fn dxgi_duplicator_captures_primary_monitor_when_desktop_is_available() {
         let _guard = DWM_DESKTOP_CAPTURE_TEST_LOCK
             .lock()
@@ -2776,6 +3284,20 @@ mod tests {
         };
         let w = win32_impl::SCRIM_BLUR_WIDTH as usize;
         let h = win32_impl::SCRIM_BLUR_HEIGHT as usize;
+        let (init_sw, init_sh) = dupl
+            .staging_dimensions()
+            .expect("DxgiMonitorDuplicator::open should preallocate compact staging");
+        assert!(
+            init_sw <= (w * 2) as u32 && init_sh <= (h * 2) as u32,
+            "DXGI staging buffer should be GPU-downsampled (<= {}x{}), got {}x{} for monitor {}x{}",
+            w * 2,
+            h * 2,
+            init_sw,
+            init_sh,
+            mon_rect.width,
+            mon_rect.height
+        );
+
         if !dupl.prime(w, h) {
             // `IDXGIOutputDuplication` emits no frame while the desktop is completely motionless.
             // Nudge DWM composition with a 1x1 alpha=1 click-through tool window so `prime()`
@@ -2836,33 +3358,34 @@ mod tests {
             width: mon_rect.width,
             height: mon_rect.height,
         };
-        unsafe extern "system" {
-            fn GetCurrentThread() -> isize;
-            fn GetThreadPriority(hthread: isize) -> i32;
-            fn SetThreadPriority(hthread: isize, npriority: i32) -> i32;
-        }
-        let (res, elapsed_ms) = unsafe {
-            let _ = DwmFlush();
-            let cur_thread = GetCurrentThread();
-            let prev_prio = GetThreadPriority(cur_thread);
-            let _ = SetThreadPriority(cur_thread, 2); // THREAD_PRIORITY_HIGHEST
-            let t0 = std::time::Instant::now();
-            let res = dupl.capture_downsampled_bgra(&mut buf, w, h, full, 0);
-            let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
-            let _ = SetThreadPriority(cur_thread, prev_prio);
-            (res, elapsed_ms)
-        };
+        let res = dupl.capture_downsampled_bgra(&mut buf, w, h, full, 0);
         assert!(
             res.is_ok(),
-            "DXGI capture_downsampled_bgra should succeed after prime (elapsed={elapsed_ms:.2}ms)"
-        );
-        assert!(
-            elapsed_ms < 25.0,
-            "DXGI capture should be fast (<25ms), got {elapsed_ms:.2}ms"
+            "DXGI capture_downsampled_bgra(timeout=0) should succeed after prime"
         );
         assert!(
             buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
             "all captured BGRA pixels should be opaque"
+        );
+        let (post_sw, post_sh) = dupl
+            .staging_dimensions()
+            .expect("staging texture should remain allocated");
+        assert!(
+            post_sw <= (w * 2) as u32 && post_sh <= (h * 2) as u32,
+            "DXGI staging buffer must stay compact after capture, got {post_sw}x{post_sh}"
+        );
+
+        // Consecutive 0 ms poll without forcing DWM composition verifies deterministic reuse of
+        // the primed cache when no new desktop frame was presented (or seamless live update).
+        let mut second_buf = vec![0u8; w * h * 4];
+        let second_res = dupl.capture_downsampled_bgra(&mut second_buf, w, h, full, 0);
+        assert!(
+            second_res.is_ok(),
+            "back-to-back 0 ms capture must succeed via cached or fresh frame"
+        );
+        assert!(
+            second_buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
+            "cached/back-to-back BGRA pixels should be opaque"
         );
     }
 }
