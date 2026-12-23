@@ -1,0 +1,1188 @@
+#[cfg(all(feature = "cef", target_os = "windows"))]
+use crate::common::{
+    LocalHttpServer, SmokeWorkDir, VetraSession, assert_no_fatal_logs, client_dims,
+    find_cef_widget_child_hwnd, find_live_gpui_window_hwnd, find_secondary_gpui_window_hwnd,
+    lock_live_smoke, post_left_click, post_right_click, pump_window_paint, read_window_title,
+};
+#[cfg(all(feature = "cef", target_os = "windows"))]
+use std::sync::Arc;
+#[cfg(all(feature = "cef", target_os = "windows"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(all(feature = "cef", target_os = "windows"))]
+use std::time::{Duration, Instant};
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn restores_previous_tabs_on_startup_by_default_and_skips_when_disabled_in_cef() {
+    let _live_guard = lock_live_smoke();
+
+    let alpha_hits = Arc::new(AtomicUsize::new(0));
+    let alpha_hits_srv = alpha_hits.clone();
+    let alpha_icon_hits = Arc::new(AtomicUsize::new(0));
+    let alpha_icon_hits_srv = alpha_icon_hits.clone();
+    let beta_hits = Arc::new(AtomicUsize::new(0));
+    let beta_hits_srv = beta_hits.clone();
+
+    let mut server = LocalHttpServer::start(move |path| match path {
+        "/alpha" => {
+            alpha_hits_srv.fetch_add(1, Ordering::AcqRel);
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                br#"<!doctype html><html><head><title>Session Alpha Title</title><link rel="icon" type="image/svg+xml" href="/alpha-icon.svg"></head><body>alpha</body></html>"#.to_vec(),
+            )
+        }
+        "/alpha-icon.svg" => {
+            alpha_icon_hits_srv.fetch_add(1, Ordering::AcqRel);
+            (
+                "200 OK",
+                "image/svg+xml",
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="#3b82f6"/></svg>"##.to_vec(),
+            )
+        }
+        "/beta" => {
+            beta_hits_srv.fetch_add(1, Ordering::AcqRel);
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head><title>Session Beta Title</title></head><body>beta</body></html>".to_vec(),
+            )
+        }
+        _ => (
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"not found".to_vec(),
+        ),
+    });
+
+    let work_dir = SmokeWorkDir::new("restore-session");
+    let alpha_url = server.url("/alpha");
+    let beta_url = server.url("/beta");
+
+    // --- Launch 1: default settings (`restore_previous_tabs = true`), seed custom tabs & close cleanly ---
+    let mut session1 = VetraSession::spawn_with(&work_dir, "cef", "1", &[], &[]);
+    let mut hwnd1 = std::ptr::null_mut();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        assert!(session1.is_running(), "launch 1 exited early");
+        if session1.stdout().contains("GPUI window opened") {
+            let candidate = find_live_gpui_window_hwnd(session1.pid());
+            if !candidate.is_null() {
+                hwnd1 = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(!hwnd1.is_null(), "expected GPUI HWND on launch 1");
+
+    let initial_settings = work_dir.read_profile("settings.cfg");
+    let default_enabled = initial_settings.contains("restore_previous_tabs = true");
+
+    work_dir.write_profile(
+        "init.js",
+        format!(
+            r#"
+vetra.tabs.navigate("{alpha_url}");
+vetra.tabs.open("{beta_url}");
+vetra.tabs.open("vetra://about");
+vetra.tabs.activate(1);
+vetra.log("smoke-session-seeded");
+"#
+        ),
+    );
+
+    let mut seeded_beta_title = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        let log = session1.stdout();
+        if log.contains("smoke-session-seeded")
+            && alpha_hits.load(Ordering::Acquire) >= 1
+            && log.contains("Updated tab favicon")
+            && read_window_title(hwnd1) == "Session Beta Title • Vetra"
+        {
+            seeded_beta_title = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    // Clear init.js before restarting so Launch 2 does not execute tab commands from init.js.
+    work_dir.write_profile("init.js", "// clean startup\n");
+    std::thread::sleep(Duration::from_millis(150));
+    let clean1 = session1.close_gracefully(hwnd1, Duration::from_secs(6));
+    let (stdout1, stderr1) = session1.finish_and_read_logs();
+    let saved_session_raw = work_dir.read_profile("session.cfg");
+    let cached_alpha_favicon =
+        vetra_core::FaviconCache::load_from_file(&work_dir.profile_dir().join("favicons.cache"))
+            .get(&alpha_url)
+            .is_some();
+
+    // --- Launch 2: verify previous active tab, lazy-unloaded background tab + cached favicon, and internal tab restore ---
+    let alpha_before_2 = alpha_hits.load(Ordering::Acquire);
+    let alpha_icon_before_2 = alpha_icon_hits.load(Ordering::Acquire);
+    let beta_before_2 = beta_hits.load(Ordering::Acquire);
+
+    let mut session2 = VetraSession::spawn_with(&work_dir, "cef", "2", &[], &[]);
+    let mut hwnd2 = std::ptr::null_mut();
+    let mut restored_active_beta = false;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        assert!(session2.is_running(), "launch 2 exited early");
+        if session2.stdout().contains("GPUI window opened") {
+            let candidate = find_live_gpui_window_hwnd(session2.pid());
+            if !candidate.is_null() {
+                hwnd2 = candidate;
+                if beta_hits.load(Ordering::Acquire) > beta_before_2
+                    && read_window_title(hwnd2) == "Session Beta Title • Vetra"
+                {
+                    restored_active_beta = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    // Background tab 0 (/alpha) must stay unloaded (0 page or favicon network hits) until explicitly activated.
+    let alpha_stayed_unloaded_on_boot = alpha_hits.load(Ordering::Acquire) == alpha_before_2
+        && alpha_icon_hits.load(Ordering::Acquire) == alpha_icon_before_2;
+
+    // Activate restored tab 0 (/alpha) and verify it loads on demand; then activate restored tab 2 (vetra://about).
+    work_dir.write_profile(
+        "init.js",
+        r#"
+vetra.tabs.activate(0);
+vetra.log("smoke-restored-tab0");
+"#,
+    );
+
+    let mut restored_tab0_alpha = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if session2.stdout().contains("smoke-restored-tab0")
+            && alpha_hits.load(Ordering::Acquire) > alpha_before_2
+            && read_window_title(hwnd2) == "Session Alpha Title • Vetra"
+        {
+            restored_tab0_alpha = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    work_dir.write_profile(
+        "init.js",
+        r#"
+vetra.tabs.activate(2);
+vetra.log("smoke-restored-tab2");
+"#,
+    );
+
+    let mut restored_tab2_about = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if session2.stdout().contains("smoke-restored-tab2")
+            && read_window_title(hwnd2) == "About • Vetra"
+        {
+            restored_tab2_about = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    work_dir.write_profile("init.js", "// clean startup\n");
+    let clean2 = session2.close_gracefully(hwnd2, Duration::from_secs(6));
+    let (stdout2, stderr2) = session2.finish_and_read_logs();
+
+    // --- Launch 3: disable `restore_previous_tabs = false` and verify session.cfg is ignored ---
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nauto_hide_tabs = false\nrestore_previous_tabs = false\n",
+    );
+
+    let alpha_before_3 = alpha_hits.load(Ordering::Acquire);
+    let beta_before_3 = beta_hits.load(Ordering::Acquire);
+
+    let mut session3 = VetraSession::spawn_with(&work_dir, "cef", "3", &[], &[]);
+    let mut hwnd3 = std::ptr::null_mut();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        assert!(session3.is_running(), "launch 3 exited early");
+        if session3.stdout().contains("GPUI window opened") {
+            let candidate = find_live_gpui_window_hwnd(session3.pid());
+            if !candidate.is_null() {
+                hwnd3 = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    // Try activating index 2 (which existed only in the 3-tab saved session).
+    work_dir.write_profile(
+        "init.js",
+        r#"
+vetra.tabs.activate(2);
+vetra.log("smoke-disabled-restore-checked");
+"#,
+    );
+
+    let disabled_probe_ran =
+        session3.wait_for_log("smoke-disabled-restore-checked", Duration::from_secs(4));
+    std::thread::sleep(Duration::from_millis(200));
+    let title3 = if hwnd3.is_null() {
+        String::new()
+    } else {
+        read_window_title(hwnd3)
+    };
+    let no_saved_hits_on_launch3 = alpha_hits.load(Ordering::Acquire) == alpha_before_3
+        && beta_hits.load(Ordering::Acquire) == beta_before_3;
+    let clean3 = session3.close_gracefully(hwnd3, Duration::from_secs(6));
+    let (stdout3, stderr3) = session3.finish_and_read_logs();
+
+    server.stop();
+
+    assert!(
+        default_enabled,
+        "expected default settings.cfg to contain 'restore_previous_tabs = true', got:\n{initial_settings}"
+    );
+    assert!(
+        seeded_beta_title && clean1,
+        "launch 1 failed to seed session or close cleanly (seeded={seeded_beta_title}, clean1={clean1})\nSESSION:\n{saved_session_raw}\nSTDOUT1:\n{stdout1}\nSTDERR1:\n{stderr1}"
+    );
+    assert!(
+        saved_session_raw.contains("active_index = 1")
+            && saved_session_raw.contains("/alpha")
+            && saved_session_raw.contains("/beta")
+            && saved_session_raw.contains("vetra://about"),
+        "expected session.cfg to persist all tabs and active_index = 1, got:\n{saved_session_raw}"
+    );
+    assert!(
+        cached_alpha_favicon,
+        "expected Launch 1 to persist /alpha favicon into profile/favicons.cache\nSTDOUT1:\n{stdout1}\nSTDERR1:\n{stderr1}"
+    );
+    assert!(
+        restored_active_beta
+            && alpha_stayed_unloaded_on_boot
+            && restored_tab0_alpha
+            && restored_tab2_about
+            && clean2,
+        "launch 2 restore checks failed (active_beta={restored_active_beta}, alpha_lazy={alpha_stayed_unloaded_on_boot}, tab0={restored_tab0_alpha}, tab2_about={restored_tab2_about}, clean2={clean2})\nSTDOUT2:\n{stdout2}\nSTDERR2:\n{stderr2}"
+    );
+    assert!(
+        disabled_probe_ran
+            && no_saved_hits_on_launch3
+            && title3 != "About • Vetra"
+            && title3 != "Session Alpha Title • Vetra"
+            && title3 != "Session Beta Title • Vetra"
+            && clean3,
+        "launch 3 with restore_previous_tabs=false should ignore saved session (probe={disabled_probe_ran}, no_hits={no_saved_hits_on_launch3}, title3={title3:?}, clean3={clean3})\nSTDOUT3:\n{stdout3}\nSTDERR3:\n{stderr3}"
+    );
+    for (idx, (out, err)) in [
+        (&stdout1, &stderr1),
+        (&stdout2, &stderr2),
+        (&stdout3, &stderr3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_no_fatal_logs(&format!("session restore launch #{}", idx + 1), out, err);
+    }
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn tab_context_menu_unloads_active_tab_to_placeholder_reloads_and_respects_auto_load_setting() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindow, IsWindowVisible, PostMessageW, WM_PAINT,
+    };
+
+    let _live_guard = lock_live_smoke();
+    let work_dir = SmokeWorkDir::new("tab-context-menu");
+    work_dir.seed_blank_session();
+
+    let mut session = VetraSession::spawn_with(&work_dir, "cef", "", &["about:blank"], &[]);
+    let pid = session.pid();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
+    let mut gpui_hwnd = std::ptr::null_mut();
+    while Instant::now() < ready_deadline {
+        assert!(
+            session.is_running(),
+            "vetra exited prematurely before CEF child HWND appeared"
+        );
+        if session.stdout().contains("GPUI window opened") {
+            let parent = find_live_gpui_window_hwnd(pid);
+            if !find_cef_widget_child_hwnd(parent).is_null() {
+                gpui_hwnd = parent;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        !gpui_hwnd.is_null(),
+        "expected initial GPUI window and live CEF child HWND"
+    );
+
+    // Paint the hidden main window so `#tab-bar` hitboxes are populated, then right-click Tab 0.
+    pump_window_paint(gpui_hwnd);
+    let mut menu_hwnd = std::ptr::null_mut();
+    let open_deadline = Instant::now() + Duration::from_secs(4);
+    post_right_click(gpui_hwnd, 48, 16);
+    while Instant::now() < open_deadline {
+        let candidate = find_secondary_gpui_window_hwnd(pid, gpui_hwnd);
+        if !candidate.is_null() && unsafe { IsWindowVisible(candidate) } != 0 {
+            let (mw, mh) = client_dims(candidate);
+            if (200..=550).contains(&mw) && (280..=720).contains(&mh) {
+                menu_hwnd = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let opened_menu_1 = !menu_hwnd.is_null();
+
+    // Click "Unload tab" (item 5: center at logical y = 156 out of 351 total height).
+    let mut unloaded_active_to_placeholder = false;
+    if opened_menu_1 {
+        let (mw, mh) = client_dims(menu_hwnd);
+        let scale = (mh as f32 / 351.0).max(0.5);
+        pump_window_paint(menu_hwnd);
+        post_left_click(menu_hwnd, (mw / 2).max(16), (156.0 * scale).round() as i32);
+        let unload_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < unload_deadline {
+            unsafe {
+                if IsWindow(menu_hwnd) != 0 {
+                    let _ = PostMessageW(menu_hwnd, WM_PAINT, 0, 0);
+                }
+                let _ = PostMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+            }
+            if find_secondary_gpui_window_hwnd(pid, gpui_hwnd).is_null()
+                && find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+            {
+                unloaded_active_to_placeholder = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    // Right-click the unloaded active Tab 0 again -> click "Reload" (item 2: logical y = 53) to wake it.
+    let mut reloaded_from_context_menu = false;
+    let mut wake_diag = String::new();
+    if unloaded_active_to_placeholder {
+        pump_window_paint(gpui_hwnd);
+        post_right_click(gpui_hwnd, 48, 16);
+        let mut menu2 = std::ptr::null_mut();
+        let menu2_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < menu2_deadline {
+            let candidate = find_secondary_gpui_window_hwnd(pid, gpui_hwnd);
+            if !candidate.is_null() && unsafe { IsWindowVisible(candidate) } != 0 {
+                let (mw, mh) = client_dims(candidate);
+                if (200..=550).contains(&mw) && (280..=720).contains(&mh) {
+                    menu2 = candidate;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !menu2.is_null() {
+            let (mw, mh) = client_dims(menu2);
+            let scale = (mh as f32 / 351.0).max(0.5);
+            pump_window_paint(menu2);
+            post_left_click(menu2, (mw / 2).max(16), (53.0 * scale).round() as i32);
+            let wake_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < wake_deadline {
+                unsafe {
+                    if IsWindow(menu2) != 0 {
+                        let _ = PostMessageW(menu2, WM_PAINT, 0, 0);
+                    }
+                    let _ = PostMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+                }
+                if find_secondary_gpui_window_hwnd(pid, gpui_hwnd).is_null()
+                    && !find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+                {
+                    reloaded_from_context_menu = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            if !reloaded_from_context_menu {
+                let sec = find_secondary_gpui_window_hwnd(pid, gpui_hwnd);
+                let cef = find_cef_widget_child_hwnd(gpui_hwnd);
+                wake_diag = format!(
+                    "menu2={menu2:?} dims=({mw},{mh}) sec_after={sec:?} cef_after={cef:?} gpui_vis={}",
+                    unsafe { IsWindowVisible(gpui_hwnd) }
+                );
+            }
+        } else {
+            wake_diag = "menu2 was null".to_string();
+        }
+    }
+
+    // Turn `auto_load_unloaded_tabs = false` via live settings.cfg hot-reload, open Tab 1,
+    // unload inactive Tab 0, and switch back to Tab 0 -> must stay on placeholder (no live CEF HWND)!
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nanimations = true\nauto_hide_tabs = false\nrestore_previous_tabs = true\nauto_load_unloaded_tabs = false\n",
+    );
+    let saw_settings_reload =
+        session.wait_for_log("Hot-reloaded settings.cfg", Duration::from_secs(4));
+
+    work_dir.write_profile(
+        "init.js",
+        r#"
+vetra.tabs.open("about:blank");
+vetra.tabs.unloadInactive();
+vetra.tabs.activate(0);
+vetra.log("smoke-switched-to-unloaded-tab0");
+"#,
+    );
+
+    let mut stayed_on_placeholder = false;
+    let placeholder_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < placeholder_deadline {
+        if session.stdout().contains("smoke-switched-to-unloaded-tab0")
+            && find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+        {
+            stayed_on_placeholder = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let exited_cleanly = session.close_gracefully(gpui_hwnd, Duration::from_secs(8));
+    let (stdout, stderr) = session.finish_and_read_logs();
+
+    assert!(
+        opened_menu_1,
+        "expected right-click on tab to open TabContextMenuView popup window\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        unloaded_active_to_placeholder,
+        "expected clicking 'Unload tab' on active tab to close menu and tear down visible CEF HWND into placeholder\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        reloaded_from_context_menu,
+        "expected clicking 'Reload' in context menu on unloaded active tab to recreate live CEF HWND ({wake_diag})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        saw_settings_reload && stayed_on_placeholder,
+        "expected switching to unloaded tab with auto_load_unloaded_tabs=false to keep CEF HWND hidden on placeholder (reloaded_cfg={saw_settings_reload}, placeholder={stayed_on_placeholder})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        exited_cleanly,
+        "vetra hung or failed on clean WM_CLOSE exit\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_no_fatal_logs("tab context menu smoke test", &stdout, &stderr);
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, IsWindow, PostMessageW, WM_PAINT,
+    };
+
+    fn child_top_in_parent(
+        parent: windows_sys::Win32::Foundation::HWND,
+        child: windows_sys::Win32::Foundation::HWND,
+    ) -> Option<i32> {
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            if GetWindowRect(child, &mut rc) == 0 {
+                return None;
+            }
+            let mut pt = POINT {
+                x: rc.left,
+                y: rc.top,
+            };
+            if ScreenToClient(parent, &mut pt) == 0 {
+                return None;
+            }
+            Some(pt.y)
+        }
+    }
+
+    let _live_guard = lock_live_smoke();
+    let work_dir = SmokeWorkDir::new("main-menu-exit");
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = ru\nrestore_previous_tabs = true\nurl_bar_items = menu, address_bar, back, forward, reload\n",
+    );
+    work_dir.seed_blank_session();
+
+    let mut session = VetraSession::spawn_with(&work_dir, "cef", "", &["about:blank"], &[]);
+    let pid = session.pid();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
+    let mut gpui_hwnd = std::ptr::null_mut();
+    let mut cef_hwnd = std::ptr::null_mut();
+    while Instant::now() < ready_deadline {
+        assert!(
+            session.is_running(),
+            "vetra exited prematurely before CEF child HWND appeared"
+        );
+        if session.stdout().contains("GPUI window opened") {
+            let parent = find_live_gpui_window_hwnd(pid);
+            let cef_child = find_cef_widget_child_hwnd(parent);
+            if !cef_child.is_null() {
+                gpui_hwnd = parent;
+                cef_hwnd = cef_child;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        !gpui_hwnd.is_null() && !cef_hwnd.is_null(),
+        "expected initial GPUI window and live CEF child HWND"
+    );
+
+    // Invalidate + paint the hidden main window at its current client size so right-anchored `#nav-menu` hitboxes match `cw`.
+    pump_window_paint(gpui_hwnd);
+    let cef_top = child_top_in_parent(gpui_hwnd, cef_hwnd)
+        .filter(|&y| y > 30)
+        .unwrap_or(77);
+    // `#nav-menu` is first in `#url-bar` (`padding-left: 8px`, button ~34x26 logical px).
+    let menu_btn_x = 26;
+    let menu_btn_y = (cef_top - 22).max(40);
+
+    // 1. Open main menu -> click "Настройки" so session becomes dirty with 2 tabs.
+    post_left_click(gpui_hwnd, menu_btn_x, menu_btn_y);
+    let mut menu1_hwnd = std::ptr::null_mut();
+    let open1_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < open1_deadline {
+        let candidate = find_secondary_gpui_window_hwnd(pid, gpui_hwnd);
+        if !candidate.is_null() {
+            let (mw, _mh) = client_dims(candidate);
+            if (150..=450).contains(&mw) {
+                menu1_hwnd = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mut menu1_dims = (0, 0);
+    let mut expected_menu_height_px = 0;
+    let mut opened_settings_tab = false;
+    if !menu1_hwnd.is_null() {
+        menu1_dims = client_dims(menu1_hwnd);
+        let popup_scale = (menu1_dims.0 as f32 / 176.0).max(0.5);
+        // 6 items (6 * 32 = 192) + 3 dividers (3 * 7 = 21) + padding/border (10) = 223 logical px.
+        expected_menu_height_px = (223.0 * popup_scale).round() as i32;
+        pump_window_paint(menu1_hwnd);
+        post_left_click(
+            menu1_hwnd,
+            (menu1_dims.0 / 2).max(16),
+            (124.0 * popup_scale).round() as i32,
+        );
+        let settings_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < settings_deadline {
+            unsafe {
+                if IsWindow(menu1_hwnd) != 0 {
+                    let _ = PostMessageW(menu1_hwnd, WM_PAINT, 0, 0);
+                }
+                let _ = PostMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+            }
+            if find_secondary_gpui_window_hwnd(pid, gpui_hwnd).is_null()
+                && find_cef_widget_child_hwnd(gpui_hwnd).is_null()
+            {
+                opened_settings_tab = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    // 2. Wait briefly past menu close-reopen debounce, reopen main menu, and click "Выйти" (item 6, logical y = 202).
+    let mut has_six_item_height = false;
+    let mut clicked_exit = false;
+    if !menu1_hwnd.is_null() {
+        has_six_item_height = (menu1_dims.1 - expected_menu_height_px).abs() <= 2;
+    }
+    if opened_settings_tab && has_six_item_height {
+        std::thread::sleep(Duration::from_millis(280));
+        pump_window_paint(gpui_hwnd);
+        post_left_click(gpui_hwnd, menu_btn_x, menu_btn_y);
+        let mut menu2_hwnd = std::ptr::null_mut();
+        let open2_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < open2_deadline {
+            let candidate = find_secondary_gpui_window_hwnd(pid, gpui_hwnd);
+            if !candidate.is_null() {
+                let (mw, _mh) = client_dims(candidate);
+                if (150..=450).contains(&mw) {
+                    menu2_hwnd = candidate;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !menu2_hwnd.is_null() {
+            let (mw, _mh) = client_dims(menu2_hwnd);
+            let popup_scale = (mw as f32 / 176.0).max(0.5);
+            pump_window_paint(menu2_hwnd);
+            post_left_click(
+                menu2_hwnd,
+                (mw / 2).max(16),
+                (202.0 * popup_scale).round() as i32,
+            );
+            clicked_exit = true;
+            for _ in 0..10 {
+                unsafe {
+                    if IsWindow(menu2_hwnd) != 0 {
+                        let _ = PostMessageW(menu2_hwnd, WM_PAINT, 0, 0);
+                    }
+                    if IsWindow(gpui_hwnd) != 0 {
+                        let _ = PostMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+                    }
+                }
+                if !session.is_running() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+    }
+
+    let exited_via_menu = clicked_exit
+        && (!session.is_running()
+            || session
+                .wait_for_exit(Duration::from_secs(8))
+                .is_some_and(|s| s.success()));
+    let (stdout, stderr) = session.finish_and_read_logs();
+    let saved_session = work_dir.read_profile("session.cfg");
+
+    assert!(
+        !menu1_hwnd.is_null(),
+        "expected clicking #nav-menu to open MenuPopupView HWND\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        has_six_item_height,
+        "expected MenuPopupView to include 6 items + 3 dividers (~{expected_menu_height_px}px), got {:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+        menu1_dims
+    );
+    assert!(
+        opened_settings_tab,
+        "expected clicking 'Настройки' in main menu to open vetra://settings tab\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        clicked_exit && exited_via_menu,
+        "expected clicking 'Выйти' in main menu to exit Vetra cleanly without WM_CLOSE\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        saved_session.contains("about:blank") && saved_session.contains("vetra://settings"),
+        "expected exiting via main menu 'Выйти' to flush unsaved session tabs to session.cfg, got:\n{saved_session}"
+    );
+    assert_no_fatal_logs("main menu exit smoke test", &stdout, &stderr);
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn persistent_history_and_cross_restart_tab_back_forward_work_end_to_end() {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+    fn child_rect_in_parent(
+        parent: windows_sys::Win32::Foundation::HWND,
+        child: windows_sys::Win32::Foundation::HWND,
+    ) -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetClientRect(child, &mut rc) == 0 {
+                return None;
+            }
+            let mut pt = POINT { x: 0, y: 0 };
+            if ClientToScreen(child, &mut pt) == 0 {
+                return None;
+            }
+            if ScreenToClient(parent, &mut pt) == 0 {
+                return None;
+            }
+            Some((pt.x, pt.y, rc.right - rc.left, rc.bottom - rc.top))
+        }
+    }
+
+    let _live_guard = lock_live_smoke();
+
+    let mut server = LocalHttpServer::start(|path| {
+        let (status, body): (&str, &[u8]) = match path {
+            "/step1" => (
+                "200 OK",
+                b"<!doctype html><html><head><title>History Step One</title></head><body>step 1</body></html>",
+            ),
+            "/step2" => (
+                "200 OK",
+                b"<!doctype html><html><head><title>History Step Two</title></head><body>step 2</body></html>",
+            ),
+            "/step3" => (
+                "200 OK",
+                b"<!doctype html><html><head><title>History Step Three</title></head><body>step 3</body></html>",
+            ),
+            "/untouched" => (
+                "200 OK",
+                b"<!doctype html><html><head><title>Untouched Background</title></head><body>untouched</body></html>",
+            ),
+            _ => ("404 Not Found", b"not found"),
+        };
+        (status, "text/html; charset=utf-8", body.to_vec())
+    });
+
+    let work_dir = SmokeWorkDir::new("persistent-history-nav");
+    let url1 = server.url("/step1");
+    let url2 = server.url("/step2");
+    let url3 = server.url("/step3");
+    let url_untouched = server.url("/untouched");
+
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nauto_hide_tabs = false\nrestore_previous_tabs = true\nurl_bar_items = back, forward, history, reload, address_bar, menu\n",
+    );
+    work_dir.write_profile(
+        "session.cfg",
+        format!(
+            "active_index = 0\ntab = 0\t{url1}\tSeeded One\ntab = 0\t{url_untouched}\tSeeded Untouched\n"
+        ),
+    );
+
+    // --- Launch 1: build navigation stack [step1, step2, step3, *step2] and record history.cfg ---
+    let mut session1 = VetraSession::spawn_with(&work_dir, "cef", "1", &[], &[]);
+    let mut hwnd1 = std::ptr::null_mut();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        assert!(session1.is_running(), "launch 1 exited early");
+        if session1.stdout().contains("GPUI window opened") {
+            let candidate = find_live_gpui_window_hwnd(session1.pid());
+            if !candidate.is_null() && read_window_title(candidate) == "History Step One • Vetra"
+            {
+                hwnd1 = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(
+        !hwnd1.is_null(),
+        "expected Launch 1 to restore and load initial /step1 tab"
+    );
+
+    let nav_and_wait =
+        |session: &VetraSession, target_url: &str, marker: &str, expected_title: &str| -> bool {
+            work_dir.write_profile(
+                "init.js",
+                format!("vetra.tabs.navigate(\"{target_url}\");\nvetra.log(\"{marker}\");\n"),
+            );
+            let step_deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < step_deadline {
+                if session.stdout().contains(marker) && read_window_title(hwnd1) == expected_title {
+                    // Allow HistoryEntriesReceived tick to settle before next navigation.
+                    std::thread::sleep(Duration::from_millis(120));
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+
+    let ok_step2_first = nav_and_wait(
+        &session1,
+        &url2,
+        "hist-nav-step2-a",
+        "History Step Two • Vetra",
+    );
+    // Consecutive same-URL visit must collapse in-place (rule 1-b).
+    let ok_step2_dup = nav_and_wait(
+        &session1,
+        &url2,
+        "hist-nav-step2-dup",
+        "History Step Two • Vetra",
+    );
+    let ok_step3 = nav_and_wait(
+        &session1,
+        &url3,
+        "hist-nav-step3",
+        "History Step Three • Vetra",
+    );
+    // Non-consecutive revisit (step2 -> step3 -> step2) must record a new top visit while keeping earlier step2.
+    let ok_step2_revisit = nav_and_wait(
+        &session1,
+        &url2,
+        "hist-nav-step2-b",
+        "History Step Two • Vetra",
+    );
+
+    work_dir.write_profile("init.js", "// clean startup\n");
+    std::thread::sleep(Duration::from_millis(120));
+    let clean1 = session1.close_gracefully(hwnd1, Duration::from_secs(6));
+    let (stdout1, stderr1) = session1.finish_and_read_logs();
+
+    let saved_history_1 =
+        vetra_core::BrowsingHistory::load_from_file(&work_dir.profile_dir().join("history.cfg"));
+    let saved_session_1 =
+        vetra_core::SavedSession::load_from_file(&work_dir.profile_dir().join("session.cfg"))
+            .expect("expected session.cfg after launch 1");
+
+    // --- Launch 2: verify Back/Forward across browser restart + `#nav-history` opening `vetra://history` ---
+    let mut session2 = VetraSession::spawn_with(&work_dir, "cef", "2", &[], &[]);
+    let mut hwnd2 = std::ptr::null_mut();
+    let mut cef_hwnd2 = std::ptr::null_mut();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        assert!(session2.is_running(), "launch 2 exited early");
+        if session2.stdout().contains("GPUI window opened") {
+            let parent = find_live_gpui_window_hwnd(session2.pid());
+            let cef_child = find_cef_widget_child_hwnd(parent);
+            if !parent.is_null()
+                && !cef_child.is_null()
+                && read_window_title(parent) == "History Step Two • Vetra"
+            {
+                hwnd2 = parent;
+                cef_hwnd2 = cef_child;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(
+        !hwnd2.is_null() && !cef_hwnd2.is_null(),
+        "expected Launch 2 to restore active /step2 tab with live CEF child HWND"
+    );
+
+    for _ in 0..4 {
+        pump_window_paint(hwnd2);
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let cef_rect = child_rect_in_parent(hwnd2, cef_hwnd2).expect("Launch 2 CEF rect");
+    let scale = (cef_rect.1 as f32 / 87.0).clamp(0.75, 4.0);
+    let url_bar_y = (cef_rect.1 - (23.0 * scale).round() as i32).max(20);
+    let back_xy = ((25.0 * scale).round() as i32, url_bar_y);
+    let forward_xy = ((65.0 * scale).round() as i32, url_bar_y);
+    let history_xy = ((105.0 * scale).round() as i32, url_bar_y);
+    let reload_xy = ((145.0 * scale).round() as i32, url_bar_y);
+
+    let click_toolbar_and_wait = |(x, y): (i32, i32), expected_title: &str| -> bool {
+        pump_window_paint(hwnd2);
+        post_left_click(hwnd2, x, y);
+        let step_deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < step_deadline {
+            pump_window_paint(hwnd2);
+            if read_window_title(hwnd2) == expected_title {
+                std::thread::sleep(Duration::from_millis(100));
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    };
+
+    // 0. Wait for Launch 2 active tab restore flush: restoring /step2 must update timestamp in
+    //    place without duplicating (still 4 entries, /untouched still absent).
+    let mut history_after_launch2_restore = vetra_core::BrowsingHistory::new();
+    let restore_flush_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < restore_flush_deadline {
+        pump_window_paint(hwnd2);
+        history_after_launch2_restore = vetra_core::BrowsingHistory::load_from_file(
+            &work_dir.profile_dir().join("history.cfg"),
+        );
+        if history_after_launch2_restore.len() == 4
+            && history_after_launch2_restore.entries()[0].visited_at_ms
+                > saved_history_1.entries()[0].visited_at_ms
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Activate unloaded background Tab 1 (/untouched) -> now it loads and enters history at top!
+    work_dir.write_profile(
+        "init.js",
+        "vetra.tabs.activate(1);\nvetra.log(\"hist-activate-untouched-tab1\");\n",
+    );
+    let mut loaded_untouched_tab = false;
+    let untouched_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < untouched_deadline {
+        if session2.stdout().contains("hist-activate-untouched-tab1")
+            && read_window_title(hwnd2) == "Untouched Background • Vetra"
+        {
+            loaded_untouched_tab = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut history_after_untouched_load = vetra_core::BrowsingHistory::new();
+    let untouched_flush_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < untouched_flush_deadline {
+        pump_window_paint(hwnd2);
+        history_after_untouched_load = vetra_core::BrowsingHistory::load_from_file(
+            &work_dir.profile_dir().join("history.cfg"),
+        );
+        if history_after_untouched_load
+            .entries()
+            .first()
+            .is_some_and(|e| e.url == url_untouched && e.title == "Untouched Background")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Switch back to already-loaded Tab 0 (/step2) and click Reload (#nav-reload): because
+    // /untouched is now at the top of history, reloading /step2 must append a NEW /step2 entry
+    // at the top (6 entries) while leaving the older /step2 entries below /untouched intact!
+    work_dir.write_profile(
+        "init.js",
+        "vetra.tabs.activate(0);\nvetra.log(\"hist-back-to-tab0-for-reload\");\n",
+    );
+    let mut switched_back_tab0 = false;
+    let tab0_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < tab0_deadline {
+        if session2.stdout().contains("hist-back-to-tab0-for-reload")
+            && read_window_title(hwnd2) == "History Step Two • Vetra"
+        {
+            switched_back_tab0 = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    pump_window_paint(hwnd2);
+    post_left_click(hwnd2, reload_xy.0, reload_xy.1);
+    let mut history_after_live_reload = vetra_core::BrowsingHistory::new();
+    let reload_flush_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < reload_flush_deadline {
+        pump_window_paint(hwnd2);
+        history_after_live_reload = vetra_core::BrowsingHistory::load_from_file(
+            &work_dir.profile_dir().join("history.cfg"),
+        );
+        if history_after_live_reload.len() == 6
+            && history_after_live_reload
+                .entries()
+                .first()
+                .is_some_and(|e| e.url == url2)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let first_reload_top_ts = history_after_live_reload
+        .entries()
+        .first()
+        .map(|e| e.visited_at_ms)
+        .unwrap_or(0);
+
+    // Clicking Reload (#nav-reload) a second consecutive time while /step2 is already at the top
+    // must update the top entry's timestamp in place WITHOUT adding a 7th row!
+    std::thread::sleep(Duration::from_millis(20));
+    pump_window_paint(hwnd2);
+    post_left_click(hwnd2, reload_xy.0, reload_xy.1);
+    let mut history_after_consecutive_reload = vetra_core::BrowsingHistory::new();
+    let reload2_flush_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < reload2_flush_deadline {
+        pump_window_paint(hwnd2);
+        history_after_consecutive_reload = vetra_core::BrowsingHistory::load_from_file(
+            &work_dir.profile_dir().join("history.cfg"),
+        );
+        if history_after_consecutive_reload.len() == 6
+            && history_after_consecutive_reload
+                .entries()
+                .first()
+                .is_some_and(|e| e.url == url2 && e.visited_at_ms > first_reload_top_ts)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // 1. Click Back (#nav-back): /step2 (idx 3) -> /step3 (idx 2) across restart!
+    let back_to_step3 = click_toolbar_and_wait(back_xy, "History Step Three • Vetra");
+    // 2. Click Back (#nav-back) again: /step3 (idx 2) -> /step2 (idx 1) across restart!
+    let back_to_step2 = click_toolbar_and_wait(back_xy, "History Step Two • Vetra");
+    // 3. Click Forward (#nav-forward): /step2 (idx 1) -> /step3 (idx 2) without CEF stack inversion!
+    let forward_to_step3 = click_toolbar_and_wait(forward_xy, "History Step Three • Vetra");
+    // 4. Click optional History toolbar button (#nav-history): opens `vetra://history` tab!
+    let opened_history_page = click_toolbar_and_wait(history_xy, "History • Vetra");
+    let cef_hidden_on_history = find_cef_widget_child_hwnd(hwnd2).is_null();
+    let saved_history_before_never =
+        vetra_core::BrowsingHistory::load_from_file(&work_dir.profile_dir().join("history.cfg"));
+
+    // 5. Switch `history_retention = never`: global `history.cfg` is wiped and `session.cfg`
+    //    omits `tab_nav` trails on disk, while live open Tab 0 STILL steps Back in memory!
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nauto_hide_tabs = false\nrestore_previous_tabs = true\nhistory_retention = never\nurl_bar_items = back, forward, history, reload, address_bar, menu\n",
+    );
+    let reloaded_never_setting =
+        session2.wait_for_log("Hot-reloaded settings.cfg", Duration::from_secs(4));
+
+    work_dir.write_profile(
+        "init.js",
+        "vetra.tabs.activate(0);\nvetra.log(\"hist-activated-tab0-under-never\");\n",
+    );
+    let activate_deadline = Instant::now() + Duration::from_secs(5);
+    let mut reactivated_tab0 = false;
+    while Instant::now() < activate_deadline {
+        if session2
+            .stdout()
+            .contains("hist-activated-tab0-under-never")
+            && read_window_title(hwnd2) == "History Step Three • Vetra"
+        {
+            reactivated_tab0 = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let back_in_ram_under_never =
+        reactivated_tab0 && click_toolbar_and_wait(back_xy, "History Step Two • Vetra");
+    work_dir.write_profile("init.js", "// clean exit\n");
+
+    let clean2 = session2.close_gracefully(hwnd2, Duration::from_secs(6));
+    let (stdout2, stderr2) = session2.finish_and_read_logs();
+    server.stop();
+
+    let saved_history_2 =
+        vetra_core::BrowsingHistory::load_from_file(&work_dir.profile_dir().join("history.cfg"));
+    let raw_session_2 = work_dir.read_profile("session.cfg");
+    let saved_session_2 =
+        vetra_core::SavedSession::load_from_file(&work_dir.profile_dir().join("session.cfg"))
+            .expect("expected session.cfg after launch 2");
+
+    assert!(
+        ok_step2_first && ok_step2_dup && ok_step3 && ok_step2_revisit && clean1,
+        "Launch 1 navigation steps or clean close failed\nSTDOUT1:\n{stdout1}\nSTDERR1:\n{stderr1}"
+    );
+    let hist1_urls: Vec<(&str, &str)> = saved_history_1
+        .entries()
+        .iter()
+        .map(|e| (e.url.as_str(), e.title.as_str()))
+        .collect();
+    assert_eq!(
+        hist1_urls,
+        vec![
+            (url2.as_str(), "History Step Two"),
+            (url3.as_str(), "History Step Three"),
+            (url2.as_str(), "History Step Two"),
+            (url1.as_str(), "History Step One"),
+        ],
+        "expected history.cfg to record loaded restored active tab (/step1), skip unloaded background tab (/untouched), collapse consecutive /step2, and keep /step2 -> /step3 -> /step2"
+    );
+    assert_eq!(saved_session_1.tabs.len(), 2);
+    let saved_tab0 = &saved_session_1.tabs[0];
+    let saved_nav_urls: Vec<&str> = saved_tab0.history.iter().map(|h| h.url.as_str()).collect();
+    assert_eq!(
+        saved_nav_urls,
+        vec![url1.as_str(), url2.as_str(), url3.as_str(), url2.as_str()],
+        "expected session.cfg to persist full 4-step per-tab navigation stack"
+    );
+    assert_eq!(saved_tab0.history_index, 3);
+
+    assert_eq!(
+        history_after_launch2_restore.len(),
+        4,
+        "expected restoring active /step2 on Launch 2 to update timestamp without duplicating"
+    );
+    assert!(
+        loaded_untouched_tab
+            && history_after_untouched_load
+                .entries()
+                .iter()
+                .map(|e| e.url.as_str())
+                .collect::<Vec<_>>()
+                == vec![
+                    url_untouched.as_str(),
+                    url2.as_str(),
+                    url3.as_str(),
+                    url2.as_str(),
+                    url1.as_str(),
+                ],
+        "expected activating unloaded background tab (/untouched) to load and record it in history (loaded={loaded_untouched_tab}, entries={:?})",
+        history_after_untouched_load.entries()
+    );
+    assert!(
+        switched_back_tab0
+            && history_after_live_reload
+                .entries()
+                .iter()
+                .map(|e| e.url.as_str())
+                .collect::<Vec<_>>()
+                == vec![
+                    url2.as_str(),
+                    url_untouched.as_str(),
+                    url2.as_str(),
+                    url3.as_str(),
+                    url2.as_str(),
+                    url1.as_str(),
+                ],
+        "expected clicking #nav-reload on live Tab 0 (/step2) after /untouched to append a new top /step2 entry while keeping older /step2 entries below /untouched (switched={switched_back_tab0}, entries={:?})",
+        history_after_live_reload.entries()
+    );
+    assert!(
+        history_after_consecutive_reload.len() == 6
+            && history_after_consecutive_reload
+                .entries()
+                .first()
+                .is_some_and(|e| e.url == url2 && e.visited_at_ms > first_reload_top_ts),
+        "expected consecutive #nav-reload while /step2 is already on top to update timestamp in place without adding a 7th row (first_ts={first_reload_top_ts}, entries={:?})",
+        history_after_consecutive_reload.entries()
+    );
+
+    assert!(
+        back_to_step3 && back_to_step2 && forward_to_step3,
+        "expected #nav-back x2 and #nav-forward after browser restart to step through restored stack (back3={back_to_step3}, back2={back_to_step2}, fwd3={forward_to_step3})\nSTDOUT2:\n{stdout2}\nSTDERR2:\n{stderr2}"
+    );
+    assert!(
+        opened_history_page && cef_hidden_on_history,
+        "expected #nav-history toolbar button to open vetra://history and hide CEF child HWND (opened={opened_history_page}, hidden={cef_hidden_on_history})\nSTDOUT2:\n{stdout2}\nSTDERR2:\n{stderr2}"
+    );
+    assert!(
+        !saved_history_before_never
+            .entries()
+            .iter()
+            .any(|e| e.url.starts_with("vetra://")),
+        "internal vetra://history page must never be recorded into history.cfg"
+    );
+    assert!(
+        reloaded_never_setting && back_in_ram_under_never,
+        "expected switching to history_retention=never to keep live in-memory Back working in open Tab 0 (reloaded={reloaded_never_setting}, reactivated={reactivated_tab0}, back_in_ram={back_in_ram_under_never})\nSTDOUT2:\n{stdout2}\nSTDERR2:\n{stderr2}"
+    );
+    assert!(
+        saved_history_2.is_empty(),
+        "expected history_retention=never to clear history.cfg on disk"
+    );
+    let saved2_urls: Vec<&str> = saved_session_2
+        .tabs
+        .iter()
+        .map(|t| t.url.as_str())
+        .collect();
+    assert_eq!(
+        saved2_urls,
+        vec![url2.as_str(), url_untouched.as_str(), "vetra://history"],
+        "expected session.cfg under history_retention=never to preserve open tabs' current URLs"
+    );
+    assert!(
+        !saved_session_2.has_tab_history() && !raw_session_2.contains("tab_nav"),
+        "expected session.cfg under history_retention=never to strip all per-tab Back/Forward chains:\n{raw_session_2}"
+    );
+    assert!(
+        clean2,
+        "Launch 2 hung or failed on clean WM_CLOSE exit\nSTDOUT2:\n{stdout2}\nSTDERR2:\n{stderr2}"
+    );
+    for (label, out, err) in [
+        ("launch1", &stdout1, &stderr1),
+        ("launch2", &stdout2, &stderr2),
+    ] {
+        assert_no_fatal_logs(label, out, err);
+    }
+}
