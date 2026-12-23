@@ -3461,6 +3461,33 @@ fn window_controls_rect_excludes_clicks_from_empty_area_drag() {
 }
 
 #[test]
+fn window_control_pills_fit_hitbox_slots_with_equal_gaps_and_outer_margin() {
+    use super::WINDOW_CONTROL_BTN_WIDTH_PX;
+    use super::render_chrome::{WINDOW_CONTROL_PILL_WIDTH_PX, window_control_pill_margins};
+
+    let (ml0, mr0) = window_control_pill_margins(0);
+    let (ml1, mr1) = window_control_pill_margins(1);
+    let (ml2, mr2) = window_control_pill_margins(2);
+
+    assert_eq!(
+        ml0 + WINDOW_CONTROL_PILL_WIDTH_PX + mr0,
+        WINDOW_CONTROL_BTN_WIDTH_PX
+    );
+    assert_eq!(
+        ml1 + WINDOW_CONTROL_PILL_WIDTH_PX + mr1,
+        WINDOW_CONTROL_BTN_WIDTH_PX
+    );
+    assert_eq!(
+        ml2 + WINDOW_CONTROL_PILL_WIDTH_PX + mr2,
+        WINDOW_CONTROL_BTN_WIDTH_PX
+    );
+
+    // Adjacent inter-pill gaps are equal and outer edge margins are symmetric.
+    assert_eq!(mr0 + ml1, mr1 + ml2);
+    assert_eq!(ml0, mr2);
+}
+
+#[test]
 fn modal_scrim_geometry_insets_uniformly_inside_frameless_win11_border_and_rounds_all_corners() {
     use super::compute_modal_scrim_geometry;
     use crate::fullscreen_anim::PhysicalRect;

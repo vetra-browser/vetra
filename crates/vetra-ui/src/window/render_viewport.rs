@@ -1104,6 +1104,30 @@ impl Render for VetraWindow {
                 } else {
                     0.5
                 };
+                let tab_bar_style = self.stylesheet.resolve(Some("tab-bar"), &[]);
+                let url_bar_style = self.stylesheet.resolve(Some("url-bar"), &[]);
+                let (tab_pt, tab_pb) = resolve_tab_bar_vertical_padding(
+                    tab_bar_style.padding,
+                    url_bar_style.padding,
+                    self.settings.tab_bar_above_url_bar,
+                );
+                let url_pt = url_bar_style.padding.map(|p| p.top.max(0.0)).unwrap_or(0.0);
+                let url_pb = url_bar_style
+                    .padding
+                    .map(|p| p.bottom.max(0.0))
+                    .unwrap_or(0.0);
+                let (controls_pt, controls_pb) = if controls_on_tab_bar {
+                    if tab_bar_settled {
+                        (tab_pt, tab_pb)
+                    } else {
+                        (
+                            url_pt + (tab_pt - url_pt) * tab_bar_phase,
+                            url_pb + (tab_pb - url_pb) * tab_bar_phase,
+                        )
+                    }
+                } else {
+                    (url_pt, url_pb)
+                };
                 let mut controls_anchor = div().absolute().top_0();
                 controls_anchor = match side {
                     WindowControlsSide::Right => controls_anchor.right_0(),
@@ -1111,6 +1135,8 @@ impl Render for VetraWindow {
                 };
                 chrome = chrome.child(controls_anchor.child(self.render_window_controls(
                     controls_h,
+                    controls_pt,
+                    controls_pb,
                     side,
                     self.customize_toolbar_active,
                     controls_pulse,

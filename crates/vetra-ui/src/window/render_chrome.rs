@@ -1993,10 +1993,34 @@ impl VetraWindow {
         }
         chrome_bar
     }
+}
 
+pub(super) const WINDOW_CONTROL_PILL_WIDTH_PX: f32 = 38.0;
+pub(super) const WINDOW_CONTROL_PILL_RADIUS_PX: f32 = 6.0;
+const WINDOW_CONTROL_OUTER_MARGIN_PX: f32 = 8.0;
+const WINDOW_CONTROL_PILL_GAP_PX: f32 = 4.0;
+
+/// Returns `(margin_left, margin_right)` for the inset rounded pill inside a
+/// full-width (`WINDOW_CONTROL_BTN_WIDTH_PX`) window-control hitbox slot.
+///
+/// The outer slot stays flush to the window edge so Fitts'-law corner hits and
+/// hover highlights still work outside the visible pill, while the three pills
+/// share identical width, `WINDOW_CONTROL_PILL_GAP_PX` spacing, and
+/// `WINDOW_CONTROL_OUTER_MARGIN_PX` clearance from the window edge.
+pub(super) fn window_control_pill_margins(slot_index: usize) -> (f32, f32) {
+    match slot_index {
+        0 => (WINDOW_CONTROL_OUTER_MARGIN_PX, 0.0),
+        1 => (WINDOW_CONTROL_PILL_GAP_PX, WINDOW_CONTROL_PILL_GAP_PX),
+        _ => (0.0, WINDOW_CONTROL_OUTER_MARGIN_PX),
+    }
+}
+
+impl VetraWindow {
     pub(super) fn render_window_controls(
         &self,
         height_px: f32,
+        pad_top: f32,
+        pad_bottom: f32,
         side: WindowControlsSide,
         customizing: bool,
         pulse: f32,
@@ -2035,77 +2059,109 @@ impl VetraWindow {
         let customize_border: Hsla = rgba(0x60a5faff).into();
         let customize_drag_border: Hsla = rgba(0x93c5fdff).into();
 
-        let make_btn =
-            |id: &'static str, glyph: IconGlyph, area: WindowControlArea, is_close: bool| {
-                InteractiveMotion::new(id, move |frame| {
-                    let target_hover_bg = if is_close {
-                        close_hover_bg
-                    } else {
-                        neutral_hover_bg
-                    };
-                    let target_press_bg = if is_close {
-                        close_press_bg
-                    } else {
-                        neutral_press_bg
-                    };
-                    let bg = if customizing {
-                        transparent_bg
-                    } else {
-                        lerp_hsla(
-                            lerp_hsla(transparent_bg, target_hover_bg, frame.hover),
-                            target_press_bg,
-                            frame.press,
-                        )
-                    };
-                    let fg = if customizing {
-                        icon_rest
-                    } else {
-                        lerp_hsla(
-                            icon_rest,
-                            if is_close {
-                                close_icon_hover
-                            } else {
-                                icon_hover
-                            },
-                            frame.hover.max(frame.press),
-                        )
-                    };
-                    #[allow(unused_mut)]
-                    let mut btn = div()
-                        .id(id)
-                        .w(px(WINDOW_CONTROL_BTN_WIDTH_PX))
-                        .h_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(bg)
-                        .text_color(fg)
-                        .when(!customizing, |el| el.window_control_area(area))
-                        .child(VectorIcon::new(glyph).size(12.0));
-                    #[cfg(not(target_os = "windows"))]
-                    if !customizing {
-                        btn = btn
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(move |_, window, _| match area {
-                                WindowControlArea::Min => window.minimize_window(),
-                                WindowControlArea::Max => window.zoom_window(),
-                                WindowControlArea::Close => window.remove_window(),
-                                WindowControlArea::Drag => {}
-                            });
-                    }
-                    btn
-                })
-                .hover_spring(Some(hover_spring))
-            };
+        let container_h = height_px.max(24.0);
+        let raw_pt = pad_top.max(0.0);
+        let raw_pb = pad_bottom.max(0.0);
+        let pad_sum = raw_pt + raw_pb;
+        let max_pad_sum = (container_h - 20.0).max(0.0);
+        let (eff_pt, eff_pb) = if pad_sum > max_pad_sum && pad_sum > 0.0 {
+            let scale = max_pad_sum / pad_sum;
+            (raw_pt * scale, raw_pb * scale)
+        } else {
+            (raw_pt, raw_pb)
+        };
 
+        let make_btn = |id: &'static str,
+                        glyph: IconGlyph,
+                        area: WindowControlArea,
+                        is_close: bool,
+                        slot_index: usize| {
+            let (pill_ml, pill_mr) = window_control_pill_margins(slot_index);
+            InteractiveMotion::new(id, move |frame| {
+                let target_hover_bg = if is_close {
+                    close_hover_bg
+                } else {
+                    neutral_hover_bg
+                };
+                let target_press_bg = if is_close {
+                    close_press_bg
+                } else {
+                    neutral_press_bg
+                };
+                let bg = if customizing {
+                    transparent_bg
+                } else {
+                    lerp_hsla(
+                        lerp_hsla(transparent_bg, target_hover_bg, frame.hover),
+                        target_press_bg,
+                        frame.press,
+                    )
+                };
+                let fg = if customizing {
+                    icon_rest
+                } else {
+                    lerp_hsla(
+                        icon_rest,
+                        if is_close {
+                            close_icon_hover
+                        } else {
+                            icon_hover
+                        },
+                        frame.hover.max(frame.press),
+                    )
+                };
+                #[allow(unused_mut)]
+                let mut btn = div()
+                    .id(id)
+                    .w(px(WINDOW_CONTROL_BTN_WIDTH_PX))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .pt(px(eff_pt))
+                    .pb(px(eff_pb))
+                    .when(!customizing, |el| el.window_control_area(area))
+                    .child(
+                        div()
+                            .w(px(WINDOW_CONTROL_PILL_WIDTH_PX))
+                            .h_full()
+                            .ml(px(pill_ml))
+                            .mr(px(pill_mr))
+                            .rounded(px(WINDOW_CONTROL_PILL_RADIUS_PX))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(bg)
+                            .text_color(fg)
+                            .child(VectorIcon::new(glyph).size(12.0)),
+                    );
+                #[cfg(not(target_os = "windows"))]
+                if !customizing {
+                    btn = btn
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, _| match area {
+                            WindowControlArea::Min => window.minimize_window(),
+                            WindowControlArea::Max => window.zoom_window(),
+                            WindowControlArea::Close => window.remove_window(),
+                            WindowControlArea::Drag => {}
+                        });
+                }
+                btn
+            })
+            .hover_spring(Some(hover_spring))
+        };
+
+        let (min_slot, max_slot, close_slot) = match side {
+            WindowControlsSide::Right => (0, 1, 2),
+            WindowControlsSide::Left => (1, 2, 0),
+        };
         let btn_min = make_btn(
             "window-btn-min",
             IconGlyph::WindowMinimize,
             WindowControlArea::Min,
             false,
+            min_slot,
         );
         let btn_max = make_btn(
             "window-btn-max",
@@ -2116,18 +2172,20 @@ impl VetraWindow {
             },
             WindowControlArea::Max,
             false,
+            max_slot,
         );
         let btn_close = make_btn(
             "window-btn-close",
             IconGlyph::WindowClose,
             WindowControlArea::Close,
             true,
+            close_slot,
         );
 
         let mut container = div()
             .id("window-controls")
             .relative()
-            .h(px(height_px.max(24.0)))
+            .h(px(container_h))
             .flex()
             .flex_row()
             .items_center();
