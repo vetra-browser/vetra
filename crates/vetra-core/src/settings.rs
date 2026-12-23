@@ -975,6 +975,7 @@ mod tests {
                 ShortcutAction::OpenHistory,
                 ShortcutAction::OpenSettings,
                 ShortcutAction::NewWindow,
+                ShortcutAction::RestartApp,
                 ShortcutAction::ExitApp,
             ]
         );

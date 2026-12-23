@@ -9,7 +9,7 @@ use crate::widgets::{
 };
 
 pub const MENU_POPUP_WIDTH: f32 = MENU_POPUP_DEFAULT_WIDTH;
-pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(6, 3);
+pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(7, 3);
 
 pub const TOOLBAR_CONTEXT_MENU_WIDTH: f32 = 220.0;
 
@@ -45,6 +45,7 @@ pub struct MenuPopupView {
     new_window_hint: Option<SharedString>,
     history_hint: Option<SharedString>,
     settings_hint: Option<SharedString>,
+    restart_hint: Option<SharedString>,
     exit_hint: Option<SharedString>,
     customizing_toolbar: bool,
     on_new_window: Rc<dyn Fn(&mut App)>,
@@ -52,6 +53,7 @@ pub struct MenuPopupView {
     on_open_history: Rc<dyn Fn(&mut App)>,
     on_open_settings: Rc<dyn Fn(&mut App)>,
     on_open_about: Rc<dyn Fn(&mut App)>,
+    on_restart: Rc<dyn Fn(&mut App)>,
     on_exit: Rc<dyn Fn(&mut App)>,
 }
 
@@ -63,6 +65,7 @@ impl MenuPopupView {
         new_window_hint: Option<SharedString>,
         history_hint: Option<SharedString>,
         settings_hint: Option<SharedString>,
+        restart_hint: Option<SharedString>,
         exit_hint: Option<SharedString>,
         customizing_toolbar: bool,
         on_new_window: Rc<dyn Fn(&mut App)>,
@@ -70,6 +73,7 @@ impl MenuPopupView {
         on_open_history: Rc<dyn Fn(&mut App)>,
         on_open_settings: Rc<dyn Fn(&mut App)>,
         on_open_about: Rc<dyn Fn(&mut App)>,
+        on_restart: Rc<dyn Fn(&mut App)>,
         on_exit: Rc<dyn Fn(&mut App)>,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -83,6 +87,7 @@ impl MenuPopupView {
             new_window_hint,
             history_hint,
             settings_hint,
+            restart_hint,
             exit_hint,
             customizing_toolbar,
             on_new_window,
@@ -90,6 +95,7 @@ impl MenuPopupView {
             on_open_history,
             on_open_settings,
             on_open_about,
+            on_restart,
             on_exit,
         }
     }
@@ -119,6 +125,11 @@ impl MenuPopupView {
         cx.notify();
     }
 
+    pub fn set_restart_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
+        self.restart_hint = hint;
+        cx.notify();
+    }
+
     pub fn set_exit_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
         self.exit_hint = hint;
         cx.notify();
@@ -140,6 +151,7 @@ impl Render for MenuPopupView {
         let on_history = self.on_open_history.clone();
         let on_settings = self.on_open_settings.clone();
         let on_about = self.on_open_about.clone();
+        let on_restart = self.on_restart.clone();
         let on_exit = self.on_exit.clone();
         let customize_label = if self.customizing_toolbar {
             strings.menu_done_customizing
@@ -172,6 +184,16 @@ impl Render for MenuPopupView {
             }));
         if let Some(ref hint) = self.settings_hint {
             settings_item = settings_item.hint(hint.clone());
+        }
+
+        let mut restart_item = MenuItem::new("menu-restart", strings.menu_restart)
+            .palette(p)
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                window.remove_window();
+                on_restart(cx);
+            }));
+        if let Some(ref hint) = self.restart_hint {
+            restart_item = restart_item.hint(hint.clone());
         }
 
         let mut exit_item = MenuItem::new("menu-exit", strings.menu_exit)
@@ -208,6 +230,7 @@ impl Render for MenuPopupView {
                     })),
             )
             .divider()
+            .item(restart_item)
             .item(exit_item)
     }
 }

@@ -18,6 +18,7 @@ pub struct UiStrings {
     pub menu_history: &'static str,
     pub menu_settings: &'static str,
     pub menu_about: &'static str,
+    pub menu_restart: &'static str,
     pub menu_exit: &'static str,
     pub settings_title: &'static str,
     pub settings_search_placeholder: &'static str,
@@ -82,6 +83,7 @@ pub struct UiStrings {
     pub shortcut_open_history: &'static str,
     pub shortcut_open_settings: &'static str,
     pub shortcut_new_window: &'static str,
+    pub shortcut_restart_app: &'static str,
     pub shortcut_exit_app: &'static str,
     pub shortcut_duplicate_tab: &'static str,
     pub shortcut_unload_tab: &'static str,
@@ -414,6 +416,7 @@ mod tests {
             s.menu_history,
             s.menu_settings,
             s.menu_about,
+            s.menu_restart,
             s.menu_exit,
             s.menu_customize_toolbar,
             s.menu_done_customizing,
@@ -463,6 +466,7 @@ mod tests {
             s.shortcut_toggle_fullscreen,
             s.shortcut_open_settings,
             s.shortcut_new_window,
+            s.shortcut_restart_app,
             s.shortcut_exit_app,
             s.shortcut_duplicate_tab,
             s.shortcut_unload_tab,
@@ -605,6 +609,8 @@ mod tests {
     fn main_menu_exit_labels_match_languages() {
         assert_eq!(Language::English.strings().menu_new_window, "New window");
         assert_eq!(Language::Russian.strings().menu_new_window, "Новое окно");
+        assert_eq!(Language::English.strings().menu_restart, "Restart");
+        assert_eq!(Language::Russian.strings().menu_restart, "Перезапустить");
         assert_eq!(Language::English.strings().menu_exit, "Exit");
         assert_eq!(Language::Russian.strings().menu_exit, "Выйти");
     }

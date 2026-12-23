@@ -39,6 +39,11 @@ impl VetraWindow {
             .shortcuts
             .primary_display(ShortcutAction::OpenSettings)
             .map(SharedString::from);
+        let restart_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::RestartApp)
+            .map(SharedString::from);
         let exit_hint = self
             .settings
             .shortcuts
@@ -49,6 +54,7 @@ impl VetraWindow {
                 view.set_new_window_hint(new_window_hint, cx);
                 view.set_history_hint(history_hint, cx);
                 view.set_settings_hint(settings_hint, cx);
+                view.set_restart_hint(restart_hint, cx);
                 view.set_exit_hint(exit_hint, cx);
             });
         }
@@ -437,6 +443,9 @@ impl VetraWindow {
             }
             ShortcutAction::NewWindow => {
                 self.open_new_window(window, cx);
+            }
+            ShortcutAction::RestartApp => {
+                self.restart_app(window, cx);
             }
             ShortcutAction::ExitApp => {
                 self.exit_app(window, cx);

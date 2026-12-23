@@ -245,6 +245,7 @@ pub enum ShortcutAction {
     OpenHistory,
     OpenSettings,
     NewWindow,
+    RestartApp,
     ExitApp,
     DuplicateTab,
     UnloadTab,
@@ -290,6 +291,7 @@ impl ShortcutAction {
         Self::OpenHistory,
         Self::OpenSettings,
         Self::NewWindow,
+        Self::RestartApp,
         Self::ExitApp,
     ];
 
@@ -312,6 +314,7 @@ impl ShortcutAction {
             | Self::OpenHistory
             | Self::OpenSettings
             | Self::NewWindow
+            | Self::RestartApp
             | Self::ExitApp => ShortcutGroup::NavigationAndWindow,
             Self::SelectTab1
             | Self::SelectTab2
@@ -339,6 +342,7 @@ impl ShortcutAction {
             Self::OpenHistory => "open_history",
             Self::OpenSettings => "open_settings",
             Self::NewWindow => "new_window",
+            Self::RestartApp => "restart_app",
             Self::ExitApp => "exit_app",
             Self::DuplicateTab => "duplicate_tab",
             Self::UnloadTab => "unload_tab",
@@ -379,6 +383,7 @@ impl ShortcutAction {
             Self::OpenHistory => &["ctrl+h"],
             Self::OpenSettings => &["ctrl+,"],
             Self::NewWindow => &["ctrl+n"],
+            Self::RestartApp => &[],
             Self::ExitApp => &["ctrl+shift+q"],
             Self::DuplicateTab
             | Self::UnloadTab
@@ -412,6 +417,7 @@ impl ShortcutAction {
             Self::OpenHistory => s.shortcut_open_history,
             Self::OpenSettings => s.shortcut_open_settings,
             Self::NewWindow => s.shortcut_new_window,
+            Self::RestartApp => s.shortcut_restart_app,
             Self::ExitApp => s.shortcut_exit_app,
             Self::DuplicateTab => s.shortcut_duplicate_tab,
             Self::UnloadTab => s.shortcut_unload_tab,

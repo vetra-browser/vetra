@@ -828,6 +828,20 @@ impl VetraWindow {
             })
             .detach();
         });
+        let main_handle_for_restart = main_window_handle;
+        let on_restart = Rc::new(move |app: &mut App| {
+            let Some(main_handle) = main_handle_for_restart else {
+                return;
+            };
+            app.spawn(async move |cx| {
+                let _ = main_handle.update(cx, |this, main_win, cx| {
+                    this.popup_dismiss_watcher_gen = this.popup_dismiss_watcher_gen.wrapping_add(1);
+                    this.menu_window = None;
+                    this.restart_app(main_win, cx);
+                });
+            })
+            .detach();
+        });
         let on_exit = Rc::new(move |app: &mut App| {
             let Some(main_handle) = main_window_handle else {
                 app.quit();
@@ -864,6 +878,11 @@ impl VetraWindow {
             .shortcuts
             .primary_display(ShortcutAction::OpenSettings)
             .map(SharedString::from);
+        let restart_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::RestartApp)
+            .map(SharedString::from);
         let exit_hint = self
             .settings
             .shortcuts
@@ -890,6 +909,7 @@ impl VetraWindow {
                         new_window_hint,
                         history_hint,
                         settings_hint,
+                        restart_hint,
                         exit_hint,
                         customizing_toolbar,
                         on_new_window,
@@ -897,6 +917,7 @@ impl VetraWindow {
                         on_open_history,
                         on_open_settings,
                         on_open_about,
+                        on_restart,
                         on_exit,
                         win,
                         cx,
