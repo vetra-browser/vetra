@@ -1,0 +1,639 @@
+use super::*;
+
+impl VetraWindow {
+    pub(super) fn take_closing_confirm_modal_parts(
+        &mut self,
+    ) -> (Option<WindowHandle<CloseConfirmDialogView>>, usize) {
+        let win = self.closing_confirm_window.take();
+        let scrim = self
+            .closing_confirm_scrim_cell
+            .take()
+            .map(|c| c.replace(0))
+            .unwrap_or(0);
+        (win, scrim)
+    }
+
+    pub(super) fn finish_closing_confirm_modal_immediately(&mut self, cx: &mut Context<Self>) {
+        let (closing_win, closing_scrim) = self.take_closing_confirm_modal_parts();
+        if let Some(handle) = closing_win {
+            let _ = handle.update(cx, |view, win, _| {
+                view.disarm_exit_callback();
+                win.remove_window();
+            });
+        }
+        if closing_scrim != 0 {
+            cx.foreground_executor()
+                .spawn(async move {
+                    destroy_dimming_scrim_hwnd(closing_scrim);
+                })
+                .detach();
+        }
+    }
+
+    pub(super) fn close_close_confirm_dialog(&mut self, cx: &mut Context<Self>) {
+        self.close_confirm_opening = false;
+        let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
+        let active_scrim = std::mem::replace(&mut self.close_confirm_scrim_hwnd, 0);
+        let active_win = self.close_confirm_window.take();
+        let (closing_win, closing_scrim) = self.take_closing_confirm_modal_parts();
+
+        set_window_enabled(parent_hwnd_raw, true);
+        if active_scrim != 0 {
+            destroy_dimming_scrim_hwnd(active_scrim);
+        }
+        if closing_scrim != 0 {
+            destroy_dimming_scrim_hwnd(closing_scrim);
+        }
+        if let Some(existing) = active_win {
+            let _ = existing.update(cx, |view, win, _| {
+                view.disarm_exit_callback();
+                win.remove_window();
+            });
+        }
+        if let Some(closing) = closing_win {
+            let _ = closing.update(cx, |view, win, _| {
+                view.disarm_exit_callback();
+                win.remove_window();
+            });
+        }
+    }
+
+    pub(super) fn dismiss_modal_confirm_dialog(&mut self, cx: &mut Context<Self>) {
+        self.close_confirm_opening = false;
+        let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
+        let scrim_hwnd = std::mem::replace(&mut self.close_confirm_scrim_hwnd, 0);
+        let Some(modal_handle) = self.close_confirm_window.take() else {
+            if scrim_hwnd != 0 {
+                cx.foreground_executor()
+                    .spawn(async move {
+                        set_window_enabled(parent_hwnd_raw, true);
+                        destroy_dimming_scrim_hwnd(scrim_hwnd);
+                    })
+                    .detach();
+            } else {
+                cx.foreground_executor()
+                    .spawn(async move {
+                        set_window_enabled(parent_hwnd_raw, true);
+                    })
+                    .detach();
+            }
+            return;
+        };
+
+        let bg_test = is_background_test_mode();
+        let should_animate = self.settings.animations && !bg_test;
+        let (prev_closing_win, prev_closing_scrim) = self.take_closing_confirm_modal_parts();
+        if let Some(prev) = prev_closing_win {
+            let _ = prev.update(cx, |view, win, _| {
+                view.disarm_exit_callback();
+                win.remove_window();
+            });
+        }
+
+        if !should_animate {
+            cx.spawn(async move |_, cx| {
+                set_window_enabled(parent_hwnd_raw, true);
+                if prev_closing_scrim != 0 {
+                    destroy_dimming_scrim_hwnd(prev_closing_scrim);
+                }
+                if scrim_hwnd != 0 {
+                    destroy_dimming_scrim_hwnd(scrim_hwnd);
+                }
+                let _ = modal_handle.update(cx, |view, win, _| {
+                    view.disarm_exit_callback();
+                    win.remove_window();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let scrim_cell = Rc::new(Cell::new(scrim_hwnd));
+        let scrim_cell_for_done = scrim_cell.clone();
+        let weak_this = cx.entity().downgrade();
+        let on_done: Rc<dyn Fn(&mut App)> = Rc::new(move |app: &mut App| {
+            let finished_scrim = scrim_cell_for_done.replace(0);
+            let weak = weak_this.clone();
+            app.spawn(async move |cx| {
+                if finished_scrim != 0 {
+                    destroy_dimming_scrim_hwnd(finished_scrim);
+                }
+                let _ = weak.update(cx, |this, _| {
+                    let matches = this
+                        .closing_confirm_scrim_cell
+                        .as_ref()
+                        .is_some_and(|c| c.get() == 0);
+                    if matches {
+                        this.closing_confirm_scrim_cell = None;
+                        this.closing_confirm_window = None;
+                    }
+                });
+            })
+            .detach();
+        });
+
+        self.closing_confirm_window = Some(modal_handle);
+        self.closing_confirm_scrim_cell = Some(scrim_cell.clone());
+
+        cx.spawn(async move |this, cx| {
+            if prev_closing_scrim != 0 {
+                destroy_dimming_scrim_hwnd(prev_closing_scrim);
+            }
+            let (started, popup_hwnd) = modal_handle
+                .update(cx, |view, win, cx| {
+                    view.begin_exit_animation(scrim_hwnd, on_done, win, cx)
+                })
+                .unwrap_or((false, 0));
+
+            if started {
+                prepare_modal_exit_hwnds(parent_hwnd_raw, scrim_hwnd, popup_hwnd, bg_test);
+            } else {
+                set_window_enabled(parent_hwnd_raw, true);
+                let leftover = scrim_cell.replace(0);
+                if leftover != 0 {
+                    destroy_dimming_scrim_hwnd(leftover);
+                }
+                let _ = modal_handle.update(cx, |view, win, _| {
+                    view.disarm_exit_callback();
+                    win.remove_window();
+                });
+                let _ = this.update(cx, |view, _| {
+                    let matches = view
+                        .closing_confirm_scrim_cell
+                        .as_ref()
+                        .is_some_and(|c| c.get() == 0);
+                    if matches {
+                        view.closing_confirm_scrim_cell = None;
+                        view.closing_confirm_window = None;
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn open_modal_confirm_dialog(
+        &mut self,
+        spec: ModalConfirmSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.close_confirm_opening {
+            return;
+        }
+        if let Some(existing) = self.close_confirm_window {
+            let alive = existing
+                .update(cx, |view, win, cx| {
+                    win.activate_window();
+                    view.focus_dialog(win, cx);
+                })
+                .is_ok();
+            if alive {
+                return;
+            }
+            self.close_confirm_window = None;
+        }
+        self.close_all_popup_menus(cx);
+        self.select_state.dismiss();
+        self.finish_closing_confirm_modal_immediately(cx);
+
+        let reduce_motion = !self.settings.animations;
+
+        let parent_bounds = window.bounds();
+        let parent_vp = window.viewport_size();
+        let parent_hwnd_raw = raw_window_hwnd_usize(window);
+        let parent_scale = window.scale_factor();
+        let parent_w = f32::from(parent_vp.width);
+        let parent_h = f32::from(parent_vp.height);
+        let dlg_w = CLOSE_CONFIRM_DIALOG_WIDTH;
+        let dlg_h = CLOSE_CONFIRM_DIALOG_HEIGHT;
+        let local_x = ((parent_w - dlg_w) * 0.5).max(0.0);
+        let local_y = ((parent_h - dlg_h) * 0.5).max(0.0);
+        let popup_x = f32::from(parent_bounds.origin.x) + local_x;
+        let popup_y = f32::from(parent_bounds.origin.y) + local_y;
+        let popup_bounds = bounds(point(px(popup_x), px(popup_y)), size(px(dlg_w), px(dlg_h)));
+        let anchor_screen_px =
+            client_point_to_screen_px(parent_hwnd_raw, local_x, local_y, parent_scale);
+        let client_origin_px = client_point_to_screen_px(parent_hwnd_raw, 0.0, 0.0, parent_scale);
+        let client_w_px = (parent_w * parent_scale).round().max(1.0) as i32;
+        let client_h_px = (parent_h * parent_scale).round().max(1.0) as i32;
+        let system_window_frame = self.startup_system_window_frame;
+        let is_fullscreen = self.is_fullscreen() || window.is_fullscreen();
+
+        self.close_confirm_opening = true;
+        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let bg_test = is_background_test_mode();
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
+                titlebar: None,
+                focus: !bg_test,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                app_id: Some("vetra-dialog".to_string()),
+                ..Default::default()
+            },
+            move |win, cx| cx.new(|cx| CloseConfirmDialogView::new(palette, spec, win, cx)),
+        );
+
+        cx.spawn(async move |this, cx| match open_task.await {
+            Ok(handle) => {
+                let (popup_hwnd, sf) = handle
+                    .update(cx, |_, win, _| {
+                        (raw_window_hwnd_usize(win), win.scale_factor())
+                    })
+                    .unwrap_or((0, parent_scale));
+                let (scrim_x_px, scrim_y_px) = client_origin_px.unwrap_or((
+                    (f32::from(parent_bounds.origin.x) * sf).round() as i32,
+                    (f32::from(parent_bounds.origin.y) * sf).round() as i32,
+                ));
+                let fallback_scrim_rect = fullscreen_anim::PhysicalRect {
+                    left: scrim_x_px,
+                    top: scrim_y_px,
+                    width: client_w_px,
+                    height: client_h_px,
+                };
+                let scrim_geom = query_modal_scrim_geometry(
+                    parent_hwnd_raw,
+                    fallback_scrim_rect,
+                    sf,
+                    system_window_frame,
+                    is_fullscreen,
+                );
+                let scrim_hwnd =
+                    ensure_dimming_scrim_hwnd(0, parent_hwnd_raw, DimmingScrimInput::Block);
+                let initial_scrim_factor = if reduce_motion { 255 } else { 0 };
+                present_dimming_scrim_hwnd_with_factor(
+                    scrim_hwnd,
+                    scrim_geom,
+                    MODAL_SCRIM_ALPHA,
+                    initial_scrim_factor,
+                    bg_test,
+                );
+                let (target_x_px, target_y_px) = anchor_screen_px
+                    .unwrap_or(((popup_x * sf).round() as i32, (popup_y * sf).round() as i32));
+                let initial_y_px = target_y_px
+                    + (ModalOverlayDriver::initial_y_offset_px(reduce_motion) * sf).round() as i32;
+                configure_owned_modal_dialog_hwnd(
+                    popup_hwnd,
+                    parent_hwnd_raw,
+                    target_x_px,
+                    initial_y_px,
+                    dlg_w,
+                    dlg_h,
+                    sf,
+                    bg_test,
+                );
+                if !bg_test {
+                    set_window_enabled(parent_hwnd_raw, false);
+                }
+                let _ = handle.update(cx, |view, win, cx| {
+                    view.attach_host_overlay(
+                        popup_hwnd,
+                        scrim_hwnd,
+                        target_x_px,
+                        target_y_px,
+                        sf,
+                        bg_test,
+                        cx,
+                    );
+                    if !bg_test {
+                        win.activate_window();
+                        view.focus_dialog(win, cx);
+                    }
+                    win.refresh();
+                    cx.notify();
+                });
+                let attached = this
+                    .update(cx, |view, _| {
+                        view.close_confirm_opening = false;
+                        view.close_confirm_scrim_hwnd = scrim_hwnd;
+                        view.close_confirm_window = Some(handle);
+                    })
+                    .is_ok();
+                if !attached {
+                    set_window_enabled(parent_hwnd_raw, true);
+                    destroy_dimming_scrim_hwnd(scrim_hwnd);
+                    let _ = handle.update(cx, |_, win, _| {
+                        win.remove_window();
+                    });
+                }
+            }
+            Err(err) => {
+                let _ = this.update(cx, |view, cx| {
+                    view.close_confirm_opening = false;
+                    cx.notify();
+                });
+                warn!(%err, "Failed to open confirmation dialog");
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn open_close_confirm_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak_close_win = cx.entity().downgrade();
+        let on_close_window = Rc::new(move |app: &mut App| {
+            let weak = weak_close_win.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.confirmed_single_window_close = true;
+                    this.close_close_confirm_dialog(cx);
+                    this.close_current_window(false, cx);
+                });
+            })
+            .detach();
+        });
+
+        let weak_exit = cx.entity().downgrade();
+        let parent_handle = Window::window_handle(window).downcast::<VetraWindow>();
+        let on_exit_browser = Rc::new(move |app: &mut App| {
+            let weak = weak_exit.clone();
+            let handle = parent_handle;
+            app.spawn(async move |cx| {
+                if let Some(handle) = handle {
+                    let _ = handle.update(cx, |this, win, cx| {
+                        this.close_close_confirm_dialog(cx);
+                        this.exit_all_windows(false, win, cx);
+                    });
+                } else {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.close_close_confirm_dialog(cx);
+                    });
+                }
+            })
+            .detach();
+        });
+
+        let weak_cancel = cx.entity().downgrade();
+        let on_cancel = Rc::new(move |app: &mut App| {
+            let weak = weak_cancel.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.dismiss_modal_confirm_dialog(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        });
+
+        let spec = ModalConfirmSpec::close_multiple_windows(
+            self.settings.language,
+            on_close_window,
+            on_exit_browser,
+            on_cancel,
+        );
+        self.open_modal_confirm_dialog(spec, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_single_danger_confirm_dialog(
+        &mut self,
+        dialog_id: &'static str,
+        title: impl Into<SharedString>,
+        message: impl Into<SharedString>,
+        cancel_id: &'static str,
+        ok_id: &'static str,
+        ok_label: impl Into<SharedString>,
+        on_confirmed: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cancel_label =
+            SharedString::from(self.settings.language.strings().close_confirm_cancel);
+        let on_confirmed = Rc::new(on_confirmed);
+        let weak_confirm = cx.entity().downgrade();
+        let on_confirm = Rc::new(move |app: &mut App| {
+            let weak = weak_confirm.clone();
+            let cb = on_confirmed.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.dismiss_modal_confirm_dialog(cx);
+                    cb(this, cx);
+                });
+            })
+            .detach();
+        });
+
+        let weak_cancel = cx.entity().downgrade();
+        let on_cancel = Rc::new(move |app: &mut App| {
+            let weak = weak_cancel.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.dismiss_modal_confirm_dialog(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        });
+
+        let spec = ModalConfirmSpec {
+            dialog_id,
+            title: title.into(),
+            message: message.into(),
+            cancel_id,
+            cancel_label,
+            on_cancel,
+            actions: vec![ModalConfirmActionSpec {
+                id: ok_id,
+                label: ok_label.into(),
+                variant: ButtonVariant::Danger,
+                on_confirm,
+            }],
+            initial_focus: 1,
+        };
+        self.open_modal_confirm_dialog(spec, window, cx);
+    }
+
+    pub(super) fn matching_selected_history_ids(&self) -> HashSet<HistoryEntryId> {
+        if self.history_selected_ids.is_empty() {
+            return HashSet::new();
+        }
+        let now_ms = current_unix_ms();
+        let offset_min = local_utc_offset_minutes_for_unix_ms(now_ms);
+        let query = self.history_search.input.text();
+        self.shared_history
+            .lock()
+            .map(|guard| {
+                guard
+                    .history
+                    .query_grouped(query, now_ms, offset_min, self.settings.language)
+                    .into_iter()
+                    .flat_map(|grp| grp.entries.into_iter().map(|e| e.id))
+                    .filter(|id| self.history_selected_ids.contains(id))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn request_delete_selected_history_entries(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_ids = self.matching_selected_history_ids();
+        if target_ids.is_empty() {
+            return;
+        }
+        let lang = self.settings.language;
+        let strings = lang.strings();
+        let message = lang.format_history_delete_selected_confirm_message(target_ids.len());
+
+        self.open_single_danger_confirm_dialog(
+            "history-delete-selected-confirm-dialog",
+            strings.history_delete_confirm_title,
+            message,
+            "history-delete-selected-confirm-cancel",
+            "history-delete-selected-confirm-ok",
+            strings.history_delete_selected,
+            move |this, cx| {
+                let now_inst = Instant::now();
+                if let Ok(mut guard) = this.shared_history.lock()
+                    && guard.history.remove_many(&target_ids) > 0
+                {
+                    this.history_selected_ids
+                        .retain(|id| !target_ids.contains(id));
+                    this.history_selection_anchor = None;
+                    guard.mark_dirty(now_inst);
+                    guard.flush_if_due(&this.history_path, now_inst, true);
+                    this.observed_history_revision = guard.revision;
+                }
+                cx.notify();
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn request_clear_history_range(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = self.history_clear_range;
+        let now_ms = current_unix_ms();
+        let offset_min = local_utc_offset_minutes_for_unix_ms(now_ms);
+        let count = self
+            .shared_history
+            .lock()
+            .map(|g| g.history.count_in_clear_range(range, now_ms, offset_min))
+            .unwrap_or(0);
+        if count == 0 {
+            return;
+        }
+        let lang = self.settings.language;
+        let strings = lang.strings();
+        let range_label = history_clear_range_label(range, lang);
+        let message = lang.format_history_clear_confirm_message(range_label, count);
+
+        self.open_single_danger_confirm_dialog(
+            "history-clear-confirm-dialog",
+            strings.history_clear_confirm_title,
+            message,
+            "history-clear-confirm-cancel",
+            "history-clear-confirm-ok",
+            strings.history_clear_confirm_action,
+            move |this, cx| {
+                let now_ms = current_unix_ms();
+                let offset_min = local_utc_offset_minutes_for_unix_ms(now_ms);
+                let now_inst = Instant::now();
+                if let Ok(mut guard) = this.shared_history.lock()
+                    && guard.history.clear_range(range, now_ms, offset_min) > 0
+                {
+                    let live_ids: HashSet<HistoryEntryId> =
+                        guard.history.entries().iter().map(|e| e.id).collect();
+                    this.history_selected_ids.retain(|id| live_ids.contains(id));
+                    guard.mark_dirty(now_inst);
+                    guard.flush_if_due(&this.history_path, now_inst, true);
+                    this.observed_history_revision = guard.revision;
+                }
+                cx.notify();
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn apply_history_retention_now(
+        &mut self,
+        retention: HistoryRetention,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.history_retention = retention;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        let now_ms = current_unix_ms();
+        let now_inst = Instant::now();
+        if let Ok(mut guard) = self.shared_history.lock()
+            && guard.history.apply_retention(retention, now_ms) > 0
+        {
+            let live_ids: HashSet<HistoryEntryId> =
+                guard.history.entries().iter().map(|e| e.id).collect();
+            self.history_selected_ids.retain(|id| live_ids.contains(id));
+            guard.mark_dirty(now_inst);
+            guard.flush_if_due(&self.history_path, now_inst, true);
+            self.observed_history_revision = guard.revision;
+        }
+        let persist_tab_history = retention != HistoryRetention::Never;
+        if !persist_tab_history {
+            self.tab_active_visit.clear();
+        }
+        self.window_hub
+            .borrow_mut()
+            .set_persist_tab_history(persist_tab_history);
+        self.sync_session_persistence(now_inst, true);
+        cx.notify();
+    }
+
+    pub(super) fn request_set_history_retention(
+        &mut self,
+        new_retention: HistoryRetention,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.history_retention == new_retention {
+            return;
+        }
+        let now_ms = current_unix_ms();
+        let affected = self
+            .shared_history
+            .lock()
+            .map(|g| g.history.count_affected_by_retention(new_retention, now_ms))
+            .unwrap_or(0);
+        if affected == 0 {
+            self.apply_history_retention_now(new_retention, cx);
+            return;
+        }
+
+        let lang = self.settings.language;
+        let strings = lang.strings();
+        let is_never = new_retention == HistoryRetention::Never;
+        let title = if is_never {
+            strings.history_retention_never_confirm_title
+        } else {
+            strings.history_retention_confirm_title
+        };
+        let message = lang.format_history_retention_confirm_message(is_never, affected);
+
+        self.open_single_danger_confirm_dialog(
+            "history-retention-confirm-dialog",
+            title,
+            message,
+            "history-retention-confirm-cancel",
+            "history-retention-confirm-ok",
+            strings.history_retention_confirm_action,
+            move |this, cx| {
+                this.apply_history_retention_now(new_retention, cx);
+            },
+            window,
+            cx,
+        );
+    }
+}

@@ -1,0 +1,1063 @@
+use super::*;
+
+impl VetraWindow {
+    pub(super) fn active_web_tab_id(&self) -> Option<TabId> {
+        self.state
+            .active_tab()
+            .filter(|tab| !tab.is_internal() && tab.lifecycle != TabLifecycle::Unloaded)
+            .map(|tab| tab.id)
+    }
+
+    pub(super) fn is_fullscreen(&self) -> bool {
+        self.fullscreen.is_active(self.active_web_tab_id())
+    }
+
+    pub(super) fn reconcile_content_fullscreen_with_active_tab(&mut self) {
+        let active_web = self.active_web_tab_id();
+        for (tab_id, will_resize) in self.fullscreen.reconcile_active_web_tab(active_web) {
+            let _ = self.engine.exit_fullscreen(tab_id, will_resize);
+        }
+    }
+
+    pub(super) fn pretarget_fullscreen_viewport(
+        &mut self,
+        desired: bool,
+        window: &Window,
+        cx: &App,
+    ) {
+        let now = Instant::now();
+        let current_win_phys = window_physical_size(window);
+        let pretargeted_viewport = if desired {
+            let current_vp = *self.last_viewport.borrow();
+            window_monitor_physical_size(window, cx).and_then(|monitor_phys| {
+                self.viewport_guard.borrow_mut().begin_enter_fullscreen(
+                    current_win_phys,
+                    current_vp,
+                    monitor_phys,
+                    now,
+                )
+            })
+        } else {
+            self.viewport_guard
+                .borrow_mut()
+                .begin_exit_fullscreen(current_win_phys, now)
+        };
+        if let Some(target_rect) = pretargeted_viewport
+            && *self.host_attached.borrow()
+            && *self.last_viewport.borrow() != target_rect
+        {
+            tracing::debug!(desired, ?target_rect, "fs_anim ui pretarget_viewport");
+            *self.last_viewport.borrow_mut() = target_rect;
+            let _ = self.engine.set_viewport(target_rect);
+        }
+    }
+
+    pub(super) fn apply_window_fullscreen_now(
+        &mut self,
+        desired: bool,
+        open_toast_now: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hwnd_raw = {
+            let cached = self.window_hwnd.load(Ordering::Relaxed);
+            if cached != 0 {
+                cached
+            } else {
+                let fresh = raw_window_hwnd_usize(window);
+                if fresh != 0 {
+                    self.window_hwnd.store(fresh, Ordering::Relaxed);
+                }
+                fresh
+            }
+        };
+
+        if is_background_test_mode() {
+            let saved_slot = self.background_test_saved_window.clone();
+            cx.foreground_executor()
+                .spawn(async move {
+                    apply_background_test_window_fullscreen(hwnd_raw, desired, &saved_slot);
+                })
+                .detach();
+        } else {
+            let notify_taskbar = !desired || open_toast_now;
+            tracing::debug!(
+                desired,
+                open_toast_now,
+                notify_taskbar,
+                "fs_anim ui apply_window_fullscreen_now"
+            );
+            window.toggle_fullscreen();
+            cx.foreground_executor()
+                .spawn(async move {
+                    finalize_win32_fullscreen_transition(hwnd_raw, desired, notify_taskbar);
+                })
+                .detach();
+        }
+
+        // Pre-target the post-transition viewport right behind the foreground window-resize task
+        // so parent and child HWNDs resize in lockstep without intermediate pre-WM_SIZE layouts.
+        // Skip if already pre-targeted when the opaque HTML5 scrim covered the windowed frame.
+        if !desired || !self.fullscreen_viewport_pretargeted {
+            self.pretarget_fullscreen_viewport(desired, window, cx);
+        }
+        self.fullscreen_viewport_pretargeted = false;
+        if !desired {
+            self.close_fullscreen_toast(cx);
+        } else if open_toast_now {
+            let is_content_fs = self
+                .fullscreen
+                .is_tab_content_fullscreen(self.active_web_tab_id());
+            self.open_fullscreen_toast(is_content_fs, false, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Fullscreen state used for GPUI chrome layout/rendering. While a DWM transition is waiting
+    /// for `freeze_hwnd` to cover the monitor before applying the Win32 toggle, keep rendering the
+    /// previous chrome state so tabs/URL bar do not flash in front of the freeze capture.
+    pub(super) fn visual_fullscreen(&self) -> bool {
+        match self.fullscreen_transition_pending_apply {
+            Some(pending_desired) => !pending_desired,
+            None => self.is_fullscreen(),
+        }
+    }
+
+    pub(super) fn try_start_fullscreen_dwm_transition(
+        &mut self,
+        desired: bool,
+        style: DwmTransitionStyle,
+        hwnd_raw: usize,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if cx.reduce_motion() || is_background_test_mode() {
+            return false;
+        }
+        let Some(main_window_handle) = Window::window_handle(window).downcast::<VetraWindow>()
+        else {
+            return false;
+        };
+        let Some(geom) = query_window_visual_geometry(hwnd_raw) else {
+            return false;
+        };
+        let mon_rect = geom.monitor_rect;
+        let full_rel = mon_rect.relative_to(mon_rect);
+
+        let (from_rect, to_rect, source_rect) = if desired {
+            self.saved_pre_fullscreen_geometry = Some(PreFullscreenGeometry {
+                client_rect: geom.visible_rect,
+                monitor_rect: mon_rect,
+            });
+            (
+                geom.visible_rect.relative_to(mon_rect),
+                full_rel,
+                geom.source_rect,
+            )
+        } else {
+            let target_rel = self
+                .saved_pre_fullscreen_geometry
+                .filter(|saved| saved.monitor_rect == mon_rect)
+                .map(|saved| saved.client_rect.relative_to(mon_rect))
+                .unwrap_or(full_rel);
+            (full_rel, target_rel, None)
+        };
+
+        let (scrim_opaque_tx, scrim_opaque_rx) =
+            if desired && style == DwmTransitionStyle::ScrimZoom {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+        let (apply_tx, apply_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let theme_bg: gpui::Rgba = UiPalette::from_stylesheet(&self.stylesheet)
+            .window_bg
+            .into();
+        let scrim_color_rgb = (
+            (theme_bg.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (theme_bg.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (theme_bg.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        );
+
+        let started = self.fullscreen_dwm_animator.start(DwmTransitionRequest {
+            generation,
+            main_hwnd_raw: hwnd_raw,
+            monitor_rect: mon_rect,
+            from_rect,
+            to_rect,
+            source_rect,
+            entering: desired,
+            style,
+            scrim_color_rgb,
+            on_scrim_opaque: scrim_opaque_tx.map(|tx| {
+                Box::new(move || {
+                    let _ = tx.try_send(());
+                }) as Box<dyn FnOnce() + Send + 'static>
+            }),
+            on_apply_fullscreen: Box::new(move || {
+                let _ = apply_tx.try_send(());
+            }),
+            on_complete: Box::new(move || {
+                let _ = done_tx.try_send(());
+            }),
+        });
+        if !started {
+            return false;
+        }
+
+        self.fullscreen_transition_pending_apply = Some(desired);
+        self.fullscreen_viewport_pretargeted = false;
+
+        cx.spawn(async move |_, cx| {
+            if let Some(scrim_opaque_rx) = scrim_opaque_rx {
+                let opaque_res = cx
+                    .background_executor()
+                    .spawn(async move { scrim_opaque_rx.recv() })
+                    .await;
+                if opaque_res.is_ok() {
+                    cx.update(|app| {
+                        let _ = main_window_handle.update(app, |this, win, cx| {
+                            if this.fullscreen_transition_generation != generation
+                                || this.fullscreen_viewport_pretargeted
+                            {
+                                return;
+                            }
+                            this.pretarget_fullscreen_viewport(true, win, cx);
+                            this.fullscreen_viewport_pretargeted = true;
+                        });
+                    });
+                }
+            }
+
+            let apply_res = cx
+                .background_executor()
+                .spawn(async move { apply_rx.recv() })
+                .await;
+            if apply_res.is_ok() {
+                cx.update(|app| {
+                    let _ = main_window_handle.update(app, |this, win, cx| {
+                        if this.fullscreen_transition_generation != generation {
+                            return;
+                        }
+                        if let Some(pending) = this.fullscreen_transition_pending_apply.take() {
+                            this.apply_window_fullscreen_now(pending, false, win, cx);
+                        }
+                    });
+                });
+            }
+
+            let done_res = cx
+                .background_executor()
+                .spawn(async move { done_rx.recv() })
+                .await;
+            if done_res.is_ok() {
+                cx.update(|app| {
+                    let _ = main_window_handle.update(app, |this, win, cx| {
+                        if this.fullscreen_transition_generation != generation {
+                            return;
+                        }
+                        if let Some(pending) = this.fullscreen_transition_pending_apply.take() {
+                            this.apply_window_fullscreen_now(pending, false, win, cx);
+                        }
+                        if desired && this.is_fullscreen() {
+                            #[cfg(target_os = "windows")]
+                            {
+                                cx.foreground_executor()
+                                    .spawn(async move {
+                                        if hwnd_raw != 0 {
+                                            notify_windows_taskbar_fullscreen(
+                                                hwnd_raw as windows_sys::Win32::Foundation::HWND,
+                                                true,
+                                            );
+                                        }
+                                    })
+                                    .detach();
+                            }
+                            let is_content_fs = this
+                                .fullscreen
+                                .is_tab_content_fullscreen(this.active_web_tab_id());
+                            this.open_fullscreen_toast(is_content_fs, false, win, cx);
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
+
+        true
+    }
+
+    pub(super) fn sync_window_fullscreen(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let desired = self.is_fullscreen();
+        if desired == self.applied_window_fullscreen {
+            return false;
+        }
+
+        // If an earlier transition is still in flight, cancel it and flush any deferred Win32
+        // toggle before starting the opposite transition.
+        self.fullscreen_dwm_animator.cancel();
+        if let Some(pending_desired) = self.fullscreen_transition_pending_apply.take() {
+            self.apply_window_fullscreen_now(pending_desired, false, window, cx);
+        }
+
+        self.applied_window_fullscreen = desired;
+        let use_scrim_zoom = if desired {
+            let is_html5 = self
+                .fullscreen
+                .is_tab_content_fullscreen(self.active_web_tab_id());
+            self.applied_fullscreen_was_html5 = is_html5;
+            is_html5
+        } else {
+            let was_html5 = self.applied_fullscreen_was_html5;
+            self.applied_fullscreen_was_html5 = false;
+            was_html5
+        };
+        let transition_style = if use_scrim_zoom {
+            DwmTransitionStyle::ScrimZoom
+        } else {
+            DwmTransitionStyle::Morph
+        };
+        let generation = self.fullscreen_dwm_animator.next_generation();
+        self.fullscreen_transition_generation = generation;
+
+        if desired {
+            self.chrome_reveal_started_at = None;
+            self.select_state.dismiss();
+            self.address.blur();
+            if let Some(existing) = self.menu_window.take() {
+                let _ = existing.update(cx, |_, win, _| {
+                    win.remove_window();
+                });
+            }
+            self.menu_popup_opening = false;
+            if self.pointer_near_top {
+                self.pointer_near_top = false;
+                if self.settings.auto_hide_tabs {
+                    self.state.set_panel_visible("tab-bar", false);
+                }
+            }
+        } else {
+            self.chrome_reveal_started_at = None;
+        }
+
+        let hwnd_raw = {
+            let cached = self.window_hwnd.load(Ordering::Relaxed);
+            if cached != 0 {
+                cached
+            } else {
+                let fresh = raw_window_hwnd_usize(window);
+                if fresh != 0 {
+                    self.window_hwnd.store(fresh, Ordering::Relaxed);
+                }
+                fresh
+            }
+        };
+
+        if !self.try_start_fullscreen_dwm_transition(
+            desired,
+            transition_style,
+            hwnd_raw,
+            generation,
+            window,
+            cx,
+        ) {
+            if !desired {
+                self.chrome_reveal_started_at = (!cx.reduce_motion()).then(Instant::now);
+            }
+            self.apply_window_fullscreen_now(desired, true, window, cx);
+        }
+        true
+    }
+
+    pub(super) fn sync_window_title(&mut self, window: &mut Window) {
+        let desired = format_window_title(self.state.active_tab().map(|t| t.title.as_str()));
+        if self.last_window_title != desired {
+            window.set_window_title(&desired);
+            self.last_window_title = desired;
+        }
+    }
+
+    pub(super) fn on_tick(
+        &mut self,
+        leave_poll: Option<ClientCursorPoll>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut needs_redraw = false;
+
+        if let Some(existing) = self.menu_window
+            && !cx
+                .windows()
+                .iter()
+                .any(|win| win.window_id() == existing.window_id())
+        {
+            self.menu_window = None;
+            needs_redraw = true;
+        }
+
+        if let Some(existing) = self.fullscreen_toast_window
+            && !cx
+                .windows()
+                .iter()
+                .any(|win| win.window_id() == existing.window_id())
+        {
+            self.fullscreen_toast_window = None;
+        }
+
+        if self.applied_window_fullscreen {
+            let is_content_fs = self
+                .fullscreen
+                .is_tab_content_fullscreen(self.active_web_tab_id());
+            if let Some(toast) = self.fullscreen_toast_window {
+                let mut updated_width = None;
+                let _ = toast.update(cx, |view, win, cx| {
+                    updated_width = view.set_content_fullscreen(is_content_fs, win, cx);
+                });
+                if let Some(new_w) = updated_width {
+                    self.fullscreen_toast_width_px = new_w;
+                }
+                let toast_w = self.fullscreen_toast_width_px;
+                let in_keep_zone = leave_poll.is_some_and(|p| {
+                    p.app_foreground
+                        && is_fullscreen_toast_keep_zone(
+                            p.x,
+                            p.y,
+                            p.client_width,
+                            p.client_height,
+                            toast_w,
+                        )
+                });
+                let _ = toast.update(cx, |view, win, cx| {
+                    view.set_cursor_in_keep_zone(in_keep_zone, win, cx);
+                });
+            } else if !self.fullscreen_toast_opening
+                && let Some(p) = leave_poll
+                && p.app_foreground
+            {
+                let fs_key = self
+                    .settings
+                    .shortcuts
+                    .primary_display(ShortcutAction::ToggleFullscreen);
+                let copy =
+                    fullscreen_toast_copy(self.settings.language, is_content_fs, fs_key.as_deref());
+                let toast_w = measure_fullscreen_toast_width(&copy, window);
+                let in_trigger = is_fullscreen_top_center_trigger(
+                    p.x,
+                    p.y,
+                    p.client_width,
+                    p.client_height,
+                    toast_w,
+                );
+                if !in_trigger {
+                    self.fullscreen_toast_dismissed_in_trigger = false;
+                } else if !self.fullscreen_toast_dismissed_in_trigger {
+                    self.open_fullscreen_toast(is_content_fs, true, window, cx);
+                }
+            }
+        } else if self.pointer_near_top && !window.is_window_hovered() {
+            let menu_open = self.is_any_popup_menu_open(cx);
+            let near_top = if let Some(p) = leave_poll {
+                next_top_edge_state(
+                    self.pointer_near_top,
+                    TopEdgePointerSample::LeavePoll {
+                        x: p.x,
+                        y: p.y,
+                        client_width: p.client_width,
+                    },
+                    *self.expanded_chrome_bottom_y.borrow(),
+                    menu_open,
+                )
+            } else {
+                menu_open
+            };
+            if self.update_pointer_near_top(near_top) {
+                needs_redraw = true;
+            }
+        }
+
+        // 1. Drain engine events (tick already ran outside App borrow).
+        let events = self.engine.drain_events();
+
+        for ev in events {
+            match ev {
+                EngineEvent::UrlChanged { tab_id, url } => {
+                    let mut origin_changed = false;
+                    let updated = if let Some(tab) = self.state.tab_mut(tab_id)
+                        && !tab.is_internal()
+                    {
+                        origin_changed = tab.set_url(url.clone());
+                        true
+                    } else {
+                        false
+                    };
+                    if origin_changed {
+                        self.refresh_tab_cached_favicon(tab_id, Some(cx));
+                    }
+                    if updated {
+                        self.record_or_redirect_tab_visit(tab_id, &url, Instant::now());
+                        if self.state.active_tab == Some(tab_id) && !self.address.focused {
+                            self.address.input.set_text(url);
+                        }
+                        needs_redraw = true;
+                    }
+                }
+                EngineEvent::TitleChanged { tab_id, title } => {
+                    if !title.is_empty()
+                        && let Some(tab) = self.state.tab_mut(tab_id)
+                        && !tab.is_internal()
+                    {
+                        tab.title = title.clone();
+                        tab.update_current_nav_title(&title);
+                        let tab_url = tab.url.clone();
+                        self.update_recorded_tab_visit_title(
+                            tab_id,
+                            &tab_url,
+                            &title,
+                            Instant::now(),
+                        );
+                        needs_redraw = true;
+                    }
+                }
+                EngineEvent::LoadingStateChanged {
+                    tab_id,
+                    is_loading,
+                    can_go_back: _engine_can_go_back,
+                    can_go_forward: _engine_can_go_forward,
+                } => {
+                    if let Some(tab) = self.state.tab_mut(tab_id)
+                        && !tab.is_internal()
+                        && tab.lifecycle != TabLifecycle::Unloaded
+                    {
+                        let loading_changed = tab.is_loading != is_loading;
+                        if loading_changed {
+                            tab.is_loading = is_loading;
+                            debug!("Tab {tab_id:?} loading={is_loading}");
+                            needs_redraw = true;
+                        }
+                        if !is_loading && let Some(slot) = self.tab_active_visit.get_mut(&tab_id) {
+                            slot.2 = true;
+                        }
+                        let _ = self.engine.request_history(tab_id);
+                    }
+                }
+                EngineEvent::HistoryEntriesReceived {
+                    tab_id,
+                    back,
+                    current,
+                    forward,
+                } => {
+                    let mut ordered: Vec<TabHistoryItem> =
+                        Vec::with_capacity(back.len() + 1 + forward.len());
+                    for entry in back.iter().rev() {
+                        ordered.push(TabHistoryItem {
+                            url: entry.url.clone(),
+                            title: entry.title.clone(),
+                        });
+                    }
+                    let cur_idx = ordered.len();
+                    if let Some(ref cur) = current {
+                        ordered.push(TabHistoryItem {
+                            url: cur.url.clone(),
+                            title: cur.title.clone(),
+                        });
+                    } else if let Some(tab) = self.state.tabs.iter().find(|t| t.id == tab_id)
+                        && !tab.is_internal()
+                        && !tab.url.is_empty()
+                    {
+                        ordered.push(TabHistoryItem {
+                            url: tab.url.clone(),
+                            title: tab.title.clone(),
+                        });
+                    }
+                    for entry in &forward {
+                        ordered.push(TabHistoryItem {
+                            url: entry.url.clone(),
+                            title: entry.title.clone(),
+                        });
+                    }
+                    self.nav_history_cache.insert(tab_id, (back, forward));
+                    if !ordered.is_empty() {
+                        let prev_state = self
+                            .state
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .map(|t| (t.url.clone(), t.can_go_back, t.can_go_forward));
+                        let mut reconciled_item = None;
+                        if let Some(tab) = self.state.tab_mut(tab_id) {
+                            tab.reconcile_engine_history(&ordered, cur_idx);
+                            if let Some(slot) = self.tab_active_visit.get_mut(&tab_id)
+                                && !slot.2
+                            {
+                                slot.0 = tab.nav_index;
+                            }
+                            reconciled_item = tab.nav_entries.get(tab.nav_index).cloned();
+                        }
+                        if let Some(item) = reconciled_item
+                            && !item.title.is_empty()
+                            && item.title != item.url
+                        {
+                            self.update_recorded_tab_visit_title(
+                                tab_id,
+                                &item.url,
+                                &item.title,
+                                Instant::now(),
+                            );
+                        }
+                        if let Some((prev_url, prev_back, prev_fwd)) = prev_state {
+                            let post_state =
+                                self.state.tabs.iter().find(|t| t.id == tab_id).map(|t| {
+                                    (
+                                        t.url != prev_url,
+                                        address_bar_text_for_tab(t),
+                                        t.can_go_back != prev_back || t.can_go_forward != prev_fwd,
+                                    )
+                                });
+                            if let Some((url_changed, addr_text, nav_changed)) = post_state {
+                                if url_changed {
+                                    self.refresh_tab_cached_favicon(tab_id, Some(cx));
+                                    if self.state.active_tab == Some(tab_id)
+                                        && !self.address.focused
+                                    {
+                                        self.address.input.set_text(addr_text);
+                                    }
+                                }
+                                if url_changed || nav_changed {
+                                    needs_redraw = true;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((Some(menu_tab_id), dir)) = self.nav_history_menu_context
+                        && menu_tab_id == tab_id
+                        && let Some(handle) = self.nav_history_menu_window
+                    {
+                        let entries = self.build_nav_history_menu_entries(tab_id, dir, cx);
+                        let new_h = compute_nav_history_menu_height(entries.len());
+                        let mut hwnd_info = None;
+                        let _ = handle.update(cx, |view, win, cx| {
+                            view.set_entries(entries, cx);
+                            hwnd_info = Some((raw_window_hwnd_usize(win), win.scale_factor()));
+                        });
+                        if let Some((hwnd_raw, sf)) = hwnd_info {
+                            resize_popup_hwnd(hwnd_raw, NAV_HISTORY_MENU_WIDTH, new_h, sf);
+                        }
+                    }
+                }
+                EngineEvent::FaviconChanged { tab_id, png_bytes } => {
+                    let is_web_tab = self
+                        .state
+                        .tab_mut(tab_id)
+                        .is_some_and(|tab| !tab.is_internal());
+                    if is_web_tab {
+                        match png_bytes {
+                            Some(bytes) => {
+                                if let Some(render_img) = decode_favicon_render_image(&bytes, cx) {
+                                    let arc_bytes: Arc<[u8]> = Arc::from(bytes);
+                                    let mut tab_url = None;
+                                    let mut is_unloaded = false;
+                                    if let Some(tab) = self.state.tab_mut(tab_id) {
+                                        tab.favicon_png = Some(arc_bytes.clone());
+                                        tab_url = Some(tab.url.clone());
+                                        is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
+                                    }
+                                    let had_favicon =
+                                        self.tab_favicons.insert(tab_id, render_img).is_some();
+                                    if !had_favicon {
+                                        self.tab_favicon_opacity.borrow_mut().insert(
+                                            tab_id,
+                                            TabFaviconOpacityState::new_entering(
+                                                is_unloaded,
+                                                Instant::now(),
+                                                cx.reduce_motion(),
+                                            ),
+                                        );
+                                    }
+                                    if let Some(url) = tab_url
+                                        && self.favicon_cache.insert(&url, arc_bytes)
+                                    {
+                                        self.stage_unsaved_favicons_snapshot(Instant::now());
+                                    }
+                                    debug!(?tab_id, "Updated tab favicon");
+                                    needs_redraw = true;
+                                }
+                            }
+                            None => {
+                                if let Some(tab) = self.state.tab_mut(tab_id) {
+                                    tab.favicon_png = None;
+                                }
+                                self.tab_favicon_opacity.borrow_mut().remove(&tab_id);
+                                if self.tab_favicons.remove(&tab_id).is_some() {
+                                    needs_redraw = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                EngineEvent::FullscreenChanged { tab_id, fullscreen } => {
+                    let active_web = self.active_web_tab_id();
+                    if let Some((reject_tab, will_resize)) = self
+                        .fullscreen
+                        .on_content_fullscreen_changed(tab_id, fullscreen, active_web)
+                    {
+                        let _ = self.engine.exit_fullscreen(reject_tab, will_resize);
+                    } else {
+                        debug!(?tab_id, fullscreen, "Tab HTML5 fullscreen changed");
+                    }
+                    needs_redraw = true;
+                }
+                EngineEvent::FullscreenExitRequested { tab_id } => {
+                    let active_web = self.active_web_tab_id();
+                    let (exit_tab, will_resize) = self.fullscreen.request_exit_content_fullscreen(
+                        tab_id,
+                        active_web,
+                        Instant::now(),
+                    );
+                    let _ = self.engine.exit_fullscreen(exit_tab, will_resize);
+                    needs_redraw = true;
+                }
+                EngineEvent::HotkeyIntercepted { shortcut } => {
+                    if let ShortcutEditState::Recording {
+                        action,
+                        replace_index,
+                    } = self.shortcut_edit
+                    {
+                        match self.settings.shortcuts.assign_shortcut(
+                            action,
+                            replace_index,
+                            &shortcut,
+                            false,
+                        ) {
+                            Ok(()) => {
+                                self.shortcut_edit = ShortcutEditState::Idle;
+                                self.persist_and_sync_shortcuts(cx);
+                            }
+                            Err(conflicting_action) => {
+                                self.shortcut_edit = ShortcutEditState::Conflict {
+                                    action,
+                                    conflicting_action,
+                                    pending: PendingShortcutOp::Assign {
+                                        replace_index,
+                                        shortcut,
+                                    },
+                                };
+                            }
+                        }
+                        needs_redraw = true;
+                    } else if self.handle_browser_shortcut(&shortcut, window, cx) {
+                        needs_redraw = true;
+                    }
+                }
+            }
+        }
+
+        // 2. Hot-reload theme.css
+        if self.theme_dirty.swap(false, Ordering::AcqRel) {
+            self.stylesheet = load_stylesheet_file(&self.config.theme_path);
+            self.tab_bar_width_sample.set((0.0, 0.0));
+            self.measured_new_tab_btn_width.set(0.0);
+            self.sync_dialog_palettes(cx);
+            info!("Hot-reloaded theme.css");
+            needs_redraw = true;
+        }
+
+        // 3. Hot-reload init.js (deduplicate duplicate Win32 file-watcher notifications for the
+        //    same write so `init.js` does not execute twice in a row).
+        if self.script_dirty.swap(false, Ordering::AcqRel)
+            && let Ok(src) = std::fs::read_to_string(&self.config.script_path)
+            && src != self.last_script_source
+            && let Some(ref mut se) = self.script_engine
+        {
+            self.last_script_source = src.clone();
+            match se.load_script(&src) {
+                Ok(cmds) => {
+                    self.apply_script_commands(cmds);
+                    self.sync_intercepted_shortcuts();
+                    info!("Hot-reloaded init.js");
+                }
+                Err(err) => {
+                    warn!(%err, "Failed to hot-reload init.js");
+                }
+            }
+            needs_redraw = true;
+        }
+
+        // 3b. Hot-reload settings.cfg (e.g. edited after revealing via Settings link)
+        if !self.settings_slider_dragging
+            && self.settings_dirty.swap(false, Ordering::AcqRel)
+            && let Ok(raw) = std::fs::read_to_string(&self.config.settings_path)
+            && !raw.trim().is_empty()
+        {
+            let loaded = AppSettings::parse(&raw);
+            if loaded != self.settings {
+                self.apply_loaded_settings(loaded, cx);
+                info!("Hot-reloaded settings.cfg");
+                needs_redraw = true;
+            }
+        }
+
+        // 4. Periodic idle tab unload sweep (every 5 seconds when automatic unload is enabled).
+        let now = Instant::now();
+        if self.state.unload_policy.enabled
+            && now.saturating_duration_since(self.last_sweep) >= Duration::from_secs(5)
+        {
+            self.last_sweep = now;
+            let unloaded = self.state.sweep_idle_tabs(now);
+            if !unloaded.is_empty() {
+                for id in &unloaded {
+                    let _ = self.engine.unload_tab(*id);
+                }
+                needs_redraw = true;
+            }
+        }
+
+        if self.fullscreen.expire_pending_exits(now) {
+            needs_redraw = true;
+        }
+        self.opening_tabs.retain(|_, opened_at| {
+            opened_at.is_none_or(|t| now.saturating_duration_since(t) < TAB_OPEN_PRUNE_AFTER)
+        });
+        self.reconcile_content_fullscreen_with_active_tab();
+        if self.sync_window_fullscreen(window, cx) {
+            needs_redraw = true;
+        }
+        self.sync_window_title(window);
+        self.sync_session_persistence(now, false);
+        self.sync_favicons_persistence(now, false);
+        if self.sync_history_persistence(now, false) {
+            needs_redraw = true;
+        }
+
+        if needs_redraw {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn refresh_tracked_window_placement(&mut self, window: &Window, cx: &App) {
+        if !should_persist_window_bounds() {
+            return;
+        }
+        let in_fullscreen = self.is_fullscreen()
+            || self.applied_window_fullscreen
+            || self.fullscreen_transition_pending_apply.is_some();
+        let sampled = sample_window_placement_state(window, in_fullscreen);
+        let display_uuid = window
+            .display(cx)
+            .and_then(|d| d.uuid().ok())
+            .map(|u| u.to_string());
+        if let Some(next) = next_tracked_window_placement(
+            self.tracked_window_placement.as_ref(),
+            sampled,
+            display_uuid,
+        ) {
+            self.tracked_window_placement = Some(next);
+        }
+    }
+
+    pub(super) fn current_window_session(&self) -> SavedWindowSession {
+        build_persisted_window_session(
+            &self.state,
+            self.tracked_window_placement.clone(),
+            &self.settings,
+        )
+    }
+
+    pub(super) fn stage_unsaved_session_snapshot(&mut self, now: Instant) {
+        let mine = self.current_window_session();
+        let current = {
+            let mut hub = self.window_hub.borrow_mut();
+            if hub.exiting_all {
+                return;
+            }
+            hub.update_window_snapshot(self.host_id, mine.clone());
+            let agg = if hub.windows.is_empty() {
+                SavedSession::from_windows(vec![mine])
+            } else {
+                hub.aggregate_session()
+            };
+            hub.stage_aggregate_unsaved(agg.clone());
+            agg
+        };
+        if current != self.pending_session {
+            self.pending_session = current.clone();
+            if current == self.window_hub.borrow().last_saved_session {
+                self.session_dirty_since = None;
+            } else {
+                self.session_dirty_since.get_or_insert(now);
+            }
+        }
+    }
+
+    pub(super) fn sync_session_persistence(&mut self, now: Instant, force: bool) {
+        self.stage_unsaved_session_snapshot(now);
+
+        let exiting_all = self.window_hub.borrow().exiting_all;
+        if exiting_all {
+            return;
+        }
+        if let Some(since) = self.session_dirty_since
+            && (force || now.saturating_duration_since(since) >= SESSION_SAVE_DEBOUNCE)
+        {
+            self.session_dirty_since = None;
+            let mut hub = self.window_hub.borrow_mut();
+            let agg = hub.aggregate_session();
+            hub.save_session_now(agg.clone());
+            self.last_saved_session = agg;
+        }
+    }
+
+    pub(super) fn stage_unsaved_favicons_snapshot(&mut self, now: Instant) {
+        self.favicons_dirty_since.get_or_insert(now);
+        if let Ok(mut guard) = self.unsaved_favicons.lock() {
+            *guard = Some(self.favicon_cache.clone());
+        }
+    }
+
+    pub(super) fn sync_favicons_persistence(&mut self, now: Instant, force: bool) {
+        if let Some(since) = self.favicons_dirty_since
+            && (force || now.saturating_duration_since(since) >= SESSION_SAVE_DEBOUNCE)
+        {
+            self.favicons_dirty_since = None;
+            if let Ok(mut guard) = self.unsaved_favicons.lock() {
+                *guard = None;
+            }
+            if let Err(err) = self.favicon_cache.save_to_file(&self.favicons_path) {
+                warn!(
+                    %err,
+                    path = %self.favicons_path.display(),
+                    "Failed to save favicon cache"
+                );
+            }
+        }
+    }
+
+    pub(super) fn sync_history_persistence(&mut self, now: Instant, force: bool) -> bool {
+        let mut rev_changed = false;
+        if let Ok(mut guard) = self.shared_history.lock() {
+            if guard.revision != self.observed_history_revision {
+                self.observed_history_revision = guard.revision;
+                rev_changed = true;
+            }
+            guard.flush_if_due(&self.history_path, now, force);
+        }
+        rev_changed
+            && self.state.active_tab().and_then(|t| t.internal_page())
+                == Some(InternalPage::History)
+    }
+
+    pub(super) fn refresh_tab_cached_favicon(&mut self, tab_id: TabId, cx: Option<&mut App>) {
+        let url_opt = self
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id && !t.is_internal())
+            .map(|t| (t.url.clone(), t.lifecycle == TabLifecycle::Unloaded));
+        let Some((url, is_unloaded)) = url_opt else {
+            self.tab_favicons.remove(&tab_id);
+            self.tab_favicon_opacity.borrow_mut().remove(&tab_id);
+            return;
+        };
+        if let Some(bytes) = self.favicon_cache.get(&url) {
+            if let Some(tab) = self.state.tab_mut(tab_id) {
+                tab.favicon_png = Some(bytes.clone());
+            }
+            if let Some(app_cx) = cx
+                && let Some(render_img) = decode_favicon_render_image(&bytes, app_cx)
+            {
+                self.tab_favicons.insert(tab_id, render_img);
+                self.tab_favicon_opacity.borrow_mut().insert(
+                    tab_id,
+                    TabFaviconOpacityState::new_settled(is_unloaded, Instant::now()),
+                );
+                return;
+            }
+        }
+        self.tab_favicons.remove(&tab_id);
+        self.tab_favicon_opacity.borrow_mut().remove(&tab_id);
+    }
+
+    pub(super) fn record_or_redirect_tab_visit(
+        &mut self,
+        tab_id: TabId,
+        url: &str,
+        now_instant: Instant,
+    ) {
+        if self.settings.history_retention == HistoryRetention::Never
+            || !is_recordable_history_url(url)
+        {
+            return;
+        }
+        let (nav_idx, title) = self
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| {
+                let known_title = t
+                    .nav_entries
+                    .get(t.nav_index)
+                    .filter(|entry| entry.url == url && entry.title != url)
+                    .map(|entry| entry.title.clone())
+                    .or_else(|| (t.url == url && t.title != url).then(|| t.title.clone()))
+                    .unwrap_or_default();
+                (t.nav_index, known_title)
+            })
+            .unwrap_or((0, String::new()));
+        let now_ms = current_unix_ms();
+        let existing_in_flight = self
+            .tab_active_visit
+            .get(&tab_id)
+            .copied()
+            .filter(|&(prev_nav_idx, _, finished)| prev_nav_idx == nav_idx && !finished);
+
+        let mut recorded_id = None;
+        if let Ok(mut guard) = self.shared_history.lock() {
+            if let Some((_, prev_entry_id, _)) = existing_in_flight {
+                recorded_id = guard
+                    .history
+                    .update_entry_redirect_url(prev_entry_id, url, now_ms);
+            }
+            if recorded_id.is_none() {
+                recorded_id = guard.history.record_visit(
+                    url,
+                    &title,
+                    now_ms,
+                    self.settings.history_retention,
+                );
+            }
+            if recorded_id.is_some() {
+                guard.mark_dirty(now_instant);
+                self.observed_history_revision = guard.revision;
+            }
+        }
+        if let Some(id) = recorded_id {
+            self.tab_active_visit.insert(tab_id, (nav_idx, id, false));
+        }
+    }
+
+    pub(super) fn update_recorded_tab_visit_title(
+        &mut self,
+        tab_id: TabId,
+        url: &str,
+        title: &str,
+        now_instant: Instant,
+    ) {
+        let Some(&(_, entry_id, _)) = self.tab_active_visit.get(&tab_id) else {
+            return;
+        };
+        if let Ok(mut guard) = self.shared_history.lock()
+            && guard.history.update_entry_title(entry_id, url, title)
+        {
+            guard.mark_dirty(now_instant);
+            self.observed_history_revision = guard.revision;
+        }
+    }
+}

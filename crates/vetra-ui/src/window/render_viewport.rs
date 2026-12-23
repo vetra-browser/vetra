@@ -1,0 +1,1183 @@
+use super::*;
+
+impl VetraWindow {
+    pub(super) fn render_viewport_slot(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let engine_rc = self.engine.clone();
+        let host_attached = self.host_attached.clone();
+        let last_viewport = self.last_viewport.clone();
+        let viewport_guard = self.viewport_guard.clone();
+        let active_tab = self.state.active_tab().cloned();
+        let initial_loaded_web_tabs: Vec<(TabId, String)> = if !*self.host_attached.borrow() {
+            self.state
+                .tabs
+                .iter()
+                .filter(|t| !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded)
+                .map(|t| (t.id, t.url.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let active_internal = active_tab.as_ref().and_then(|t| t.internal_page());
+        let active_unloaded_web = active_tab
+            .as_ref()
+            .filter(|t| !t.is_internal() && t.lifecycle == TabLifecycle::Unloaded)
+            .cloned();
+        let backend_name = self.engine.backend_name();
+        let is_fullscreen = self.visual_fullscreen();
+        let web_fullscreen_backdrop = is_fullscreen
+            && active_internal.is_none()
+            && active_unloaded_web.is_none()
+            && backend_name != "stub";
+
+        let cef_extra_reserve_logical = if !is_fullscreen
+            && self.tab_bar_slide.cef_reserves_tab_bar()
+            && !self.tab_bar_slide.is_settled()
+        {
+            self.measured_tab_bar_height.get() * (1.0 - self.tab_bar_slide.phase())
+        } else {
+            0.0
+        };
+
+        let slot_canvas = canvas(
+            move |bounds, window, _cx| {
+                let scale = window.scale_factor();
+                let win_phys = window_physical_size(window);
+                let adj_y_logical = f32::from(bounds.origin.y) + cef_extra_reserve_logical;
+                let adj_h_logical =
+                    (f32::from(bounds.size.height) - cef_extra_reserve_logical).max(1.0);
+                let rect = ViewportRect {
+                    x: (f32::from(bounds.origin.x) * scale).round() as i32,
+                    y: (adj_y_logical * scale).round() as i32,
+                    width: (f32::from(bounds.size.width) * scale).max(1.0).round() as u32,
+                    height: (adj_h_logical * scale).max(1.0).round() as u32,
+                };
+
+                let mut attached = host_attached.borrow_mut();
+                if !*attached {
+                    if f32::from(bounds.size.width) < 2.0 || f32::from(bounds.size.height) < 2.0 {
+                        return;
+                    }
+                    match window.window_handle() {
+                        Ok(wh) => {
+                            debug!(?rect, "Attaching web engine to GPUI host window");
+                            match engine_rc.attach_host(wh.as_raw(), rect) {
+                                Ok(()) => {
+                                    *attached = true;
+                                    *last_viewport.borrow_mut() = rect;
+                                    for (tab_id, tab_url) in &initial_loaded_web_tabs {
+                                        debug!(
+                                            ?tab_id,
+                                            url = %tab_url,
+                                            "Ensuring initial non-unloaded tab loaded"
+                                        );
+                                        if let Err(err) =
+                                            engine_rc.ensure_tab_loaded(*tab_id, tab_url)
+                                        {
+                                            warn!(%err, "ensure_tab_loaded failed");
+                                        }
+                                    }
+                                    if let Some(ref tab) = active_tab {
+                                        if tab.is_internal()
+                                            || tab.lifecycle == TabLifecycle::Unloaded
+                                        {
+                                            let _ = engine_rc.set_active_tab(None);
+                                        } else if let Err(err) =
+                                            engine_rc.set_active_tab(Some(tab.id))
+                                        {
+                                            warn!(%err, "set_active_tab failed");
+                                        }
+                                    }
+                                }
+                                Err(err) => warn!(%err, "attach_host failed"),
+                            }
+                        }
+                        Err(err) => warn!(%err, "window_handle() failed"),
+                    }
+                } else if let Some(filtered) = viewport_guard.borrow_mut().filter_canvas_viewport(
+                    win_phys,
+                    rect,
+                    Instant::now(),
+                ) && *last_viewport.borrow() != filtered
+                {
+                    *last_viewport.borrow_mut() = filtered;
+                    let _ = engine_rc.set_viewport(filtered);
+                }
+            },
+            |_bounds, _state, _window, _cx| {},
+        )
+        .size_full();
+
+        let mut container = div().relative().flex_1().size_full().child(slot_canvas);
+        if web_fullscreen_backdrop {
+            container = container.bg(gpui::black());
+        }
+
+        if let Some(page) = active_internal {
+            let palette = UiPalette::from_stylesheet(&self.stylesheet);
+            let page_overlay = div().absolute().inset_0().on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    let mut changed = false;
+                    if this.address.focused {
+                        this.address.blur();
+                        changed = true;
+                    }
+                    if this.settings_search.focused {
+                        this.settings_search.blur();
+                        changed = true;
+                    }
+                    if this.history_search.focused {
+                        this.history_search.blur();
+                        changed = true;
+                    }
+                    if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. }) {
+                        this.shortcut_edit = ShortcutEditState::Idle;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }),
+            );
+
+            container = match page {
+                InternalPage::NewTab => {
+                    let data = NewTabPageData {
+                        palette,
+                        app_name: APP_NAME.to_string(),
+                    };
+                    container.child(page_overlay.child(render_new_tab_page(data)))
+                }
+                InternalPage::History => {
+                    let now_ms = current_unix_ms();
+                    let offset_min = local_utc_offset_minutes_for_unix_ms(now_ms);
+                    let search_query = self.history_search.input.text().to_string();
+                    let (total_entries_count, raw_groups) = self
+                        .shared_history
+                        .lock()
+                        .map(|g| {
+                            (
+                                g.history.len(),
+                                g.history.query_grouped(
+                                    &search_query,
+                                    now_ms,
+                                    offset_min,
+                                    self.settings.language,
+                                ),
+                            )
+                        })
+                        .unwrap_or((0, Vec::new()));
+
+                    let total_matching: usize = raw_groups.iter().map(|g| g.entries.len()).sum();
+                    let limit = self.history_visible_limit.max(HISTORY_PAGE_INITIAL_LIMIT);
+                    let remaining_hidden_count = total_matching.saturating_sub(limit);
+                    let mut visible_ordered_ids: Vec<HistoryEntryId> = Vec::new();
+                    let mut budget = limit;
+                    let mut group_views = Vec::new();
+                    let mut selected_matching_count = 0usize;
+
+                    for grp in raw_groups {
+                        let all_matching_ids: Vec<HistoryEntryId> =
+                            grp.entries.iter().map(|e| e.id).collect();
+                        for &id in &all_matching_ids {
+                            if self.history_selected_ids.contains(&id) {
+                                selected_matching_count += 1;
+                            }
+                        }
+                        if budget == 0 {
+                            continue;
+                        }
+                        let take_n = grp.entries.len().min(budget);
+                        budget -= take_n;
+                        let check_state = resolve_group_check_state(
+                            &all_matching_ids,
+                            &self.history_selected_ids,
+                        );
+                        let mut rows = Vec::with_capacity(take_n);
+                        for entry in grp.entries.into_iter().take(take_n) {
+                            visible_ordered_ids.push(entry.id);
+                            let dt = civil_datetime_from_unix_ms(entry.visited_at_ms, offset_min);
+                            let favicon = self
+                                .favicon_cache
+                                .get(&entry.url)
+                                .and_then(|bytes| decode_favicon_render_image(&bytes, cx));
+                            let selected = self.history_selected_ids.contains(&entry.id);
+                            rows.push(HistoryEntryRowView {
+                                id: entry.id,
+                                time_text: format_wall_time(dt.hour, dt.minute),
+                                title: entry.title,
+                                url: entry.url,
+                                favicon,
+                                selected,
+                            });
+                        }
+                        group_views.push(HistoryDayGroupView {
+                            date: grp.date,
+                            heading: grp.heading,
+                            all_matching_ids,
+                            check_state,
+                            rows,
+                        });
+                    }
+
+                    let page_data = HistoryPageData {
+                        palette,
+                        language: self.settings.language,
+                        scroll_handle: self.history_scroll.clone(),
+                        smooth_scroll: self.history_smooth_scroll.clone(),
+                        overlay_scrollbars: self.prefers_overlay_scrollbars,
+                        retention: self.settings.history_retention,
+                        clear_range: self.history_clear_range,
+                        clear_range_select_open: self
+                            .select_state
+                            .is_open("history-clear-range-select"),
+                        total_entries_count,
+                        selected_count: selected_matching_count,
+                        remaining_hidden_count,
+                        groups: group_views,
+                        search_query,
+                        search_focused: self.history_search.focused,
+                        search_cursor: self.history_search.input.cursor(),
+                        search_selection: self.history_search.input.selected_range(),
+                        search_caret_active_at: self.history_search.caret_active_at,
+                        search_text_line: self.history_search.shaped_line.clone(),
+                        search_text_origin_x: self.history_search.text_origin_x.clone(),
+                    };
+
+                    let page_actions = HistoryPageActions {
+                        on_search_mouse_down: Box::new(cx.listener(
+                            |this, event: &gpui::MouseDownEvent, window, cx| {
+                                this.address.blur();
+                                this.settings_search.blur();
+                                this.select_state.dismiss();
+                                this.focus_handle.focus(window, cx);
+                                this.history_search.handle_mouse_down(
+                                    f32::from(event.position.x),
+                                    event.click_count,
+                                    event.modifiers.shift,
+                                    Instant::now(),
+                                );
+                                cx.stop_propagation();
+                                cx.notify();
+                            },
+                        )),
+                        on_clear_search: Box::new(cx.listener(|this, _, window, cx| {
+                            this.history_search.input.set_text("");
+                            this.history_search.focused = true;
+                            this.history_search.dragging = false;
+                            this.history_search.caret_active_at = Instant::now();
+                            this.history_visible_limit = HISTORY_PAGE_INITIAL_LIMIT;
+                            this.select_state.dismiss();
+                            this.reset_history_scroll();
+                            this.focus_handle.focus(window, cx);
+                            cx.notify();
+                        })),
+                        on_toggle_clear_range_select: Box::new(cx.listener(
+                            |this, _, window, cx| {
+                                this.address.blur();
+                                this.history_search.blur();
+                                this.focus_handle.focus(window, cx);
+                                this.select_state.toggle("history-clear-range-select");
+                                cx.notify();
+                            },
+                        )),
+                        on_dismiss_clear_range_select: Box::new(cx.listener(|this, _, _, cx| {
+                            if this.select_state.dismiss() {
+                                cx.notify();
+                            }
+                        })),
+                        on_select_clear_range: Rc::new(cx.listener(|this, &range, _, cx| {
+                            this.select_state.dismiss();
+                            this.history_clear_range = range;
+                            cx.notify();
+                        })),
+                        on_request_clear_range: Box::new(cx.listener(|this, _, window, cx| {
+                            this.select_state.dismiss();
+                            this.request_clear_history_range(window, cx);
+                        })),
+                        on_open_settings: Box::new(cx.listener(|this, _, _, cx| {
+                            this.settings_section = SettingsSection::General;
+                            this.open_internal_tab(InternalPage::Settings, cx);
+                        })),
+                        on_open_entry: Rc::new(cx.listener(
+                            |this, (url, in_new_tab): &(String, bool), _, cx| {
+                                if *in_new_tab {
+                                    this.open_new_tab_after(this.state.active_tab, url.clone(), cx);
+                                } else if let Some(active_id) = this.state.active_tab {
+                                    this.address.input.set_text(url.clone());
+                                    this.address.blur();
+                                    this.navigate_tab_normalized(active_id, url.clone(), Some(cx));
+                                    this.sync_session_persistence(Instant::now(), false);
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                        on_toggle_entry: Rc::new(cx.listener(
+                            move |this, &(entry_id, shift): &(HistoryEntryId, bool), _, cx| {
+                                apply_history_item_toggle(
+                                    &mut this.history_selected_ids,
+                                    &mut this.history_selection_anchor,
+                                    &visible_ordered_ids,
+                                    entry_id,
+                                    shift,
+                                );
+                                cx.notify();
+                            },
+                        )),
+                        on_toggle_day_group: Rc::new(cx.listener(
+                            |this, group_ids: &Vec<HistoryEntryId>, _, cx| {
+                                apply_history_day_group_toggle(
+                                    &mut this.history_selected_ids,
+                                    group_ids,
+                                );
+                                cx.notify();
+                            },
+                        )),
+                        on_delete_selected: Box::new(cx.listener(|this, _, window, cx| {
+                            this.select_state.dismiss();
+                            this.request_delete_selected_history_entries(window, cx);
+                        })),
+                        on_clear_selection: Box::new(cx.listener(|this, _, _, cx| {
+                            if this.history_search.input.text().trim().is_empty() {
+                                this.history_selected_ids.clear();
+                            } else {
+                                let matching = this.matching_selected_history_ids();
+                                this.history_selected_ids
+                                    .retain(|id| !matching.contains(id));
+                            }
+                            this.history_selection_anchor = None;
+                            cx.notify();
+                        })),
+                        on_show_more: Box::new(cx.listener(|this, _, _, cx| {
+                            this.history_visible_limit = this
+                                .history_visible_limit
+                                .saturating_add(HISTORY_PAGE_LOAD_MORE_STEP);
+                            cx.notify();
+                        })),
+                    };
+
+                    container
+                        .child(page_overlay.child(render_history_page(page_data, page_actions)))
+                }
+                InternalPage::Settings => {
+                    let settings_path = std::path::absolute(&self.config.settings_path)
+                        .unwrap_or_else(|_| self.config.settings_path.clone())
+                        .display()
+                        .to_string();
+                    let page_data = SettingsPageData {
+                        palette,
+                        language: self.settings.language,
+                        active_section: self.settings_section,
+                        scroll_handle: self.settings_scroll.clone(),
+                        smooth_scroll: self.settings_smooth_scroll.clone(),
+                        overlay_scrollbars: self.prefers_overlay_scrollbars,
+                        language_select_open: self.select_state.is_open("setting-language-select"),
+                        history_retention_select_open: self
+                            .select_state
+                            .is_open("setting-history-retention-select"),
+                        animations: self.settings.animations,
+                        system_window_frame: self.settings.system_window_frame,
+                        restore_previous_tabs: self.settings.restore_previous_tabs,
+                        history_retention: self.settings.history_retention,
+                        auto_hide_tabs: self.settings.auto_hide_tabs,
+                        auto_load_unloaded_tabs: self.settings.auto_load_unloaded_tabs,
+                        tab_min_width_lower_px: resolve_theme_min_tab_width_px(&self.stylesheet),
+                        tab_min_width: self.settings.tab_min_width,
+                        tab_max_width_px: self.settings.tab_max_width_px,
+                        shortcuts: self.settings.shortcuts.clone(),
+                        shortcut_edit: self.shortcut_edit.clone(),
+                        numbered_shortcuts_expanded: self.numbered_shortcuts_expanded,
+                        restart_required: self.settings_require_restart(),
+                        settings_path,
+                        search_query: self.settings_search.input.text().to_string(),
+                        search_focused: self.settings_search.focused,
+                        search_cursor: self.settings_search.input.cursor(),
+                        search_selection: self.settings_search.input.selected_range(),
+                        search_caret_active_at: self.settings_search.caret_active_at,
+                        search_text_line: self.settings_search.shaped_line.clone(),
+                        search_text_origin_x: self.settings_search.text_origin_x.clone(),
+                    };
+                    let page_actions = SettingsPageActions {
+                        on_select_section: Rc::new(cx.listener(|this, &section, window, cx| {
+                            this.address.blur();
+                            this.settings_search.blur();
+                            let had_search = !this.settings_search.input.is_empty();
+                            if had_search {
+                                this.settings_search.input.set_text("");
+                            }
+                            this.focus_handle.focus(window, cx);
+                            let switched = apply_settings_section_switch(
+                                &mut this.settings_section,
+                                section,
+                                &mut this.select_state,
+                                &mut this.shortcut_edit,
+                                &this.settings_scroll,
+                                &this.settings_smooth_scroll,
+                            );
+                            if had_search && !switched {
+                                this.reset_settings_scroll();
+                            }
+                            cx.notify();
+                        })),
+                        on_search_mouse_down: Box::new(cx.listener(
+                            |this, event: &gpui::MouseDownEvent, window, cx| {
+                                this.address.blur();
+                                this.select_state.dismiss();
+                                if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. })
+                                {
+                                    this.shortcut_edit = ShortcutEditState::Idle;
+                                }
+                                this.focus_handle.focus(window, cx);
+                                this.settings_search.handle_mouse_down(
+                                    f32::from(event.position.x),
+                                    event.click_count,
+                                    event.modifiers.shift,
+                                    Instant::now(),
+                                );
+                                cx.stop_propagation();
+                                cx.notify();
+                            },
+                        )),
+                        on_clear_search: Box::new(cx.listener(|this, _, window, cx| {
+                            this.settings_search.input.set_text("");
+                            this.settings_search.focused = true;
+                            this.settings_search.dragging = false;
+                            this.settings_search.caret_active_at = Instant::now();
+                            this.select_state.dismiss();
+                            this.shortcut_edit = ShortcutEditState::Idle;
+                            this.reset_settings_scroll();
+                            this.focus_handle.focus(window, cx);
+                            cx.notify();
+                        })),
+                        on_toggle_language_select: Box::new(cx.listener(|this, _, window, cx| {
+                            this.address.blur();
+                            this.settings_search.blur();
+                            this.shortcut_edit = ShortcutEditState::Idle;
+                            this.focus_handle.focus(window, cx);
+                            this.select_state.toggle("setting-language-select");
+                            cx.notify();
+                        })),
+                        on_dismiss_language_select: Box::new(cx.listener(|this, _, _, cx| {
+                            if this.select_state.dismiss() {
+                                cx.notify();
+                            }
+                        })),
+                        on_select_language: Rc::new(cx.listener(|this, &lang, window, cx| {
+                            this.select_state.dismiss();
+                            this.set_language(lang, window, cx);
+                            cx.notify();
+                        })),
+                        on_toggle_animations: Box::new(cx.listener(|this, _, _, cx| {
+                            this.set_animations(!this.settings.animations, cx);
+                        })),
+                        on_toggle_system_window_frame: Box::new(cx.listener(|this, _, _, cx| {
+                            this.set_system_window_frame(!this.settings.system_window_frame, cx);
+                        })),
+                        on_toggle_restore_tabs: Box::new(cx.listener(|this, _, _, cx| {
+                            this.set_restore_previous_tabs(
+                                !this.settings.restore_previous_tabs,
+                                cx,
+                            );
+                        })),
+                        on_toggle_history_retention_select: Box::new(cx.listener(
+                            |this, _, window, cx| {
+                                this.address.blur();
+                                this.settings_search.blur();
+                                this.shortcut_edit = ShortcutEditState::Idle;
+                                this.focus_handle.focus(window, cx);
+                                this.select_state.toggle("setting-history-retention-select");
+                                cx.notify();
+                            },
+                        )),
+                        on_dismiss_history_retention_select: Box::new(cx.listener(
+                            |this, _, _, cx| {
+                                if this.select_state.dismiss() {
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                        on_select_history_retention: Rc::new(cx.listener(
+                            |this, &retention, window, cx| {
+                                this.select_state.dismiss();
+                                this.request_set_history_retention(retention, window, cx);
+                                cx.notify();
+                            },
+                        )),
+                        on_toggle_auto_hide: Box::new(cx.listener(|this, _, _, cx| {
+                            this.set_auto_hide_tabs(!this.settings.auto_hide_tabs, cx);
+                        })),
+                        on_toggle_auto_load_unloaded: Box::new(cx.listener(|this, _, _, cx| {
+                            this.set_auto_load_unloaded_tabs(
+                                !this.settings.auto_load_unloaded_tabs,
+                                cx,
+                            );
+                        })),
+                        on_change_tab_min_width: Rc::new(cx.listener(
+                            |this, event: &SliderChangeEvent, _window, cx| {
+                                this.set_tab_min_width(event.value, event.is_dragging, cx);
+                            },
+                        )),
+                        on_change_tab_max_width: Rc::new(cx.listener(
+                            |this, event: &SliderChangeEvent, _window, cx| {
+                                this.set_tab_max_width(event.value, event.is_dragging, cx);
+                            },
+                        )),
+                        on_start_record_shortcut: Rc::new(cx.listener(
+                            |this, &(action, replace_index), window, cx| {
+                                this.address.blur();
+                                this.settings_search.blur();
+                                this.select_state.dismiss();
+                                this.shortcut_edit = ShortcutEditState::Recording {
+                                    action,
+                                    replace_index,
+                                };
+                                this.focus_handle.focus(window, cx);
+                                let _ = this.engine.focus_host();
+                                cx.notify();
+                            },
+                        )),
+                        on_remove_shortcut: Rc::new(cx.listener(
+                            |this, &(action, index), _window, cx| {
+                                this.shortcut_edit = ShortcutEditState::Idle;
+                                if this.settings.shortcuts.remove_shortcut_at(action, index) {
+                                    this.persist_and_sync_shortcuts(cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                        on_reset_shortcut_action: Rc::new(cx.listener(
+                            |this, &action, _window, cx| {
+                                match this.settings.shortcuts.reset_action(action, false) {
+                                    Ok(()) => {
+                                        this.shortcut_edit = ShortcutEditState::Idle;
+                                        this.persist_and_sync_shortcuts(cx);
+                                    }
+                                    Err((conflicting_shortcut, conflicting_action)) => {
+                                        this.shortcut_edit = ShortcutEditState::Conflict {
+                                            action,
+                                            conflicting_action,
+                                            pending: PendingShortcutOp::ResetAction {
+                                                conflicting_shortcut,
+                                            },
+                                        };
+                                        cx.notify();
+                                    }
+                                }
+                            },
+                        )),
+                        on_reset_all_shortcuts: Box::new(cx.listener(|this, _, _, cx| {
+                            this.shortcut_edit = ShortcutEditState::Idle;
+                            this.settings.shortcuts.reset_all();
+                            this.persist_and_sync_shortcuts(cx);
+                        })),
+                        on_confirm_shortcut_conflict: Box::new(cx.listener(|this, _, _, cx| {
+                            if confirm_pending_shortcut_conflict(
+                                &mut this.shortcut_edit,
+                                &mut this.settings.shortcuts,
+                            ) {
+                                this.persist_and_sync_shortcuts(cx);
+                            } else {
+                                cx.notify();
+                            }
+                        })),
+                        on_cancel_shortcut_edit: Box::new(cx.listener(|this, _, _, cx| {
+                            if this.shortcut_edit != ShortcutEditState::Idle {
+                                this.shortcut_edit = ShortcutEditState::Idle;
+                                cx.notify();
+                            }
+                        })),
+                        on_toggle_numbered_shortcuts: Box::new(cx.listener(|this, _, _, cx| {
+                            this.numbered_shortcuts_expanded = !this.numbered_shortcuts_expanded;
+                            cx.notify();
+                        })),
+                        on_restart_app: Box::new(cx.listener(|this, _, window, cx| {
+                            this.restart_app(window, cx);
+                        })),
+                        on_open_settings_file: Box::new(cx.listener(|this, _, _, cx| {
+                            this.reveal_settings_file(cx);
+                        })),
+                    };
+                    container
+                        .child(page_overlay.child(render_settings_page(page_data, page_actions)))
+                }
+                InternalPage::About => {
+                    let profile_dir = resolve_profile_dir_path(
+                        &self.config.theme_path,
+                        &self.config.settings_path,
+                    )
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                    let engine_info = self.engine.build_info();
+                    let about_data = AboutPageData {
+                        palette,
+                        language: self.settings.language,
+                        scroll_handle: self.about_scroll.clone(),
+                        smooth_scroll: self.about_smooth_scroll.clone(),
+                        overlay_scrollbars: self.prefers_overlay_scrollbars,
+                        app_name: APP_NAME.to_string(),
+                        version: self.config.app_version.clone(),
+                        author_label: APP_AUTHOR_LABEL.to_string(),
+                        engine_display: engine_info.display_name,
+                        profile_dir,
+                    };
+                    let about_actions = AboutPageActions {
+                        on_open_author_url: Box::new(cx.listener(|this, _, _, cx| {
+                            this.open_new_tab(APP_AUTHOR_URL.to_string(), cx);
+                        })),
+                        on_open_profile_dir: Box::new(cx.listener(|this, _, _, cx| {
+                            this.open_profile_directory(cx);
+                        })),
+                        on_open_credits: Box::new(cx.listener(|this, _, _, cx| {
+                            this.open_internal_tab(InternalPage::Credits, cx);
+                        })),
+                    };
+                    container
+                        .child(page_overlay.child(render_about_page(about_data, about_actions)))
+                }
+                InternalPage::Credits => {
+                    let engine_info = self.engine.build_info();
+                    let credits_data = CreditsPageData {
+                        palette,
+                        language: self.settings.language,
+                        scroll_handle: self.credits_scroll.clone(),
+                        smooth_scroll: self.credits_smooth_scroll.clone(),
+                        overlay_scrollbars: self.prefers_overlay_scrollbars,
+                        engine_display: engine_info.display_name,
+                        engine_source_label: engine_info.source_label,
+                        engine_source_url: engine_info.source_url,
+                        has_live_cef_pages: backend_name == "cef",
+                        expanded_ids: self.credits_expanded.clone(),
+                    };
+                    let credits_actions = CreditsPageActions {
+                        on_open_url: Rc::new(cx.listener(|this, url: &str, _, cx| {
+                            this.open_new_tab(url.to_string(), cx);
+                        })),
+                        on_toggle_section: Rc::new(cx.listener(|this, section_id: &str, _, cx| {
+                            if !this.credits_expanded.remove(section_id) {
+                                this.credits_expanded.insert(section_id.to_string());
+                            }
+                            cx.notify();
+                        })),
+                    };
+                    container.child(
+                        page_overlay.child(render_credits_page(credits_data, credits_actions)),
+                    )
+                }
+            };
+        } else if let Some(unloaded_tab) = active_unloaded_web {
+            let palette = UiPalette::from_stylesheet(&self.stylesheet);
+            let target_id = unloaded_tab.id;
+            let page_overlay = div().absolute().inset_0().on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.address.focused {
+                        this.address.blur();
+                        cx.notify();
+                    }
+                }),
+            );
+            let placeholder_data = UnloadedTabPageData {
+                tab_id: target_id,
+                palette,
+                language: self.settings.language,
+                title: unloaded_tab.title,
+                url: unloaded_tab.url,
+                favicon: self.tab_favicons.get(&target_id).cloned(),
+            };
+            let on_load = Box::new(cx.listener(move |this, _, _, cx| {
+                this.reload_or_load_tab(target_id, cx);
+            }));
+            container = container
+                .child(page_overlay.child(render_unloaded_tab_page(placeholder_data, on_load)));
+        } else if backend_name == "stub" {
+            let url = self
+                .state
+                .active_tab()
+                .map(|t| t.url.clone())
+                .unwrap_or_default();
+            let hint = self.settings.language.strings().stub_viewport_hint;
+            let msg = format!("StubEngine viewport — {url}\n{hint}");
+            container = container.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(SharedString::from(msg)),
+            );
+        }
+
+        container
+    }
+}
+
+impl Render for VetraWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
+        if self.pending_close_window {
+            self.pending_close_window = false;
+            self.confirmed_single_window_close = true;
+            self.close_current_window(true, cx);
+        }
+        if self.pending_focus_address_bar {
+            self.pending_focus_address_bar = false;
+            self.focus_address_bar(window, cx);
+        }
+        self.reconcile_content_fullscreen_with_active_tab();
+        self.sync_window_fullscreen(window, cx);
+        self.sync_window_title(window);
+        if self.window_hwnd.load(Ordering::Relaxed) == 0 {
+            let hwnd = raw_window_hwnd_usize(window);
+            if hwnd != 0 {
+                self.window_hwnd.store(hwnd, Ordering::Relaxed);
+            }
+        }
+        self.window_scale_bits
+            .store(window.scale_factor().to_bits(), Ordering::Relaxed);
+
+        let root_style = self.stylesheet.resolve(Some("root"), &[]);
+        let mut root = apply_style(div(), &root_style)
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(Self::handle_mouse_move))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.address.dragging = false;
+                    this.settings_search.dragging = false;
+                    this.history_search.dragging = false;
+                    this.nav_press_state = None;
+                    *this.nav_hold_task.borrow_mut() = None;
+                    *this.tab_scroll_hold_task.borrow_mut() = None;
+                    if let Some(drag) = this.window_controls_drag.take() {
+                        if drag.initial_side != this.settings.window_controls_side {
+                            if let Err(err) =
+                                this.settings.save_to_file(&this.config.settings_path)
+                            {
+                                warn!(%err, path = %this.config.settings_path.display(), "Failed to save settings");
+                            }
+                            if let Some(bar) = this.customize_toolbar_bar_window {
+                                let is_default = is_toolbar_layout_default(&this.settings);
+                                let _ = bar.update(cx, |view, _win, cx| {
+                                    view.set_is_default_order(is_default, cx);
+                                });
+                            }
+                        }
+                        cx.notify();
+                    }
+                    if let Some(drag) = this.chrome_bar_drag.take() {
+                        if drag.dirty {
+                            if let Err(err) =
+                                this.settings.save_to_file(&this.config.settings_path)
+                            {
+                                warn!(%err, path = %this.config.settings_path.display(), "Failed to save settings");
+                            }
+                            if let Some(bar) = this.customize_toolbar_bar_window {
+                                let is_default = is_toolbar_layout_default(&this.settings);
+                                let _ = bar.update(cx, |view, _win, cx| {
+                                    view.set_is_default_order(is_default, cx);
+                                });
+                            }
+                        }
+                        cx.notify();
+                    }
+                    this.finish_toolbar_drag(cx);
+                }),
+            )
+            .on_mouse_up(
+                gpui::MouseButton::Middle,
+                cx.listener(|this, _, _, _| {
+                    this.middle_pressed_tab = None;
+                }),
+            )
+            .on_mouse_up(
+                gpui::MouseButton::Right,
+                cx.listener(|this, _, _, _| {
+                    this.right_pressed_tab = None;
+                    this.right_pressed_nav = None;
+                    this.right_pressed_toolbar = false;
+                }),
+            );
+        let visual_fullscreen = self.visual_fullscreen();
+        if visual_fullscreen
+            && self.active_web_tab_id().is_some()
+            && self.engine.backend_name() != "stub"
+        {
+            root = root.bg(gpui::black());
+        }
+
+        let now = Instant::now();
+        let reduce_motion = cx.reduce_motion();
+        let scale_factor = window.scale_factor();
+        let viewport_width_px = f32::from(window.viewport_size().width);
+        self.opening_tabs.retain(|_, opened_at| {
+            if reduce_motion {
+                return false;
+            }
+            let started = *opened_at.get_or_insert(now);
+            now.saturating_duration_since(started) < TAB_OPEN_ANIM_DURATION
+        });
+        self.closing_tabs
+            .retain(|v| !v.ghost.is_finished(now, reduce_motion));
+        self.toolbar_fade_ghosts
+            .retain(|g| !g.is_finished(now, reduce_motion));
+        self.toolbar_item_fade_in.retain(|_, &mut started| {
+            !reduce_motion && now.saturating_duration_since(started) < TOOLBAR_CROSSFADE_DURATION
+        });
+        self.tab_bar_slide
+            .set_target(self.state.is_panel_visible("tab-bar"), now, reduce_motion);
+        let (tab_bar_phase, tab_bar_settled) = self.tab_bar_slide.step(now, reduce_motion);
+        let (chrome_reveal_phase, chrome_reveal_settled) =
+            fullscreen_chrome_reveal_phase(self.chrome_reveal_started_at, now, reduce_motion);
+        if chrome_reveal_settled {
+            self.chrome_reveal_started_at = None;
+        }
+        let toolbar_dt = self
+            .toolbar_slide_last_step
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 60.0);
+        let mut toolbar_slides_settled = true;
+        for state in self.toolbar_slide_offsets.values_mut() {
+            if !state.step(toolbar_dt, reduce_motion) {
+                toolbar_slides_settled = false;
+            }
+        }
+        self.toolbar_slide_last_step = if toolbar_slides_settled {
+            None
+        } else {
+            Some(now)
+        };
+        let tab_slide_dt = self
+            .tab_slide_last_step
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 60.0);
+        let mut tab_slides_settled = true;
+        for state in self.tab_slide_offsets.values_mut() {
+            if !state.step(tab_slide_dt, reduce_motion) {
+                tab_slides_settled = false;
+            }
+        }
+        self.tab_slide_last_step = if tab_slides_settled { None } else { Some(now) };
+        if !self.opening_tabs.is_empty()
+            || !self.closing_tabs.is_empty()
+            || !tab_bar_settled
+            || !chrome_reveal_settled
+            || !toolbar_slides_settled
+            || !tab_slides_settled
+            || !self.toolbar_fade_ghosts.is_empty()
+            || !self.toolbar_item_fade_in.is_empty()
+            || (self.customize_toolbar_active && !reduce_motion)
+        {
+            window.request_animation_frame();
+        }
+
+        if !visual_fullscreen {
+            let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
+            let tab_bar_visible = self.state.is_panel_visible("tab-bar");
+
+            // Respect user-chosen panel order (settings.tab_bar_above_url_bar) with CSS fallback.
+            let tab_bar_rendered = self.tab_bar_slide.should_render_panel();
+            let (default_tab_order, default_url_order) = if self.settings.tab_bar_above_url_bar {
+                (1, 2)
+            } else {
+                (2, 1)
+            };
+            let tab_bar_order = default_tab_order;
+            let url_bar_visible = self.state.is_panel_visible("url-bar");
+            let url_bar_order = default_url_order;
+            let frameless = !self.startup_system_window_frame;
+            let tab_bar_is_top =
+                tab_bar_rendered && (!url_bar_visible || tab_bar_order <= url_bar_order);
+            let controls_on_tab_bar = frameless && tab_bar_is_top;
+            let controls_on_url_bar = frameless && !tab_bar_is_top && url_bar_visible;
+            let active_controls_side = if frameless {
+                Some(self.settings.window_controls_side)
+            } else {
+                None
+            };
+            let tab_bar_controls_side = if controls_on_tab_bar {
+                active_controls_side
+            } else {
+                None
+            };
+            let url_bar_controls_side = if controls_on_url_bar {
+                active_controls_side
+            } else {
+                None
+            };
+
+            let tab_strip_in_tab_bar = self.settings.tab_bar_items.contains(&ToolbarItem::TabStrip);
+            let tab_strip_in_url_bar = self.settings.url_bar_items.contains(&ToolbarItem::TabStrip);
+            let tab_strip_controls_side = if tab_strip_in_tab_bar {
+                tab_bar_controls_side
+            } else if tab_strip_in_url_bar {
+                url_bar_controls_side
+            } else {
+                None
+            };
+            let built_tab_strip = if (tab_bar_rendered && tab_strip_in_tab_bar)
+                || (url_bar_visible && tab_strip_in_url_bar)
+            {
+                Some(self.render_tab_strip_widget(
+                    viewport_width_px,
+                    scale_factor,
+                    now,
+                    reduce_motion,
+                    tab_strip_controls_side,
+                    window,
+                    cx,
+                ))
+            } else {
+                None
+            };
+            let (tab_bar_strip, url_bar_strip) = if tab_strip_in_tab_bar {
+                (built_tab_strip, None)
+            } else {
+                (None, built_tab_strip)
+            };
+
+            let mut chrome_panels: Vec<(i32, AnyElement)> = Vec::new();
+            for key in self
+                .global_panel_keys(ChromePanel::TabBar)
+                .into_iter()
+                .chain(self.global_panel_keys(ChromePanel::UrlBar))
+            {
+                self.toolbar_item_bounds
+                    .entry(key)
+                    .or_insert_with(|| Rc::new(RefCell::new(None)));
+            }
+            if tab_bar_rendered {
+                let tab_bar_el = self.render_chrome_panel(
+                    ChromePanel::TabBar,
+                    tab_bar_strip,
+                    tab_bar_controls_side,
+                    tab_bar_settled,
+                    now,
+                    reduce_motion,
+                    cx,
+                );
+                let panel_el: AnyElement = if tab_bar_settled {
+                    tab_bar_el.into_any_element()
+                } else {
+                    let bar_h = self.measured_tab_bar_height.get();
+                    div()
+                        .w_full()
+                        .h(px((bar_h * tab_bar_phase).max(0.0)))
+                        .overflow_hidden()
+                        .opacity(tab_bar_phase)
+                        .child(
+                            div()
+                                .w_full()
+                                .mt(px(-bar_h * (1.0 - tab_bar_phase)))
+                                .child(tab_bar_el),
+                        )
+                        .into_any_element()
+                };
+                chrome_panels.push((tab_bar_order, panel_el));
+            }
+            if url_bar_visible {
+                chrome_panels.push((
+                    url_bar_order,
+                    self.render_chrome_panel(
+                        ChromePanel::UrlBar,
+                        url_bar_strip,
+                        url_bar_controls_side,
+                        tab_bar_settled,
+                        now,
+                        reduce_motion,
+                        cx,
+                    )
+                    .into_any_element(),
+                ));
+            }
+            chrome_panels.sort_by_key(|(order, _)| *order);
+
+            let expanded_bottom_slot = self.expanded_chrome_bottom_y.clone();
+            let chrome_bounds_probe = canvas(
+                move |bounds, _window, _cx| {
+                    if tab_bar_visible && tab_bar_settled && chrome_reveal_settled {
+                        let bottom = f32::from(bounds.origin.y + bounds.size.height);
+                        if bottom > 0.0 {
+                            *expanded_bottom_slot.borrow_mut() = bottom;
+                        }
+                    }
+                },
+                |_bounds, (), _window, _cx| {},
+            )
+            .absolute()
+            .inset_0();
+
+            let chrome_controls_side = if frameless {
+                Some(self.settings.window_controls_side)
+            } else {
+                None
+            };
+            let chrome_controls_h = if controls_on_tab_bar {
+                if tab_bar_settled {
+                    self.measured_tab_bar_height.get()
+                } else {
+                    self.measured_url_bar_height.get()
+                        + (self.measured_tab_bar_height.get() - self.measured_url_bar_height.get())
+                            * tab_bar_phase
+                }
+            } else {
+                self.measured_url_bar_height.get()
+            }
+            .max(24.0);
+            let mut chrome = apply_style(div(), &chrome_style)
+                .relative()
+                .when(
+                    !self.customize_toolbar_active && frameless && !visual_fullscreen,
+                    |el| {
+                        el.on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                if let Some(side) = chrome_controls_side {
+                                    let vp_w = f32::from(window.viewport_size().width);
+                                    if window_controls_rect_contains_point(
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                        vp_w,
+                                        chrome_controls_h,
+                                        side,
+                                    ) {
+                                        // Leave event propagating so gpui passes WM_NCLBUTTONDOWN to DefWindowProcW.
+                                        return;
+                                    }
+                                }
+                                if event.click_count == 2 {
+                                    window.zoom_window();
+                                } else {
+                                    request_system_window_move(
+                                        this.window_hwnd.load(Ordering::Relaxed),
+                                        window,
+                                    );
+                                }
+                                cx.stop_propagation();
+                            }),
+                        )
+                    },
+                )
+                .child(chrome_bounds_probe);
+            for (_, panel) in chrome_panels {
+                chrome = chrome.child(panel);
+            }
+            if url_bar_visible {
+                self.sync_customize_toolbar_bar_window(window, cx);
+            } else if self.customize_toolbar_bar_window.is_some()
+                || self.customize_toolbar_bar_opening
+            {
+                self.close_customize_toolbar_bar(cx);
+            }
+            if frameless {
+                let tab_h = self.measured_tab_bar_height.get();
+                let url_h = self.measured_url_bar_height.get();
+                let controls_h = if controls_on_tab_bar {
+                    if tab_bar_settled {
+                        tab_h
+                    } else {
+                        url_h + (tab_h - url_h) * tab_bar_phase
+                    }
+                } else {
+                    url_h
+                };
+                let side = self.settings.window_controls_side;
+                #[cfg(target_os = "windows")]
+                {
+                    let sf = window.scale_factor();
+                    update_window_controls_hit_rect(
+                        !visual_fullscreen && !self.customize_toolbar_active,
+                        controls_h.max(24.0) * sf,
+                        WINDOW_CONTROL_BTN_WIDTH_PX * sf,
+                        side == WindowControlsSide::Left,
+                    );
+                }
+                let controls_pulse = if self.customize_toolbar_active {
+                    let elapsed = self
+                        .customize_toolbar_started_at
+                        .map(|start| now.saturating_duration_since(start).as_secs_f32())
+                        .unwrap_or(0.0);
+                    toolbar_customize_pulse(elapsed, reduce_motion)
+                } else {
+                    0.5
+                };
+                let mut controls_anchor = div().absolute().top_0();
+                controls_anchor = match side {
+                    WindowControlsSide::Right => controls_anchor.right_0(),
+                    WindowControlsSide::Left => controls_anchor.left_0(),
+                };
+                chrome = chrome.child(controls_anchor.child(self.render_window_controls(
+                    controls_h,
+                    side,
+                    self.customize_toolbar_active,
+                    controls_pulse,
+                    window,
+                    cx,
+                )));
+            } else {
+                #[cfg(target_os = "windows")]
+                update_window_controls_hit_rect(false, 0.0, 0.0, false);
+            }
+            if !self.toolbar_fade_ghosts.is_empty() {
+                let ghost_color = UiPalette::from_stylesheet(&self.stylesheet).text_strong;
+                for ghost in &self.toolbar_fade_ghosts {
+                    let opacity = ghost.opacity(now, reduce_motion);
+                    if opacity <= 0.005 {
+                        continue;
+                    }
+                    chrome = chrome.child(
+                        div()
+                            .absolute()
+                            .left(px(ghost.x))
+                            .top(px(ghost.y))
+                            .w(px(ghost.w))
+                            .h(px(ghost.h))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(opacity)
+                            .text_color(ghost_color)
+                            .child(VectorIcon::new(toolbar_item_icon(ghost.item)).size(14.0)),
+                    );
+                }
+            }
+            if self.tab_drag.is_some_and(|d| d.dragging) {
+                chrome = chrome.child(
+                    div()
+                        .id("chrome-tab-drag-shield")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .cursor_grabbing(),
+                );
+            }
+            if chrome_reveal_settled {
+                root = root.child(chrome);
+            } else {
+                let est_chrome_h = if tab_bar_visible {
+                    *self.expanded_chrome_bottom_y.borrow()
+                } else {
+                    (*self.expanded_chrome_bottom_y.borrow() - self.measured_tab_bar_height.get())
+                        .max(36.0)
+                };
+                let slide_offset = (est_chrome_h * (1.0 - chrome_reveal_phase)).max(0.0);
+                root = root.child(
+                    div().w_full().flex_shrink_0().overflow_hidden().child(
+                        chrome
+                            .mt(px(-slide_offset))
+                            .mb(px(slide_offset))
+                            .opacity(chrome_reveal_phase),
+                    ),
+                );
+            }
+            if !self.tab_scroll_buttons.borrow().is_settled() {
+                window.request_animation_frame();
+            }
+        }
+
+        root.child(self.render_viewport_slot(cx))
+    }
+}

@@ -1,0 +1,664 @@
+use super::*;
+
+impl VetraWindow {
+    pub(super) fn queue_toolbar_crossfade(
+        &mut self,
+        key: ToolbarItemKey,
+        dx: f32,
+        dest_y: Option<f32>,
+        fade_now: Instant,
+    ) {
+        let Some(slot) = self.toolbar_item_bounds.get(&key) else {
+            return;
+        };
+        let prev = *slot.borrow();
+        let Some(prev) = prev else {
+            return;
+        };
+        if key.item != ToolbarItem::Spacer {
+            self.toolbar_fade_ghosts.push(ToolbarFadeGhost {
+                item: key.item,
+                x: f32::from(prev.origin.x),
+                y: f32::from(prev.origin.y),
+                w: f32::from(prev.size.width),
+                h: f32::from(prev.size.height),
+                started_at: fade_now,
+            });
+            self.toolbar_item_fade_in.insert(key, fade_now);
+        }
+        let next_y = dest_y.map(px).unwrap_or(prev.origin.y);
+        *slot.borrow_mut() = Some(Bounds::new(
+            point(px(f32::from(prev.origin.x) - dx), next_y),
+            prev.size,
+        ));
+    }
+
+    pub(super) fn apply_loaded_settings(&mut self, loaded: AppSettings, cx: &mut Context<Self>) {
+        let lang_changed = self.settings.language != loaded.language;
+        let animations_changed = self.settings.animations != loaded.animations;
+        let auto_hide_changed = self.settings.auto_hide_tabs != loaded.auto_hide_tabs;
+        let shortcuts_changed = self.settings.shortcuts != loaded.shortcuts;
+        let restore_turned_on =
+            !self.settings.restore_previous_tabs && loaded.restore_previous_tabs;
+        let retention_changed = self.settings.history_retention != loaded.history_retention;
+        if !should_reduce_motion(&loaded)
+            && (self.settings.tab_bar_items != loaded.tab_bar_items
+                || self.settings.url_bar_items != loaded.url_bar_items)
+        {
+            let active_tab = self.state.active_tab();
+            let can_go_back = active_tab.is_some_and(|t| t.can_go_back);
+            let can_go_forward = active_tab.is_some_and(|t| t.can_go_forward);
+            let show_back = self.customize_toolbar_active
+                || should_show_nav_button(can_go_back, self.settings.hide_back_when_empty);
+            let show_forward = self.customize_toolbar_active
+                || should_show_nav_button(can_go_forward, self.settings.hide_forward_when_empty);
+            let is_item_visible = |key: &ToolbarItemKey| match key.item {
+                ToolbarItem::Back => show_back,
+                ToolbarItem::Forward => show_forward,
+                _ => true,
+            };
+            let panels = [
+                (ChromePanel::TabBar, "tab-bar"),
+                (ChromePanel::UrlBar, "url-bar"),
+            ];
+            type PanelSyncSnapshot = (
+                ChromePanel,
+                f32,
+                Vec<ToolbarItemKey>,
+                Vec<ToolbarItemKey>,
+                Vec<(ToolbarItemKey, f32, f32)>,
+            );
+            let snapshots: Vec<PanelSyncSnapshot> = panels
+                .iter()
+                .map(|&(panel, selector)| {
+                    let gap_px = self
+                        .stylesheet
+                        .resolve(Some(selector), &[])
+                        .gap
+                        .unwrap_or(6.0)
+                        .max(0.0);
+                    let old_keys = self.global_panel_keys(panel);
+                    let next_keys: Vec<ToolbarItemKey> = global_panel_keys_for(&loaded, panel)
+                        .into_iter()
+                        .filter(is_item_visible)
+                        .collect();
+                    let old_bounds: Vec<(ToolbarItemKey, f32, f32)> = old_keys
+                        .iter()
+                        .copied()
+                        .filter(is_item_visible)
+                        .filter_map(|key| {
+                            self.toolbar_item_bounds
+                                .get(&key)
+                                .and_then(|slot| *slot.borrow())
+                                .map(|b| (key, f32::from(b.origin.x), f32::from(b.size.width)))
+                        })
+                        .collect();
+                    (panel, gap_px, old_keys, next_keys, old_bounds)
+                })
+                .collect();
+            let extra_origins: Vec<(ToolbarItemKey, f32, f32, f32)> = snapshots
+                .iter()
+                .flat_map(|(_, _, _, _, bounds)| {
+                    bounds.iter().filter_map(|&(k, x, w)| {
+                        let y = self
+                            .toolbar_item_bounds
+                            .get(&k)
+                            .and_then(|slot| *slot.borrow())
+                            .map(|b| f32::from(b.origin.y))?;
+                        Some((k, x, y, w))
+                    })
+                })
+                .collect();
+            let extra_widths: Vec<(ToolbarItemKey, f32)> =
+                extra_origins.iter().map(|&(k, _, _, w)| (k, w)).collect();
+            let mut queued_any = false;
+            for (panel, gap_px, old_keys, next_keys, old_bounds) in snapshots {
+                let visible_old_keys: Vec<ToolbarItemKey> =
+                    old_keys.into_iter().filter(is_item_visible).collect();
+                let predicted_lefts = predict_toolbar_panel_sync_lefts(
+                    &visible_old_keys,
+                    &old_bounds,
+                    &next_keys,
+                    &extra_widths,
+                    gap_px,
+                );
+                let deltas = compute_toolbar_sync_slide_deltas(
+                    &visible_old_keys,
+                    &old_bounds,
+                    &next_keys,
+                    &extra_widths,
+                    gap_px,
+                );
+                let target_y = old_bounds.iter().find_map(|&(k, _, _)| {
+                    self.toolbar_item_bounds
+                        .get(&k)
+                        .and_then(|slot| *slot.borrow())
+                        .map(|b| f32::from(b.origin.y))
+                });
+                let mut flights: Vec<(ToolbarItemKey, f32, f32)> = Vec::new();
+                if let Some(dest_y) = target_y {
+                    for &(key, new_left) in &predicted_lefts {
+                        if key.item.is_repeatable() || visible_old_keys.contains(&key) {
+                            continue;
+                        }
+                        if let Some(&(_, old_x, old_y, _)) =
+                            extra_origins.iter().find(|&&(k, _, _, _)| k == key)
+                        {
+                            let dx = old_x - new_left;
+                            let dy = old_y - dest_y;
+                            if dx.abs() > 0.1 || dy.abs() > 0.1 {
+                                flights.push((key, dx, dy));
+                            }
+                        }
+                    }
+                }
+                let moved_in_panel =
+                    detect_single_moved_toolbar_item(&visible_old_keys, &next_keys);
+                tracing::debug!(
+                    ?panel,
+                    old_keys = ?visible_old_keys,
+                    ?next_keys,
+                    visible_bounds = old_bounds.len(),
+                    ?deltas,
+                    ?flights,
+                    ?moved_in_panel,
+                    "sync toolbar slide deltas"
+                );
+                if !deltas.is_empty() || !flights.is_empty() {
+                    let fade_now = Instant::now();
+                    for (key, delta) in deltas {
+                        if moved_in_panel == Some(key) {
+                            self.queue_toolbar_crossfade(key, delta, None, fade_now);
+                            continue;
+                        }
+                        self.toolbar_slide_offsets
+                            .entry(key)
+                            .or_default()
+                            .add_sync_delta(delta);
+                        if let Some(slot) = self.toolbar_item_bounds.get(&key) {
+                            let prev = *slot.borrow();
+                            if let Some(prev) = prev {
+                                *slot.borrow_mut() = Some(Bounds::new(
+                                    point(px(f32::from(prev.origin.x) - delta), prev.origin.y),
+                                    prev.size,
+                                ));
+                            }
+                        }
+                        queued_any = true;
+                    }
+                    for (key, dx, _dy) in flights {
+                        if target_y.is_some() {
+                            self.queue_toolbar_crossfade(key, dx, target_y, fade_now);
+                        }
+                    }
+                }
+            }
+            if queued_any {
+                self.toolbar_slide_last_step = None;
+            }
+        }
+        self.settings = loaded;
+
+        if shortcuts_changed {
+            self.shortcut_edit = ShortcutEditState::Idle;
+            self.sync_intercepted_shortcuts();
+            self.sync_dialog_shortcut_hints(cx);
+        }
+
+        if animations_changed {
+            if !self.settings.animations {
+                self.opening_tabs.clear();
+                self.closing_tabs.clear();
+                self.toolbar_slide_offsets.clear();
+                self.toolbar_slide_last_step = None;
+                self.toolbar_fade_ghosts.clear();
+                self.toolbar_item_fade_in.clear();
+                self.chrome_reveal_started_at = None;
+                self.tab_scroll_buttons
+                    .borrow_mut()
+                    .snap_to_targets(Instant::now());
+            }
+            cx.set_reduce_motion(should_reduce_motion(&self.settings));
+        }
+
+        if lang_changed {
+            let language = self.settings.language;
+            self.state.set_language(language);
+            if let Some(menu) = self.menu_window {
+                let _ = menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+            }
+            if let Some(tab_menu) = self.tab_context_menu_window {
+                let _ = tab_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+            }
+            if let Some(nav_menu) = self.nav_history_menu_window {
+                let _ = nav_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+            }
+            if let Some(tb_menu) = self.toolbar_context_menu_window {
+                let _ = tb_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+            }
+            if let Some(bar) = self.customize_toolbar_bar_window {
+                let _ = bar.update(cx, |view, _win, cx| {
+                    view.set_language(language, cx);
+                });
+            }
+            if let Some(toast) = self.fullscreen_toast_window {
+                let mut new_w = None;
+                let _ = toast.update(cx, |view, win, cx| {
+                    new_w = Some(view.set_language(language, win, cx));
+                });
+                if let Some(w) = new_w {
+                    self.fullscreen_toast_width_px = w;
+                }
+            }
+        }
+
+        if auto_hide_changed {
+            if self.settings.auto_hide_tabs {
+                self.state
+                    .set_panel_visible("tab-bar", self.pointer_near_top);
+            } else {
+                self.state.set_panel_visible("tab-bar", true);
+            }
+        }
+
+        if retention_changed {
+            let now_ms = current_unix_ms();
+            let now_inst = Instant::now();
+            let retention = self.settings.history_retention;
+            if let Ok(mut guard) = self.shared_history.lock()
+                && guard.history.apply_retention(retention, now_ms) > 0
+            {
+                let live_ids: HashSet<HistoryEntryId> =
+                    guard.history.entries().iter().map(|e| e.id).collect();
+                self.history_selected_ids.retain(|id| live_ids.contains(id));
+                guard.mark_dirty(now_inst);
+                guard.flush_if_due(&self.history_path, now_inst, true);
+                self.observed_history_revision = guard.revision;
+            }
+            let persist_tab_history = retention != HistoryRetention::Never;
+            if !persist_tab_history {
+                self.tab_active_visit.clear();
+            }
+            self.window_hub
+                .borrow_mut()
+                .set_persist_tab_history(persist_tab_history);
+            self.sync_session_persistence(now_inst, true);
+        } else if restore_turned_on {
+            self.sync_session_persistence(Instant::now(), true);
+        }
+    }
+
+    pub(super) fn set_language(
+        &mut self,
+        language: Language,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.language == language {
+            return;
+        }
+        self.settings.language = language;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        self.state.set_language(language);
+        if let Some(menu) = self.menu_window {
+            let _ = menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(tab_menu) = self.tab_context_menu_window {
+            let _ = tab_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(nav_menu) = self.nav_history_menu_window {
+            let _ = nav_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(tb_menu) = self.toolbar_context_menu_window {
+            let _ = tb_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(bar) = self.customize_toolbar_bar_window {
+            let _ = bar.update(cx, |view, _win, cx| {
+                view.set_language(language, cx);
+            });
+        }
+        if let Some(toast) = self.fullscreen_toast_window {
+            let mut new_w = None;
+            let _ = toast.update(cx, |view, win, cx| {
+                new_w = Some(view.set_language(language, win, cx));
+            });
+            if let Some(w) = new_w {
+                self.fullscreen_toast_width_px = w;
+            }
+        }
+        self.sync_window_title(window);
+        self.sync_session_persistence(Instant::now(), false);
+        cx.notify();
+    }
+
+    pub(super) fn set_animations(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.animations == enabled {
+            return;
+        }
+        self.settings.animations = enabled;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        if !enabled {
+            self.opening_tabs.clear();
+            self.closing_tabs.clear();
+            self.chrome_reveal_started_at = None;
+        }
+        cx.set_reduce_motion(should_reduce_motion(&self.settings));
+        cx.notify();
+    }
+
+    pub(super) fn set_system_window_frame(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.system_window_frame == enabled {
+            return;
+        }
+        self.settings.system_window_frame = enabled;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        cx.notify();
+    }
+
+    pub(super) fn settings_require_restart(&self) -> bool {
+        let mut startup = self.settings.clone();
+        startup.system_window_frame = self.startup_system_window_frame;
+        self.settings.requires_restart_vs(&startup)
+    }
+
+    pub(super) fn prepare_for_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_slider_dragging {
+            self.settings_slider_dragging = false;
+            let _ = self.settings.save_to_file(&self.config.settings_path);
+        }
+        self.refresh_tracked_window_placement(window, cx);
+        self.close_customize_toolbar_bar(cx);
+        let close_now = Instant::now();
+        let mine = self.current_window_session();
+        {
+            let mut hub = self.window_hub.borrow_mut();
+            hub.update_window_snapshot(self.host_id, mine);
+        }
+        self.sync_favicons_persistence(close_now, true);
+    }
+
+    pub(super) fn open_new_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_tracked_window_placement(window, cx);
+        let background_test = is_background_test_mode();
+        let persist_window_test = is_persist_window_test_mode();
+        let resolved_initial_window = if background_test && !persist_window_test {
+            ResolvedInitialWindow {
+                window_bounds: WindowBounds::Windowed(bounds(
+                    point(px(-10_000.0), px(-10_000.0)),
+                    size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+                )),
+                display_id: None,
+            }
+        } else {
+            let cascaded = cascade_window_placement(self.tracked_window_placement.as_ref());
+            resolve_initial_window_for_app(cascaded.as_ref(), cx)
+        };
+        let hub = self.window_hub.clone();
+        open_browser_window(
+            hub,
+            None,
+            vec![InternalPage::NewTab.url().to_string()],
+            resolved_initial_window,
+            background_test,
+            persist_window_test,
+            false,
+            true,
+            cx,
+        )
+        .detach();
+    }
+
+    pub(super) fn exit_all_windows(
+        &mut self,
+        restart: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let already_exiting = {
+            let mut hub = self.window_hub.borrow_mut();
+            if hub.exiting_all {
+                true
+            } else {
+                hub.exiting_all = true;
+                false
+            }
+        };
+        if already_exiting {
+            return;
+        }
+        if restart {
+            self.restart_requested.store(true, Ordering::Release);
+        }
+        self.close_close_confirm_dialog(cx);
+        self.prepare_for_window_close(window, cx);
+        let other_windows: Vec<(EngineHostId, WindowHandle<VetraWindow>)> = {
+            let hub = self.window_hub.borrow();
+            hub.windows
+                .iter()
+                .filter(|entry| entry.host_id != self.host_id)
+                .map(|entry| (entry.host_id, entry.handle))
+                .collect()
+        };
+        let my_snapshot = self.current_window_session();
+        if other_windows.is_empty() {
+            {
+                let mut hub = self.window_hub.borrow_mut();
+                hub.update_window_snapshot(self.host_id, my_snapshot.clone());
+                let session = SavedSession::from_windows(vec![my_snapshot]);
+                hub.save_session_now(session);
+            }
+            window.remove_window();
+            return;
+        }
+        let hub_for_exit = self.window_hub.clone();
+        let my_host_id = self.host_id;
+        let my_handle = Window::window_handle(window).downcast::<VetraWindow>();
+        cx.spawn(async move |_, cx| {
+            let mut snapshots = Vec::with_capacity(1 + other_windows.len());
+            snapshots.push((my_host_id, my_snapshot));
+            for (hid, handle) in &other_windows {
+                if let Ok(snap) = handle.update(cx, |view, win, cx| {
+                    view.prepare_for_window_close(win, cx);
+                    view.current_window_session()
+                }) {
+                    snapshots.push((*hid, snap));
+                }
+            }
+            {
+                let mut hub = hub_for_exit.borrow_mut();
+                hub.save_updated_snapshots(snapshots);
+            }
+            for (_, handle) in other_windows {
+                let _ = handle.update(cx, |_, win, _| {
+                    win.remove_window();
+                });
+            }
+            if let Some(handle) = my_handle {
+                let _ = handle.update(cx, |_, win, _| {
+                    win.remove_window();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn exit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.exit_all_windows(false, window, cx);
+    }
+
+    pub(super) fn restart_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings before restart");
+        }
+        self.exit_all_windows(true, window, cx);
+    }
+
+    pub(super) fn set_restore_previous_tabs(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.restore_previous_tabs == enabled {
+            return;
+        }
+        self.settings.restore_previous_tabs = enabled;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        if enabled {
+            self.sync_session_persistence(Instant::now(), true);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_auto_load_unloaded_tabs(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.auto_load_unloaded_tabs == enabled {
+            return;
+        }
+        self.settings.auto_load_unloaded_tabs = enabled;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_auto_hide_tabs(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.auto_hide_tabs = enabled;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        if enabled {
+            self.state
+                .set_panel_visible("tab-bar", self.pointer_near_top);
+        } else {
+            self.state.set_panel_visible("tab-bar", true);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_tab_min_width(
+        &mut self,
+        width_px: u16,
+        is_dragging: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let floor_px = resolve_theme_min_tab_width_px(&self.stylesheet);
+        let prev = (self.settings.tab_min_width, self.settings.tab_max_width_px);
+        self.settings
+            .set_tab_min_width_with_floor_px(width_px, floor_px);
+        let changed = (self.settings.tab_min_width, self.settings.tab_max_width_px) != prev;
+        self.settings_slider_dragging = is_dragging;
+        if !is_dragging && let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        if changed || !is_dragging {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_tab_max_width(
+        &mut self,
+        width_px: u16,
+        is_dragging: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let floor_px = resolve_theme_min_tab_width_px(&self.stylesheet);
+        let prev = (self.settings.tab_min_width, self.settings.tab_max_width_px);
+        self.settings
+            .set_tab_max_width_with_floor_px(width_px, floor_px);
+        let changed = (self.settings.tab_min_width, self.settings.tab_max_width_px) != prev;
+        self.settings_slider_dragging = is_dragging;
+        if !is_dragging && let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        if changed || !is_dragging {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn step_tab_bar_scroll(
+        &mut self,
+        delta_px: f32,
+        max_scroll_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let max_s = max_scroll_px.max(0.0);
+        if max_s <= 0.5 {
+            return;
+        }
+        let actual_left = (-f32::from(self.tab_bar_scroll.offset().x)).clamp(0.0, max_s);
+        let base = {
+            let s = self.tab_bar_smooth_scroll.borrow();
+            if s.active {
+                s.target_top_px
+            } else {
+                actual_left
+            }
+        };
+        let next_target = (base + delta_px).clamp(0.0, max_s);
+        let reduce = should_reduce_motion(&self.settings);
+        let out = self.tab_bar_smooth_scroll.borrow_mut().animate_to_target(
+            next_target,
+            actual_left,
+            max_s,
+            reduce,
+        );
+        if reduce {
+            self.tab_bar_scroll.set_offset(point(px(-out), px(0.0)));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn start_tab_bar_scroll_hold(
+        &mut self,
+        direction: f32,
+        initial_step_px: f32,
+        max_scroll_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        *self.tab_scroll_hold_task.borrow_mut() = None;
+        self.step_tab_bar_scroll(direction * initial_step_px, max_scroll_px, cx);
+
+        let repeat_step = (initial_step_px * 0.55).max(48.0);
+        let exec = cx.background_executor().clone();
+        *self.tab_scroll_hold_task.borrow_mut() = Some(cx.spawn(async move |weak, cx| {
+            exec.timer(TAB_SCROLL_HOLD_INITIAL_DELAY).await;
+            loop {
+                let keep_holding = weak
+                    .update(cx, |this, cx| {
+                        let live_max = f32::from(this.tab_bar_scroll.max_offset().x)
+                            .max(max_scroll_px)
+                            .max(0.0);
+                        this.step_tab_bar_scroll(direction * repeat_step, live_max, cx);
+                    })
+                    .is_ok();
+                if !keep_holding {
+                    break;
+                }
+                exec.timer(TAB_SCROLL_HOLD_REPEAT_INTERVAL).await;
+            }
+        }));
+    }
+
+    pub(super) fn reveal_settings_file(&self, cx: &mut App) {
+        let resolved = prepare_settings_file_for_reveal(&self.config.settings_path, &self.settings);
+        if resolved.exists() {
+            cx.reveal_path(&resolved);
+        } else if let Some(parent) = resolved.parent() {
+            cx.open_with_system(parent);
+        }
+    }
+
+    pub(super) fn open_profile_directory(&self, cx: &mut App) {
+        if let Some(dir) =
+            resolve_profile_dir_path(&self.config.theme_path, &self.config.settings_path)
+        {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = vetra_core::ensure_user_theme_file(&self.config.theme_path);
+            let _ = vetra_core::ensure_user_script_file(&self.config.script_path);
+            cx.open_with_system(&dir);
+        }
+    }
+}
