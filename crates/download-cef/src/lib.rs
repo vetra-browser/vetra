@@ -70,7 +70,7 @@ pub struct PinnedCefRelease {
     pub assets: &'static [PinnedCefAsset],
 }
 
-/// Git-pinned cryptographic checksums for audited codecs-enabled CEF releases.
+/// Git-pinned cryptographic checksums for audited patent-clean CEF releases.
 ///
 /// Whenever `cef` / `cef-dll-sys` is bumped in `Cargo.toml`, builds fail closed with
 /// [`Error::UnpinnedCefVersion`] until the new upstream CI build is audited and added here
@@ -78,32 +78,32 @@ pub struct PinnedCefRelease {
 pub const PINNED_CEF_RELEASES: &[PinnedCefRelease] = &[PinnedCefRelease {
     short_version: "158.0.7",
     full_version: "158.0.7+g8900448+chromium-158.0.8127.108",
-    release_tag: "158.0.7+g8900448+chromium-158.0.8127.108",
-    audited_ci_run: "https://github.com/vetra-browser/cef-builds/actions/runs/50496134964 (commit b7b51f2)",
+    release_tag: "158.0.7+g8900448+chromium-158.0.8127.108-r2",
+    audited_ci_run: "https://github.com/vetra-browser/cef-builds/actions/runs/50740697793 (commit 787db34), https://github.com/vetra-browser/cef-builds/actions/runs/50902257917 (commit 97fa87c)",
     assets: &[
         PinnedCefAsset {
             platform: "windows64",
-            sha256: "3919b9797126dd01faf249ed4e0221e40cad631f99ea4fed90940b7e5bd46fa5",
+            sha256: "5c3465bce753e882a1aa8f79066d2b85043c5c488b189e6f0f4ae119f077c3d8",
         },
         PinnedCefAsset {
             platform: "windowsarm64",
-            sha256: "72e6096b14e1945542babc2713e32bf2cfd338359088790106dc001a556168a1",
+            sha256: "7bb071a3a0408a18d54634191992d9dbfd32a8a3f35b256cff49def8ec29db25",
         },
         PinnedCefAsset {
             platform: "linux64",
-            sha256: "6abc245f3dc8447f23cd460c566b877dd4992a11cfa91c41574ddc843d9feb3a",
+            sha256: "2408fcb9bb4f31721406c2c6ac0e52a0784e31345cac88f07d84f090d3d4c556",
         },
         PinnedCefAsset {
             platform: "linuxarm64",
-            sha256: "e1d5d280f27f2cf52eb59143d24d5436e9c29c0a19e5e70f2578c3353e81de41",
+            sha256: "99967aa139def90a079c92cf450ea0ccdd9fc5eb2bd3573a731837bf07cdbea5",
         },
         PinnedCefAsset {
             platform: "macosarm64",
-            sha256: "76b5c8eddac436f50df4c22b43f6511ea6f36198d0ae6ef6697c6a7e59d49090",
+            sha256: "81f3c6a7bd5bfd7bcb421b52cf119d1c0f216715e60b459e35d5ba33b9146dca",
         },
         PinnedCefAsset {
             platform: "macosx64",
-            sha256: "ce696ea3681d4253fe068a898f6f735bdb94b01457a24b5b79d9307e962a6ad0",
+            sha256: "3057ce47d3fa17bc2407df3b73aeeff8373701c96ac5d0e31461693336a80f40",
         },
     ],
 }];
