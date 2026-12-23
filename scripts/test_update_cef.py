@@ -46,6 +46,7 @@ def build_mock_release(full_ver: str, release_tag: str, sha_prefix: str = "a") -
         text_by_url[gn_url] = sample_args_gn(plat)
     release = {
         "tag_name": release_tag,
+        "target_commitish": "main",
         "draft": False,
         "prerelease": False,
         "assets": assets,
@@ -131,6 +132,80 @@ class UpdateCefTests(unittest.TestCase):
         new_cargo, changed = update_cef.rewrite_cargo_toml_cef_version(orig_cargo, "159.2.1+159.0.2")
         self.assertTrue(changed)
         self.assertIn('cef = "159.2"', new_cargo)
+
+    def test_parses_slsa_git_commit_and_aggregates_multi_run_provenance_ignoring_branch_commitish(
+        self,
+    ):
+        full_ver = "158.0.7+g8900448+chromium-158.0.8127.108"
+        rel, _ = build_mock_release(full_ver, f"{full_ver}-r2", sha_prefix="2")
+        chosen = update_cef.find_matching_complete_release([rel], "158.0.7")
+        assert chosen is not None
+        # Branch name `target_commitish: "main"` must never be treated as a commit SHA.
+        self.assertEqual(chosen.target_commitish, "")
+
+        slsa_win_json = """[
+          {
+            "verificationResult": {
+              "statement": {
+                "predicate": {
+                  "buildDefinition": {
+                    "resolvedDependencies": [
+                      {
+                        "uri": "git+https://github.com/vetra-browser/cef-builds@refs/heads/main",
+                        "digest": {"gitCommit": "787db3476705596fd5750305feab36b98f9d546b"}
+                      }
+                    ]
+                  },
+                  "runDetails": {
+                    "metadata": {
+                      "invocationId": "https://github.com/vetra-browser/cef-builds/actions/runs/50740697793/attempts/1"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]"""
+        slsa_linux_json = slsa_win_json.replace("50740697793", "50902257917").replace(
+            "787db3476705596fd5750305feab36b98f9d546b",
+            "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        )
+
+        win_entry = update_cef.parse_slsa_attestation_provenance(
+            slsa_win_json, "vetra-browser/cef-builds", chosen.target_commitish
+        )
+        self.assertEqual(
+            win_entry,
+            ("https://github.com/vetra-browser/cef-builds/actions/runs/50740697793", "787db34"),
+        )
+
+        # Single run or multiple runs at the same commit collapse cleanly:
+        same_commit = update_cef.format_audited_ci_runs(
+            [
+                win_entry,
+                win_entry,
+                (
+                    "https://github.com/vetra-browser/cef-builds/actions/runs/50902257917",
+                    "787db34",
+                ),
+            ]
+        )
+        self.assertEqual(
+            same_commit,
+            "https://github.com/vetra-browser/cef-builds/actions/runs/50740697793, "
+            "https://github.com/vetra-browser/cef-builds/actions/runs/50902257917 (commit 787db34)",
+        )
+
+        # Distinct commits across re-runs preserve per-run commit SHAs:
+        linux_entry = update_cef.parse_slsa_attestation_provenance(
+            slsa_linux_json, "vetra-browser/cef-builds", ""
+        )
+        multi_commit = update_cef.format_audited_ci_runs([win_entry, linux_entry])
+        self.assertEqual(
+            multi_commit,
+            "https://github.com/vetra-browser/cef-builds/actions/runs/50740697793 (commit 787db34), "
+            "https://github.com/vetra-browser/cef-builds/actions/runs/50902257917 (commit a1b2c3d)",
+        )
 
 
 if __name__ == "__main__":

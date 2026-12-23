@@ -158,13 +158,19 @@ def find_matching_complete_release(
                 api_digests[plat] = None
 
         if complete:
+            raw_commitish = str(rel.get("target_commitish", "")).strip()
+            hex_commitish = (
+                raw_commitish[:7].lower()
+                if re.fullmatch(r"[0-9a-fA-F]{7,40}", raw_commitish)
+                else ""
+            )
             candidates.append(
                 MatchedCefRelease(
                     short_version=short_version,
                     full_version=full_version,
                     release_tag=tag_name,
                     revision=revision,
-                    target_commitish=str(rel.get("target_commitish", ""))[:7],
+                    target_commitish=hex_commitish,
                     tar_urls=tar_urls,
                     sha_urls=sha_urls,
                     gn_urls=gn_urls,
@@ -297,12 +303,58 @@ def fetch_text(url: str, headers: dict[str, str] | None = None) -> str:
         return resp.read().decode("utf-8")
 
 
+def parse_slsa_attestation_provenance(
+    attestation_stdout: str,
+    cef_builds_repo: str,
+    fallback_commit: str = "",
+) -> tuple[str, str]:
+    run_url_match = re.search(
+        rf"https://github\.com/{re.escape(cef_builds_repo)}/actions/runs/[0-9]+",
+        attestation_stdout,
+    )
+    sha_match = re.search(
+        r'"(?:gitCommit|sha1)":\s*"([0-9a-fA-F]{7,40})"',
+        attestation_stdout,
+    )
+    run_url = (
+        run_url_match.group(0)
+        if run_url_match
+        else f"https://github.com/{cef_builds_repo}/releases"
+    )
+    valid_fallback = (
+        fallback_commit[:7].lower()
+        if re.fullmatch(r"[0-9a-fA-F]{7,40}", fallback_commit)
+        else ""
+    )
+    commit_short = (
+        sha_match.group(1)[:7].lower()
+        if sha_match
+        else (valid_fallback or "verified")
+    )
+    return run_url, commit_short
+
+
+def format_audited_ci_runs(provenance_entries: list[tuple[str, str]]) -> str:
+    unique_entries: list[tuple[str, str]] = []
+    for entry in provenance_entries:
+        if entry not in unique_entries:
+            unique_entries.append(entry)
+    if not unique_entries:
+        return ""
+    distinct_commits = {commit for _, commit in unique_entries}
+    if len(distinct_commits) == 1:
+        only_commit = unique_entries[0][1]
+        runs_joined = ", ".join(run_url for run_url, _ in unique_entries)
+        return f"{runs_joined} (commit {only_commit})"
+    return ", ".join(f"{run_url} (commit {commit})" for run_url, commit in unique_entries)
+
+
 def download_and_verify_slsa(
     url: str,
     expected_sha256: str,
     cef_builds_repo: str,
     fallback_commit: str,
-) -> str:
+) -> tuple[str, str]:
     with tempfile.TemporaryDirectory(prefix="vetra-cef-audit-") as tmp_dir:
         filename = url.rsplit("/", 1)[-1].replace("%2B", "+")
         archive_path = Path(tmp_dir) / filename
@@ -341,22 +393,9 @@ def download_and_verify_slsa(
                 f"SLSA attestation verification failed for {filename}:\n{proc.stderr}\n{proc.stdout}"
             )
 
-        run_url_match = re.search(
-            rf"https://github\.com/{re.escape(cef_builds_repo)}/actions/runs/[0-9]+",
-            proc.stdout,
+        return parse_slsa_attestation_provenance(
+            proc.stdout, cef_builds_repo, fallback_commit
         )
-        sha_match = re.search(r'"sha1":\s*"([0-9a-f]{7,40})"', proc.stdout)
-        run_url = (
-            run_url_match.group(0)
-            if run_url_match
-            else f"https://github.com/{cef_builds_repo}/releases"
-        )
-        commit_short = (
-            sha_match.group(1)[:7]
-            if sha_match
-            else (fallback_commit or "verified")
-        )
-        return f"{run_url} (commit {commit_short})"
 
 
 def emit_outputs(output_path: str | None, values: dict[str, str]) -> None:
@@ -450,17 +489,18 @@ def main() -> int:
         )
         return 0
 
-    audited_ci_run = ""
+    provenance_entries: list[tuple[str, str]] = []
     for plat in PLATFORMS:
         print(f"Verifying SLSA build provenance for {plat}...")
-        provenance = download_and_verify_slsa(
-            matched.tar_urls[plat],
-            verified_digests[plat],
-            args.cef_builds_repo,
-            matched.target_commitish,
+        provenance_entries.append(
+            download_and_verify_slsa(
+                matched.tar_urls[plat],
+                verified_digests[plat],
+                args.cef_builds_repo,
+                matched.target_commitish,
+            )
         )
-        if not audited_ci_run:
-            audited_ci_run = provenance
+    audited_ci_run = format_audited_ci_runs(provenance_entries)
 
     cargo_toml_src = cargo_toml_path.read_text(encoding="utf-8")
     new_cargo_toml, toml_changed = rewrite_cargo_toml_cef_version(cargo_toml_src, latest_crate_ver)

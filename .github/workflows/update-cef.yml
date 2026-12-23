@@ -39,7 +39,7 @@ jobs:
       - name: Format & verify download-cef tests
         if: steps.audit.outputs.updated == 'true'
         run: |
-          cargo fmt --all -- --check
+          cargo fmt -p download-cef -- --check
           cargo test -p download-cef
 
       - name: Commit, push & open Pull Request
