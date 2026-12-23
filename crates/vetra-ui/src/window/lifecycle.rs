@@ -492,6 +492,7 @@ impl VetraWindow {
                     let mut origin_changed = false;
                     let updated = if let Some(tab) = self.state.tab_mut(tab_id)
                         && !tab.is_internal()
+                        && !tab.should_ignore_placeholder_url(&url)
                     {
                         origin_changed = tab.set_url(url.clone());
                         true

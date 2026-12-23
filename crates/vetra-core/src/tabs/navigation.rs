@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_TAB_HISTORY_ENTRIES: usize = 50;
 
+fn is_placeholder_engine_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabHistoryItem {
     pub url: String,
@@ -215,6 +220,16 @@ impl Tab {
         self.sync_nav_flags();
     }
 
+    /// Returns `true` when an engine-reported URL (`""` or `about:blank`) is a transient
+    /// startup placeholder that should not overwrite a real pending/saved URL or favicon.
+    pub fn should_ignore_placeholder_url(&self, url: &str) -> bool {
+        self.engine_bridge
+            .as_ref()
+            .is_some_and(|b| b.pending_bind_tab_idx.is_some())
+            && is_placeholder_engine_url(url)
+            && !is_placeholder_engine_url(&self.url)
+    }
+
     pub fn clear_engine_bridge(&mut self) {
         self.engine_bridge = None;
     }
@@ -348,7 +363,12 @@ impl Tab {
             let moved_or_matched = engine_cur != bridge.current_engine_idx
                 || &ordered_engine_entries[engine_cur].url == expected_url;
 
-            if is_initial_single || moved_or_matched {
+            let cur_item = &ordered_engine_entries[engine_cur];
+            let ignore_placeholder = is_initial_single
+                && is_placeholder_engine_url(&cur_item.url)
+                && !is_placeholder_engine_url(expected_url);
+
+            if !ignore_placeholder && (is_initial_single || moved_or_matched) {
                 if bridge.engine_to_tab.len() > engine_cur {
                     bridge.engine_to_tab.truncate(engine_cur);
                 } else {
@@ -362,7 +382,6 @@ impl Tab {
                 }
                 bridge.current_engine_idx = engine_cur;
                 self.nav_index = bind_tab_idx;
-                let cur_item = &ordered_engine_entries[engine_cur];
                 self.replace_nav_entry_at(
                     bind_tab_idx,
                     cur_item.url.clone(),
@@ -581,5 +600,43 @@ mod tests {
                 same_url: false,
             }
         );
+    }
+
+    #[test]
+    fn reconcile_engine_history_preserves_metadata_against_placeholder_urls() {
+        let item = |u: &str, t: &str| TabHistoryItem {
+            url: u.to_string(),
+            title: t.to_string(),
+        };
+
+        let mut tab = Tab::new_localized(TabId(1), "https://www.twitch.tv/", Language::English);
+        tab.title = "Twitch".to_string();
+        tab.favicon_png = Some(std::sync::Arc::from(vec![1_u8, 2, 3, 4]));
+        tab.nav_entries[0].title = "Twitch".to_string();
+        tab.mark_unloaded();
+
+        tab.lifecycle = TabLifecycle::Loaded;
+        tab.is_loading = true;
+        tab.begin_engine_session();
+
+        assert!(tab.should_ignore_placeholder_url(""));
+        assert!(tab.should_ignore_placeholder_url("about:blank"));
+        assert!(!tab.should_ignore_placeholder_url("https://www.twitch.tv/"));
+
+        tab.reconcile_engine_history(&[item("", "")], 0);
+        assert_eq!(tab.url, "https://www.twitch.tv/");
+        assert_eq!(tab.title, "Twitch");
+        assert!(tab.favicon_png.is_some());
+
+        tab.reconcile_engine_history(&[item("about:blank", "")], 0);
+        assert_eq!(tab.url, "https://www.twitch.tv/");
+        assert_eq!(tab.title, "Twitch");
+        assert!(tab.favicon_png.is_some());
+
+        tab.is_loading = false;
+        tab.reconcile_engine_history(&[item("https://www.twitch.tv/", "Twitch")], 0);
+        assert_eq!(tab.url, "https://www.twitch.tv/");
+        assert_eq!(tab.title, "Twitch");
+        assert!(tab.favicon_png.is_some());
     }
 }
