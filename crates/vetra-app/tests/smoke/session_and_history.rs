@@ -412,8 +412,9 @@ fn tab_context_menu_unloads_active_tab_to_placeholder_reloads_and_respects_auto_
                 let sec = find_secondary_gpui_window_hwnd(pid, gpui_hwnd);
                 let cef = find_cef_widget_child_hwnd(gpui_hwnd);
                 wake_diag = format!(
-                    "menu2={menu2:?} dims=({mw},{mh}) sec_after={sec:?} cef_after={cef:?} gpui_vis={}",
-                    unsafe { IsWindowVisible(gpui_hwnd) }
+                    "menu2={menu2:?} dims=({mw},{mh}) sec_after={sec:?} cef_after={cef:?} gpui_vis={} children=[{}]",
+                    unsafe { IsWindowVisible(gpui_hwnd) },
+                    crate::common::describe_child_hwnds(gpui_hwnd)
                 );
             }
         } else {

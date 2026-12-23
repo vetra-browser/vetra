@@ -7,7 +7,10 @@ use crate::common::{SmokeWorkDir, VetraSession, assert_no_fatal_logs, lock_live_
 use std::time::Instant;
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
-use crate::common::{assert_live_gpui_window_has_icon_and_title, find_live_gpui_window_hwnd};
+use crate::common::{
+    assert_live_gpui_window_has_icon_and_title, find_live_gpui_window_hwnd,
+    is_chrome_widget_win_class,
+};
 
 #[test]
 fn launches_with_stub_engine_without_panics() {
@@ -239,7 +242,7 @@ fn switches_live_cef_tabs_with_overlapped_z_order_and_unclipped_host() {
             let len = unsafe { GetClassNameW(cur, buf.as_mut_ptr(), buf.len() as i32) };
             if len > 0 {
                 let class_name = String::from_utf16_lossy(&buf[..len as usize]);
-                if class_name == "CefBrowserWindow" || class_name == "Chrome_WidgetWin_0" {
+                if class_name == "CefBrowserWindow" || is_chrome_widget_win_class(&class_name) {
                     let style = unsafe { GetWindowLongPtrW(cur, GWL_STYLE) };
                     out.push(DirectCefChild {
                         hwnd: cur as usize,

@@ -419,6 +419,13 @@ pub fn find_secondary_gpui_window_hwnd(
 }
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
+pub fn is_chrome_widget_win_class(class_name: &str) -> bool {
+    class_name
+        .strip_prefix("Chrome_WidgetWin_")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
 pub fn find_cef_widget_child_hwnd(
     parent_hwnd: windows_sys::Win32::Foundation::HWND,
 ) -> windows_sys::Win32::Foundation::HWND {
@@ -445,7 +452,7 @@ pub fn find_cef_widget_child_hwnd(
                 ctx.render_hwnd = hwnd;
                 return 0;
             }
-            if class_name == "Chrome_WidgetWin_0" && ctx.widget_hwnd.is_null() {
+            if is_chrome_widget_win_class(&class_name) && ctx.widget_hwnd.is_null() {
                 ctx.widget_hwnd = hwnd;
             }
         }
@@ -468,6 +475,45 @@ pub fn find_cef_widget_child_hwnd(
     } else {
         ctx.widget_hwnd
     }
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+pub fn describe_child_hwnds(parent_hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, GWL_STYLE, GetClassNameW, GetParent, GetWindowLongPtrW, IsWindowVisible,
+        WS_VISIBLE,
+    };
+
+    unsafe extern "system" fn dump_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(lparam as *mut Vec<String>) };
+        let mut buf = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        let cls = if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            "?".to_string()
+        };
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+        let self_vis = (style & (WS_VISIBLE as isize)) != 0;
+        let win_vis = unsafe { IsWindowVisible(hwnd) } != 0;
+        let parent = unsafe { GetParent(hwnd) };
+        let (cw, ch) = client_dims(hwnd);
+        out.push(format!(
+            "{hwnd:?}(cls={cls},parent={parent:?},self_vis={self_vis},win_vis={win_vis},dims={cw}x{ch})"
+        ));
+        1
+    }
+
+    let mut children = Vec::new();
+    unsafe {
+        let _ = EnumChildWindows(
+            parent_hwnd,
+            Some(dump_child),
+            &mut children as *mut Vec<String> as isize,
+        );
+    }
+    children.join(", ")
 }
 
 #[cfg(target_os = "windows")]
