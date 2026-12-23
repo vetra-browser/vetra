@@ -11,16 +11,16 @@ name = "download_cef"
 path = "src/lib.rs"
 
 [dependencies]
-bzip2 = "0.6"
-clap = { version = "4", features = ["derive"] }
-fs-err = "3.2"
-indicatif = "0.18"
-regex = "1"
-semver = "1"
+bzip2 = "0.6.1"
+clap = { version = "4.6.10", features = ["derive"] }
+fs-err = "3.3.3"
+indicatif = "0.18.6"
+regex = "1.13.2"
+semver = "1.0.28"
 serde.workspace = true
-serde_json = "1"
-sha1_smol = "1"
-sha2 = "0.11"
-tar = "0.4"
+serde_json = "1.0.157"
+sha1_smol = "1.0.1"
+sha2 = "0.11.3"
+tar = "0.4.47"
 thiserror.workspace = true
-ureq = { version = "3", features = ["json", "socks-proxy"] }
+ureq = { version = "3.6.0", features = ["json", "socks-proxy"] }
