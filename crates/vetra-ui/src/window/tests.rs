@@ -256,7 +256,7 @@ fn collects_script_and_builtin_intercepted_shortcuts() {
             "expected {expected} in intercepted shortcuts {shortcuts:?}"
         );
     }
-    for removed in ["ctrl+b", "ctrl+shift+b", "ctrl+shift+d"] {
+    for removed in ["ctrl+b", "ctrl+shift+b", "ctrl+shift+d", "ctrl+f"] {
         assert!(
             !shortcuts.iter().any(|s| s == removed),
             "did not expect {removed} in default intercepted shortcuts {shortcuts:?}"

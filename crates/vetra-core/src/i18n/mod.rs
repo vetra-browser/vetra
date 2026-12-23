@@ -79,6 +79,7 @@ pub struct UiStrings {
     pub shortcut_go_back: &'static str,
     pub shortcut_go_forward: &'static str,
     pub shortcut_focus_address_bar: &'static str,
+    pub shortcut_find_in_page: &'static str,
     pub shortcut_toggle_fullscreen: &'static str,
     pub shortcut_open_history: &'static str,
     pub shortcut_open_settings: &'static str,

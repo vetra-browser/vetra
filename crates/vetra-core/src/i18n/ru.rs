@@ -68,6 +68,7 @@ pub(super) const RU_STRINGS: UiStrings = UiStrings {
     shortcut_go_back: "Назад",
     shortcut_go_forward: "Вперёд",
     shortcut_focus_address_bar: "Фокус на адресную строку",
+    shortcut_find_in_page: "Поиск в Настройках и Истории",
     shortcut_toggle_fullscreen: "Полноэкранный режим",
     shortcut_open_history: "Открыть историю",
     shortcut_open_settings: "Открыть настройки",

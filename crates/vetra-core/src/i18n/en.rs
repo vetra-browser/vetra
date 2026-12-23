@@ -68,6 +68,7 @@ pub(super) const EN_STRINGS: UiStrings = UiStrings {
     shortcut_go_back: "Back",
     shortcut_go_forward: "Forward",
     shortcut_focus_address_bar: "Focus address bar",
+    shortcut_find_in_page: "Find on Settings / History",
     shortcut_toggle_fullscreen: "Full screen",
     shortcut_open_history: "Open history",
     shortcut_open_settings: "Open settings",

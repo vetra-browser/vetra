@@ -971,6 +971,7 @@ mod tests {
                 ShortcutAction::GoForward,
                 ShortcutAction::ReloadTab,
                 ShortcutAction::FocusAddressBar,
+                ShortcutAction::FindInPage,
                 ShortcutAction::ToggleFullscreen,
                 ShortcutAction::OpenHistory,
                 ShortcutAction::OpenSettings,

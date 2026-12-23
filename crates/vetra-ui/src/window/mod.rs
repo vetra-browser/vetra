@@ -576,7 +576,7 @@ fn collect_intercepted_shortcuts(
     shortcuts: &ShortcutBindings,
     script_engine: Option<&ScriptEngine>,
 ) -> Vec<String> {
-    let mut set = shortcuts.all_canonical_shortcuts();
+    let mut set = shortcuts.all_intercepted_canonical_shortcuts();
     if let Some(se) = script_engine
         && let Ok(bound) = se.bound_hotkeys()
     {

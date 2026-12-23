@@ -428,6 +428,24 @@ impl VetraWindow {
             ShortcutAction::FocusAddressBar => {
                 self.focus_address_bar(window, cx);
             }
+            ShortcutAction::FindInPage => {
+                if let Some(page) = self.state.active_tab().and_then(|t| t.internal_page())
+                    && matches!(page, InternalPage::Settings | InternalPage::History)
+                {
+                    self.address.blur();
+                    self.select_state.dismiss();
+                    self.shortcut_edit = ShortcutEditState::Idle;
+                    let now = Instant::now();
+                    if page == InternalPage::Settings {
+                        self.history_search.blur();
+                        self.settings_search.focus_select_all(now);
+                    } else {
+                        self.settings_search.blur();
+                        self.history_search.focus_select_all(now);
+                    }
+                    self.focus_handle.focus(window, cx);
+                }
+            }
             ShortcutAction::ToggleFullscreen => {
                 let active_web = self.active_web_tab_id();
                 for (tab_id, will_resize) in self.fullscreen.toggle_f11(active_web, Instant::now())
@@ -689,29 +707,6 @@ impl VetraWindow {
                 }
                 TextInputKeyOutcome::Submitted | TextInputKeyOutcome::Ignored => {}
             }
-        }
-
-        if ctrl
-            && !alt
-            && !shift
-            && key_canonical == "f"
-            && let Some(page) = self.state.active_tab().and_then(|t| t.internal_page())
-            && matches!(page, InternalPage::Settings | InternalPage::History)
-        {
-            self.address.blur();
-            self.select_state.dismiss();
-            self.shortcut_edit = ShortcutEditState::Idle;
-            let now = Instant::now();
-            if page == InternalPage::Settings {
-                self.history_search.blur();
-                self.settings_search.focus_select_all(now);
-            } else {
-                self.settings_search.blur();
-                self.history_search.focus_select_all(now);
-            }
-            self.focus_handle.focus(window, cx);
-            cx.notify();
-            return;
         }
 
         if !ctrl && !alt && key_canonical == "escape" && self.select_state.dismiss() {

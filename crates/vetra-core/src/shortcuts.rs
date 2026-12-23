@@ -241,6 +241,7 @@ pub enum ShortcutAction {
     GoBack,
     GoForward,
     FocusAddressBar,
+    FindInPage,
     ToggleFullscreen,
     OpenHistory,
     OpenSettings,
@@ -287,6 +288,7 @@ impl ShortcutAction {
         Self::GoForward,
         Self::ReloadTab,
         Self::FocusAddressBar,
+        Self::FindInPage,
         Self::ToggleFullscreen,
         Self::OpenHistory,
         Self::OpenSettings,
@@ -310,6 +312,7 @@ impl ShortcutAction {
             | Self::GoForward
             | Self::ReloadTab
             | Self::FocusAddressBar
+            | Self::FindInPage
             | Self::ToggleFullscreen
             | Self::OpenHistory
             | Self::OpenSettings
@@ -338,6 +341,7 @@ impl ShortcutAction {
             Self::GoBack => "go_back",
             Self::GoForward => "go_forward",
             Self::FocusAddressBar => "focus_address_bar",
+            Self::FindInPage => "find_in_page",
             Self::ToggleFullscreen => "toggle_fullscreen",
             Self::OpenHistory => "open_history",
             Self::OpenSettings => "open_settings",
@@ -379,6 +383,7 @@ impl ShortcutAction {
             Self::GoBack => &["alt+left"],
             Self::GoForward => &["alt+right"],
             Self::FocusAddressBar => &["ctrl+l", "alt+d", "f6"],
+            Self::FindInPage => &["ctrl+f"],
             Self::ToggleFullscreen => &["f11"],
             Self::OpenHistory => &["ctrl+h"],
             Self::OpenSettings => &["ctrl+,"],
@@ -402,6 +407,10 @@ impl ShortcutAction {
         }
     }
 
+    pub const fn intercept_in_web_pages(self) -> bool {
+        !matches!(self, Self::FindInPage)
+    }
+
     pub const fn title(self, language: Language) -> &'static str {
         let s = language.strings();
         match self {
@@ -413,6 +422,7 @@ impl ShortcutAction {
             Self::GoBack => s.shortcut_go_back,
             Self::GoForward => s.shortcut_go_forward,
             Self::FocusAddressBar => s.shortcut_focus_address_bar,
+            Self::FindInPage => s.shortcut_find_in_page,
             Self::ToggleFullscreen => s.shortcut_toggle_fullscreen,
             Self::OpenHistory => s.shortcut_open_history,
             Self::OpenSettings => s.shortcut_open_settings,
@@ -551,6 +561,21 @@ impl ShortcutBindings {
     pub fn all_canonical_shortcuts(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (_, list) in &self.entries {
+            for sc in list {
+                if !out.contains(sc) {
+                    out.push(sc.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn all_intercepted_canonical_shortcuts(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (action, list) in &self.entries {
+            if !action.intercept_in_web_pages() {
+                continue;
+            }
             for sc in list {
                 if !out.contains(sc) {
                     out.push(sc.clone());
