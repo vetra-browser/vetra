@@ -10,6 +10,7 @@
   "labels": [
     "dependencies"
   ],
+  "dependencyDashboard": false,
   "rangeStrategy": "bump",
   "ignoreDeps": [
     "cef",
