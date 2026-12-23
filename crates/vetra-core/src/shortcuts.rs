@@ -235,6 +235,7 @@ pub enum ShortcutGroup {
 pub enum ShortcutAction {
     NewTab,
     CloseTab,
+    ReopenClosedTab,
     NextTab,
     PreviousTab,
     ReloadTab,
@@ -268,6 +269,7 @@ impl ShortcutAction {
     pub const ALL: &'static [Self] = &[
         Self::NewTab,
         Self::CloseTab,
+        Self::ReopenClosedTab,
         Self::NextTab,
         Self::PreviousTab,
         Self::DuplicateTab,
@@ -301,6 +303,7 @@ impl ShortcutAction {
         match self {
             Self::NewTab
             | Self::CloseTab
+            | Self::ReopenClosedTab
             | Self::NextTab
             | Self::PreviousTab
             | Self::DuplicateTab
@@ -335,6 +338,7 @@ impl ShortcutAction {
         match self {
             Self::NewTab => "new_tab",
             Self::CloseTab => "close_tab",
+            Self::ReopenClosedTab => "reopen_closed_tab",
             Self::NextTab => "next_tab",
             Self::PreviousTab => "previous_tab",
             Self::ReloadTab => "reload_tab",
@@ -377,6 +381,7 @@ impl ShortcutAction {
         match self {
             Self::NewTab => &["ctrl+t"],
             Self::CloseTab => &["ctrl+w", "ctrl+f4"],
+            Self::ReopenClosedTab => &["ctrl+shift+t"],
             Self::NextTab => &["ctrl+tab", "ctrl+pagedown"],
             Self::PreviousTab => &["ctrl+shift+tab", "ctrl+pageup"],
             Self::ReloadTab => &["ctrl+r", "f5"],
@@ -416,6 +421,7 @@ impl ShortcutAction {
         match self {
             Self::NewTab => s.shortcut_new_tab,
             Self::CloseTab => s.shortcut_close_tab,
+            Self::ReopenClosedTab => s.shortcut_reopen_closed_tab,
             Self::NextTab => s.shortcut_next_tab,
             Self::PreviousTab => s.shortcut_previous_tab,
             Self::ReloadTab => s.shortcut_reload_tab,

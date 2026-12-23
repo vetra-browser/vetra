@@ -120,12 +120,26 @@ impl Tab {
     }
 }
 
+pub const MAX_CLOSED_TABS: usize = 25;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedTab {
+    pub url: String,
+    pub title: String,
+    pub index: usize,
+    pub parent: Option<TabId>,
+    pub favicon_png: Option<Arc<[u8]>>,
+    pub nav_entries: Vec<TabHistoryItem>,
+    pub nav_index: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct BrowserState {
     next_tab_id: u64,
     tab_id_allocator: Option<Arc<AtomicU64>>,
     pub tabs: Vec<Tab>,
     pub active_tab: Option<TabId>,
+    pub closed_tabs: Vec<ClosedTab>,
     pub unload_policy: UnloadPolicy,
     pub hidden_panels: HashSet<String>,
     pub language: Language,
@@ -144,6 +158,7 @@ impl BrowserState {
             tab_id_allocator: None,
             tabs: Vec::new(),
             active_tab: None,
+            closed_tabs: Vec::new(),
             unload_policy,
             hidden_panels: HashSet::new(),
             language: Language::default(),
@@ -295,13 +310,74 @@ impl BrowserState {
         Some(self.enforce_live_limit())
     }
 
+    fn record_closed_tab(&mut self, index: usize, tab: &Tab) {
+        let is_blank_new_tab =
+            tab.internal_page() == Some(InternalPage::NewTab) && tab.nav_entries.len() <= 1;
+        let is_empty = tab.url.trim().is_empty() && tab.nav_entries.is_empty();
+        if is_blank_new_tab || is_empty {
+            return;
+        }
+        if self.closed_tabs.len() >= MAX_CLOSED_TABS {
+            self.closed_tabs.remove(0);
+        }
+        self.closed_tabs.push(ClosedTab {
+            url: tab.url.clone(),
+            title: tab.title.clone(),
+            index,
+            parent: tab.parent,
+            favicon_png: tab.favicon_png.clone(),
+            nav_entries: tab.nav_entries.clone(),
+            nav_index: tab.nav_index,
+        });
+    }
+
+    pub fn can_reopen_closed_tab(&self) -> bool {
+        !self.closed_tabs.is_empty()
+    }
+
+    pub fn restore_closed_tab(&mut self, closed: ClosedTab, activate: bool) -> TabId {
+        let new_id = self.alloc_tab_id();
+        let mut tab = Tab::new_localized(new_id, closed.url, self.language);
+        let is_internal = tab.is_internal();
+        if !is_internal && !closed.title.is_empty() {
+            tab.title = closed.title;
+        }
+        tab.favicon_png = closed.favicon_png;
+        tab.parent = closed.parent;
+        if !closed.nav_entries.is_empty() {
+            tab.restore_nav_history(closed.nav_entries, closed.nav_index, self.language);
+        } else {
+            tab.sync_nav_flags();
+        }
+        if activate {
+            tab.lifecycle = TabLifecycle::Active;
+            tab.last_active_at = Instant::now();
+        } else if is_internal {
+            tab.lifecycle = TabLifecycle::Loaded;
+        } else {
+            tab.lifecycle = TabLifecycle::Unloaded;
+        }
+        let insert_idx = closed.index.min(self.tabs.len());
+        self.tabs.insert(insert_idx, tab);
+        if activate {
+            self.activate_tab(new_id);
+        }
+        new_id
+    }
+
+    pub fn reopen_closed_tab(&mut self, activate: bool) -> Option<TabId> {
+        let closed = self.closed_tabs.pop()?;
+        Some(self.restore_closed_tab(closed, activate))
+    }
+
     pub fn close_tab(&mut self, id: TabId) -> Option<TabId> {
         self.close_tab_with_policy(id, true)
     }
 
     pub fn close_tab_with_policy(&mut self, id: TabId, auto_load_unloaded: bool) -> Option<TabId> {
         let idx = self.tabs.iter().position(|t| t.id == id)?;
-        self.tabs.remove(idx);
+        let removed = self.tabs.remove(idx);
+        self.record_closed_tab(idx, &removed);
         if self.active_tab == Some(id) {
             let next = if self.tabs.is_empty() {
                 None
@@ -321,14 +397,19 @@ impl BrowserState {
         if !self.tabs.iter().any(|t| t.id == keep_id) {
             return Vec::new();
         }
-        let closed: Vec<TabId> = self
+        let removed: Vec<(usize, Tab)> = self
             .tabs
             .iter()
-            .filter(|t| t.id != keep_id)
-            .map(|t| t.id)
+            .enumerate()
+            .filter(|(_, t)| t.id != keep_id)
+            .map(|(idx, t)| (idx, t.clone()))
             .collect();
-        if closed.is_empty() {
-            return closed;
+        if removed.is_empty() {
+            return Vec::new();
+        }
+        let closed: Vec<TabId> = removed.iter().map(|(_, t)| t.id).collect();
+        for (idx, tab) in &removed {
+            self.record_closed_tab(*idx, tab);
         }
         self.tabs.retain(|t| t.id == keep_id);
         if self.active_tab != Some(keep_id) {
@@ -344,7 +425,11 @@ impl BrowserState {
         if idx + 1 >= self.tabs.len() {
             return Vec::new();
         }
-        let closed: Vec<TabId> = self.tabs.drain((idx + 1)..).map(|t| t.id).collect();
+        let removed: Vec<Tab> = self.tabs.drain((idx + 1)..).collect();
+        let closed: Vec<TabId> = removed.iter().map(|t| t.id).collect();
+        for (offset, tab) in removed.iter().enumerate() {
+            self.record_closed_tab(idx + 1 + offset, tab);
+        }
         if self
             .active_tab
             .is_some_and(|active| closed.contains(&active))
@@ -789,5 +874,64 @@ mod tests {
 
         assert_eq!(state.move_tab(t4, 3), None);
         assert_eq!(state.move_tab(TabId(999), 0), None);
+    }
+
+    #[test]
+    fn reopen_closed_tab_restores_index_metadata_and_nav_history_lifo() {
+        let mut state = BrowserState::default();
+        assert!(!state.can_reopen_closed_tab());
+        assert_eq!(state.reopen_closed_tab(true), None);
+
+        let _t1 = state.open_tab("https://1.example", true);
+        let t2 = state.open_tab("https://2.example", false);
+        let t3 = state.open_tab("https://3.example", false);
+        let t_new = state.open_tab(InternalPage::NewTab.url(), false);
+
+        if let Some(tab) = state.tab_mut(t2) {
+            tab.title = "Two".to_string();
+            tab.push_nav_entry("https://2-next.example", "Two Next");
+            tab.url = "https://2-next.example".to_string();
+            tab.title = "Two Next".to_string();
+        }
+
+        // Plain empty NewTab without history is skipped.
+        state.close_tab(t_new);
+        assert!(!state.can_reopen_closed_tab());
+
+        // Close t2 (index 1) and then t3 (index 1 after removal).
+        state.close_tab(t2);
+        state.close_tab(t3);
+        assert!(state.can_reopen_closed_tab());
+
+        // First reopen restores t3 at index 1.
+        let r3 = state.reopen_closed_tab(true).expect("reopen t3");
+        assert_eq!(state.tabs.iter().position(|t| t.id == r3), Some(1));
+        assert_eq!(state.tabs[1].url, "https://3.example");
+        assert_eq!(state.active_tab, Some(r3));
+
+        // Second reopen restores t2 at index 1 with its title and Back/Forward history.
+        let r2 = state.reopen_closed_tab(false).expect("reopen t2");
+        assert_eq!(state.tabs.iter().position(|t| t.id == r2), Some(1));
+        assert_eq!(state.tabs[1].url, "https://2-next.example");
+        assert_eq!(state.tabs[1].title, "Two Next");
+        assert!(state.tabs[1].can_go_back);
+        assert_eq!(state.tabs[1].nav_entries.len(), 2);
+        assert!(!state.can_reopen_closed_tab());
+    }
+
+    #[test]
+    fn closed_tabs_stack_is_capped_and_tracks_bulk_closes() {
+        let mut state = BrowserState::default();
+        let keep = state.open_tab("https://keep.example", true);
+        for i in 0..(MAX_CLOSED_TABS + 5) {
+            state.open_tab(format!("https://t{i}.example"), false);
+        }
+        state.close_other_tabs(keep, true);
+        assert_eq!(state.closed_tabs.len(), MAX_CLOSED_TABS);
+
+        let last_url = format!("https://t{}.example", MAX_CLOSED_TABS + 4);
+        let reopened = state.reopen_closed_tab(true).expect("reopen most recent");
+        assert_eq!(state.active_tab, Some(reopened));
+        assert_eq!(state.active_tab().unwrap().url, last_url);
     }
 }

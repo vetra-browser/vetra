@@ -1009,6 +1009,7 @@ mod tests {
             vec![
                 ShortcutAction::NewTab,
                 ShortcutAction::CloseTab,
+                ShortcutAction::ReopenClosedTab,
                 ShortcutAction::NextTab,
                 ShortcutAction::PreviousTab,
                 ShortcutAction::DuplicateTab,

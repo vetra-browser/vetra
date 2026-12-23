@@ -42,13 +42,13 @@ use tracing::{debug, error, info, trace, warn};
 use vetra_core::TextInputState;
 use vetra_core::normalize_url;
 use vetra_core::{
-    AppSettings, BrowserCommand, BrowserEvent, BrowserState, BrowsingHistory, FaviconCache,
-    HistoryClearRange, HistoryEntryId, HistoryRetention, InternalPage, Language, SavedSession,
-    SavedWindowPlacement, SavedWindowSession, ScriptEngine, ScriptLogLevel, ShortcutAction,
-    ShortcutBindings, StyleSheet, TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle,
-    TabUrlNavPlan, ToolbarItem, WindowControlsSide, civil_datetime_from_unix_ms, days_from_civil,
-    format_shortcut, format_wall_time, is_recordable_history_url, map_key_to_us_qwerty,
-    parse_stylesheet,
+    AppSettings, BrowserCommand, BrowserEvent, BrowserState, BrowsingHistory, ClosedTab,
+    FaviconCache, HistoryClearRange, HistoryEntryId, HistoryRetention, InternalPage, Language,
+    MAX_CLOSED_TABS, SavedSession, SavedWindowPlacement, SavedWindowSession, ScriptEngine,
+    ScriptLogLevel, ShortcutAction, ShortcutBindings, StyleSheet, TabHistoryDeltaPlan,
+    TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan, ToolbarItem, WindowControlsSide,
+    civil_datetime_from_unix_ms, days_from_civil, format_shortcut, format_wall_time,
+    is_recordable_history_url, map_key_to_us_qwerty, parse_stylesheet,
 };
 use vetra_engine::{
     EngineEvent, EngineHostId, HostEngine, NavigationHistoryEntry, PumpWakeSignal, ViewportRect,

@@ -140,6 +140,74 @@ impl VetraWindow {
         self.activate_tab_with_load_policy(new_id, true, cx);
     }
 
+    pub(super) fn flush_closed_tabs_to_hub(&mut self) {
+        if self.state.closed_tabs.is_empty() {
+            return;
+        }
+        let mut hub = self.window_hub.borrow_mut();
+        for closed in self.state.closed_tabs.drain(..) {
+            hub.recently_closed.push_tab(closed);
+        }
+    }
+
+    pub(super) fn reopen_closed_tab_ui(&mut self, cx: &mut Context<Self>) {
+        let entry = self.window_hub.borrow_mut().recently_closed.pop();
+        let Some(entry) = entry else {
+            return;
+        };
+        match entry {
+            RecentlyClosedEntry::Tab(closed) => {
+                let new_id = self.state.restore_closed_tab(closed, false);
+                if let Some(png) = self
+                    .state
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == new_id)
+                    .and_then(|t| t.favicon_png.clone())
+                    && let Some(render_img) = decode_favicon_render_image(&png, cx)
+                {
+                    self.tab_favicons.insert(new_id, render_img);
+                    self.tab_favicon_opacity.borrow_mut().insert(
+                        new_id,
+                        TabFaviconOpacityState::new_settled(false, Instant::now()),
+                    );
+                }
+                if self.settings.animations {
+                    self.opening_tabs.insert(new_id, None);
+                }
+                self.activate_tab_with_load_policy(new_id, true, cx);
+            }
+            RecentlyClosedEntry::Window(snapshot) => {
+                let background_test = is_background_test_mode();
+                let persist_window_test = is_persist_window_test_mode();
+                let resolved_initial_window = if background_test && !persist_window_test {
+                    ResolvedInitialWindow {
+                        window_bounds: WindowBounds::Windowed(bounds(
+                            point(px(-10_000.0), px(-10_000.0)),
+                            size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+                        )),
+                        display_id: None,
+                    }
+                } else {
+                    resolve_initial_window_for_app(snapshot.window.as_ref(), cx)
+                };
+                let hub = self.window_hub.clone();
+                open_browser_window(
+                    hub,
+                    Some(snapshot),
+                    vec![InternalPage::NewTab.url().to_string()],
+                    resolved_initial_window,
+                    background_test,
+                    persist_window_test,
+                    false,
+                    false,
+                    cx,
+                )
+                .detach();
+            }
+        }
+    }
+
     pub(super) fn reload_or_load_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
         let Some((is_internal, is_unloaded, url)) =
             self.state.tabs.iter().find(|t| t.id == tab_id).map(|t| {
@@ -311,6 +379,7 @@ impl VetraWindow {
         let _ = self
             .state
             .close_other_tabs(keep_id, self.settings.auto_load_unloaded_tabs);
+        self.flush_closed_tabs_to_hub();
         self.finish_bulk_close_sync(prev_active, cx);
     }
 
@@ -333,6 +402,7 @@ impl VetraWindow {
         let _ = self
             .state
             .close_tabs_to_right(anchor_id, self.settings.auto_load_unloaded_tabs);
+        self.flush_closed_tabs_to_hub();
         self.finish_bulk_close_sync(prev_active, cx);
     }
 
@@ -379,6 +449,9 @@ impl VetraWindow {
             }
             TabContextAction::CloseTabsToRight => {
                 self.close_tabs_to_right_ui(tab_id, cx);
+            }
+            TabContextAction::ReopenClosedTab => {
+                self.reopen_closed_tab_ui(cx);
             }
             TabContextAction::CustomizeToolbar => {
                 self.set_customize_toolbar_active(!self.customize_toolbar_active, cx);
@@ -434,6 +507,7 @@ impl VetraWindow {
         }
         .close_and_sync_with_policy(id, self.settings.auto_load_unloaded_tabs);
         if let Some(outcome) = outcome {
+            self.flush_closed_tabs_to_hub();
             self.reconcile_content_fullscreen_with_active_tab();
             if !outcome.script_commands.is_empty() {
                 self.apply_script_commands(outcome.script_commands);

@@ -515,9 +515,10 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(flags) = resolve_tab_context_menu_flags(&self.state, tab_id) else {
+        let Some(mut flags) = resolve_tab_context_menu_flags(&self.state, tab_id) else {
             return;
         };
+        flags.can_reopen_closed = !self.window_hub.borrow().recently_closed.is_empty();
         if matches!(self.shortcut_edit, ShortcutEditState::Recording { .. }) {
             self.shortcut_edit = ShortcutEditState::Idle;
         }

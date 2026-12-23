@@ -400,6 +400,9 @@ impl VetraWindow {
                     self.close_tab(active, cx);
                 }
             }
+            ShortcutAction::ReopenClosedTab => {
+                self.reopen_closed_tab_ui(cx);
+            }
             ShortcutAction::NextTab => {
                 if let Some(next_id) = self.state.adjacent_tab_id(1) {
                     self.activate_tab(next_id, cx);

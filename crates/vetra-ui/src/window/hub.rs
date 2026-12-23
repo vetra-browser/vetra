@@ -11,6 +11,63 @@ pub struct AppConfig {
 
 const NEW_WINDOW_CASCADE_PX: f32 = 28.0;
 
+#[derive(Debug, Clone)]
+pub(super) enum RecentlyClosedEntry {
+    Tab(ClosedTab),
+    Window(SavedWindowSession),
+}
+
+fn is_only_blank_new_tab_window(snapshot: &SavedWindowSession) -> bool {
+    if snapshot.tabs.is_empty() {
+        return true;
+    }
+    if snapshot.tabs.len() > 1 {
+        return false;
+    }
+    let t = &snapshot.tabs[0];
+    let is_blank_new_tab =
+        InternalPage::parse(&t.url) == Some(InternalPage::NewTab) && t.history.len() <= 1;
+    let is_empty = t.url.trim().is_empty() && t.history.is_empty();
+    is_blank_new_tab || is_empty
+}
+
+#[derive(Debug, Default)]
+pub(super) struct RecentlyClosedStack {
+    entries: Vec<RecentlyClosedEntry>,
+}
+
+impl RecentlyClosedStack {
+    pub(super) fn push_tab(&mut self, tab: ClosedTab) {
+        if self.entries.len() >= MAX_CLOSED_TABS {
+            self.entries.remove(0);
+        }
+        self.entries.push(RecentlyClosedEntry::Tab(tab));
+    }
+
+    pub(super) fn push_window(&mut self, snapshot: SavedWindowSession) {
+        if is_only_blank_new_tab_window(&snapshot) {
+            return;
+        }
+        if self.entries.len() >= MAX_CLOSED_TABS {
+            self.entries.remove(0);
+        }
+        self.entries.push(RecentlyClosedEntry::Window(snapshot));
+    }
+
+    pub(super) fn pop(&mut self) -> Option<RecentlyClosedEntry> {
+        self.entries.pop()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 pub(super) struct BrowserWindowEntry {
     pub(super) window_id: WindowId,
     pub(super) handle: WindowHandle<VetraWindow>,
@@ -33,6 +90,7 @@ pub(super) struct WindowHub {
     pub(super) exiting_all: bool,
     pub(super) persist_tab_history: bool,
     pub(super) last_saved_session: SavedSession,
+    pub(super) recently_closed: RecentlyClosedStack,
 }
 
 impl WindowHub {
@@ -375,6 +433,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             exiting_all: false,
             persist_tab_history,
             last_saved_session: existing_session.clone(),
+            recently_closed: RecentlyClosedStack::default(),
         }));
 
         let hub_for_close = hub.clone();
@@ -424,6 +483,12 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                             };
                             SavedSession::from_windows(vec![snap])
                         } else {
+                            let closed_snap = if inner.persist_tab_history {
+                                entry.snapshot.clone()
+                            } else {
+                                entry.snapshot.clone().without_tab_history()
+                            };
+                            inner.recently_closed.push_window(closed_snap);
                             inner.aggregate_session()
                         };
                         inner.save_session_now(to_save);

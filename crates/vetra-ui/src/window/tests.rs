@@ -2341,6 +2341,7 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
             can_unload_others: false,
             can_close_others: false,
             can_close_right: false,
+            can_reopen_closed: false,
         })
     );
 
@@ -2358,6 +2359,7 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
             can_unload_others: true,
             can_close_others: true,
             can_close_right: true,
+            can_reopen_closed: false,
         })
     );
 
@@ -2371,7 +2373,15 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
             can_unload_others: true,
             can_close_others: true,
             can_close_right: false,
+            can_reopen_closed: false,
         })
+    );
+
+    // After closing a web tab, reopen-closed becomes enabled.
+    state.close_tab(t2_unloaded);
+    assert_eq!(
+        resolve_tab_context_menu_flags(&state, t3_settings).map(|f| f.can_reopen_closed),
+        Some(true)
     );
 
     // Clamping keeps popup inside display edges and flips upward when bottom-docked.
@@ -3737,4 +3747,83 @@ fn alt_only_modifier_matches_only_bare_alt() {
         platform: true,
         ..Modifiers::default()
     }));
+}
+
+#[test]
+fn recently_closed_stack_orders_tabs_and_windows_lifo_skips_blank_and_caps() {
+    use super::hub::{RecentlyClosedEntry, RecentlyClosedStack};
+    use vetra_core::{ClosedTab, InternalPage, MAX_CLOSED_TABS, SavedTab, SavedWindowSession};
+
+    let mut stack = RecentlyClosedStack::default();
+    assert!(stack.is_empty());
+    assert!(stack.pop().is_none());
+
+    // Blank NewTab-only window and empty window are skipped.
+    stack.push_window(SavedWindowSession {
+        tabs: Vec::new(),
+        active_index: 0,
+        window: None,
+    });
+    stack.push_window(SavedWindowSession {
+        tabs: vec![SavedTab::new(InternalPage::NewTab.url(), "New Tab", false)],
+        active_index: 0,
+        window: None,
+    });
+    assert!(stack.is_empty());
+
+    // Mix a closed tab and a closed multi-tab window -> LIFO pops window first, then tab.
+    stack.push_tab(ClosedTab {
+        url: "https://tab.example".to_string(),
+        title: "Tab".to_string(),
+        index: 1,
+        parent: None,
+        favicon_png: None,
+        nav_entries: Vec::new(),
+        nav_index: 0,
+    });
+    stack.push_window(SavedWindowSession {
+        tabs: vec![
+            SavedTab::new("https://w1.example", "W1", false),
+            SavedTab::new("https://w2.example", "W2", false),
+        ],
+        active_index: 1,
+        window: None,
+    });
+
+    match stack.pop() {
+        Some(RecentlyClosedEntry::Window(win)) => {
+            assert_eq!(win.tabs.len(), 2);
+            assert_eq!(win.active_index, 1);
+            assert_eq!(win.tabs[0].url, "https://w1.example");
+        }
+        other => panic!("expected closed window, got {other:?}"),
+    }
+    match stack.pop() {
+        Some(RecentlyClosedEntry::Tab(tab)) => {
+            assert_eq!(tab.url, "https://tab.example");
+            assert_eq!(tab.index, 1);
+        }
+        other => panic!("expected closed tab, got {other:?}"),
+    }
+    assert!(stack.is_empty());
+
+    // Cap at MAX_CLOSED_TABS.
+    for i in 0..(MAX_CLOSED_TABS + 3) {
+        stack.push_tab(ClosedTab {
+            url: format!("https://t{i}.example"),
+            title: String::new(),
+            index: 0,
+            parent: None,
+            favicon_png: None,
+            nav_entries: Vec::new(),
+            nav_index: 0,
+        });
+    }
+    assert_eq!(stack.len(), MAX_CLOSED_TABS);
+    match stack.pop() {
+        Some(RecentlyClosedEntry::Tab(tab)) => {
+            assert_eq!(tab.url, format!("https://t{}.example", MAX_CLOSED_TABS + 2));
+        }
+        other => panic!("expected most recent tab, got {other:?}"),
+    }
 }

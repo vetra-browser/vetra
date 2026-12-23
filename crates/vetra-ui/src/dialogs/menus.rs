@@ -22,8 +22,8 @@ pub fn toolbar_context_menu_height(has_remove_item: bool, has_hide_when_empty: b
     }
 }
 
-pub const TAB_CONTEXT_MENU_WIDTH: f32 = 260.0;
-pub const TAB_CONTEXT_MENU_HEIGHT: f32 = menu_popup_height(10, 3);
+pub const TAB_CONTEXT_MENU_WIDTH: f32 = 308.0;
+pub const TAB_CONTEXT_MENU_HEIGHT: f32 = menu_popup_height(11, 3);
 
 pub const NAV_HISTORY_MENU_WIDTH: f32 = 260.0;
 pub const NAV_HISTORY_MENU_MAX_ITEMS: usize = 12;
@@ -246,6 +246,7 @@ pub enum TabContextAction {
     CloseTab,
     CloseOtherTabs,
     CloseTabsToRight,
+    ReopenClosedTab,
     CustomizeToolbar,
 }
 
@@ -257,6 +258,7 @@ pub struct TabContextMenuFlags {
     pub can_unload_others: bool,
     pub can_close_others: bool,
     pub can_close_right: bool,
+    pub can_reopen_closed: bool,
 }
 
 pub fn resolve_tab_context_menu_flags(
@@ -273,6 +275,7 @@ pub fn resolve_tab_context_menu_flags(
         can_unload_others: state.can_unload_other_tabs(tab_id),
         can_close_others: state.tabs.len() > 1,
         can_close_right: idx + 1 < state.tabs.len(),
+        can_reopen_closed: state.can_reopen_closed_tab(),
     })
 }
 
@@ -315,6 +318,7 @@ pub struct TabContextMenuHints {
     pub close_tab: Option<SharedString>,
     pub close_others: Option<SharedString>,
     pub close_right: Option<SharedString>,
+    pub reopen_closed: Option<SharedString>,
 }
 
 pub fn resolve_tab_context_menu_hints(shortcuts: &ShortcutBindings) -> TabContextMenuHints {
@@ -339,6 +343,9 @@ pub fn resolve_tab_context_menu_hints(shortcuts: &ShortcutBindings) -> TabContex
             .map(SharedString::from),
         close_right: shortcuts
             .primary_display(ShortcutAction::CloseTabsToRight)
+            .map(SharedString::from),
+        reopen_closed: shortcuts
+            .primary_display(ShortcutAction::ReopenClosedTab)
             .map(SharedString::from),
     }
 }
@@ -487,6 +494,13 @@ impl Render for TabContextMenuView {
                 hints.close_right,
                 flags.can_close_right,
                 TabContextAction::CloseTabsToRight,
+            ))
+            .item(make_item(
+                "tab-ctx-reopen-closed",
+                strings.tab_menu_reopen_closed,
+                hints.reopen_closed,
+                flags.can_reopen_closed,
+                TabContextAction::ReopenClosedTab,
             ))
             .divider()
             .item(make_item(
