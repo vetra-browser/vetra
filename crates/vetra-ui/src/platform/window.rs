@@ -30,9 +30,9 @@ pub(crate) fn notify_windows_taskbar_fullscreen(
     hwnd: windows_sys::Win32::Foundation::HWND,
     fullscreen: bool,
 ) {
-    use windows_sys::Win32::Foundation::{BOOL, HWND};
+    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-    use windows_sys::core::{GUID, HRESULT};
+    use windows_sys::core::{BOOL, GUID, HRESULT};
 
     #[repr(C)]
     struct ITaskbarList2 {
