@@ -15,7 +15,7 @@ vetra-core = { path = "../vetra-core" }
 vetra-engine = { path = "../vetra-engine" }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",

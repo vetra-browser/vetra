@@ -47,8 +47,8 @@ pub(crate) fn split_navigation_history(
             forward.push((entry.index, item));
         }
     }
-    back.sort_by(|a, b| b.0.cmp(&a.0));
-    forward.sort_by(|a, b| a.0.cmp(&b.0));
+    back.sort_by_key(|a| std::cmp::Reverse(a.0));
+    forward.sort_by_key(|a| a.0);
     (
         back.into_iter().map(|(_, e)| e).collect(),
         current,

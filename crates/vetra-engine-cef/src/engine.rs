@@ -77,6 +77,7 @@ impl CefEngine {
             initialized: AtomicBool::new(true),
             host_handle: Cell::new(None),
             pump_wake,
+            #[allow(clippy::arc_with_non_send_sync)]
             shared: Arc::new(Mutex::new(SharedState::new())),
         })
     }

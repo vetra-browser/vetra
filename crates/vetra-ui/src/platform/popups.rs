@@ -3,6 +3,7 @@ use std::time::Instant;
 use super::is_background_test_mode;
 use crate::NAV_HISTORY_TOGGLE_DEBOUNCE;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn align_popup_hwnd_origin_for_cursor(
     cursor_x: i32,
     cursor_y: i32,
@@ -32,6 +33,7 @@ pub(crate) fn was_menu_recently_closed(closed_at: Option<Instant>, now: Instant)
     closed_at.is_some_and(|at| now.saturating_duration_since(at) <= NAV_HISTORY_TOGGLE_DEBOUNCE)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn align_popup_hwnd_origin_for_anchor(
     anchor_x: i32,
     anchor_y: i32,

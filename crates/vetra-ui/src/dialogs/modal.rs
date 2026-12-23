@@ -117,8 +117,10 @@ pub struct ModalOverlayDriver {
     background_test: bool,
     action_dispatched: bool,
     last_synced: Option<(i32, u8)>,
-    on_exit_complete: Option<Rc<dyn Fn(&mut App)>>,
+    on_exit_complete: Option<ModalAppCallback>,
 }
+
+type ModalAppCallback = Rc<dyn Fn(&mut App)>;
 
 impl ModalOverlayDriver {
     pub fn new(window: &Window, reduce_motion: bool) -> Self {
@@ -150,6 +152,7 @@ impl ModalOverlayDriver {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn attach_host(
         &mut self,
         popup_hwnd_raw: usize,
@@ -303,6 +306,7 @@ impl ModalConfirmDialogView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn attach_host_overlay(
         &mut self,
         popup_hwnd_raw: usize,
@@ -349,7 +353,7 @@ impl Render for ModalConfirmDialogView {
         let focused_btn = self.focused_button.min(total_buttons.saturating_sub(1));
         let on_cancel = self.spec.on_cancel.clone();
         let on_cancel_key = on_cancel.clone();
-        let key_actions: Vec<Rc<dyn Fn(&mut App)>> = self
+        let key_actions: Vec<ModalAppCallback> = self
             .spec
             .actions
             .iter()

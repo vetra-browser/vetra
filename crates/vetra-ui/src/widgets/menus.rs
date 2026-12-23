@@ -211,7 +211,7 @@ impl RenderOnce for MenuItem {
 
 /// Framed outer container for `WindowKind::PopUp` menus.
 enum PopupShellEntry {
-    Item(MenuItem),
+    Item(Box<MenuItem>),
     Divider,
     Custom(AnyElement),
 }
@@ -261,7 +261,7 @@ impl PopupShell {
     }
 
     pub fn item(mut self, item: MenuItem) -> Self {
-        self.entries.push(PopupShellEntry::Item(item));
+        self.entries.push(PopupShellEntry::Item(Box::new(item)));
         self
     }
 

@@ -214,18 +214,18 @@ impl SavedWindowSession {
                 {
                     last_tab.history_index = parsed_idx;
                 }
-            } else if key == "tab_nav" {
-                if let Some(last_tab) = tabs.last_mut() {
-                    let rest = raw_val.strip_prefix(' ').unwrap_or(raw_val);
-                    let mut parts = rest.splitn(2, '\t');
-                    if let (Some(url_raw), Some(title_raw)) = (parts.next(), parts.next()) {
-                        let nav_url = unescape_field(url_raw);
-                        if !nav_url.trim().is_empty() {
-                            last_tab.history.push(TabHistoryItem {
-                                url: nav_url,
-                                title: unescape_field(title_raw),
-                            });
-                        }
+            } else if key == "tab_nav"
+                && let Some(last_tab) = tabs.last_mut()
+            {
+                let rest = raw_val.strip_prefix(' ').unwrap_or(raw_val);
+                let mut parts = rest.splitn(2, '\t');
+                if let (Some(url_raw), Some(title_raw)) = (parts.next(), parts.next()) {
+                    let nav_url = unescape_field(url_raw);
+                    if !nav_url.trim().is_empty() {
+                        last_tab.history.push(TabHistoryItem {
+                            url: nav_url,
+                            title: unescape_field(title_raw),
+                        });
                     }
                 }
             }

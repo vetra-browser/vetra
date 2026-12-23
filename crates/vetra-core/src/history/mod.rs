@@ -686,7 +686,7 @@ mod tests {
         // Days since 1970-01-01 to 2026-12-22 = 20809
         let offset_min = 180; // UTC+3
         let today_local_22_30 = 20_809 * DAY_MS + (19 * 60 + 30) * 60_000;
-        let today_local_01_15 = 20_809 * DAY_MS - (1 * 60 + 45) * 60_000;
+        let today_local_01_15 = 20_809 * DAY_MS - (60 + 45) * 60_000;
         let yesterday_local_23_50 = 20_809 * DAY_MS - (3 * 60 + 10) * 60_000;
         let dec10_local_12_00 = 20_797 * DAY_MS + 9 * HOUR_MS;
 

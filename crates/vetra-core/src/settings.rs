@@ -509,8 +509,10 @@ mod tests {
         let parsed_legacy = AppSettings::parse(legacy);
         assert!(parsed_legacy.auto_load_unloaded_tabs);
 
-        let mut custom = AppSettings::default();
-        custom.auto_load_unloaded_tabs = false;
+        let custom = AppSettings {
+            auto_load_unloaded_tabs: false,
+            ..Default::default()
+        };
         let serialized = custom.serialize();
         assert!(serialized.contains("auto_load_unloaded_tabs = false\n"));
         assert_eq!(AppSettings::parse(&serialized), custom);
@@ -525,8 +527,10 @@ mod tests {
         let startup = AppSettings::default();
         assert!(!startup.requires_restart_vs(&startup));
 
-        let mut custom = AppSettings::default();
-        custom.system_window_frame = true;
+        let mut custom = AppSettings {
+            system_window_frame: true,
+            ..Default::default()
+        };
         assert!(custom.requires_restart_vs(&startup));
         let serialized = custom.serialize();
         assert!(serialized.contains("system_window_frame = true\n"));

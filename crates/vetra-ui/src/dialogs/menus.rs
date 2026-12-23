@@ -253,6 +253,7 @@ pub fn resolve_tab_context_menu_flags(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn clamp_context_menu_origin(
     cursor_x: f32,
     cursor_y: f32,
@@ -319,6 +320,8 @@ pub fn resolve_tab_context_menu_hints(shortcuts: &ShortcutBindings) -> TabContex
     }
 }
 
+type TabContextCallback = Rc<dyn Fn(TabContextAction, &mut App)>;
+
 pub struct TabContextMenuView {
     focus_handle: FocusHandle,
     palette: UiPalette,
@@ -326,7 +329,7 @@ pub struct TabContextMenuView {
     flags: TabContextMenuFlags,
     hints: TabContextMenuHints,
     customizing_toolbar: bool,
-    on_action: Rc<dyn Fn(TabContextAction, &mut App)>,
+    on_action: TabContextCallback,
 }
 
 impl TabContextMenuView {
@@ -337,7 +340,7 @@ impl TabContextMenuView {
         flags: TabContextMenuFlags,
         hints: TabContextMenuHints,
         customizing_toolbar: bool,
-        on_action: Rc<dyn Fn(TabContextAction, &mut App)>,
+        on_action: TabContextCallback,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -497,13 +500,15 @@ pub enum NavHistoryMenuAction {
     CustomizeToolbar,
 }
 
+type NavHistoryCallback = Rc<dyn Fn(NavHistoryMenuAction, &mut App)>;
+
 pub struct NavHistoryMenuView {
     focus_handle: FocusHandle,
     palette: UiPalette,
     language: Language,
     direction: NavHistoryDirection,
     entries: Vec<NavHistoryMenuEntry>,
-    on_action: Rc<dyn Fn(NavHistoryMenuAction, &mut App)>,
+    on_action: NavHistoryCallback,
 }
 
 impl NavHistoryMenuView {
@@ -513,7 +518,7 @@ impl NavHistoryMenuView {
         language: Language,
         direction: NavHistoryDirection,
         entries: Vec<NavHistoryMenuEntry>,
-        on_action: Rc<dyn Fn(NavHistoryMenuAction, &mut App)>,
+        on_action: NavHistoryCallback,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -607,14 +612,17 @@ impl Render for NavHistoryMenuView {
     }
 }
 
+type AppCallback = Rc<dyn Fn(&mut App)>;
+type HideWhenEmptyToggle = (bool, AppCallback);
+
 pub struct ToolbarContextMenuView {
     focus_handle: FocusHandle,
     palette: UiPalette,
     language: Language,
     customizing_toolbar: bool,
-    on_toggle_customize: Rc<dyn Fn(&mut App)>,
-    on_remove_item: Option<Rc<dyn Fn(&mut App)>>,
-    hide_when_empty: Option<(bool, Rc<dyn Fn(&mut App)>)>,
+    on_toggle_customize: AppCallback,
+    on_remove_item: Option<AppCallback>,
+    hide_when_empty: Option<HideWhenEmptyToggle>,
 }
 
 impl ToolbarContextMenuView {
@@ -623,9 +631,9 @@ impl ToolbarContextMenuView {
         palette: UiPalette,
         language: Language,
         customizing_toolbar: bool,
-        on_toggle_customize: Rc<dyn Fn(&mut App)>,
-        on_remove_item: Option<Rc<dyn Fn(&mut App)>>,
-        hide_when_empty: Option<(bool, Rc<dyn Fn(&mut App)>)>,
+        on_toggle_customize: AppCallback,
+        on_remove_item: Option<AppCallback>,
+        hide_when_empty: Option<HideWhenEmptyToggle>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {

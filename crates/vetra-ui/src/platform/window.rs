@@ -761,12 +761,11 @@ unsafe extern "system" fn window_controls_diag_wndproc(
                 right: 0,
                 bottom: 0,
             };
-            if unsafe { ScreenToClient(hwnd, &mut pt) != 0 && GetClientRect(hwnd, &mut rc) != 0 } {
-                if let Some(ht) =
+            if unsafe { ScreenToClient(hwnd, &mut pt) != 0 && GetClientRect(hwnd, &mut rc) != 0 }
+                && let Some(ht) =
                     hit_test_window_controls_from_client_rect(pt.x, pt.y, rc.right - rc.left)
-                {
-                    ret = ht;
-                }
+            {
+                ret = ht;
             }
             LAST_NCHITTEST_RET.store(ret, Ordering::Relaxed);
         }

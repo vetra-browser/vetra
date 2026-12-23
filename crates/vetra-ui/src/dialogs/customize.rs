@@ -54,6 +54,8 @@ pub(crate) fn toolbar_item_icon(item: ToolbarItem) -> IconGlyph {
     }
 }
 
+type ToolbarDragCallback = Rc<dyn Fn(ToolbarItem, &mut App)>;
+
 /// Centered floating customization palette (`WindowKind::PopUp`) shown while toolbar
 /// customization mode is active. Displays repeatable items (such as `Spacer`) plus any
 /// unique items currently removed from toolbars, acts as a drop target for removing items,
@@ -65,7 +67,7 @@ pub struct CustomizeToolbarBarView {
     is_default_order: bool,
     available_items: Vec<ToolbarItem>,
     drop_hover: bool,
-    on_start_drag: Rc<dyn Fn(ToolbarItem, &mut App)>,
+    on_start_drag: ToolbarDragCallback,
     on_reset: Rc<dyn Fn(&mut App)>,
     on_done: Rc<dyn Fn(&mut App)>,
 }
@@ -77,7 +79,7 @@ impl CustomizeToolbarBarView {
         language: Language,
         is_default_order: bool,
         available_items: Vec<ToolbarItem>,
-        on_start_drag: Rc<dyn Fn(ToolbarItem, &mut App)>,
+        on_start_drag: ToolbarDragCallback,
         on_reset: Rc<dyn Fn(&mut App)>,
         on_done: Rc<dyn Fn(&mut App)>,
         _window: &mut Window,
