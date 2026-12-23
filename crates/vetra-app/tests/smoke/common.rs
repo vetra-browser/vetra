@@ -326,10 +326,11 @@ impl Drop for LocalHttpServer {
 
 #[cfg(target_os = "windows")]
 pub fn find_live_gpui_window_hwnd(target_pid: u32) -> windows_sys::Win32::Foundation::HWND {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowThreadProcessId,
     };
+    use windows_sys::core::BOOL;
 
     struct SearchCtx {
         target_pid: u32,
@@ -370,10 +371,11 @@ pub fn find_live_gpui_window_hwnd(target_pid: u32) -> windows_sys::Win32::Founda
 
 #[cfg(all(target_os = "windows", feature = "cef"))]
 pub fn find_all_gpui_window_hwnds(target_pid: u32) -> Vec<windows_sys::Win32::Foundation::HWND> {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowThreadProcessId,
     };
+    use windows_sys::core::BOOL;
 
     struct SearchCtx {
         target_pid: u32,
@@ -429,10 +431,11 @@ pub fn is_chrome_widget_win_class(class_name: &str) -> bool {
 pub fn find_cef_widget_child_hwnd(
     parent_hwnd: windows_sys::Win32::Foundation::HWND,
 ) -> windows_sys::Win32::Foundation::HWND {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumChildWindows, GetClassNameW, IsWindowVisible,
     };
+    use windows_sys::core::BOOL;
 
     struct ChildSearch {
         render_hwnd: HWND,
@@ -479,11 +482,12 @@ pub fn find_cef_widget_child_hwnd(
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
 pub fn describe_child_hwnds(parent_hwnd: windows_sys::Win32::Foundation::HWND) -> String {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumChildWindows, GWL_STYLE, GetClassNameW, GetParent, GetWindowLongPtrW, IsWindowVisible,
         WS_VISIBLE,
     };
+    use windows_sys::core::BOOL;
 
     unsafe extern "system" fn dump_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let out = unsafe { &mut *(lparam as *mut Vec<String>) };
