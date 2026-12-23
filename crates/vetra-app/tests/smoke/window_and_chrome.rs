@@ -1202,7 +1202,7 @@ fn toolbar_customize_mode_keeps_cef_viewport_stationary() {
         for cand in find_all_gpui_window_hwnds(pid) {
             if cand != gpui_hwnd {
                 let (mw, _mh) = client_dims(cand);
-                if (180..=360).contains(&mw) {
+                if (80..=360).contains(&mw) {
                     ctx_menu_hwnd = cand;
                     break;
                 }
@@ -1217,12 +1217,13 @@ fn toolbar_customize_mode_keeps_cef_viewport_stationary() {
     let mut palette_hwnd = std::ptr::null_mut();
     let mut rect_during = rect_before;
     if !ctx_menu_hwnd.is_null() {
-        let (mw, _mh) = client_dims(ctx_menu_hwnd);
-        let popup_scale = (mw as f32 / 220.0).max(0.5);
+        let (_mw, mh) = client_dims(ctx_menu_hwnd);
+        // 1 item (32) + padding/border (10) = 42 logical px.
+        let popup_scale = (mh as f32 / 42.0).max(0.5);
         pump_window_paint(ctx_menu_hwnd);
         post_left_click(
             ctx_menu_hwnd,
-            (mw / 2).max(16),
+            (_mw / 2).max(16),
             (21.0 * popup_scale).round() as i32,
         );
         let palette_deadline = Instant::now() + Duration::from_secs(4);

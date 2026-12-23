@@ -1462,7 +1462,13 @@ impl VetraWindow {
             .unwrap_or(parent_bounds);
         let parent_hwnd_raw = raw_window_hwnd_usize(window);
         let parent_scale = window.scale_factor();
-        let popup_w = TOOLBAR_CONTEXT_MENU_WIDTH;
+        let popup_w = measure_toolbar_context_menu_width(
+            self.settings.language,
+            self.customize_toolbar_active,
+            remove_target.is_some(),
+            hide_when_empty_dir.is_some(),
+            window,
+        );
         let popup_h =
             toolbar_context_menu_height(remove_target.is_some(), hide_when_empty_dir.is_some());
         let (local_x, local_y) = clamp_context_menu_origin(

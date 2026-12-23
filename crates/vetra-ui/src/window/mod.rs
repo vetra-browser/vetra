@@ -58,14 +58,15 @@ use vetra_engine::{
 use crate::dialogs::{
     CLOSE_CONFIRM_DIALOG_HEIGHT, CLOSE_CONFIRM_DIALOG_WIDTH, CUSTOMIZE_TOOLBAR_PALETTE_WIDTH,
     CloseConfirmDialogView, CustomizeToolbarBarView, FULLSCREEN_TOAST_HEIGHT, FullscreenToastView,
-    MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView, ModalConfirmActionSpec, ModalConfirmSpec,
-    ModalOverlayDriver, NAV_HISTORY_MENU_WIDTH, NavHistoryDirection, NavHistoryMenuAction,
-    NavHistoryMenuEntry, NavHistoryMenuView, TAB_CONTEXT_MENU_HEIGHT, TAB_CONTEXT_MENU_WIDTH,
-    TOOLBAR_CONTEXT_MENU_WIDTH, TabContextAction, TabContextMenuView, ToolbarContextMenuView,
+    MENU_POPUP_HEIGHT, MenuPopupView, ModalConfirmActionSpec, ModalConfirmSpec, ModalOverlayDriver,
+    NavHistoryDirection, NavHistoryMenuAction, NavHistoryMenuEntry, NavHistoryMenuView,
+    TAB_CONTEXT_MENU_HEIGHT, TabContextAction, TabContextMenuView, ToolbarContextMenuView,
     ToolbarDragGhostView, clamp_context_menu_origin, compute_customize_palette_height,
     compute_nav_history_menu_height, fullscreen_toast_copy, measure_fullscreen_toast_width,
-    resolve_tab_context_menu_flags, resolve_tab_context_menu_hints, toolbar_context_menu_height,
-    toolbar_drag_ghost_size, toolbar_item_icon,
+    measure_main_menu_width, measure_nav_history_menu_width, measure_tab_context_menu_width,
+    measure_toolbar_context_menu_width, resolve_tab_context_menu_flags,
+    resolve_tab_context_menu_hints, toolbar_context_menu_height, toolbar_drag_ghost_size,
+    toolbar_item_icon,
 };
 use crate::fullscreen_anim;
 use crate::fullscreen_anim::{

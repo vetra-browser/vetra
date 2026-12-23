@@ -1,12 +1,12 @@
 use gpui::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, ElementId, FocusHandle, IntoElement,
-    KeyDownEvent, RenderImage, RenderOnce, SharedString, Window, div, img, prelude::*, px,
+    KeyDownEvent, RenderImage, RenderOnce, SharedString, TextRun, Window, div, img, prelude::*, px,
 };
 use std::sync::Arc;
 
 use super::{
-    ClickHandler, Divider, IconGlyph, KeyDownHandler, MENU_ITEM_HEIGHT_PX, MENU_POPUP_PADDING_PX,
-    UiLabel, UiPalette, VectorIcon, sync_window_hover_state,
+    ClickHandler, Divider, IconGlyph, KeyDownHandler, MENU_ITEM_HEIGHT_PX, MENU_POPUP_BORDER_PX,
+    MENU_POPUP_PADDING_PX, UiLabel, UiPalette, VectorIcon, sync_window_hover_state,
 };
 use crate::motion::{
     InteractiveMotion, POPUP_ENTER_DURATION, apply_press_tint, lerp_hsla, lerp_optional_hsla,
@@ -14,6 +14,89 @@ use crate::motion::{
 };
 
 const MENU_ITEM_LEADING_SLOT_PX: f32 = 14.0;
+const MENU_ITEM_HORIZONTAL_PADDING_PX: f32 = 10.0;
+const MENU_ITEM_GAP_PX: f32 = 8.0;
+const MENU_ITEM_LABEL_TEXT_SIZE_PX: f32 = 13.0;
+const MENU_ITEM_HINT_TEXT_SIZE_PX: f32 = 11.0;
+const MENU_ITEM_HINT_MIN_GAP_PX: f32 = 24.0;
+
+/// Measures the outer logical pixel width required to fit a `PopupShell` menu's rows
+/// (`(label, optional_hint)`) without truncating labels or colliding with shortcut hints.
+pub fn measure_menu_popup_width(
+    rows: &[(&str, Option<&str>)],
+    has_leading_slot: bool,
+    max_width: f32,
+    window: &Window,
+) -> f32 {
+    let text_style = window.text_style();
+    let font = text_style.font();
+    let color = text_style.color;
+    let text_system = window.text_system();
+    let mut widest_content_px = 0.0_f32;
+
+    for &(label, hint) in rows {
+        let label_text: SharedString = label.to_string().into();
+        let label_run = TextRun {
+            len: label_text.len(),
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let label_w = f32::from(
+            text_system
+                .shape_line(
+                    label_text,
+                    px(MENU_ITEM_LABEL_TEXT_SIZE_PX),
+                    &[label_run],
+                    None,
+                )
+                .width,
+        )
+        .ceil();
+
+        let hint_w = match hint {
+            Some(h) if !h.is_empty() => {
+                let hint_text: SharedString = h.to_string().into();
+                let hint_run = TextRun {
+                    len: hint_text.len(),
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                MENU_ITEM_HINT_MIN_GAP_PX
+                    + f32::from(
+                        text_system
+                            .shape_line(
+                                hint_text,
+                                px(MENU_ITEM_HINT_TEXT_SIZE_PX),
+                                &[hint_run],
+                                None,
+                            )
+                            .width,
+                    )
+                    .ceil()
+            }
+            _ => 0.0,
+        };
+
+        widest_content_px = widest_content_px.max(label_w + hint_w);
+    }
+
+    let leading_px = if has_leading_slot {
+        MENU_ITEM_LEADING_SLOT_PX + MENU_ITEM_GAP_PX
+    } else {
+        0.0
+    };
+    let chrome_px =
+        2.0 * (MENU_POPUP_BORDER_PX + MENU_POPUP_PADDING_PX + MENU_ITEM_HORIZONTAL_PADDING_PX);
+    (widest_content_px + leading_px + chrome_px)
+        .ceil()
+        .min(max_width)
+}
 
 #[derive(Clone)]
 pub enum MenuItemLeading {
@@ -136,14 +219,14 @@ impl RenderOnce for MenuItem {
                 .id(id)
                 .w_full()
                 .h(px(MENU_ITEM_HEIGHT_PX))
-                .px(px(10.0))
+                .px(px(MENU_ITEM_HORIZONTAL_PADDING_PX))
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(MENU_ITEM_GAP_PX))
                 .rounded(px(5.0))
-                .text_size(px(13.0))
+                .text_size(px(MENU_ITEM_LABEL_TEXT_SIZE_PX))
                 .line_height(px(18.0))
                 .text_color(cur_fg);
 
@@ -191,7 +274,7 @@ impl RenderOnce for MenuItem {
                 row = row.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.0))
+                        .text_size(px(MENU_ITEM_HINT_TEXT_SIZE_PX))
                         .text_color(p.text_subtle)
                         .child(UiLabel::new(hint_str)),
                 );

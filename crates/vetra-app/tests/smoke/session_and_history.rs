@@ -577,9 +577,9 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
     let mut opened_settings_tab = false;
     if !menu1_hwnd.is_null() {
         menu1_dims = client_dims(menu1_hwnd);
-        let popup_scale = (menu1_dims.0 as f32 / 176.0).max(0.5);
-        // 7 items (7 * 32 = 224) + 3 dividers (3 * 7 = 21) + padding/border (10) = 255 logical px.
-        expected_menu_height_px = (255.0 * popup_scale).round() as i32;
+        // 8 items (8 * 32 = 256) + 3 dividers (3 * 7 = 21) + padding/border (10) = 287 logical px.
+        let popup_scale = (menu1_dims.1 as f32 / 287.0).max(0.5);
+        expected_menu_height_px = (287.0 * popup_scale).round() as i32;
         pump_window_paint(menu1_hwnd);
         post_left_click(
             menu1_hwnd,
@@ -604,7 +604,7 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
         }
     }
 
-    // 2. Wait briefly past menu close-reopen debounce, reopen main menu, and click "Выйти" (item 7, logical y = 234).
+    // 2. Wait briefly past menu close-reopen debounce, reopen main menu, and click "Выйти" (item 8, logical y = 266).
     let mut has_expected_height = false;
     let mut clicked_exit = false;
     if !menu1_hwnd.is_null() {
@@ -628,13 +628,13 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
             std::thread::sleep(Duration::from_millis(25));
         }
         if !menu2_hwnd.is_null() {
-            let (mw, _mh) = client_dims(menu2_hwnd);
-            let popup_scale = (mw as f32 / 176.0).max(0.5);
+            let (mw, mh) = client_dims(menu2_hwnd);
+            let popup_scale = (mh as f32 / 287.0).max(0.5);
             pump_window_paint(menu2_hwnd);
             post_left_click(
                 menu2_hwnd,
                 (mw / 2).max(16),
-                (234.0 * popup_scale).round() as i32,
+                (266.0 * popup_scale).round() as i32,
             );
             clicked_exit = true;
             for _ in 0..10 {
@@ -668,7 +668,7 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
     );
     assert!(
         has_expected_height,
-        "expected MenuPopupView to include 7 items + 3 dividers (~{expected_menu_height_px}px), got {:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+        "expected MenuPopupView to include 8 items + 3 dividers (~{expected_menu_height_px}px), got {:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
         menu1_dims
     );
     assert!(

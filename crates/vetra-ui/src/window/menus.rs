@@ -328,10 +328,12 @@ impl VetraWindow {
                 )
             }
         };
+        let language = self.settings.language;
+        let popup_w = measure_nav_history_menu_width(language, &entries, window);
         let (clamped_x, clamped_y) = clamp_context_menu_origin(
             raw_x,
             raw_y,
-            NAV_HISTORY_MENU_WIDTH,
+            popup_w,
             popup_h,
             f32::from(area_bounds.origin.x),
             f32::from(area_bounds.origin.y),
@@ -340,7 +342,7 @@ impl VetraWindow {
         );
         let popup_bounds = bounds(
             point(px(clamped_x), px(clamped_y)),
-            size(px(NAV_HISTORY_MENU_WIDTH), px(popup_h)),
+            size(px(popup_w), px(popup_h)),
         );
 
         let weak_self = cx.entity().downgrade();
@@ -363,7 +365,6 @@ impl VetraWindow {
         self.nav_history_menu_context = Some((target_tab_id, direction));
         cx.notify();
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
-        let language = self.settings.language;
         let bg_test = is_background_test_mode();
         let open_task = cx.open_window(
             WindowOptions {
@@ -438,22 +439,24 @@ impl VetraWindow {
                         view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
                     }
                 });
-                let final_h = if let Some(latest_entries) = synced_entries {
+                let (final_w, final_h) = if let Some(latest_entries) = synced_entries {
                     let h = compute_nav_history_menu_height(latest_entries.len());
+                    let mut w = popup_w;
                     let _ = handle.update(cx, |menu_view, win, cx| {
+                        w = measure_nav_history_menu_width(language, &latest_entries, win);
                         menu_view.set_entries(latest_entries, cx);
                         win.refresh();
                         cx.notify();
                     });
-                    h
+                    (w, h)
                 } else {
                     let _ = handle.update(cx, |_, win, cx| {
                         win.refresh();
                         cx.notify();
                     });
-                    popup_h
+                    (popup_w, popup_h)
                 };
-                let w_px = (NAV_HISTORY_MENU_WIDTH * sf).round().max(1.0) as i32;
+                let w_px = (final_w * sf).round().max(1.0) as i32;
                 let h_px = (final_h * sf).round().max(1.0) as i32;
                 let (target_x_px, target_y_px) = if let Some((cx_px, cy_px)) = cursor_screen_px {
                     let offset_px =
@@ -490,7 +493,7 @@ impl VetraWindow {
                     popup_hwnd,
                     target_x_px,
                     target_y_px,
-                    NAV_HISTORY_MENU_WIDTH,
+                    final_w,
                     final_h,
                     sf,
                     bg_test,
@@ -538,10 +541,14 @@ impl VetraWindow {
             .unwrap_or(parent_bounds);
         let raw_x = f32::from(parent_bounds.origin.x + cursor_pos.x);
         let raw_y = f32::from(parent_bounds.origin.y + cursor_pos.y);
+        let language = self.settings.language;
+        let hints = resolve_tab_context_menu_hints(&self.settings.shortcuts);
+        let customizing_toolbar = self.customize_toolbar_active;
+        let popup_w = measure_tab_context_menu_width(language, &hints, customizing_toolbar, window);
         let (clamped_x, clamped_y) = clamp_context_menu_origin(
             raw_x,
             raw_y,
-            TAB_CONTEXT_MENU_WIDTH,
+            popup_w,
             TAB_CONTEXT_MENU_HEIGHT,
             f32::from(area_bounds.origin.x),
             f32::from(area_bounds.origin.y),
@@ -550,7 +557,7 @@ impl VetraWindow {
         );
         let popup_bounds = bounds(
             point(px(clamped_x), px(clamped_y)),
-            size(px(TAB_CONTEXT_MENU_WIDTH), px(TAB_CONTEXT_MENU_HEIGHT)),
+            size(px(popup_w), px(TAB_CONTEXT_MENU_HEIGHT)),
         );
 
         let weak_self = cx.entity().downgrade();
@@ -569,9 +576,6 @@ impl VetraWindow {
         self.tab_context_menu_opening = true;
         cx.notify();
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
-        let language = self.settings.language;
-        let hints = resolve_tab_context_menu_hints(&self.settings.shortcuts);
-        let customizing_toolbar = self.customize_toolbar_active;
         let bg_test = is_background_test_mode();
         let cursor_screen_px = capture_cursor_screen_pos();
         let parent_scale = window.scale_factor();
@@ -619,7 +623,7 @@ impl VetraWindow {
                         (raw_window_hwnd_usize(win), win.scale_factor())
                     })
                     .unwrap_or((0, parent_scale));
-                let w_px = (TAB_CONTEXT_MENU_WIDTH * sf).round().max(1.0) as i32;
+                let w_px = (popup_w * sf).round().max(1.0) as i32;
                 let h_px = (TAB_CONTEXT_MENU_HEIGHT * sf).round().max(1.0) as i32;
                 let (target_x_px, target_y_px) = if let Some((cx_px, cy_px)) = cursor_screen_px {
                     let offset_px =
@@ -645,7 +649,7 @@ impl VetraWindow {
                     popup_hwnd,
                     target_x_px,
                     target_y_px,
-                    TAB_CONTEXT_MENU_WIDTH,
+                    popup_w,
                     TAB_CONTEXT_MENU_HEIGHT,
                     sf,
                     bg_test,
@@ -718,7 +722,50 @@ impl VetraWindow {
             .unwrap_or(parent_bounds);
         let parent_hwnd_raw = raw_window_hwnd_usize(window);
         let parent_scale = window.scale_factor();
-        let popup_w = MENU_POPUP_WIDTH;
+        let language = self.settings.language;
+        let customizing_toolbar = self.customize_toolbar_active;
+        let new_window_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::NewWindow)
+            .map(SharedString::from);
+        let close_window_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::CloseWindow)
+            .map(SharedString::from);
+        let history_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::OpenHistory)
+            .map(SharedString::from);
+        let settings_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::OpenSettings)
+            .map(SharedString::from);
+        let restart_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::RestartApp)
+            .map(SharedString::from);
+        let exit_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::ExitApp)
+            .map(SharedString::from);
+
+        let popup_w = measure_main_menu_width(
+            language,
+            customizing_toolbar,
+            new_window_hint.as_deref(),
+            close_window_hint.as_deref(),
+            history_hint.as_deref(),
+            settings_hint.as_deref(),
+            restart_hint.as_deref(),
+            exit_hint.as_deref(),
+            window,
+        );
         let popup_h = MENU_POPUP_HEIGHT;
         let (local_x, local_y) = if let Some(btn_bounds) = *self.menu_btn_bounds.borrow() {
             let right_edge = btn_bounds.origin.x + btn_bounds.size.width;
@@ -829,6 +876,21 @@ impl VetraWindow {
             })
             .detach();
         });
+        let main_handle_for_close_window = main_window_handle;
+        let on_close_window = Rc::new(move |app: &mut App| {
+            let Some(main_handle) = main_handle_for_close_window else {
+                return;
+            };
+            app.spawn(async move |cx| {
+                let _ = main_handle.update(cx, |this, _main_win, cx| {
+                    this.popup_dismiss_watcher_gen = this.popup_dismiss_watcher_gen.wrapping_add(1);
+                    this.menu_window = None;
+                    this.confirmed_single_window_close = true;
+                    this.close_current_window(false, cx);
+                });
+            })
+            .detach();
+        });
         let main_handle_for_restart = main_window_handle;
         let on_restart = Rc::new(move |app: &mut App| {
             let Some(main_handle) = main_handle_for_restart else {
@@ -861,34 +923,7 @@ impl VetraWindow {
         self.menu_popup_opening = true;
         cx.notify();
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
-        let language = self.settings.language;
-        let customizing_toolbar = self.customize_toolbar_active;
         let bg_test = is_background_test_mode();
-        let new_window_hint = self
-            .settings
-            .shortcuts
-            .primary_display(ShortcutAction::NewWindow)
-            .map(SharedString::from);
-        let history_hint = self
-            .settings
-            .shortcuts
-            .primary_display(ShortcutAction::OpenHistory)
-            .map(SharedString::from);
-        let settings_hint = self
-            .settings
-            .shortcuts
-            .primary_display(ShortcutAction::OpenSettings)
-            .map(SharedString::from);
-        let restart_hint = self
-            .settings
-            .shortcuts
-            .primary_display(ShortcutAction::RestartApp)
-            .map(SharedString::from);
-        let exit_hint = self
-            .settings
-            .shortcuts
-            .primary_display(ShortcutAction::ExitApp)
-            .map(SharedString::from);
         let open_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
@@ -908,12 +943,14 @@ impl VetraWindow {
                         palette,
                         language,
                         new_window_hint,
+                        close_window_hint,
                         history_hint,
                         settings_hint,
                         restart_hint,
                         exit_hint,
                         customizing_toolbar,
                         on_new_window,
+                        on_close_window,
                         on_toggle_customize,
                         on_open_history,
                         on_open_settings,

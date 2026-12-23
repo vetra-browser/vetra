@@ -8,16 +8,16 @@ pub use customize::{
     CUSTOMIZE_TOOLBAR_PALETTE_WIDTH, CustomizeToolbarBarView, ToolbarDragGhostView,
     compute_customize_palette_height, toolbar_drag_ghost_size,
 };
-#[cfg(test)]
-pub use menus::TabContextMenuFlags;
 pub use menus::{
-    MENU_POPUP_HEIGHT, MENU_POPUP_WIDTH, MenuPopupView, NAV_HISTORY_MENU_WIDTH,
-    NavHistoryDirection, NavHistoryMenuAction, NavHistoryMenuEntry, NavHistoryMenuView,
-    TAB_CONTEXT_MENU_HEIGHT, TAB_CONTEXT_MENU_WIDTH, TOOLBAR_CONTEXT_MENU_WIDTH, TabContextAction,
+    MENU_POPUP_HEIGHT, MenuPopupView, NavHistoryDirection, NavHistoryMenuAction,
+    NavHistoryMenuEntry, NavHistoryMenuView, TAB_CONTEXT_MENU_HEIGHT, TabContextAction,
     TabContextMenuView, ToolbarContextMenuView, clamp_context_menu_origin,
-    compute_nav_history_menu_height, resolve_tab_context_menu_flags,
-    resolve_tab_context_menu_hints, toolbar_context_menu_height,
+    compute_nav_history_menu_height, measure_main_menu_width, measure_nav_history_menu_width,
+    measure_tab_context_menu_width, measure_toolbar_context_menu_width,
+    resolve_tab_context_menu_flags, resolve_tab_context_menu_hints, toolbar_context_menu_height,
 };
+#[cfg(test)]
+pub use menus::{TAB_CONTEXT_MENU_WIDTH, TabContextMenuFlags};
 pub use modal::{
     CLOSE_CONFIRM_DIALOG_HEIGHT, CLOSE_CONFIRM_DIALOG_WIDTH, CloseConfirmDialogView,
     ModalConfirmActionSpec, ModalConfirmSpec, ModalOverlayDriver,
@@ -35,8 +35,8 @@ mod tests {
     use crate::widgets::menu_popup_height;
 
     #[test]
-    fn main_menu_popup_height_accounts_for_seven_items_and_three_dividers() {
-        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(7, 3));
+    fn main_menu_popup_height_accounts_for_eight_items_and_three_dividers() {
+        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(8, 3));
     }
 
     #[test]

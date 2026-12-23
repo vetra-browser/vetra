@@ -4,14 +4,42 @@ use std::sync::Arc;
 use vetra_core::{BrowserState, Language, ShortcutAction, ShortcutBindings, TabId, TabLifecycle};
 
 use crate::widgets::{
-    IconGlyph, MENU_POPUP_DEFAULT_WIDTH, MenuItem, PopupShell, UiPalette, menu_popup_height,
-    sync_window_hover_state,
+    IconGlyph, MENU_POPUP_DEFAULT_MAX_WIDTH, MenuItem, PopupShell, UiPalette,
+    measure_menu_popup_width, menu_popup_height, sync_window_hover_state,
 };
 
-pub const MENU_POPUP_WIDTH: f32 = MENU_POPUP_DEFAULT_WIDTH;
-pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(7, 3);
+pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(8, 3);
 
-pub const TOOLBAR_CONTEXT_MENU_WIDTH: f32 = 220.0;
+#[allow(clippy::too_many_arguments)]
+pub fn measure_main_menu_width(
+    language: Language,
+    customizing_toolbar: bool,
+    new_window_hint: Option<&str>,
+    close_window_hint: Option<&str>,
+    history_hint: Option<&str>,
+    settings_hint: Option<&str>,
+    restart_hint: Option<&str>,
+    exit_hint: Option<&str>,
+    window: &Window,
+) -> f32 {
+    let strings = language.strings();
+    let customize_label = if customizing_toolbar {
+        strings.menu_done_customizing
+    } else {
+        strings.menu_customize_toolbar
+    };
+    let rows = [
+        (strings.menu_new_window, new_window_hint),
+        (customize_label, None),
+        (strings.menu_history, history_hint),
+        (strings.menu_settings, settings_hint),
+        (strings.menu_about, None),
+        (strings.menu_close_window, close_window_hint),
+        (strings.menu_restart, restart_hint),
+        (strings.menu_exit, exit_hint),
+    ];
+    measure_menu_popup_width(&rows, false, MENU_POPUP_DEFAULT_MAX_WIDTH, window)
+}
 
 pub fn toolbar_context_menu_height(has_remove_item: bool, has_hide_when_empty: bool) -> f32 {
     if has_remove_item {
@@ -22,11 +50,95 @@ pub fn toolbar_context_menu_height(has_remove_item: bool, has_hide_when_empty: b
     }
 }
 
+pub fn measure_toolbar_context_menu_width(
+    language: Language,
+    customizing_toolbar: bool,
+    has_remove_item: bool,
+    has_hide_when_empty: bool,
+    window: &Window,
+) -> f32 {
+    let strings = language.strings();
+    let toggle_label = if customizing_toolbar {
+        strings.menu_done_customizing
+    } else {
+        strings.menu_customize_toolbar
+    };
+    let mut rows = Vec::with_capacity(3);
+    if has_remove_item {
+        rows.push((strings.menu_remove_toolbar_item, None));
+        if has_hide_when_empty {
+            rows.push((strings.nav_menu_hide_when_empty, None));
+        }
+    }
+    rows.push((toggle_label, None));
+    measure_menu_popup_width(
+        &rows,
+        has_remove_item && has_hide_when_empty,
+        MENU_POPUP_DEFAULT_MAX_WIDTH,
+        window,
+    )
+}
+
+#[cfg(test)]
 pub const TAB_CONTEXT_MENU_WIDTH: f32 = 308.0;
 pub const TAB_CONTEXT_MENU_HEIGHT: f32 = menu_popup_height(11, 3);
 
-pub const NAV_HISTORY_MENU_WIDTH: f32 = 260.0;
+pub fn measure_tab_context_menu_width(
+    language: Language,
+    hints: &TabContextMenuHints,
+    customizing_toolbar: bool,
+    window: &Window,
+) -> f32 {
+    let strings = language.strings();
+    let customize_label = if customizing_toolbar {
+        strings.menu_done_customizing
+    } else {
+        strings.menu_customize_toolbar
+    };
+    let rows = [
+        (strings.tab_menu_new_tab_right, None),
+        (strings.tab_menu_reload, hints.reload.as_deref()),
+        (strings.tab_menu_duplicate, hints.duplicate.as_deref()),
+        (strings.tab_menu_copy_url, None),
+        (strings.tab_menu_unload, hints.unload_tab.as_deref()),
+        (
+            strings.tab_menu_unload_others,
+            hints.unload_others.as_deref(),
+        ),
+        (strings.tab_menu_close, hints.close_tab.as_deref()),
+        (strings.tab_menu_close_others, hints.close_others.as_deref()),
+        (strings.tab_menu_close_right, hints.close_right.as_deref()),
+        (
+            strings.tab_menu_reopen_closed,
+            hints.reopen_closed.as_deref(),
+        ),
+        (customize_label, None),
+    ];
+    measure_menu_popup_width(&rows, false, MENU_POPUP_DEFAULT_MAX_WIDTH, window)
+}
+
+pub const NAV_HISTORY_MENU_MAX_WIDTH: f32 = 360.0;
 pub const NAV_HISTORY_MENU_MAX_ITEMS: usize = 12;
+
+pub fn measure_nav_history_menu_width(
+    language: Language,
+    entries: &[NavHistoryMenuEntry],
+    window: &Window,
+) -> f32 {
+    let strings = language.strings();
+    let has_entries = !entries.is_empty();
+    let mut rows: Vec<(&str, Option<&str>)> =
+        Vec::with_capacity(entries.len().clamp(1, NAV_HISTORY_MENU_MAX_ITEMS) + 1);
+    if has_entries {
+        for entry in entries.iter().take(NAV_HISTORY_MENU_MAX_ITEMS) {
+            rows.push((entry.title.as_ref(), None));
+        }
+    } else {
+        rows.push((strings.nav_menu_empty, None));
+    }
+    rows.push((strings.menu_customize_toolbar, None));
+    measure_menu_popup_width(&rows, has_entries, NAV_HISTORY_MENU_MAX_WIDTH, window)
+}
 
 pub fn compute_nav_history_menu_height(entry_count: usize) -> f32 {
     let history_rows = if entry_count == 0 {
@@ -43,12 +155,14 @@ pub struct MenuPopupView {
     palette: UiPalette,
     language: Language,
     new_window_hint: Option<SharedString>,
+    close_window_hint: Option<SharedString>,
     history_hint: Option<SharedString>,
     settings_hint: Option<SharedString>,
     restart_hint: Option<SharedString>,
     exit_hint: Option<SharedString>,
     customizing_toolbar: bool,
     on_new_window: Rc<dyn Fn(&mut App)>,
+    on_close_window: Rc<dyn Fn(&mut App)>,
     on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
     on_open_history: Rc<dyn Fn(&mut App)>,
     on_open_settings: Rc<dyn Fn(&mut App)>,
@@ -63,12 +177,14 @@ impl MenuPopupView {
         palette: UiPalette,
         language: Language,
         new_window_hint: Option<SharedString>,
+        close_window_hint: Option<SharedString>,
         history_hint: Option<SharedString>,
         settings_hint: Option<SharedString>,
         restart_hint: Option<SharedString>,
         exit_hint: Option<SharedString>,
         customizing_toolbar: bool,
         on_new_window: Rc<dyn Fn(&mut App)>,
+        on_close_window: Rc<dyn Fn(&mut App)>,
         on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
         on_open_history: Rc<dyn Fn(&mut App)>,
         on_open_settings: Rc<dyn Fn(&mut App)>,
@@ -85,12 +201,14 @@ impl MenuPopupView {
             palette,
             language,
             new_window_hint,
+            close_window_hint,
             history_hint,
             settings_hint,
             restart_hint,
             exit_hint,
             customizing_toolbar,
             on_new_window,
+            on_close_window,
             on_toggle_customize_toolbar,
             on_open_history,
             on_open_settings,
@@ -112,6 +230,11 @@ impl MenuPopupView {
 
     pub fn set_new_window_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
         self.new_window_hint = hint;
+        cx.notify();
+    }
+
+    pub fn set_close_window_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
+        self.close_window_hint = hint;
         cx.notify();
     }
 
@@ -147,6 +270,7 @@ impl Render for MenuPopupView {
         let p = self.palette;
         let strings = self.language.strings();
         let on_new_window = self.on_new_window.clone();
+        let on_close_window = self.on_close_window.clone();
         let on_customize = self.on_toggle_customize_toolbar.clone();
         let on_history = self.on_open_history.clone();
         let on_settings = self.on_open_settings.clone();
@@ -184,6 +308,16 @@ impl Render for MenuPopupView {
             }));
         if let Some(ref hint) = self.settings_hint {
             settings_item = settings_item.hint(hint.clone());
+        }
+
+        let mut close_window_item = MenuItem::new("menu-close-window", strings.menu_close_window)
+            .palette(p)
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                window.remove_window();
+                on_close_window(cx);
+            }));
+        if let Some(ref hint) = self.close_window_hint {
+            close_window_item = close_window_item.hint(hint.clone());
         }
 
         let mut restart_item = MenuItem::new("menu-restart", strings.menu_restart)
@@ -230,6 +364,7 @@ impl Render for MenuPopupView {
                     })),
             )
             .divider()
+            .item(close_window_item)
             .item(restart_item)
             .item(exit_item)
     }

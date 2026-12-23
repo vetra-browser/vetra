@@ -81,6 +81,7 @@ pub fn sync_window_hover_state(window: &mut Window, cx: &mut App) {
 }
 
 pub const MENU_POPUP_DEFAULT_WIDTH: f32 = 176.0;
+pub const MENU_POPUP_DEFAULT_MAX_WIDTH: f32 = 420.0;
 pub const MENU_POPUP_BORDER_PX: f32 = 1.0;
 pub const MENU_POPUP_PADDING_PX: f32 = 4.0;
 pub const MENU_ITEM_HEIGHT_PX: f32 = 32.0;

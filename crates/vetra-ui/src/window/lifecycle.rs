@@ -643,13 +643,16 @@ impl VetraWindow {
                     {
                         let entries = self.build_nav_history_menu_entries(tab_id, dir, cx);
                         let new_h = compute_nav_history_menu_height(entries.len());
+                        let language = self.settings.language;
                         let mut hwnd_info = None;
                         let _ = handle.update(cx, |view, win, cx| {
+                            let new_w = measure_nav_history_menu_width(language, &entries, win);
                             view.set_entries(entries, cx);
-                            hwnd_info = Some((raw_window_hwnd_usize(win), win.scale_factor()));
+                            hwnd_info =
+                                Some((raw_window_hwnd_usize(win), win.scale_factor(), new_w));
                         });
-                        if let Some((hwnd_raw, sf)) = hwnd_info {
-                            resize_popup_hwnd(hwnd_raw, NAV_HISTORY_MENU_WIDTH, new_h, sf);
+                        if let Some((hwnd_raw, sf, new_w)) = hwnd_info {
+                            resize_popup_hwnd(hwnd_raw, new_w, new_h, sf);
                         }
                     }
                 }
