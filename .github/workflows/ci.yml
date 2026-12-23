@@ -42,8 +42,8 @@ jobs:
       - name: Test (core, engine & download-cef)
         run: cargo test -p vetra-core -p vetra-engine -p download-cef
 
-  windows-build:
-    name: Build & Lint (Windows)
+  windows-clippy:
+    name: Clippy (Windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -58,10 +58,29 @@ jobs:
           path: ~/AppData/Local/Vetra/cef-cache
           key: vetra-cef-win64-${{ hashFiles('crates/download-cef/src/lib.rs') }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy (full workspace, CEF backend)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (workspace, stub backend)
         run: cargo clippy -p vetra-core -p vetra-engine -p download-cef -p vetra-ui -p vetra-app --no-default-features --all-targets -- -D warnings
+
+  windows-test-build:
+    name: Test & Build (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache verified CEF archive
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/Vetra/cef-cache
+          key: vetra-cef-win64-${{ hashFiles('crates/download-cef/src/lib.rs') }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Unit tests (full workspace)
         run: cargo test --workspace --lib
       - name: Integration tests (download-cef)
