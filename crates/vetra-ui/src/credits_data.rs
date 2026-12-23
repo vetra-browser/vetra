@@ -378,9 +378,9 @@ pub fn build_featured_components(
             title: cef_title,
             license_badge: "BSD-3-Clause",
             description: if is_ru {
-                "Веб-движок рендеринга страниц, движок JavaScript V8 и медиакодеки"
+                "Веб-движок рендеринга страниц, движок JavaScript V8 и воспроизведение медиа"
             } else {
-                "Web page rendering engine, V8 JavaScript engine, and media codecs"
+                "Web page rendering engine, V8 JavaScript engine, and media playback"
             },
             note: Some(s.credits_chromium_note),
             links: cef_links,

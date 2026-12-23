@@ -104,7 +104,7 @@ pub(super) const EN_STRINGS: UiStrings = UiStrings {
     credits_cef_upstream_prefix: "Upstream project:",
     credits_cef_license_link: "CEF license (chrome://license)",
     credits_chromium_credits_link: "Chromium components (chrome://credits)",
-    credits_chromium_note: "Blink, V8, Skia, BoringSSL, FFmpeg (LGPL-2.1+), and hundreds of other libraries bundled inside Chromium are listed on the built-in chrome://credits page.",
+    credits_chromium_note: "Blink, V8, Skia, BoringSSL, FFmpeg (LGPL-2.1+, without patented decoders), and hundreds of other libraries bundled inside Chromium are listed on the built-in chrome://credits page.",
     credits_all_rust_crates_prefix: "Rust libraries included in this build",
     credits_standard_licenses_title: "Full texts of standard open-source licenses",
     stub_viewport_hint: "(Launch with CEF binaries to render live Chromium)",

@@ -104,7 +104,7 @@ pub(super) const RU_STRINGS: UiStrings = UiStrings {
     credits_cef_upstream_prefix: "Исходный проект:",
     credits_cef_license_link: "Лицензия CEF (chrome://license)",
     credits_chromium_credits_link: "Компоненты Chromium (chrome://credits)",
-    credits_chromium_note: "Blink, V8, Skia, BoringSSL, FFmpeg (LGPL-2.1+) и сотни других библиотек внутри самого Chromium перечислены на встроенной странице chrome://credits.",
+    credits_chromium_note: "Blink, V8, Skia, BoringSSL, FFmpeg (LGPL-2.1+, без патентованных декодеров) и сотни других библиотек внутри самого Chromium перечислены на встроенной странице chrome://credits.",
     credits_all_rust_crates_prefix: "Библиотеки Rust в составе сборки",
     credits_standard_licenses_title: "Полные тексты стандартных лицензий",
     stub_viewport_hint: "(Запустите с библиотеками CEF для рендеринга Chromium)",

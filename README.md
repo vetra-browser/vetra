@@ -20,7 +20,7 @@
 1. **Speed & low memory footprint** — 100% native GPU-rendered browser chrome (no Electron, React, or HTML/JS UI), zero lag across hundreds of tabs, and automatic LRU/idle tab unloading & process teardown out of the box.
 2. **Pixel-level CSS panel customization** — layout and appearance of browser panels (`#tab-bar`, `#url-bar`, tabs, controls) are driven by an external user `profile/theme.css` (flex/grid, sizing, spacing, colors, gradients, borders, radii, `order`, `opacity`, transitions, `:hover`, and state classes) with live hot-reload and zero recompilation.
 3. **Scriptable behavior without V8 bloat** — embedded lightweight **QuickJS** (`rquickjs`, ES2020+) engine executing `profile/init.js` with live hot-reload to script panels, auto-hide rules, custom hotkeys (layout-independent across Latin and Cyrillic layouts), and tab lifecycle hooks.
-4. **Decoupled web rendering engine** — strict `WebEngine` trait boundary separating browser core & UI from web content rendering. Ships with **Blink (CEF)** in native child-window mode (backed by first-party codecs-enabled builds from [`vetra-browser/cef-builds`](https://github.com/vetra-browser/cef-builds)) plus a headless `StubEngine` for instant UI-only development and testing.
+4. **Decoupled web rendering engine** — strict `WebEngine` trait boundary separating browser core & UI from web content rendering. Ships with **Blink (CEF)** in native child-window mode (backed by first-party patent-clean builds with OS media decoders from [`vetra-browser/cef-builds`](https://github.com/vetra-browser/cef-builds)) plus a headless `StubEngine` for instant UI-only development and testing.
 
 ## Workspace Architecture
 
@@ -31,7 +31,7 @@
 | `crates/vetra-engine-cef` | Blink/Chromium backend on `cef` (native child window embedding, cross-focus shortcut interception, favicon pipeline, and full renderer teardown on tab unload). |
 | `crates/vetra-ui` | Native GPU chrome on **GPUI**, CSS-to-GPUI style bridge, reusable vector widget kit (`vetra://settings`, `vetra://about`, `vetra://credits`, popup menus), and `notify` hot-reload. |
 | `crates/vetra-app` | Desktop executable wiring multi-process CEF entry, profile bootstrap (`profile/theme.css`, `profile/init.js`), and the GPUI application shell. |
-| `crates/download-cef` | Workspace `[patch.crates-io]` resolver enforcing git-pinned SHA-256 checksums for first-party H.264/AAC/HEVC-enabled CEF archives from [`vetra-browser/cef-builds`](https://github.com/vetra-browser/cef-builds). |
+| `crates/download-cef` | Workspace `[patch.crates-io]` resolver enforcing git-pinned SHA-256 checksums for SLSA-attested first-party patent-clean CEF archives (OS media decoders on Windows/macOS, swappable system `libffmpeg.so` on Linux) from [`vetra-browser/cef-builds`](https://github.com/vetra-browser/cef-builds). |
 
 ## Building & Development
 
