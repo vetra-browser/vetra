@@ -524,6 +524,56 @@ impl VetraWindow {
         cx.notify();
     }
 
+    pub(super) fn set_alt_click_toggle_tab_load(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.alt_click_toggle_tab_load == enabled {
+            return;
+        }
+        self.settings.alt_click_toggle_tab_load = enabled;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_middle_click_close_tab(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.middle_click_close_tab == enabled {
+            return;
+        }
+        self.settings.middle_click_close_tab = enabled;
+        if !enabled {
+            self.middle_pressed_tab = None;
+        }
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_tab_drag_reorder(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.tab_drag_reorder == enabled {
+            return;
+        }
+        self.settings.tab_drag_reorder = enabled;
+        if !enabled && self.tab_drag.is_some() {
+            self.finish_tab_drag(cx);
+        }
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_tab_bar_wheel_scroll(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.tab_bar_wheel_scroll == enabled {
+            return;
+        }
+        self.settings.tab_bar_wheel_scroll = enabled;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        cx.notify();
+    }
+
     pub(super) fn set_auto_hide_tabs(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.auto_hide_tabs = enabled;
         if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {

@@ -1452,6 +1452,7 @@ pub struct TabStripScrollOverlay {
     scroll_handle: ScrollHandle,
     smooth_scroll: SmoothScrollHandle,
     scrollable: bool,
+    wheel_enabled: bool,
     target_max_scroll_px: f32,
     live_max_scroll_px: f32,
     fade_color: Hsla,
@@ -1468,6 +1469,7 @@ impl TabStripScrollOverlay {
             scroll_handle,
             smooth_scroll,
             scrollable: true,
+            wheel_enabled: true,
             target_max_scroll_px: 0.0,
             live_max_scroll_px: 0.0,
             fade_color: Hsla::transparent_black(),
@@ -1476,6 +1478,11 @@ impl TabStripScrollOverlay {
 
     pub fn scrollable(mut self, scrollable: bool) -> Self {
         self.scrollable = scrollable;
+        self
+    }
+
+    pub fn wheel_enabled(mut self, enabled: bool) -> Self {
+        self.wheel_enabled = enabled;
         self
     }
 
@@ -1652,6 +1659,9 @@ impl Element for TabStripScrollOverlay {
             }
         }
 
+        if !self.wheel_enabled {
+            return;
+        }
         let current_view = window.current_view();
         let reduce_motion = cx.reduce_motion();
         let handle_scroll = self.scroll_handle.clone();

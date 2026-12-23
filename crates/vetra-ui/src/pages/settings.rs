@@ -120,6 +120,10 @@ pub struct SettingsPageData {
     pub history_retention: HistoryRetention,
     pub auto_hide_tabs: bool,
     pub auto_load_unloaded_tabs: bool,
+    pub alt_click_toggle_tab_load: bool,
+    pub middle_click_close_tab: bool,
+    pub tab_drag_reorder: bool,
+    pub tab_bar_wheel_scroll: bool,
     pub tab_min_width_lower_px: u16,
     pub tab_min_width: TabMinWidth,
     pub tab_max_width_px: u16,
@@ -152,6 +156,10 @@ pub struct SettingsPageActions {
     pub on_select_history_retention: HistoryRetentionSelectHandler,
     pub on_toggle_auto_hide: ClickHandler,
     pub on_toggle_auto_load_unloaded: ClickHandler,
+    pub on_toggle_alt_click_toggle_tab_load: ClickHandler,
+    pub on_toggle_middle_click_close_tab: ClickHandler,
+    pub on_toggle_tab_drag_reorder: ClickHandler,
+    pub on_toggle_tab_bar_wheel_scroll: ClickHandler,
     pub on_change_tab_min_width: SliderChangeHandler,
     pub on_change_tab_max_width: SliderChangeHandler,
     pub on_start_record_shortcut: StartShortcutRecordHandler,
@@ -412,6 +420,16 @@ pub(super) struct SettingsSearchMatches {
     pub tabs_min_width: bool,
     pub tabs_max_width: bool,
     pub shortcut_actions: Vec<ShortcutAction>,
+    pub mouse_alt_click: bool,
+    pub mouse_close_tab: bool,
+    pub mouse_tab_menu: bool,
+    pub mouse_tab_drag: bool,
+    pub mouse_nav_history: bool,
+    pub mouse_bar_double_click: bool,
+    pub mouse_bar_drag_move: bool,
+    pub mouse_tab_bar_wheel: bool,
+    pub builtin_key_escape: bool,
+    pub builtin_key_scroll: bool,
 }
 
 impl SettingsSearchMatches {
@@ -428,8 +446,27 @@ impl SettingsSearchMatches {
         self.tabs_auto_hide || self.tabs_auto_load || self.tabs_min_width || self.tabs_max_width
     }
 
+    pub fn has_mouse(&self) -> bool {
+        self.mouse_alt_click
+            || self.mouse_close_tab
+            || self.mouse_tab_menu
+            || self.mouse_tab_drag
+            || self.mouse_nav_history
+            || self.mouse_bar_double_click
+            || self.mouse_bar_drag_move
+            || self.mouse_tab_bar_wheel
+    }
+
+    pub fn has_builtin_keys(&self) -> bool {
+        self.builtin_key_escape || self.builtin_key_scroll
+    }
+
+    pub fn has_shortcuts(&self) -> bool {
+        !self.shortcut_actions.is_empty() || self.has_mouse() || self.has_builtin_keys()
+    }
+
     pub fn is_empty(&self) -> bool {
-        !self.has_general() && !self.has_tabs() && self.shortcut_actions.is_empty()
+        !self.has_general() && !self.has_tabs() && !self.has_shortcuts()
     }
 }
 
@@ -548,6 +585,96 @@ pub(super) fn collect_settings_search_matches(
             ],
         ),
         shortcut_actions,
+        mouse_alt_click: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.settings_alt_click_toggle_tab_load_title,
+                s.settings_alt_click_toggle_tab_load_description,
+            ],
+        ),
+        mouse_close_tab: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.gesture_close_tab_title,
+                s.gesture_close_tab_badge,
+            ],
+        ),
+        mouse_tab_menu: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.gesture_tab_menu_title,
+                s.gesture_tab_menu_badge,
+            ],
+        ),
+        mouse_tab_drag: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.gesture_tab_drag_title,
+                s.gesture_tab_drag_badge,
+            ],
+        ),
+        mouse_nav_history: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.gesture_nav_history_title,
+                s.gesture_nav_history_badge,
+            ],
+        ),
+        mouse_bar_double_click: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.gesture_bar_double_click_title,
+                s.gesture_bar_double_click_badge,
+            ],
+        ),
+        mouse_bar_drag_move: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.gesture_bar_drag_move_title,
+                s.gesture_bar_drag_move_badge,
+            ],
+        ),
+        mouse_tab_bar_wheel: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.gesture_tab_bar_wheel_title,
+                s.gesture_tab_bar_wheel_badge,
+            ],
+        ),
+        builtin_key_escape: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_builtin_keys,
+                s.builtin_key_escape_title,
+                s.builtin_key_escape_badge,
+            ],
+        ),
+        builtin_key_scroll: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_builtin_keys,
+                s.builtin_key_scroll_title,
+                s.builtin_key_scroll_badge,
+            ],
+        ),
     }
 }
 
@@ -570,6 +697,10 @@ pub fn render_settings_page(
         history_retention,
         auto_hide_tabs,
         auto_load_unloaded_tabs,
+        alt_click_toggle_tab_load,
+        middle_click_close_tab,
+        tab_drag_reorder,
+        tab_bar_wheel_scroll,
         tab_min_width_lower_px,
         tab_min_width,
         tab_max_width_px,
@@ -601,6 +732,10 @@ pub fn render_settings_page(
         on_select_history_retention,
         on_toggle_auto_hide,
         on_toggle_auto_load_unloaded,
+        on_toggle_alt_click_toggle_tab_load,
+        on_toggle_middle_click_close_tab,
+        on_toggle_tab_drag_reorder,
+        on_toggle_tab_bar_wheel_scroll,
         on_change_tab_min_width,
         on_change_tab_max_width,
         on_start_record_shortcut,
@@ -747,11 +882,33 @@ pub fn render_settings_page(
                 } else {
                     Vec::new()
                 },
+                mouse_alt_click: active_section == SettingsSection::Shortcuts,
+                mouse_close_tab: active_section == SettingsSection::Shortcuts,
+                mouse_tab_menu: active_section == SettingsSection::Shortcuts,
+                mouse_tab_drag: active_section == SettingsSection::Shortcuts,
+                mouse_nav_history: active_section == SettingsSection::Shortcuts,
+                mouse_bar_double_click: active_section == SettingsSection::Shortcuts,
+                mouse_bar_drag_move: active_section == SettingsSection::Shortcuts,
+                mouse_tab_bar_wheel: active_section == SettingsSection::Shortcuts,
+                builtin_key_escape: active_section == SettingsSection::Shortcuts,
+                builtin_key_scroll: active_section == SettingsSection::Shortcuts,
             }
         };
         let has_general = matches.has_general();
         let has_tabs = matches.has_tabs();
-        let has_shortcuts = !matches.shortcut_actions.is_empty();
+        let has_shortcuts = matches.has_shortcuts();
+        let has_mouse = matches.has_mouse();
+        let has_builtin_keys = matches.has_builtin_keys();
+        let mouse_alt_click_match = matches.mouse_alt_click;
+        let mouse_close_tab_match = matches.mouse_close_tab;
+        let mouse_tab_menu_match = matches.mouse_tab_menu;
+        let mouse_tab_drag_match = matches.mouse_tab_drag;
+        let mouse_nav_history_match = matches.mouse_nav_history;
+        let mouse_bar_double_click_match = matches.mouse_bar_double_click;
+        let mouse_bar_drag_move_match = matches.mouse_bar_drag_move;
+        let mouse_tab_bar_wheel_match = matches.mouse_tab_bar_wheel;
+        let builtin_key_escape_match = matches.builtin_key_escape;
+        let builtin_key_scroll_match = matches.builtin_key_scroll;
         let is_empty = is_searching && matches.is_empty();
 
         let confirm_rc: WindowActionCallback = Rc::new(move |window, cx| {
@@ -1269,6 +1426,255 @@ pub fn render_settings_page(
                         .fast(true),
                     );
                 }
+
+                col = col.child(
+                    AnimatedCollapse::new("search-shortcuts-mouse-group", has_mouse, move || {
+                        let badge = move |label: &'static str| {
+                            div()
+                                .flex_shrink_0()
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(palette.card_bg)
+                                .border_1()
+                                .border_color(palette.card_border)
+                                .text_size(px(12.5))
+                                .line_height(px(16.0))
+                                .text_color(palette.text_strong)
+                                .child(label)
+                        };
+                        div()
+                            .w_full()
+                            .pt(px(6.0))
+                            .pb(px(10.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div().pb(px(10.0)).child(
+                                    SectionHeader::new(s.settings_shortcuts_group_mouse)
+                                        .palette(palette),
+                                ),
+                            )
+                            .child(
+                                AnimatedCollapse::new(
+                                    "search-mouse-row-alt-click",
+                                    mouse_alt_click_match,
+                                    move || {
+                                        div().w_full().pb(px(10.0)).child(
+                                            SettingToggleRow::new(
+                                                "setting-alt-click-toggle-tab-load",
+                                                s.settings_alt_click_toggle_tab_load_title,
+                                                alt_click_toggle_tab_load,
+                                            )
+                                            .as_switch()
+                                            .description(
+                                                s.settings_alt_click_toggle_tab_load_description,
+                                            )
+                                            .palette(palette)
+                                            .on_click(on_toggle_alt_click_toggle_tab_load),
+                                        )
+                                    },
+                                )
+                                .fast(true),
+                            )
+                            .child(
+                                AnimatedCollapse::new(
+                                    "search-mouse-row-close-tab",
+                                    mouse_close_tab_match,
+                                    move || {
+                                        div().w_full().pb(px(10.0)).child(
+                                            SettingToggleRow::new(
+                                                "setting-middle-click-close-tab",
+                                                s.gesture_close_tab_title,
+                                                middle_click_close_tab,
+                                            )
+                                            .as_switch()
+                                            .palette(palette)
+                                            .on_click(on_toggle_middle_click_close_tab),
+                                        )
+                                    },
+                                )
+                                .fast(true),
+                            )
+                            .child(
+                                AnimatedCollapse::new(
+                                    "search-mouse-row-tab-menu",
+                                    mouse_tab_menu_match,
+                                    move || {
+                                        div().w_full().pb(px(10.0)).child(
+                                            SettingRow::new(
+                                                "gesture-tab-context-menu",
+                                                s.gesture_tab_menu_title,
+                                                badge(s.gesture_tab_menu_badge),
+                                            )
+                                            .palette(palette),
+                                        )
+                                    },
+                                )
+                                .fast(true),
+                            )
+                            .child(
+                                AnimatedCollapse::new(
+                                    "search-mouse-row-tab-drag",
+                                    mouse_tab_drag_match,
+                                    move || {
+                                        div().w_full().pb(px(10.0)).child(
+                                            SettingToggleRow::new(
+                                                "setting-tab-drag-reorder",
+                                                s.gesture_tab_drag_title,
+                                                tab_drag_reorder,
+                                            )
+                                            .as_switch()
+                                            .palette(palette)
+                                            .on_click(on_toggle_tab_drag_reorder),
+                                        )
+                                    },
+                                )
+                                .fast(true),
+                            )
+                            .child(
+                                AnimatedCollapse::new(
+                                    "search-mouse-row-nav-history",
+                                    mouse_nav_history_match,
+                                    move || {
+                                        div().w_full().pb(px(10.0)).child(
+                                            SettingRow::new(
+                                                "gesture-nav-history-menu",
+                                                s.gesture_nav_history_title,
+                                                badge(s.gesture_nav_history_badge),
+                                            )
+                                            .palette(palette),
+                                        )
+                                    },
+                                )
+                                .fast(true),
+                            )
+                            .child(
+                                AnimatedCollapse::new(
+                                    "search-mouse-row-bar-double-click",
+                                    mouse_bar_double_click_match,
+                                    move || {
+                                        div().w_full().pb(px(10.0)).child(
+                                            SettingRow::new(
+                                                "gesture-bar-double-click",
+                                                s.gesture_bar_double_click_title,
+                                                badge(s.gesture_bar_double_click_badge),
+                                            )
+                                            .palette(palette),
+                                        )
+                                    },
+                                )
+                                .fast(true),
+                            )
+                            .child(
+                                AnimatedCollapse::new(
+                                    "search-mouse-row-bar-drag-move",
+                                    mouse_bar_drag_move_match,
+                                    move || {
+                                        div().w_full().pb(px(10.0)).child(
+                                            SettingRow::new(
+                                                "gesture-bar-drag-move",
+                                                s.gesture_bar_drag_move_title,
+                                                badge(s.gesture_bar_drag_move_badge),
+                                            )
+                                            .palette(palette),
+                                        )
+                                    },
+                                )
+                                .fast(true),
+                            )
+                            .child(
+                                AnimatedCollapse::new(
+                                    "search-mouse-row-tab-bar-wheel",
+                                    mouse_tab_bar_wheel_match,
+                                    move || {
+                                        div().w_full().pb(px(10.0)).child(
+                                            SettingToggleRow::new(
+                                                "setting-tab-bar-wheel-scroll",
+                                                s.gesture_tab_bar_wheel_title,
+                                                tab_bar_wheel_scroll,
+                                            )
+                                            .as_switch()
+                                            .palette(palette)
+                                            .on_click(on_toggle_tab_bar_wheel_scroll),
+                                        )
+                                    },
+                                )
+                                .fast(true),
+                            )
+                    })
+                    .fast(true),
+                );
+
+                col = col.child(
+                    AnimatedCollapse::new(
+                        "search-shortcuts-builtin-keys-group",
+                        has_builtin_keys,
+                        move || {
+                            let badge = move |label: &'static str| {
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(palette.card_bg)
+                                    .border_1()
+                                    .border_color(palette.card_border)
+                                    .text_size(px(12.5))
+                                    .line_height(px(16.0))
+                                    .text_color(palette.text_strong)
+                                    .child(label)
+                            };
+                            div()
+                                .w_full()
+                                .pt(px(6.0))
+                                .pb(px(10.0))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div().pb(px(10.0)).child(
+                                        SectionHeader::new(s.settings_shortcuts_group_builtin_keys)
+                                            .palette(palette),
+                                    ),
+                                )
+                                .child(
+                                    AnimatedCollapse::new(
+                                        "search-builtin-key-row-escape",
+                                        builtin_key_escape_match,
+                                        move || {
+                                            div().w_full().pb(px(10.0)).child(
+                                                SettingRow::new(
+                                                    "builtin-key-escape",
+                                                    s.builtin_key_escape_title,
+                                                    badge(s.builtin_key_escape_badge),
+                                                )
+                                                .palette(palette),
+                                            )
+                                        },
+                                    )
+                                    .fast(true),
+                                )
+                                .child(
+                                    AnimatedCollapse::new(
+                                        "search-builtin-key-row-scroll",
+                                        builtin_key_scroll_match,
+                                        move || {
+                                            div().w_full().pb(px(10.0)).child(
+                                                SettingRow::new(
+                                                    "builtin-key-scroll",
+                                                    s.builtin_key_scroll_title,
+                                                    badge(s.builtin_key_scroll_badge),
+                                                )
+                                                .palette(palette),
+                                            )
+                                        },
+                                    )
+                                    .fast(true),
+                                )
+                        },
+                    )
+                    .fast(true),
+                );
 
                 col
             })

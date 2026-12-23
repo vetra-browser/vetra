@@ -1,5 +1,9 @@
 use super::*;
 
+pub(super) fn is_alt_only_modifier(modifiers: &gpui::Modifiers) -> bool {
+    modifiers.alt && !modifiers.control && !modifiers.shift && !modifiers.platform
+}
+
 impl VetraWindow {
     pub(super) fn sync_active_tab_with_engine(&mut self) {
         sync_active_tab_to_engine(
@@ -208,6 +212,26 @@ impl VetraWindow {
         }
         debug!(?tab_id, "Manually unloaded tab");
         cx.notify();
+    }
+
+    pub(super) fn toggle_tab_loaded(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let Some((is_internal, is_unloaded)) = self
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| (t.is_internal(), t.lifecycle == TabLifecycle::Unloaded))
+        else {
+            return;
+        };
+        if is_internal {
+            return;
+        }
+        if is_unloaded {
+            self.reload_or_load_tab(tab_id, cx);
+        } else {
+            self.unload_single_tab(tab_id, cx);
+        }
     }
 
     pub(super) fn unload_other_tabs_ui(&mut self, keep_id: TabId, cx: &mut Context<Self>) {

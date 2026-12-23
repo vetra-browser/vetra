@@ -3711,3 +3711,30 @@ fn dimming_scrim_hwnd_supports_zero_copy_opacity_factor_updates_and_passthrough_
 
     destroy_dimming_scrim_hwnd(scrim);
 }
+
+#[test]
+fn alt_only_modifier_matches_only_bare_alt() {
+    use super::tabs::is_alt_only_modifier;
+    use gpui::Modifiers;
+
+    assert!(is_alt_only_modifier(&Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    }));
+    assert!(!is_alt_only_modifier(&Modifiers::default()));
+    assert!(!is_alt_only_modifier(&Modifiers {
+        alt: true,
+        control: true,
+        ..Modifiers::default()
+    }));
+    assert!(!is_alt_only_modifier(&Modifiers {
+        alt: true,
+        shift: true,
+        ..Modifiers::default()
+    }));
+    assert!(!is_alt_only_modifier(&Modifiers {
+        alt: true,
+        platform: true,
+        ..Modifiers::default()
+    }));
+}

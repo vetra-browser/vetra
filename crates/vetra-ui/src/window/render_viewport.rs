@@ -381,6 +381,10 @@ impl VetraWindow {
                         history_retention: self.settings.history_retention,
                         auto_hide_tabs: self.settings.auto_hide_tabs,
                         auto_load_unloaded_tabs: self.settings.auto_load_unloaded_tabs,
+                        alt_click_toggle_tab_load: self.settings.alt_click_toggle_tab_load,
+                        middle_click_close_tab: self.settings.middle_click_close_tab,
+                        tab_drag_reorder: self.settings.tab_drag_reorder,
+                        tab_bar_wheel_scroll: self.settings.tab_bar_wheel_scroll,
                         tab_min_width_lower_px: resolve_theme_min_tab_width_px(&self.stylesheet),
                         tab_min_width: self.settings.tab_min_width,
                         tab_max_width_px: self.settings.tab_max_width_px,
@@ -511,6 +515,28 @@ impl VetraWindow {
                                 !this.settings.auto_load_unloaded_tabs,
                                 cx,
                             );
+                        })),
+                        on_toggle_alt_click_toggle_tab_load: Box::new(cx.listener(
+                            |this, _, _, cx| {
+                                this.set_alt_click_toggle_tab_load(
+                                    !this.settings.alt_click_toggle_tab_load,
+                                    cx,
+                                );
+                            },
+                        )),
+                        on_toggle_middle_click_close_tab: Box::new(cx.listener(
+                            |this, _, _, cx| {
+                                this.set_middle_click_close_tab(
+                                    !this.settings.middle_click_close_tab,
+                                    cx,
+                                );
+                            },
+                        )),
+                        on_toggle_tab_drag_reorder: Box::new(cx.listener(|this, _, _, cx| {
+                            this.set_tab_drag_reorder(!this.settings.tab_drag_reorder, cx);
+                        })),
+                        on_toggle_tab_bar_wheel_scroll: Box::new(cx.listener(|this, _, _, cx| {
+                            this.set_tab_bar_wheel_scroll(!this.settings.tab_bar_wheel_scroll, cx);
                         })),
                         on_change_tab_min_width: Rc::new(cx.listener(
                             |this, event: &SliderChangeEvent, _window, cx| {

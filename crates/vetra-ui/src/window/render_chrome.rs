@@ -368,17 +368,28 @@ impl VetraWindow {
                 .child(close_btn);
 
             let on_activate = cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                if this.settings.alt_click_toggle_tab_load
+                    && super::tabs::is_alt_only_modifier(&event.modifiers)
+                {
+                    this.toggle_tab_loaded(tab_id, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 this.activate_tab(tab_id, cx);
-                if !this.customize_toolbar_active {
+                if !this.customize_toolbar_active && this.settings.tab_drag_reorder {
                     this.begin_tab_drag(tab_id, f32::from(event.position.x), cx);
                 }
                 cx.stop_propagation();
             });
             let on_middle_down = cx.listener(move |this, _, _, _| {
-                this.middle_pressed_tab = Some(tab_id);
+                if this.settings.middle_click_close_tab {
+                    this.middle_pressed_tab = Some(tab_id);
+                }
             });
             let on_middle_up = cx.listener(move |this, _, _, cx| {
-                if this.middle_pressed_tab.take() == Some(tab_id) {
+                if this.middle_pressed_tab.take() == Some(tab_id)
+                    && this.settings.middle_click_close_tab
+                {
                     this.close_tab(tab_id, cx);
                 }
             });
@@ -664,6 +675,7 @@ impl VetraWindow {
                     self.tab_bar_smooth_scroll.clone(),
                 )
                 .scrollable(layout.is_scrollable)
+                .wheel_enabled(self.settings.tab_bar_wheel_scroll)
                 .max_scroll(layout.max_scroll_px, layout.settled_max_scroll_px)
                 .fade_color(fade_color),
             );

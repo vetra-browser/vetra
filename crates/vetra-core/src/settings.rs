@@ -204,6 +204,10 @@ pub struct AppSettings {
     pub restore_previous_tabs: bool,
     pub history_retention: HistoryRetention,
     pub auto_load_unloaded_tabs: bool,
+    pub alt_click_toggle_tab_load: bool,
+    pub middle_click_close_tab: bool,
+    pub tab_drag_reorder: bool,
+    pub tab_bar_wheel_scroll: bool,
     pub hide_back_when_empty: bool,
     pub hide_forward_when_empty: bool,
     pub tab_bar_items: Vec<ToolbarItem>,
@@ -225,6 +229,10 @@ impl Default for AppSettings {
             restore_previous_tabs: true,
             history_retention: HistoryRetention::default(),
             auto_load_unloaded_tabs: true,
+            alt_click_toggle_tab_load: true,
+            middle_click_close_tab: true,
+            tab_drag_reorder: true,
+            tab_bar_wheel_scroll: true,
             hide_back_when_empty: false,
             hide_forward_when_empty: false,
             tab_bar_items: ToolbarItem::default_tab_bar_order(),
@@ -296,6 +304,22 @@ impl AppSettings {
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.auto_load_unloaded_tabs = parsed;
+                } else if key == "alt_click_toggle_tab_load"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.alt_click_toggle_tab_load = parsed;
+                } else if key == "middle_click_close_tab"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.middle_click_close_tab = parsed;
+                } else if key == "tab_drag_reorder"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.tab_drag_reorder = parsed;
+                } else if key == "tab_bar_wheel_scroll"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.tab_bar_wheel_scroll = parsed;
                 } else if key == "hide_back_when_empty"
                     && let Ok(parsed) = parse_bool(value)
                 {
@@ -379,7 +403,7 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
-            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\n",
+            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\n",
             self.language.code(),
             self.animations,
             self.system_window_frame,
@@ -387,6 +411,10 @@ impl AppSettings {
             self.restore_previous_tabs,
             self.history_retention.config_key(),
             self.auto_load_unloaded_tabs,
+            self.alt_click_toggle_tab_load,
+            self.middle_click_close_tab,
+            self.tab_drag_reorder,
+            self.tab_bar_wheel_scroll,
             self.hide_back_when_empty,
             self.hide_forward_when_empty,
             ToolbarItem::format_order(&self.tab_bar_items),
@@ -519,6 +547,30 @@ mod tests {
     }
 
     #[test]
+    fn round_trips_alt_click_toggle_tab_load_and_defaults_true_on_legacy_files() {
+        let legacy = "language = ru\nrestore_previous_tabs = true\n";
+        let parsed_legacy = AppSettings::parse(legacy);
+        assert!(parsed_legacy.alt_click_toggle_tab_load);
+        assert!(parsed_legacy.middle_click_close_tab);
+        assert!(parsed_legacy.tab_drag_reorder);
+        assert!(parsed_legacy.tab_bar_wheel_scroll);
+
+        let custom = AppSettings {
+            alt_click_toggle_tab_load: false,
+            middle_click_close_tab: false,
+            tab_drag_reorder: false,
+            tab_bar_wheel_scroll: false,
+            ..Default::default()
+        };
+        let serialized = custom.serialize();
+        assert!(serialized.contains("alt_click_toggle_tab_load = false\n"));
+        assert!(serialized.contains("middle_click_close_tab = false\n"));
+        assert!(serialized.contains("tab_drag_reorder = false\n"));
+        assert!(serialized.contains("tab_bar_wheel_scroll = false\n"));
+        assert_eq!(AppSettings::parse(&serialized), custom);
+    }
+
+    #[test]
     fn round_trips_system_window_frame_and_defaults_false_on_legacy_files() {
         let legacy = "language = ru\nanimations = true\n";
         let parsed_legacy = AppSettings::parse(legacy);
@@ -550,6 +602,10 @@ mod tests {
             restore_previous_tabs: true,
             history_retention: HistoryRetention::Month1,
             auto_load_unloaded_tabs: true,
+            alt_click_toggle_tab_load: true,
+            middle_click_close_tab: true,
+            tab_drag_reorder: true,
+            tab_bar_wheel_scroll: true,
             hide_back_when_empty: true,
             hide_forward_when_empty: false,
             tab_bar_items: ToolbarItem::default_tab_bar_order(),
@@ -574,6 +630,10 @@ mod tests {
             restore_previous_tabs: false,
             history_retention: HistoryRetention::Never,
             auto_load_unloaded_tabs: false,
+            alt_click_toggle_tab_load: false,
+            middle_click_close_tab: false,
+            tab_drag_reorder: false,
+            tab_bar_wheel_scroll: false,
             hide_back_when_empty: false,
             hide_forward_when_empty: true,
             tab_bar_items: ToolbarItem::default_tab_bar_order(),
