@@ -1,0 +1,746 @@
+use crate::app::resolve_permanent_scrollbar_disable_features;
+use crate::engine::{cef_build_info, format_cef_display_name};
+use crate::handlers::display::{normalize_favicon_candidates, record_downloaded_favicon};
+use crate::handlers::keyboard::handle_pre_key_event;
+use crate::handlers::navigation::{RawNavigationEntry, split_navigation_history};
+use crate::state::{
+    EngineOp, SharedState, WindowVisibilityPlan, plan_window_visibility_sync,
+    queue_ensure_tab_loaded, queue_stop_load, record_frame_before_browse, record_frame_load_end,
+    record_frame_load_error, record_frame_load_start, record_fullscreen_mode_change,
+    record_loading_state_change, should_defer_unload_close,
+};
+use cef::{KeyEvent, KeyEventType};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use vetra_core::TabId;
+use vetra_engine::EngineEvent;
+
+fn test_shared_state(shortcuts: &[&str]) -> Mutex<SharedState> {
+    let mut state = SharedState::new();
+    state.intercepted_shortcuts = shortcuts.iter().map(|s| (*s).to_string()).collect();
+    Mutex::new(state)
+}
+
+#[test]
+fn intercepts_registered_shortcuts_in_pre_key_event_and_passes_web_keys_through() {
+    let ctrl_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_CONTROL_DOWN.0 as u32;
+    let shift_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_SHIFT_DOWN.0 as u32;
+    let repeat_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_IS_REPEAT.0 as u32;
+
+    let shared = test_shared_state(&["ctrl+b", "ctrl+shift+b", "f9"]);
+    let tab = TabId(1);
+
+    // Ctrl+B on RAWKEYDOWN -> intercepted (1) and queued once.
+    let ctrl_b = KeyEvent {
+        type_: KeyEventType::RAWKEYDOWN,
+        modifiers: ctrl_flag,
+        windows_key_code: i32::from(b'B'),
+        ..KeyEvent::default()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &ctrl_b), 1);
+
+    // Held repeat of Ctrl+B -> still consumed (1), no duplicate event queued.
+    let ctrl_b_repeat = KeyEvent {
+        modifiers: ctrl_flag | repeat_flag,
+        ..ctrl_b.clone()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &ctrl_b_repeat), 1);
+
+    // KEYUP of Ctrl+B -> not intercepted as a second trigger.
+    let ctrl_b_up = KeyEvent {
+        type_: KeyEventType::KEYUP,
+        ..ctrl_b.clone()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &ctrl_b_up), 0);
+
+    // Ctrl+Shift+B -> intercepted (1).
+    let ctrl_shift_b = KeyEvent {
+        type_: KeyEventType::RAWKEYDOWN,
+        modifiers: ctrl_flag | shift_flag,
+        windows_key_code: i32::from(b'B'),
+        ..KeyEvent::default()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &ctrl_shift_b), 1);
+
+    // Unregistered Ctrl+C -> passed through to web page (0) so copy keeps working.
+    let ctrl_c = KeyEvent {
+        type_: KeyEventType::RAWKEYDOWN,
+        modifiers: ctrl_flag,
+        windows_key_code: i32::from(b'C'),
+        ..KeyEvent::default()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &ctrl_c), 0);
+
+    // Function key F9 (VK_F9 = 0x78) without modifiers -> intercepted (1).
+    let f9 = KeyEvent {
+        type_: KeyEventType::RAWKEYDOWN,
+        modifiers: 0,
+        windows_key_code: 0x78,
+        ..KeyEvent::default()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &f9), 1);
+
+    let events = std::mem::take(&mut shared.lock().unwrap().events);
+    assert_eq!(
+        events,
+        vec![
+            EngineEvent::HotkeyIntercepted {
+                shortcut: "ctrl+b".into(),
+            },
+            EngineEvent::HotkeyIntercepted {
+                shortcut: "ctrl+shift+b".into(),
+            },
+            EngineEvent::HotkeyIntercepted {
+                shortcut: "f9".into(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn normalizes_favicon_candidates_and_rejects_stale_or_unloaded_favicon_downloads() {
+    let candidates = normalize_favicon_candidates(vec![
+        "  ".to_string(),
+        "https://site.test/favicon.svg".to_string(),
+        "https://site.test/favicon.svg ".to_string(),
+        "https://site.test/favicon.ico".to_string(),
+    ]);
+    assert_eq!(
+        candidates,
+        vec![
+            "https://site.test/favicon.svg".to_string(),
+            "https://site.test/favicon.ico".to_string(),
+        ]
+    );
+
+    let shared = test_shared_state(&[]);
+    let tab = TabId(7);
+    {
+        let mut st = shared.lock().unwrap();
+        st.pending_creates.insert(tab);
+        st.favicon_generations.insert(tab, 2);
+    }
+
+    // Stale generation 1 from previous navigation must be ignored.
+    assert!(!record_downloaded_favicon(&shared, tab, 1, vec![1, 2, 3]));
+    assert!(shared.lock().unwrap().events.is_empty());
+
+    // Matching generation 2 while tab is live queues FaviconChanged.
+    assert!(record_downloaded_favicon(&shared, tab, 2, vec![8, 9]));
+    assert_eq!(
+        std::mem::take(&mut shared.lock().unwrap().events),
+        vec![EngineEvent::FaviconChanged {
+            tab_id: tab,
+            png_bytes: Some(vec![8, 9]),
+        }]
+    );
+
+    // Once tab is closed/unloaded from CEF state, in-flight callbacks are dropped cleanly.
+    {
+        let mut st = shared.lock().unwrap();
+        st.pending_creates.remove(&tab);
+    }
+    assert!(!record_downloaded_favicon(&shared, tab, 2, vec![4, 5]));
+    assert!(shared.lock().unwrap().events.is_empty());
+}
+
+#[test]
+fn queues_initial_loading_state_on_new_tab_and_drops_stale_loading_callbacks_after_unload() {
+    let shared = test_shared_state(&[]);
+    let tab = TabId(11);
+
+    // First creation immediately signals `is_loading: true` so the tab spinner starts on frame 1.
+    assert!(queue_ensure_tab_loaded(&shared, tab, "https://example.com"));
+    assert_eq!(
+        std::mem::take(&mut shared.lock().unwrap().events),
+        vec![EngineEvent::LoadingStateChanged {
+            tab_id: tab,
+            is_loading: true,
+            can_go_back: false,
+            can_go_forward: false,
+        }]
+    );
+
+    // Repeated ensure_tab_loaded while already pending/live must not re-emit spurious `is_loading: true`.
+    assert!(!queue_ensure_tab_loaded(
+        &shared,
+        tab,
+        "https://example.com"
+    ));
+    assert!(shared.lock().unwrap().events.is_empty());
+
+    // Live load completion is recorded normally.
+    assert!(record_loading_state_change(
+        &shared, tab, false, true, false
+    ));
+    assert_eq!(
+        std::mem::take(&mut shared.lock().unwrap().events),
+        vec![EngineEvent::LoadingStateChanged {
+            tab_id: tab,
+            is_loading: false,
+            can_go_back: true,
+            can_go_forward: false,
+        }]
+    );
+
+    // After unload removes tab from pending_creates/browsers, late CEF callbacks must be dropped.
+    {
+        let mut st = shared.lock().unwrap();
+        st.pending_creates.remove(&tab);
+    }
+    assert!(!record_loading_state_change(
+        &shared, tab, true, false, false
+    ));
+    assert!(shared.lock().unwrap().events.is_empty());
+}
+
+#[test]
+fn stop_load_clears_loading_state_and_queues_op_only_for_live_or_pending_tabs() {
+    let shared = test_shared_state(&[]);
+    let tab = TabId(42);
+
+    // Unknown / unloaded tab is ignored.
+    assert!(!queue_stop_load(&shared, tab));
+    assert!(shared.lock().unwrap().pending_ops.is_empty());
+    assert!(shared.lock().unwrap().events.is_empty());
+
+    // Pending tab loading -> Stop clears `is_loading`, emits transition, and queues StopLoad.
+    assert!(queue_ensure_tab_loaded(&shared, tab, "https://example.com"));
+    shared.lock().unwrap().events.clear();
+    shared.lock().unwrap().pending_ops.clear();
+
+    assert!(queue_stop_load(&shared, tab));
+    {
+        let mut st = shared.lock().unwrap();
+        assert_eq!(
+            std::mem::take(&mut st.events),
+            vec![EngineEvent::LoadingStateChanged {
+                tab_id: tab,
+                is_loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+            }]
+        );
+        assert!(matches!(
+            st.pending_ops.as_slice(),
+            [EngineOp::StopLoad { tab_id }] if *tab_id == tab
+        ));
+    }
+
+    // Subsequent aborted-load callback after Stop does not emit a duplicate idle event.
+    assert!(!record_frame_load_error(&shared, tab, true, None));
+    assert!(shared.lock().unwrap().events.is_empty());
+}
+
+#[test]
+fn ignores_subframe_loading_bursts_while_tracking_main_frame_and_history_flags() {
+    let shared = test_shared_state(&[]);
+    let tab = TabId(12);
+
+    // 1. Initial main-frame load starts immediately on tab creation.
+    assert!(queue_ensure_tab_loaded(
+        &shared,
+        tab,
+        "https://www.twitch.tv"
+    ));
+    assert_eq!(
+        std::mem::take(&mut shared.lock().unwrap().events),
+        vec![EngineEvent::LoadingStateChanged {
+            tab_id: tab,
+            is_loading: true,
+            can_go_back: false,
+            can_go_forward: false,
+        }]
+    );
+
+    // Browser-wide OnLoadingStateChange(true), main-frame OnBeforeBrowse, and OnLoadStart
+    // keep `is_loading: true` without emitting duplicate events.
+    assert!(!record_loading_state_change(
+        &shared, tab, true, false, false
+    ));
+    assert!(!record_frame_before_browse(
+        &shared,
+        tab,
+        true,
+        Some((false, false))
+    ));
+    assert!(!record_frame_load_start(
+        &shared,
+        tab,
+        true,
+        Some((false, false))
+    ));
+    assert!(shared.lock().unwrap().events.is_empty());
+
+    // Main frame finishes (`OnLoadEnd`) while a slow initial subframe is still open ->
+    // tab spinner stops immediately without waiting for subframes.
+    assert!(record_frame_load_end(
+        &shared,
+        tab,
+        true,
+        Some((false, false))
+    ));
+    assert_eq!(
+        std::mem::take(&mut shared.lock().unwrap().events),
+        vec![EngineEvent::LoadingStateChanged {
+            tab_id: tab,
+            is_loading: false,
+            can_go_back: false,
+            can_go_forward: false,
+        }]
+    );
+
+    // 2. Post-hydration SPA mounts a dynamic `<iframe>` (like Twitch auth/telemetry iframes):
+    // CEF fires `OnLoadingStateChange(true)`, subframe `OnBeforeBrowse` (`is_main = false`),
+    // subframe `OnLoadStart`, subframe `OnLoadEnd`, and `OnLoadingStateChange(false)`.
+    // None of these may re-enable `is_loading: true`!
+    assert!(!record_loading_state_change(
+        &shared, tab, true, false, false
+    ));
+    assert!(!record_frame_before_browse(
+        &shared,
+        tab,
+        false,
+        Some((false, false))
+    ));
+    assert!(!record_frame_load_start(
+        &shared,
+        tab,
+        false,
+        Some((false, false))
+    ));
+    assert!(!record_frame_load_end(
+        &shared,
+        tab,
+        false,
+        Some((false, false))
+    ));
+    assert!(!record_loading_state_change(
+        &shared, tab, false, false, false
+    ));
+    assert!(shared.lock().unwrap().events.is_empty());
+
+    // If an iframe or SPA `history.pushState` updates `can_go_back = true` while a subframe
+    // is loading, history capability still updates with `is_loading: false`.
+    assert!(record_loading_state_change(&shared, tab, true, true, false));
+    assert_eq!(
+        std::mem::take(&mut shared.lock().unwrap().events),
+        vec![EngineEvent::LoadingStateChanged {
+            tab_id: tab,
+            is_loading: false,
+            can_go_back: true,
+            can_go_forward: false,
+        }]
+    );
+    assert!(!record_loading_state_change(
+        &shared, tab, false, true, false
+    ));
+
+    // 3. User clicks a real top-level link (`OnBeforeBrowse` with `is_main = true`) ->
+    // spinner turns on immediately before commit.
+    assert!(record_frame_before_browse(
+        &shared,
+        tab,
+        true,
+        Some((true, false))
+    ));
+    assert_eq!(
+        std::mem::take(&mut shared.lock().unwrap().events),
+        vec![EngineEvent::LoadingStateChanged {
+            tab_id: tab,
+            is_loading: true,
+            can_go_back: true,
+            can_go_forward: false,
+        }]
+    );
+
+    // Overlapping navigation: if previous document fires `OnLoadEnd` before the new pending
+    // main-frame navigation commits, spinner must stay `true` without a 1-frame drop.
+    assert!(!record_frame_load_end(
+        &shared,
+        tab,
+        true,
+        Some((true, false))
+    ));
+    assert!(shared.lock().unwrap().events.is_empty());
+
+    // Pre-commit abort/failure (`OnLoadError` on main frame) clears pending state cleanly.
+    assert!(record_frame_load_error(
+        &shared,
+        tab,
+        true,
+        Some((true, false))
+    ));
+    assert_eq!(
+        std::mem::take(&mut shared.lock().unwrap().events),
+        vec![EngineEvent::LoadingStateChanged {
+            tab_id: tab,
+            is_loading: false,
+            can_go_back: true,
+            can_go_forward: false,
+        }]
+    );
+}
+
+#[test]
+fn tracks_html5_fullscreen_state_and_intercepts_escape_only_while_fullscreen() {
+    let shift_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_SHIFT_DOWN.0 as u32;
+    let repeat_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_IS_REPEAT.0 as u32;
+    let shared = test_shared_state(&["f11"]);
+    let tab = TabId(5);
+    shared.lock().unwrap().pending_creates.insert(tab);
+
+    let esc_down = KeyEvent {
+        type_: KeyEventType::RAWKEYDOWN,
+        modifiers: 0,
+        windows_key_code: 0x1B,
+        ..KeyEvent::default()
+    };
+
+    // Outside fullscreen, Escape passes straight through to the web page (0).
+    assert_eq!(handle_pre_key_event(&shared, tab, &esc_down), 0);
+    assert!(shared.lock().unwrap().events.is_empty());
+
+    // Entering HTML5 fullscreen emits FullscreenChanged(true) once.
+    assert!(record_fullscreen_mode_change(&shared, tab, true));
+    assert!(!record_fullscreen_mode_change(&shared, tab, true));
+    assert_eq!(
+        std::mem::take(&mut shared.lock().unwrap().events),
+        vec![EngineEvent::FullscreenChanged {
+            tab_id: tab,
+            fullscreen: true,
+        }]
+    );
+
+    // While fullscreen, unmodified Escape is intercepted (1) in Alloy mode and deduplicated.
+    assert_eq!(handle_pre_key_event(&shared, tab, &esc_down), 1);
+    let esc_repeat = KeyEvent {
+        modifiers: repeat_flag,
+        ..esc_down.clone()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &esc_repeat), 1);
+    let esc_up = KeyEvent {
+        type_: KeyEventType::KEYUP,
+        ..esc_down.clone()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &esc_up), 0);
+    let shift_esc = KeyEvent {
+        modifiers: shift_flag,
+        ..esc_down.clone()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &shift_esc), 0);
+
+    assert_eq!(
+        std::mem::take(&mut shared.lock().unwrap().events),
+        vec![EngineEvent::FullscreenExitRequested { tab_id: tab }]
+    );
+
+    // Exiting HTML5 fullscreen emits FullscreenChanged(false), and Escape passes through again.
+    assert!(record_fullscreen_mode_change(&shared, tab, false));
+    assert_eq!(
+        std::mem::take(&mut shared.lock().unwrap().events),
+        vec![EngineEvent::FullscreenChanged {
+            tab_id: tab,
+            fullscreen: false,
+        }]
+    );
+    assert_eq!(handle_pre_key_event(&shared, tab, &esc_down), 0);
+
+    // Closed/unloaded tabs ignore late fullscreen callbacks.
+    shared.lock().unwrap().pending_creates.remove(&tab);
+    assert!(!record_fullscreen_mode_change(&shared, tab, true));
+    assert!(shared.lock().unwrap().events.is_empty());
+}
+
+#[test]
+fn cef_build_info_exposes_pinned_cef_and_chromium_versions_and_audited_source_repo() {
+    assert_eq!(
+        format_cef_display_name("158.0.7+g8900448+chromium-158.0.8127.108"),
+        "CEF 158.0.7+g8900448 (Chromium 158.0.8127.108)"
+    );
+    assert_eq!(format_cef_display_name("158.0.7"), "CEF 158.0.7");
+
+    let info = cef_build_info();
+    assert!(
+        info.display_name.starts_with("CEF ") && info.display_name.contains("(Chromium "),
+        "expected formatted CEF + Chromium version, got {:?}",
+        info.display_name
+    );
+    assert_eq!(
+        info.source_label.as_deref(),
+        Some("github.com/vetra-browser/cef-builds")
+    );
+    assert_eq!(
+        info.source_url.as_deref(),
+        Some("https://github.com/vetra-browser/cef-builds")
+    );
+}
+
+#[test]
+fn permanent_scrollbar_disables_overlay_feature_without_overwriting_existing_flags_or_explicit_enables()
+ {
+    assert_eq!(
+        resolve_permanent_scrollbar_disable_features("", ""),
+        Some("OverlayScrollbar".to_string())
+    );
+    assert_eq!(
+        resolve_permanent_scrollbar_disable_features("", "BackForwardCache, Foo"),
+        Some("BackForwardCache,Foo,OverlayScrollbar".to_string())
+    );
+    assert_eq!(
+        resolve_permanent_scrollbar_disable_features("", "OverlayScrollbar"),
+        None
+    );
+    assert_eq!(
+        resolve_permanent_scrollbar_disable_features("Foo,OverlayScrollbar:mode/overlay,Bar", ""),
+        None
+    );
+    assert_eq!(
+        resolve_permanent_scrollbar_disable_features("Foo", "Bar,OverlayScrollbar"),
+        None
+    );
+}
+
+#[test]
+fn overlaps_live_tab_switch_with_z_ordered_grace_and_hides_immediately_for_internal_or_new_tabs() {
+    let t0 = std::time::Instant::now();
+    let grace = std::time::Duration::from_millis(120);
+    let mut pending = HashMap::new();
+    let tab_a = TabId(1);
+    let tab_b = TabId(2);
+    let tab_c = TabId(3);
+
+    // 1. Initial single live visible tab: shown at HWND_TOP, nothing underneath or hidden.
+    let p = plan_window_visibility_sync(Some(tab_a), &[(tab_a, true)], &mut pending, t0, grace);
+    assert_eq!(
+        p,
+        WindowVisibilityPlan {
+            show_top: Some(tab_a),
+            keep_underneath: Vec::new(),
+            hide_now: Vec::new(),
+            next_wakeup_after: None,
+        }
+    );
+
+    // 2. Switch from visible Tab A to hidden live Tab B: Tab B rises to HWND_TOP immediately,
+    //    while Tab A stays visible underneath for `grace` so Viz can commit Tab B's DComp frame.
+    let p = plan_window_visibility_sync(
+        Some(tab_b),
+        &[(tab_a, true), (tab_b, false)],
+        &mut pending,
+        t0,
+        grace,
+    );
+    assert_eq!(
+        p,
+        WindowVisibilityPlan {
+            show_top: Some(tab_b),
+            keep_underneath: vec![tab_a],
+            hide_now: Vec::new(),
+            next_wakeup_after: Some(grace),
+        }
+    );
+
+    // 3. Mid-grace resize/sync at +40ms (both HWNDs now visible): Tab A stays underneath with 80ms left.
+    let t40 = t0 + std::time::Duration::from_millis(40);
+    let p = plan_window_visibility_sync(
+        Some(tab_b),
+        &[(tab_a, true), (tab_b, true)],
+        &mut pending,
+        t40,
+        grace,
+    );
+    assert_eq!(
+        p,
+        WindowVisibilityPlan {
+            show_top: Some(tab_b),
+            keep_underneath: vec![tab_a],
+            hide_now: Vec::new(),
+            next_wakeup_after: Some(std::time::Duration::from_millis(80)),
+        }
+    );
+
+    // 4. Rapid chain switch to hidden Tab C at +50ms: Tab C moves to HWND_TOP and refreshes
+    //    the overlap deadline for both Tab A and Tab B so neither blinks out early.
+    let t50 = t0 + std::time::Duration::from_millis(50);
+    let p = plan_window_visibility_sync(
+        Some(tab_c),
+        &[(tab_a, true), (tab_b, true), (tab_c, false)],
+        &mut pending,
+        t50,
+        grace,
+    );
+    assert_eq!(p.show_top, Some(tab_c));
+    assert_eq!(p.keep_underneath, vec![tab_a, tab_b]);
+    assert!(p.hide_now.is_empty());
+    assert_eq!(p.next_wakeup_after, Some(grace));
+
+    // 5. Once grace expires at +170ms, both background tabs hide cleanly.
+    let t170 = t50 + grace;
+    let p = plan_window_visibility_sync(
+        Some(tab_c),
+        &[(tab_a, true), (tab_b, true), (tab_c, true)],
+        &mut pending,
+        t170,
+        grace,
+    );
+    assert_eq!(
+        p,
+        WindowVisibilityPlan {
+            show_top: Some(tab_c),
+            keep_underneath: Vec::new(),
+            hide_now: vec![tab_a, tab_b],
+            next_wakeup_after: None,
+        }
+    );
+    assert!(pending.is_empty());
+
+    // 6. Switching to an internal `vetra://` page (`active_tab = None`) or a brand-new tab
+    //    not yet in `live_tabs` hides all visible CEF HWNDs immediately (0ms).
+    let _ = plan_window_visibility_sync(
+        Some(tab_a),
+        &[(tab_a, false), (tab_c, true)],
+        &mut pending,
+        t170,
+        grace,
+    );
+    assert!(!pending.is_empty());
+    let p_internal = plan_window_visibility_sync(
+        None,
+        &[(tab_a, true), (tab_c, true)],
+        &mut pending,
+        t170 + std::time::Duration::from_millis(10),
+        grace,
+    );
+    assert_eq!(
+        p_internal,
+        WindowVisibilityPlan {
+            show_top: None,
+            keep_underneath: Vec::new(),
+            hide_now: vec![tab_a, tab_c],
+            next_wakeup_after: None,
+        }
+    );
+    assert!(pending.is_empty());
+
+    let p_new_tab =
+        plan_window_visibility_sync(Some(TabId(99)), &[(tab_a, true)], &mut pending, t170, grace);
+    assert_eq!(
+        p_new_tab,
+        WindowVisibilityPlan {
+            show_top: None,
+            keep_underneath: Vec::new(),
+            hide_now: vec![tab_a],
+            next_wakeup_after: None,
+        }
+    );
+}
+
+#[test]
+fn defers_unload_close_only_when_replacing_visible_tab_with_live_browser() {
+    let closing = TabId(1);
+    let other_live = TabId(2);
+
+    // Visible closing tab replaced by another live browser: defer close so the closing HWND
+    // backs the viewport during the 120ms overlap handoff.
+    assert!(should_defer_unload_close(
+        false,
+        closing,
+        true,
+        Some(other_live),
+        true,
+    ));
+
+    // Shutting down, hidden tab, closing to internal (`None`), closing to self, or switching
+    // to an unloaded/brand-new tab without a browser: close immediately.
+    assert!(!should_defer_unload_close(
+        true,
+        closing,
+        true,
+        Some(other_live),
+        true,
+    ));
+    assert!(!should_defer_unload_close(
+        false,
+        closing,
+        false,
+        Some(other_live),
+        true,
+    ));
+    assert!(!should_defer_unload_close(
+        false, closing, true, None, false
+    ));
+    assert!(!should_defer_unload_close(
+        false,
+        closing,
+        true,
+        Some(closing),
+        true,
+    ));
+    assert!(!should_defer_unload_close(
+        false,
+        closing,
+        true,
+        Some(other_live),
+        false,
+    ));
+}
+
+#[test]
+fn splits_navigation_history_nearest_first_with_signed_deltas() {
+    let raw = vec![
+        RawNavigationEntry {
+            index: 0,
+            is_current: false,
+            url: "https://a.example".to_string(),
+            title: "Page A".to_string(),
+        },
+        RawNavigationEntry {
+            index: 1,
+            is_current: false,
+            url: "https://b.example".to_string(),
+            title: "   ".to_string(),
+        },
+        RawNavigationEntry {
+            index: 2,
+            is_current: true,
+            url: "https://c.example".to_string(),
+            title: "Page C".to_string(),
+        },
+        RawNavigationEntry {
+            index: 3,
+            is_current: false,
+            url: "https://d.example".to_string(),
+            title: "Page D".to_string(),
+        },
+        RawNavigationEntry {
+            index: 4,
+            is_current: false,
+            url: "https://e.example".to_string(),
+            title: "Page E".to_string(),
+        },
+    ];
+    let (back, current, forward) = split_navigation_history(raw);
+    assert_eq!(back.len(), 2);
+    assert_eq!(back[0].delta, -1);
+    assert_eq!(back[0].title, "https://b.example");
+    assert_eq!(back[1].delta, -2);
+    assert_eq!(back[1].title, "Page A");
+    assert_eq!(current.unwrap().delta, 0);
+
+    assert_eq!(forward.len(), 2);
+    assert_eq!(forward[0].delta, 1);
+    assert_eq!(forward[0].title, "Page D");
+    assert_eq!(forward[1].delta, 2);
+    assert_eq!(forward[1].title, "Page E");
+
+    let (empty_back, empty_cur, empty_fwd) = split_navigation_history(vec![RawNavigationEntry {
+        index: 0,
+        is_current: false,
+        url: "https://only.example".to_string(),
+        title: "Only".to_string(),
+    }]);
+    assert!(empty_back.is_empty());
+    assert!(empty_cur.is_none());
+    assert!(empty_fwd.is_empty());
+}
