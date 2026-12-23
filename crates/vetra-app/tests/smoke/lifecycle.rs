@@ -1,9 +1,12 @@
-use crate::common::{
-    SmokeWorkDir, VetraSession, assert_no_fatal_logs, lock_live_smoke, run_smoke_ext,
-};
-use std::time::{Duration, Instant};
+use crate::common::run_smoke_ext;
+use std::time::Duration;
 
-#[cfg(target_os = "windows")]
+#[cfg(feature = "cef")]
+use crate::common::{SmokeWorkDir, VetraSession, assert_no_fatal_logs, lock_live_smoke};
+#[cfg(feature = "cef")]
+use std::time::Instant;
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
 use crate::common::{assert_live_gpui_window_has_icon_and_title, find_live_gpui_window_hwnd};
 
 #[test]
