@@ -20,18 +20,18 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 cssparser = "0.38"
 rquickjs = "0.15"
-serde = { version = "1", features = ["derive"] }
-thiserror = "2"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-notify = "9"
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.23"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+notify = "9.0.1"
 gpui = "0.3"
 gpui_platform = "0.3"
 cef = "158.1"
-raw-window-handle = "0.6"
-embed-resource = "3.0"
-windows = "0.62"
-windows-sys = "0.59"
+raw-window-handle = "0.6.2"
+embed-resource = "3.0.12"
+windows = "0.101.0"
+windows-sys = "0.101.0"
 
 # Keep full debug info for workspace crates (`vetra-*`), strip 300+ MB of third-party
 # symbols (`gpui`, `windows`, `skrifa`, `resvg`) from dev `.pdb` files for fast linking.
