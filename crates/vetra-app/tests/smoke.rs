@@ -865,49 +865,60 @@ vetra.bind("F9", () => {
     // `FocusController` (without stealing desktop focus, since `gpui_hwnd` has `WS_EX_NOACTIVATE`),
     // then post F9 directly to the live CEF render-widget HWND.
     std::thread::sleep(Duration::from_millis(120));
-    let target_hwnd = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
-    assert!(
-        !target_hwnd.is_null(),
-        "expected live CEF child HWND at PostMessageW time"
-    );
     const MK_LBUTTON_WPARAM: usize = 0x0001;
     const FOCUS_CLICK_LPARAM: isize = (4 << 16) | 4;
     const VK_F9: usize = 0x78;
-    unsafe {
-        let _ = PostMessageW(
-            target_hwnd,
-            WM_LBUTTONDOWN,
-            MK_LBUTTON_WPARAM,
-            FOCUS_CLICK_LPARAM,
-        );
-        let _ = PostMessageW(target_hwnd, WM_LBUTTONUP, 0, FOCUS_CLICK_LPARAM);
-        // Drain the target HWND's message queue so Aura actually processes the focus click
-        // before we post F9 (prevents races under parallel CEF smoke-test load).
-        let mut _sync_res = 0usize;
-        let _ = SendMessageTimeoutW(
-            target_hwnd,
-            WM_NULL,
-            0,
-            0,
-            SMTO_ABORTIFHUNG,
-            2000,
-            &mut _sync_res,
-        );
-    }
-    std::thread::sleep(Duration::from_millis(120));
-    let target_hwnd = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
-    unsafe {
+    let focus_and_press_f9 = || {
+        let click_hwnd = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
         assert!(
-            PostMessageW(target_hwnd, WM_KEYDOWN, VK_F9, 0x0043_0001) != 0,
-            "PostMessageW(WM_KEYDOWN) failed"
+            !click_hwnd.is_null(),
+            "expected live CEF child HWND at PostMessageW time"
         );
+        unsafe {
+            let _ = PostMessageW(
+                click_hwnd,
+                WM_LBUTTONDOWN,
+                MK_LBUTTON_WPARAM,
+                FOCUS_CLICK_LPARAM,
+            );
+            let _ = PostMessageW(click_hwnd, WM_LBUTTONUP, 0, FOCUS_CLICK_LPARAM);
+            // Drain the target HWND's message queue so Aura actually processes the focus click
+            // before we post F9 (prevents races under parallel CEF smoke-test load).
+            let mut _sync_res = 0usize;
+            let _ = SendMessageTimeoutW(
+                click_hwnd,
+                WM_NULL,
+                0,
+                0,
+                SMTO_ABORTIFHUNG,
+                2000,
+                &mut _sync_res,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        let key_hwnd = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
         assert!(
-            PostMessageW(target_hwnd, WM_KEYUP, VK_F9, 0xC043_0001u32 as isize) != 0,
-            "PostMessageW(WM_KEYUP) failed"
+            !key_hwnd.is_null(),
+            "expected live CEF child HWND at key PostMessageW time"
         );
-    }
+        unsafe {
+            assert!(
+                PostMessageW(key_hwnd, WM_KEYDOWN, VK_F9, 0x0043_0001) != 0,
+                "PostMessageW(WM_KEYDOWN) failed"
+            );
+            assert!(
+                PostMessageW(key_hwnd, WM_KEYUP, VK_F9, 0xC043_0001u32 as isize) != 0,
+                "PostMessageW(WM_KEYUP) failed"
+            );
+        }
+    };
 
-    let hotkey_deadline = Instant::now() + Duration::from_secs(4);
+    // Retry every 750ms ONLY while no F9 interception has occurred yet (under load, Aura's
+    // hit-test surface may not be ready for the first 120ms focus click).
+    focus_and_press_f9();
+    let mut last_attempt = Instant::now();
+
+    let hotkey_deadline = Instant::now() + Duration::from_secs(6);
     let mut intercepted = false;
     while Instant::now() < hotkey_deadline {
         if child.try_wait().expect("poll child").is_some() {
@@ -917,6 +928,12 @@ vetra.bind("F9", () => {
         if log.contains("smoke-cef-hotkey-visible:false") {
             intercepted = true;
             break;
+        }
+        if !log.contains("Intercepted browser shortcut in CEF")
+            && last_attempt.elapsed() >= Duration::from_millis(750)
+        {
+            focus_and_press_f9();
+            last_attempt = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(100));
     }
