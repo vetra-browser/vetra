@@ -55,6 +55,17 @@
       "groupName": "GPUI"
     },
     {
+      "description": "Keep windows-rs crates aligned in a single PR",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "windows",
+        "windows-sys"
+      ],
+      "groupName": "windows-rs"
+    },
+    {
       "description": "Batch GitHub Actions updates weekly",
       "matchManagers": [
         "github-actions"
