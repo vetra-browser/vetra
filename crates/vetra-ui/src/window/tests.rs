@@ -2305,7 +2305,15 @@ fn unloaded_tabs_use_unloaded_css_class_have_no_snowflake_glyph_and_hydrate_cach
     saved.save_to_file(&session_path).expect("save session.cfg");
 
     let mut state = BrowserState::default();
-    populate_initial_tabs(&mut state, &AppSettings::default(), &session_path, &[]);
+    populate_initial_tabs(
+        &mut state,
+        &AppSettings {
+            unload_background_tabs_on_startup: true,
+            ..AppSettings::default()
+        },
+        &session_path,
+        &[],
+    );
 
     assert_eq!(
         tab_css_classes(&state.tabs[0], false),

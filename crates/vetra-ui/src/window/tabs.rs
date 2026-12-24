@@ -41,6 +41,13 @@ impl VetraWindow {
         if outcome.switched {
             self.shortcut_edit = ShortcutEditState::Idle;
             self.reconcile_content_fullscreen_with_active_tab();
+            if self
+                .state
+                .active_tab()
+                .is_some_and(|t| t.internal_page() == Some(InternalPage::NewTab))
+            {
+                self.pending_focus_address_bar = true;
+            }
             if !outcome.script_commands.is_empty() {
                 self.apply_script_commands(outcome.script_commands);
             }

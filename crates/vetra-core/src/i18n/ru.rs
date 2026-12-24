@@ -24,6 +24,8 @@ pub(super) const RU_STRINGS: UiStrings = UiStrings {
     settings_restart_button: "Перезапустить",
     settings_restore_tabs_title: "Открывать предыдущие вкладки при запуске",
     settings_restore_tabs_description: "Восстанавливает открытые вкладки прошлой сессии при старте браузера",
+    settings_unload_bg_tabs_on_startup_title: "Выгружать фоновые вкладки при запуске",
+    settings_unload_bg_tabs_on_startup_description: "Если включено, сразу загружается только активная вкладка, а фоновые запускаются выгруженными",
     settings_history_retention_title: "Срок хранения истории",
     settings_history_retention_description: "Как долго посещённые сайты хранятся в журнале истории",
     history_retention_never: "Не хранить",

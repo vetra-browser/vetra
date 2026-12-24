@@ -202,6 +202,7 @@ pub struct AppSettings {
     pub system_window_frame: bool,
     pub auto_hide_tabs: bool,
     pub restore_previous_tabs: bool,
+    pub unload_background_tabs_on_startup: bool,
     pub history_retention: HistoryRetention,
     pub auto_load_unloaded_tabs: bool,
     pub alt_click_toggle_tab_load: bool,
@@ -227,6 +228,7 @@ impl Default for AppSettings {
             system_window_frame: false,
             auto_hide_tabs: false,
             restore_previous_tabs: true,
+            unload_background_tabs_on_startup: false,
             history_retention: HistoryRetention::default(),
             auto_load_unloaded_tabs: true,
             alt_click_toggle_tab_load: true,
@@ -296,6 +298,10 @@ impl AppSettings {
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.restore_previous_tabs = parsed;
+                } else if key == "unload_background_tabs_on_startup"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.unload_background_tabs_on_startup = parsed;
                 } else if key == "history_retention"
                     && let Some(parsed) = HistoryRetention::parse_config_key(value)
                 {
@@ -403,12 +409,13 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
-            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\n",
+            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\n",
             self.language.code(),
             self.animations,
             self.system_window_frame,
             self.auto_hide_tabs,
             self.restore_previous_tabs,
+            self.unload_background_tabs_on_startup,
             self.history_retention.config_key(),
             self.auto_load_unloaded_tabs,
             self.alt_click_toggle_tab_load,
@@ -526,9 +533,25 @@ mod tests {
         assert!(!settings.system_window_frame);
         assert!(!settings.auto_hide_tabs);
         assert!(settings.restore_previous_tabs);
+        assert!(!settings.unload_background_tabs_on_startup);
         assert!(settings.auto_load_unloaded_tabs);
         assert_eq!(settings.tab_min_width, TabMinWidth::Px(80));
         assert_eq!(settings.tab_max_width_px, 240);
+    }
+
+    #[test]
+    fn round_trips_unload_background_tabs_on_startup_and_defaults_false_on_legacy_files() {
+        let legacy = "language = ru\nrestore_previous_tabs = true\n";
+        let parsed_legacy = AppSettings::parse(legacy);
+        assert!(!parsed_legacy.unload_background_tabs_on_startup);
+
+        let custom = AppSettings {
+            unload_background_tabs_on_startup: true,
+            ..Default::default()
+        };
+        let serialized = custom.serialize();
+        assert!(serialized.contains("unload_background_tabs_on_startup = true\n"));
+        assert_eq!(AppSettings::parse(&serialized), custom);
     }
 
     #[test]
@@ -600,6 +623,7 @@ mod tests {
             system_window_frame: true,
             auto_hide_tabs: true,
             restore_previous_tabs: true,
+            unload_background_tabs_on_startup: true,
             history_retention: HistoryRetention::Month1,
             auto_load_unloaded_tabs: true,
             alt_click_toggle_tab_load: true,
@@ -628,6 +652,7 @@ mod tests {
             system_window_frame: false,
             auto_hide_tabs: false,
             restore_previous_tabs: false,
+            unload_background_tabs_on_startup: false,
             history_retention: HistoryRetention::Never,
             auto_load_unloaded_tabs: false,
             alt_click_toggle_tab_load: false,

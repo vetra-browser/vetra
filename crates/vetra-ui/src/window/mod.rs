@@ -477,7 +477,7 @@ fn populate_initial_tabs_from_window(
             saved_win.clone()
         };
         let single = SavedSession::from_windows(vec![win]);
-        if single.restore_into(state) {
+        if single.restore_into_with_options(state, settings.unload_background_tabs_on_startup) {
             hydrate_tabs_from_favicon_cache(state, &cache);
             return cache;
         }
@@ -956,6 +956,9 @@ impl VetraWindow {
             .active_tab()
             .map(address_bar_text_for_tab)
             .unwrap_or_default();
+        let initial_focus_address_bar = state
+            .active_tab()
+            .is_some_and(|t| t.internal_page() == Some(InternalPage::NewTab));
 
         apply_initial_auto_hide(&mut state, &settings);
         let mut script_engine = match ScriptEngine::new() {
@@ -1183,7 +1186,7 @@ impl VetraWindow {
             numbered_shortcuts_expanded: false,
             prefers_overlay_scrollbars: system_prefers_overlay_scrollbars(),
             select_state: SelectState::new(),
-            pending_focus_address_bar: false,
+            pending_focus_address_bar: initial_focus_address_bar,
             pending_close_window: false,
             settings_scroll: ScrollHandle::new(),
             settings_smooth_scroll: new_smooth_scroll_handle(),

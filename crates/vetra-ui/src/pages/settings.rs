@@ -117,6 +117,7 @@ pub struct SettingsPageData {
     pub animations: bool,
     pub system_window_frame: bool,
     pub restore_previous_tabs: bool,
+    pub unload_background_tabs_on_startup: bool,
     pub history_retention: HistoryRetention,
     pub auto_hide_tabs: bool,
     pub auto_load_unloaded_tabs: bool,
@@ -151,6 +152,7 @@ pub struct SettingsPageActions {
     pub on_toggle_animations: ClickHandler,
     pub on_toggle_system_window_frame: ClickHandler,
     pub on_toggle_restore_tabs: ClickHandler,
+    pub on_toggle_unload_bg_tabs_on_startup: ClickHandler,
     pub on_toggle_history_retention_select: ClickHandler,
     pub on_dismiss_history_retention_select: SelectDismissHandler,
     pub on_select_history_retention: HistoryRetentionSelectHandler,
@@ -413,6 +415,7 @@ pub(super) struct SettingsSearchMatches {
     pub general_animations: bool,
     pub general_system_frame: bool,
     pub general_restore_tabs: bool,
+    pub general_unload_bg_tabs_on_startup: bool,
     pub general_history_retention: bool,
     pub general_file: bool,
     pub tabs_auto_hide: bool,
@@ -438,6 +441,7 @@ impl SettingsSearchMatches {
             || self.general_animations
             || self.general_system_frame
             || self.general_restore_tabs
+            || self.general_unload_bg_tabs_on_startup
             || self.general_history_retention
             || self.general_file
     }
@@ -534,6 +538,14 @@ pub(super) fn collect_settings_search_matches(
                 general_title,
                 s.settings_restore_tabs_title,
                 s.settings_restore_tabs_description,
+            ],
+        ),
+        general_unload_bg_tabs_on_startup: settings_search_matches(
+            query,
+            &[
+                general_title,
+                s.settings_unload_bg_tabs_on_startup_title,
+                s.settings_unload_bg_tabs_on_startup_description,
             ],
         ),
         general_history_retention: {
@@ -694,6 +706,7 @@ pub fn render_settings_page(
         animations,
         system_window_frame,
         restore_previous_tabs,
+        unload_background_tabs_on_startup,
         history_retention,
         auto_hide_tabs,
         auto_load_unloaded_tabs,
@@ -727,6 +740,7 @@ pub fn render_settings_page(
         on_toggle_animations,
         on_toggle_system_window_frame,
         on_toggle_restore_tabs,
+        on_toggle_unload_bg_tabs_on_startup,
         on_toggle_history_retention_select,
         on_dismiss_history_retention_select,
         on_select_history_retention,
@@ -871,6 +885,8 @@ pub fn render_settings_page(
                 general_animations: active_section == SettingsSection::General,
                 general_system_frame: active_section == SettingsSection::General,
                 general_restore_tabs: active_section == SettingsSection::General,
+                general_unload_bg_tabs_on_startup: active_section == SettingsSection::General
+                    && restore_previous_tabs,
                 general_history_retention: active_section == SettingsSection::General,
                 general_file: active_section == SettingsSection::General,
                 tabs_auto_hide: active_section == SettingsSection::TabsAndPanels,
@@ -919,6 +935,10 @@ pub fn render_settings_page(
             let dummy = gpui::ClickEvent::default();
             on_cancel_shortcut_edit(&dummy, window, cx);
         });
+
+        let show_restore_tabs_row = matches.general_restore_tabs
+            || (is_searching && matches.general_unload_bg_tabs_on_startup);
+        let show_unload_bg_tabs_row = matches.general_unload_bg_tabs_on_startup;
 
         let general_section =
             AnimatedCollapse::new("search-section-general", has_general, move || {
@@ -1001,7 +1021,7 @@ pub fn render_settings_page(
                     .child(
                         AnimatedCollapse::new(
                             "search-row-restore-tabs",
-                            matches.general_restore_tabs,
+                            show_restore_tabs_row,
                             move || {
                                 div().w_full().pb(px(16.0)).child(
                                     SettingToggleRow::new(
@@ -1012,6 +1032,26 @@ pub fn render_settings_page(
                                     .description(s.settings_restore_tabs_description)
                                     .palette(palette)
                                     .on_click(on_toggle_restore_tabs),
+                                )
+                            },
+                        )
+                        .fast(true),
+                    )
+                    .child(
+                        AnimatedCollapse::new(
+                            "search-row-unload-bg-tabs-on-startup",
+                            show_unload_bg_tabs_row,
+                            move || {
+                                div().w_full().pl(px(20.0)).pb(px(16.0)).child(
+                                    SettingToggleRow::new(
+                                        "setting-unload-bg-tabs-on-startup",
+                                        s.settings_unload_bg_tabs_on_startup_title,
+                                        unload_background_tabs_on_startup,
+                                    )
+                                    .description(s.settings_unload_bg_tabs_on_startup_description)
+                                    .disabled(!restore_previous_tabs)
+                                    .palette(palette)
+                                    .on_click(on_toggle_unload_bg_tabs_on_startup),
                                 )
                             },
                         )

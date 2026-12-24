@@ -11,7 +11,11 @@ impl VetraWindow {
             self.state
                 .tabs
                 .iter()
-                .filter(|t| !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded)
+                .filter(|t| {
+                    !t.is_internal()
+                        && !t.url.trim().is_empty()
+                        && t.lifecycle != TabLifecycle::Unloaded
+                })
                 .map(|t| (t.id, t.url.clone()))
                 .collect()
         } else {
@@ -78,6 +82,7 @@ impl VetraWindow {
                                     }
                                     if let Some(ref tab) = active_tab {
                                         if tab.is_internal()
+                                            || tab.url.trim().is_empty()
                                             || tab.lifecycle == TabLifecycle::Unloaded
                                         {
                                             let _ = engine_rc.set_active_tab(None);
@@ -116,18 +121,21 @@ impl VetraWindow {
             let palette = UiPalette::from_stylesheet(&self.stylesheet);
             let page_overlay = div().absolute().inset_0().on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(move |this, _, _, cx| {
                     let mut changed = false;
                     if this.address.focused {
                         this.address.blur();
+                        debug!(target_page = ?page, "Blurred address input via internal page overlay click");
                         changed = true;
                     }
                     if this.settings_search.focused {
                         this.settings_search.blur();
+                        debug!(target_page = ?page, "Blurred settings search via internal page overlay click");
                         changed = true;
                     }
                     if this.history_search.focused {
                         this.history_search.blur();
+                        debug!(target_page = ?page, "Blurred history search via internal page overlay click");
                         changed = true;
                     }
                     if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. }) {
@@ -251,11 +259,20 @@ impl VetraWindow {
                                 this.settings_search.blur();
                                 this.select_state.dismiss();
                                 this.focus_handle.focus(window, cx);
+                                let _ = this.engine.focus_host();
+                                let was_focused = this.history_search.focused;
                                 this.history_search.handle_mouse_down(
                                     f32::from(event.position.x),
                                     event.click_count,
                                     event.modifiers.shift,
                                     Instant::now(),
+                                );
+                                debug!(
+                                    was_focused,
+                                    now_focused = this.history_search.focused,
+                                    window_focused = this.focus_handle.is_focused(window),
+                                    click_count = event.click_count,
+                                    "History search mouse down"
                                 );
                                 cx.stop_propagation();
                                 cx.notify();
@@ -270,6 +287,11 @@ impl VetraWindow {
                             this.select_state.dismiss();
                             this.reset_history_scroll();
                             this.focus_handle.focus(window, cx);
+                            let _ = this.engine.focus_host();
+                            debug!(
+                                window_focused = this.focus_handle.is_focused(window),
+                                "History search cleared and focused"
+                            );
                             cx.notify();
                         })),
                         on_toggle_clear_range_select: Box::new(cx.listener(
@@ -378,6 +400,9 @@ impl VetraWindow {
                         animations: self.settings.animations,
                         system_window_frame: self.settings.system_window_frame,
                         restore_previous_tabs: self.settings.restore_previous_tabs,
+                        unload_background_tabs_on_startup: self
+                            .settings
+                            .unload_background_tabs_on_startup,
                         history_retention: self.settings.history_retention,
                         auto_hide_tabs: self.settings.auto_hide_tabs,
                         auto_load_unloaded_tabs: self.settings.auto_load_unloaded_tabs,
@@ -432,11 +457,20 @@ impl VetraWindow {
                                     this.shortcut_edit = ShortcutEditState::Idle;
                                 }
                                 this.focus_handle.focus(window, cx);
+                                let _ = this.engine.focus_host();
+                                let was_focused = this.settings_search.focused;
                                 this.settings_search.handle_mouse_down(
                                     f32::from(event.position.x),
                                     event.click_count,
                                     event.modifiers.shift,
                                     Instant::now(),
+                                );
+                                debug!(
+                                    was_focused,
+                                    now_focused = this.settings_search.focused,
+                                    window_focused = this.focus_handle.is_focused(window),
+                                    click_count = event.click_count,
+                                    "Settings search mouse down"
                                 );
                                 cx.stop_propagation();
                                 cx.notify();
@@ -451,6 +485,11 @@ impl VetraWindow {
                             this.shortcut_edit = ShortcutEditState::Idle;
                             this.reset_settings_scroll();
                             this.focus_handle.focus(window, cx);
+                            let _ = this.engine.focus_host();
+                            debug!(
+                                window_focused = this.focus_handle.is_focused(window),
+                                "Settings search cleared and focused"
+                            );
                             cx.notify();
                         })),
                         on_toggle_language_select: Box::new(cx.listener(|this, _, window, cx| {
@@ -483,6 +522,14 @@ impl VetraWindow {
                                 cx,
                             );
                         })),
+                        on_toggle_unload_bg_tabs_on_startup: Box::new(cx.listener(
+                            |this, _, _, cx| {
+                                this.set_unload_background_tabs_on_startup(
+                                    !this.settings.unload_background_tabs_on_startup,
+                                    cx,
+                                );
+                            },
+                        )),
                         on_toggle_history_retention_select: Box::new(cx.listener(
                             |this, _, window, cx| {
                                 this.address.blur();

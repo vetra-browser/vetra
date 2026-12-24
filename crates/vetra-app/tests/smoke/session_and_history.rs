@@ -77,7 +77,8 @@ fn restores_previous_tabs_on_startup_by_default_and_skips_when_disabled_in_cef()
     assert!(!hwnd1.is_null(), "expected GPUI HWND on launch 1");
 
     let initial_settings = work_dir.read_profile("settings.cfg");
-    let default_enabled = initial_settings.contains("restore_previous_tabs = true");
+    let default_enabled = initial_settings.contains("restore_previous_tabs = true")
+        && initial_settings.contains("unload_background_tabs_on_startup = false");
 
     work_dir.write_profile(
         "init.js",
@@ -118,7 +119,12 @@ vetra.log("smoke-session-seeded");
             .get(&alpha_url)
             .is_some();
 
-    // --- Launch 2: verify previous active tab, lazy-unloaded background tab + cached favicon, and internal tab restore ---
+    // --- Launch 2: explicitly opt into `unload_background_tabs_on_startup = true` and verify
+    // previous active tab loads, background tab stays lazy-unloaded + cached favicon, and internal tab restores ---
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nauto_hide_tabs = false\nrestore_previous_tabs = true\nunload_background_tabs_on_startup = true\n",
+    );
     let alpha_before_2 = alpha_hits.load(Ordering::Acquire);
     let alpha_icon_before_2 = alpha_icon_hits.load(Ordering::Acquire);
     let beta_before_2 = beta_hits.load(Ordering::Acquire);
@@ -244,7 +250,7 @@ vetra.log("smoke-disabled-restore-checked");
 
     assert!(
         default_enabled,
-        "expected default settings.cfg to contain 'restore_previous_tabs = true', got:\n{initial_settings}"
+        "expected default settings.cfg to contain 'restore_previous_tabs = true' and 'unload_background_tabs_on_startup = false', got:\n{initial_settings}"
     );
     assert!(
         seeded_beta_title && clean1,
@@ -751,7 +757,7 @@ fn persistent_history_and_cross_restart_tab_back_forward_work_end_to_end() {
 
     work_dir.write_profile(
         "settings.cfg",
-        "language = en\nauto_hide_tabs = false\nrestore_previous_tabs = true\nurl_bar_items = back, forward, history, reload, address_bar, menu\n",
+        "language = en\nauto_hide_tabs = false\nrestore_previous_tabs = true\nunload_background_tabs_on_startup = true\nurl_bar_items = back, forward, history, reload, address_bar, menu\n",
     );
     work_dir.write_profile(
         "session.cfg",
@@ -1023,7 +1029,7 @@ fn persistent_history_and_cross_restart_tab_back_forward_work_end_to_end() {
     //    omits `tab_nav` trails on disk, while live open Tab 0 STILL steps Back in memory!
     work_dir.write_profile(
         "settings.cfg",
-        "language = en\nauto_hide_tabs = false\nrestore_previous_tabs = true\nhistory_retention = never\nurl_bar_items = back, forward, history, reload, address_bar, menu\n",
+        "language = en\nauto_hide_tabs = false\nrestore_previous_tabs = true\nunload_background_tabs_on_startup = true\nhistory_retention = never\nurl_bar_items = back, forward, history, reload, address_bar, menu\n",
     );
     let reloaded_never_setting =
         session2.wait_for_log("Hot-reloaded settings.cfg", Duration::from_secs(4));

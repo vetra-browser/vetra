@@ -1,6 +1,7 @@
 use crate::i18n::Language;
 use crate::storage::{escape_field, unescape_field, write_atomic};
 use crate::tabs::{BrowserState, Tab, TabHistoryItem, TabLifecycle};
+use crate::url::InternalPage;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -9,6 +10,8 @@ pub struct SavedTab {
     pub url: String,
     pub title: String,
     pub pinned: bool,
+    #[serde(default)]
+    pub unloaded: bool,
     #[serde(default)]
     pub history: Vec<TabHistoryItem>,
     #[serde(default)]
@@ -21,6 +24,7 @@ impl SavedTab {
             url: url.into(),
             title: title.into(),
             pinned,
+            unloaded: false,
             history: Vec::new(),
             history_index: 0,
         }
@@ -112,6 +116,9 @@ impl SavedWindowSession {
                     url: tab.url.clone(),
                     title: tab.title.clone(),
                     pinned: tab.pinned,
+                    unloaded: !tab.is_internal()
+                        && !tab.url.is_empty()
+                        && tab.lifecycle == TabLifecycle::Unloaded,
                     history,
                     history_index,
                 }
@@ -205,9 +212,19 @@ impl SavedWindowSession {
                     url: unescape_field(url_raw),
                     title: unescape_field(title_raw),
                     pinned,
+                    unloaded: false,
                     history: Vec::new(),
                     history_index: 0,
                 });
+            } else if key == "tab_unloaded" {
+                if let Some(last_tab) = tabs.last_mut() {
+                    let val = raw_val.trim();
+                    if val == "1" || val.eq_ignore_ascii_case("true") {
+                        last_tab.unloaded = true;
+                    } else if val == "0" || val.eq_ignore_ascii_case("false") {
+                        last_tab.unloaded = false;
+                    }
+                }
             } else if key == "tab_nav_index" {
                 if let Some(last_tab) = tabs.last_mut()
                     && let Ok(parsed_idx) = raw_val.trim().parse::<usize>()
@@ -277,6 +294,9 @@ impl SavedWindowSession {
             let url = escape_field(&tab.url);
             let title = escape_field(&tab.title);
             out.push_str(&format!("tab = {pinned}\t{url}\t{title}\n"));
+            if tab.unloaded {
+                out.push_str("tab_unloaded = 1\n");
+            }
             if tab.history.len() > 1 {
                 let clamped_idx = tab.history_index.min(tab.history.len() - 1);
                 out.push_str(&format!("tab_nav_index = {clamped_idx}\n"));
@@ -390,6 +410,14 @@ impl SavedSession {
     }
 
     pub fn restore_into(&self, state: &mut BrowserState) -> bool {
+        self.restore_into_with_options(state, true)
+    }
+
+    pub fn restore_into_with_options(
+        &self,
+        state: &mut BrowserState,
+        unload_background_tabs: bool,
+    ) -> bool {
         if self.tabs.is_empty() {
             return false;
         }
@@ -401,7 +429,12 @@ impl SavedSession {
 
         for (idx, saved) in self.tabs.iter().enumerate() {
             let id = state.alloc_tab_id();
-            let mut tab = Tab::new_localized(id, saved.url.clone(), state.language);
+            let restored_url = if saved.url.trim().is_empty() && saved.history.is_empty() {
+                InternalPage::NewTab.url().to_string()
+            } else {
+                saved.url.clone()
+            };
+            let mut tab = Tab::new_localized(id, restored_url, state.language);
             tab.pinned = saved.pinned;
             if tab.internal_page().is_none() {
                 let is_blank_default = tab.url.is_empty()
@@ -421,8 +454,10 @@ impl SavedSession {
             }
             tab.lifecycle = if tab.is_internal() {
                 TabLifecycle::Loaded
-            } else {
+            } else if saved.unloaded || (unload_background_tabs && idx != target_idx) {
                 TabLifecycle::Unloaded
+            } else {
+                TabLifecycle::Loaded
             };
             if idx == target_idx {
                 target_id = Some(id);
@@ -431,7 +466,7 @@ impl SavedSession {
         }
 
         if let Some(active_id) = target_id {
-            state.activate_tab(active_id);
+            state.activate_tab_with_policy(active_id, false);
         }
         true
     }
@@ -795,5 +830,69 @@ mod tests {
         assert_eq!(rtab.nav_entries.len(), 3);
         assert_eq!(rtab.nav_index, 2);
         assert!(!rtab.can_go_forward);
+    }
+
+    #[test]
+    fn restore_session_persists_unloaded_flag_and_respects_background_unload_option() {
+        let mut live_tab = SavedTab::new("https://one.example", "One", false);
+        live_tab.unloaded = false;
+        let mut unloaded_bg = SavedTab::new("https://two.example", "Two", false);
+        unloaded_bg.unloaded = true;
+        let mut unloaded_active = SavedTab::new("https://three.example", "Three", false);
+        unloaded_active.unloaded = true;
+
+        let saved = SavedSession {
+            active_index: 2,
+            window: None,
+            additional_windows: Vec::new(),
+            tabs: vec![live_tab, unloaded_bg, unloaded_active],
+        };
+        let serialized = saved.serialize();
+        assert_eq!(serialized.matches("tab_unloaded = 1\n").count(), 2);
+        let reparsed = SavedSession::parse(&serialized);
+        assert_eq!(reparsed, saved);
+
+        // 1. Default restore mode (unload_background_tabs = false):
+        //    live background tab stays loaded; saved-unloaded background AND active tabs stay unloaded.
+        let mut restored_keep = BrowserState::default();
+        assert!(reparsed.restore_into_with_options(&mut restored_keep, false));
+        assert_eq!(restored_keep.tabs[0].lifecycle, TabLifecycle::Loaded);
+        assert_eq!(restored_keep.tabs[1].lifecycle, TabLifecycle::Unloaded);
+        assert_eq!(restored_keep.tabs[2].lifecycle, TabLifecycle::Unloaded);
+        assert_eq!(restored_keep.active_tab, Some(restored_keep.tabs[2].id));
+
+        // 2. Forced background unload mode (unload_background_tabs = true):
+        //    live background tab is forced unloaded; saved-unloaded active tab stays unloaded.
+        let mut restored_unload = BrowserState::default();
+        assert!(reparsed.restore_into_with_options(&mut restored_unload, true));
+        assert_eq!(restored_unload.tabs[0].lifecycle, TabLifecycle::Unloaded);
+        assert_eq!(restored_unload.tabs[1].lifecycle, TabLifecycle::Unloaded);
+        assert_eq!(restored_unload.tabs[2].lifecycle, TabLifecycle::Unloaded);
+        assert_eq!(restored_unload.active_tab, Some(restored_unload.tabs[2].id));
+
+        // 3. Legacy session without tab_unloaded lines: all tabs default to unloaded = false.
+        let legacy = "active_index = 1\ntab = 0\thttps://bg.example\tBG\ntab = 0\thttps://act.example\tAct\n";
+        let parsed_legacy = SavedSession::parse(legacy);
+        assert!(!parsed_legacy.tabs[0].unloaded);
+        assert!(!parsed_legacy.tabs[1].unloaded);
+        let mut restored_legacy = BrowserState::default();
+        assert!(parsed_legacy.restore_into_with_options(&mut restored_legacy, false));
+        assert_eq!(restored_legacy.tabs[0].lifecycle, TabLifecycle::Loaded);
+        assert_eq!(restored_legacy.tabs[1].lifecycle, TabLifecycle::Active);
+    }
+
+    #[test]
+    fn restore_session_normalizes_legacy_blank_tab_to_newtab_internal_page() {
+        let saved = SavedSession {
+            active_index: 0,
+            window: None,
+            additional_windows: Vec::new(),
+            tabs: vec![SavedTab::new("", "New Tab", false)],
+        };
+        let mut restored = BrowserState::default();
+        assert!(saved.restore_into_with_options(&mut restored, false));
+        assert_eq!(restored.tabs[0].url, InternalPage::NewTab.url());
+        assert_eq!(restored.tabs[0].internal_page(), Some(InternalPage::NewTab));
+        assert_eq!(restored.tabs[0].lifecycle, TabLifecycle::Active);
     }
 }

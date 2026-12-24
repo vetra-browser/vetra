@@ -453,6 +453,12 @@ impl VetraWindow {
                         self.history_search.focus_select_all(now);
                     }
                     self.focus_handle.focus(window, cx);
+                    let _ = self.engine.focus_host();
+                    debug!(
+                        ?page,
+                        window_focused = self.focus_handle.is_focused(window),
+                        "Focused internal page search via shortcut"
+                    );
                 }
             }
             ShortcutAction::ToggleFullscreen => {
@@ -636,7 +642,18 @@ impl VetraWindow {
 
         // Address bar editing takes priority for text/selection/clipboard shortcuts.
         if self.address.focused {
-            match self.address.handle_key_down(event, &key_canonical, cx) {
+            let outcome = self.address.handle_key_down(event, &key_canonical, cx);
+            debug!(
+                field = "address",
+                key = %key_canonical,
+                ctrl,
+                shift,
+                alt,
+                has_key_char = ks.key_char.is_some(),
+                ?outcome,
+                "Text input key down"
+            );
+            match outcome {
                 TextInputKeyOutcome::Submitted => {
                     let target = self.address.input.text().to_string();
                     self.navigate_active(&target, cx);
@@ -659,10 +676,20 @@ impl VetraWindow {
         }
 
         if self.settings_search.focused {
-            match self
+            let outcome = self
                 .settings_search
-                .handle_key_down(event, &key_canonical, cx)
-            {
+                .handle_key_down(event, &key_canonical, cx);
+            debug!(
+                field = "settings_search",
+                key = %key_canonical,
+                ctrl,
+                shift,
+                alt,
+                has_key_char = ks.key_char.is_some(),
+                ?outcome,
+                "Text input key down"
+            );
+            match outcome {
                 TextInputKeyOutcome::Escaped => {
                     if !self.settings_search.input.is_empty() {
                         self.settings_search.input.set_text("");
@@ -691,10 +718,20 @@ impl VetraWindow {
         }
 
         if self.history_search.focused {
-            match self
+            let outcome = self
                 .history_search
-                .handle_key_down(event, &key_canonical, cx)
-            {
+                .handle_key_down(event, &key_canonical, cx);
+            debug!(
+                field = "history_search",
+                key = %key_canonical,
+                ctrl,
+                shift,
+                alt,
+                has_key_char = ks.key_char.is_some(),
+                ?outcome,
+                "Text input key down"
+            );
+            match outcome {
                 TextInputKeyOutcome::Escaped => {
                     if !self.history_search.input.is_empty() {
                         self.history_search.input.set_text("");

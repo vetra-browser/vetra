@@ -513,6 +513,21 @@ impl VetraWindow {
         cx.notify();
     }
 
+    pub(super) fn set_unload_background_tabs_on_startup(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.unload_background_tabs_on_startup == enabled {
+            return;
+        }
+        self.settings.unload_background_tabs_on_startup = enabled;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        cx.notify();
+    }
+
     pub(super) fn set_auto_load_unloaded_tabs(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.settings.auto_load_unloaded_tabs == enabled {
             return;
