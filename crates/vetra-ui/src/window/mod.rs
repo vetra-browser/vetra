@@ -723,6 +723,8 @@ struct ClosingTabVisual {
 pub(super) enum CloseBatchKind {
     /// Close only the targeted tabs (closing the window if the last tab is closed).
     TabsOnly,
+    /// Unload only the targeted tabs once every tab has approved leaving.
+    UnloadTabs,
     /// Close the window once every tab has approved closing; keep all tabs intact on cancel.
     CloseWindow,
     /// Approve every tab in this window for a multi-window exit/restart; keep all tabs alive
@@ -736,6 +738,8 @@ pub(super) struct CloseBatch {
     pub(super) waiting_tab: Option<TabId>,
     pub(super) remaining: std::collections::VecDeque<TabId>,
     pub(super) approved: Vec<TabId>,
+    /// Active tab before the batch began; restored after `UnloadTabs` finishes if still loaded.
+    pub(super) restore_active_tab: Option<TabId>,
 }
 
 struct VetraWindow {

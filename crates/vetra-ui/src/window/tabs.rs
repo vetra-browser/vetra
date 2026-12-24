@@ -276,17 +276,16 @@ impl VetraWindow {
     }
 
     pub(super) fn unload_single_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        if !self.state.unload_tab(tab_id) {
+        let can_unload = self
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(|t| !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded);
+        if !can_unload {
             return;
         }
-        self.fullscreen.forget_tab(tab_id);
-        let _ = self.engine.unload_tab(tab_id);
-        if self.state.active_tab == Some(tab_id) {
-            self.reconcile_content_fullscreen_with_active_tab();
-            self.sync_active_tab_with_engine();
-        }
-        debug!(?tab_id, "Manually unloaded tab");
-        cx.notify();
+        self.begin_close_batch(vec![tab_id], CloseBatchKind::UnloadTabs, cx);
     }
 
     pub(super) fn toggle_tab_loaded(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
@@ -310,15 +309,45 @@ impl VetraWindow {
     }
 
     pub(super) fn unload_other_tabs_ui(&mut self, keep_id: TabId, cx: &mut Context<Self>) {
-        let unloaded = self.state.unload_other_tabs(keep_id);
+        let victims: Vec<TabId> = self
+            .state
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.id != keep_id && !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded
+            })
+            .map(|t| t.id)
+            .collect();
+        if victims.is_empty() {
+            return;
+        }
+        self.begin_close_batch(victims, CloseBatchKind::UnloadTabs, cx);
+    }
+
+    fn finalize_unload_batch_tabs(
+        &mut self,
+        ids: &[TabId],
+        restore_active: Option<TabId>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut unloaded = Vec::new();
+        for &id in ids {
+            if self.state.unload_tab(id) {
+                self.fullscreen.forget_tab(id);
+                let _ = self.engine.unload_tab(id);
+                unloaded.push(id);
+            }
+        }
         if unloaded.is_empty() {
             return;
         }
-        for dead_id in &unloaded {
-            self.fullscreen.forget_tab(*dead_id);
-            let _ = self.engine.unload_tab(*dead_id);
-        }
-        if self
+        let restore_target = restore_active
+            .filter(|id| !unloaded.contains(id) && self.state.tabs.iter().any(|t| t.id == *id));
+        if let Some(target) = restore_target {
+            if self.state.active_tab != Some(target) {
+                self.activate_tab(target, cx);
+            }
+        } else if self
             .state
             .active_tab
             .is_some_and(|active| unloaded.contains(&active))
@@ -326,11 +355,11 @@ impl VetraWindow {
             self.reconcile_content_fullscreen_with_active_tab();
             self.sync_active_tab_with_engine();
         }
-        debug!(
-            keep_tab_id = ?keep_id,
-            count = unloaded.len(),
-            "Manually unloaded other tabs"
-        );
+        if unloaded.len() == 1 {
+            debug!(tab_id = ?unloaded[0], "Manually unloaded tab");
+        } else {
+            debug!(count = unloaded.len(), "Manually unloaded tabs");
+        }
         cx.notify();
     }
 
@@ -426,6 +455,9 @@ impl VetraWindow {
                 CloseBatchKind::TabsOnly => {
                     self.finalize_close_batch_tabs(&unique, cx);
                 }
+                CloseBatchKind::UnloadTabs => {
+                    self.finalize_unload_batch_tabs(&unique, self.state.active_tab, cx);
+                }
                 CloseBatchKind::ExitApproval => {
                     self.exit_approved_tabs = unique;
                     self.on_window_exit_approved(cx);
@@ -440,6 +472,7 @@ impl VetraWindow {
             waiting_tab: None,
             remaining: std::collections::VecDeque::from(unique),
             approved: Vec::new(),
+            restore_active_tab: self.state.active_tab,
         });
         self.advance_close_batch(cx);
     }
@@ -461,6 +494,13 @@ impl VetraWindow {
                     }
                     CloseBatchKind::TabsOnly => {
                         self.finalize_close_batch_tabs(&batch.approved, cx);
+                    }
+                    CloseBatchKind::UnloadTabs => {
+                        self.finalize_unload_batch_tabs(
+                            &batch.approved,
+                            batch.restore_active_tab,
+                            cx,
+                        );
                     }
                     CloseBatchKind::ExitApproval => {
                         self.exit_approved_tabs = batch.approved;

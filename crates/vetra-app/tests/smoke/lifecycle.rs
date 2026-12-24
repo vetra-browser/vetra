@@ -880,3 +880,177 @@ window.addEventListener('beforeunload', (e) => {
     );
     assert_no_fatal_logs("beforeunload two dirty tabs", &stdout, &stderr);
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn beforeunload_blocks_unload_tab_until_confirmed_with_cef() {
+    use crate::common::{
+        LocalHttpServer, find_all_gpui_window_hwnds, find_cef_widget_child_hwnd,
+        find_live_gpui_window_hwnd, focus_and_press_cef_key, post_left_click,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
+    };
+
+    let _live_guard = lock_live_smoke();
+    let mut server = LocalHttpServer::start(|_| {
+        (
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html>
+<html>
+<head><title>Dirty Unload</title></head>
+<body>
+<input id="f" type="text" autofocus />
+<script>
+window.addEventListener('beforeunload', (e) => {
+  e.preventDefault();
+  e.returnValue = '';
+});
+</script>
+</body>
+</html>"#
+                .to_vec(),
+        )
+    });
+    let url = server.url("/dirty");
+
+    let work_dir = SmokeWorkDir::new("beforeunload-unload-tab");
+    work_dir.write_profile("settings.cfg", "language = en\nshortcut.unload_tab = F8\n");
+    work_dir.write_profile(
+        "session.cfg",
+        format!("active_index = 0\ntab = 0\t{url}\tDirty Unload\n"),
+    );
+
+    let mut session = VetraSession::spawn(&work_dir, "cef");
+    let pid = session.pid();
+
+    let load_deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < load_deadline {
+        if session.stdout().contains("loading=false") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    let main_gpui_hwnd = find_live_gpui_window_hwnd(pid);
+    assert!(!main_gpui_hwnd.is_null(), "expected main GPUI HWND");
+    let cef_hwnd = find_cef_widget_child_hwnd(main_gpui_hwnd);
+    assert!(!cef_hwnd.is_null(), "expected live CEF widget HWND");
+
+    // Trigger user activation in the page so Chromium honors the `beforeunload` handler.
+    std::thread::sleep(Duration::from_millis(300));
+    post_left_click(cef_hwnd, 40, 24);
+    std::thread::sleep(Duration::from_millis(80));
+    const VK_A: usize = 0x41;
+    unsafe {
+        let _ = PostMessageW(cef_hwnd, WM_KEYDOWN, VK_A, 0x001E_0001);
+        let _ = PostMessageW(cef_hwnd, WM_CHAR, 'a' as usize, 0x001E_0001);
+        let _ = PostMessageW(cef_hwnd, WM_KEYUP, VK_A, 0xC01E_0001u32 as isize);
+    }
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Trigger manual tab unload via hot-key F8.
+    const VK_F8: usize = 0x77;
+    const VK_ESCAPE: usize = 0x1B;
+    const VK_RETURN: usize = 0x0D;
+    let _ = focus_and_press_cef_key(pid, VK_F8, 0x0042_0001);
+
+    let wait_for_modal = |session: &mut VetraSession, expected_count: usize| -> bool {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if !session.is_running() {
+                return false;
+            }
+            let count = session
+                .stdout()
+                .matches("CEF requested beforeunload confirmation")
+                .count();
+            if count >= expected_count && find_all_gpui_window_hwnds(pid).len() >= 2 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        false
+    };
+
+    let saw_first_prompt = wait_for_modal(&mut session, 1);
+    let kept_loaded_before_answer = !find_cef_widget_child_hwnd(main_gpui_hwnd).is_null();
+
+    // Cancel first -> tab MUST remain loaded and re-prompt on the next unload attempt.
+    if saw_first_prompt {
+        std::thread::sleep(Duration::from_millis(120));
+        if let Some(modal_hwnd) = find_all_gpui_window_hwnds(pid)
+            .into_iter()
+            .find(|h| *h != main_gpui_hwnd)
+        {
+            unsafe {
+                let _ = PostMessageW(modal_hwnd, WM_KEYDOWN, VK_ESCAPE, 0x0001_0001);
+                let _ = PostMessageW(modal_hwnd, WM_KEYUP, VK_ESCAPE, 0xC001_0001u32 as isize);
+            }
+        }
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    let still_loaded_after_cancel = !find_cef_widget_child_hwnd(main_gpui_hwnd).is_null();
+
+    // Trigger unload again -> must re-prompt; confirm Leave -> tab MUST unload.
+    let _ = focus_and_press_cef_key(pid, VK_F8, 0x0042_0001);
+    let saw_second_prompt = wait_for_modal(&mut session, 2);
+    if saw_second_prompt {
+        std::thread::sleep(Duration::from_millis(120));
+        if let Some(modal_hwnd) = find_all_gpui_window_hwnds(pid)
+            .into_iter()
+            .find(|h| *h != main_gpui_hwnd)
+        {
+            unsafe {
+                let _ = PostMessageW(modal_hwnd, WM_KEYDOWN, VK_RETURN, 0x001C_0001);
+                let _ = PostMessageW(modal_hwnd, WM_KEYUP, VK_RETURN, 0xC01C_0001u32 as isize);
+            }
+        }
+    }
+
+    let unload_deadline = Instant::now() + Duration::from_secs(6);
+    let mut unloaded_after_leave = false;
+    while Instant::now() < unload_deadline {
+        if !session.is_running() {
+            break;
+        }
+        if session.stdout().contains("Manually unloaded tab")
+            && find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid)).is_null()
+        {
+            unloaded_after_leave = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    let exited_cleanly = session.close_gracefully(main_gpui_hwnd, Duration::from_secs(6));
+    let (stdout, stderr) = session.finish_and_read_logs();
+    server.stop();
+
+    assert!(
+        saw_first_prompt,
+        "expected manual unload via F8 to request beforeunload confirmation\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        kept_loaded_before_answer,
+        "expected tab to stay loaded while beforeunload dialog is open\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        still_loaded_after_cancel,
+        "expected cancelling beforeunload to keep tab loaded\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        saw_second_prompt,
+        "expected second manual unload attempt to re-prompt beforeunload\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        unloaded_after_leave,
+        "expected confirming Leave to unload the tab and hide CEF HWND\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        exited_cleanly,
+        "expected clean exit after unloading dirty tab\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_no_fatal_logs("beforeunload unload tab", &stdout, &stderr);
+}
