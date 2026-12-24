@@ -64,3 +64,4 @@ To keep root `AGENTS.md` fast and well below agent rule-size limits (`24 KB`), d
 
 - Use Conventional Commits in English: `<type>(<scope>): <imperative summary>` (or `<type>: <summary>` for repo-wide changes), lowercase summary without a trailing period — types `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `chore`; scopes matching crates or areas (`core`, `engine`, `cef`, `ui`, `app`, `download-cef`, `i18n`, `smoke`, `agents`).
 - Do not run `git log` before committing just to check commit message style.
+- Edits limited to project rule files (`AGENTS.md`, `docs/agents/*.md`) may be staged by name, committed, and pushed without asking for confirmation first, as long as no unrelated code changes are included.
