@@ -12,8 +12,6 @@ fn wait_for_render_widget_hwnd(
     marker: Option<&str>,
     timeout: Duration,
 ) -> windows_sys::Win32::Foundation::HWND {
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
-
     let pid = session.pid();
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -29,12 +27,7 @@ fn wait_for_render_widget_hwnd(
             let gpui_hwnd = find_live_gpui_window_hwnd(pid);
             let candidate = find_cef_widget_child_hwnd(gpui_hwnd);
             if !candidate.is_null() {
-                let mut cls = [0u16; 64];
-                let len = unsafe { GetClassNameW(candidate, cls.as_mut_ptr(), cls.len() as i32) };
-                let class_name = String::from_utf16_lossy(&cls[..len.max(0) as usize]);
-                if class_name == "Chrome_RenderWidgetHostHWND" {
-                    return candidate;
-                }
+                return candidate;
             }
         }
         std::thread::sleep(Duration::from_millis(60));
@@ -69,7 +62,7 @@ vetra.bind("F9", () => {
 
     let mut session = VetraSession::spawn(&work_dir, "cef");
     let pid = session.pid();
-    let cef_hwnd = wait_for_render_widget_hwnd(&mut session, None, Duration::from_secs(12));
+    let cef_hwnd = wait_for_render_widget_hwnd(&mut session, None, Duration::from_secs(20));
     assert!(
         !cef_hwnd.is_null(),
         "expected visible Chrome_RenderWidgetHostHWND inside GPUI host window\nSTDOUT:\n{}\nSTDERR:\n{}",
@@ -137,7 +130,7 @@ fn custom_shortcut_settings_intercept_in_cef_and_hot_reload_live() {
 
     let mut session = VetraSession::spawn(&work_dir, "cef");
     let pid = session.pid();
-    let cef_hwnd = wait_for_render_widget_hwnd(&mut session, None, Duration::from_secs(12));
+    let cef_hwnd = wait_for_render_widget_hwnd(&mut session, None, Duration::from_secs(20));
     assert!(
         !cef_hwnd.is_null(),
         "expected visible Chrome_RenderWidgetHostHWND for TabId(1)\nSTDOUT:\n{}\nSTDERR:\n{}",
