@@ -744,3 +744,18 @@ fn splits_navigation_history_nearest_first_with_signed_deltas() {
     assert!(empty_cur.is_none());
     assert!(empty_fwd.is_empty());
 }
+
+#[test]
+fn ensure_tab_loaded_with_empty_url_does_not_emit_loading_state() {
+    let shared = Mutex::new(SharedState::new());
+    let tab_id = TabId(42);
+    assert!(queue_ensure_tab_loaded(&shared, tab_id, ""));
+    let mut state = shared.lock().unwrap();
+    let tracker = state.tab_loads.get(&tab_id).expect("tracker inserted");
+    assert!(!tracker.pending_main_commit);
+    let drained = std::mem::take(&mut state.events);
+    assert!(
+        drained.is_empty(),
+        "empty initial URL must not emit stuck loading=true event, got {drained:?}"
+    );
+}

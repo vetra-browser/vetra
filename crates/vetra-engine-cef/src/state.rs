@@ -284,14 +284,17 @@ pub(crate) fn queue_ensure_tab_loaded_for(
     }
     state.pending_unloads.remove(&tab_id);
     state.tab_hosts.insert(tab_id, host_id);
+    let has_url = !initial_url.trim().is_empty();
     state.tab_loads.insert(
         tab_id,
         TabLoadTracker {
-            pending_main_commit: true,
+            pending_main_commit: has_url,
             ..TabLoadTracker::default()
         },
     );
-    let _ = emit_tab_load_if_changed(&mut state, tab_id);
+    if has_url {
+        let _ = emit_tab_load_if_changed(&mut state, tab_id);
+    }
     state.pending_ops.push(EngineOp::EnsureTabLoaded {
         host_id,
         tab_id,
