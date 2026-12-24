@@ -396,6 +396,7 @@ impl VetraWindow {
                     size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
                 )),
                 display_id: None,
+                minimized: false,
             }
         } else {
             let cascaded = cascade_window_placement(self.tracked_window_placement.as_ref());
@@ -409,6 +410,8 @@ impl VetraWindow {
             resolved_initial_window,
             background_test,
             persist_window_test,
+            !background_test,
+            !background_test,
             false,
             true,
             cx,
@@ -541,10 +544,7 @@ impl VetraWindow {
             let hub_for_next = self.window_hub.clone();
             let weak_self = cx.entity().downgrade();
             cx.spawn(async move |_, cx| {
-                let updated = handle.update(cx, |view, win, cx| {
-                    if view.has_live_attached_web_tabs() {
-                        win.activate_window();
-                    }
+                let updated = handle.update(cx, |view, _, cx| {
                     let all_tabs: Vec<TabId> = view.state.tabs.iter().map(|t| t.id).collect();
                     view.begin_close_batch(all_tabs, CloseBatchKind::ExitApproval, cx);
                 });

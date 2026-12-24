@@ -5,7 +5,7 @@ use vetra_core::{SavedWindowPlacement, TabId};
 use vetra_engine::{PumpWakeSignal, ViewportRect};
 
 use crate::fullscreen_anim::PhysicalRect;
-use crate::platform::raw_window_hwnd_usize;
+use crate::platform::{query_hwnd_minimized_state, raw_window_hwnd_usize};
 
 pub(crate) const CONTENT_FULLSCREEN_EXIT_TIMEOUT: Duration = Duration::from_millis(180);
 const WINDOW_VIEWPORT_TRANSITION_TIMEOUT: Duration = Duration::from_millis(500);
@@ -318,6 +318,7 @@ pub(crate) struct DisplayLayoutSnapshot {
 pub(crate) struct ResolvedInitialWindow {
     pub(crate) window_bounds: WindowBounds,
     pub(crate) display_id: Option<gpui::DisplayId>,
+    pub(crate) minimized: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -355,6 +356,7 @@ pub(crate) fn resolve_initial_window_placement(
                 size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
             )),
             display_id: None,
+            minimized: false,
         };
     };
 
@@ -367,6 +369,7 @@ pub(crate) fn resolve_initial_window_placement(
                 win.maximized,
             ),
             display_id: None,
+            minimized: win.minimized,
         };
     }
 
@@ -446,6 +449,7 @@ pub(crate) fn resolve_initial_window_placement(
             win.maximized,
         ),
         display_id: Some(target.display_id),
+        minimized: win.minimized,
     }
 }
 
@@ -493,9 +497,11 @@ pub(crate) fn next_tracked_window_placement(
             if let Some(prev) = previous {
                 let mut kept = prev.clone();
                 kept.maximized = restore_to_maximized;
+                kept.minimized = true;
                 Some(kept)
             } else if let Some((x, y, w, h)) = restore_bounds {
                 SavedWindowPlacement::new(x, y, w, h, restore_to_maximized, fallback_uuid())
+                    .map(|p| p.with_minimized(true))
             } else {
                 None
             }
@@ -534,31 +540,12 @@ pub(crate) fn sample_window_placement_state(
         b.size.height.as_f32(),
     );
 
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindowPlacement, IsIconic, IsWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+    if let Some(restore_to_maximized) = query_hwnd_minimized_state(raw_window_hwnd_usize(window)) {
+        let restore_bounds = (rect_tuple.2 > 0.0 && rect_tuple.3 > 0.0).then_some(rect_tuple);
+        return SampledWindowState::Minimized {
+            restore_to_maximized,
+            restore_bounds,
         };
-
-        let hwnd_raw = raw_window_hwnd_usize(window);
-        if hwnd_raw != 0 {
-            let hwnd = hwnd_raw as HWND;
-            unsafe {
-                if IsWindow(hwnd) != 0 && IsIconic(hwnd) != 0 {
-                    let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
-                    wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-                    let restore_to_maximized = GetWindowPlacement(hwnd, &mut wp) != 0
-                        && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0;
-                    let restore_bounds =
-                        (rect_tuple.2 > 0.0 && rect_tuple.3 > 0.0).then_some(rect_tuple);
-                    return SampledWindowState::Minimized {
-                        restore_to_maximized,
-                        restore_bounds,
-                    };
-                }
-            }
-        }
     }
 
     match wb {

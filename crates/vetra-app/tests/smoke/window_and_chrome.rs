@@ -849,8 +849,9 @@ fn persists_and_restores_window_position_size_and_maximized_state_on_close() {
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-        HWND_BOTTOM, SW_HIDE, SW_SHOWMAXIMIZED, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WINDOWPLACEMENT, WS_MAXIMIZE,
+        HWND_BOTTOM, IsIconic, SW_HIDE, SW_SHOWMAXIMIZED, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPlacement,
+        SetWindowPos, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_MAXIMIZE, WS_MINIMIZE,
     };
 
     let work_dir = SmokeWorkDir::new("window-placement");
@@ -995,17 +996,52 @@ fn persists_and_restores_window_position_size_and_maximized_state_on_close() {
     let style_3 = unsafe { GetWindowLongPtrW(hwnd3, GWL_STYLE) };
     let is_maximized_3 =
         (style_3 & (WS_MAXIMIZE as isize)) != 0 || show_cmd_3 == SW_SHOWMAXIMIZED as u32;
-    let _ = SW_HIDE;
+    // Minimize the maximized window while keeping it hidden, then close.
+    unsafe {
+        let base_style = GetWindowLongPtrW(hwnd3, GWL_STYLE) & !(WS_MAXIMIZE as isize);
+        let _ = SetWindowLongPtrW(hwnd3, GWL_STYLE, base_style | (WS_MINIMIZE as isize));
+        let _ = SetWindowPos(
+            hwnd3,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+        );
+        let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(hwnd3, &mut wp) != 0 {
+            wp.flags = WPF_RESTORETOMAXIMIZED;
+            wp.showCmd = SW_HIDE as u32;
+            let _ = SetWindowPlacement(hwnd3, &wp);
+        }
+    }
     let clean3 = session3.close_gracefully(hwnd3, Duration::from_secs(6));
     let (stdout3, stderr3) = session3.finish_and_read_logs();
+    let session3_raw = work_dir.read_profile("session.cfg");
+
+    // --- Launch 4: verify minimized state and restore-to-maximized flag are restored ---
+    let mut session4 = VetraSession::spawn_with(&work_dir, "stub", "4", &[], &persist_env);
+    let hwnd4 = wait_for_opened_hwnd(&mut session4);
+    std::thread::sleep(Duration::from_millis(120));
+
+    let is_minimized_4 = unsafe { IsIconic(hwnd4) != 0 };
+    let mut wp4: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+    wp4.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    let wp4_ok = unsafe { GetWindowPlacement(hwnd4, &mut wp4) != 0 };
+    let restore_to_max_4 = wp4_ok && (wp4.flags & WPF_RESTORETOMAXIMIZED) != 0;
+    let clean4 = session4.close_gracefully(hwnd4, Duration::from_secs(6));
+    let (stdout4, stderr4) = session4.finish_and_read_logs();
 
     assert!(
-        clean1 && clean2 && clean3,
-        "expected clean close across all 3 launches ({clean1}, {clean2}, {clean3})\nSTDOUT1:\n{stdout1}\nSTDERR1:\n{stderr1}\nSTDOUT2:\n{stdout2}\nSTDERR2:\n{stderr2}\nSTDOUT3:\n{stdout3}\nSTDERR3:\n{stderr3}"
+        clean1 && clean2 && clean3 && clean4,
+        "expected clean close across all 4 launches ({clean1}, {clean2}, {clean3}, {clean4})\nSTDOUT1:\n{stdout1}\nSTDERR1:\n{stderr1}\nSTDOUT2:\n{stdout2}\nSTDERR2:\n{stderr2}\nSTDOUT3:\n{stdout3}\nSTDERR3:\n{stderr3}\nSTDOUT4:\n{stdout4}\nSTDERR4:\n{stderr4}"
     );
     assert!(
         session1_raw.contains("window_width =")
-            && session1_raw.contains("window_maximized = false"),
+            && session1_raw.contains("window_maximized = false")
+            && !session1_raw.contains("window_minimized"),
         "expected session.cfg after launch 1 close to contain saved window geometry, got:\n{session1_raw}"
     );
     assert!(
@@ -1024,6 +1060,15 @@ fn persists_and_restores_window_position_size_and_maximized_state_on_close() {
             && (restored_w_3 - expected_w_1).abs() <= 2
             && (restored_h_3 - expected_h_1).abs() <= 2,
         "expected launch 3 (with restore_previous_tabs=false) to still restore maximized state ({is_maximized_3}) and pre-maximize size ({restored_w_3}x{restored_h_3} vs {expected_w_1}x{expected_h_1})\nSESSION2:\n{session2_raw}"
+    );
+    assert!(
+        session3_raw.contains("window_minimized = true")
+            && session3_raw.contains("window_maximized = true"),
+        "expected session.cfg after launch 3 close to record window_minimized = true and window_maximized = true, got:\n{session3_raw}"
+    );
+    assert!(
+        is_minimized_4 && restore_to_max_4,
+        "expected launch 4 to restore minimized ({is_minimized_4}) and WPF_RESTORETOMAXIMIZED ({restore_to_max_4})\nSESSION3:\n{session3_raw}"
     );
 }
 
@@ -1306,5 +1351,188 @@ fn toolbar_customize_mode_keeps_cef_viewport_stationary() {
     assert_eq!(
         rect_after, rect_before,
         "exiting toolbar customize mode shifted/resized CEF viewport (before={rect_before:?}, after={rect_after:?})"
+    );
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn paints_background_browser_window_without_waiting_for_foreground_tab_loads() {
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use windows_sys::Win32::Graphics::Gdi::{RDW_INTERNALPAINT, RDW_INVALIDATE, RedrawWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SetWindowPos};
+
+    let _live_guard = lock_live_smoke();
+
+    // Hold subresource connections open until the test finishes so all 4 web tabs in Window 1
+    // stay `is_loading = true` throughout the assertion window.
+    let hold_listener = TcpListener::bind("127.0.0.1:0").expect("bind slow subresource listener");
+    hold_listener
+        .set_nonblocking(true)
+        .expect("set hold listener nonblocking");
+    let hold_port = hold_listener.local_addr().expect("hold addr").port();
+    let held_streams: Arc<Mutex<Vec<std::net::TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let held_for_thread = held_streams.clone();
+    let stop_hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_hold_for_thread = stop_hold.clone();
+    let hold_thread = std::thread::spawn(move || {
+        while !stop_hold_for_thread.load(std::sync::atomic::Ordering::Acquire) {
+            match hold_listener.accept() {
+                Ok((stream, _)) => {
+                    held_for_thread.lock().expect("held lock").push(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut server = LocalHttpServer::start(move |target| {
+        if target.starts_with("/busy") {
+            let html = format!(
+                r#"<!doctype html><html><head><title>BusyLoad</title></head><body>
+<img src="http://127.0.0.1:{hold_port}/hang.png">
+<script>
+let n = 0;
+function churn() {{
+  for (let i = 0; i < 6; i++) {{
+    n++;
+    document.title = "BusyLoad " + n;
+    fetch("/ping?n=" + n).catch(() => {{}});
+  }}
+  setTimeout(churn, 0);
+}}
+churn();
+</script></body></html>"#
+            );
+            ("200 OK", "text/html; charset=utf-8", html.into_bytes())
+        } else {
+            ("200 OK", "text/plain", b"ok".to_vec())
+        }
+    });
+
+    let work_dir = SmokeWorkDir::new("bg-window-paint-under-load");
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nrestore_previous_tabs = true\nunload_background_tabs_on_startup = false\n",
+    );
+    let u1 = server.url("/busy?1");
+    let u2 = server.url("/busy?2");
+    let u3 = server.url("/busy?3");
+    let u4 = server.url("/busy?4");
+    work_dir.write_profile(
+        "session.cfg",
+        format!(
+            "[window]\nwindow_x = 120\nwindow_y = 80\nwindow_width = 1280\nwindow_height = 820\nwindow_maximized = false\nwindow_z_order = 0\nactive_index = 0\ntab = 0\t{u1}\tBusy 1\ntab = 0\t{u2}\tBusy 2\ntab = 0\t{u3}\tBusy 3\ntab = 0\t{u4}\tBusy 4\n\n[window]\nwindow_x = 160\nwindow_y = 120\nwindow_width = 1100\nwindow_height = 760\nwindow_maximized = false\nwindow_minimized = true\nwindow_z_order = 2\nactive_index = 0\ntab = 0\tvetra://settings\tSettings\n\n[window]\nwindow_x = 140\nwindow_y = 100\nwindow_width = 1280\nwindow_height = 820\nwindow_maximized = true\nwindow_z_order = 1\nactive_index = 0\ntab = 0\tvetra://newtab\tNew Tab\n"
+        ),
+    );
+
+    let mut session = VetraSession::spawn(&work_dir, "cef");
+    let pid = session.pid();
+
+    let wait_deadline = Instant::now() + Duration::from_secs(20);
+    let mut all_three_opened = false;
+    while Instant::now() < wait_deadline {
+        assert!(
+            session.is_running(),
+            "vetra exited prematurely while opening 3 restored windows"
+        );
+        if work_dir
+            .read_profile("vetra.log")
+            .contains("GPUI window opened host_id=EngineHostId(3)")
+        {
+            all_three_opened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        all_three_opened,
+        "expected all 3 restored GPUI windows to open\nLOG:\n{}",
+        work_dir.read_profile("vetra.log")
+    );
+
+    let mut hwnd1 = std::ptr::null_mut();
+    let mut hwnd3 = std::ptr::null_mut();
+    let find_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < find_deadline {
+        for cand in find_all_gpui_window_hwnds(pid) {
+            let title = read_window_title(cand);
+            if title.starts_with("Busy") {
+                hwnd1 = cand;
+            } else if title == "New Tab • Vetra" {
+                hwnd3 = cand;
+            }
+        }
+        if !hwnd1.is_null() && !hwnd3.is_null() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !hwnd1.is_null() && !hwnd3.is_null(),
+        "expected to locate Window 1 (Busy*) and Window 3 (New Tab • Vetra)"
+    );
+
+    // Wait until at least one `/hang.png` request is held open so Window 1 is actively loading.
+    let load_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < load_deadline {
+        if !held_streams.lock().expect("held lock").is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !held_streams.lock().expect("held lock").is_empty(),
+        "expected Window 1 tabs to hold in-flight /hang.png loads"
+    );
+
+    // Stack `hwnd3` beneath `hwnd1` and resize `hwnd3` to 1640x980 WITHOUT calling
+    // `SendMessageW(WM_PAINT)` or `RedrawWindow` on `hwnd3` from the test — Vetra's own event loop
+    // must observe the bounds change and paint `hwnd3` while `hwnd1` is continuously loading and
+    // invalidating on top in Z-order.
+    let swp_ok = unsafe { SetWindowPos(hwnd3, hwnd1, -29_000, -29_000, 1640, 980, SWP_NOACTIVATE) };
+
+    let mut painted_resized_while_loading = false;
+    let paint_deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < paint_deadline {
+        unsafe {
+            let _ = RedrawWindow(
+                hwnd1,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                RDW_INVALIDATE | RDW_INTERNALPAINT,
+            );
+        }
+        let out = work_dir.read_profile("vetra.log");
+        let host3_resized = out.lines().any(|line| {
+            line.contains("host_id=EngineHostId(3) viewport=ViewportRect")
+                && (line.contains("width: 1624")
+                    || line.contains("width: 1640")
+                    || line.contains("width: 16"))
+        });
+        if host3_resized {
+            painted_resized_while_loading = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    stop_hold.store(true, std::sync::atomic::Ordering::Release);
+    held_streams.lock().expect("held lock").clear();
+    let _ = hold_thread.join();
+    server.stop();
+    let (stdout, stderr) = session.finish_and_read_logs();
+
+    assert!(
+        painted_resized_while_loading,
+        "expected background Window 3 (below Window 1 in Z-order) to receive WM_PAINT and update its viewport within 600ms while Window 1's 4 tabs are still loading (swp_ok={swp_ok})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_no_fatal_logs(
+        "background window paint under load smoke test",
+        &stdout,
+        &stderr,
     );
 }

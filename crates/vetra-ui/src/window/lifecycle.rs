@@ -759,6 +759,14 @@ impl VetraWindow {
                         }
                         self.advance_close_batch(cx);
                     } else {
+                        if !is_background_test_mode() {
+                            let hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
+                            cx.foreground_executor()
+                                .spawn(async move {
+                                    activate_browser_window(hwnd_raw);
+                                })
+                                .detach();
+                        }
                         if self.state.active_tab != Some(tab_id) {
                             self.activate_tab(tab_id, cx);
                         }
@@ -929,6 +937,9 @@ impl VetraWindow {
         }
 
         if needs_redraw {
+            if !is_hwnd_minimized(self.window_hwnd.load(Ordering::Relaxed)) {
+                self.pending_paint_flush.store(true, Ordering::Release);
+            }
             cx.notify();
         }
     }

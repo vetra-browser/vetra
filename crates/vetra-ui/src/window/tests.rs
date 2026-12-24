@@ -1220,7 +1220,8 @@ fn tracked_window_placement_preserves_pre_fullscreen_and_pre_minimize_states() {
     );
     assert_eq!(fs_from_max, maximized);
 
-    // Minimizing from maximized (`WPF_RESTORETOMAXIMIZED`) preserves maximized + restore bounds.
+    // Minimizing from maximized (`WPF_RESTORETOMAXIMIZED`) preserves maximized + restore bounds
+    // and marks `minimized = true`.
     let min_from_max = next_tracked_window_placement(
         maximized.as_ref(),
         SampledWindowState::Minimized {
@@ -1229,7 +1230,32 @@ fn tracked_window_placement_preserves_pre_fullscreen_and_pre_minimize_states() {
         },
         None,
     );
-    assert_eq!(min_from_max, maximized);
+    assert_eq!(
+        min_from_max,
+        maximized.clone().map(|p| p.with_minimized(true))
+    );
+
+    // Restoring back to maximized or windowed clears `minimized = false`.
+    let restored_max = next_tracked_window_placement(
+        min_from_max.as_ref(),
+        SampledWindowState::Maximized {
+            restore_bounds: (220.0, 140.0, 1360.0, 860.0),
+        },
+        None,
+    );
+    assert_eq!(restored_max, maximized);
+
+    // Cascading from a minimized window clears `minimized = false` and `z_order = None`.
+    let cascaded = super::cascade_window_placement(
+        min_from_max
+            .as_ref()
+            .map(|p| p.clone().with_z_order(Some(1)))
+            .as_ref(),
+    )
+    .unwrap();
+    assert!(!cascaded.minimized);
+    assert!(cascaded.maximized);
+    assert_eq!(cascaded.z_order, None);
 }
 
 #[test]
@@ -3970,4 +3996,33 @@ fn idle_unload_sweep_defaults_to_one_minute_and_30_minute_policy() {
 
     let never_policy = resolve_effective_unload_policy(IdleUnloadTimeout::Never);
     assert!(!never_policy.enabled);
+}
+
+#[test]
+fn startup_window_order_selects_top_non_minimized_window_and_preserves_tiebreak_order() {
+    use super::hub::plan_startup_window_order;
+
+    // Taskbar order: [Win0 (z=0), Win1 (minimized, z=2), Win2 (maximized, z=1)].
+    let (top, stack) =
+        plan_startup_window_order(&[(false, Some(0)), (true, Some(2)), (false, Some(1))]);
+    assert_eq!(top, Some(0));
+    assert_eq!(stack, vec![0, 2]);
+
+    // Taskbar order: [Win0 (maximized background, z=2), Win1 (minimized, z=0), Win2 (top, z=1)].
+    let (top2, stack2) =
+        plan_startup_window_order(&[(false, Some(2)), (true, Some(0)), (false, Some(1))]);
+    assert_eq!(top2, Some(2));
+    assert_eq!(stack2, vec![2, 0]);
+
+    // Unranked legacy windows fall back to creation order behind explicitly ranked ones.
+    let (top3, stack3) =
+        plan_startup_window_order(&[(false, None), (false, Some(0)), (false, None)]);
+    assert_eq!(top3, Some(1));
+    assert_eq!(stack3, vec![1, 0, 2]);
+
+    // All minimized -> no top non-minimized window and empty Z-order stack.
+    let (top_all_min, stack_all_min) =
+        plan_startup_window_order(&[(true, Some(0)), (true, Some(1))]);
+    assert_eq!(top_all_min, None);
+    assert!(stack_all_min.is_empty());
 }

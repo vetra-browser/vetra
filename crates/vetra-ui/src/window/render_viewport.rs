@@ -6,6 +6,7 @@ impl VetraWindow {
         let host_attached = self.host_attached.clone();
         let last_viewport = self.last_viewport.clone();
         let viewport_guard = self.viewport_guard.clone();
+        let pending_paint_flush = self.pending_paint_flush.clone();
         let active_tab = self.state.active_tab().cloned();
         let initial_loaded_web_tabs: Vec<(TabId, String)> = if !*self.host_attached.borrow() {
             self.state
@@ -56,11 +57,12 @@ impl VetraWindow {
                     height: (adj_h_logical * scale).max(1.0).round() as u32,
                 };
 
+                if f32::from(bounds.size.width) < 2.0 || f32::from(bounds.size.height) < 2.0 {
+                    return;
+                }
+                pending_paint_flush.store(false, Ordering::Release);
                 let mut attached = host_attached.borrow_mut();
                 if !*attached {
-                    if f32::from(bounds.size.width) < 2.0 || f32::from(bounds.size.height) < 2.0 {
-                        return;
-                    }
                     match window.window_handle() {
                         Ok(wh) => {
                             debug!(?rect, "Attaching web engine to GPUI host window");

@@ -72,6 +72,7 @@ pub(super) struct BrowserWindowEntry {
     pub(super) window_id: WindowId,
     pub(super) handle: WindowHandle<VetraWindow>,
     pub(super) host_id: EngineHostId,
+    pub(super) hwnd_raw: usize,
     pub(super) snapshot: SavedWindowSession,
     pub(super) closed_via_last_tab: bool,
 }
@@ -86,7 +87,6 @@ pub(super) struct ExitAllBatch {
 
 pub(super) struct WindowHub {
     pub(super) shared_engine: Rc<dyn WebEngine>,
-    pub(super) quitting: Arc<AtomicBool>,
     pub(super) restart_requested: Arc<AtomicBool>,
     pub(super) unsaved_session: Arc<Mutex<Option<SavedSession>>>,
     pub(super) unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
@@ -111,15 +111,34 @@ impl WindowHub {
 
     pub(super) fn aggregate_session(&self) -> SavedSession {
         let persist = self.persist_tab_history;
+        let multi = self.windows.len() > 1;
+        let rank_by_hwnd: HashMap<usize, usize> = if multi {
+            let hwnds: Vec<usize> = self.windows.iter().map(|w| w.hwnd_raw).collect();
+            sort_hwnds_by_z_order(&hwnds)
+                .into_iter()
+                .enumerate()
+                .map(|(rank, hwnd)| (hwnd, rank))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         SavedSession::from_windows(
             self.windows
                 .iter()
                 .map(|entry| {
-                    if persist {
+                    let mut snap = if persist {
                         entry.snapshot.clone()
                     } else {
                         entry.snapshot.clone().without_tab_history()
+                    };
+                    if let Some(ref mut placement) = snap.window {
+                        if !multi {
+                            placement.z_order = None;
+                        } else if entry.hwnd_raw != 0 {
+                            placement.z_order = rank_by_hwnd.get(&entry.hwnd_raw).copied();
+                        }
                     }
+                    snap
                 })
                 .collect(),
         )
@@ -208,7 +227,7 @@ pub(super) fn cascade_window_placement(
 ) -> Option<SavedWindowPlacement> {
     let base = base?;
     if base.maximized {
-        return Some(base.clone());
+        return Some(base.clone().with_minimized(false).with_z_order(None));
     }
     SavedWindowPlacement::new(
         base.x + NEW_WINDOW_CASCADE_PX,
@@ -220,6 +239,21 @@ pub(super) fn cascade_window_placement(
     )
 }
 
+pub(super) fn plan_startup_window_order(
+    items: &[(bool, Option<usize>)],
+) -> (Option<usize>, Vec<usize>) {
+    let mut non_minimized: Vec<(usize, usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(minimized, z_order))| {
+            (!minimized).then_some((z_order.unwrap_or(usize::MAX), idx))
+        })
+        .collect();
+    non_minimized.sort_by_key(|&(z, idx)| (z, idx));
+    let ordered: Vec<usize> = non_minimized.into_iter().map(|(_, idx)| idx).collect();
+    (ordered.first().copied(), ordered)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open_browser_window(
     hub: Rc<RefCell<WindowHub>>,
@@ -228,6 +262,8 @@ pub(super) fn open_browser_window(
     resolved_initial_window: ResolvedInitialWindow,
     background_test: bool,
     persist_window_test: bool,
+    focus_window: bool,
+    paint_immediately: bool,
     focus_after_restart: bool,
     focus_address_bar: bool,
     cx: &mut App,
@@ -235,7 +271,6 @@ pub(super) fn open_browser_window(
     let (
         host_id,
         engine_for_window,
-        quitting_for_window,
         restart_for_window,
         unsaved_fav_for_window,
         shared_history_for_window,
@@ -259,7 +294,6 @@ pub(super) fn open_browser_window(
         (
             host_id,
             engine_for_window,
-            inner.quitting.clone(),
             inner.restart_requested.clone(),
             inner.unsaved_favicons.clone(),
             inner.shared_history.clone(),
@@ -271,6 +305,12 @@ pub(super) fn open_browser_window(
 
     let initial_window_bounds = resolved_initial_window.window_bounds;
     let open_maximized = matches!(initial_window_bounds, WindowBounds::Maximized(_));
+    let open_minimized = resolved_initial_window.minimized;
+    // On Windows, `gpui_platform_windows 0.3` shows `WindowBounds::Maximized` windows at their
+    // un-maximized `rcNormalPosition` first and then calls asynchronous `ShowWindowAsync(SW_MAXIMIZE)`.
+    // Defer `show` on Windows for maximized/minimized windows so `SetWindowPlacement` applies the
+    // exact target state synchronously without an intermediate windowed frame or async focus race.
+    let defer_win32_placement = cfg!(target_os = "windows") && (open_minimized || open_maximized);
     let hub_for_view = hub.clone();
     let hub_for_register = hub.clone();
     let initial_snapshot = restored_window.clone().unwrap_or_default();
@@ -290,8 +330,8 @@ pub(super) fn open_browser_window(
             } else {
                 WindowDecorations::Client
             }),
-            focus: !background_test,
-            show: !background_test,
+            focus: !background_test && focus_window && !open_minimized,
+            show: !background_test && !open_minimized && !defer_win32_placement,
             app_id: Some("vetra".to_string()),
             ..Default::default()
         },
@@ -303,7 +343,6 @@ pub(super) fn open_browser_window(
                     tab_id_allocator,
                     restored_window,
                     engine_for_window,
-                    quitting_for_window,
                     restart_for_window,
                     unsaved_fav_for_window,
                     shared_history_for_window,
@@ -317,6 +356,11 @@ pub(super) fn open_browser_window(
     cx.spawn(async move |cx| match open_task.await {
         Ok(handle) => {
             let window_id = handle.window_id();
+            let (hwnd_raw, scale_factor) = handle
+                .update(cx, |_, window, _| {
+                    (raw_window_hwnd_usize(window), window.scale_factor())
+                })
+                .unwrap_or((0, 1.0));
             {
                 let mut inner = hub_for_register.borrow_mut();
                 let snapshot = if inner.persist_tab_history {
@@ -328,19 +372,19 @@ pub(super) fn open_browser_window(
                     window_id,
                     handle,
                     host_id,
+                    hwnd_raw,
                     snapshot,
                     closed_via_last_tab: false,
                 });
             }
-            let hwnd_raw = handle
-                .update(cx, |_, window, _| raw_window_hwnd_usize(window))
-                .unwrap_or(0);
             if background_test {
-                let scale_factor = handle
-                    .update(cx, |_, window, _| window.scale_factor())
-                    .unwrap_or(1.0);
                 if persist_window_test {
-                    apply_hidden_test_window_bounds(hwnd_raw, initial_window_bounds, scale_factor);
+                    apply_hidden_test_window_bounds(
+                        hwnd_raw,
+                        initial_window_bounds,
+                        open_minimized,
+                        scale_factor,
+                    );
                     let _ = handle.update(cx, |view, window, cx| {
                         view.refresh_tracked_window_placement(window, cx);
                         view.stage_unsaved_session_snapshot(Instant::now());
@@ -348,15 +392,33 @@ pub(super) fn open_browser_window(
                 } else {
                     show_window_in_background_test_mode(hwnd_raw);
                 }
-            } else if open_maximized {
-                ensure_initial_window_maximized(hwnd_raw);
+            } else if open_minimized {
+                if cfg!(target_os = "windows") {
+                    ensure_initial_window_minimized(hwnd_raw, initial_window_bounds, scale_factor);
+                } else {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.minimize_window();
+                    });
+                }
                 let _ = handle.update(cx, |view, window, cx| {
                     view.refresh_tracked_window_placement(window, cx);
                     view.stage_unsaved_session_snapshot(Instant::now());
                 });
-            } else {
-                let _ = handle.update(cx, |view, _, _| {
+            } else if open_maximized {
+                ensure_initial_window_maximized(hwnd_raw, initial_window_bounds, scale_factor);
+                let _ = handle.update(cx, |view, window, cx| {
+                    view.refresh_tracked_window_placement(window, cx);
                     view.stage_unsaved_session_snapshot(Instant::now());
+                    view.pending_paint_flush.store(true, Ordering::Release);
+                    window.refresh();
+                    cx.notify();
+                });
+            } else {
+                let _ = handle.update(cx, |view, window, cx| {
+                    view.stage_unsaved_session_snapshot(Instant::now());
+                    view.pending_paint_flush.store(true, Ordering::Release);
+                    window.refresh();
+                    cx.notify();
                 });
             }
             if focus_address_bar {
@@ -365,12 +427,25 @@ pub(super) fn open_browser_window(
                     cx.notify();
                 });
             }
-            if !background_test && focus_after_restart {
+            if !background_test && !open_minimized && paint_immediately {
+                flush_window_paint_now(hwnd_raw);
+            }
+            if !background_test && focus_after_restart && !open_minimized {
                 let _ = handle.update(cx, |_, _, cx| {
                     cx.activate(true);
                 });
                 bring_restarted_window_to_front(hwnd_raw);
             }
+            tracing::debug!(
+                ?host_id,
+                hwnd = hwnd_raw,
+                open_maximized,
+                open_minimized,
+                focus_window,
+                paint_immediately,
+                focus_after_restart,
+                "GPUI window opened"
+            );
             info!(?host_id, "GPUI window opened");
             (hwnd_raw != 0).then_some(hwnd_raw)
         }
@@ -423,7 +498,6 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         }
         let hub = Rc::new(RefCell::new(WindowHub {
             shared_engine: engine_for_app.clone(),
-            quitting: quitting_for_app.clone(),
             restart_requested: restart_for_app.clone(),
             unsaved_session: unsaved_for_app.clone(),
             unsaved_favicons: unsaved_favicons_for_app.clone(),
@@ -486,11 +560,14 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                         }
                     } else {
                         let to_save = if inner.windows.is_empty() {
-                            let snap = if inner.persist_tab_history {
+                            let mut snap = if inner.persist_tab_history {
                                 entry.snapshot.clone()
                             } else {
                                 entry.snapshot.clone().without_tab_history()
                             };
+                            if let Some(ref mut placement) = snap.window {
+                                placement.z_order = None;
+                            }
                             SavedSession::from_windows(vec![snap])
                         } else {
                             let closed_snap = if inner.persist_tab_history {
@@ -527,6 +604,76 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         })
         .detach();
 
+        // Single shared engine/UI pump loop across all open browser windows.
+        // Running one `engine.tick()` turn per wakeup (strictly outside GPUI's `App` borrow)
+        // prevents `N` open windows from multiplying `do_message_loop_work()` calls by `N`,
+        // and `update_non_minimized_windows` ensures every non-minimized window receives
+        // `WM_PAINT` even when CEF burst ticks hit `gpui_platform_windows`'s 10ms task budget.
+        let pump_wake = PumpWakeSignal::new();
+        engine_for_app.set_pump_wake_signal(Some(pump_wake.clone()));
+        let engine_for_pump = engine_for_app.clone();
+        let hub_for_pump = hub.clone();
+        let quitting_for_pump = quitting_for_app.clone();
+        cx.spawn(async move |cx| {
+            const MAX_PUMP_INTERVAL: Duration = Duration::from_millis(16);
+            let bg_executor = cx.background_executor().clone();
+            loop {
+                wait_for_next_pump_turn(&pump_wake, &bg_executor, MAX_PUMP_INTERVAL).await;
+                if quitting_for_pump.load(Ordering::Acquire) {
+                    break;
+                }
+                pump_wake.begin_tick();
+                engine_for_pump.tick();
+                pump_wake.end_tick();
+                if quitting_for_pump.load(Ordering::Acquire) {
+                    break;
+                }
+                let targets: Vec<(WindowHandle<VetraWindow>, usize, f32, Arc<AtomicBool>)> = cx
+                    .update(|app| {
+                        hub_for_pump
+                            .borrow()
+                            .windows
+                            .iter()
+                            .filter_map(|entry| {
+                                entry
+                                    .handle
+                                    .read_with(app, |view, _| {
+                                        (
+                                            entry.handle,
+                                            view.window_hwnd.load(Ordering::Relaxed),
+                                            f32::from_bits(
+                                                view.window_scale_bits.load(Ordering::Relaxed),
+                                            ),
+                                            view.pending_paint_flush.clone(),
+                                        )
+                                    })
+                                    .ok()
+                            })
+                            .collect()
+                    });
+                for &(handle, hwnd_raw, scale, _) in &targets {
+                    if quitting_for_pump.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let leave_poll = poll_client_cursor_logical(hwnd_raw, scale);
+                    cx.update(|app| {
+                        let _ = handle.update(app, |view, window, cx| {
+                            view.on_tick(leave_poll, window, cx);
+                        });
+                    });
+                }
+                if !quitting_for_pump.load(Ordering::Acquire) && !targets.is_empty() {
+                    let windows_to_paint: Vec<(usize, bool)> = targets
+                        .iter()
+                        .map(|&(_, h, _, ref pending)| (h, pending.load(Ordering::Acquire)))
+                        .collect();
+                    update_non_minimized_windows(&windows_to_paint);
+                }
+            }
+            engine_for_pump.set_pump_wake_signal(None);
+        })
+        .detach();
+
         let focus_after_restart =
             !background_test && std::env::var_os("VETRA_RESTART_FOCUS").is_some();
         let saved_windows = existing_session.all_windows();
@@ -552,6 +699,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                             size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
                         )),
                         display_id: None,
+                        minimized: false,
                     }
                 } else {
                     let placement = restored_win
@@ -569,7 +717,27 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             })
             .collect();
 
+        let order_inputs: Vec<(bool, Option<usize>)> = windows_to_launch
+            .iter()
+            .map(|(restored_win, _, resolved)| {
+                let saved_z = restored_win
+                    .as_ref()
+                    .and_then(|w| w.window.as_ref())
+                    .and_then(|p| p.z_order);
+                (resolved.minimized, saved_z)
+            })
+            .collect();
+        let (top_launch_idx, _) = plan_startup_window_order(&order_inputs);
+        let any_non_minimized = top_launch_idx.is_some();
+        let total_launch_count = windows_to_launch.len();
+
         if let Some((first_win, first_urls, first_bounds)) = windows_to_launch.pop_front() {
+            let first_minimized = first_bounds.minimized;
+            let first_z_order = first_win
+                .as_ref()
+                .and_then(|w| w.window.as_ref())
+                .and_then(|p| p.z_order);
+            let first_is_top = top_launch_idx == Some(0);
             let first_task = open_browser_window(
                 hub.clone(),
                 first_win,
@@ -577,6 +745,8 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                 first_bounds,
                 background_test,
                 persist_window_test,
+                first_is_top,
+                first_is_top || total_launch_count == 1,
                 focus_after_restart && windows_to_launch.is_empty(),
                 false,
                 cx,
@@ -584,38 +754,76 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             if windows_to_launch.is_empty() {
                 first_task.detach();
             } else {
-                let hub_for_launch = hub.clone();
                 cx.spawn(async move |cx| {
                     let first_hwnd = first_task.await;
-                    for (restored_win, urls, resolved_initial_window) in windows_to_launch {
+                    let mut restack_entries: Vec<(usize, usize, usize)> = Vec::new();
+                    if !first_minimized && let Some(hwnd) = first_hwnd {
+                        restack_entries.push((first_z_order.unwrap_or(usize::MAX), 0, hwnd));
+                    }
+                    for (order_idx, (restored_win, urls, resolved_initial_window)) in
+                        (1usize..).zip(windows_to_launch)
+                    {
+                        let is_minimized = resolved_initial_window.minimized;
+                        let saved_z = restored_win
+                            .as_ref()
+                            .and_then(|w| w.window.as_ref())
+                            .and_then(|p| p.z_order);
+                        let is_top = top_launch_idx == Some(order_idx);
                         let next_task = cx.update(|app| {
                             open_browser_window(
-                                hub_for_launch.clone(),
+                                hub.clone(),
                                 restored_win,
                                 urls,
                                 resolved_initial_window,
                                 background_test,
                                 persist_window_test,
+                                is_top,
+                                is_top,
                                 false,
                                 false,
                                 app,
                             )
                         });
-                        let _ = next_task.await;
+                        let next_hwnd = next_task.await;
+                        if !is_minimized && let Some(hwnd) = next_hwnd {
+                            restack_entries.push((saved_z.unwrap_or(usize::MAX), order_idx, hwnd));
+                        }
                     }
-                    if !background_test
-                        && focus_after_restart
-                        && let Some(hwnd_raw) = first_hwnd
-                    {
-                        cx.update(|app| app.activate(true));
-                        bring_restarted_window_to_front(hwnd_raw);
+                    if !background_test && !restack_entries.is_empty() {
+                        restack_entries.sort_by_key(|&(z, idx, _)| (z, idx));
+                        let ordered_hwnds: Vec<usize> =
+                            restack_entries.into_iter().map(|(_, _, h)| h).collect();
+                        if focus_after_restart {
+                            cx.update(|app| app.activate(true));
+                        }
+                        apply_window_z_order(&ordered_hwnds, focus_after_restart);
+                        let handles_to_refresh: Vec<WindowHandle<VetraWindow>> = hub
+                            .borrow()
+                            .windows
+                            .iter()
+                            .filter(|entry| {
+                                !entry.snapshot.window.as_ref().is_some_and(|w| w.minimized)
+                            })
+                            .map(|entry| entry.handle)
+                            .collect();
+                        for h in handles_to_refresh {
+                            let _ = h.update(cx, |view, win, cx| {
+                                view.pending_paint_flush.store(true, Ordering::Release);
+                                view.stage_unsaved_session_snapshot(Instant::now());
+                                win.refresh();
+                                cx.notify();
+                            });
+                        }
+                        for &hwnd_raw in &ordered_hwnds {
+                            flush_window_paint_now(hwnd_raw);
+                        }
                     }
                 })
                 .detach();
             }
         }
 
-        if !background_test {
+        if !background_test && any_non_minimized {
             cx.activate(true);
         }
     });

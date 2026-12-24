@@ -244,6 +244,11 @@ impl VetraWindow {
             RecentlyClosedEntry::Window(snapshot) => {
                 let background_test = is_background_test_mode();
                 let persist_window_test = is_persist_window_test_mode();
+                let mut snapshot = snapshot;
+                if let Some(ref mut placement) = snapshot.window {
+                    placement.minimized = false;
+                    placement.z_order = None;
+                }
                 let resolved_initial_window = if background_test && !persist_window_test {
                     ResolvedInitialWindow {
                         window_bounds: WindowBounds::Windowed(bounds(
@@ -251,6 +256,7 @@ impl VetraWindow {
                             size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
                         )),
                         display_id: None,
+                        minimized: false,
                     }
                 } else {
                     resolve_initial_window_for_app(snapshot.window.as_ref(), cx)
@@ -263,6 +269,8 @@ impl VetraWindow {
                     resolved_initial_window,
                     background_test,
                     persist_window_test,
+                    !background_test,
+                    !background_test,
                     false,
                     false,
                     cx,

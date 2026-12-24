@@ -804,6 +804,8 @@ struct VetraWindow {
     reload_last_anim: Cell<ReloadIconAnim>,
     window_hwnd: Arc<AtomicUsize>,
     window_scale_bits: Arc<AtomicU32>,
+    pending_paint_flush: Arc<AtomicBool>,
+    last_observed_bounds_state: ((u32, u32), bool, bool),
     settings: AppSettings,
     settings_section: SettingsSection,
     settings_search: TextInputController,
@@ -954,7 +956,6 @@ impl VetraWindow {
         tab_id_allocator: Arc<AtomicU64>,
         restored_window: Option<SavedWindowSession>,
         engine_rc: Rc<dyn WebEngine>,
-        quitting: Arc<AtomicBool>,
         restart_requested: Arc<AtomicBool>,
         unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
         shared_history: Arc<Mutex<SharedHistoryStore>>,
@@ -1082,7 +1083,9 @@ impl VetraWindow {
         focus_handle.focus(window, cx);
 
         cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
+            if window.is_window_active() {
+                this.stage_unsaved_session_snapshot(Instant::now());
+            } else {
                 let mut changed = this.select_state.dismiss();
                 if this.is_any_popup_menu_open(cx) {
                     this.close_all_popup_menus(cx);
@@ -1096,10 +1099,21 @@ impl VetraWindow {
         .detach();
 
         cx.observe_window_bounds(window, |this, window, cx| {
+            this.window_scale_bits
+                .store(window.scale_factor().to_bits(), Ordering::Relaxed);
             this.refresh_tracked_window_placement(window, cx);
             this.stage_unsaved_session_snapshot(Instant::now());
+            let win_phys = window_physical_size(window);
+            let hwnd_raw = this.window_hwnd.load(Ordering::Relaxed);
+            let next_bounds_state = (win_phys, is_hwnd_minimized(hwnd_raw), window.is_maximized());
+            if this.last_observed_bounds_state != next_bounds_state {
+                this.last_observed_bounds_state = next_bounds_state;
+                if !next_bounds_state.1 {
+                    this.pending_paint_flush.store(true, Ordering::Release);
+                }
+                cx.notify();
+            }
             if *this.host_attached.borrow() && this.is_fullscreen() {
-                let win_phys = window_physical_size(window);
                 let candidate = ViewportRect {
                     x: 0,
                     y: 0,
@@ -1160,46 +1174,12 @@ impl VetraWindow {
             ensure_window_controls_diag_hook(window_hwnd.load(Ordering::Relaxed));
         }
         let window_scale_bits = Arc::new(AtomicU32::new(window.scale_factor().to_bits()));
-
-        let pump_wake = PumpWakeSignal::new();
-        engine_rc.set_pump_wake_signal(Some(pump_wake.clone()));
-
-        // Event-driven UI/engine pump loop (woken in <1ms by `PumpWakeSignal` on CEF IPC
-        // or queued `EngineOp`s, with a 16ms idle ceiling for hot-reload and tab unload).
-        // Pump the engine OUTSIDE `this.update_in` so Win32 messages dispatched by CEF
-        // cannot re-enter GPUI while `App` is mutably borrowed.
-        let engine_for_pump = engine_rc.clone();
-        let hwnd_for_pump = window_hwnd.clone();
-        let scale_for_pump = window_scale_bits.clone();
-        let pump_wake_for_loop = pump_wake;
-        cx.spawn_in(window, async move |this, cx| {
-            const MAX_PUMP_INTERVAL: Duration = Duration::from_millis(16);
-            let bg_executor = cx.background_executor().clone();
-            loop {
-                wait_for_next_pump_turn(&pump_wake_for_loop, &bg_executor, MAX_PUMP_INTERVAL).await;
-                if quitting.load(Ordering::Acquire) {
-                    break;
-                }
-                pump_wake_for_loop.begin_tick();
-                engine_for_pump.tick();
-                pump_wake_for_loop.end_tick();
-                if quitting.load(Ordering::Acquire) {
-                    break;
-                }
-                let leave_poll = poll_client_cursor_logical(
-                    hwnd_for_pump.load(Ordering::Relaxed),
-                    f32::from_bits(scale_for_pump.load(Ordering::Relaxed)),
-                );
-                let keep_going = this.update_in(cx, |view, window, cx| {
-                    view.on_tick(leave_poll, window, cx);
-                });
-                if keep_going.is_err() {
-                    break;
-                }
-            }
-            engine_for_pump.set_pump_wake_signal(None);
-        })
-        .detach();
+        let pending_paint_flush = Arc::new(AtomicBool::new(true));
+        let initial_bounds_state = (
+            window_physical_size(window),
+            is_hwnd_minimized(window_hwnd.load(Ordering::Relaxed)),
+            window.is_maximized(),
+        );
 
         let initial_now = Instant::now();
         let initial_tab_bar_visible = state.is_panel_visible("tab-bar");
@@ -1250,6 +1230,8 @@ impl VetraWindow {
             reload_last_anim: Cell::new(ReloadIconAnim::None),
             window_hwnd,
             window_scale_bits,
+            pending_paint_flush,
+            last_observed_bounds_state: initial_bounds_state,
             settings,
             settings_section: SettingsSection::default(),
             settings_search: TextInputController::new("", initial_now),

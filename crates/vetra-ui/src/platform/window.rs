@@ -353,31 +353,56 @@ pub(crate) fn set_window_enabled(hwnd_raw: usize, enabled: bool) {
     let _ = (hwnd_raw, enabled);
 }
 
-pub(crate) fn ensure_initial_window_maximized(hwnd_raw: usize) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            IsWindow, IsZoomed, SW_MAXIMIZE, ShowWindow,
-        };
+#[cfg(target_os = "windows")]
+unsafe fn compute_win32_outer_rect(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    scale_factor: f32,
+) -> windows_sys::Win32::Foundation::RECT {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 
-        if hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) != 0 && IsZoomed(hwnd) == 0 {
-                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-            }
-        }
+    let mut win_rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut client_rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut win_rc);
+        let _ = GetClientRect(hwnd, &mut client_rc);
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = hwnd_raw;
+    let border_w = ((win_rc.right - win_rc.left) - (client_rc.right - client_rc.left)).max(0);
+    let border_h = ((win_rc.bottom - win_rc.top) - (client_rc.bottom - client_rc.top)).max(0);
+    let left_off = border_w / 2;
+    let top_off = border_h / 2;
+
+    let s = if scale_factor.is_finite() && scale_factor > 0.01 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let client_x = (bounds.origin.x.as_f32() * s).round() as i32;
+    let client_y = (bounds.origin.y.as_f32() * s).round() as i32;
+    let client_w = (bounds.size.width.as_f32() * s).round().max(1.0) as i32;
+    let client_h = (bounds.size.height.as_f32() * s).round().max(1.0) as i32;
+    let outer_x = client_x - left_off;
+    let outer_y = client_y - top_off;
+    RECT {
+        left: outer_x,
+        top: outer_y,
+        right: outer_x + client_w + border_w,
+        bottom: outer_y + client_h + border_h,
     }
 }
 
-pub(crate) fn apply_hidden_test_window_bounds(
+pub(crate) fn ensure_initial_window_maximized(
     hwnd_raw: usize,
     resolved_bounds: WindowBounds,
     scale_factor: f32,
@@ -386,10 +411,390 @@ pub(crate) fn apply_hidden_test_window_bounds(
     {
         use windows_sys::Win32::Foundation::{HWND, RECT};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM,
-            IsWindow, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_MAXIMIZE,
+            GetWindowPlacement, GetWindowRect, IsWindow, IsZoomed, SW_SHOWMAXIMIZED,
+            SetWindowPlacement, ShowWindow, WINDOWPLACEMENT,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                let was_zoomed = IsZoomed(hwnd) != 0;
+                let mut before = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                let _ = GetWindowRect(hwnd, &mut before);
+                let normal_rc =
+                    compute_win32_outer_rect(hwnd, resolved_bounds.get_bounds(), scale_factor);
+                let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                let mut ok = 0;
+                if GetWindowPlacement(hwnd, &mut wp) != 0 {
+                    if !was_zoomed {
+                        wp.rcNormalPosition = normal_rc;
+                    }
+                    wp.flags = 0;
+                    wp.showCmd = SW_SHOWMAXIMIZED as u32;
+                    ok = SetWindowPlacement(hwnd, &wp);
+                }
+                if IsZoomed(hwnd) == 0 {
+                    let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                }
+                let mut after = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                let _ = GetWindowRect(hwnd, &mut after);
+                tracing::debug!(
+                    hwnd = hwnd_raw,
+                    ok,
+                    was_zoomed,
+                    is_zoomed = IsZoomed(hwnd) != 0,
+                    before_w = before.right - before.left,
+                    before_h = before.bottom - before.top,
+                    after_w = after.right - after.left,
+                    after_h = after.bottom - after.top,
+                    "Applied initial maximized window state"
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, resolved_bounds, scale_factor);
+    }
+}
+
+pub(crate) fn sort_hwnds_by_z_order(hwnds: &[usize]) -> Vec<usize> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::collections::HashSet;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GW_HWNDNEXT, GetTopWindow, GetWindow};
+
+        let mut remaining: HashSet<usize> = hwnds.iter().copied().filter(|&h| h != 0).collect();
+        let mut ordered = Vec::with_capacity(hwnds.len());
+        unsafe {
+            let mut cur = GetTopWindow(std::ptr::null_mut());
+            while !cur.is_null() && !remaining.is_empty() {
+                let raw = cur as usize;
+                if remaining.remove(&raw) {
+                    ordered.push(raw);
+                }
+                cur = GetWindow(cur, GW_HWNDNEXT);
+            }
+        }
+        for &h in hwnds {
+            if h != 0 && remaining.remove(&h) {
+                ordered.push(h);
+            }
+        }
+        ordered
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        hwnds.iter().copied().filter(|&h| h != 0).collect()
+    }
+}
+
+pub(crate) fn apply_window_z_order(hwnds_top_to_bottom: &[usize], bring_to_front: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow, IsZoomed,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos,
+        };
+
+        tracing::debug!(
+            ?hwnds_top_to_bottom,
+            bring_to_front,
+            "Applying window Z-order stack"
+        );
+        let Some(&top_raw) = hwnds_top_to_bottom.first() else {
+            return;
+        };
+        if top_raw == 0 {
+            return;
+        }
+        if bring_to_front {
+            bring_restarted_window_to_front(top_raw);
+        } else {
+            let top = top_raw as HWND;
+            unsafe {
+                if IsWindow(top) != 0 {
+                    let fg = GetForegroundWindow();
+                    let mut fg_pid = 0u32;
+                    if !fg.is_null() {
+                        let _ = GetWindowThreadProcessId(fg, &mut fg_pid);
+                    }
+                    let app_owns_foreground = !fg.is_null() && fg_pid == std::process::id();
+                    let top_flags = if app_owns_foreground {
+                        SWP_NOMOVE | SWP_NOSIZE
+                    } else {
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                    };
+                    let ok = SetWindowPos(top, HWND_TOP, 0, 0, 0, 0, top_flags);
+                    if app_owns_foreground {
+                        let _ = SetForegroundWindow(top);
+                        let _ = SetActiveWindow(top);
+                        let _ = SetFocus(top);
+                    }
+                    tracing::debug!(
+                        hwnd = top_raw,
+                        ok,
+                        app_owns_foreground,
+                        zoomed = IsZoomed(top) != 0,
+                        iconic = IsIconic(top) != 0,
+                        "Placed top window at HWND_TOP"
+                    );
+                }
+            }
+        }
+        let mut prev_raw = top_raw;
+        for &hwnd_raw in &hwnds_top_to_bottom[1..] {
+            if hwnd_raw == 0 || hwnd_raw == prev_raw {
+                continue;
+            }
+            let hwnd = hwnd_raw as HWND;
+            let prev = prev_raw as HWND;
+            unsafe {
+                if IsWindow(hwnd) != 0 && IsWindow(prev) != 0 {
+                    let ok = SetWindowPos(
+                        hwnd,
+                        prev,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    tracing::debug!(
+                        hwnd = hwnd_raw,
+                        after_hwnd = prev_raw,
+                        ok,
+                        zoomed = IsZoomed(hwnd) != 0,
+                        iconic = IsIconic(hwnd) != 0,
+                        "Stacked window beneath previous window"
+                    );
+                    prev_raw = hwnd_raw;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnds_top_to_bottom, bring_to_front);
+    }
+}
+
+pub(crate) fn ensure_initial_window_minimized(
+    hwnd_raw: usize,
+    resolved_bounds: WindowBounds,
+    scale_factor: f32,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowPlacement, IsIconic, IsWindow, SW_SHOWMINNOACTIVE, SetWindowPlacement,
+            WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        let restore_to_maximized = matches!(resolved_bounds, WindowBounds::Maximized(_));
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                let normal_rc =
+                    compute_win32_outer_rect(hwnd, resolved_bounds.get_bounds(), scale_factor);
+                let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                if GetWindowPlacement(hwnd, &mut wp) != 0 {
+                    wp.rcNormalPosition = normal_rc;
+                    wp.flags = if restore_to_maximized {
+                        WPF_RESTORETOMAXIMIZED
+                    } else {
+                        0
+                    };
+                    wp.showCmd = SW_SHOWMINNOACTIVE as u32;
+                    let ok = SetWindowPlacement(hwnd, &wp);
+                    tracing::debug!(
+                        hwnd = hwnd_raw,
+                        restore_to_maximized,
+                        ok,
+                        iconic = IsIconic(hwnd) != 0,
+                        "Applied initial minimized window placement"
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, resolved_bounds, scale_factor);
+    }
+}
+
+pub(crate) fn query_hwnd_minimized_state(hwnd_raw: usize) -> Option<bool> {
+    #[cfg(target_os = "windows")]
+    if hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowPlacement, IsIconic, IsWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+        };
+
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 && IsIconic(hwnd) != 0 {
+                let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                let restore_to_maximized = GetWindowPlacement(hwnd, &mut wp) != 0
+                    && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0;
+                return Some(restore_to_maximized);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = hwnd_raw;
+    None
+}
+
+pub(crate) fn is_hwnd_minimized(hwnd_raw: usize) -> bool {
+    query_hwnd_minimized_state(hwnd_raw).is_some()
+}
+
+pub(crate) fn activate_browser_window(hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    if hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsIconic, IsWindow, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        };
+
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                if IsIconic(hwnd) != 0 {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetActiveWindow(hwnd);
+                let _ = SetFocus(hwnd);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = hwnd_raw;
+}
+
+/// Synchronously forces an immediate `WM_PAINT` on `hwnd_raw` so a newly created or maximized
+/// window presents its first DirectComposition frame before heavy CEF tab loads begin.
+/// Must only be called outside GPUI's `App` / `Window` borrow.
+pub(crate) fn flush_window_paint_now(hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    if hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Gdi::{
+            RDW_INTERNALPAINT, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
+
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                let ok = RedrawWindow(
+                    hwnd,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    RDW_INVALIDATE | RDW_INTERNALPAINT | RDW_UPDATENOW,
+                );
+                tracing::debug!(
+                    hwnd = hwnd_raw,
+                    ok,
+                    "Flushed synchronous initial window paint"
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = hwnd_raw;
+}
+
+/// Services any pending `WM_PAINT` on each open non-minimized browser window.
+///
+/// `gpui_platform_windows 0.3` only peeks a single `PM_QS_PAINT` message when foreground tasks
+/// exceed `MAIN_TASK_TIMEOUT` (10ms) and immediately re-posts `WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD`
+/// ahead of synthesized `WM_PAINT`s, which otherwise lets the topmost window in Z-order consume
+/// every paint slot while starving lower Z-order browser windows during multi-second tab loads.
+/// Must only be called outside GPUI's `App` / `Window` borrow.
+pub(crate) fn update_non_minimized_windows(windows: &[(usize, bool)]) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Gdi::{
+            RDW_INTERNALPAINT, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, IsIconic, IsWindow, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW,
+            TranslateMessage, WM_PAINT,
+        };
+
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            for &(hwnd_raw, force_flush) in windows {
+                if hwnd_raw == 0 {
+                    continue;
+                }
+                let hwnd = hwnd_raw as HWND;
+                if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                    continue;
+                }
+                if force_flush {
+                    let _ = RedrawWindow(
+                        hwnd,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        RDW_INVALIDATE | RDW_INTERNALPAINT | RDW_UPDATENOW,
+                    );
+                } else if PeekMessageW(&mut msg, hwnd, WM_PAINT, WM_PAINT, PM_REMOVE) != 0 {
+                    let _ = TranslateMessage(&msg);
+                    let _ = DispatchMessageW(&msg);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = windows;
+    }
+}
+
+pub(crate) fn apply_hidden_test_window_bounds(
+    hwnd_raw: usize,
+    resolved_bounds: WindowBounds,
+    minimized: bool,
+    scale_factor: f32,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowPlacement, HWND_BOTTOM, IsWindow,
+            SW_HIDE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, WINDOWPLACEMENT,
+            WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_MAXIMIZE, WS_MINIMIZE,
         };
 
         if hwnd_raw == 0 {
@@ -406,56 +811,51 @@ pub(crate) fn apply_hidden_test_window_bounds(
                 | (WS_EX_NOACTIVATE as isize);
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
 
-            let mut win_rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            let mut client_rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            let _ = GetWindowRect(hwnd, &mut win_rc);
-            let _ = GetClientRect(hwnd, &mut client_rc);
-            let border_w =
-                ((win_rc.right - win_rc.left) - (client_rc.right - client_rc.left)).max(0);
-            let border_h =
-                ((win_rc.bottom - win_rc.top) - (client_rc.bottom - client_rc.top)).max(0);
-            let left_off = border_w / 2;
-            let top_off = border_h / 2;
-
-            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
-                scale_factor
-            } else {
-                1.0
-            };
-            let b = resolved_bounds.get_bounds();
-            let client_x = (b.origin.x.as_f32() * s).round() as i32;
-            let client_y = (b.origin.y.as_f32() * s).round() as i32;
-            let client_w = (b.size.width.as_f32() * s).round().max(1.0) as i32;
-            let client_h = (b.size.height.as_f32() * s).round().max(1.0) as i32;
-            let outer_x = client_x - left_off;
-            let outer_y = client_y - top_off;
-            let outer_w = client_w + border_w;
-            let outer_h = client_h + border_h;
-
-            // Ensure `WS_MAXIMIZE` is cleared first so `SetWindowPos` updates `rcNormalPosition`.
-            let base_style = GetWindowLongPtrW(hwnd, GWL_STYLE) & !(WS_MAXIMIZE as isize);
+            // Ensure `WS_MAXIMIZE` and `WS_MINIMIZE` are cleared first so frame metrics and `rcNormalPosition` reflect normal style.
+            let base_style =
+                GetWindowLongPtrW(hwnd, GWL_STYLE) & !((WS_MAXIMIZE | WS_MINIMIZE) as isize);
             let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, base_style);
             let _ = SetWindowPos(
                 hwnd,
                 HWND_BOTTOM,
-                outer_x,
-                outer_y,
-                outer_w,
-                outer_h,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+            );
+            let outer_rc =
+                compute_win32_outer_rect(hwnd, resolved_bounds.get_bounds(), scale_factor);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                outer_rc.left,
+                outer_rc.top,
+                outer_rc.right - outer_rc.left,
+                outer_rc.bottom - outer_rc.top,
                 SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_HIDEWINDOW,
             );
 
-            if matches!(resolved_bounds, WindowBounds::Maximized(_)) {
+            let want_max = matches!(resolved_bounds, WindowBounds::Maximized(_));
+            if minimized {
+                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, base_style | (WS_MINIMIZE as isize));
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+                );
+                let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                if GetWindowPlacement(hwnd, &mut wp) != 0 {
+                    wp.flags = if want_max { WPF_RESTORETOMAXIMIZED } else { 0 };
+                    wp.showCmd = SW_HIDE as u32;
+                    let _ = SetWindowPlacement(hwnd, &wp);
+                }
+            } else if want_max {
                 let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, base_style | (WS_MAXIMIZE as isize));
                 let _ = SetWindowPos(
                     hwnd,
@@ -471,7 +871,7 @@ pub(crate) fn apply_hidden_test_window_bounds(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (hwnd_raw, resolved_bounds, scale_factor);
+        let _ = (hwnd_raw, resolved_bounds, minimized, scale_factor);
     }
 }
 
