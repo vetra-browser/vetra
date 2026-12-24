@@ -52,6 +52,10 @@ pub struct SavedWindowPlacement {
     pub width: f32,
     pub height: f32,
     pub maximized: bool,
+    #[serde(default)]
+    pub minimized: bool,
+    #[serde(default)]
+    pub z_order: Option<usize>,
     pub display_uuid: Option<String>,
 }
 
@@ -85,8 +89,20 @@ impl SavedWindowPlacement {
             width: norm(width),
             height: norm(height),
             maximized,
+            minimized: false,
+            z_order: None,
             display_uuid,
         })
+    }
+
+    pub fn with_minimized(mut self, minimized: bool) -> Self {
+        self.minimized = minimized;
+        self
+    }
+
+    pub fn with_z_order(mut self, z_order: Option<usize>) -> Self {
+        self.z_order = z_order;
+        self
     }
 }
 
@@ -163,6 +179,8 @@ impl SavedWindowSession {
         let mut window_width: Option<f32> = None;
         let mut window_height: Option<f32> = None;
         let mut window_maximized = false;
+        let mut window_minimized = false;
+        let mut window_z_order: Option<usize> = None;
         let mut window_display: Option<String> = None;
 
         for raw_line in lines {
@@ -193,6 +211,15 @@ impl SavedWindowSession {
                 } else if val == "0" || val.eq_ignore_ascii_case("false") {
                     window_maximized = false;
                 }
+            } else if key == "window_minimized" {
+                let val = raw_val.trim();
+                if val == "1" || val.eq_ignore_ascii_case("true") {
+                    window_minimized = true;
+                } else if val == "0" || val.eq_ignore_ascii_case("false") {
+                    window_minimized = false;
+                }
+            } else if key == "window_z_order" {
+                window_z_order = raw_val.trim().parse::<usize>().ok();
             } else if key == "window_display" {
                 let unescaped = unescape_field(raw_val.trim());
                 if !unescaped.trim().is_empty() {
@@ -259,7 +286,10 @@ impl SavedWindowSession {
 
         let window = match (window_x, window_y, window_width, window_height) {
             (Some(x), Some(y), Some(w), Some(h)) => {
-                SavedWindowPlacement::new(x, y, w, h, window_maximized, window_display)
+                SavedWindowPlacement::new(x, y, w, h, window_maximized, window_display).map(|p| {
+                    p.with_minimized(window_minimized)
+                        .with_z_order(window_z_order)
+                })
             }
             _ => None,
         };
@@ -280,6 +310,12 @@ impl SavedWindowSession {
                 "window_x = {}\nwindow_y = {}\nwindow_width = {}\nwindow_height = {}\nwindow_maximized = {}\n",
                 win.x, win.y, win.width, win.height, win.maximized
             ));
+            if win.minimized {
+                out.push_str("window_minimized = true\n");
+            }
+            if let Some(z_order) = win.z_order {
+                out.push_str(&format!("window_z_order = {z_order}\n"));
+            }
             if let Some(ref display_uuid) = win.display_uuid
                 && !display_uuid.is_empty()
             {
@@ -600,9 +636,22 @@ mod tests {
 
         let session = SavedSession::from_browser_state_and_window(&state, Some(win.clone()));
         let serialized = session.serialize();
+        assert!(!serialized.contains("window_minimized"));
         let parsed = SavedSession::parse(&serialized);
         assert_eq!(parsed, session);
         assert_eq!(parsed.window, Some(win.clone()));
+
+        let minimized_win = win.clone().with_minimized(true).with_z_order(Some(2));
+        let minimized_session =
+            SavedSession::from_browser_state_and_window(&state, Some(minimized_win.clone()));
+        let minimized_raw = minimized_session.serialize();
+        assert!(minimized_raw.contains("window_minimized = true\n"));
+        assert!(minimized_raw.contains("window_z_order = 2\n"));
+        assert_eq!(SavedSession::parse(&minimized_raw), minimized_session);
+        assert_eq!(
+            SavedSession::parse(&minimized_raw).window,
+            Some(minimized_win)
+        );
 
         // Window-only session (no tabs) must still round-trip `load_window_from_file`
         let window_only = SavedSession {
