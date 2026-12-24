@@ -333,6 +333,78 @@ impl VetraWindow {
         .detach();
     }
 
+    pub(super) fn open_before_unload_dialog(
+        &mut self,
+        tab_id: TabId,
+        is_reload: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_before_unload_tab = Some(tab_id);
+        let weak_proceed = cx.entity().downgrade();
+        let on_proceed = Rc::new(move |app: &mut App| {
+            let weak = weak_proceed.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.active_before_unload_tab == Some(tab_id) {
+                        this.active_before_unload_tab = None;
+                    }
+                    this.dismiss_modal_confirm_dialog(cx);
+                    // Inside a batch close (multiple tabs / window close / multi-window exit),
+                    // release Chromium immediately with `proceed = false` so:
+                    // 1. A renderer process shared across tabs or cross-origin iframes (like MDN's
+                    //    live-sample iframe) is never frozen while waiting for the next tab's
+                    //    prompt (which otherwise hits Chromium's 500ms beforeunload hang timeout
+                    //    and silently skips the dialog).
+                    // 2. Chromium never marks this tab as already confirmed, so cancelling any
+                    //    later prompt guarantees every tab asks again on the next close attempt.
+                    let in_batch = !is_reload
+                        && this
+                            .active_close_batch
+                            .as_ref()
+                            .is_some_and(|b| b.waiting_tab == Some(tab_id));
+                    if in_batch {
+                        let _ = this.engine.respond_before_unload(tab_id, false);
+                        if let Some(batch) = this.active_close_batch.as_mut() {
+                            batch.waiting_tab = None;
+                            batch.approved.push(tab_id);
+                        }
+                        this.advance_close_batch(cx);
+                    } else {
+                        let _ = this.engine.respond_before_unload(tab_id, true);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        });
+
+        let weak_cancel = cx.entity().downgrade();
+        let on_cancel = Rc::new(move |app: &mut App| {
+            let weak = weak_cancel.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.active_before_unload_tab == Some(tab_id) {
+                        this.active_before_unload_tab = None;
+                    }
+                    this.dismiss_modal_confirm_dialog(cx);
+                    let _ = this.engine.respond_before_unload(tab_id, false);
+                    this.cancel_close_batch(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        });
+
+        let spec = ModalConfirmSpec::before_unload(
+            self.settings.language,
+            is_reload,
+            on_proceed,
+            on_cancel,
+        );
+        self.open_modal_confirm_dialog(spec, window, cx);
+    }
+
     pub(super) fn open_close_confirm_dialog(
         &mut self,
         window: &mut Window,
@@ -343,9 +415,8 @@ impl VetraWindow {
             let weak = weak_close_win.clone();
             app.spawn(async move |cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.confirmed_single_window_close = true;
                     this.close_close_confirm_dialog(cx);
-                    this.close_current_window(false, cx);
+                    this.request_close_window(cx);
                 });
             })
             .detach();

@@ -65,6 +65,41 @@ impl ModalConfirmSpec {
             initial_focus: 1,
         }
     }
+
+    pub fn before_unload(
+        language: Language,
+        is_reload: bool,
+        on_proceed: Rc<dyn Fn(&mut App)>,
+        on_cancel: Rc<dyn Fn(&mut App)>,
+    ) -> Self {
+        let strings = language.strings();
+        let (title, action_label) = if is_reload {
+            (
+                strings.before_unload_reload_title,
+                strings.before_unload_reload,
+            )
+        } else {
+            (
+                strings.before_unload_leave_title,
+                strings.before_unload_leave,
+            )
+        };
+        Self {
+            dialog_id: "before-unload-dialog",
+            title: SharedString::from(title),
+            message: SharedString::from(strings.before_unload_message),
+            cancel_id: "before-unload-cancel",
+            cancel_label: SharedString::from(strings.close_confirm_cancel),
+            on_cancel,
+            actions: vec![ModalConfirmActionSpec {
+                id: "before-unload-proceed",
+                label: SharedString::from(action_label),
+                variant: ButtonVariant::Danger,
+                on_confirm: on_proceed,
+            }],
+            initial_focus: 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

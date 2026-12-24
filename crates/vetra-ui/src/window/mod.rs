@@ -719,6 +719,25 @@ struct ClosingTabVisual {
     favicon: Option<Arc<RenderImage>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CloseBatchKind {
+    /// Close only the targeted tabs (closing the window if the last tab is closed).
+    TabsOnly,
+    /// Close the window once every tab has approved closing; keep all tabs intact on cancel.
+    CloseWindow,
+    /// Approve every tab in this window for a multi-window exit/restart; keep all tabs alive
+    /// until every open window approves (or release them all on cancel).
+    ExitApproval,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CloseBatch {
+    pub(super) kind: CloseBatchKind,
+    pub(super) waiting_tab: Option<TabId>,
+    pub(super) remaining: std::collections::VecDeque<TabId>,
+    pub(super) approved: Vec<TabId>,
+}
+
 struct VetraWindow {
     state: BrowserState,
     stylesheet: StyleSheet,
@@ -800,6 +819,9 @@ struct VetraWindow {
     close_confirm_scrim_hwnd: usize,
     closing_confirm_window: Option<WindowHandle<CloseConfirmDialogView>>,
     closing_confirm_scrim_cell: Option<Rc<Cell<usize>>>,
+    active_before_unload_tab: Option<TabId>,
+    active_close_batch: Option<CloseBatch>,
+    exit_approved_tabs: Vec<TabId>,
     confirmed_single_window_close: bool,
     popup_dismiss_watcher_gen: u64,
     right_pressed_tab: Option<TabId>,
@@ -1053,13 +1075,21 @@ impl VetraWindow {
                         let hub = this.window_hub.borrow();
                         (hub.windows.len(), hub.exiting_all)
                     };
-                    if this.confirmed_single_window_close || exiting_all || open_count <= 1 {
+                    if this.confirmed_single_window_close || exiting_all {
                         this.close_close_confirm_dialog(cx);
                         this.prepare_for_window_close(window, cx);
                         true
-                    } else {
+                    } else if open_count > 1 {
                         this.open_close_confirm_dialog(window, cx);
                         false
+                    } else if this.has_live_attached_web_tabs() {
+                        let all_tabs: Vec<TabId> = this.state.tabs.iter().map(|t| t.id).collect();
+                        this.begin_close_batch(all_tabs, CloseBatchKind::CloseWindow, cx);
+                        false
+                    } else {
+                        this.close_close_confirm_dialog(cx);
+                        this.prepare_for_window_close(window, cx);
+                        true
                     }
                 })
                 .unwrap_or(true)
@@ -1204,6 +1234,9 @@ impl VetraWindow {
             close_confirm_scrim_hwnd: 0,
             closing_confirm_window: None,
             closing_confirm_scrim_cell: None,
+            active_before_unload_tab: None,
+            active_close_batch: None,
+            exit_approved_tabs: Vec::new(),
             confirmed_single_window_close: false,
             popup_dismiss_watcher_gen: 0,
             right_pressed_tab: None,

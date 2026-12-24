@@ -212,4 +212,9 @@ pub(super) const EN_STRINGS: UiStrings = UiStrings {
     close_confirm_close_window: "Close window",
     close_confirm_exit_browser: "Exit browser",
     close_confirm_cancel: "Cancel",
+    before_unload_leave_title: "Leave site?",
+    before_unload_reload_title: "Reload site?",
+    before_unload_message: "Changes you made may not be saved.",
+    before_unload_leave: "Leave",
+    before_unload_reload: "Reload",
 };

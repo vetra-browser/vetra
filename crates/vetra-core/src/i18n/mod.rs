@@ -210,6 +210,11 @@ pub struct UiStrings {
     pub close_confirm_close_window: &'static str,
     pub close_confirm_exit_browser: &'static str,
     pub close_confirm_cancel: &'static str,
+    pub before_unload_leave_title: &'static str,
+    pub before_unload_reload_title: &'static str,
+    pub before_unload_message: &'static str,
+    pub before_unload_leave: &'static str,
+    pub before_unload_reload: &'static str,
 }
 
 impl Language {

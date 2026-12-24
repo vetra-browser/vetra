@@ -57,14 +57,30 @@ pub(crate) fn configure_child_window_style(window_info: &mut WindowInfo, is_acti
     }
 }
 
+pub(crate) fn is_hwnd_self_visible(raw: usize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = raw as HWND;
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return false;
+        }
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+        (style & (WS_VISIBLE as isize)) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = raw;
+        false
+    }
+}
+
 pub(crate) fn is_browser_window_self_visible(browser: &Browser) -> bool {
     #[cfg(target_os = "windows")]
     {
         let Some(hwnd) = browser_child_hwnd(browser) else {
             return false;
         };
-        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
-        (style & (WS_VISIBLE as isize)) != 0
+        is_hwnd_self_visible(hwnd as usize)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -73,22 +89,17 @@ pub(crate) fn is_browser_window_self_visible(browser: &Browser) -> bool {
     }
 }
 
-pub(crate) fn evacuate_focus_from_inactive_browser(
-    parent: Option<cef::sys::cef_window_handle_t>,
-    browser: &Browser,
-) {
+pub(crate) fn evacuate_focus_from_hwnd(parent: Option<cef::sys::cef_window_handle_t>, raw: usize) {
     #[cfg(target_os = "windows")]
     {
         let Some(parent) = parent else {
             return;
         };
         let parent_hwnd = parent.0 as HWND;
-        if parent_hwnd.is_null() {
+        let hwnd = raw as HWND;
+        if parent_hwnd.is_null() || hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
             return;
         }
-        let Some(hwnd) = browser_child_hwnd(browser) else {
-            return;
-        };
         unsafe {
             let focused = GetFocus();
             if !focused.is_null()
@@ -99,6 +110,23 @@ pub(crate) fn evacuate_focus_from_inactive_browser(
                 SetFocus(parent_hwnd);
             }
         }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (parent, raw);
+    }
+}
+
+pub(crate) fn evacuate_focus_from_inactive_browser(
+    parent: Option<cef::sys::cef_window_handle_t>,
+    browser: &Browser,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(hwnd) = browser_child_hwnd(browser) else {
+            return;
+        };
+        evacuate_focus_from_hwnd(parent, hwnd as usize);
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -157,16 +185,13 @@ pub(crate) fn show_browser_window_top(browser: &Browser, rect: ViewportRect) {
     }
 }
 
-pub(crate) fn keep_browser_window_underneath(
-    browser: &Browser,
-    rect: ViewportRect,
-    viewport_changed: bool,
-) {
+pub(crate) fn keep_hwnd_underneath(raw: usize, rect: ViewportRect, viewport_changed: bool) {
     #[cfg(target_os = "windows")]
     {
-        let Some(hwnd) = browser_child_hwnd(browser) else {
+        let hwnd = raw as HWND;
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
             return;
-        };
+        }
         let style_changed = strip_clip_siblings_style(hwnd);
         if style_changed || viewport_changed {
             let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
@@ -188,7 +213,45 @@ pub(crate) fn keep_browser_window_underneath(
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = (raw, rect, viewport_changed);
+    }
+}
+
+pub(crate) fn keep_browser_window_underneath(
+    browser: &Browser,
+    rect: ViewportRect,
+    viewport_changed: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(hwnd) = browser_child_hwnd(browser) else {
+            return;
+        };
+        keep_hwnd_underneath(hwnd as usize, rect, viewport_changed);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
         let _ = (browser, rect, viewport_changed);
+    }
+}
+
+pub(crate) fn hide_hwnd(raw: usize) {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = raw as HWND;
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return;
+        }
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            if (style & (WS_VISIBLE as isize)) != 0 {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = raw;
     }
 }
 
@@ -198,12 +261,7 @@ pub(crate) fn hide_browser_window(browser: &Browser) {
         let Some(hwnd) = browser_child_hwnd(browser) else {
             return;
         };
-        unsafe {
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            if (style & (WS_VISIBLE as isize)) != 0 {
-                ShowWindow(hwnd, SW_HIDE);
-            }
-        }
+        hide_hwnd(hwnd as usize);
     }
     #[cfg(not(target_os = "windows"))]
     {

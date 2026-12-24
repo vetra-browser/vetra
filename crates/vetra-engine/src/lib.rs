@@ -265,6 +265,16 @@ pub enum EngineEvent {
     FullscreenExitRequested {
         tab_id: TabId,
     },
+    BeforeUnloadRequested {
+        tab_id: TabId,
+        is_reload: bool,
+    },
+    BeforeUnloadDismissed {
+        tab_id: TabId,
+    },
+    TabCloseApproved {
+        tab_id: TabId,
+    },
     HotkeyIntercepted {
         shortcut: String,
     },
@@ -390,6 +400,26 @@ pub trait WebEngine {
     /// Destroys the underlying web view / renderer process resources for `tab_id`.
     /// Metadata stays in `vetra-core`, so the tab can be seamlessly recreated later.
     fn unload_tab(&self, tab_id: TabId) -> Result<(), EngineError>;
+
+    /// Requests closing `tab_id` while allowing JavaScript `beforeunload` handlers to prompt.
+    /// Backends that support `beforeunload` emit `BeforeUnloadRequested` if the page asks to
+    /// stay, and `TabCloseApproved` once closing is allowed to proceed.
+    fn request_close_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
+        self.unload_tab(tab_id)
+    }
+
+    /// Responds to a pending `BeforeUnloadRequested` prompt (`proceed = true` to leave/reload,
+    /// `false` to stay on the page).
+    fn respond_before_unload(&self, tab_id: TabId, proceed: bool) -> Result<(), EngineError> {
+        let _ = (tab_id, proceed);
+        Ok(())
+    }
+
+    /// Cancels a pending or previously approved `request_close_tab` without tearing down the tab
+    /// (used when a later tab in a sequential close batch is cancelled via `beforeunload`).
+    fn cancel_close_tab(&self, tab_id: TabId) {
+        let _ = tab_id;
+    }
 
     /// Returns native keyboard focus from the embedded webview back to the host UI window.
     fn focus_host(&self) -> Result<(), EngineError> {
@@ -526,6 +556,18 @@ impl WebEngine for HostEngine {
         self.inner.unload_tab(tab_id)
     }
 
+    fn request_close_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
+        self.inner.request_close_tab(tab_id)
+    }
+
+    fn respond_before_unload(&self, tab_id: TabId, proceed: bool) -> Result<(), EngineError> {
+        self.inner.respond_before_unload(tab_id, proceed)
+    }
+
+    fn cancel_close_tab(&self, tab_id: TabId) {
+        self.inner.cancel_close_tab(tab_id);
+    }
+
     fn focus_host(&self) -> Result<(), EngineError> {
         self.inner.focus_host_for(self.host_id)
     }
@@ -644,6 +686,13 @@ impl WebEngine for StubEngine {
 
     fn unload_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
         self.state.borrow_mut().live_tabs.remove(&tab_id);
+        Ok(())
+    }
+
+    fn request_close_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
+        let mut st = self.state.borrow_mut();
+        st.live_tabs.remove(&tab_id);
+        st.events.push(EngineEvent::TabCloseApproved { tab_id });
         Ok(())
     }
 

@@ -212,4 +212,9 @@ pub(super) const RU_STRINGS: UiStrings = UiStrings {
     close_confirm_close_window: "Закрыть окно",
     close_confirm_exit_browser: "Выйти из браузера",
     close_confirm_cancel: "Отмена",
+    before_unload_leave_title: "Покинуть сайт?",
+    before_unload_reload_title: "Перезагрузить сайт?",
+    before_unload_message: "Внесённые изменения могут не сохраниться.",
+    before_unload_leave: "Покинуть",
+    before_unload_reload: "Перезагрузить",
 };

@@ -101,7 +101,9 @@ vetra.log("smoke-close-ok");
             break;
         }
         let log = session.stdout();
-        if log.contains("smoke-close-ok") && log.contains("Unloading tab: closing CEF browser host")
+        if log.contains("smoke-close-ok")
+            && (log.contains("Requesting CEF try_close_browser")
+                || log.contains("Unloading tab: closing CEF browser host"))
         {
             let since = *done_at.get_or_insert_with(Instant::now);
             if since.elapsed() >= Duration::from_millis(400) {
@@ -122,7 +124,8 @@ vetra.log("smoke-close-ok");
         "expected init.js hot-reload to fire\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
-        stdout.contains("Unloading tab: closing CEF browser host"),
+        stdout.contains("Requesting CEF try_close_browser")
+            || stdout.contains("Unloading tab: closing CEF browser host"),
         "expected real CEF browser close to execute\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
@@ -208,7 +211,8 @@ vetra.log("smoke-lifecycle-ok");
         "expected full lifecycle script to complete\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
-        stdout.contains("Unloading tab: closing CEF browser host"),
+        stdout.contains("Requesting CEF try_close_browser")
+            || stdout.contains("Unloading tab: closing CEF browser host"),
         "expected real CEF browser close during lifecycle\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
@@ -437,4 +441,442 @@ vetra.log("smoke-switch-closed-tab0");
         "vetra hung on graceful window close (WM_CLOSE)\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert_no_fatal_logs("tab switch smoke test", &stdout, &stderr);
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn beforeunload_keeps_tab_open_until_confirmed_with_cef() {
+    use crate::common::{LocalHttpServer, focus_and_press_cef_key};
+
+    let _live_guard = lock_live_smoke();
+    let mut server = LocalHttpServer::start(|path| match path {
+        "/" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html>
+<html><body>
+<input id="field" type="text" autofocus />
+<script>
+window.addEventListener("beforeunload", (e) => {
+  e.preventDefault();
+  e.returnValue = "";
+});
+</script>
+</body></html>"#
+                .to_vec(),
+        ),
+        _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+    });
+    let page_url = server.url("/");
+
+    let work_dir = SmokeWorkDir::new("beforeunload");
+    work_dir.write_profile(
+        "session.cfg",
+        format!("active_index = 0\ntab = 0\t{page_url}\tBeforeUnload\n"),
+    );
+
+    let mut session = VetraSession::spawn(&work_dir, "cef");
+    let pid = session.pid();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < ready_deadline {
+        if !session.is_running() {
+            break;
+        }
+        let log = session.stdout();
+        if log.contains("GPUI window opened") && log.contains("TabId(1) loading=false") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    // Capture the main browser HWND before the `beforeunload` modal popup opens (both are `Zed::Window`).
+    let main_gpui_hwnd = find_live_gpui_window_hwnd(pid);
+
+    // Trigger user activation in the page so Chromium honors the `beforeunload` handler.
+    // Click inside the input and send a real character (`'a'`), retrying briefly until Aura's
+    // render widget surface is ready.
+    const VK_A: usize = 0x41;
+    std::thread::sleep(Duration::from_millis(350));
+    {
+        use crate::common::{find_cef_widget_child_hwnd, post_left_click};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
+        };
+        let cef_hwnd = find_cef_widget_child_hwnd(main_gpui_hwnd);
+        if !cef_hwnd.is_null() {
+            post_left_click(cef_hwnd, 40, 24);
+            std::thread::sleep(Duration::from_millis(60));
+            unsafe {
+                let _ = PostMessageW(cef_hwnd, WM_KEYDOWN, VK_A, 0x001E_0001);
+                let _ = PostMessageW(cef_hwnd, WM_CHAR, 'a' as usize, 0x001E_0001);
+                let _ = PostMessageW(cef_hwnd, WM_KEYUP, VK_A, 0xC01E_0001u32 as isize);
+            }
+        } else {
+            let _ = focus_and_press_cef_key(pid, VK_A, 0x001E_0001);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Request closing the active tab; it must remain open and trigger the custom modal instead
+    // of closing before the user answers the confirmation dialog.
+    work_dir.write_profile(
+        "init.js",
+        r#"
+vetra.tabs.closeActive();
+vetra.log("smoke-beforeunload-close-requested");
+"#,
+    );
+
+    let prompt_deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_prompt = false;
+    let mut saw_modal_window = false;
+    while Instant::now() < prompt_deadline {
+        if !session.is_running() {
+            break;
+        }
+        if session
+            .stdout()
+            .contains("CEF requested beforeunload confirmation")
+        {
+            saw_prompt = true;
+            if crate::common::find_all_gpui_window_hwnds(pid).len() >= 2 {
+                saw_modal_window = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    let modal_hwnd = crate::common::find_all_gpui_window_hwnds(pid)
+        .into_iter()
+        .find(|h| *h != main_gpui_hwnd)
+        .unwrap_or(std::ptr::null_mut());
+    let still_alive_after_prompt = session.is_running();
+    let exited_cleanly = if still_alive_after_prompt && !modal_hwnd.is_null() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
+        const VK_RETURN: usize = 0x0D;
+        std::thread::sleep(Duration::from_millis(120));
+        unsafe {
+            let _ = PostMessageW(modal_hwnd, WM_KEYDOWN, VK_RETURN, 0x001C_0001);
+            let _ = PostMessageW(modal_hwnd, WM_KEYUP, VK_RETURN, 0xC01C_0001u32 as isize);
+        }
+        session
+            .wait_for_exit(Duration::from_secs(6))
+            .is_some_and(|s| s.success())
+    } else {
+        false
+    };
+    let (stdout, stderr) = session.finish_and_read_logs();
+    server.stop();
+
+    assert!(
+        stdout.contains("smoke-beforeunload-close-requested"),
+        "expected init.js closeActive() call to execute\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        saw_prompt,
+        "expected CEF on_before_unload_dialog to fire instead of closing tab immediately\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        saw_modal_window,
+        "expected Vetra beforeunload modal dialog window to open\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        still_alive_after_prompt,
+        "expected browser tab and window to remain open while beforeunload dialog is shown\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        exited_cleanly,
+        "expected confirming Leave on beforeunload dialog to close the last tab and exit cleanly\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_no_fatal_logs("beforeunload smoke test", &stdout, &stderr);
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn beforeunload_blocks_window_close_until_confirmed_with_cef() {
+    use crate::common::{
+        LocalHttpServer, find_all_gpui_window_hwnds, find_cef_widget_child_hwnd,
+        find_live_gpui_window_hwnd, post_left_click,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+    };
+
+    let _live_guard = lock_live_smoke();
+    let mut server = LocalHttpServer::start(|path| match path {
+        "/clean" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            b"<!doctype html><html><head><title>Clean Tab</title></head><body>clean</body></html>"
+                .to_vec(),
+        ),
+        _ => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html>
+<html>
+<head><title>Dirty Tab</title></head>
+<body>
+<input id="f" autofocus />
+<script>
+window.addEventListener('beforeunload', (e) => {
+  e.preventDefault();
+  e.returnValue = '';
+});
+</script>
+</body>
+</html>"#
+                .to_vec(),
+        ),
+    });
+
+    let work_dir = SmokeWorkDir::new("beforeunload-window-close");
+    let clean_url = server.url("/clean");
+    let dirty_url = server.url("/dirty");
+    work_dir.write_profile(
+        "session.cfg",
+        format!(
+            "active_index = 1\ntab = 0\t{clean_url}\tClean Tab\ntab = 0\t{dirty_url}\tDirty Tab\n"
+        ),
+    );
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nunload_background_tabs_on_startup = false\nauto_load_unloaded_tabs = true\n",
+    );
+
+    let mut session = VetraSession::spawn(&work_dir, "cef");
+    let pid = session.pid();
+
+    // Wait for the dirty tab to finish loading.
+    let load_deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < load_deadline {
+        if session.stdout().contains("title=\"Dirty Tab\"")
+            || session.stdout().contains("Main frame finished loading")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    let main_gpui_hwnd = find_live_gpui_window_hwnd(pid);
+    assert!(
+        !main_gpui_hwnd.is_null(),
+        "expected main browser window HWND"
+    );
+
+    // Trigger user activation on the dirty tab so Chromium honors `beforeunload`.
+    const VK_A: usize = 0x41;
+    std::thread::sleep(Duration::from_millis(350));
+    let cef_hwnd = find_cef_widget_child_hwnd(main_gpui_hwnd);
+    if !cef_hwnd.is_null() {
+        post_left_click(cef_hwnd, 40, 24);
+        std::thread::sleep(Duration::from_millis(60));
+        unsafe {
+            let _ = PostMessageW(cef_hwnd, WM_KEYDOWN, VK_A, 0x001E_0001);
+            let _ = PostMessageW(cef_hwnd, WM_CHAR, 'a' as usize, 0x001E_0001);
+            let _ = PostMessageW(cef_hwnd, WM_KEYUP, VK_A, 0xC01E_0001u32 as isize);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Close the main window directly via WM_CLOSE (simulates clicking X / Alt+F4).
+    // Tab 0 (clean) approves first, then Tab 1 (dirty) must block closing with a modal dialog.
+    unsafe {
+        let _ = PostMessageW(main_gpui_hwnd, WM_CLOSE, 0, 0);
+    }
+
+    let prompt_deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_prompt = false;
+    let mut saw_modal_window = false;
+    while Instant::now() < prompt_deadline {
+        if !session.is_running() {
+            break;
+        }
+        if session
+            .stdout()
+            .contains("CEF requested beforeunload confirmation")
+        {
+            saw_prompt = true;
+            if find_all_gpui_window_hwnds(pid).len() >= 2 {
+                saw_modal_window = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    let modal_hwnd = find_all_gpui_window_hwnds(pid)
+        .into_iter()
+        .find(|h| *h != main_gpui_hwnd)
+        .unwrap_or(std::ptr::null_mut());
+    let still_alive_after_prompt = session.is_running();
+    let exited_cleanly = if still_alive_after_prompt && !modal_hwnd.is_null() {
+        const VK_RETURN: usize = 0x0D;
+        std::thread::sleep(Duration::from_millis(120));
+        unsafe {
+            let _ = PostMessageW(modal_hwnd, WM_KEYDOWN, VK_RETURN, 0x001C_0001);
+            let _ = PostMessageW(modal_hwnd, WM_KEYUP, VK_RETURN, 0xC01C_0001u32 as isize);
+        }
+        session
+            .wait_for_exit(Duration::from_secs(6))
+            .is_some_and(|s| s.success())
+    } else {
+        false
+    };
+    let (stdout, stderr) = session.finish_and_read_logs();
+    server.stop();
+
+    assert!(
+        saw_prompt,
+        "expected WM_CLOSE to trigger CEF beforeunload confirmation\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        saw_modal_window,
+        "expected Vetra beforeunload modal dialog window to open on WM_CLOSE\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        still_alive_after_prompt,
+        "expected browser window to stay open while beforeunload dialog is shown\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        exited_cleanly,
+        "expected confirming Leave on beforeunload dialog to finish closing the window cleanly\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_no_fatal_logs("beforeunload window close smoke test", &stdout, &stderr);
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn beforeunload_two_dirty_tabs_both_prompt_on_window_close_with_cef() {
+    use crate::common::{
+        LocalHttpServer, find_all_gpui_window_hwnds, find_cef_widget_child_hwnd,
+        find_live_gpui_window_hwnd, post_left_click,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+    };
+
+    let _live_guard = lock_live_smoke();
+    let mut server = LocalHttpServer::start(|_path| {
+        (
+            "200 OK",
+            "text/html; charset=utf-8",
+            br#"<!doctype html>
+<html>
+<head><title>Dirty Tab</title></head>
+<body>
+<input id="f" autofocus />
+<script>
+window.addEventListener('beforeunload', (e) => {
+  e.preventDefault();
+  e.returnValue = '';
+});
+</script>
+</body>
+</html>"#
+                .to_vec(),
+        )
+    });
+
+    let work_dir = SmokeWorkDir::new("beforeunload-two-dirty");
+    let dirty_url = server.url("/dirty");
+    work_dir.write_profile(
+        "session.cfg",
+        format!("active_index = 1\ntab = 0\t{dirty_url}\tDirty 1\ntab = 0\t{dirty_url}\tDirty 2\n"),
+    );
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nunload_background_tabs_on_startup = false\nauto_load_unloaded_tabs = true\n",
+    );
+
+    let mut session = VetraSession::spawn(&work_dir, "cef");
+    let pid = session.pid();
+
+    let load_deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < load_deadline {
+        if session.stdout().matches("loading=false").count() >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    let main_gpui_hwnd = find_live_gpui_window_hwnd(pid);
+    const VK_A: usize = 0x41;
+    const VK_RETURN: usize = 0x0D;
+    let activate_and_type = |hwnd| {
+        let cef_hwnd = find_cef_widget_child_hwnd(hwnd);
+        if !cef_hwnd.is_null() {
+            post_left_click(cef_hwnd, 40, 24);
+            std::thread::sleep(Duration::from_millis(80));
+            unsafe {
+                let _ = PostMessageW(cef_hwnd, WM_KEYDOWN, VK_A, 0x001E_0001);
+                let _ = PostMessageW(cef_hwnd, WM_CHAR, 'a' as usize, 0x001E_0001);
+                let _ = PostMessageW(cef_hwnd, WM_KEYUP, VK_A, 0xC01E_0001u32 as isize);
+            }
+            std::thread::sleep(Duration::from_millis(180));
+        }
+    };
+
+    // Dirty tab 2 (currently active).
+    std::thread::sleep(Duration::from_millis(250));
+    activate_and_type(main_gpui_hwnd);
+
+    // Switch to tab 1 via init.js and dirty it too.
+    work_dir.write_profile("init.js", "vetra.tabs.activate(0);\n");
+    std::thread::sleep(Duration::from_millis(350));
+    activate_and_type(main_gpui_hwnd);
+
+    // Now close the window via WM_CLOSE: tab 1 should prompt first.
+    unsafe {
+        let _ = PostMessageW(main_gpui_hwnd, WM_CLOSE, 0, 0);
+    }
+
+    let wait_for_prompts = |session: &mut VetraSession, expected: usize, secs: u64| -> bool {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline {
+            if !session.is_running() {
+                break;
+            }
+            if session
+                .stdout()
+                .matches("CEF requested beforeunload confirmation")
+                .count()
+                >= expected
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        false
+    };
+
+    let saw_first = wait_for_prompts(&mut session, 1, 6);
+    if saw_first {
+        std::thread::sleep(Duration::from_millis(160));
+        if let Some(modal_hwnd) = find_all_gpui_window_hwnds(pid)
+            .into_iter()
+            .find(|h| *h != main_gpui_hwnd)
+        {
+            unsafe {
+                let _ = PostMessageW(modal_hwnd, WM_KEYDOWN, VK_RETURN, 0x001C_0001);
+                let _ = PostMessageW(modal_hwnd, WM_KEYUP, VK_RETURN, 0xC01C_0001u32 as isize);
+            }
+        }
+    }
+
+    let saw_second = wait_for_prompts(&mut session, 2, 6);
+    let (stdout, stderr) = session.finish_and_read_logs();
+    server.stop();
+
+    assert!(
+        saw_first,
+        "expected first dirty tab to prompt beforeunload\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        saw_second,
+        "expected second dirty tab to prompt beforeunload while first is deferred\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_no_fatal_logs("beforeunload two dirty tabs", &stdout, &stderr);
 }

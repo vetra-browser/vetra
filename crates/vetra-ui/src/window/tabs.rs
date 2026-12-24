@@ -361,6 +361,194 @@ impl VetraWindow {
         cx.notify();
     }
 
+    pub(super) fn is_live_attached_web_tab(&self, id: TabId) -> bool {
+        *self.host_attached.borrow()
+            && self
+                .state
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .is_some_and(|t| !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded)
+    }
+
+    pub(super) fn has_live_attached_web_tabs(&self) -> bool {
+        *self.host_attached.borrow()
+            && self
+                .state
+                .tabs
+                .iter()
+                .any(|t| !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded)
+    }
+
+    pub(super) fn request_close_window(&mut self, cx: &mut Context<Self>) {
+        if self
+            .active_close_batch
+            .as_ref()
+            .is_some_and(|b| b.kind == CloseBatchKind::CloseWindow)
+        {
+            return;
+        }
+        if !self.has_live_attached_web_tabs() {
+            self.confirmed_single_window_close = true;
+            self.close_current_window(false, cx);
+            return;
+        }
+        let all_tabs: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
+        self.begin_close_batch(all_tabs, CloseBatchKind::CloseWindow, cx);
+    }
+
+    pub(super) fn begin_close_batch(
+        &mut self,
+        tabs: Vec<TabId>,
+        kind: CloseBatchKind,
+        cx: &mut Context<Self>,
+    ) {
+        let mut unique = Vec::with_capacity(tabs.len());
+        for id in tabs {
+            if self.state.tabs.iter().any(|t| t.id == id) && !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() {
+            if kind == CloseBatchKind::CloseWindow {
+                self.confirmed_single_window_close = true;
+                self.close_current_window(false, cx);
+            }
+            return;
+        }
+        // Fast path when no targeted tab can trigger `beforeunload`.
+        if !unique.iter().any(|id| self.is_live_attached_web_tab(*id)) {
+            match kind {
+                CloseBatchKind::CloseWindow => {
+                    self.confirmed_single_window_close = true;
+                    self.close_current_window(false, cx);
+                }
+                CloseBatchKind::TabsOnly => {
+                    self.finalize_close_batch_tabs(&unique, cx);
+                }
+                CloseBatchKind::ExitApproval => {
+                    self.exit_approved_tabs = unique;
+                    self.on_window_exit_approved(cx);
+                }
+            }
+            return;
+        }
+        // Replace any previously active batch cleanly by releasing its tabs first.
+        self.cancel_close_batch(cx);
+        self.active_close_batch = Some(CloseBatch {
+            kind,
+            waiting_tab: None,
+            remaining: std::collections::VecDeque::from(unique),
+            approved: Vec::new(),
+        });
+        self.advance_close_batch(cx);
+    }
+
+    pub(super) fn advance_close_batch(&mut self, cx: &mut Context<Self>) {
+        loop {
+            let next = match self.active_close_batch.as_mut() {
+                Some(batch) if batch.waiting_tab.is_none() => batch.remaining.pop_front(),
+                _ => return,
+            };
+            let Some(tab_id) = next else {
+                let Some(batch) = self.active_close_batch.take() else {
+                    return;
+                };
+                match batch.kind {
+                    CloseBatchKind::CloseWindow => {
+                        self.confirmed_single_window_close = true;
+                        self.close_current_window(false, cx);
+                    }
+                    CloseBatchKind::TabsOnly => {
+                        self.finalize_close_batch_tabs(&batch.approved, cx);
+                    }
+                    CloseBatchKind::ExitApproval => {
+                        self.exit_approved_tabs = batch.approved;
+                        self.on_window_exit_approved(cx);
+                    }
+                }
+                return;
+            };
+            if !self.state.tabs.iter().any(|t| t.id == tab_id) {
+                continue;
+            }
+            if self.is_live_attached_web_tab(tab_id) {
+                if let Some(batch) = self.active_close_batch.as_mut() {
+                    batch.waiting_tab = Some(tab_id);
+                }
+                let _ = self.engine.request_close_tab(tab_id);
+                return;
+            }
+            if let Some(batch) = self.active_close_batch.as_mut() {
+                batch.approved.push(tab_id);
+            }
+        }
+    }
+
+    pub(super) fn cancel_close_batch(&mut self, cx: &mut Context<Self>) {
+        let Some(batch) = self.active_close_batch.take() else {
+            return;
+        };
+        if let Some(waiting) = batch.waiting_tab {
+            self.engine.cancel_close_tab(waiting);
+        }
+        for approved in batch.approved {
+            self.engine.cancel_close_tab(approved);
+        }
+        if batch.kind == CloseBatchKind::ExitApproval {
+            self.cancel_exit_all_batch(cx);
+        }
+    }
+
+    pub(super) fn release_exit_approved_tabs(&mut self) {
+        for tab_id in self.exit_approved_tabs.drain(..) {
+            self.engine.cancel_close_tab(tab_id);
+        }
+    }
+
+    fn finalize_close_batch_tabs(&mut self, ids: &[TabId], cx: &mut Context<Self>) {
+        let existing: Vec<TabId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.state.tabs.iter().any(|t| t.id == *id))
+            .collect();
+        if existing.is_empty() {
+            return;
+        }
+        if existing.len() == 1 {
+            self.finalize_close_tab(existing[0], cx);
+            return;
+        }
+        if existing.len() >= self.state.tabs.len() {
+            for id in &existing {
+                let _ = self.engine.unload_tab(*id);
+            }
+            self.confirmed_single_window_close = true;
+            self.close_current_window(true, cx);
+            return;
+        }
+        let prev_active = self.state.active_tab;
+        for id in &existing {
+            self.record_closing_tab(*id);
+            self.tab_active_visit.remove(id);
+            self.tab_favicons.remove(id);
+            self.tab_favicon_opacity.borrow_mut().remove(id);
+            self.tab_bounds.borrow_mut().remove(id);
+            self.tab_slide_offsets.remove(id);
+            if self.tab_drag.is_some_and(|d| d.tab_id == *id) {
+                self.tab_drag = None;
+                self.tab_drag_generation = self.tab_drag_generation.wrapping_add(1);
+            }
+            self.fullscreen.forget_tab(*id);
+            let _ = self.engine.unload_tab(*id);
+            let _ = self
+                .state
+                .close_tab_with_policy(*id, self.settings.auto_load_unloaded_tabs);
+        }
+        self.flush_closed_tabs_to_hub();
+        self.finish_bulk_close_sync(prev_active, cx);
+    }
+
     pub(super) fn close_other_tabs_ui(&mut self, keep_id: TabId, cx: &mut Context<Self>) {
         if !self.state.tabs.iter().any(|t| t.id == keep_id) {
             return;
@@ -372,22 +560,7 @@ impl VetraWindow {
             .filter(|t| t.id != keep_id)
             .map(|t| t.id)
             .collect();
-        if victims.is_empty() {
-            return;
-        }
-        for id in &victims {
-            self.record_closing_tab(*id);
-            self.tab_favicons.remove(id);
-            self.tab_favicon_opacity.borrow_mut().remove(id);
-            self.fullscreen.forget_tab(*id);
-            let _ = self.engine.unload_tab(*id);
-        }
-        let prev_active = self.state.active_tab;
-        let _ = self
-            .state
-            .close_other_tabs(keep_id, self.settings.auto_load_unloaded_tabs);
-        self.flush_closed_tabs_to_hub();
-        self.finish_bulk_close_sync(prev_active, cx);
+        self.begin_close_batch(victims, CloseBatchKind::TabsOnly, cx);
     }
 
     pub(super) fn close_tabs_to_right_ui(&mut self, anchor_id: TabId, cx: &mut Context<Self>) {
@@ -395,22 +568,7 @@ impl VetraWindow {
             return;
         };
         let victims: Vec<TabId> = self.state.tabs[(idx + 1)..].iter().map(|t| t.id).collect();
-        if victims.is_empty() {
-            return;
-        }
-        for id in &victims {
-            self.record_closing_tab(*id);
-            self.tab_favicons.remove(id);
-            self.tab_favicon_opacity.borrow_mut().remove(id);
-            self.fullscreen.forget_tab(*id);
-            let _ = self.engine.unload_tab(*id);
-        }
-        let prev_active = self.state.active_tab;
-        let _ = self
-            .state
-            .close_tabs_to_right(anchor_id, self.settings.auto_load_unloaded_tabs);
-        self.flush_closed_tabs_to_hub();
-        self.finish_bulk_close_sync(prev_active, cx);
+        self.begin_close_batch(victims, CloseBatchKind::TabsOnly, cx);
     }
 
     pub(super) fn execute_tab_context_action(
@@ -483,6 +641,21 @@ impl VetraWindow {
     }
 
     pub(super) fn close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
+        let should_defer = self
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded)
+            && *self.host_attached.borrow();
+        if should_defer {
+            let _ = self.engine.request_close_tab(id);
+            return;
+        }
+        self.finalize_close_tab(id, cx);
+    }
+
+    pub(super) fn finalize_close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
         self.shortcut_edit = ShortcutEditState::Idle;
         self.record_closing_tab(id);
         self.tab_active_visit.remove(&id);

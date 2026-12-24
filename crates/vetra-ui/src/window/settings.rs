@@ -417,9 +417,154 @@ impl VetraWindow {
     pub(super) fn exit_all_windows(
         &mut self,
         restart: bool,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let start = {
+            let mut hub = self.window_hub.borrow_mut();
+            if hub.exiting_all || hub.exit_all_batch.is_some() {
+                false
+            } else {
+                let mut remaining_hosts = std::collections::VecDeque::new();
+                // Check the initiating window first, then the remaining open windows in order.
+                remaining_hosts.push_back(self.host_id);
+                for entry in &hub.windows {
+                    if entry.host_id != self.host_id {
+                        remaining_hosts.push_back(entry.host_id);
+                    }
+                }
+                hub.exit_all_batch = Some(ExitAllBatch {
+                    restart,
+                    waiting_host: None,
+                    remaining_hosts,
+                    approved_hosts: Vec::new(),
+                });
+                true
+            }
+        };
+        if !start {
+            return;
+        }
+        self.close_close_confirm_dialog(cx);
+        self.advance_exit_all_batch(cx);
+    }
+
+    pub(super) fn on_window_exit_approved(&mut self, cx: &mut Context<Self>) {
+        let matches = {
+            let mut hub = self.window_hub.borrow_mut();
+            if let Some(batch) = hub.exit_all_batch.as_mut()
+                && batch.waiting_host == Some(self.host_id)
+            {
+                batch.waiting_host = None;
+                batch.approved_hosts.push(self.host_id);
+                true
+            } else {
+                false
+            }
+        };
+        if matches {
+            self.advance_exit_all_batch(cx);
+        }
+    }
+
+    pub(super) fn cancel_exit_all_batch(&mut self, cx: &mut Context<Self>) {
+        let handles: Vec<WindowHandle<VetraWindow>> = {
+            let mut hub = self.window_hub.borrow_mut();
+            let Some(batch) = hub.exit_all_batch.take() else {
+                return;
+            };
+            hub.windows
+                .iter()
+                .filter(|entry| {
+                    entry.host_id != self.host_id
+                        && (batch.approved_hosts.contains(&entry.host_id)
+                            || batch.waiting_host == Some(entry.host_id))
+                })
+                .map(|entry| entry.handle)
+                .collect()
+        };
+        self.release_exit_approved_tabs();
+        if !handles.is_empty() {
+            cx.spawn(async move |_, cx| {
+                for handle in handles {
+                    let _ = handle.update(cx, |view, _, _| {
+                        view.release_exit_approved_tabs();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn advance_exit_all_batch(&mut self, cx: &mut Context<Self>) {
+        loop {
+            let next_entry = {
+                let mut hub = self.window_hub.borrow_mut();
+                let (waiting, next_host) = match hub.exit_all_batch.as_mut() {
+                    Some(batch) if batch.waiting_host.is_some() => (true, None),
+                    Some(batch) => (false, batch.remaining_hosts.pop_front()),
+                    None => return,
+                };
+                if waiting {
+                    return;
+                }
+                let Some(next_host) = next_host else {
+                    let restart = hub.exit_all_batch.take().is_some_and(|b| b.restart);
+                    drop(hub);
+                    self.perform_exit_all_now(restart, cx);
+                    return;
+                };
+                let handle = hub
+                    .windows
+                    .iter()
+                    .find(|entry| entry.host_id == next_host)
+                    .map(|entry| entry.handle);
+                if let Some(handle) = handle {
+                    if let Some(batch) = hub.exit_all_batch.as_mut() {
+                        batch.waiting_host = Some(next_host);
+                    }
+                    Some((next_host, handle))
+                } else {
+                    None
+                }
+            };
+            let Some((next_host, handle)) = next_entry else {
+                continue;
+            };
+            if next_host == self.host_id {
+                let all_tabs: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
+                self.begin_close_batch(all_tabs, CloseBatchKind::ExitApproval, cx);
+                return;
+            }
+            let hub_for_next = self.window_hub.clone();
+            let weak_self = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let updated = handle.update(cx, |view, win, cx| {
+                    if view.has_live_attached_web_tabs() {
+                        win.activate_window();
+                    }
+                    let all_tabs: Vec<TabId> = view.state.tabs.iter().map(|t| t.id).collect();
+                    view.begin_close_batch(all_tabs, CloseBatchKind::ExitApproval, cx);
+                });
+                if updated.is_err() {
+                    let mut hub = hub_for_next.borrow_mut();
+                    if let Some(batch) = hub.exit_all_batch.as_mut()
+                        && batch.waiting_host == Some(next_host)
+                    {
+                        batch.waiting_host = None;
+                    }
+                    drop(hub);
+                    let _ = weak_self.update(cx, |this, cx| {
+                        this.advance_exit_all_batch(cx);
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+    }
+
+    fn perform_exit_all_now(&mut self, restart: bool, cx: &mut Context<Self>) {
         let already_exiting = {
             let mut hub = self.window_hub.borrow_mut();
             if hub.exiting_all {
@@ -436,34 +581,19 @@ impl VetraWindow {
             self.restart_requested.store(true, Ordering::Release);
         }
         self.close_close_confirm_dialog(cx);
-        self.prepare_for_window_close(window, cx);
-        let other_windows: Vec<(EngineHostId, WindowHandle<VetraWindow>)> = {
+        let all_windows: Vec<(EngineHostId, WindowHandle<VetraWindow>)> = {
             let hub = self.window_hub.borrow();
             hub.windows
                 .iter()
-                .filter(|entry| entry.host_id != self.host_id)
                 .map(|entry| (entry.host_id, entry.handle))
                 .collect()
         };
-        let my_snapshot = self.current_window_session();
-        if other_windows.is_empty() {
-            {
-                let mut hub = self.window_hub.borrow_mut();
-                hub.update_window_snapshot(self.host_id, my_snapshot.clone());
-                let session = SavedSession::from_windows(vec![my_snapshot]);
-                hub.save_session_now(session);
-            }
-            window.remove_window();
-            return;
-        }
         let hub_for_exit = self.window_hub.clone();
-        let my_host_id = self.host_id;
-        let my_handle = Window::window_handle(window).downcast::<VetraWindow>();
         cx.spawn(async move |_, cx| {
-            let mut snapshots = Vec::with_capacity(1 + other_windows.len());
-            snapshots.push((my_host_id, my_snapshot));
-            for (hid, handle) in &other_windows {
+            let mut snapshots = Vec::with_capacity(all_windows.len());
+            for (hid, handle) in &all_windows {
                 if let Ok(snap) = handle.update(cx, |view, win, cx| {
+                    view.exit_approved_tabs.clear();
                     view.prepare_for_window_close(win, cx);
                     view.current_window_session()
                 }) {
@@ -474,12 +604,7 @@ impl VetraWindow {
                 let mut hub = hub_for_exit.borrow_mut();
                 hub.save_updated_snapshots(snapshots);
             }
-            for (_, handle) in other_windows {
-                let _ = handle.update(cx, |_, win, _| {
-                    win.remove_window();
-                });
-            }
-            if let Some(handle) = my_handle {
+            for (_, handle) in all_windows {
                 let _ = handle.update(cx, |_, win, _| {
                     win.remove_window();
                 });

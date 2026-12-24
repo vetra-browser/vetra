@@ -76,6 +76,14 @@ pub(super) struct BrowserWindowEntry {
     pub(super) closed_via_last_tab: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ExitAllBatch {
+    pub(super) restart: bool,
+    pub(super) waiting_host: Option<EngineHostId>,
+    pub(super) remaining_hosts: std::collections::VecDeque<EngineHostId>,
+    pub(super) approved_hosts: Vec<EngineHostId>,
+}
+
 pub(super) struct WindowHub {
     pub(super) shared_engine: Rc<dyn WebEngine>,
     pub(super) quitting: Arc<AtomicBool>,
@@ -88,6 +96,7 @@ pub(super) struct WindowHub {
     pub(super) next_host_id: u64,
     pub(super) windows: Vec<BrowserWindowEntry>,
     pub(super) exiting_all: bool,
+    pub(super) exit_all_batch: Option<ExitAllBatch>,
     pub(super) persist_tab_history: bool,
     pub(super) last_saved_session: SavedSession,
     pub(super) recently_closed: RecentlyClosedStack,
@@ -431,6 +440,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             next_host_id: 1,
             windows: Vec::new(),
             exiting_all: false,
+            exit_all_batch: None,
             persist_tab_history,
             last_saved_session: existing_session.clone(),
             recently_closed: RecentlyClosedStack::default(),

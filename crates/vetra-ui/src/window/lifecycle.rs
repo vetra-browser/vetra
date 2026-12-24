@@ -728,6 +728,52 @@ impl VetraWindow {
                     let _ = self.engine.exit_fullscreen(exit_tab, will_resize);
                     needs_redraw = true;
                 }
+                EngineEvent::BeforeUnloadRequested { tab_id, is_reload } => {
+                    if !self.state.tabs.iter().any(|t| t.id == tab_id) {
+                        let _ = self.engine.respond_before_unload(tab_id, true);
+                    } else {
+                        if self.state.active_tab != Some(tab_id) {
+                            self.activate_tab(tab_id, cx);
+                        }
+                        self.open_before_unload_dialog(tab_id, is_reload, window, cx);
+                        needs_redraw = true;
+                    }
+                }
+                EngineEvent::BeforeUnloadDismissed { tab_id } => {
+                    if self.active_before_unload_tab == Some(tab_id) {
+                        self.active_before_unload_tab = None;
+                        self.dismiss_modal_confirm_dialog(cx);
+                        needs_redraw = true;
+                    }
+                    if self
+                        .active_close_batch
+                        .as_ref()
+                        .is_some_and(|b| b.waiting_tab == Some(tab_id))
+                    {
+                        self.cancel_close_batch(cx);
+                        needs_redraw = true;
+                    }
+                }
+                EngineEvent::TabCloseApproved { tab_id } => {
+                    if self.active_before_unload_tab == Some(tab_id) {
+                        self.active_before_unload_tab = None;
+                        self.dismiss_modal_confirm_dialog(cx);
+                    }
+                    if self
+                        .active_close_batch
+                        .as_ref()
+                        .is_some_and(|b| b.waiting_tab == Some(tab_id))
+                    {
+                        if let Some(batch) = self.active_close_batch.as_mut() {
+                            batch.waiting_tab = None;
+                            batch.approved.push(tab_id);
+                        }
+                        self.advance_close_batch(cx);
+                    } else {
+                        self.finalize_close_tab(tab_id, cx);
+                    }
+                    needs_redraw = true;
+                }
                 EngineEvent::HotkeyIntercepted { shortcut } => {
                     if let ShortcutEditState::Recording {
                         action,

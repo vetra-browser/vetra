@@ -291,6 +291,19 @@ impl VetraWindow {
                 BrowserCommand::CloseActiveTab => {
                     if let Some(active) = self.state.active_tab {
                         self.select_state.dismiss();
+                        let should_defer = self
+                            .state
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == active)
+                            .is_some_and(|t| {
+                                !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded
+                            })
+                            && *self.host_attached.borrow();
+                        if should_defer {
+                            let _ = self.engine.request_close_tab(active);
+                            continue;
+                        }
                         if self.state.tabs.len() <= 1 {
                             let _ = self.engine.unload_tab(active);
                             self.pending_close_window = true;
@@ -478,8 +491,7 @@ impl VetraWindow {
                 self.open_new_window(window, cx);
             }
             ShortcutAction::CloseWindow => {
-                self.confirmed_single_window_close = true;
-                self.close_current_window(false, cx);
+                self.request_close_window(cx);
             }
             ShortcutAction::RestartApp => {
                 self.restart_app(window, cx);

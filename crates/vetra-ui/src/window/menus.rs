@@ -885,8 +885,7 @@ impl VetraWindow {
                 let _ = main_handle.update(cx, |this, _main_win, cx| {
                     this.popup_dismiss_watcher_gen = this.popup_dismiss_watcher_gen.wrapping_add(1);
                     this.menu_window = None;
-                    this.confirmed_single_window_close = true;
-                    this.close_current_window(false, cx);
+                    this.request_close_window(cx);
                 });
             })
             .detach();

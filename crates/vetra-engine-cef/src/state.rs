@@ -1,4 +1,4 @@
-use cef::{Browser, ImplBrowser};
+use cef::{Browser, ImplBrowser, JsdialogCallback};
 use raw_window_handle::RawWindowHandle;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -43,6 +43,16 @@ pub(crate) enum EngineOp {
         delta: isize,
     },
     UnloadTab {
+        tab_id: TabId,
+    },
+    TryCloseTab {
+        tab_id: TabId,
+    },
+    RespondBeforeUnload {
+        tab_id: TabId,
+        proceed: bool,
+    },
+    CancelCloseTab {
         tab_id: TabId,
     },
 }
@@ -181,10 +191,14 @@ pub(crate) struct SharedState {
     pub(crate) intercepted_shortcuts: HashSet<String>,
     pub(crate) pending_hide_until: HashMap<TabId, std::time::Instant>,
     pub(crate) pending_closes: HashSet<TabId>,
+    pub(crate) pending_user_closes: HashSet<TabId>,
+    pub(crate) pending_before_unload_callbacks: HashMap<TabId, JsdialogCallback>,
     pub(crate) events: Vec<EngineEvent>,
     pub(crate) pending_ops: Vec<EngineOp>,
     #[cfg(target_os = "windows")]
     pub(crate) pending_destroy_hwnds: Vec<usize>,
+    #[cfg(target_os = "windows")]
+    pub(crate) pending_approved_close_hwnds: HashMap<TabId, (EngineHostId, usize)>,
 }
 
 impl SharedState {
@@ -203,10 +217,14 @@ impl SharedState {
             intercepted_shortcuts: HashSet::new(),
             pending_hide_until: HashMap::new(),
             pending_closes: HashSet::new(),
+            pending_user_closes: HashSet::new(),
+            pending_before_unload_callbacks: HashMap::new(),
             events: Vec::new(),
             pending_ops: Vec::new(),
             #[cfg(target_os = "windows")]
             pending_destroy_hwnds: Vec::new(),
+            #[cfg(target_os = "windows")]
+            pending_approved_close_hwnds: HashMap::new(),
         }
     }
 
