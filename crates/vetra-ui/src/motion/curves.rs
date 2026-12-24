@@ -11,6 +11,9 @@ pub const TAB_UNLOADED_FAVICON_OPACITY: f32 = 0.55;
 /// Duration of oneshot popup / dropdown reveal animations.
 pub const POPUP_ENTER_DURATION: Duration = Duration::from_millis(140);
 
+/// Duration of oneshot popup / submenu exit animations.
+pub const POPUP_EXIT_DURATION: Duration = Duration::from_millis(100);
+
 /// Duration of internal `vetra://...` page and modal dialog entrance animations.
 pub const PAGE_ENTER_DURATION: Duration = Duration::from_millis(180);
 

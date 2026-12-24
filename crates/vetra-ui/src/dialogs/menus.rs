@@ -4,8 +4,11 @@ use std::sync::Arc;
 use vetra_core::{BrowserState, Language, ShortcutAction, ShortcutBindings, TabId, TabLifecycle};
 
 use crate::widgets::{
-    IconGlyph, MENU_POPUP_DEFAULT_MAX_WIDTH, MenuItem, PopupShell, UiPalette,
-    measure_menu_popup_width, menu_popup_height, sync_window_hover_state,
+    IconGlyph, MENU_DIVIDER_HEIGHT_PX, MENU_DIVIDER_MARGIN_Y_PX, MENU_ITEM_HEIGHT_PX,
+    MENU_POPUP_BORDER_PX, MENU_POPUP_DEFAULT_MAX_WIDTH, MENU_POPUP_PADDING_PX, MenuItem,
+    MenuItemSubtitle, MenuRowMeasure, PopupShell, UiPalette, measure_menu_popup_width,
+    measure_menu_popup_width_with_submenus, measure_menu_rows_width, menu_popup_height,
+    menu_popup_height_with_two_line, sync_window_hover_state,
 };
 
 pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(8, 3);
@@ -84,10 +87,16 @@ pub const TAB_CONTEXT_MENU_WIDTH: f32 = 308.0;
 
 pub const fn tab_context_menu_height(show_mute_tab: bool) -> f32 {
     if show_mute_tab {
-        menu_popup_height(14, 4)
+        menu_popup_height(15, 4)
     } else {
-        menu_popup_height(13, 4)
+        menu_popup_height(14, 4)
     }
+}
+
+/// Logical Y offset (from the top of the tab context menu popup) of the "Move" row.
+pub const fn tab_context_menu_move_row_top_y(show_mute_tab: bool) -> f32 {
+    let rows_above = if show_mute_tab { 4 } else { 3 };
+    MENU_POPUP_BORDER_PX + MENU_POPUP_PADDING_PX + (rows_above as f32) * MENU_ITEM_HEIGHT_PX
 }
 
 pub fn measure_tab_context_menu_width(
@@ -103,7 +112,7 @@ pub fn measure_tab_context_menu_width(
     } else {
         strings.menu_customize_toolbar
     };
-    let mut rows = Vec::with_capacity(14);
+    let mut rows = Vec::with_capacity(15);
     if flags.show_mute_tab {
         rows.push((strings.tab_menu_mute, hints.mute_tab.as_deref()));
     }
@@ -111,6 +120,7 @@ pub fn measure_tab_context_menu_width(
         (strings.tab_menu_reload, hints.reload.as_deref()),
         (strings.tab_menu_duplicate, hints.duplicate.as_deref()),
         (strings.tab_menu_copy_url, None),
+        (strings.tab_menu_move, None),
         (strings.tab_menu_unload, hints.unload_tab.as_deref()),
         (
             strings.tab_menu_unload_others,
@@ -128,9 +138,10 @@ pub fn measure_tab_context_menu_width(
         ),
         (customize_label, None),
     ]);
-    measure_menu_popup_width(
+    measure_menu_popup_width_with_submenus(
         &rows,
         flags.show_mute_tab,
+        true,
         MENU_POPUP_DEFAULT_MAX_WIDTH,
         window,
     )
@@ -395,6 +406,12 @@ pub enum TabContextAction {
     Reload,
     Duplicate,
     CopyAddress,
+    MoveLeft,
+    MoveRight,
+    MoveToBeginning,
+    MoveToEnd,
+    MoveToWindow(u64),
+    MoveToNewWindow,
     UnloadTab,
     UnloadOtherTabs,
     NewTabLeft,
@@ -407,17 +424,240 @@ pub enum TabContextAction {
     CustomizeToolbar,
 }
 
+#[derive(Clone)]
+pub struct TabMoveWindowTarget {
+    pub host_id: u64,
+    pub window_label: SharedString,
+    pub active_tab_title: SharedString,
+    pub favicon: Option<Arc<RenderImage>>,
+    pub icon: Option<IconGlyph>,
+}
+
+#[derive(Clone)]
+pub struct SubmenuItemSpec {
+    pub id: SharedString,
+    pub label: SharedString,
+    pub hint: Option<SharedString>,
+    pub subtitle: Option<MenuItemSubtitle>,
+    pub icon: Option<IconGlyph>,
+    pub image: Option<Arc<RenderImage>>,
+    pub disabled: bool,
+    pub on_click: Rc<dyn Fn(&mut App)>,
+}
+
+#[derive(Clone)]
+pub enum SubmenuEntry {
+    Item(SubmenuItemSpec),
+    Divider,
+}
+
+pub fn submenu_popup_height(entries: &[SubmenuEntry]) -> f32 {
+    let mut one_line_items = 0usize;
+    let mut two_line_items = 0usize;
+    let mut dividers = 0usize;
+    for entry in entries {
+        match entry {
+            SubmenuEntry::Item(spec) if spec.subtitle.is_some() => two_line_items += 1,
+            SubmenuEntry::Item(_) => one_line_items += 1,
+            SubmenuEntry::Divider => dividers += 1,
+        }
+    }
+    menu_popup_height_with_two_line(one_line_items, two_line_items, dividers)
+}
+
+pub(crate) fn collect_submenu_measurement_rows(
+    entries: &[SubmenuEntry],
+) -> (Vec<MenuRowMeasure<'_>>, bool) {
+    let has_leading = entries.iter().any(|entry| match entry {
+        SubmenuEntry::Item(spec) => spec.icon.is_some() || spec.image.is_some(),
+        SubmenuEntry::Divider => false,
+    });
+    let rows: Vec<MenuRowMeasure<'_>> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            SubmenuEntry::Item(spec) => Some(MenuRowMeasure {
+                label: spec.label.as_ref(),
+                hint: spec.hint.as_deref(),
+                subtitle: spec.subtitle.as_ref().map(|s| s.text.as_ref()),
+                subtitle_has_leading: spec.subtitle.as_ref().is_some_and(|s| s.leading.is_some()),
+            }),
+            SubmenuEntry::Divider => None,
+        })
+        .collect();
+    (rows, has_leading)
+}
+
+pub fn measure_submenu_popup_width(
+    entries: &[SubmenuEntry],
+    max_width: f32,
+    window: &Window,
+) -> f32 {
+    let (rows, has_leading) = collect_submenu_measurement_rows(entries);
+    measure_menu_rows_width(&rows, has_leading, false, max_width, window)
+}
+
+/// Computes the screen-space origin `(x, y, opened_left)` for a nested submenu popup
+/// anchored to a parent menu row. Opens to the right by default with a small overlap
+/// matching `MENU_POPUP_PADDING_PX`; flips to the left if there is not enough room.
+#[allow(clippy::too_many_arguments)]
+pub fn clamp_submenu_origin(
+    parent_left: f32,
+    parent_right: f32,
+    row_top: f32,
+    submenu_w: f32,
+    submenu_h: f32,
+    area_left: f32,
+    area_top: f32,
+    area_right: f32,
+    area_bottom: f32,
+) -> (f32, f32, bool) {
+    const EDGE_MARGIN_PX: f32 = 4.0;
+    const SUBMENU_OVERLAP_PX: f32 = 4.0;
+    let right_x = parent_right - SUBMENU_OVERLAP_PX;
+    let (x, opened_left) = if right_x + submenu_w <= area_right - EDGE_MARGIN_PX {
+        (right_x.max(area_left + EDGE_MARGIN_PX), false)
+    } else {
+        let left_x = parent_left - submenu_w + SUBMENU_OVERLAP_PX;
+        if left_x >= area_left + EDGE_MARGIN_PX {
+            (left_x, true)
+        } else {
+            (
+                (area_right - EDGE_MARGIN_PX - submenu_w).max(area_left + EDGE_MARGIN_PX),
+                false,
+            )
+        }
+    };
+    let align_y = row_top - MENU_POPUP_PADDING_PX - MENU_POPUP_BORDER_PX;
+    let max_y = (area_bottom - EDGE_MARGIN_PX - submenu_h).max(area_top + EDGE_MARGIN_PX);
+    let y = align_y.clamp(area_top + EDGE_MARGIN_PX, max_y);
+    (x, y, opened_left)
+}
+
+pub struct SubmenuPopupView {
+    focus_handle: FocusHandle,
+    palette: UiPalette,
+    entries: Vec<SubmenuEntry>,
+    enter_offset_x: f32,
+    closing: bool,
+    on_dismiss_self: Option<AppCallback>,
+}
+
+impl SubmenuPopupView {
+    pub fn new(
+        palette: UiPalette,
+        entries: Vec<SubmenuEntry>,
+        opened_left: bool,
+        on_dismiss_self: Option<AppCallback>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let enter_offset_x = if opened_left { 4.0 } else { -4.0 };
+        Self {
+            focus_handle: cx.focus_handle(),
+            palette,
+            entries,
+            enter_offset_x,
+            closing: false,
+            on_dismiss_self,
+        }
+    }
+
+    pub fn begin_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.closing {
+            return false;
+        }
+        self.closing = true;
+        cx.notify();
+        true
+    }
+}
+
+impl Render for SubmenuPopupView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let closing = self.closing;
+        let on_dismiss = self.on_dismiss_self.clone();
+        let mut shell = PopupShell::new(self.focus_handle.clone())
+            .palette(p)
+            .closing(closing)
+            .enter_offset(self.enter_offset_x, 0.0)
+            .close_on_escape(false)
+            .on_key_down(move |event, window, cx| {
+                if closing {
+                    return;
+                }
+                let is_esc = event.keystroke.key.eq_ignore_ascii_case("escape");
+                let is_left = event.keystroke.key.eq_ignore_ascii_case("left");
+                if is_esc || is_left {
+                    if let Some(ref cb) = on_dismiss {
+                        cb(cx);
+                    } else {
+                        window.remove_window();
+                    }
+                }
+            });
+
+        for entry in &self.entries {
+            match entry {
+                SubmenuEntry::Divider => {
+                    shell = shell.divider();
+                }
+                SubmenuEntry::Item(spec) => {
+                    let cb = spec.on_click.clone();
+                    let mut item =
+                        MenuItem::new(gpui::ElementId::Name(spec.id.clone()), spec.label.clone())
+                            .palette(p)
+                            .disabled(spec.disabled || closing)
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                if !this.closing {
+                                    cb(cx);
+                                }
+                            }));
+                    if let Some(ref hint) = spec.hint {
+                        item = item.hint(hint.clone());
+                    }
+                    if let Some(ref sub) = spec.subtitle {
+                        item = item.subtitle_with_leading(sub.text.clone(), sub.leading.clone());
+                    }
+                    if let Some(ref img) = spec.image {
+                        item = item.image(img.clone());
+                    } else if let Some(icon) = spec.icon {
+                        item = item.icon(icon);
+                    }
+                    shell = shell.item(item);
+                }
+            }
+        }
+
+        let _ = MENU_DIVIDER_HEIGHT_PX + MENU_DIVIDER_MARGIN_Y_PX;
+        shell
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TabContextMenuFlags {
     pub show_mute_tab: bool,
     pub is_audio_muted: bool,
     pub can_reload: bool,
     pub can_copy_address: bool,
+    pub can_move_left: bool,
+    pub can_move_right: bool,
+    pub can_move_to_new_window: bool,
+    pub has_other_windows: bool,
     pub can_unload_tab: bool,
     pub can_unload_others: bool,
     pub can_close_others: bool,
     pub can_close_right: bool,
     pub can_reopen_closed: bool,
+}
+
+impl TabContextMenuFlags {
+    pub const fn can_move(self) -> bool {
+        self.can_move_left
+            || self.can_move_right
+            || self.can_move_to_new_window
+            || self.has_other_windows
+    }
 }
 
 pub fn resolve_tab_context_menu_flags(
@@ -433,6 +673,10 @@ pub fn resolve_tab_context_menu_flags(
         is_audio_muted: show_mute_tab && tab.is_audio_muted,
         can_reload: !is_internal,
         can_copy_address: !tab.url.trim().is_empty(),
+        can_move_left: idx > 0,
+        can_move_right: idx + 1 < state.tabs.len(),
+        can_move_to_new_window: state.tabs.len() > 1,
+        has_other_windows: false,
         can_unload_tab: !is_internal && tab.lifecycle != TabLifecycle::Unloaded,
         can_unload_others: state.can_unload_other_tabs(tab_id),
         can_close_others: state.tabs.len() > 1,
@@ -520,7 +764,15 @@ pub fn resolve_tab_context_menu_hints(shortcuts: &ShortcutBindings) -> TabContex
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabSubmenuEvent {
+    HoverEnter,
+    HoverLeave,
+    Click,
+}
+
 type TabContextCallback = Rc<dyn Fn(TabContextAction, &mut App)>;
+type TabSubmenuEventCallback = Rc<dyn Fn(TabSubmenuEvent, &mut App)>;
 
 pub struct TabContextMenuView {
     focus_handle: FocusHandle,
@@ -529,7 +781,9 @@ pub struct TabContextMenuView {
     flags: TabContextMenuFlags,
     hints: TabContextMenuHints,
     customizing_toolbar: bool,
+    move_submenu_open: bool,
     on_action: TabContextCallback,
+    on_move_submenu: TabSubmenuEventCallback,
 }
 
 impl TabContextMenuView {
@@ -541,6 +795,7 @@ impl TabContextMenuView {
         hints: TabContextMenuHints,
         customizing_toolbar: bool,
         on_action: TabContextCallback,
+        on_move_submenu: TabSubmenuEventCallback,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -553,7 +808,16 @@ impl TabContextMenuView {
             flags,
             hints,
             customizing_toolbar,
+            move_submenu_open: false,
             on_action,
+            on_move_submenu,
+        }
+    }
+
+    pub fn set_move_submenu_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.move_submenu_open != open {
+            self.move_submenu_open = open;
+            cx.notify();
         }
     }
 
@@ -579,15 +843,22 @@ impl Render for TabContextMenuView {
         let strings = self.language.strings();
         let flags = self.flags;
         let hints = self.hints.clone();
+        let on_move_cb = self.on_move_submenu.clone();
         let make_item = |id: &'static str,
                          label: &'static str,
                          hint: Option<SharedString>,
                          enabled: bool,
                          action: TabContextAction| {
             let cb = self.on_action.clone();
+            let on_leave_move = on_move_cb.clone();
             let mut item = MenuItem::new(id, label)
                 .palette(p)
                 .disabled(!enabled)
+                .on_hover(move |hovered, _window, cx| {
+                    if hovered {
+                        on_leave_move(TabSubmenuEvent::HoverLeave, cx);
+                    }
+                })
                 .on_click(cx.listener(move |_this, _, window, cx| {
                     window.remove_window();
                     cb(action, cx);
@@ -597,6 +868,33 @@ impl Render for TabContextMenuView {
             }
             item
         };
+
+        let can_move = flags.can_move();
+        let mut move_item = MenuItem::new("tab-ctx-move", strings.tab_menu_move)
+            .palette(p)
+            .submenu(true)
+            .submenu_open(self.move_submenu_open && can_move)
+            .disabled(!can_move);
+        if can_move {
+            let on_move_hover = self.on_move_submenu.clone();
+            let on_move_click = self.on_move_submenu.clone();
+            move_item = move_item
+                .on_hover(move |hovered, _window, cx| {
+                    if hovered {
+                        on_move_hover(TabSubmenuEvent::HoverEnter, cx);
+                    }
+                })
+                .on_click(move |_, _window, cx| {
+                    on_move_click(TabSubmenuEvent::Click, cx);
+                });
+        } else {
+            let on_leave_move = on_move_cb.clone();
+            move_item = move_item.on_hover(move |hovered, _window, cx| {
+                if hovered {
+                    on_leave_move(TabSubmenuEvent::HoverLeave, cx);
+                }
+            });
+        }
 
         let mut shell = PopupShell::new(self.focus_handle.clone()).palette(p);
         if flags.show_mute_tab {
@@ -633,6 +931,7 @@ impl Render for TabContextMenuView {
                 flags.can_copy_address,
                 TabContextAction::CopyAddress,
             ))
+            .item(move_item)
             .divider()
             .item(make_item(
                 "tab-ctx-unload",

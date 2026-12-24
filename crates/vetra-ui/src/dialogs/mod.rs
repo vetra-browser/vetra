@@ -10,14 +10,17 @@ pub use customize::{
 };
 pub use menus::{
     MENU_POPUP_HEIGHT, MenuPopupView, NavHistoryDirection, NavHistoryMenuAction,
-    NavHistoryMenuEntry, NavHistoryMenuView, TabContextAction, TabContextMenuView,
-    ToolbarContextMenuView, clamp_context_menu_origin, compute_nav_history_menu_height,
-    measure_main_menu_width, measure_nav_history_menu_width, measure_tab_context_menu_width,
+    NavHistoryMenuEntry, NavHistoryMenuView, SubmenuEntry, SubmenuItemSpec, SubmenuPopupView,
+    TabContextAction, TabContextMenuFlags, TabContextMenuView, TabMoveWindowTarget,
+    TabSubmenuEvent, ToolbarContextMenuView, clamp_context_menu_origin, clamp_submenu_origin,
+    compute_nav_history_menu_height, measure_main_menu_width, measure_nav_history_menu_width,
+    measure_submenu_popup_width, measure_tab_context_menu_width,
     measure_toolbar_context_menu_width, resolve_tab_context_menu_flags,
-    resolve_tab_context_menu_hints, tab_context_menu_height, toolbar_context_menu_height,
+    resolve_tab_context_menu_hints, submenu_popup_height, tab_context_menu_height,
+    tab_context_menu_move_row_top_y, toolbar_context_menu_height,
 };
 #[cfg(test)]
-pub use menus::{TAB_CONTEXT_MENU_WIDTH, TabContextMenuFlags};
+pub(crate) use menus::{TAB_CONTEXT_MENU_WIDTH, collect_submenu_measurement_rows};
 pub use modal::{
     CLOSE_CONFIRM_DIALOG_HEIGHT, CLOSE_CONFIRM_DIALOG_WIDTH, CloseConfirmDialogView,
     ModalConfirmActionSpec, ModalConfirmSpec, ModalOverlayDriver,

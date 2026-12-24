@@ -45,10 +45,10 @@ use vetra_core::{
     ClosedTab, FaviconCache, HistoryClearRange, HistoryEntryId, HistoryRetention,
     IdleUnloadTimeout, InternalPage, Language, MAX_CLOSED_TABS, SavedSession, SavedWindowPlacement,
     SavedWindowSession, ScriptEngine, ScriptLogLevel, ShortcutAction, ShortcutBindings, StyleSheet,
-    TabAudioIconPosition, TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan,
-    ToolbarItem, UnloadPolicy, WindowControlsSide, civil_datetime_from_unix_ms, days_from_civil,
-    format_shortcut, format_wall_time, is_recordable_history_url, map_key_to_us_qwerty,
-    parse_stylesheet,
+    Tab, TabAudioIconPosition, TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle,
+    TabUrlNavPlan, ToolbarItem, UnloadPolicy, WindowControlsSide, civil_datetime_from_unix_ms,
+    days_from_civil, format_shortcut, format_wall_time, is_recordable_history_url,
+    map_key_to_us_qwerty, parse_stylesheet,
 };
 use vetra_engine::{
     EngineEvent, EngineHostId, HostEngine, NavigationHistoryEntry, PumpWakeSignal, ViewportRect,
@@ -60,13 +60,16 @@ use crate::dialogs::{
     CloseConfirmDialogView, CustomizeToolbarBarView, FULLSCREEN_TOAST_HEIGHT, FullscreenToastView,
     MENU_POPUP_HEIGHT, MenuPopupView, ModalConfirmActionSpec, ModalConfirmSpec, ModalOverlayDriver,
     NavHistoryDirection, NavHistoryMenuAction, NavHistoryMenuEntry, NavHistoryMenuView,
-    TabContextAction, TabContextMenuView, ToolbarContextMenuView, ToolbarDragGhostView,
-    clamp_context_menu_origin, compute_customize_palette_height, compute_nav_history_menu_height,
-    fullscreen_toast_copy, measure_fullscreen_toast_width, measure_main_menu_width,
-    measure_nav_history_menu_width, measure_tab_context_menu_width,
+    SubmenuEntry, SubmenuItemSpec, SubmenuPopupView, TabContextAction, TabContextMenuFlags,
+    TabContextMenuView, TabMoveWindowTarget, TabSubmenuEvent, ToolbarContextMenuView,
+    ToolbarDragGhostView, clamp_context_menu_origin, clamp_submenu_origin,
+    compute_customize_palette_height, compute_nav_history_menu_height, fullscreen_toast_copy,
+    measure_fullscreen_toast_width, measure_main_menu_width, measure_nav_history_menu_width,
+    measure_submenu_popup_width, measure_tab_context_menu_width,
     measure_toolbar_context_menu_width, resolve_tab_context_menu_flags,
-    resolve_tab_context_menu_hints, tab_context_menu_height, toolbar_context_menu_height,
-    toolbar_drag_ghost_size, toolbar_item_icon,
+    resolve_tab_context_menu_hints, submenu_popup_height, tab_context_menu_height,
+    tab_context_menu_move_row_top_y, toolbar_context_menu_height, toolbar_drag_ghost_size,
+    toolbar_item_icon,
 };
 use crate::fullscreen_anim;
 use crate::fullscreen_anim::{
@@ -94,10 +97,10 @@ use crate::style_bridge::{
     resolve_css_motion_springs, resolve_interactive_style,
 };
 use crate::widgets::{
-    AnimatedHorizontalReveal, ButtonVariant, IconGlyph, SelectState, SliderChangeEvent,
-    SmoothScrollHandle, TabStripScrollOverlay, UiLabel, UiPalette, VectorIcon,
-    keyboard_scroll_target_top, new_smooth_scroll_handle, resolve_optical_baseline_delta,
-    sync_window_hover_state, system_prefers_overlay_scrollbars,
+    AnimatedHorizontalReveal, ButtonVariant, IconGlyph, MenuItemSubtitle, MenuItemSubtitleLeading,
+    SelectState, SliderChangeEvent, SmoothScrollHandle, TabStripScrollOverlay, UiLabel, UiPalette,
+    VectorIcon, keyboard_scroll_target_top, new_smooth_scroll_handle,
+    resolve_optical_baseline_delta, sync_window_hover_state, system_prefers_overlay_scrollbars,
 };
 
 const HISTORY_PAGE_INITIAL_LIMIT: usize = 200;
@@ -721,15 +724,23 @@ fn format_window_title(active_tab_title: Option<&str>) -> String {
 }
 
 #[derive(Clone)]
+pub(super) struct TabVisualSnapshot {
+    pub(super) id: TabId,
+    pub(super) title: String,
+    pub(super) classes: Vec<&'static str>,
+    pub(super) favicon_opacity: f32,
+    pub(super) leading: TabLeadingVisual,
+    pub(super) favicon: Option<Arc<RenderImage>>,
+    pub(super) audio_glyph: Option<IconGlyph>,
+    pub(super) audio_position: TabAudioIconPosition,
+}
+
+pub(super) type TabFadeGhost = CrossfadeGhost<TabVisualSnapshot>;
+
+#[derive(Clone)]
 struct ClosingTabVisual {
     ghost: ClosingTabGhost,
-    title: String,
-    classes: Vec<&'static str>,
-    favicon_opacity: f32,
-    leading: TabLeadingVisual,
-    favicon: Option<Arc<RenderImage>>,
-    audio_glyph: Option<IconGlyph>,
-    audio_position: TabAudioIconPosition,
+    snapshot: TabVisualSnapshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -790,11 +801,15 @@ struct VetraWindow {
     tab_bar_slide: TabBarSlideState,
     tab_widths: Rc<RefCell<HashMap<TabId, f32>>>,
     tab_bounds: Rc<RefCell<HashMap<TabId, Bounds<Pixels>>>>,
+    tab_strip_bar_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     tab_strip_viewport_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     tab_drag: Option<TabDragState>,
     tab_drag_generation: u64,
     tab_slide_offsets: HashMap<TabId, ToolbarSlideOffset>,
+    tab_strip_extra_width: ToolbarSlideOffset,
     tab_slide_last_step: Option<Instant>,
+    tab_fade_ghosts: Vec<TabFadeGhost>,
+    tab_item_fade_in: HashMap<TabId, Instant>,
     opening_tabs: HashMap<TabId, Option<Instant>>,
     closing_tabs: Vec<ClosingTabVisual>,
     reload_spin_nonce: u64,
@@ -846,10 +861,21 @@ struct VetraWindow {
     exit_approved_tabs: Vec<TabId>,
     confirmed_single_window_close: bool,
     popup_dismiss_watcher_gen: u64,
+    active_popup_hwnds: Vec<usize>,
     right_pressed_tab: Option<TabId>,
     middle_pressed_tab: Option<TabId>,
     tab_context_menu_opening: bool,
     tab_context_menu_window: Option<WindowHandle<TabContextMenuView>>,
+    tab_context_menu_hwnd: usize,
+    tab_context_menu_rect_px: Option<(i32, i32, i32, i32, f32)>,
+    tab_context_menu_area_px: Option<(i32, i32, i32, i32)>,
+    tab_context_menu_target: Option<(TabId, TabContextMenuFlags)>,
+    tab_submenu_opening: bool,
+    tab_submenu_window: Option<WindowHandle<SubmenuPopupView>>,
+    closing_tab_submenu_window: Option<WindowHandle<SubmenuPopupView>>,
+    tab_submenu_hwnd: usize,
+    tab_submenu_timer_gen: u64,
+    pending_adopt_transfer_tab: Rc<Cell<Option<TabId>>>,
     nav_back_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     nav_fwd_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     right_pressed_nav: Option<NavHistoryDirection>,
@@ -954,6 +980,7 @@ impl VetraWindow {
         host_id: EngineHostId,
         tab_id_allocator: Arc<AtomicU64>,
         restored_window: Option<SavedWindowSession>,
+        adopted_tab: Option<Tab>,
         engine_rc: Rc<dyn WebEngine>,
         restart_requested: Arc<AtomicBool>,
         unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
@@ -992,13 +1019,23 @@ impl VetraWindow {
         };
         let favicons_path = favicons_cache_path(&config.session_path);
         let history_path = history_file_path(&config.session_path);
-        let favicon_cache = populate_initial_tabs_from_window(
-            &mut state,
-            &settings,
-            &config.session_path,
-            &config.initial_urls,
-            restored_window.as_ref(),
-        );
+        let (favicon_cache, pending_adopt_transfer_tab_id) = if let Some(tab) = adopted_tab {
+            let adopted_id = tab.id;
+            let needs_transfer = !tab.is_internal() && tab.lifecycle != TabLifecycle::Unloaded;
+            state.tabs.push(tab);
+            state.active_tab = Some(adopted_id);
+            let cache = FaviconCache::load_from_file(&favicons_path);
+            (cache, needs_transfer.then_some(adopted_id))
+        } else {
+            let cache = populate_initial_tabs_from_window(
+                &mut state,
+                &settings,
+                &config.session_path,
+                &config.initial_urls,
+                restored_window.as_ref(),
+            );
+            (cache, None)
+        };
         let observed_history_revision = shared_history.lock().map(|g| g.revision).unwrap_or(1);
         let now_init = Instant::now();
         let mut initial_tab_favicons = HashMap::new();
@@ -1216,11 +1253,15 @@ impl VetraWindow {
             tab_bar_slide: TabBarSlideState::new(initial_tab_bar_visible, initial_now),
             tab_widths: Rc::new(RefCell::new(HashMap::new())),
             tab_bounds: Rc::new(RefCell::new(HashMap::new())),
+            tab_strip_bar_bounds: Rc::new(Cell::new(None)),
             tab_strip_viewport_bounds: Rc::new(RefCell::new(None)),
             tab_drag: None,
             tab_drag_generation: 0,
             tab_slide_offsets: HashMap::new(),
+            tab_strip_extra_width: ToolbarSlideOffset::default(),
             tab_slide_last_step: None,
+            tab_fade_ghosts: Vec::new(),
+            tab_item_fade_in: HashMap::new(),
             opening_tabs: HashMap::new(),
             closing_tabs: Vec::new(),
             reload_spin_nonce: 0,
@@ -1272,10 +1313,21 @@ impl VetraWindow {
             exit_approved_tabs: Vec::new(),
             confirmed_single_window_close: false,
             popup_dismiss_watcher_gen: 0,
+            active_popup_hwnds: Vec::new(),
             right_pressed_tab: None,
             middle_pressed_tab: None,
             tab_context_menu_opening: false,
             tab_context_menu_window: None,
+            tab_context_menu_hwnd: 0,
+            tab_context_menu_rect_px: None,
+            tab_context_menu_area_px: None,
+            tab_context_menu_target: None,
+            tab_submenu_opening: false,
+            tab_submenu_window: None,
+            closing_tab_submenu_window: None,
+            tab_submenu_hwnd: 0,
+            tab_submenu_timer_gen: 0,
+            pending_adopt_transfer_tab: Rc::new(Cell::new(pending_adopt_transfer_tab_id)),
             nav_back_btn_bounds: Rc::new(RefCell::new(None)),
             nav_fwd_btn_bounds: Rc::new(RefCell::new(None)),
             right_pressed_nav: None,

@@ -38,11 +38,13 @@ impl VetraWindow {
         };
 
         let width_sample_slot = self.tab_bar_width_sample.clone();
+        let bar_bounds_slot = self.tab_strip_bar_bounds.clone();
         let strip_width_probe = canvas(
             move |bounds, window, _cx| {
                 let measured_w = f32::from(bounds.size.width);
                 if measured_w > 4.0 {
                     width_sample_slot.set((f32::from(window.viewport_size().width), measured_w));
+                    bar_bounds_slot.set(Some(bounds));
                 }
             },
             |_bounds, (), _window, _cx| {},
@@ -597,6 +599,11 @@ impl VetraWindow {
                 }
             });
 
+            let fade_in_alpha = self
+                .tab_item_fade_in
+                .get(&tab_id)
+                .map(|&started| toolbar_crossfade_progress(started, now, reduce_motion))
+                .unwrap_or(1.0);
             let item: AnyElement = if open_factor < 0.999 {
                 let mr_comp = if total_tab_count > 1 {
                     -gap_px * (1.0 - open_factor)
@@ -606,7 +613,7 @@ impl VetraWindow {
                 div()
                     .flex_shrink_0()
                     .mr(px(mr_comp))
-                    .opacity(open_factor)
+                    .opacity(open_factor * fade_in_alpha)
                     .overflow_hidden()
                     .child(tab_motion)
                     .into_any_element()
@@ -618,13 +625,15 @@ impl VetraWindow {
                     .cursor_grabbing()
                     .child(tab_motion);
                 deferred(dragged_wrap).with_priority(10).into_any_element()
-            } else if visual_dx.abs() > 0.05 {
-                div()
-                    .flex_shrink_0()
-                    .relative()
-                    .left(px(visual_dx))
-                    .child(tab_motion)
-                    .into_any_element()
+            } else if visual_dx.abs() > 0.05 || fade_in_alpha < 0.999 {
+                let mut wrap = div().flex_shrink_0();
+                if visual_dx.abs() > 0.05 {
+                    wrap = wrap.relative().left(px(visual_dx));
+                }
+                if fade_in_alpha < 0.999 {
+                    wrap = wrap.opacity(fade_in_alpha);
+                }
+                wrap.child(tab_motion).into_any_element()
             } else {
                 tab_motion.into_any_element()
             };
@@ -638,88 +647,14 @@ impl VetraWindow {
 
         // Splice collapsing ghost chips for tabs currently animating closed.
         for (ghost_vis, width_px, margin_right_px, opacity) in active_ghosts {
-            let ghost_style = resolve_interactive_style(&self.stylesheet, None, &ghost_vis.classes);
-            let ghost_pad_border_x = style_horizontal_pad_and_max_border(&ghost_style);
-            let ghost_gap_px = ghost_style
-                .base
-                .gap
-                .unwrap_or(DEFAULT_TAB_INNER_GAP_PX)
-                .max(0.0);
-            let ghost_font_size_px = ghost_style
-                .base
-                .font_size
-                .unwrap_or(DEFAULT_TAB_FONT_SIZE_PX);
-            let ghost_audio_extra = if ghost_vis.audio_glyph.is_some() {
-                TAB_CONTROL_INNER_HEIGHT_PX + ghost_gap_px
-            } else {
-                0.0
-            };
-            let compact = resolve_tab_compact_chrome_with_extra(
-                ghost_vis.ghost.initial_width_px,
-                ghost_pad_border_x,
-                ghost_gap_px,
-                ghost_font_size_px,
-                ghost_audio_extra,
-            );
-            let leading = render_static_tab_leading_visual(
-                ghost_vis.ghost.id,
-                ghost_vis.leading,
-                ghost_vis.favicon.clone(),
-                ghost_vis.favicon_opacity,
-                false,
-            );
-            let mut ghost_el = apply_style(div().flex().flex_row(), &ghost_style.base)
-                .w(px(width_px))
-                .min_w(px(0.0))
-                .max_w(px(width_px))
+            let ghost_el = self
+                .render_static_tab_visual(
+                    &ghost_vis.snapshot,
+                    ghost_vis.ghost.initial_width_px,
+                    width_px,
+                )
                 .mr(px(margin_right_px))
-                .opacity(opacity)
-                .flex_shrink_0()
-                .overflow_hidden()
-                .items_center()
-                .gap(px(ghost_gap_px))
-                .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX));
-            if !compact.show_title {
-                ghost_el = ghost_el.justify_between();
-            }
-            ghost_el = ghost_el.child(leading);
-            let mut ghost_audio_el = ghost_vis.audio_glyph.map(|glyph| {
-                div()
-                    .flex_shrink_0()
-                    .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
-                    .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(VectorIcon::new(glyph).size(13.5))
-            });
-            if ghost_vis.audio_position == TabAudioIconPosition::RightOfSiteIcon
-                && let Some(audio_el) = ghost_audio_el.take()
-            {
-                ghost_el = ghost_el.child(audio_el);
-            }
-            if compact.show_title {
-                ghost_el = ghost_el.child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .child(UiLabel::new(SharedString::from(ghost_vis.title.clone()))),
-                );
-            }
-            if let Some(audio_el) = ghost_audio_el.take() {
-                ghost_el = ghost_el.child(audio_el);
-            }
-            ghost_el = ghost_el.child(
-                div()
-                    .flex_shrink_0()
-                    .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
-                    .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(VectorIcon::new(IconGlyph::Close).size(12.0)),
-            );
+                .opacity(opacity);
 
             let insert_ix = ghost_vis.ghost.visual_index.min(tab_items.len());
             tab_items.insert(insert_ix, ghost_el.into_any_element());
@@ -799,6 +734,44 @@ impl VetraWindow {
             bar = bar.child(left_slot);
         }
 
+        for ghost in &self.tab_fade_ghosts {
+            let opacity = ghost.opacity(now, reduce_motion);
+            if opacity <= 0.005 {
+                continue;
+            }
+            let chip = self
+                .render_static_tab_visual(&ghost.payload, ghost.w, ghost.w)
+                .h(px(ghost.h))
+                .opacity(opacity);
+            let ghost_node = if let Some((clip_l, clip_r)) = ghost.clip_x {
+                let clip_w = (clip_r - clip_l).max(0.0);
+                if clip_w <= 0.5 {
+                    continue;
+                }
+                div()
+                    .absolute()
+                    .left(px(clip_l))
+                    .top_0()
+                    .w(px(clip_w))
+                    .h_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(ghost.x - clip_l))
+                            .top(px(ghost.y))
+                            .child(chip),
+                    )
+            } else {
+                div()
+                    .absolute()
+                    .left(px(ghost.x))
+                    .top(px(ghost.y))
+                    .child(chip)
+            };
+            bar = bar.child(ghost_node);
+        }
+
         let fade_color = resolve_tab_bar_fade_color(&bar_style, &chrome_style, &self.stylesheet);
         let strip_scroll = div()
             .id("tab-strip-scroll")
@@ -822,11 +795,36 @@ impl VetraWindow {
         )
         .absolute()
         .inset_0();
-        let strip_host = div()
+        let extra_strip_w = if reduce_motion {
+            0.0
+        } else {
+            snap_to_device_px(self.tab_strip_extra_width.x, scale_factor)
+        };
+        let non_strip_siblings_w = new_tab_btn_width_px
+            + gap_px
+            + if layout.show_scroll_buttons {
+                2.0 * (layout.arrow_button_clip_width_px
+                    + layout.arrow_button_neg_margin_px
+                    + gap_px)
+            } else {
+                0.0
+            };
+        let max_strip_host_w =
+            (bar_inner_width_px - non_strip_siblings_w).max(layout.strip_viewport_width_px);
+        let strip_host_w = if extra_strip_w > 0.05 {
+            (layout.strip_viewport_width_px + extra_strip_w).min(max_strip_host_w)
+        } else {
+            layout.strip_viewport_width_px
+        };
+        let mut strip_host = div()
             .relative()
-            .w(px(layout.strip_viewport_width_px))
+            .w(px(strip_host_w))
             .flex_shrink_0()
-            .overflow_hidden()
+            .overflow_hidden();
+        if extra_strip_w < -0.05 {
+            strip_host = strip_host.mr(px(extra_strip_w.max(-layout.strip_viewport_width_px)));
+        }
+        let strip_host = strip_host
             .child(strip_viewport_probe)
             .child(strip_scroll)
             .child(
@@ -923,6 +921,94 @@ impl VetraWindow {
 
         let _ = bar_pad;
         bar.child(new_tab_btn).into_any_element()
+    }
+
+    pub(super) fn render_static_tab_visual(
+        &self,
+        snap: &TabVisualSnapshot,
+        compact_ref_width_px: f32,
+        width_px: f32,
+    ) -> gpui::Div {
+        let ghost_style = resolve_interactive_style(&self.stylesheet, None, &snap.classes);
+        let ghost_pad_border_x = style_horizontal_pad_and_max_border(&ghost_style);
+        let ghost_gap_px = ghost_style
+            .base
+            .gap
+            .unwrap_or(DEFAULT_TAB_INNER_GAP_PX)
+            .max(0.0);
+        let ghost_font_size_px = ghost_style
+            .base
+            .font_size
+            .unwrap_or(DEFAULT_TAB_FONT_SIZE_PX);
+        let ghost_audio_extra = if snap.audio_glyph.is_some() {
+            TAB_CONTROL_INNER_HEIGHT_PX + ghost_gap_px
+        } else {
+            0.0
+        };
+        let compact = resolve_tab_compact_chrome_with_extra(
+            compact_ref_width_px,
+            ghost_pad_border_x,
+            ghost_gap_px,
+            ghost_font_size_px,
+            ghost_audio_extra,
+        );
+        let leading = render_static_tab_leading_visual(
+            snap.id,
+            snap.leading,
+            snap.favicon.clone(),
+            snap.favicon_opacity,
+            false,
+        );
+        let mut ghost_el = apply_style(div().flex().flex_row(), &ghost_style.base)
+            .w(px(width_px))
+            .min_w(px(0.0))
+            .max_w(px(width_px))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .items_center()
+            .gap(px(ghost_gap_px))
+            .line_height(px(TAB_CONTROL_INNER_HEIGHT_PX));
+        if !compact.show_title {
+            ghost_el = ghost_el.justify_between();
+        }
+        ghost_el = ghost_el.child(leading);
+        let mut ghost_audio_el = snap.audio_glyph.map(|glyph| {
+            div()
+                .flex_shrink_0()
+                .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(VectorIcon::new(glyph).size(13.5))
+        });
+        if snap.audio_position == TabAudioIconPosition::RightOfSiteIcon
+            && let Some(audio_el) = ghost_audio_el.take()
+        {
+            ghost_el = ghost_el.child(audio_el);
+        }
+        if compact.show_title {
+            ghost_el = ghost_el.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(UiLabel::new(SharedString::from(snap.title.clone()))),
+            );
+        }
+        if let Some(audio_el) = ghost_audio_el.take() {
+            ghost_el = ghost_el.child(audio_el);
+        }
+        ghost_el.child(
+            div()
+                .flex_shrink_0()
+                .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(VectorIcon::new(IconGlyph::Close).size(12.0)),
+        )
     }
 
     pub(super) fn render_tab_favicon(

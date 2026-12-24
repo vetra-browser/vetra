@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) struct SettledTabStripSlots {
+    pub(super) slots: Vec<(TabId, f32, f32)>,
+    pub(super) strip_vp_width_px: f32,
+    pub(super) is_scrollable: bool,
+}
+
 pub(super) fn is_alt_only_modifier(modifiers: &gpui::Modifiers) -> bool {
     modifiers.alt && !modifiers.control && !modifiers.shift && !modifiers.platform
 }
@@ -66,49 +72,75 @@ impl VetraWindow {
         }
     }
 
+    pub(super) fn capture_tab_visual_snapshot(
+        &self,
+        id: TabId,
+    ) -> Option<(usize, f32, TabVisualSnapshot)> {
+        let (idx, tab) = self
+            .state
+            .tabs
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.id == id)?;
+        let is_active = self.state.active_tab == Some(id);
+        let is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
+        let classes = tab_css_classes(tab, is_active);
+        let leading = resolve_tab_leading_visual(tab, self.tab_favicons.contains_key(&id));
+        let favicon = self.tab_favicons.get(&id).cloned();
+        let favicon_opacity = self.tab_favicon_opacity.borrow().get(&id).map_or(
+            if is_unloaded {
+                TAB_UNLOADED_FAVICON_OPACITY
+            } else {
+                1.0
+            },
+            |s| s.current_opacity(),
+        );
+        let initial_width_px = self
+            .tab_widths
+            .borrow()
+            .get(&id)
+            .copied()
+            .unwrap_or(self.settings.tab_max_width_px as f32)
+            .max(36.0);
+        let audio_glyph = tab
+            .shows_audio_indicator()
+            .then_some(if tab.is_audio_muted {
+                IconGlyph::VolumeOff
+            } else {
+                IconGlyph::Volume2
+            });
+        Some((
+            idx,
+            initial_width_px,
+            TabVisualSnapshot {
+                id,
+                title: tab.title.clone(),
+                classes,
+                favicon_opacity,
+                leading,
+                favicon,
+                audio_glyph,
+                audio_position: self.settings.tab_audio_icon_position,
+            },
+        ))
+    }
+
     pub(super) fn record_closing_tab(&mut self, id: TabId) {
+        self.tab_item_fade_in.remove(&id);
         if !self.settings.animations {
             self.opening_tabs.remove(&id);
             self.tab_widths.borrow_mut().remove(&id);
             return;
         }
-        if let Some((idx, tab)) = self.state.tabs.iter().enumerate().find(|(_, t)| t.id == id) {
-            let is_active = self.state.active_tab == Some(id);
-            let is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
-            let classes = tab_css_classes(tab, is_active);
-            let leading = resolve_tab_leading_visual(tab, self.tab_favicons.contains_key(&id));
-            let favicon = self.tab_favicons.get(&id).cloned();
-            let favicon_opacity = self.tab_favicon_opacity.borrow().get(&id).map_or(
-                if is_unloaded {
-                    TAB_UNLOADED_FAVICON_OPACITY
-                } else {
-                    1.0
-                },
-                |s| s.current_opacity(),
-            );
-            let initial_width_px = self
-                .tab_widths
-                .borrow()
-                .get(&id)
-                .copied()
-                .unwrap_or(self.settings.tab_max_width_px as f32)
-                .max(36.0);
+        if let Some((idx, initial_width_px, snapshot)) = self.capture_tab_visual_snapshot(id) {
             let gap_px = self
                 .stylesheet
                 .resolve(Some("tab-bar"), &[])
                 .gap
                 .unwrap_or(6.0);
-
             if self.closing_tabs.len() >= MAX_CLOSING_TAB_GHOSTS {
                 self.closing_tabs.remove(0);
             }
-            let audio_glyph = tab
-                .shows_audio_indicator()
-                .then_some(if tab.is_audio_muted {
-                    IconGlyph::VolumeOff
-                } else {
-                    IconGlyph::Volume2
-                });
             self.closing_tabs.push(ClosingTabVisual {
                 ghost: ClosingTabGhost {
                     id,
@@ -117,17 +149,229 @@ impl VetraWindow {
                     gap_px,
                     started_at: Instant::now(),
                 },
-                title: tab.title.clone(),
-                classes,
-                favicon_opacity,
-                leading,
-                favicon,
-                audio_glyph,
-                audio_position: self.settings.tab_audio_icon_position,
+                snapshot,
             });
         }
         self.opening_tabs.remove(&id);
         self.tab_widths.borrow_mut().remove(&id);
+    }
+
+    pub(super) fn compute_settled_tab_strip_slots(&self) -> Option<SettledTabStripSlots> {
+        if self.state.tabs.is_empty() || !self.tab_bar_slide.should_render_panel() {
+            return None;
+        }
+        let (_, bar_inner_width_px) = self.tab_bar_width_sample.get();
+        if bar_inner_width_px <= 4.0 {
+            return None;
+        }
+        let vp_bounds = (*self.tab_strip_viewport_bounds.borrow())?;
+        let strip_start_x = f32::from(vp_bounds.origin.x);
+        let scale_factor = f32::from_bits(self.window_scale_bits.load(Ordering::Relaxed)).max(1.0);
+        let bar_style = self.stylesheet.resolve(Some("tab-bar"), &[]);
+        let gap_px = bar_style.gap.unwrap_or(6.0);
+
+        let new_tab_style = resolve_new_tab_btn_style(&self.stylesheet);
+        let new_tab_margin_x = new_tab_style
+            .base
+            .margin
+            .map(|m| {
+                snap_to_device_px(m.left, scale_factor) + snap_to_device_px(m.right, scale_factor)
+            })
+            .unwrap_or(0.0);
+        let measured_nt_w = self.measured_new_tab_btn_width.get();
+        let new_tab_btn_width_px = if measured_nt_w > 4.0 {
+            (measured_nt_w + new_tab_margin_x).max(0.0)
+        } else {
+            estimate_snapped_control_outer_width(
+                &new_tab_style.base,
+                TAB_CONTROL_INNER_HEIGHT_PX,
+                scale_factor,
+            )
+        };
+
+        let theme_min_u16 = resolve_theme_min_tab_width_px(&self.stylesheet);
+        let theme_min_tab_width_px = theme_min_u16 as f32;
+        let base_tab_decl = self.stylesheet.resolve(None, &["tab"]);
+        let explicit_css_tab_w = base_tab_decl.width.and_then(|len| match len {
+            vetra_core::style::Length::Px(v) if v > 0.0 => Some(v.max(theme_min_tab_width_px)),
+            _ => None,
+        });
+        let css_max_tab_w = base_tab_decl.max_width.and_then(|len| match len {
+            vetra_core::style::Length::Px(v) if v > 0.0 => Some(v),
+            _ => None,
+        });
+        let min_tab_width_px = explicit_css_tab_w
+            .unwrap_or(self.settings.tab_min_width.resolve_px(theme_min_u16) as f32);
+        let mut max_tab_width_px = explicit_css_tab_w
+            .unwrap_or(self.settings.tab_max_width_px as f32)
+            .max(min_tab_width_px);
+        if let Some(css_max) = css_max_tab_w
+            && explicit_css_tab_w.is_none()
+        {
+            max_tab_width_px = max_tab_width_px.min(css_max.max(min_tab_width_px));
+        }
+
+        let base_tab_pad_border_x = {
+            let inactive = resolve_interactive_style(&self.stylesheet, None, &["tab"]);
+            let active = resolve_interactive_style(&self.stylesheet, None, &["tab", "active"]);
+            style_horizontal_pad_and_max_border(&inactive)
+                .max(style_horizontal_pad_and_max_border(&active))
+        };
+        let base_tab_gap_px = base_tab_decl
+            .gap
+            .unwrap_or(DEFAULT_TAB_INNER_GAP_PX)
+            .max(0.0);
+        let per_tab_floors_px: Vec<f32> = self
+            .state
+            .tabs
+            .iter()
+            .map(|tab| {
+                if tab.shows_audio_indicator() {
+                    let three_icons_floor = base_tab_pad_border_x
+                        + TAB_FAVICON_SIZE_PX
+                        + base_tab_gap_px
+                        + TAB_CONTROL_INNER_HEIGHT_PX
+                        + (TAB_CONTROL_INNER_HEIGHT_PX + base_tab_gap_px);
+                    min_tab_width_px.max(three_icons_floor)
+                } else {
+                    min_tab_width_px
+                }
+            })
+            .collect();
+        let live_tab_factors = vec![1.0_f32; self.state.tabs.len()];
+        let arrows_phase = self.tab_scroll_buttons.borrow().reveal_phase();
+        let layout = compute_tab_bar_layout_with_floors(
+            TabBarLayoutInput {
+                bar_inner_width_px,
+                scale_factor,
+                live_tab_factors: &live_tab_factors,
+                closing_ghosts_width_px: 0.0,
+                min_tab_width_px,
+                max_tab_width_px,
+                gap_px,
+                new_tab_btn_width_px,
+                scroll_btn_width_px: TAB_SCROLL_BTN_WIDTH_PX,
+                arrows_phase: Some(arrows_phase),
+            },
+            &per_tab_floors_px,
+        );
+        let scroll_x = if layout.is_scrollable {
+            (-f32::from(self.tab_bar_scroll.offset().x)).clamp(0.0, layout.settled_max_scroll_px)
+        } else {
+            0.0
+        };
+        let mut cursor = 0.0_f32;
+        let mut slots = Vec::with_capacity(self.state.tabs.len());
+        for (idx, tab) in self.state.tabs.iter().enumerate() {
+            if idx > 0 {
+                cursor += layout.snapped_gap_px;
+            }
+            let w = layout.resolve_tab_width_with_floor_px(idx, per_tab_floors_px[idx]);
+            slots.push((tab.id, strip_start_x - scroll_x + cursor, w));
+            cursor += w;
+        }
+        Some(SettledTabStripSlots {
+            slots,
+            strip_vp_width_px: layout.strip_viewport_width_px,
+            is_scrollable: layout.is_scrollable,
+        })
+    }
+
+    pub(super) fn queue_tab_crossfade_out(
+        &mut self,
+        id: TabId,
+        was_scrollable: bool,
+        now: Instant,
+    ) {
+        if !self.settings.animations || !self.tab_bar_slide.should_render_panel() {
+            self.tab_item_fade_in.remove(&id);
+            return;
+        }
+        let initial_opacity = self
+            .tab_item_fade_in
+            .remove(&id)
+            .map(|started| toolbar_crossfade_progress(started, now, false))
+            .unwrap_or(1.0);
+        let Some(bar_b) = self.tab_strip_bar_bounds.get() else {
+            return;
+        };
+        let Some(tab_b) = self.tab_bounds.borrow().get(&id).copied() else {
+            return;
+        };
+        let Some((_, _, snapshot)) = self.capture_tab_visual_snapshot(id) else {
+            return;
+        };
+        let slide_dx = self.tab_slide_offsets.get(&id).map(|s| s.x).unwrap_or(0.0);
+        let rel_x = f32::from(tab_b.origin.x - bar_b.origin.x) + slide_dx;
+        let rel_y = f32::from(tab_b.origin.y - bar_b.origin.y);
+        let w = f32::from(tab_b.size.width);
+        let h = f32::from(tab_b.size.height);
+        let clip_x = (*self.tab_strip_viewport_bounds.borrow()).map(|vp_b| {
+            let clip_l = f32::from(vp_b.origin.x - bar_b.origin.x).max(0.0);
+            let clip_r = if was_scrollable {
+                f32::from(vp_b.origin.x + vp_b.size.width - bar_b.origin.x)
+            } else {
+                f32::from(bar_b.size.width)
+            };
+            (clip_l, clip_r.max(clip_l))
+        });
+        if let Some((clip_l, clip_r)) = clip_x
+            && (rel_x + w <= clip_l + 0.5 || rel_x >= clip_r - 0.5)
+        {
+            return;
+        }
+        if self.tab_fade_ghosts.len() >= MAX_CLOSING_TAB_GHOSTS {
+            self.tab_fade_ghosts.remove(0);
+        }
+        self.tab_fade_ghosts.push(
+            TabFadeGhost::new(snapshot, rel_x, rel_y, w, h, now)
+                .with_initial_opacity(initial_opacity)
+                .with_clip_x(clip_x),
+        );
+    }
+
+    pub(super) fn apply_tab_strip_sync(
+        &mut self,
+        old_strip: &SettledTabStripSlots,
+        skip_slide_tab: Option<TabId>,
+    ) {
+        if !self.settings.animations {
+            return;
+        }
+        let Some(new_strip) = self.compute_settled_tab_strip_slots() else {
+            return;
+        };
+        let (deltas, vp_delta) = compute_tab_strip_sync_deltas(
+            &old_strip.slots,
+            old_strip.strip_vp_width_px,
+            &new_strip.slots,
+            new_strip.strip_vp_width_px,
+            skip_slide_tab,
+        );
+        let mut any_queued = false;
+        for (id, dx) in deltas {
+            self.tab_slide_offsets
+                .entry(id)
+                .or_default()
+                .add_sync_delta(dx);
+            any_queued = true;
+        }
+        if vp_delta.abs() > 0.1 {
+            self.tab_strip_extra_width.add_sync_delta(vp_delta);
+            any_queued = true;
+        }
+        {
+            let mut map = self.tab_bounds.borrow_mut();
+            for &(id, new_left, new_w) in &new_strip.slots {
+                if let Some(b) = map.get_mut(&id) {
+                    b.origin.x = px(new_left);
+                    b.size.width = px(new_w);
+                }
+            }
+        }
+        if any_queued {
+            self.tab_slide_last_step = None;
+        }
     }
 
     pub(super) fn toggle_tab_mute(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
@@ -265,6 +509,7 @@ impl VetraWindow {
                 open_browser_window(
                     hub,
                     Some(snapshot),
+                    None,
                     vec![InternalPage::NewTab.url().to_string()],
                     resolved_initial_window,
                     background_test,
@@ -697,6 +942,226 @@ impl VetraWindow {
         self.begin_close_batch(victims, CloseBatchKind::TabsOnly, cx);
     }
 
+    pub(super) fn move_tab_within_window(
+        &mut self,
+        tab_id: TabId,
+        to_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let old_order: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
+        let old_strip = self
+            .settings
+            .animations
+            .then(|| self.compute_settled_tab_strip_slots())
+            .flatten();
+        let fade_now = Instant::now();
+        let jumped_candidate_pre =
+            old_order
+                .iter()
+                .position(|&id| id == tab_id)
+                .is_some_and(|from_idx| {
+                    from_idx.abs_diff(to_index.min(old_order.len().saturating_sub(1))) >= 2
+                });
+        if jumped_candidate_pre && let Some(ref old) = old_strip {
+            self.queue_tab_crossfade_out(tab_id, old.is_scrollable, fade_now);
+        }
+        if self.state.move_tab(tab_id, to_index).is_none() {
+            return;
+        }
+        let new_order: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
+        if old_order != new_order
+            && let Some(ref old) = old_strip
+        {
+            let moved_jump = detect_single_moved_strip_item(&old_order, &new_order, |_| true);
+            if let Some(jumped_id) = moved_jump {
+                self.tab_item_fade_in.insert(jumped_id, fade_now);
+                self.tab_slide_offsets.remove(&jumped_id);
+            }
+            self.apply_tab_strip_sync(old, moved_jump);
+        }
+        self.pending_reveal_tab.set(Some(tab_id));
+        self.stage_unsaved_session_snapshot(Instant::now());
+        cx.notify();
+    }
+
+    pub(super) fn detach_tab_for_transfer(
+        &mut self,
+        tab_id: TabId,
+        cx: &mut Context<Self>,
+    ) -> Option<(Tab, Option<Arc<RenderImage>>, bool)> {
+        let idx = self.state.tabs.iter().position(|t| t.id == tab_id)?;
+        let will_remain_open = self.state.tabs.len() > 1;
+        let old_strip = (self.settings.animations && will_remain_open)
+            .then(|| self.compute_settled_tab_strip_slots())
+            .flatten();
+        if let Some(ref old) = old_strip {
+            self.queue_tab_crossfade_out(tab_id, old.is_scrollable, Instant::now());
+        } else {
+            self.tab_item_fade_in.remove(&tab_id);
+        }
+
+        let tab = self.state.tabs.remove(idx);
+        let favicon_img = self.tab_favicons.remove(&tab_id);
+        let was_active = self.state.active_tab == Some(tab_id);
+
+        self.opening_tabs.remove(&tab_id);
+        self.tab_widths.borrow_mut().remove(&tab_id);
+        self.tab_active_visit.remove(&tab_id);
+        self.tab_favicon_opacity.borrow_mut().remove(&tab_id);
+        self.tab_audio_reveal.borrow_mut().remove(&tab_id);
+        self.tab_bounds.borrow_mut().remove(&tab_id);
+        self.tab_slide_offsets.remove(&tab_id);
+        if self.tab_drag.is_some_and(|d| d.tab_id == tab_id) {
+            self.tab_drag = None;
+            self.tab_drag_generation = self.tab_drag_generation.wrapping_add(1);
+        }
+        self.fullscreen.forget_tab(tab_id);
+
+        let window_empty = self.state.tabs.is_empty();
+        if window_empty {
+            self.state.active_tab = None;
+            let _ = self.engine.set_active_tab(None);
+        } else {
+            if was_active {
+                let next_idx = idx.min(self.state.tabs.len() - 1);
+                let next_id = self.state.tabs[next_idx].id;
+                self.state.active_tab = Some(next_id);
+                let _ = self
+                    .state
+                    .activate_tab_with_policy(next_id, self.settings.auto_load_unloaded_tabs);
+                self.sync_active_tab_with_engine();
+            }
+            if let Some(ref old) = old_strip {
+                self.apply_tab_strip_sync(old, None);
+            }
+        }
+
+        self.stage_unsaved_session_snapshot(Instant::now());
+        cx.notify();
+        Some((tab, favicon_img, window_empty))
+    }
+
+    pub(super) fn move_tab_to_window(
+        &mut self,
+        tab_id: TabId,
+        target_host_raw: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let target_host = EngineHostId(target_host_raw);
+        if target_host == self.host_id {
+            return;
+        }
+        let target_entry = self
+            .window_hub
+            .borrow()
+            .windows
+            .iter()
+            .find(|e| e.host_id == target_host)
+            .map(|e| (e.handle, e.hwnd_raw));
+        let Some((target_handle, target_hwnd)) = target_entry else {
+            return;
+        };
+        let Some((mut tab, favicon_img, source_empty)) = self.detach_tab_for_transfer(tab_id, cx)
+        else {
+            return;
+        };
+
+        let is_live_web = !tab.is_internal() && tab.lifecycle != TabLifecycle::Unloaded;
+        if is_live_web {
+            tab.lifecycle = TabLifecycle::Active;
+            let _ = self.engine.transfer_tab(tab_id, target_host);
+        }
+
+        let target_tab_id = tab.id;
+        cx.spawn(async move |_this, cx| {
+            let _ = target_handle.update(cx, |target, _win, cx| {
+                let old_strip = target
+                    .settings
+                    .animations
+                    .then(|| target.compute_settled_tab_strip_slots())
+                    .flatten();
+                let now = Instant::now();
+                if let Some(img) = favicon_img {
+                    target.tab_favicons.insert(target_tab_id, img);
+                }
+                let is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
+                target.tab_favicon_opacity.borrow_mut().insert(
+                    target_tab_id,
+                    TabFaviconOpacityState::new_settled(is_unloaded, now),
+                );
+                target.state.tabs.push(tab);
+                target.state.activate_tab(target_tab_id);
+                target.pending_reveal_tab.set(Some(target_tab_id));
+                target.sync_active_tab_with_engine();
+                if target.settings.animations && target.tab_bar_slide.should_render_panel() {
+                    target.tab_item_fade_in.insert(target_tab_id, now);
+                    if let Some(ref old) = old_strip {
+                        target.apply_tab_strip_sync(old, Some(target_tab_id));
+                    }
+                }
+                target.stage_unsaved_session_snapshot(now);
+                cx.notify();
+            });
+            if !is_background_test_mode() && target_hwnd != 0 {
+                activate_browser_window(target_hwnd);
+            }
+        })
+        .detach();
+
+        if source_empty {
+            self.confirmed_single_window_close = true;
+            self.close_current_window(true, cx);
+        }
+    }
+
+    pub(super) fn move_tab_to_new_window(
+        &mut self,
+        tab_id: TabId,
+        main_window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.tabs.len() <= 1 {
+            return;
+        }
+        if let Some(win) = main_window {
+            self.refresh_tracked_window_placement(win, cx);
+        }
+        let Some((tab, _favicon_img, _)) = self.detach_tab_for_transfer(tab_id, cx) else {
+            return;
+        };
+        let background_test = is_background_test_mode();
+        let persist_window_test = is_persist_window_test_mode();
+        let resolved_initial_window = if background_test && !persist_window_test {
+            ResolvedInitialWindow {
+                window_bounds: WindowBounds::Windowed(bounds(
+                    point(px(-10_000.0), px(-10_000.0)),
+                    size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+                )),
+                display_id: None,
+                minimized: false,
+            }
+        } else {
+            let cascaded = cascade_window_placement(self.tracked_window_placement.as_ref());
+            resolve_initial_window_for_app(cascaded.as_ref(), cx)
+        };
+        let hub = self.window_hub.clone();
+        open_browser_window(
+            hub,
+            None,
+            Some(tab),
+            Vec::new(),
+            resolved_initial_window,
+            background_test,
+            persist_window_test,
+            !background_test,
+            !background_test,
+            false,
+            false,
+            cx,
+        )
+        .detach();
+    }
+
     pub(super) fn execute_tab_context_action(
         &mut self,
         tab_id: TabId,
@@ -725,6 +1190,29 @@ impl VetraWindow {
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(url));
                 }
+            }
+            TabContextAction::MoveLeft => {
+                if let Some(idx) = self.state.tabs.iter().position(|t| t.id == tab_id) {
+                    self.move_tab_within_window(tab_id, idx.saturating_sub(1), cx);
+                }
+            }
+            TabContextAction::MoveRight => {
+                if let Some(idx) = self.state.tabs.iter().position(|t| t.id == tab_id) {
+                    self.move_tab_within_window(tab_id, idx + 1, cx);
+                }
+            }
+            TabContextAction::MoveToBeginning => {
+                self.move_tab_within_window(tab_id, 0, cx);
+            }
+            TabContextAction::MoveToEnd => {
+                let last = self.state.tabs.len().saturating_sub(1);
+                self.move_tab_within_window(tab_id, last, cx);
+            }
+            TabContextAction::MoveToWindow(host_id) => {
+                self.move_tab_to_window(tab_id, host_id, cx);
+            }
+            TabContextAction::MoveToNewWindow => {
+                self.move_tab_to_new_window(tab_id, main_window, cx);
             }
             TabContextAction::UnloadTab => {
                 self.unload_single_tab(tab_id, cx);

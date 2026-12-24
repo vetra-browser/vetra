@@ -349,13 +349,13 @@ fn tab_context_menu_unloads_active_tab_to_placeholder_reloads_and_respects_auto_
     }
     let opened_menu_1 = !menu_hwnd.is_null();
 
-    // Click "Unload tab" (item 4 after 1 divider: center at logical y = 124 out of 454 total height).
+    // Click "Unload tab" (item 5 after 1 divider: center at logical y = 156 out of 486 total height).
     let mut unloaded_active_to_placeholder = false;
     if opened_menu_1 {
         let (mw, mh) = client_dims(menu_hwnd);
-        let scale = (mh as f32 / 454.0).max(0.5);
+        let scale = (mh as f32 / 486.0).max(0.5);
         pump_window_paint(menu_hwnd);
-        post_left_click(menu_hwnd, (mw / 2).max(16), (124.0 * scale).round() as i32);
+        post_left_click(menu_hwnd, (mw / 2).max(16), (156.0 * scale).round() as i32);
         let unload_deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < unload_deadline {
             unsafe {
@@ -374,7 +374,7 @@ fn tab_context_menu_unloads_active_tab_to_placeholder_reloads_and_respects_auto_
         }
     }
 
-    // Right-click the unloaded active Tab 0 again -> click "Reload" (item 1: logical y = 21 out of 454) to wake it.
+    // Right-click the unloaded active Tab 0 again -> click "Reload" (item 1: logical y = 21 out of 486) to wake it.
     let mut reloaded_from_context_menu = false;
     let mut wake_diag = String::new();
     if unloaded_active_to_placeholder {
@@ -395,7 +395,7 @@ fn tab_context_menu_unloads_active_tab_to_placeholder_reloads_and_respects_auto_
         }
         if !menu2.is_null() {
             let (mw, mh) = client_dims(menu2);
-            let scale = (mh as f32 / 454.0).max(0.5);
+            let scale = (mh as f32 / 486.0).max(0.5);
             pump_window_paint(menu2);
             post_left_click(menu2, (mw / 2).max(16), (21.0 * scale).round() as i32);
             let wake_deadline = Instant::now() + Duration::from_secs(5);
@@ -1192,4 +1192,292 @@ fn persistent_history_and_cross_restart_tab_back_forward_work_end_to_end() {
     ] {
         assert_no_fatal_logs(label, out, err);
     }
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn tab_context_menu_move_transfers_live_cef_tab_between_windows_without_reload() {
+    use crate::common::find_all_gpui_window_hwnds;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongPtrW, IsWindow, IsWindowVisible, PostMessageW, WM_PAINT, WS_POPUP,
+    };
+
+    let _live_guard = lock_live_smoke();
+
+    let live_loads = Arc::new(AtomicUsize::new(0));
+    let live_loads_srv = live_loads.clone();
+    let ping_hits = Arc::new(AtomicUsize::new(0));
+    let ping_hits_srv = ping_hits.clone();
+
+    let mut server = LocalHttpServer::start(move |target| {
+        if target.starts_with("/live") {
+            let n = live_loads_srv.fetch_add(1, Ordering::AcqRel) + 1;
+            let body = format!(
+                r#"<!doctype html><html><head><title>Live Move Probe #{n}</title></head>
+<body><script>
+window.__vetraMoveToken = {n};
+fetch('/ping?load=' + window.__vetraMoveToken).catch(() => {{}});
+setInterval(() => {{
+  fetch('/ping?load=' + window.__vetraMoveToken).catch(() => {{}});
+}}, 120);
+</script>Live Move Probe #{n}</body></html>"#
+            );
+            ("200 OK", "text/html; charset=utf-8", body.into_bytes())
+        } else if target.starts_with("/ping") {
+            ping_hits_srv.fetch_add(1, Ordering::AcqRel);
+            ("200 OK", "text/plain", b"pong".to_vec())
+        } else {
+            ("200 OK", "text/plain", b"ok".to_vec())
+        }
+    });
+
+    let live_url = server.url("/live");
+    let work_dir = SmokeWorkDir::new("tab-move-live-transfer");
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nanimations = true\nauto_hide_tabs = false\nrestore_previous_tabs = true\nunload_background_tabs_on_startup = false\n",
+    );
+    work_dir.write_profile(
+        "session.cfg",
+        format!(
+            "active_index = 0\ntab = 0\t{live_url}\tLive Move Probe #1\ntab = 0\tvetra://about\tAbout\n"
+        ),
+    );
+
+    let mut session = VetraSession::spawn(&work_dir, "cef");
+    let pid = session.pid();
+
+    let mut win1_hwnd: HWND = std::ptr::null_mut();
+    let ready_deadline = Instant::now() + Duration::from_secs(14);
+    while Instant::now() < ready_deadline {
+        assert!(
+            session.is_running(),
+            "vetra exited prematurely while loading /live"
+        );
+        if live_loads.load(Ordering::Acquire) >= 1 && ping_hits.load(Ordering::Acquire) >= 1 {
+            let cand = find_live_gpui_window_hwnd(pid);
+            if !cand.is_null()
+                && !find_cef_widget_child_hwnd(cand).is_null()
+                && read_window_title(cand) == "Live Move Probe #1 • Vetra"
+            {
+                win1_hwnd = cand;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(
+        !win1_hwnd.is_null(),
+        "expected Window 1 to load /live with live CEF child HWND (loads={}, pings={})\nSTDOUT:\n{}\nSTDERR:\n{}",
+        live_loads.load(Ordering::Acquire),
+        ping_hits.load(Ordering::Acquire),
+        session.stdout(),
+        session.stderr()
+    );
+
+    // Helper to locate a newly opened popup HWND excluding known windows.
+    let wait_for_popup = |known: &[HWND], min_h: i32, max_h: i32| -> HWND {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            for &h in known {
+                if !h.is_null() && unsafe { IsWindow(h) } != 0 {
+                    unsafe {
+                        let _ = PostMessageW(h, WM_PAINT, 0, 0);
+                    }
+                }
+            }
+            for cand in find_all_gpui_window_hwnds(pid) {
+                if known.contains(&cand) || unsafe { IsWindowVisible(cand) } == 0 {
+                    continue;
+                }
+                let style = unsafe { GetWindowLongPtrW(cand, GWL_STYLE) } as u32;
+                if (style & WS_POPUP) == 0 {
+                    continue;
+                }
+                let (cw, ch) = client_dims(cand);
+                if (80..=760).contains(&cw) && (min_h..=max_h).contains(&ch) {
+                    return cand;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        std::ptr::null_mut()
+    };
+
+    // 1. Right-click Tab 0 in Window 1 -> click "Move" (row 3: center y = 117 out of 486) ->
+    //    click "To new window" in SubmenuPopupView (center y = 158 out of 179).
+    pump_window_paint(win1_hwnd);
+    post_right_click(win1_hwnd, 48, 16);
+    let menu1 = wait_for_popup(&[win1_hwnd], 280, 760);
+    assert!(
+        !menu1.is_null(),
+        "expected TabContextMenuView popup on Window 1 Tab 0"
+    );
+
+    let (m1_w, m1_h) = client_dims(menu1);
+    let m1_scale = (m1_h as f32 / 486.0).max(0.5);
+    pump_window_paint(menu1);
+    post_left_click(menu1, (m1_w / 2).max(16), (117.0 * m1_scale).round() as i32);
+
+    let sub1 = wait_for_popup(&[win1_hwnd, menu1], 120, 340);
+    assert!(
+        !sub1.is_null(),
+        "expected Move SubmenuPopupView to open after clicking Move on Window 1"
+    );
+
+    let (s1_w, s1_h) = client_dims(sub1);
+    let s1_scale = (s1_h as f32 / 179.0).max(0.5);
+    pump_window_paint(sub1);
+    post_left_click(sub1, (s1_w / 2).max(16), (158.0 * s1_scale).round() as i32);
+
+    // Wait for Window 2 to open and adopt the live CEF child HWND without reloading `/live`.
+    let mut win2_hwnd: HWND = std::ptr::null_mut();
+    let transfer1_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < transfer1_deadline {
+        unsafe {
+            if IsWindow(sub1) != 0 {
+                let _ = PostMessageW(sub1, WM_PAINT, 0, 0);
+            }
+            if IsWindow(menu1) != 0 {
+                let _ = PostMessageW(menu1, WM_PAINT, 0, 0);
+            }
+            let _ = PostMessageW(win1_hwnd, WM_PAINT, 0, 0);
+        }
+        for cand in find_all_gpui_window_hwnds(pid) {
+            if cand == win1_hwnd || cand == menu1 || cand == sub1 {
+                continue;
+            }
+            let (cw, ch) = client_dims(cand);
+            if cw >= 700 && ch >= 500 {
+                unsafe {
+                    let _ = PostMessageW(cand, WM_PAINT, 0, 0);
+                }
+                if !find_cef_widget_child_hwnd(cand).is_null()
+                    && read_window_title(cand) == "Live Move Probe #1 • Vetra"
+                {
+                    win2_hwnd = cand;
+                    break;
+                }
+            }
+        }
+        if !win2_hwnd.is_null() && read_window_title(win1_hwnd) == "About • Vetra" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        !win2_hwnd.is_null()
+            && !find_cef_widget_child_hwnd(win2_hwnd).is_null()
+            && find_cef_widget_child_hwnd(win1_hwnd).is_null()
+            && read_window_title(win1_hwnd) == "About • Vetra",
+        "expected Move -> To new window to reparent live CEF child HWND into Window 2 and leave Window 1 on About (win2={win2_hwnd:?}, win1_title={:?})\nSTDOUT:\n{}\nSTDERR:\n{}",
+        read_window_title(win1_hwnd),
+        session.stdout(),
+        session.stderr()
+    );
+
+    // Confirm `/live` was NOT reloaded and its live JS interval keeps pinging from Window 2.
+    let pings_before = ping_hits.load(Ordering::Acquire);
+    let ping_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ping_deadline && ping_hits.load(Ordering::Acquire) <= pings_before {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert_eq!(
+        live_loads.load(Ordering::Acquire),
+        1,
+        "expected Move -> To new window to transfer tab live without reloading /live"
+    );
+    assert!(
+        ping_hits.load(Ordering::Acquire) > pings_before,
+        "expected transferred CEF tab JS setInterval to keep firing in Window 2"
+    );
+
+    // 2. Window 2 has only 1 tab, yet Window 1 is open -> Move must be enabled and list Window 1
+    //    as a two-line row ("Window with 1 tab" / "About", center y = 166 out of 236).
+    pump_window_paint(win2_hwnd);
+    post_right_click(win2_hwnd, 48, 16);
+    let menu2 = wait_for_popup(&[win1_hwnd, win2_hwnd], 280, 760);
+    assert!(
+        !menu2.is_null(),
+        "expected TabContextMenuView popup on single-tab Window 2"
+    );
+
+    let (m2_w, m2_h) = client_dims(menu2);
+    let m2_scale = (m2_h as f32 / 486.0).max(0.5);
+    pump_window_paint(menu2);
+    post_left_click(menu2, (m2_w / 2).max(16), (117.0 * m2_scale).round() as i32);
+
+    let sub2 = wait_for_popup(&[win1_hwnd, win2_hwnd, menu2], 160, 420);
+    assert!(
+        !sub2.is_null(),
+        "expected Move SubmenuPopupView to open on single-tab Window 2 when another window exists"
+    );
+
+    let (s2_w, s2_h) = client_dims(sub2);
+    let s2_scale = (s2_h as f32 / 236.0).max(0.5);
+    pump_window_paint(sub2);
+    post_left_click(sub2, (s2_w / 2).max(16), (166.0 * s2_scale).round() as i32);
+
+    // Wait for Window 1 to re-adopt `/live` as its active tab and for emptied Window 2 to close.
+    let mut transferred_back = false;
+    let transfer2_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < transfer2_deadline {
+        unsafe {
+            if IsWindow(sub2) != 0 {
+                let _ = PostMessageW(sub2, WM_PAINT, 0, 0);
+            }
+            if IsWindow(menu2) != 0 {
+                let _ = PostMessageW(menu2, WM_PAINT, 0, 0);
+            }
+            if IsWindow(win2_hwnd) != 0 {
+                let _ = PostMessageW(win2_hwnd, WM_PAINT, 0, 0);
+            }
+            let _ = PostMessageW(win1_hwnd, WM_PAINT, 0, 0);
+        }
+        if unsafe { IsWindow(win2_hwnd) } == 0
+            && !find_cef_widget_child_hwnd(win1_hwnd).is_null()
+            && read_window_title(win1_hwnd) == "Live Move Probe #1 • Vetra"
+        {
+            transferred_back = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    let pings_before_back = ping_hits.load(Ordering::Acquire);
+    let ping2_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ping2_deadline && ping_hits.load(Ordering::Acquire) <= pings_before_back
+    {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let loads_final = live_loads.load(Ordering::Acquire);
+    let pings_after_back = ping_hits.load(Ordering::Acquire);
+
+    let clean_close = session.close_gracefully(win1_hwnd, Duration::from_secs(8));
+    server.stop();
+    let (stdout, stderr) = session.finish_and_read_logs();
+
+    assert!(
+        transferred_back,
+        "expected Move -> Window with 1 tab to transfer live CEF tab back to Window 1 and close emptied Window 2 (win2_alive={}, win1_title={:?}, win1_children=[{}])\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+        unsafe { IsWindow(win2_hwnd) != 0 },
+        read_window_title(win1_hwnd),
+        crate::common::describe_child_hwnds(win1_hwnd)
+    );
+    assert_eq!(
+        loads_final, 1,
+        "expected round-trip cross-window Move transfer to keep /live load count at 1 without reload"
+    );
+    assert!(
+        pings_after_back > pings_before_back,
+        "expected live JS setInterval to keep firing after transferring back to Window 1"
+    );
+    assert!(
+        clean_close,
+        "expected clean WM_CLOSE after cross-window tab transfers\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_no_fatal_logs("cross-window tab move smoke test", &stdout, &stderr);
 }

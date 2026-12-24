@@ -6,10 +6,12 @@ use std::sync::Arc;
 
 use super::{
     ClickHandler, Divider, IconGlyph, KeyDownHandler, MENU_ITEM_HEIGHT_PX, MENU_POPUP_BORDER_PX,
-    MENU_POPUP_PADDING_PX, UiLabel, UiPalette, VectorIcon, sync_window_hover_state,
+    MENU_POPUP_PADDING_PX, MENU_TWO_LINE_ITEM_HEIGHT_PX, UiLabel, UiPalette, VectorIcon,
+    sync_window_hover_state,
 };
 use crate::motion::{
-    InteractiveMotion, POPUP_ENTER_DURATION, apply_press_tint, lerp_hsla, lerp_optional_hsla,
+    InteractiveMotion, POPUP_ENTER_DURATION, POPUP_EXIT_DURATION, apply_press_tint,
+    effects_fast_spring, lerp_hsla, lerp_optional_hsla, m3_emphasized_accelerate,
     m3_emphasized_decelerate,
 };
 
@@ -19,6 +21,20 @@ const MENU_ITEM_GAP_PX: f32 = 8.0;
 const MENU_ITEM_LABEL_TEXT_SIZE_PX: f32 = 13.0;
 const MENU_ITEM_HINT_TEXT_SIZE_PX: f32 = 11.0;
 const MENU_ITEM_HINT_MIN_GAP_PX: f32 = 24.0;
+const MENU_ITEM_SUBMENU_CHEVRON_PX: f32 = 13.0;
+const MENU_ITEM_SUBMENU_GAP_PX: f32 = 16.0;
+const MENU_ITEM_SUBTITLE_ICON_PX: f32 = 12.0;
+const MENU_ITEM_SUBTITLE_GAP_PX: f32 = 6.0;
+
+pub type HoverHandler = Box<dyn Fn(bool, &mut Window, &mut App)>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuRowMeasure<'a> {
+    pub label: &'a str,
+    pub hint: Option<&'a str>,
+    pub subtitle: Option<&'a str>,
+    pub subtitle_has_leading: bool,
+}
 
 /// Measures the outer logical pixel width required to fit a `PopupShell` menu's rows
 /// (`(label, optional_hint)`) without truncating labels or colliding with shortcut hints.
@@ -28,14 +44,46 @@ pub fn measure_menu_popup_width(
     max_width: f32,
     window: &Window,
 ) -> f32 {
+    measure_menu_popup_width_with_submenus(rows, has_leading_slot, false, max_width, window)
+}
+
+/// Like [`measure_menu_popup_width`], additionally reserving space for a right-aligned submenu
+/// chevron when `has_submenu` is `true`.
+pub fn measure_menu_popup_width_with_submenus(
+    rows: &[(&str, Option<&str>)],
+    has_leading_slot: bool,
+    has_submenu: bool,
+    max_width: f32,
+    window: &Window,
+) -> f32 {
+    let mapped: Vec<MenuRowMeasure<'_>> = rows
+        .iter()
+        .map(|&(label, hint)| MenuRowMeasure {
+            label,
+            hint,
+            subtitle: None,
+            subtitle_has_leading: false,
+        })
+        .collect();
+    measure_menu_rows_width(&mapped, has_leading_slot, has_submenu, max_width, window)
+}
+
+/// Measures outer logical pixel width for 1-line and 2-line `PopupShell` menu rows.
+pub fn measure_menu_rows_width(
+    rows: &[MenuRowMeasure<'_>],
+    has_leading_slot: bool,
+    has_submenu: bool,
+    max_width: f32,
+    window: &Window,
+) -> f32 {
     let text_style = window.text_style();
     let font = text_style.font();
     let color = text_style.color;
     let text_system = window.text_system();
     let mut widest_content_px = 0.0_f32;
 
-    for &(label, hint) in rows {
-        let label_text: SharedString = label.to_string().into();
+    for row in rows {
+        let label_text: SharedString = row.label.to_string().into();
         let label_run = TextRun {
             len: label_text.len(),
             font: font.clone(),
@@ -56,7 +104,7 @@ pub fn measure_menu_popup_width(
         )
         .ceil();
 
-        let hint_w = match hint {
+        let hint_w = match row.hint {
             Some(h) if !h.is_empty() => {
                 let hint_text: SharedString = h.to_string().into();
                 let hint_run = TextRun {
@@ -83,7 +131,34 @@ pub fn measure_menu_popup_width(
             _ => 0.0,
         };
 
-        widest_content_px = widest_content_px.max(label_w + hint_w);
+        let subtitle_w = match row.subtitle {
+            Some(sub) if !sub.is_empty() => {
+                let sub_text: SharedString = sub.to_string().into();
+                let sub_run = TextRun {
+                    len: sub_text.len(),
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let sub_icon_px = if row.subtitle_has_leading {
+                    MENU_ITEM_SUBTITLE_ICON_PX + MENU_ITEM_SUBTITLE_GAP_PX
+                } else {
+                    0.0
+                };
+                sub_icon_px
+                    + f32::from(
+                        text_system
+                            .shape_line(sub_text, px(MENU_ITEM_HINT_TEXT_SIZE_PX), &[sub_run], None)
+                            .width,
+                    )
+                    .ceil()
+            }
+            _ => 0.0,
+        };
+
+        widest_content_px = widest_content_px.max(label_w + hint_w).max(subtitle_w);
     }
 
     let leading_px = if has_leading_slot {
@@ -91,9 +166,14 @@ pub fn measure_menu_popup_width(
     } else {
         0.0
     };
+    let trailing_px = if has_submenu {
+        MENU_ITEM_SUBMENU_GAP_PX + MENU_ITEM_SUBMENU_CHEVRON_PX
+    } else {
+        0.0
+    };
     let chrome_px =
         2.0 * (MENU_POPUP_BORDER_PX + MENU_POPUP_PADDING_PX + MENU_ITEM_HORIZONTAL_PADDING_PX);
-    (widest_content_px + leading_px + chrome_px)
+    (widest_content_px + leading_px + trailing_px + chrome_px)
         .ceil()
         .min(max_width)
 }
@@ -105,17 +185,33 @@ pub enum MenuItemLeading {
     Check(bool),
 }
 
+#[derive(Clone)]
+pub enum MenuItemSubtitleLeading {
+    Icon(IconGlyph),
+    Image(Arc<RenderImage>),
+}
+
+#[derive(Clone)]
+pub struct MenuItemSubtitle {
+    pub text: SharedString,
+    pub leading: Option<MenuItemSubtitleLeading>,
+}
+
 #[derive(IntoElement)]
 pub struct MenuItem {
     id: ElementId,
     label: SharedString,
     hint: Option<SharedString>,
+    subtitle: Option<MenuItemSubtitle>,
     leading: Option<MenuItemLeading>,
     reserve_leading_slot: bool,
+    has_submenu: bool,
+    submenu_open: bool,
     danger: bool,
     disabled: bool,
     palette: UiPalette,
     on_click: Option<ClickHandler>,
+    on_hover: Option<HoverHandler>,
 }
 
 impl MenuItem {
@@ -124,13 +220,52 @@ impl MenuItem {
             id: id.into(),
             label: label.into(),
             hint: None,
+            subtitle: None,
             leading: None,
             reserve_leading_slot: false,
+            has_submenu: false,
+            submenu_open: false,
             danger: false,
             disabled: false,
             palette: UiPalette::default(),
             on_click: None,
+            on_hover: None,
         }
+    }
+
+    pub fn subtitle(mut self, text: impl Into<SharedString>) -> Self {
+        self.subtitle = Some(MenuItemSubtitle {
+            text: text.into(),
+            leading: None,
+        });
+        self
+    }
+
+    pub fn subtitle_with_leading(
+        mut self,
+        text: impl Into<SharedString>,
+        leading: Option<MenuItemSubtitleLeading>,
+    ) -> Self {
+        self.subtitle = Some(MenuItemSubtitle {
+            text: text.into(),
+            leading,
+        });
+        self
+    }
+
+    pub fn submenu(mut self, has_submenu: bool) -> Self {
+        self.has_submenu = has_submenu;
+        self
+    }
+
+    pub fn submenu_open(mut self, open: bool) -> Self {
+        self.submenu_open = open;
+        self
+    }
+
+    pub fn on_hover(mut self, handler: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_hover = Some(Box::new(handler));
+        self
     }
 
     pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
@@ -207,18 +342,28 @@ impl RenderOnce for MenuItem {
         let reserve_leading_slot = self.reserve_leading_slot;
         let label = self.label;
         let hint = self.hint;
+        let subtitle = self.subtitle;
         let disabled = self.disabled;
+        let has_submenu = self.has_submenu;
+        let submenu_open = self.submenu_open;
         let on_click = self.on_click;
+        let on_hover = self.on_hover;
 
         InteractiveMotion::new(id.clone(), move |frame| {
-            let cur_fg = lerp_hsla(fg, hover_fg, frame.hover);
-            let cur_bg = lerp_optional_hsla(None, Some(hover_bg), frame.hover)
+            let hover_t = frame.hover.max(frame.active);
+            let cur_fg = lerp_hsla(fg, hover_fg, hover_t);
+            let cur_bg = lerp_optional_hsla(None, Some(hover_bg), hover_t)
                 .map(|c| apply_press_tint(c, frame.press));
+            let item_h = if subtitle.is_some() {
+                MENU_TWO_LINE_ITEM_HEIGHT_PX
+            } else {
+                MENU_ITEM_HEIGHT_PX
+            };
 
             let mut row = div()
                 .id(id)
                 .w_full()
-                .h(px(MENU_ITEM_HEIGHT_PX))
+                .h(px(item_h))
                 .px(px(MENU_ITEM_HORIZONTAL_PADDING_PX))
                 .flex_shrink_0()
                 .flex()
@@ -262,22 +407,107 @@ impl RenderOnce for MenuItem {
                 row = row.child(slot);
             }
 
-            row = row.child(
-                div()
-                    .flex_1()
+            if let Some(sub) = subtitle {
+                let sub_fg = lerp_hsla(p.text_subtle, p.text_primary, hover_t);
+                let mut sub_row = div()
+                    .w_full()
                     .min_w(px(0.0))
-                    .truncate()
-                    .child(UiLabel::new(label)),
-            );
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(MENU_ITEM_SUBTITLE_GAP_PX))
+                    .text_size(px(MENU_ITEM_HINT_TEXT_SIZE_PX))
+                    .line_height(px(15.0))
+                    .text_color(sub_fg);
+                match sub.leading {
+                    Some(MenuItemSubtitleLeading::Icon(glyph)) => {
+                        sub_row = sub_row.child(
+                            div()
+                                .w(px(MENU_ITEM_SUBTITLE_ICON_PX))
+                                .h(px(MENU_ITEM_SUBTITLE_ICON_PX))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(VectorIcon::new(glyph).size(MENU_ITEM_SUBTITLE_ICON_PX)),
+                        );
+                    }
+                    Some(MenuItemSubtitleLeading::Image(image)) => {
+                        sub_row = sub_row.child(
+                            img(image)
+                                .w(px(MENU_ITEM_SUBTITLE_ICON_PX))
+                                .h(px(MENU_ITEM_SUBTITLE_ICON_PX))
+                                .flex_shrink_0()
+                                .rounded(px(2.0)),
+                        );
+                    }
+                    None => {}
+                }
+                sub_row = sub_row.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .child(UiLabel::new(sub.text)),
+                );
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .child(UiLabel::new(label)),
+                        )
+                        .child(sub_row),
+                );
+            } else {
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .child(UiLabel::new(label)),
+                );
+            }
 
             if let Some(hint_str) = hint {
                 row = row.child(
                     div()
                         .flex_shrink_0()
+                        .ml(px(4.0))
                         .text_size(px(MENU_ITEM_HINT_TEXT_SIZE_PX))
                         .text_color(p.text_subtle)
                         .child(UiLabel::new(hint_str)),
                 );
+            }
+
+            if has_submenu {
+                let chevron_color = lerp_hsla(p.text_subtle, hover_fg, hover_t);
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(chevron_color)
+                        .child(
+                            VectorIcon::new(IconGlyph::ChevronRight)
+                                .size(MENU_ITEM_SUBMENU_CHEVRON_PX),
+                        ),
+                );
+            }
+
+            if let Some(hover_handler) = on_hover {
+                row = row.on_hover(move |hovered, window, cx| {
+                    hover_handler(*hovered, window, cx);
+                });
             }
 
             if disabled {
@@ -288,6 +518,8 @@ impl RenderOnce for MenuItem {
                 row
             }
         })
+        .active(submenu_open)
+        .active_spring(Some(effects_fast_spring()))
         .disabled(disabled)
     }
 }
@@ -309,6 +541,9 @@ pub fn menu_should_reserve_leading_slot(items: &[MenuItem]) -> bool {
 pub struct PopupShell {
     focus_handle: FocusHandle,
     close_on_escape: bool,
+    closing: bool,
+    enter_offset_x: f32,
+    enter_offset_y: f32,
     palette: UiPalette,
     on_key_down: Option<KeyDownHandler>,
     entries: Vec<PopupShellEntry>,
@@ -319,10 +554,24 @@ impl PopupShell {
         Self {
             focus_handle,
             close_on_escape: true,
+            closing: false,
+            enter_offset_x: 0.0,
+            enter_offset_y: -4.0,
             palette: UiPalette::default(),
             on_key_down: None,
             entries: Vec::new(),
         }
+    }
+
+    pub fn closing(mut self, closing: bool) -> Self {
+        self.closing = closing;
+        self
+    }
+
+    pub fn enter_offset(mut self, x: f32, y: f32) -> Self {
+        self.enter_offset_x = x;
+        self.enter_offset_y = y;
+        self
     }
 
     pub fn close_on_escape(mut self, enabled: bool) -> Self {
@@ -382,18 +631,48 @@ impl RenderOnce for PopupShell {
             })
             .collect();
 
-        let content = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .children(children)
-            .with_animation(
+        let enter_offset_x = self.enter_offset_x;
+        let enter_offset_y = self.enter_offset_y;
+        let closing = self.closing;
+        let content_base = div().w_full().flex().flex_col().children(children);
+        let content = if closing {
+            content_base.with_animation(
+                "popup-shell-content-exit",
+                Animation::new(POPUP_EXIT_DURATION).with_easing(m3_emphasized_accelerate),
+                move |el, t| {
+                    let el = if enter_offset_x != 0.0 {
+                        el.ml(px(enter_offset_x * t))
+                    } else {
+                        el
+                    };
+                    if enter_offset_y != 0.0 {
+                        el.mt(px(enter_offset_y * t))
+                    } else {
+                        el
+                    }
+                },
+            )
+        } else {
+            content_base.with_animation(
                 "popup-shell-content-enter",
                 Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
-                |el, t| el.mt(px(-4.0 * (1.0 - t))),
-            );
+                move |el, t| {
+                    let rem = 1.0 - t;
+                    let el = if enter_offset_x != 0.0 {
+                        el.ml(px(enter_offset_x * rem))
+                    } else {
+                        el
+                    };
+                    if enter_offset_y != 0.0 {
+                        el.mt(px(enter_offset_y * rem))
+                    } else {
+                        el
+                    }
+                },
+            )
+        };
 
-        div()
+        let root = div()
             .size_full()
             .p(px(MENU_POPUP_PADDING_PX))
             .flex()
@@ -413,12 +692,20 @@ impl RenderOnce for PopupShell {
                     handler(event, window, cx);
                 }
             })
-            .child(content)
-            .with_animation(
+            .child(content);
+        if closing {
+            root.with_animation(
+                "popup-shell-exit",
+                Animation::new(POPUP_EXIT_DURATION).with_easing(m3_emphasized_accelerate),
+                |el, t| el.opacity(1.0 - t),
+            )
+        } else {
+            root.with_animation(
                 "popup-shell-enter",
                 Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
                 |el, t| el.opacity(t),
             )
+        }
     }
 }
 

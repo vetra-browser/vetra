@@ -85,6 +85,7 @@ pub const MENU_POPUP_DEFAULT_MAX_WIDTH: f32 = 420.0;
 pub const MENU_POPUP_BORDER_PX: f32 = 1.0;
 pub const MENU_POPUP_PADDING_PX: f32 = 4.0;
 pub const MENU_ITEM_HEIGHT_PX: f32 = 32.0;
+pub const MENU_TWO_LINE_ITEM_HEIGHT_PX: f32 = 48.0;
 pub const MENU_DIVIDER_MARGIN_Y_PX: f32 = 3.0;
 pub const MENU_DIVIDER_HEIGHT_PX: f32 = 1.0;
 
@@ -98,6 +99,16 @@ pub const fn menu_popup_height(items: usize, dividers: usize) -> f32 {
         + 2.0 * MENU_POPUP_PADDING_PX
         + (items as f32) * MENU_ITEM_HEIGHT_PX
         + (dividers as f32) * (2.0 * MENU_DIVIDER_MARGIN_Y_PX + MENU_DIVIDER_HEIGHT_PX)
+}
+
+/// Exact outer pixel height for a `PopupShell` mixing 1-line and 2-line `MenuItem` rows.
+pub const fn menu_popup_height_with_two_line(
+    one_line_items: usize,
+    two_line_items: usize,
+    dividers: usize,
+) -> f32 {
+    menu_popup_height(one_line_items, dividers)
+        + (two_line_items as f32) * MENU_TWO_LINE_ITEM_HEIGHT_PX
 }
 
 /// Exact outer pixel height for a `Select` dropdown menu capped at `SELECT_MAX_VISIBLE_ITEMS`.

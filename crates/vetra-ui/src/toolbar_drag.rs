@@ -140,12 +140,14 @@ pub(crate) fn is_toolbar_layout_default(settings: &AppSettings) -> bool {
 pub(crate) const TOOLBAR_CROSSFADE_DURATION: Duration = Duration::from_millis(180);
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ToolbarFadeGhost {
-    pub(crate) item: ToolbarItem,
+pub(crate) struct CrossfadeGhost<T> {
+    pub(crate) payload: T,
     pub(crate) x: f32,
     pub(crate) y: f32,
     pub(crate) w: f32,
     pub(crate) h: f32,
+    pub(crate) initial_opacity: f32,
+    pub(crate) clip_x: Option<(f32, f32)>,
     pub(crate) started_at: Instant,
 }
 
@@ -164,16 +166,44 @@ pub(crate) fn toolbar_crossfade_progress(
     1.0 - (1.0 - t) * (1.0 - t)
 }
 
-impl ToolbarFadeGhost {
+impl<T> CrossfadeGhost<T> {
+    pub(crate) fn new(payload: T, x: f32, y: f32, w: f32, h: f32, started_at: Instant) -> Self {
+        Self {
+            payload,
+            x,
+            y,
+            w,
+            h,
+            initial_opacity: 1.0,
+            clip_x: None,
+            started_at,
+        }
+    }
+
+    pub(crate) fn with_initial_opacity(mut self, initial_opacity: f32) -> Self {
+        self.initial_opacity = initial_opacity.clamp(0.0, 1.0);
+        self
+    }
+
+    pub(crate) fn with_clip_x(mut self, clip_x: Option<(f32, f32)>) -> Self {
+        self.clip_x = clip_x;
+        self
+    }
+
     pub(crate) fn opacity(&self, now: Instant, reduce_motion: bool) -> f32 {
-        (1.0 - toolbar_crossfade_progress(self.started_at, now, reduce_motion)).clamp(0.0, 1.0)
+        let rem =
+            (1.0 - toolbar_crossfade_progress(self.started_at, now, reduce_motion)).clamp(0.0, 1.0);
+        (self.initial_opacity * rem).clamp(0.0, 1.0)
     }
 
     pub(crate) fn is_finished(&self, now: Instant, reduce_motion: bool) -> bool {
         reduce_motion
+            || self.initial_opacity <= 0.005
             || now.saturating_duration_since(self.started_at) >= TOOLBAR_CROSSFADE_DURATION
     }
 }
+
+pub(crate) type ToolbarFadeGhost = CrossfadeGhost<ToolbarItem>;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ToolbarSlideOffset {
@@ -270,17 +300,18 @@ pub(crate) fn is_flex_toolbar_item(item: ToolbarItem) -> bool {
     matches!(item, ToolbarItem::TabStrip | ToolbarItem::AddressBar)
 }
 
-/// Returns the uniquely moved non-flex item when a single item jumped across 2+ slots within a
-/// panel. Returns `None` for unchanged orders, adjacent 2-item swaps (ambiguous), flex containers,
-/// or multi-item resets.
-pub(crate) fn detect_single_moved_toolbar_item(
-    old_keys: &[ToolbarItemKey],
-    next_keys: &[ToolbarItemKey],
-) -> Option<ToolbarItemKey> {
+/// Returns the uniquely moved item when a single allowed item jumped across 2+ slots within a
+/// strip. Returns `None` for unchanged orders, adjacent 2-item swaps (ambiguous, so both neighbors
+/// slide), disallowed items, or multi-item resets.
+pub(crate) fn detect_single_moved_strip_item<K: Copy + Eq>(
+    old_keys: &[K],
+    next_keys: &[K],
+    allow: impl Fn(K) -> bool,
+) -> Option<K> {
     if old_keys.len() != next_keys.len() || old_keys == next_keys {
         return None;
     }
-    let mut found: Option<ToolbarItemKey> = None;
+    let mut found: Option<K> = None;
     for &candidate in old_keys {
         let same_rest = old_keys
             .iter()
@@ -293,7 +324,14 @@ pub(crate) fn detect_single_moved_toolbar_item(
             found = Some(candidate);
         }
     }
-    found.filter(|k| !is_flex_toolbar_item(k.item))
+    found.filter(|&k| allow(k))
+}
+
+pub(crate) fn detect_single_moved_toolbar_item(
+    old_keys: &[ToolbarItemKey],
+    next_keys: &[ToolbarItemKey],
+) -> Option<ToolbarItemKey> {
+    detect_single_moved_strip_item(old_keys, next_keys, |k| !is_flex_toolbar_item(k.item))
 }
 
 pub(crate) fn predict_toolbar_panel_sync_lefts(

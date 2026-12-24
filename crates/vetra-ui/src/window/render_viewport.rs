@@ -4,10 +4,13 @@ impl VetraWindow {
     pub(super) fn render_viewport_slot(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let engine_rc = self.engine.clone();
         let host_attached = self.host_attached.clone();
+        let host_id = self.host_id;
+        let pending_adopt_transfer_tab = self.pending_adopt_transfer_tab.clone();
         let last_viewport = self.last_viewport.clone();
         let viewport_guard = self.viewport_guard.clone();
         let pending_paint_flush = self.pending_paint_flush.clone();
         let active_tab = self.state.active_tab().cloned();
+        let adopt_skip_id = pending_adopt_transfer_tab.get();
         let initial_loaded_web_tabs: Vec<(TabId, String)> = if !*self.host_attached.borrow() {
             self.state
                 .tabs
@@ -16,6 +19,7 @@ impl VetraWindow {
                     !t.is_internal()
                         && !t.url.trim().is_empty()
                         && t.lifecycle != TabLifecycle::Unloaded
+                        && Some(t.id) != adopt_skip_id
                 })
                 .map(|t| (t.id, t.url.clone()))
                 .collect()
@@ -70,6 +74,18 @@ impl VetraWindow {
                                 Ok(()) => {
                                     *attached = true;
                                     *last_viewport.borrow_mut() = rect;
+                                    if let Some(adopted_id) = pending_adopt_transfer_tab.take() {
+                                        debug!(
+                                            ?adopted_id,
+                                            ?host_id,
+                                            "Transferring adopted live tab into new host window"
+                                        );
+                                        if let Err(err) =
+                                            engine_rc.transfer_tab(adopted_id, host_id)
+                                        {
+                                            warn!(%err, "transfer_tab failed on adopt");
+                                        }
+                                    }
                                     for (tab_id, tab_url) in &initial_loaded_web_tabs {
                                         debug!(
                                             ?tab_id,
@@ -949,6 +965,11 @@ impl Render for VetraWindow {
         });
         self.closing_tabs
             .retain(|v| !v.ghost.is_finished(now, reduce_motion));
+        self.tab_fade_ghosts
+            .retain(|g| !g.is_finished(now, reduce_motion));
+        self.tab_item_fade_in.retain(|_, &mut started| {
+            !reduce_motion && now.saturating_duration_since(started) < TOOLBAR_CROSSFADE_DURATION
+        });
         self.toolbar_fade_ghosts
             .retain(|g| !g.is_finished(now, reduce_motion));
         self.toolbar_item_fade_in.retain(|_, &mut started| {
@@ -987,9 +1008,14 @@ impl Render for VetraWindow {
                 tab_slides_settled = false;
             }
         }
+        if !self.tab_strip_extra_width.step(tab_slide_dt, reduce_motion) {
+            tab_slides_settled = false;
+        }
         self.tab_slide_last_step = if tab_slides_settled { None } else { Some(now) };
         if !self.opening_tabs.is_empty()
             || !self.closing_tabs.is_empty()
+            || !self.tab_fade_ghosts.is_empty()
+            || !self.tab_item_fade_in.is_empty()
             || !tab_bar_settled
             || !chrome_reveal_settled
             || !toolbar_slides_settled
@@ -1293,7 +1319,7 @@ impl Render for VetraWindow {
                             .justify_center()
                             .opacity(opacity)
                             .text_color(ghost_color)
-                            .child(VectorIcon::new(toolbar_item_icon(ghost.item)).size(14.0)),
+                            .child(VectorIcon::new(toolbar_item_icon(ghost.payload)).size(14.0)),
                     );
                 }
             }

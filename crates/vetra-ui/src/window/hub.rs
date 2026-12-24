@@ -258,6 +258,7 @@ pub(super) fn plan_startup_window_order(
 pub(super) fn open_browser_window(
     hub: Rc<RefCell<WindowHub>>,
     restored_window: Option<SavedWindowSession>,
+    adopted_tab: Option<Tab>,
     initial_urls: Vec<String>,
     resolved_initial_window: ResolvedInitialWindow,
     background_test: bool,
@@ -326,6 +327,7 @@ pub(super) fn open_browser_window(
                     host_id,
                     tab_id_allocator,
                     restored_window,
+                    adopted_tab,
                     engine_for_window,
                     restart_for_window,
                     unsaved_fav_for_window,
@@ -725,6 +727,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             let first_task = open_browser_window(
                 hub.clone(),
                 first_win,
+                None,
                 first_urls,
                 first_bounds,
                 background_test,
@@ -757,6 +760,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                             open_browser_window(
                                 hub.clone(),
                                 restored_win,
+                                None,
                                 urls,
                                 resolved_initial_window,
                                 background_test,

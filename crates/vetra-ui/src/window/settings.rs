@@ -16,14 +16,22 @@ impl VetraWindow {
             return;
         };
         if key.item != ToolbarItem::Spacer {
-            self.toolbar_fade_ghosts.push(ToolbarFadeGhost {
-                item: key.item,
-                x: f32::from(prev.origin.x),
-                y: f32::from(prev.origin.y),
-                w: f32::from(prev.size.width),
-                h: f32::from(prev.size.height),
-                started_at: fade_now,
-            });
+            let initial_opacity = self
+                .toolbar_item_fade_in
+                .remove(&key)
+                .map(|started| toolbar_crossfade_progress(started, fade_now, false))
+                .unwrap_or(1.0);
+            self.toolbar_fade_ghosts.push(
+                ToolbarFadeGhost::new(
+                    key.item,
+                    f32::from(prev.origin.x),
+                    f32::from(prev.origin.y),
+                    f32::from(prev.size.width),
+                    f32::from(prev.size.height),
+                    fade_now,
+                )
+                .with_initial_opacity(initial_opacity),
+            );
             self.toolbar_item_fade_in.insert(key, fade_now);
         }
         let next_y = dest_y.map(px).unwrap_or(prev.origin.y);
@@ -211,6 +219,11 @@ impl VetraWindow {
             if !self.settings.animations {
                 self.opening_tabs.clear();
                 self.closing_tabs.clear();
+                self.tab_slide_offsets.clear();
+                self.tab_strip_extra_width = ToolbarSlideOffset::default();
+                self.tab_slide_last_step = None;
+                self.tab_fade_ghosts.clear();
+                self.tab_item_fade_in.clear();
                 self.toolbar_slide_offsets.clear();
                 self.toolbar_slide_last_step = None;
                 self.toolbar_fade_ghosts.clear();
@@ -346,6 +359,11 @@ impl VetraWindow {
         if !enabled {
             self.opening_tabs.clear();
             self.closing_tabs.clear();
+            self.tab_slide_offsets.clear();
+            self.tab_strip_extra_width = ToolbarSlideOffset::default();
+            self.tab_slide_last_step = None;
+            self.tab_fade_ghosts.clear();
+            self.tab_item_fade_in.clear();
             self.chrome_reveal_started_at = None;
         }
         cx.set_reduce_motion(should_reduce_motion(&self.settings));
@@ -405,6 +423,7 @@ impl VetraWindow {
         let hub = self.window_hub.clone();
         open_browser_window(
             hub,
+            None,
             None,
             vec![InternalPage::NewTab.url().to_string()],
             resolved_initial_window,

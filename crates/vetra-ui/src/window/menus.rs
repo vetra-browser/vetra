@@ -55,9 +55,14 @@ impl VetraWindow {
         )
     }
 
+    pub(super) fn is_tab_submenu_open(&self, cx: &App) -> bool {
+        Self::is_popup_window_open(self.tab_submenu_opening, self.tab_submenu_window, cx)
+    }
+
     pub(super) fn is_any_popup_menu_open(&self, cx: &App) -> bool {
         self.is_menu_popup_open(cx)
             || self.is_tab_context_menu_open(cx)
+            || self.is_tab_submenu_open(cx)
             || self.is_nav_history_menu_open(cx)
             || self.is_toolbar_context_menu_open(cx)
     }
@@ -66,7 +71,86 @@ impl VetraWindow {
         Self::close_popup_window(&mut self.menu_popup_opening, &mut self.menu_window, cx);
     }
 
+    pub(super) fn close_tab_submenu_immediate(&mut self, cx: &mut Context<Self>) {
+        self.tab_submenu_timer_gen = self.tab_submenu_timer_gen.wrapping_add(1);
+        let old_hwnd = self.tab_submenu_hwnd;
+        self.tab_submenu_hwnd = 0;
+        if old_hwnd != 0 {
+            self.active_popup_hwnds.retain(|&h| h != old_hwnd);
+        }
+        if let Some(closing) = self.closing_tab_submenu_window.take() {
+            let _ = closing.update(cx, |_, win, _| {
+                win.remove_window();
+            });
+        }
+        Self::close_popup_window(
+            &mut self.tab_submenu_opening,
+            &mut self.tab_submenu_window,
+            cx,
+        );
+        if let Some(parent) = self.tab_context_menu_window {
+            let _ = parent.update(cx, |menu_view, _, cx| {
+                menu_view.set_move_submenu_open(false, cx);
+            });
+        }
+    }
+
+    pub(super) fn close_tab_submenu(&mut self, cx: &mut Context<Self>) {
+        self.tab_submenu_timer_gen = self.tab_submenu_timer_gen.wrapping_add(1);
+        let old_hwnd = self.tab_submenu_hwnd;
+        self.tab_submenu_hwnd = 0;
+        if old_hwnd != 0 {
+            self.active_popup_hwnds.retain(|&h| h != old_hwnd);
+        }
+        self.tab_submenu_opening = false;
+        if let Some(parent) = self.tab_context_menu_window {
+            let _ = parent.update(cx, |menu_view, _, cx| {
+                menu_view.set_move_submenu_open(false, cx);
+            });
+        }
+        let Some(existing) = self.tab_submenu_window.take() else {
+            return;
+        };
+        if !self.settings.animations {
+            let _ = existing.update(cx, |_, win, _| {
+                win.remove_window();
+            });
+            return;
+        }
+        if let Some(prev_closing) = self.closing_tab_submenu_window.replace(existing) {
+            let _ = prev_closing.update(cx, |_, win, _| {
+                win.remove_window();
+            });
+        }
+        let _ = existing.update(cx, |view, _win, cx| {
+            view.begin_close(cx);
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::motion::POPUP_EXIT_DURATION)
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.closing_tab_submenu_window == Some(existing) {
+                    view.closing_tab_submenu_window = None;
+                }
+                let _ = existing.update(cx, |_, win, _| {
+                    win.remove_window();
+                });
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn close_tab_context_menu(&mut self, cx: &mut Context<Self>) {
+        self.close_tab_submenu_immediate(cx);
+        let old_hwnd = self.tab_context_menu_hwnd;
+        self.tab_context_menu_hwnd = 0;
+        if old_hwnd != 0 {
+            self.active_popup_hwnds.retain(|&h| h != old_hwnd);
+        }
+        self.tab_context_menu_rect_px = None;
+        self.tab_context_menu_area_px = None;
+        self.tab_context_menu_target = None;
         Self::close_popup_window(
             &mut self.tab_context_menu_opening,
             &mut self.tab_context_menu_window,
@@ -93,6 +177,7 @@ impl VetraWindow {
 
     pub(super) fn close_all_popup_menus(&mut self, cx: &mut Context<Self>) {
         self.popup_dismiss_watcher_gen = self.popup_dismiss_watcher_gen.wrapping_add(1);
+        self.active_popup_hwnds.clear();
         self.close_menu_popup(cx);
         self.close_tab_context_menu(cx);
         self.close_nav_history_menu(cx);
@@ -121,6 +206,9 @@ impl VetraWindow {
         if popup_hwnd == 0 || !cfg!(target_os = "windows") {
             return;
         }
+        if !self.active_popup_hwnds.contains(&popup_hwnd) {
+            self.active_popup_hwnds.push(popup_hwnd);
+        }
         self.popup_dismiss_watcher_gen = self.popup_dismiss_watcher_gen.wrapping_add(1);
         let watcher_gen = self.popup_dismiss_watcher_gen;
         let initial_pressed = any_mouse_button_down();
@@ -145,11 +233,15 @@ impl VetraWindow {
                         {
                             return false;
                         }
-                        if let Some((cx_px, cy_px)) = cursor
-                            && !is_point_inside_hwnd_rect(popup_hwnd, cx_px, cy_px)
-                        {
-                            view.dismiss_all_popup_menus_from_outside_click(cx);
-                            return false;
+                        if let Some((cx_px, cy_px)) = cursor {
+                            let inside_any = view
+                                .active_popup_hwnds
+                                .iter()
+                                .any(|&h| h != 0 && is_point_inside_hwnd_rect(h, cx_px, cy_px));
+                            if !inside_any {
+                                view.dismiss_all_popup_menus_from_outside_click(cx);
+                                return false;
+                            }
                         }
                         true
                     })
@@ -500,6 +592,383 @@ impl VetraWindow {
         .detach();
     }
 
+    pub(super) fn build_tab_move_window_targets(&self, cx: &App) -> Vec<TabMoveWindowTarget> {
+        let language = self.settings.language;
+        let strings = language.strings();
+        let entries: Vec<(EngineHostId, WindowHandle<VetraWindow>, SavedWindowSession)> = self
+            .window_hub
+            .borrow()
+            .windows
+            .iter()
+            .filter(|e| e.host_id != self.host_id)
+            .map(|e| (e.host_id, e.handle, e.snapshot.clone()))
+            .collect();
+
+        entries
+            .into_iter()
+            .map(|(host_id, handle, fallback_snap)| {
+                let live = handle
+                    .read_with(cx, |view, _| {
+                        let count = view.state.tabs.len();
+                        let active = view.state.active_tab();
+                        let (title, favicon, icon) = if let Some(tab) = active {
+                            let icon = tab.internal_page().map(internal_page_icon);
+                            let fav = if icon.is_none() {
+                                view.tab_favicons.get(&tab.id).cloned().or_else(|| {
+                                    tab.favicon_png
+                                        .as_deref()
+                                        .and_then(|bytes| decode_favicon_render_image(bytes, cx))
+                                })
+                            } else {
+                                None
+                            };
+                            let raw_title = tab.title.trim();
+                            let display_title = if !raw_title.is_empty() {
+                                raw_title.to_string()
+                            } else if !tab.url.trim().is_empty() {
+                                tab.url.clone()
+                            } else {
+                                strings.new_tab.to_string()
+                            };
+                            (display_title, fav, icon)
+                        } else {
+                            (strings.new_tab.to_string(), None, Some(IconGlyph::Globe))
+                        };
+                        (count, title, favicon, icon)
+                    })
+                    .ok();
+
+                let (count, title, favicon, icon) = live.unwrap_or_else(|| {
+                    let count = fallback_snap.tabs.len();
+                    let active = fallback_snap
+                        .tabs
+                        .get(fallback_snap.active_index)
+                        .or_else(|| fallback_snap.tabs.first());
+                    if let Some(tab) = active {
+                        let page = InternalPage::parse(&tab.url);
+                        let icon = page.map(internal_page_icon);
+                        let fav = if icon.is_none() {
+                            self.favicon_cache
+                                .get(&tab.url)
+                                .and_then(|bytes| decode_favicon_render_image(&bytes, cx))
+                        } else {
+                            None
+                        };
+                        let title = if let Some(p) = page {
+                            p.title_in(language).to_string()
+                        } else if !tab.title.trim().is_empty() {
+                            tab.title.clone()
+                        } else if !tab.url.trim().is_empty() {
+                            tab.url.clone()
+                        } else {
+                            strings.new_tab.to_string()
+                        };
+                        (count, title, fav, icon)
+                    } else {
+                        (
+                            count,
+                            strings.new_tab.to_string(),
+                            None,
+                            Some(IconGlyph::Globe),
+                        )
+                    }
+                });
+
+                TabMoveWindowTarget {
+                    host_id: host_id.0,
+                    window_label: SharedString::from(language.format_window_with_tabs(count)),
+                    active_tab_title: SharedString::from(title),
+                    favicon,
+                    icon: icon.or(Some(IconGlyph::Globe)),
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn schedule_tab_move_submenu(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open
+            && self
+                .tab_context_menu_target
+                .is_none_or(|(_, f)| !f.can_move())
+        {
+            return;
+        }
+        self.tab_submenu_timer_gen = self.tab_submenu_timer_gen.wrapping_add(1);
+        let timer_gen = self.tab_submenu_timer_gen;
+        let delay = if open {
+            if self.is_tab_submenu_open(cx) {
+                return;
+            }
+            Duration::from_millis(140)
+        } else {
+            if !self.is_tab_submenu_open(cx) {
+                return;
+            }
+            Duration::from_millis(220)
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.tab_submenu_timer_gen != timer_gen || !view.is_tab_context_menu_open(cx) {
+                    return;
+                }
+                if open {
+                    view.open_tab_move_submenu(cx);
+                } else {
+                    view.close_tab_submenu(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_tab_move_submenu(&mut self, cx: &mut Context<Self>) {
+        if self.is_tab_submenu_open(cx) {
+            return;
+        }
+        if let Some(closing) = self.closing_tab_submenu_window.take() {
+            let _ = closing.update(cx, |_, win, _| {
+                win.remove_window();
+            });
+        }
+        let Some((tab_id, flags)) = self.tab_context_menu_target else {
+            return;
+        };
+        if !flags.can_move() {
+            return;
+        }
+        let Some((p_left, p_top, p_right, _p_bottom, sf)) = self.tab_context_menu_rect_px else {
+            return;
+        };
+        let Some((area_left, area_top, area_right, area_bottom)) = self.tab_context_menu_area_px
+        else {
+            return;
+        };
+        let Some(main_handle) = self
+            .window_hub
+            .borrow()
+            .windows
+            .iter()
+            .find_map(|e| (e.host_id == self.host_id).then_some(e.handle))
+        else {
+            return;
+        };
+
+        let strings = self.settings.language.strings();
+        let make_cb = |action: TabContextAction| {
+            let main_h = main_handle;
+            Rc::new(move |app: &mut App| {
+                app.spawn(async move |cx| {
+                    let _ = main_h.update(cx, |this, main_win, cx| {
+                        this.close_all_popup_menus(cx);
+                        this.execute_tab_context_action(tab_id, action, Some(main_win), cx);
+                    });
+                })
+                .detach();
+            })
+        };
+
+        let mut entries: Vec<SubmenuEntry> = vec![
+            SubmenuEntry::Item(SubmenuItemSpec {
+                id: "tab-move-left".into(),
+                label: strings.tab_menu_move_left.into(),
+                hint: None,
+                subtitle: None,
+                icon: None,
+                image: None,
+                disabled: !flags.can_move_left,
+                on_click: make_cb(TabContextAction::MoveLeft),
+            }),
+            SubmenuEntry::Item(SubmenuItemSpec {
+                id: "tab-move-right".into(),
+                label: strings.tab_menu_move_right.into(),
+                hint: None,
+                subtitle: None,
+                icon: None,
+                image: None,
+                disabled: !flags.can_move_right,
+                on_click: make_cb(TabContextAction::MoveRight),
+            }),
+            SubmenuEntry::Item(SubmenuItemSpec {
+                id: "tab-move-beginning".into(),
+                label: strings.tab_menu_move_to_beginning.into(),
+                hint: None,
+                subtitle: None,
+                icon: None,
+                image: None,
+                disabled: !flags.can_move_left,
+                on_click: make_cb(TabContextAction::MoveToBeginning),
+            }),
+            SubmenuEntry::Item(SubmenuItemSpec {
+                id: "tab-move-end".into(),
+                label: strings.tab_menu_move_to_end.into(),
+                hint: None,
+                subtitle: None,
+                icon: None,
+                image: None,
+                disabled: !flags.can_move_right,
+                on_click: make_cb(TabContextAction::MoveToEnd),
+            }),
+        ];
+
+        let window_targets = self.build_tab_move_window_targets(cx);
+        if !window_targets.is_empty() {
+            entries.push(SubmenuEntry::Divider);
+            for (i, target) in window_targets.into_iter().enumerate() {
+                let sub_leading = if let Some(fav) = target.favicon {
+                    Some(MenuItemSubtitleLeading::Image(fav))
+                } else {
+                    target.icon.map(MenuItemSubtitleLeading::Icon)
+                };
+                entries.push(SubmenuEntry::Item(SubmenuItemSpec {
+                    id: SharedString::from(format!("tab-move-win-{i}")),
+                    label: target.window_label,
+                    hint: None,
+                    subtitle: Some(MenuItemSubtitle {
+                        text: target.active_tab_title,
+                        leading: sub_leading,
+                    }),
+                    icon: None,
+                    image: None,
+                    disabled: false,
+                    on_click: make_cb(TabContextAction::MoveToWindow(target.host_id)),
+                }));
+            }
+        }
+
+        entries.push(SubmenuEntry::Divider);
+        entries.push(SubmenuEntry::Item(SubmenuItemSpec {
+            id: "tab-move-new-window".into(),
+            label: strings.tab_menu_move_to_new_window.into(),
+            hint: None,
+            subtitle: None,
+            icon: None,
+            image: None,
+            disabled: !flags.can_move_to_new_window,
+            on_click: make_cb(TabContextAction::MoveToNewWindow),
+        }));
+
+        let row_top_logical = tab_context_menu_move_row_top_y(flags.show_mute_tab);
+        let row_top_px = (p_top as f32) + row_top_logical * sf;
+        let submenu_h = submenu_popup_height(&entries);
+        let approx_w = 240.0_f32;
+        let (init_x_px, init_y_px, opened_left) = clamp_submenu_origin(
+            p_left as f32,
+            p_right as f32,
+            row_top_px,
+            approx_w * sf,
+            submenu_h * sf,
+            area_left as f32,
+            area_top as f32,
+            area_right as f32,
+            area_bottom as f32,
+        );
+        let popup_bounds = bounds(
+            point(px(init_x_px / sf), px(init_y_px / sf)),
+            size(px(approx_w), px(submenu_h)),
+        );
+
+        let weak_self = cx.entity().downgrade();
+        let on_dismiss_self = Rc::new(move |app: &mut App| {
+            let weak = weak_self.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.close_tab_submenu(cx);
+                });
+            })
+            .detach();
+        });
+
+        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let bg_test = is_background_test_mode();
+        self.tab_submenu_opening = true;
+        if let Some(parent) = self.tab_context_menu_window {
+            let _ = parent.update(cx, |menu_view, _, cx| {
+                menu_view.set_move_submenu_open(true, cx);
+            });
+        }
+
+        let entries_for_measure = entries.clone();
+        let open_task = cx.open_window(
+            popup_overlay_window_options(popup_bounds, "vetra-tab-submenu", false, None),
+            move |win, cx| {
+                cx.new(|cx| {
+                    SubmenuPopupView::new(
+                        palette,
+                        entries,
+                        opened_left,
+                        Some(on_dismiss_self),
+                        win,
+                        cx,
+                    )
+                })
+            },
+        );
+
+        cx.spawn(async move |this, cx| match open_task.await {
+            Ok(handle) => {
+                let (submenu_hwnd, actual_sf, measured_w) = handle
+                    .update(cx, |_, win, _| {
+                        let w = measure_submenu_popup_width(&entries_for_measure, 360.0, win);
+                        (raw_window_hwnd_usize(win), win.scale_factor(), w)
+                    })
+                    .unwrap_or((0, sf, approx_w));
+                let (final_x_px, final_y_px, _) = clamp_submenu_origin(
+                    p_left as f32,
+                    p_right as f32,
+                    row_top_px,
+                    measured_w * actual_sf,
+                    submenu_h * actual_sf,
+                    area_left as f32,
+                    area_top as f32,
+                    area_right as f32,
+                    area_bottom as f32,
+                );
+                configure_frameless_popup_menu_hwnd(
+                    submenu_hwnd,
+                    final_x_px.round() as i32,
+                    final_y_px.round() as i32,
+                    measured_w,
+                    submenu_h,
+                    actual_sf,
+                    bg_test,
+                );
+                let _ = handle.update(cx, |_, win, cx| {
+                    win.refresh();
+                    cx.notify();
+                });
+                let _ = this.update(cx, |view, cx| {
+                    view.tab_submenu_opening = false;
+                    if !view.is_tab_context_menu_open(cx) {
+                        let _ = handle.update(cx, |_, win, _| {
+                            win.remove_window();
+                        });
+                        return;
+                    }
+                    view.tab_submenu_window = Some(handle);
+                    view.tab_submenu_hwnd = submenu_hwnd;
+                    if submenu_hwnd != 0 && !view.active_popup_hwnds.contains(&submenu_hwnd) {
+                        view.active_popup_hwnds.push(submenu_hwnd);
+                    }
+                    if !bg_test {
+                        view.spawn_popup_dismiss_watcher(submenu_hwnd, cx);
+                    }
+                });
+            }
+            Err(err) => {
+                let _ = this.update(cx, |view, cx| {
+                    view.tab_submenu_opening = false;
+                    if let Some(parent) = view.tab_context_menu_window {
+                        let _ = parent.update(cx, |menu_view, _, cx| {
+                            menu_view.set_move_submenu_open(false, cx);
+                        });
+                    }
+                });
+                warn!(%err, "Failed to open tab Move submenu popup");
+            }
+        })
+        .detach();
+    }
     pub(super) fn open_tab_context_menu(
         &mut self,
         tab_id: TabId,
@@ -510,7 +979,11 @@ impl VetraWindow {
         let Some(mut flags) = resolve_tab_context_menu_flags(&self.state, tab_id) else {
             return;
         };
-        flags.can_reopen_closed = !self.window_hub.borrow().recently_closed.is_empty();
+        {
+            let hub = self.window_hub.borrow();
+            flags.can_reopen_closed = !hub.recently_closed.is_empty();
+            flags.has_other_windows = hub.windows.iter().any(|e| e.host_id != self.host_id);
+        }
         if matches!(self.shortcut_edit, ShortcutEditState::Recording { .. }) {
             self.shortcut_edit = ShortcutEditState::Idle;
         }
@@ -578,11 +1051,22 @@ impl VetraWindow {
             }
         });
 
-        self.tab_context_menu_opening = true;
-        cx.notify();
-        let palette = UiPalette::from_stylesheet(&self.stylesheet);
-        let bg_test = is_background_test_mode();
-        let cursor_screen_px = capture_cursor_screen_pos();
+        let weak_self_sub = cx.entity().downgrade();
+        let on_move_submenu = Rc::new(move |event: TabSubmenuEvent, app: &mut App| {
+            let weak = weak_self_sub.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| match event {
+                    TabSubmenuEvent::HoverEnter => this.schedule_tab_move_submenu(true, cx),
+                    TabSubmenuEvent::HoverLeave => this.schedule_tab_move_submenu(false, cx),
+                    TabSubmenuEvent::Click => {
+                        this.tab_submenu_timer_gen = this.tab_submenu_timer_gen.wrapping_add(1);
+                        this.open_tab_move_submenu(cx);
+                    }
+                });
+            })
+            .detach();
+        });
+
         let parent_scale = window.scale_factor();
         let area_left_px = (f32::from(area_bounds.origin.x) * parent_scale).round() as i32;
         let area_top_px = (f32::from(area_bounds.origin.y) * parent_scale).round() as i32;
@@ -592,6 +1076,26 @@ impl VetraWindow {
         let area_bottom_px = (f32::from(area_bounds.origin.y + area_bounds.size.height)
             * parent_scale)
             .round() as i32;
+        let init_x_px = (clamped_x * parent_scale).round() as i32;
+        let init_y_px = (clamped_y * parent_scale).round() as i32;
+        let init_w_px = (popup_w * parent_scale).round().max(1.0) as i32;
+        let init_h_px = (popup_h * parent_scale).round().max(1.0) as i32;
+
+        self.tab_context_menu_opening = true;
+        self.tab_context_menu_target = Some((tab_id, flags));
+        self.tab_context_menu_rect_px = Some((
+            init_x_px,
+            init_y_px,
+            init_x_px + init_w_px,
+            init_y_px + init_h_px,
+            parent_scale,
+        ));
+        self.tab_context_menu_area_px =
+            Some((area_left_px, area_top_px, area_right_px, area_bottom_px));
+        cx.notify();
+        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let bg_test = is_background_test_mode();
+        let cursor_screen_px = capture_cursor_screen_pos();
         let open_task = cx.open_window(
             popup_overlay_window_options(popup_bounds, "vetra-tab-menu", false, None),
             move |win, cx| {
@@ -603,6 +1107,7 @@ impl VetraWindow {
                         hints,
                         customizing_toolbar,
                         on_action,
+                        on_move_submenu,
                         win,
                         cx,
                     )
@@ -655,6 +1160,16 @@ impl VetraWindow {
                 let _ = this.update(cx, |view, cx| {
                     view.tab_context_menu_opening = false;
                     view.tab_context_menu_window = Some(handle);
+                    view.tab_context_menu_hwnd = popup_hwnd;
+                    view.tab_context_menu_rect_px = Some((
+                        target_x_px,
+                        target_y_px,
+                        target_x_px + w_px,
+                        target_y_px + h_px,
+                        sf,
+                    ));
+                    view.tab_context_menu_area_px =
+                        Some((area_left_px, area_top_px, area_right_px, area_bottom_px));
                     if !bg_test {
                         view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
                     }

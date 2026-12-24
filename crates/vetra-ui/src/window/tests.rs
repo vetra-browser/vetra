@@ -2383,24 +2383,33 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
     let mut state = BrowserState::default();
     let t1 = state.open_tab("https://one.test", true);
 
-    // Silent tab: mute item hidden, height fits 13 items + 4 dividers.
-    assert_eq!(tab_context_menu_height(false), menu_popup_height(13, 4));
-    assert_eq!(tab_context_menu_height(true), menu_popup_height(14, 4));
+    // Silent tab: mute item hidden, height fits 14 items (including Move) + 4 dividers.
+    assert_eq!(tab_context_menu_height(false), menu_popup_height(14, 4));
+    assert_eq!(tab_context_menu_height(true), menu_popup_height(15, 4));
 
+    let single_flags = resolve_tab_context_menu_flags(&state, t1).expect("flags for t1");
     assert_eq!(
-        resolve_tab_context_menu_flags(&state, t1),
-        Some(TabContextMenuFlags {
+        single_flags,
+        TabContextMenuFlags {
             show_mute_tab: false,
             is_audio_muted: false,
             can_reload: true,
             can_copy_address: true,
+            can_move_left: false,
+            can_move_right: false,
+            can_move_to_new_window: false,
+            has_other_windows: false,
             can_unload_tab: true,
             can_unload_others: false,
             can_close_others: false,
             can_close_right: false,
             can_reopen_closed: false,
-        })
+        }
     );
+    assert!(!single_flags.can_move());
+    let mut single_with_other_win = single_flags;
+    single_with_other_win.has_other_windows = true;
+    assert!(single_with_other_win.can_move());
 
     // Audible tab shows Mute item; muting checks it while keeping it visible during playback,
     // including when the in-page player itself is muted / set to volume 0 while still playing.
@@ -2432,12 +2441,21 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
             is_audio_muted: false,
             can_reload: true,
             can_copy_address: true,
+            can_move_left: true,
+            can_move_right: true,
+            can_move_to_new_window: true,
+            has_other_windows: false,
             can_unload_tab: false,
             can_unload_others: true,
             can_close_others: true,
             can_close_right: true,
             can_reopen_closed: false,
         })
+    );
+    assert!(
+        resolve_tab_context_menu_flags(&state, t2_unloaded)
+            .expect("t2 flags")
+            .can_move()
     );
 
     assert_eq!(
@@ -2447,6 +2465,10 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
             is_audio_muted: false,
             can_reload: false,
             can_copy_address: true,
+            can_move_left: true,
+            can_move_right: false,
+            can_move_to_new_window: true,
+            has_other_windows: false,
             can_unload_tab: false,
             can_unload_others: true,
             can_close_others: true,
@@ -2800,6 +2822,31 @@ fn switching_settings_section_resets_scroll_and_cancels_open_dropdown_or_shortcu
 }
 
 #[test]
+fn clamp_submenu_origin_opens_right_flips_left_and_clamps_bottom() {
+    use crate::dialogs::clamp_submenu_origin;
+
+    // Enough room on the right: opens right with 4px overlap, aligned vertically.
+    let (x, y, left) =
+        clamp_submenu_origin(100.0, 350.0, 200.0, 220.0, 180.0, 0.0, 0.0, 1920.0, 1080.0);
+    assert!(!left);
+    assert_eq!(x, 346.0);
+    assert_eq!(y, 195.0);
+
+    // Near right edge of monitor: flips to the left side of the parent popup.
+    let (x_flip, y_flip, left_flip) = clamp_submenu_origin(
+        1600.0, 1850.0, 200.0, 220.0, 180.0, 0.0, 0.0, 1920.0, 1080.0,
+    );
+    assert!(left_flip);
+    assert_eq!(x_flip, 1384.0);
+    assert_eq!(y_flip, 195.0);
+
+    // Near bottom edge: clamps vertically inside the monitor work area.
+    let (_, y_clamped, _) =
+        clamp_submenu_origin(100.0, 350.0, 960.0, 220.0, 200.0, 0.0, 0.0, 1920.0, 1080.0);
+    assert_eq!(y_clamped, 876.0);
+}
+
+#[test]
 fn nav_button_visibility_drag_and_menu_height_rules() {
     use super::{
         compute_nav_history_menu_height, should_show_nav_button, should_trigger_nav_drag_menu,
@@ -3051,14 +3098,7 @@ fn toolbar_drag_visual_offset_stays_glued_across_swaps_and_slide_spring_settles(
 
     // Cross-fade ghost fades smoothly 1.0 -> 0.0, incoming item fades 0.0 -> 1.0.
     let t0 = std::time::Instant::now();
-    let ghost = super::ToolbarFadeGhost {
-        item: ToolbarItem::Menu,
-        x: 10.0,
-        y: 4.0,
-        w: 30.0,
-        h: 30.0,
-        started_at: t0,
-    };
+    let ghost = super::ToolbarFadeGhost::new(ToolbarItem::Menu, 10.0, 4.0, 30.0, 30.0, t0);
     assert!((ghost.opacity(t0, false) - 1.0).abs() < 1e-4);
     assert!((super::toolbar_crossfade_progress(t0, t0, false) - 0.0).abs() < 1e-4);
     let mid = t0 + super::TOOLBAR_CROSSFADE_DURATION / 2;
@@ -3115,6 +3155,88 @@ fn detects_single_moved_toolbar_item_for_same_panel_crossfade() {
         detect_single_moved_toolbar_item(&[back, reload, menu], &[back, reload]),
         None
     );
+}
+
+#[test]
+fn shared_strip_crossfade_and_tab_transfer_sync_deltas() {
+    use super::{
+        CrossfadeGhost, TOOLBAR_CROSSFADE_DURATION, compute_tab_strip_sync_deltas,
+        detect_single_moved_strip_item,
+    };
+    use vetra_core::TabId;
+
+    let (t1, t2, t3, t4) = (TabId(1), TabId(2), TabId(3), TabId(4));
+
+    // Adjacent 1-slot Move Left / Move Right -> None (both neighbors slide smoothly).
+    assert_eq!(
+        detect_single_moved_strip_item(&[t1, t2, t3], &[t2, t1, t3], |_| true),
+        None
+    );
+    // Multi-slot jump (Move to beginning / Move to end across 2+ tabs) -> uniquely detected.
+    assert_eq!(
+        detect_single_moved_strip_item(&[t1, t2, t3, t4], &[t4, t1, t2, t3], |_| true),
+        Some(t4)
+    );
+    assert_eq!(
+        detect_single_moved_strip_item(&[t1, t2, t3, t4], &[t2, t3, t4, t1], |_| true),
+        Some(t1)
+    );
+
+    // Interrupted half-faded-in item starts fading out from its current opacity instead of flashing to 1.0.
+    let now = std::time::Instant::now();
+    let ghost = CrossfadeGhost::new("tab-ghost", 12.0, 2.0, 180.0, 30.0, now)
+        .with_initial_opacity(0.45)
+        .with_clip_x(Some((0.0, 400.0)));
+    assert!((ghost.opacity(now, false) - 0.45).abs() < 1e-4);
+    assert_eq!(ghost.clip_x, Some((0.0, 400.0)));
+    let mid = now + TOOLBAR_CROSSFADE_DURATION / 2;
+    assert!(ghost.opacity(mid, false) > 0.0 && ghost.opacity(mid, false) < 0.45);
+    let end = now + TOOLBAR_CROSSFADE_DURATION;
+    assert_eq!(ghost.opacity(end, false), 0.0);
+    assert!(ghost.is_finished(end, false));
+
+    // 1) Adjacent swap: both tabs get opposite slide deltas, strip width unchanged.
+    let old_3 = vec![(t1, 0.0, 200.0), (t2, 206.0, 200.0), (t3, 412.0, 200.0)];
+    let new_swap = vec![(t2, 0.0, 200.0), (t1, 206.0, 200.0), (t3, 412.0, 200.0)];
+    let (deltas, vp_delta) = compute_tab_strip_sync_deltas(&old_3, 612.0, &new_swap, 612.0, None);
+    assert_eq!(deltas, vec![(t2, 206.0), (t1, -206.0)]);
+    assert_eq!(vp_delta, 0.0);
+
+    // 2) Multi-slot jump (t4 -> beginning): t4 cross-fades (skipped in slide), t1..t3 slide right 1 slot.
+    let old_4 = vec![
+        (t1, 0.0, 200.0),
+        (t2, 206.0, 200.0),
+        (t3, 412.0, 200.0),
+        (t4, 618.0, 200.0),
+    ];
+    let new_jump = vec![
+        (t4, 0.0, 200.0),
+        (t1, 206.0, 200.0),
+        (t2, 412.0, 200.0),
+        (t3, 618.0, 200.0),
+    ];
+    let (deltas, vp_delta) =
+        compute_tab_strip_sync_deltas(&old_4, 824.0, &new_jump, 824.0, Some(t4));
+    assert_eq!(deltas, vec![(t1, -206.0), (t2, -206.0), (t3, -206.0)]);
+    assert_eq!(vp_delta, 0.0);
+
+    // 3) Cross-window detach of middle tab t2 from roomy strip: t3 slides left +206, strip shrinks +206 (gliding `+` left).
+    let new_after_detach = vec![(t1, 0.0, 200.0), (t3, 206.0, 200.0)];
+    let (deltas, vp_delta) =
+        compute_tab_strip_sync_deltas(&old_3, 612.0, &new_after_detach, 406.0, None);
+    assert_eq!(deltas, vec![(t3, 206.0)]);
+    assert_eq!(vp_delta, 206.0);
+
+    // 4) Cross-window arrival of t3 into target window [t1, t2] -> [t1, t2, t3]: t3 fades in (skipped), `+` glides right (-206).
+    let (deltas, vp_delta) = compute_tab_strip_sync_deltas(
+        &new_after_detach[..1],
+        200.0,
+        &new_after_detach,
+        406.0,
+        Some(t3),
+    );
+    assert!(deltas.is_empty());
+    assert_eq!(vp_delta, -206.0);
 }
 
 #[test]
@@ -4093,4 +4215,86 @@ fn browser_and_popup_window_options_disable_inactive_frame_throttle() {
     );
     assert!(!popup_opts.focus);
     assert!(!popup_opts.show);
+}
+
+#[test]
+fn submenu_two_line_window_targets_measure_subtitle_and_two_line_height() {
+    use crate::dialogs::{
+        SubmenuEntry, SubmenuItemSpec, TabMoveWindowTarget, collect_submenu_measurement_rows,
+        submenu_popup_height,
+    };
+    use crate::widgets::{
+        IconGlyph, MenuItemSubtitle, MenuItemSubtitleLeading, MenuRowMeasure,
+        menu_popup_height_with_two_line,
+    };
+    use std::rc::Rc;
+    use vetra_core::Language;
+
+    let strings = Language::English.strings();
+    let target = TabMoveWindowTarget {
+        host_id: 2,
+        window_label: Language::English.format_window_with_tabs(5).into(),
+        active_tab_title: "History".into(),
+        favicon: None,
+        icon: Some(IconGlyph::History),
+    };
+
+    assert_eq!(target.window_label.as_ref(), "Window with 5 tabs");
+    assert_eq!(target.active_tab_title.as_ref(), "History");
+
+    let noop: Rc<dyn Fn(&mut gpui::App)> = Rc::new(|_| {});
+    let entries = vec![
+        SubmenuEntry::Item(SubmenuItemSpec {
+            id: "tab-move-end".into(),
+            label: strings.tab_menu_move_to_end.into(),
+            hint: None,
+            subtitle: None,
+            icon: None,
+            image: None,
+            disabled: false,
+            on_click: noop.clone(),
+        }),
+        SubmenuEntry::Divider,
+        SubmenuEntry::Item(SubmenuItemSpec {
+            id: "tab-move-win-0".into(),
+            label: target.window_label,
+            hint: None,
+            subtitle: Some(MenuItemSubtitle {
+                text: target.active_tab_title,
+                leading: target.icon.map(MenuItemSubtitleLeading::Icon),
+            }),
+            icon: None,
+            image: None,
+            disabled: false,
+            on_click: noop,
+        }),
+    ];
+
+    assert_eq!(
+        submenu_popup_height(&entries),
+        menu_popup_height_with_two_line(1, 1, 1)
+    );
+
+    let (rows, has_leading) = collect_submenu_measurement_rows(&entries);
+    assert!(
+        !has_leading,
+        "subtitle favicon must not force an empty outer leading gutter on sibling 1-line rows"
+    );
+    assert_eq!(
+        rows,
+        vec![
+            MenuRowMeasure {
+                label: "To end",
+                hint: None,
+                subtitle: None,
+                subtitle_has_leading: false,
+            },
+            MenuRowMeasure {
+                label: "Window with 5 tabs",
+                hint: None,
+                subtitle: Some("History"),
+                subtitle_has_leading: true,
+            },
+        ]
+    );
 }

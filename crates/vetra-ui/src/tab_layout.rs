@@ -201,6 +201,39 @@ pub(crate) fn predict_tab_slot_lefts(
     out
 }
 
+/// Computes `(per_tab_slide_deltas, strip_viewport_width_delta)` between `old_slots` and
+/// `new_slots` for non-drag tab strip reorders and cross-window tab transfers.
+///
+/// Any tab matching `skip_tab` is excluded from `per_tab_slide_deltas` because it is cross-fading
+/// in at its destination slot instead of sliding horizontally.
+pub(crate) fn compute_tab_strip_sync_deltas(
+    old_slots: &[(TabId, f32, f32)],
+    old_strip_vp_w: f32,
+    new_slots: &[(TabId, f32, f32)],
+    new_strip_vp_w: f32,
+    skip_tab: Option<TabId>,
+) -> (Vec<(TabId, f32)>, f32) {
+    let mut deltas = Vec::new();
+    for &(id, new_x, _) in new_slots {
+        if Some(id) == skip_tab {
+            continue;
+        }
+        if let Some(&(_, old_x, _)) = old_slots.iter().find(|&&(old_id, _, _)| old_id == id) {
+            let dx = old_x - new_x;
+            if dx.abs() > 0.1 {
+                deltas.push((id, dx));
+            }
+        }
+    }
+    let vp_delta = if old_slots.is_empty() || new_slots.is_empty() {
+        0.0
+    } else {
+        let d = old_strip_vp_w - new_strip_vp_w;
+        if d.abs() > 0.1 { d } else { 0.0 }
+    };
+    (deltas, vp_delta)
+}
+
 pub(crate) fn compute_tab_drag_autoscroll_delta(
     pointer_x: f32,
     viewport_left: f32,
