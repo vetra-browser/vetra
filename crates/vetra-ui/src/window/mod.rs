@@ -46,8 +46,8 @@ use vetra_core::{
     ClosedTab, FaviconCache, HistoryClearRange, HistoryEntryId, HistoryRetention,
     IdleUnloadTimeout, InternalPage, Language, MAX_CLOSED_TABS, SavedSession, SavedWindowPlacement,
     SavedWindowSession, ScriptEngine, ScriptLogLevel, ShortcutAction, ShortcutBindings, StyleSheet,
-    TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan, ToolbarItem,
-    UnloadPolicy, WindowControlsSide, civil_datetime_from_unix_ms, days_from_civil,
+    TabAudioIconPosition, TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan,
+    ToolbarItem, UnloadPolicy, WindowControlsSide, civil_datetime_from_unix_ms, days_from_civil,
     format_shortcut, format_wall_time, is_recordable_history_url, map_key_to_us_qwerty,
     parse_stylesheet,
 };
@@ -61,24 +61,25 @@ use crate::dialogs::{
     CloseConfirmDialogView, CustomizeToolbarBarView, FULLSCREEN_TOAST_HEIGHT, FullscreenToastView,
     MENU_POPUP_HEIGHT, MenuPopupView, ModalConfirmActionSpec, ModalConfirmSpec, ModalOverlayDriver,
     NavHistoryDirection, NavHistoryMenuAction, NavHistoryMenuEntry, NavHistoryMenuView,
-    TAB_CONTEXT_MENU_HEIGHT, TabContextAction, TabContextMenuView, ToolbarContextMenuView,
-    ToolbarDragGhostView, clamp_context_menu_origin, compute_customize_palette_height,
-    compute_nav_history_menu_height, fullscreen_toast_copy, measure_fullscreen_toast_width,
-    measure_main_menu_width, measure_nav_history_menu_width, measure_tab_context_menu_width,
+    TabContextAction, TabContextMenuView, ToolbarContextMenuView, ToolbarDragGhostView,
+    clamp_context_menu_origin, compute_customize_palette_height, compute_nav_history_menu_height,
+    fullscreen_toast_copy, measure_fullscreen_toast_width, measure_main_menu_width,
+    measure_nav_history_menu_width, measure_tab_context_menu_width,
     measure_toolbar_context_menu_width, resolve_tab_context_menu_flags,
-    resolve_tab_context_menu_hints, toolbar_context_menu_height, toolbar_drag_ghost_size,
-    toolbar_item_icon,
+    resolve_tab_context_menu_hints, tab_context_menu_height, toolbar_context_menu_height,
+    toolbar_drag_ghost_size, toolbar_item_icon,
 };
 use crate::fullscreen_anim;
 use crate::fullscreen_anim::{
     DwmFullscreenAnimator, DwmTransitionRequest, DwmTransitionStyle, query_window_visual_geometry,
 };
 use crate::motion::{
-    ClosingTabGhost, FULLSCREEN_TOAST_TOP_OFFSET_PX, ICON_SPIN_DURATION, ICON_SWAP_DURATION,
-    InteractiveMotion, TAB_UNLOADED_FAVICON_OPACITY, TabBarSlideState, TabFaviconOpacityState,
-    TabScrollButtonsState, apply_press_tint, caret_blink_alpha, fullscreen_chrome_reveal_phase,
-    is_fullscreen_toast_keep_zone, is_fullscreen_top_center_trigger, lerp_hsla, lerp_optional_hsla,
-    m3_emphasized_decelerate, m3_standard, sample_icon_swap,
+    ClosingTabGhost, CollapseMotionState, FULLSCREEN_TOAST_TOP_OFFSET_PX, ICON_SPIN_DURATION,
+    ICON_SWAP_DURATION, InteractiveMotion, TAB_UNLOADED_FAVICON_OPACITY, TabBarSlideState,
+    TabFaviconOpacityState, TabScrollButtonsState, apply_press_tint, caret_blink_alpha,
+    fullscreen_chrome_reveal_phase, is_fullscreen_toast_keep_zone,
+    is_fullscreen_top_center_trigger, lerp_hsla, lerp_optional_hsla, m3_emphasized_decelerate,
+    m3_standard, sample_icon_swap,
 };
 use crate::pages::{
     APP_AUTHOR_LABEL, APP_AUTHOR_URL, AboutPageActions, AboutPageData, CreditsPageActions,
@@ -384,8 +385,18 @@ fn tab_css_classes(tab: &vetra_core::Tab, is_active: bool) -> Vec<&'static str> 
     }
     if tab.lifecycle == TabLifecycle::Unloaded {
         classes.push("unloaded");
-    } else if !tab.is_internal() && tab.is_loading {
-        classes.push("loading");
+    } else {
+        if !tab.is_internal() && tab.is_loading {
+            classes.push("loading");
+        }
+        if tab.shows_audio_indicator() {
+            if tab.is_audible {
+                classes.push("audible");
+            }
+            if tab.is_audio_muted {
+                classes.push("muted");
+            }
+        }
     }
     classes
 }
@@ -718,6 +729,8 @@ struct ClosingTabVisual {
     favicon_opacity: f32,
     leading: TabLeadingVisual,
     favicon: Option<Arc<RenderImage>>,
+    audio_glyph: Option<IconGlyph>,
+    audio_position: TabAudioIconPosition,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -886,6 +899,7 @@ struct VetraWindow {
     chrome_reveal_started_at: Option<Instant>,
     tab_favicons: HashMap<TabId, Arc<RenderImage>>,
     tab_favicon_opacity: RefCell<HashMap<TabId, TabFaviconOpacityState>>,
+    tab_audio_reveal: RefCell<HashMap<TabId, CollapseMotionState>>,
     favicon_cache: FaviconCache,
     favicons_path: PathBuf,
     favicons_dirty_since: Option<Instant>,
@@ -1331,6 +1345,7 @@ impl VetraWindow {
             chrome_reveal_started_at: None,
             tab_favicons: initial_tab_favicons,
             tab_favicon_opacity: RefCell::new(initial_favicon_opacity),
+            tab_audio_reveal: RefCell::new(HashMap::new()),
             favicon_cache,
             favicons_path,
             favicons_dirty_since: None,

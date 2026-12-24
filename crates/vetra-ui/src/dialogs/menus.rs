@@ -81,10 +81,18 @@ pub fn measure_toolbar_context_menu_width(
 
 #[cfg(test)]
 pub const TAB_CONTEXT_MENU_WIDTH: f32 = 308.0;
-pub const TAB_CONTEXT_MENU_HEIGHT: f32 = menu_popup_height(11, 3);
+
+pub const fn tab_context_menu_height(show_mute_tab: bool) -> f32 {
+    if show_mute_tab {
+        menu_popup_height(14, 4)
+    } else {
+        menu_popup_height(13, 4)
+    }
+}
 
 pub fn measure_tab_context_menu_width(
     language: Language,
+    flags: TabContextMenuFlags,
     hints: &TabContextMenuHints,
     customizing_toolbar: bool,
     window: &Window,
@@ -95,8 +103,11 @@ pub fn measure_tab_context_menu_width(
     } else {
         strings.menu_customize_toolbar
     };
-    let rows = [
-        (strings.tab_menu_new_tab_right, None),
+    let mut rows = Vec::with_capacity(14);
+    if flags.show_mute_tab {
+        rows.push((strings.tab_menu_mute, hints.mute_tab.as_deref()));
+    }
+    rows.extend_from_slice(&[
         (strings.tab_menu_reload, hints.reload.as_deref()),
         (strings.tab_menu_duplicate, hints.duplicate.as_deref()),
         (strings.tab_menu_copy_url, None),
@@ -105,6 +116,9 @@ pub fn measure_tab_context_menu_width(
             strings.tab_menu_unload_others,
             hints.unload_others.as_deref(),
         ),
+        (strings.tab_menu_new_tab_left, None),
+        (strings.tab_menu_new_tab_right, None),
+        (strings.menu_new_window, hints.new_window.as_deref()),
         (strings.tab_menu_close, hints.close_tab.as_deref()),
         (strings.tab_menu_close_others, hints.close_others.as_deref()),
         (strings.tab_menu_close_right, hints.close_right.as_deref()),
@@ -113,8 +127,13 @@ pub fn measure_tab_context_menu_width(
             hints.reopen_closed.as_deref(),
         ),
         (customize_label, None),
-    ];
-    measure_menu_popup_width(&rows, false, MENU_POPUP_DEFAULT_MAX_WIDTH, window)
+    ]);
+    measure_menu_popup_width(
+        &rows,
+        flags.show_mute_tab,
+        MENU_POPUP_DEFAULT_MAX_WIDTH,
+        window,
+    )
 }
 
 pub const NAV_HISTORY_MENU_MAX_WIDTH: f32 = 360.0;
@@ -372,12 +391,15 @@ impl Render for MenuPopupView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabContextAction {
-    NewTabRight,
+    ToggleMute,
     Reload,
     Duplicate,
     CopyAddress,
     UnloadTab,
     UnloadOtherTabs,
+    NewTabLeft,
+    NewTabRight,
+    NewWindow,
     CloseTab,
     CloseOtherTabs,
     CloseTabsToRight,
@@ -387,6 +409,8 @@ pub enum TabContextAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TabContextMenuFlags {
+    pub show_mute_tab: bool,
+    pub is_audio_muted: bool,
     pub can_reload: bool,
     pub can_copy_address: bool,
     pub can_unload_tab: bool,
@@ -403,7 +427,10 @@ pub fn resolve_tab_context_menu_flags(
     let idx = state.tabs.iter().position(|t| t.id == tab_id)?;
     let tab = &state.tabs[idx];
     let is_internal = tab.is_internal();
+    let show_mute_tab = tab.shows_audio_indicator();
     Some(TabContextMenuFlags {
+        show_mute_tab,
+        is_audio_muted: show_mute_tab && tab.is_audio_muted,
         can_reload: !is_internal,
         can_copy_address: !tab.url.trim().is_empty(),
         can_unload_tab: !is_internal && tab.lifecycle != TabLifecycle::Unloaded,
@@ -446,10 +473,12 @@ pub fn clamp_context_menu_origin(
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TabContextMenuHints {
+    pub mute_tab: Option<SharedString>,
     pub reload: Option<SharedString>,
     pub duplicate: Option<SharedString>,
     pub unload_tab: Option<SharedString>,
     pub unload_others: Option<SharedString>,
+    pub new_window: Option<SharedString>,
     pub close_tab: Option<SharedString>,
     pub close_others: Option<SharedString>,
     pub close_right: Option<SharedString>,
@@ -458,6 +487,9 @@ pub struct TabContextMenuHints {
 
 pub fn resolve_tab_context_menu_hints(shortcuts: &ShortcutBindings) -> TabContextMenuHints {
     TabContextMenuHints {
+        mute_tab: shortcuts
+            .primary_display(ShortcutAction::MuteTab)
+            .map(SharedString::from),
         reload: shortcuts
             .primary_display(ShortcutAction::ReloadTab)
             .map(SharedString::from),
@@ -469,6 +501,9 @@ pub fn resolve_tab_context_menu_hints(shortcuts: &ShortcutBindings) -> TabContex
             .map(SharedString::from),
         unload_others: shortcuts
             .primary_display(ShortcutAction::UnloadOtherTabs)
+            .map(SharedString::from),
+        new_window: shortcuts
+            .primary_display(ShortcutAction::NewWindow)
             .map(SharedString::from),
         close_tab: shortcuts
             .primary_display(ShortcutAction::CloseTab)
@@ -563,15 +598,20 @@ impl Render for TabContextMenuView {
             item
         };
 
-        PopupShell::new(self.focus_handle.clone())
-            .palette(p)
-            .item(make_item(
-                "tab-ctx-new-right",
-                strings.tab_menu_new_tab_right,
-                None,
-                true,
-                TabContextAction::NewTabRight,
-            ))
+        let mut shell = PopupShell::new(self.focus_handle.clone()).palette(p);
+        if flags.show_mute_tab {
+            shell = shell.item(
+                make_item(
+                    "tab-ctx-mute",
+                    strings.tab_menu_mute,
+                    hints.mute_tab,
+                    true,
+                    TabContextAction::ToggleMute,
+                )
+                .checked(flags.is_audio_muted),
+            );
+        }
+        shell
             .item(make_item(
                 "tab-ctx-reload",
                 strings.tab_menu_reload,
@@ -607,6 +647,28 @@ impl Render for TabContextMenuView {
                 hints.unload_others,
                 flags.can_unload_others,
                 TabContextAction::UnloadOtherTabs,
+            ))
+            .divider()
+            .item(make_item(
+                "tab-ctx-new-left",
+                strings.tab_menu_new_tab_left,
+                None,
+                true,
+                TabContextAction::NewTabLeft,
+            ))
+            .item(make_item(
+                "tab-ctx-new-right",
+                strings.tab_menu_new_tab_right,
+                None,
+                true,
+                TabContextAction::NewTabRight,
+            ))
+            .item(make_item(
+                "tab-ctx-new-window",
+                strings.menu_new_window,
+                hints.new_window,
+                true,
+                TabContextAction::NewWindow,
             ))
             .divider()
             .item(make_item(

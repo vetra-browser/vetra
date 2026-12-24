@@ -349,13 +349,13 @@ fn tab_context_menu_unloads_active_tab_to_placeholder_reloads_and_respects_auto_
     }
     let opened_menu_1 = !menu_hwnd.is_null();
 
-    // Click "Unload tab" (item 5: center at logical y = 156 out of 351 total height).
+    // Click "Unload tab" (item 4 after 1 divider: center at logical y = 124 out of 454 total height).
     let mut unloaded_active_to_placeholder = false;
     if opened_menu_1 {
         let (mw, mh) = client_dims(menu_hwnd);
-        let scale = (mh as f32 / 351.0).max(0.5);
+        let scale = (mh as f32 / 454.0).max(0.5);
         pump_window_paint(menu_hwnd);
-        post_left_click(menu_hwnd, (mw / 2).max(16), (156.0 * scale).round() as i32);
+        post_left_click(menu_hwnd, (mw / 2).max(16), (124.0 * scale).round() as i32);
         let unload_deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < unload_deadline {
             unsafe {
@@ -374,7 +374,7 @@ fn tab_context_menu_unloads_active_tab_to_placeholder_reloads_and_respects_auto_
         }
     }
 
-    // Right-click the unloaded active Tab 0 again -> click "Reload" (item 2: logical y = 53) to wake it.
+    // Right-click the unloaded active Tab 0 again -> click "Reload" (item 1: logical y = 21 out of 454) to wake it.
     let mut reloaded_from_context_menu = false;
     let mut wake_diag = String::new();
     if unloaded_active_to_placeholder {
@@ -395,9 +395,9 @@ fn tab_context_menu_unloads_active_tab_to_placeholder_reloads_and_respects_auto_
         }
         if !menu2.is_null() {
             let (mw, mh) = client_dims(menu2);
-            let scale = (mh as f32 / 351.0).max(0.5);
+            let scale = (mh as f32 / 454.0).max(0.5);
             pump_window_paint(menu2);
-            post_left_click(menu2, (mw / 2).max(16), (53.0 * scale).round() as i32);
+            post_left_click(menu2, (mw / 2).max(16), (21.0 * scale).round() as i32);
             let wake_deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < wake_deadline {
                 unsafe {

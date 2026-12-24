@@ -337,3 +337,300 @@ window.addEventListener('beforeunload', (e) => {
 
     assert_no_fatal_logs("idle unload smoke test", &final_stdout, &final_stderr);
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn tab_audio_icon_and_context_menu_mute_live_cef_audio_without_pausing_or_activating_background_tab()
+ {
+    use crate::common::{
+        LocalHttpServer, SmokeWorkDir, VetraSession, assert_no_fatal_logs, client_dims,
+        find_cef_widget_child_hwnd, find_live_gpui_window_hwnd, find_secondary_gpui_window_hwnd,
+        lock_live_smoke, post_left_click, post_right_click, pump_window_paint, read_window_title,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindow, IsWindowVisible, PostMessageW, WM_PAINT,
+    };
+
+    let _live_guard = lock_live_smoke();
+
+    let audio_page_loaded = Arc::new(AtomicBool::new(false));
+    let audio_page_loaded_srv = audio_page_loaded.clone();
+    let audio_started = Arc::new(AtomicBool::new(false));
+    let audio_started_srv = audio_started.clone();
+    let fg_loaded = Arc::new(AtomicBool::new(false));
+    let fg_loaded_srv = fg_loaded.clone();
+
+    let server = LocalHttpServer::start(move |path| match path {
+        "/audio" => {
+            audio_page_loaded_srv.store(true, Ordering::Release);
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                br#"<!doctype html>
+<html>
+<head><title>Audible Stream Tab</title></head>
+<body>
+<button id="start" style="width:200px;height:80px">Play</button>
+<script>
+let started = false;
+async function startTone() {
+  if (started) return;
+  started = true;
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  gain.gain.value = 0.0001;
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+  osc.start();
+  fetch('/audio-started');
+}
+window.addEventListener('mousedown', startTone);
+window.addEventListener('click', startTone);
+</script>
+</body>
+</html>"#
+                    .to_vec(),
+            )
+        }
+        "/audio-started" => {
+            audio_started_srv.store(true, Ordering::Release);
+            ("200 OK", "text/plain; charset=utf-8", b"ok".to_vec())
+        }
+        "/foreground" => {
+            fg_loaded_srv.store(true, Ordering::Release);
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head><title>Quiet Foreground Tab</title></head><body>fg</body></html>".to_vec(),
+            )
+        }
+        _ => (
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"404".to_vec(),
+        ),
+    });
+
+    let audio_url = server.url("/audio");
+    let fg_url = server.url("/foreground");
+
+    let work_dir = SmokeWorkDir::new("tab-audio-mute");
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nanimations = false\nrestore_previous_tabs = true\ntab_audio_icon_position = left_of_close\n",
+    );
+    work_dir.write_profile(
+        "session.cfg",
+        format!("active_index = 0\ntab = 0\t{audio_url}\tAudible Stream Tab\n"),
+    );
+
+    let mut session = VetraSession::spawn_with(&work_dir, "cef", "", &[], &[]);
+    let pid = session.pid();
+
+    let mut gpui_hwnd = std::ptr::null_mut();
+    let mut audio_cef_hwnd = std::ptr::null_mut();
+    let ready_deadline = Instant::now() + Duration::from_secs(14);
+    while Instant::now() < ready_deadline {
+        if audio_page_loaded.load(Ordering::Acquire) && session.stdout().contains("loading=false") {
+            let parent = find_live_gpui_window_hwnd(pid);
+            let cef = find_cef_widget_child_hwnd(parent);
+            if !parent.is_null() && !cef.is_null() {
+                gpui_hwnd = parent;
+                audio_cef_hwnd = cef;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(
+        !gpui_hwnd.is_null() && !audio_cef_hwnd.is_null(),
+        "expected /audio tab and CEF HWND to load"
+    );
+
+    // Click inside /audio CEF child HWND to satisfy Chromium's user-gesture autoplay gate and start Web Audio.
+    std::thread::sleep(Duration::from_millis(150));
+    post_left_click(audio_cef_hwnd, 40, 24);
+    let audible_deadline = Instant::now() + Duration::from_secs(8);
+    let mut became_audible = false;
+    while Instant::now() < audible_deadline {
+        if audio_started.load(Ordering::Acquire)
+            && work_dir.read_profile("vetra.log").contains(
+                "Tab media playback state changed tab_id=TabId(1) is_playing=true is_audible=true",
+            )
+        {
+            became_audible = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        became_audible,
+        "expected Web Audio playback to report is_playing=true is_audible=true\nLOG:\n{}",
+        work_dir.read_profile("vetra.log")
+    );
+
+    // Open Tab 2 (/foreground) so Tab 1 sits in the background while still playing audio.
+    work_dir.write_profile(
+        "init.js",
+        format!("vetra.tabs.open({fg_url:?});\nvetra.log('smoke-opened-fg');\n"),
+    );
+    let fg_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < fg_deadline {
+        if fg_loaded.load(Ordering::Acquire)
+            && read_window_title(gpui_hwnd).contains("Quiet Foreground Tab")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        read_window_title(gpui_hwnd).contains("Quiet Foreground Tab"),
+        "expected Tab 2 to become active foreground tab"
+    );
+
+    // 1. Click Tab 0's speaker icon at `left_of_close` (logical x = 208, y = 22 on 240px Tab 0):
+    //    must mute TabId(1) in CEF without switching active tab or stopping playback!
+    pump_window_paint(gpui_hwnd);
+    let (cw, _) = client_dims(gpui_hwnd);
+    let dpi_scale = (cw as f32 / 1280.0).clamp(0.75, 3.0);
+    post_left_click(
+        gpui_hwnd,
+        (208.0 * dpi_scale).round() as i32,
+        (22.0 * dpi_scale).round() as i32,
+    );
+    let mute1_deadline = Instant::now() + Duration::from_secs(4);
+    let mut muted_via_left_of_close = false;
+    while Instant::now() < mute1_deadline {
+        pump_window_paint(gpui_hwnd);
+        let log = work_dir.read_profile("vetra.log");
+        if log.contains("Toggled tab audio mute tab_id=TabId(1) muted=true")
+            && log.contains("Setting CEF browser audio muted state tab_id=TabId(1) muted=true")
+        {
+            muted_via_left_of_close = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        muted_via_left_of_close,
+        "expected clicking background tab speaker icon (left_of_close) to mute CEF audio\nLOG:\n{}",
+        work_dir.read_profile("vetra.log")
+    );
+    assert!(
+        read_window_title(gpui_hwnd).contains("Quiet Foreground Tab"),
+        "clicking background tab speaker icon must NOT activate background tab"
+    );
+    assert!(
+        !work_dir
+            .read_profile("vetra.log")
+            .contains("tab_id=TabId(1) is_playing=false"),
+        "muting tab audio must NOT pause playback"
+    );
+
+    // 2. Switch `tab_audio_icon_position = right_of_icon` live via settings.cfg hot-reload and
+    //    click Tab 0's speaker icon right of favicon (logical x = 49, y = 22) -> unmutes!
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nanimations = false\nrestore_previous_tabs = true\ntab_audio_icon_position = right_of_icon\n",
+    );
+    assert!(
+        session.wait_for_log("Hot-reloaded settings.cfg", Duration::from_secs(4)),
+        "expected settings.cfg hot-reload"
+    );
+    pump_window_paint(gpui_hwnd);
+    post_left_click(
+        gpui_hwnd,
+        (49.0 * dpi_scale).round() as i32,
+        (22.0 * dpi_scale).round() as i32,
+    );
+    let unmute_deadline = Instant::now() + Duration::from_secs(4);
+    let mut unmuted_via_right_of_icon = false;
+    while Instant::now() < unmute_deadline {
+        pump_window_paint(gpui_hwnd);
+        let log = work_dir.read_profile("vetra.log");
+        if log.contains("Toggled tab audio mute tab_id=TabId(1) muted=false")
+            && log.contains("Setting CEF browser audio muted state tab_id=TabId(1) muted=false")
+        {
+            unmuted_via_right_of_icon = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        unmuted_via_right_of_icon,
+        "expected clicking speaker icon at right_of_icon to unmute CEF audio\nLOG:\n{}",
+        work_dir.read_profile("vetra.log")
+    );
+
+    // 3. Right-click audible Tab 0 -> context menu opens with top "Mute tab" row (14 items = 486px height);
+    //    click row 1 (logical y = 21 out of 486) -> mutes TabId(1) again!
+    pump_window_paint(gpui_hwnd);
+    post_right_click(
+        gpui_hwnd,
+        (120.0 * dpi_scale).round() as i32,
+        (22.0 * dpi_scale).round() as i32,
+    );
+    let mut menu_hwnd = std::ptr::null_mut();
+    let menu_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < menu_deadline {
+        let candidate = find_secondary_gpui_window_hwnd(pid, gpui_hwnd);
+        if !candidate.is_null() && unsafe { IsWindowVisible(candidate) } != 0 {
+            let (mw, mh) = client_dims(candidate);
+            if (200..=550).contains(&mw) && (300..=760).contains(&mh) {
+                menu_hwnd = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !menu_hwnd.is_null(),
+        "expected audible TabContextMenuView popup"
+    );
+    let (mw, mh) = client_dims(menu_hwnd);
+    let menu_scale = (mh as f32 / 486.0).max(0.5);
+    pump_window_paint(menu_hwnd);
+    let log_len_before_ctx_click = work_dir.read_profile("vetra.log").len();
+    post_left_click(
+        menu_hwnd,
+        (mw / 2).max(16),
+        (21.0 * menu_scale).round() as i32,
+    );
+    let ctx_mute_deadline = Instant::now() + Duration::from_secs(4);
+    let mut muted_via_context_menu = false;
+    while Instant::now() < ctx_mute_deadline {
+        unsafe {
+            if IsWindow(menu_hwnd) != 0 {
+                let _ = PostMessageW(menu_hwnd, WM_PAINT, 0, 0);
+            }
+            let _ = PostMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+        }
+        let log = work_dir.read_profile("vetra.log");
+        let tail = &log[log_len_before_ctx_click.min(log.len())..];
+        if tail.contains("Toggled tab audio mute tab_id=TabId(1) muted=true") {
+            muted_via_context_menu = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        muted_via_context_menu,
+        "expected clicking top 'Mute tab' row in audible context menu to mute TabId(1)\nLOG:\n{}",
+        work_dir.read_profile("vetra.log")
+    );
+
+    let exited_cleanly = session.close_gracefully(gpui_hwnd, Duration::from_secs(8));
+    let (stdout, stderr) = session.finish_and_read_logs();
+    drop(server);
+
+    assert!(
+        exited_cleanly,
+        "vetra hung or failed on clean WM_CLOSE exit\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_no_fatal_logs("tab audio mute smoke test", &stdout, &stderr);
+}

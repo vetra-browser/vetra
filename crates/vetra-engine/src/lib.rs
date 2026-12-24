@@ -1,6 +1,6 @@
 use raw_window_handle::RawWindowHandle;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
@@ -268,6 +268,7 @@ pub enum EngineEvent {
     MediaPlaybackChanged {
         tab_id: TabId,
         is_playing: bool,
+        is_audible: bool,
     },
     BeforeUnloadRequested {
         tab_id: TabId,
@@ -436,6 +437,12 @@ pub trait WebEngine {
         self.focus_host()
     }
 
+    /// Mutes or unmutes audio output for `tab_id` without pausing media playback.
+    fn set_tab_audio_muted(&self, tab_id: TabId, muted: bool) -> Result<(), EngineError> {
+        let _ = (tab_id, muted);
+        Ok(())
+    }
+
     /// Requests the web view of `tab_id` to exit HTML5 content fullscreen.
     /// `will_cause_resize` tells the engine whether exiting fullscreen will resize the viewport.
     fn exit_fullscreen(&self, tab_id: TabId, will_cause_resize: bool) -> Result<(), EngineError> {
@@ -576,6 +583,10 @@ impl WebEngine for HostEngine {
         self.inner.focus_host_for(self.host_id)
     }
 
+    fn set_tab_audio_muted(&self, tab_id: TabId, muted: bool) -> Result<(), EngineError> {
+        self.inner.set_tab_audio_muted(tab_id, muted)
+    }
+
     fn exit_fullscreen(&self, tab_id: TabId, will_cause_resize: bool) -> Result<(), EngineError> {
         self.inner.exit_fullscreen(tab_id, will_cause_resize)
     }
@@ -605,6 +616,7 @@ impl WebEngine for HostEngine {
 struct StubState {
     viewport: ViewportRect,
     live_tabs: HashMap<TabId, String>,
+    muted_tabs: HashSet<TabId>,
     active: Option<TabId>,
     events: Vec<EngineEvent>,
 }
@@ -614,6 +626,12 @@ struct StubState {
 #[derive(Default)]
 pub struct StubEngine {
     state: RefCell<StubState>,
+}
+
+impl StubEngine {
+    pub fn is_tab_audio_muted(&self, tab_id: TabId) -> bool {
+        self.state.borrow().muted_tabs.contains(&tab_id)
+    }
 }
 
 impl WebEngine for StubEngine {
@@ -700,6 +718,16 @@ impl WebEngine for StubEngine {
         Ok(())
     }
 
+    fn set_tab_audio_muted(&self, tab_id: TabId, muted: bool) -> Result<(), EngineError> {
+        let mut st = self.state.borrow_mut();
+        if muted {
+            st.muted_tabs.insert(tab_id);
+        } else {
+            st.muted_tabs.remove(&tab_id);
+        }
+        Ok(())
+    }
+
     fn tick(&self) {}
 
     fn drain_events(&self) -> Vec<EngineEvent> {
@@ -707,7 +735,9 @@ impl WebEngine for StubEngine {
     }
 
     fn shutdown(&self) {
-        self.state.borrow_mut().live_tabs.clear();
+        let mut st = self.state.borrow_mut();
+        st.live_tabs.clear();
+        st.muted_tabs.clear();
     }
 }
 

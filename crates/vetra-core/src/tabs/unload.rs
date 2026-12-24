@@ -217,21 +217,57 @@ impl BrowserState {
     /// When playback stops (`true -> false`), resets the tab's awake idle timestamp so it gets
     /// a full idle window after playback ends instead of unloading immediately.
     pub fn set_tab_playing_media(&mut self, id: TabId, playing: bool) -> bool {
+        self.set_tab_media_state(id, playing, playing)
+    }
+
+    pub fn set_tab_media_state(&mut self, id: TabId, playing: bool, audible: bool) -> bool {
         let awake_now = self.awake_elapsed;
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
             return false;
         };
         if tab.is_internal() || tab.lifecycle == TabLifecycle::Unloaded {
             tab.is_playing_media = false;
+            tab.is_audible = false;
             return false;
         }
-        if tab.is_playing_media == playing {
+        let effective_audible = playing && audible;
+        let playing_changed = tab.is_playing_media != playing;
+        let audible_changed = tab.is_audible != effective_audible;
+        if !playing_changed && !audible_changed {
             return false;
         }
         tab.is_playing_media = playing;
-        tab.last_active_awake = awake_now;
-        tab.last_active_at = Instant::now();
+        tab.is_audible = effective_audible;
+        if playing_changed {
+            tab.last_active_awake = awake_now;
+            tab.last_active_at = Instant::now();
+        }
         true
+    }
+
+    pub fn set_tab_audio_muted(&mut self, id: TabId, muted: bool) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        if tab.is_internal() {
+            tab.is_audio_muted = false;
+            return false;
+        }
+        if tab.is_audio_muted == muted {
+            return false;
+        }
+        tab.is_audio_muted = muted;
+        true
+    }
+
+    pub fn toggle_tab_audio_muted(&mut self, id: TabId) -> Option<bool> {
+        let tab = self.tabs.iter_mut().find(|t| t.id == id)?;
+        if tab.is_internal() {
+            tab.is_audio_muted = false;
+            return None;
+        }
+        tab.is_audio_muted = !tab.is_audio_muted;
+        Some(tab.is_audio_muted)
     }
 
     /// Returns background web tabs eligible for automatic idle unloading at `self.awake_elapsed`
@@ -443,5 +479,76 @@ mod tests {
             Some(Duration::from_secs(3 * 60 * 60))
         );
         assert_eq!(IdleUnloadTimeout::parse_config_key("2h"), None);
+    }
+
+    #[test]
+    fn audible_state_and_session_mute_persist_across_pause_unload_duplicate_reopen_without_disk_persistence()
+     {
+        use crate::session::SavedSession;
+
+        let mut state = BrowserState::default();
+        let music = state.open_tab("https://music.test", true);
+        let silent_video = state.open_tab("https://banner.test", true);
+        let _active = state.open_tab("https://active.test", true);
+
+        // Silent video blocks idle unload (`is_playing_media = true`), without becoming `is_audible`.
+        assert!(state.set_tab_media_state(silent_video, true, false));
+        let sv = state.tabs.iter().find(|t| t.id == silent_video).unwrap();
+        assert!(sv.is_playing_media && !sv.is_audible);
+
+        // Audible playback marks both `is_playing_media` and `is_audible`.
+        assert!(state.set_tab_media_state(music, true, true));
+        assert!(
+            state
+                .tabs
+                .iter()
+                .find(|t| t.id == music)
+                .unwrap()
+                .is_audible
+        );
+
+        // Muting does not clear `is_audible`, and persists across pause, unload, duplicate, and session reopen.
+        assert_eq!(state.toggle_tab_audio_muted(music), Some(true));
+        let m = state.tabs.iter().find(|t| t.id == music).unwrap();
+        assert!(m.is_audio_muted && m.is_audible);
+
+        let dup = state
+            .duplicate_tab(music, false)
+            .expect("duplicate muted tab");
+        assert!(
+            state
+                .tabs
+                .iter()
+                .find(|t| t.id == dup)
+                .unwrap()
+                .is_audio_muted
+        );
+
+        // Pause clears `is_audible`, keeps `is_audio_muted`.
+        assert!(state.set_tab_media_state(music, false, false));
+        let m_paused = state.tabs.iter().find(|t| t.id == music).unwrap();
+        assert!(!m_paused.is_audible && m_paused.is_audio_muted);
+
+        // Unload clears `is_audible`, keeps `is_audio_muted`.
+        assert!(state.set_tab_media_state(music, true, true));
+        assert!(state.unload_tab(music));
+        let m_unloaded = state.tabs.iter().find(|t| t.id == music).unwrap();
+        assert!(!m_unloaded.is_audible && m_unloaded.is_audio_muted);
+
+        // Session serialization (`session.cfg`) must NOT persist `is_audio_muted` across browser restarts.
+        let saved = SavedSession::from_browser_state(&state);
+        assert!(!saved.serialize().contains("muted"));
+
+        // Closing and reopening within the current session retains `is_audio_muted`.
+        state.close_tab(music);
+        let reopened = state.reopen_closed_tab(true).expect("reopen muted tab");
+        assert!(
+            state
+                .tabs
+                .iter()
+                .find(|t| t.id == reopened)
+                .unwrap()
+                .is_audio_muted
+        );
     }
 }

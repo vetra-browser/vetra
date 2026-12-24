@@ -47,6 +47,10 @@ pub struct Tab {
     #[serde(skip)]
     pub is_playing_media: bool,
     #[serde(skip)]
+    pub is_audible: bool,
+    #[serde(skip)]
+    pub is_audio_muted: bool,
+    #[serde(skip)]
     pub last_active_awake: Duration,
     #[serde(skip, default = "Instant::now")]
     pub last_active_at: Instant,
@@ -92,6 +96,8 @@ impl Tab {
             engine_bridge: None,
             favicon_png: None,
             is_playing_media: false,
+            is_audible: false,
+            is_audio_muted: false,
             last_active_awake: Duration::ZERO,
             last_active_at: Instant::now(),
         }
@@ -105,10 +111,22 @@ impl Tab {
         self.internal_page().is_some()
     }
 
+    /// Returns `true` when the tab should display its active audio/mute playback indicator
+    /// and expose per-tab mute controls in menus and shortcuts:
+    /// - loaded web tabs actively emitting sound (`is_audible`), OR
+    /// - loaded web tabs with active playback (`is_playing_media`) whose tab audio is muted
+    ///   (`is_audio_muted`), even when the in-page player's own volume is `0` / muted.
+    pub fn shows_audio_indicator(&self) -> bool {
+        !self.is_internal()
+            && self.lifecycle != TabLifecycle::Unloaded
+            && (self.is_audible || (self.is_playing_media && self.is_audio_muted))
+    }
+
     pub(crate) fn mark_unloaded(&mut self) {
         self.lifecycle = TabLifecycle::Unloaded;
         self.is_loading = false;
         self.is_playing_media = false;
+        self.is_audible = false;
         self.clear_engine_bridge();
     }
 
@@ -138,6 +156,7 @@ pub struct ClosedTab {
     pub favicon_png: Option<Arc<[u8]>>,
     pub nav_entries: Vec<TabHistoryItem>,
     pub nav_index: usize,
+    pub is_audio_muted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -191,13 +210,9 @@ impl BrowserState {
         }
     }
 
-    pub fn open_tab(&mut self, url: impl Into<String>, activate: bool) -> TabId {
-        self.open_tab_after(None, url, activate)
-    }
-
-    pub fn open_tab_after(
+    fn insert_new_tab(
         &mut self,
-        after_id: Option<TabId>,
+        insert_at: Option<usize>,
         url: impl Into<String>,
         activate: bool,
     ) -> TabId {
@@ -212,10 +227,8 @@ impl BrowserState {
         } else {
             tab.lifecycle = TabLifecycle::Unloaded;
         }
-        if let Some(anchor) = after_id
-            && let Some(idx) = self.tabs.iter().position(|t| t.id == anchor)
-        {
-            self.tabs.insert(idx + 1, tab);
+        if let Some(idx) = insert_at {
+            self.tabs.insert(idx.min(self.tabs.len()), tab);
         } else {
             self.tabs.push(tab);
         }
@@ -225,9 +238,35 @@ impl BrowserState {
         id
     }
 
+    pub fn open_tab(&mut self, url: impl Into<String>, activate: bool) -> TabId {
+        self.insert_new_tab(None, url, activate)
+    }
+
+    pub fn open_tab_before(
+        &mut self,
+        before_id: Option<TabId>,
+        url: impl Into<String>,
+        activate: bool,
+    ) -> TabId {
+        let insert_at = before_id.and_then(|anchor| self.tabs.iter().position(|t| t.id == anchor));
+        self.insert_new_tab(insert_at, url, activate)
+    }
+
+    pub fn open_tab_after(
+        &mut self,
+        after_id: Option<TabId>,
+        url: impl Into<String>,
+        activate: bool,
+    ) -> TabId {
+        let insert_at = after_id
+            .and_then(|anchor| self.tabs.iter().position(|t| t.id == anchor))
+            .map(|idx| idx + 1);
+        self.insert_new_tab(insert_at, url, activate)
+    }
+
     pub fn duplicate_tab(&mut self, id: TabId, activate: bool) -> Option<TabId> {
         let idx = self.tabs.iter().position(|t| t.id == id)?;
-        let (url, title, favicon_png, is_internal, nav_entries, nav_index) = {
+        let (url, title, favicon_png, is_internal, nav_entries, nav_index, is_audio_muted) = {
             let src = &self.tabs[idx];
             (
                 src.url.clone(),
@@ -236,6 +275,7 @@ impl BrowserState {
                 src.is_internal(),
                 src.nav_entries.clone(),
                 src.nav_index,
+                src.is_audio_muted,
             )
         };
         let new_id = self.alloc_tab_id();
@@ -247,6 +287,7 @@ impl BrowserState {
         dup.parent = Some(id);
         dup.nav_entries = nav_entries;
         dup.nav_index = nav_index;
+        dup.is_audio_muted = !is_internal && is_audio_muted;
         dup.sync_nav_flags();
         dup.last_active_awake = self.awake_elapsed;
         if activate {
@@ -343,6 +384,7 @@ impl BrowserState {
             favicon_png: tab.favicon_png.clone(),
             nav_entries: tab.nav_entries.clone(),
             nav_index: tab.nav_index,
+            is_audio_muted: !tab.is_internal() && tab.is_audio_muted,
         });
     }
 
@@ -359,6 +401,7 @@ impl BrowserState {
         }
         tab.favicon_png = closed.favicon_png;
         tab.parent = closed.parent;
+        tab.is_audio_muted = !is_internal && closed.is_audio_muted;
         if !closed.nav_entries.is_empty() {
             tab.restore_nav_history(closed.nav_entries, closed.nav_index, self.language);
         } else {
@@ -947,5 +990,42 @@ mod tests {
         let reopened = state.reopen_closed_tab(true).expect("reopen most recent");
         assert_eq!(state.active_tab, Some(reopened));
         assert_eq!(state.active_tab().unwrap().url, last_url);
+    }
+
+    #[test]
+    fn open_tab_before_inserts_immediately_left_of_anchor_including_first_slot() {
+        let mut state = BrowserState::default();
+        let t1 = state.open_tab("https://1.example", true);
+        let t2 = state.open_tab("https://2.example", false);
+
+        let left_of_first = state.open_tab_before(Some(t1), "https://0.example", true);
+        let left_of_second = state.open_tab_before(Some(t2), "https://1b.example", false);
+        let ids: Vec<TabId> = state.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![left_of_first, t1, left_of_second, t2]);
+    }
+
+    #[test]
+    fn shows_audio_indicator_keeps_muted_speaker_during_zero_volume_playback_and_hides_on_pause() {
+        let mut state = BrowserState::default();
+        let t1 = state.open_tab("https://video.example", true);
+
+        // Silent/muted-in-player video on an unmuted tab hides the speaker icon.
+        state.set_tab_media_state(t1, true, false);
+        assert!(!state.tabs[0].shows_audio_indicator());
+
+        // Normal audible playback shows the speaker icon.
+        state.set_tab_media_state(t1, true, true);
+        assert!(state.tabs[0].shows_audio_indicator());
+
+        // Muting the tab and then muting the in-page player (volume = 0) keeps the crossed-out
+        // speaker visible as long as playback continues.
+        state.set_tab_audio_muted(t1, true);
+        state.set_tab_media_state(t1, true, false);
+        assert!(state.tabs[0].shows_audio_indicator());
+
+        // Pausing playback hides the indicator while keeping session mute remembered.
+        state.set_tab_media_state(t1, false, false);
+        assert!(!state.tabs[0].shows_audio_indicator());
+        assert!(state.tabs[0].is_audio_muted);
     }
 }

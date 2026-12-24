@@ -776,71 +776,76 @@ fn media_playback_aggregates_frames_and_capture_and_resets_on_main_frame_navigat
         .hosts
         .get_mut(&vetra_engine::EngineHostId(0));
 
-    let drain_media = |shared: &Mutex<SharedState>| -> Vec<bool> {
+    let drain_media = |shared: &Mutex<SharedState>| -> Vec<(bool, bool)> {
         let mut st = shared.lock().unwrap();
         let mut out = Vec::new();
         for ev in st.events.drain(..) {
             if let EngineEvent::MediaPlaybackChanged {
                 tab_id: id,
                 is_playing,
+                is_audible,
             } = ev
             {
                 assert_eq!(id, tab_id);
-                out.push(is_playing);
+                out.push((is_playing, is_audible));
             }
         }
         out
     };
 
-    // Main frame starts playing -> emits true once.
-    assert!(record_frame_media_playing(
+    // Silent video frame starts playing (`playing=true, audible=false`) -> emits `(true, false)`.
+    assert!(crate::handlers::media::record_frame_media_state(
         &shared,
         tab_id,
         "frame-main",
-        true
+        true,
+        false
     ));
-    assert_eq!(drain_media(&shared), vec![true]);
+    assert_eq!(drain_media(&shared), vec![(true, false)]);
 
-    // Subframe starts playing too -> aggregate stays true, no duplicate event.
-    assert!(!record_frame_media_playing(
+    // Subframe starts playing audible audio -> emits `(true, true)`.
+    assert!(crate::handlers::media::record_frame_media_state(
         &shared,
         tab_id,
         "frame-sub",
+        true,
         true
     ));
-    assert!(drain_media(&shared).is_empty());
+    assert_eq!(drain_media(&shared), vec![(true, true)]);
 
-    // Main frame pauses while subframe still plays -> stays true.
-    assert!(!record_frame_media_playing(
+    // Main silent frame pauses while audible subframe still plays -> stays `(true, true)`.
+    assert!(!crate::handlers::media::record_frame_media_state(
         &shared,
         tab_id,
         "frame-main",
+        false,
         false
     ));
     assert!(drain_media(&shared).is_empty());
 
-    // Mic/camera capture becomes active before subframe stops -> stays true when subframe stops.
+    // Mic/camera capture becomes active before audible subframe stops -> transitions `(true, true)` -> `(true, false)`.
     assert!(!record_media_capture_change(&shared, tab_id, true));
-    assert!(!record_frame_media_playing(
+    assert!(crate::handlers::media::record_frame_media_state(
         &shared,
         tab_id,
         "frame-sub",
+        false,
         false
     ));
-    assert!(drain_media(&shared).is_empty());
+    assert_eq!(drain_media(&shared), vec![(true, false)]);
 
-    // Capture ends -> emits false!
+    // Capture ends -> emits `(false, false)`!
     assert!(record_media_capture_change(&shared, tab_id, false));
-    assert_eq!(drain_media(&shared), vec![false]);
+    assert_eq!(drain_media(&shared), vec![(false, false)]);
 
-    // Frame starts playing again, then main-frame navigation starts -> clears frame playback!
+    // Audible frame starts playing again, then main-frame navigation starts -> clears both!
     assert!(record_frame_media_playing(
         &shared,
         tab_id,
         "frame-main",
         true
     ));
-    assert_eq!(drain_media(&shared), vec![true]);
+    assert_eq!(drain_media(&shared), vec![(true, true)]);
     let _ = record_frame_load_start(&shared, tab_id, true, Some((false, false)));
-    assert_eq!(drain_media(&shared), vec![false]);
+    assert_eq!(drain_media(&shared), vec![(false, false)]);
 }

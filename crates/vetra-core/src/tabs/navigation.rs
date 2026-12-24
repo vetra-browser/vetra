@@ -265,6 +265,8 @@ impl Tab {
             let _ = self.set_url(canonical);
             self.title = localized_title;
             self.is_loading = false;
+            self.is_playing_media = false;
+            self.is_audible = false;
             self.engine_bridge = None;
             self.sync_nav_flags();
             return TabUrlNavPlan::ShowInternal(page);
@@ -307,6 +309,8 @@ impl Tab {
         let target_tab_idx = self.nav_index;
         if let Some(page) = InternalPage::parse(&item.url) {
             self.is_loading = false;
+            self.is_playing_media = false;
+            self.is_audible = false;
             self.engine_bridge = None;
             return Some(TabHistoryDeltaPlan::ShowInternal(page));
         }

@@ -25,6 +25,12 @@ wrap_life_span_handler! {
             state.browsers.insert(self.tab_id, browser.clone());
             if was_expected {
                 state.pending_ops.push(EngineOp::SyncWindows);
+                if state.muted_tabs.contains(&self.tab_id) {
+                    state.pending_ops.push(EngineOp::SetAudioMuted {
+                        tab_id: self.tab_id,
+                        muted: true,
+                    });
+                }
                 if let Some(url) = deferred_url {
                     state.pending_ops.push(EngineOp::Navigate {
                         tab_id: self.tab_id,

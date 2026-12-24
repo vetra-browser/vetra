@@ -13,20 +13,38 @@ use vetra_core::TabId;
 pub(crate) const IPC_MEDIA_PLAYING: &str = "vetra.media_playing";
 
 /// Self-contained media playback observer installed into each frame's V8 context without
-/// exposing any properties on `window`. Reports `true` while any `<audio>` / `<video>` element
-/// in the frame (including Shadow DOM and detached `new Audio()`) is playing (not paused and
-/// not ended) or an active Web Audio scheduled source / AudioWorklet is running.
+/// exposing any properties on `window`. Reports `(playing, audible)` whenever any `<audio>` /
+/// `<video>` element in the frame (including Shadow DOM and detached `new Audio()`) or an
+/// active Web Audio scheduled source starts, pauses, ends, or changes mute/volume state.
 const MEDIA_TRACKER_INSTALLER_JS: &str = r#"(function(report) {
   if (typeof window !== 'object' || !window) return;
   const trackedMedia = new Set();
   const boundMedia = new WeakSet();
   const activeAudioNodes = new Set();
   let lastPlaying = false;
+  let lastAudible = false;
   let pollTimer = null;
 
   function isElementPlaying(el) {
     try {
       return Boolean(el && !el.paused && !el.ended);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isElementAudible(el) {
+    try {
+      if (!el || el.paused || el.ended || el.muted) return false;
+      if (typeof el.volume === 'number' && el.volume <= 0) return false;
+      const srcObj = el.srcObject;
+      if (srcObj && typeof srcObj.getAudioTracks === 'function') {
+        const tracks = srcObj.getAudioTracks();
+        return Array.isArray(tracks) && tracks.some(function(t) {
+          return Boolean(t && t.enabled !== false && t.readyState !== 'ended');
+        });
+      }
+      return true;
     } catch (_) {
       return false;
     }
@@ -42,9 +60,13 @@ const MEDIA_TRACKER_INSTALLER_JS: &str = r#"(function(report) {
 
   function sync() {
     let playing = false;
+    let audible = false;
     for (const el of Array.from(trackedMedia)) {
       if (isElementPlaying(el)) {
         playing = true;
+        if (isElementAudible(el)) {
+          audible = true;
+        }
       } else {
         trackedMedia.delete(el);
       }
@@ -52,13 +74,15 @@ const MEDIA_TRACKER_INSTALLER_JS: &str = r#"(function(report) {
     for (const node of Array.from(activeAudioNodes)) {
       if (isAudioNodeRunning(node)) {
         playing = true;
+        audible = true;
       } else if (!node || !node.context || node.context.state === 'closed') {
         activeAudioNodes.delete(node);
       }
     }
-    if (playing !== lastPlaying) {
+    if (playing !== lastPlaying || audible !== lastAudible) {
       lastPlaying = playing;
-      try { report(playing); } catch (_) {}
+      lastAudible = audible;
+      try { report(playing, audible); } catch (_) {}
     }
     if (playing && pollTimer === null) {
       pollTimer = setInterval(sync, 1000);
@@ -68,12 +92,14 @@ const MEDIA_TRACKER_INSTALLER_JS: &str = r#"(function(report) {
     }
   }
 
+  const MEDIA_EVENTS = ['play', 'playing', 'pause', 'ended', 'emptied', 'abort', 'error', 'volumechange'];
+
   function bindMediaElement(el) {
     if (!el || typeof HTMLMediaElement === 'undefined' || !(el instanceof HTMLMediaElement)) return;
     trackedMedia.add(el);
     if (!boundMedia.has(el)) {
       boundMedia.add(el);
-      for (const ev of ['play', 'playing', 'pause', 'ended', 'emptied', 'abort', 'error']) {
+      for (const ev of MEDIA_EVENTS) {
         el.addEventListener(ev, sync, { passive: true });
       }
     }
@@ -85,7 +111,7 @@ const MEDIA_TRACKER_INSTALLER_JS: &str = r#"(function(report) {
     sync();
   }
 
-  for (const ev of ['play', 'playing', 'pause', 'ended', 'emptied', 'abort', 'error']) {
+  for (const ev of MEDIA_EVENTS) {
     window.addEventListener(ev, onWindowMediaEvent, { capture: true, passive: true });
   }
 
@@ -147,7 +173,7 @@ const MEDIA_TRACKER_INSTALLER_JS: &str = r#"(function(report) {
   }
 })"#;
 
-fn send_media_playing_ipc(frame: Option<&Frame>, playing: bool) {
+fn send_media_playing_ipc(frame: Option<&Frame>, playing: bool, audible: bool) {
     let Some(frame) = frame else { return };
     if frame.is_valid() == 0 {
         return;
@@ -158,6 +184,7 @@ fn send_media_playing_ipc(frame: Option<&Frame>, playing: bool) {
     };
     if let Some(args) = msg.argument_list() {
         let _ = args.set_bool(0, i32::from(playing));
+        let _ = args.set_bool(1, i32::from(playing && audible));
     }
     frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
 }
@@ -178,8 +205,12 @@ wrap_v8_handler! {
                 .and_then(|args| args.first())
                 .and_then(|val| val.as_ref())
                 .is_some_and(|val| val.bool_value() != 0);
+            let audible = arguments
+                .and_then(|args| args.get(1))
+                .and_then(|val| val.as_ref())
+                .map_or(playing, |val| val.bool_value() != 0);
             let frame = v8_context_get_current_context().and_then(|ctx| ctx.frame());
-            send_media_playing_ipc(frame.as_ref(), playing);
+            send_media_playing_ipc(frame.as_ref(), playing, playing && audible);
             1
         }
     }
@@ -228,7 +259,7 @@ wrap_render_process_handler! {
             frame: Option<&mut Frame>,
             _context: Option<&mut V8Context>,
         ) {
-            send_media_playing_ipc(frame.as_deref(), false);
+            send_media_playing_ipc(frame.as_deref(), false, false);
         }
     }
 }
@@ -237,11 +268,22 @@ pub(crate) fn new_render_process_handler() -> RenderProcessHandler {
     VetraRenderProcessHandler::new()
 }
 
+#[cfg(test)]
 pub(crate) fn record_frame_media_playing(
     shared: &Mutex<SharedState>,
     tab_id: TabId,
     frame_id: &str,
     is_playing: bool,
+) -> bool {
+    record_frame_media_state(shared, tab_id, frame_id, is_playing, is_playing)
+}
+
+pub(crate) fn record_frame_media_state(
+    shared: &Mutex<SharedState>,
+    tab_id: TabId,
+    frame_id: &str,
+    is_playing: bool,
+    is_audible: bool,
 ) -> bool {
     let mut state = shared.lock().expect("cef state lock");
     if state.shutting_down {
@@ -262,6 +304,18 @@ pub(crate) fn record_frame_media_playing(
         frames.remove(key);
         if frames.is_empty() {
             state.playing_media_frames.remove(&tab_id);
+        }
+    }
+    if is_playing && is_audible {
+        state
+            .audible_media_frames
+            .entry(tab_id)
+            .or_default()
+            .insert(key.to_string());
+    } else if let Some(frames) = state.audible_media_frames.get_mut(&tab_id) {
+        frames.remove(key);
+        if frames.is_empty() {
+            state.audible_media_frames.remove(&tab_id);
         }
     }
     state.sync_tab_media_playing(tab_id)

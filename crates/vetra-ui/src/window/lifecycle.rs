@@ -728,9 +728,20 @@ impl VetraWindow {
                     let _ = self.engine.exit_fullscreen(exit_tab, will_resize);
                     needs_redraw = true;
                 }
-                EngineEvent::MediaPlaybackChanged { tab_id, is_playing } => {
-                    if self.state.set_tab_playing_media(tab_id, is_playing) {
-                        debug!(?tab_id, is_playing, "Tab media playback state changed");
+                EngineEvent::MediaPlaybackChanged {
+                    tab_id,
+                    is_playing,
+                    is_audible,
+                } => {
+                    if self
+                        .state
+                        .set_tab_media_state(tab_id, is_playing, is_audible)
+                    {
+                        debug!(
+                            ?tab_id,
+                            is_playing, is_audible, "Tab media playback state changed"
+                        );
+                        needs_redraw = true;
                     }
                 }
                 EngineEvent::BeforeUnloadRequested { tab_id, is_reload } => {

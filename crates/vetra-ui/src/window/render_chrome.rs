@@ -136,37 +136,103 @@ impl VetraWindow {
             max_tab_width_px = max_tab_width_px.min(css_max.max(min_tab_width_px));
         }
 
+        let base_tab_pad_border_x = {
+            let inactive = resolve_interactive_style(&self.stylesheet, None, &["tab"]);
+            let active = resolve_interactive_style(&self.stylesheet, None, &["tab", "active"]);
+            style_horizontal_pad_and_max_border(&inactive)
+                .max(style_horizontal_pad_and_max_border(&active))
+        };
+        let base_tab_gap_px = base_tab_decl
+            .gap
+            .unwrap_or(DEFAULT_TAB_INNER_GAP_PX)
+            .max(0.0);
+
+        let mut any_audio_animating = false;
+        let mut tab_audio_states: Vec<(f32, f32, bool)> = Vec::with_capacity(self.state.tabs.len());
+        let mut per_tab_floors_px: Vec<f32> = Vec::with_capacity(self.state.tabs.len());
+        {
+            let mut audio_map = self.tab_audio_reveal.borrow_mut();
+            for tab in &self.state.tabs {
+                let want_audio = tab.shows_audio_indicator();
+                let (phase, opacity, show) = if want_audio || audio_map.contains_key(&tab.id) {
+                    let entry = audio_map
+                        .entry(tab.id)
+                        .or_insert_with(|| CollapseMotionState::new_inline(false, now));
+                    let cframe = entry.step(
+                        want_audio,
+                        Some(TAB_CONTROL_INNER_HEIGHT_PX),
+                        now,
+                        reduce_motion,
+                    );
+                    if !cframe.settled {
+                        any_audio_animating = true;
+                    }
+                    if !want_audio && !cframe.should_render {
+                        audio_map.remove(&tab.id);
+                        (0.0, 0.0, false)
+                    } else {
+                        (
+                            cframe.phase.clamp(0.0, 1.0),
+                            cframe.content_opacity.clamp(0.0, 1.0),
+                            cframe.should_render,
+                        )
+                    }
+                } else {
+                    (0.0, 0.0, false)
+                };
+                tab_audio_states.push((phase, opacity, show));
+                let floor_px = if show && phase > 1e-3 {
+                    let audio_extra = (TAB_CONTROL_INNER_HEIGHT_PX + base_tab_gap_px) * phase;
+                    let three_icons_floor = base_tab_pad_border_x
+                        + TAB_FAVICON_SIZE_PX
+                        + base_tab_gap_px
+                        + TAB_CONTROL_INNER_HEIGHT_PX
+                        + audio_extra;
+                    min_tab_width_px.max(three_icons_floor)
+                } else {
+                    min_tab_width_px
+                };
+                per_tab_floors_px.push(floor_px);
+            }
+        }
+
         // Probe settled overflow demand first (independent of arrow animation phase -> no feedback),
         // advance the scroll-button entrance/exit spring, then resolve exact device-pixel layout.
-        let probe_layout = compute_tab_bar_layout(TabBarLayoutInput {
-            bar_inner_width_px,
-            scale_factor,
-            live_tab_factors: &live_tab_factors,
-            closing_ghosts_width_px,
-            min_tab_width_px,
-            max_tab_width_px,
-            gap_px,
-            new_tab_btn_width_px,
-            scroll_btn_width_px: TAB_SCROLL_BTN_WIDTH_PX,
-            arrows_phase: None,
-        });
+        let probe_layout = compute_tab_bar_layout_with_floors(
+            TabBarLayoutInput {
+                bar_inner_width_px,
+                scale_factor,
+                live_tab_factors: &live_tab_factors,
+                closing_ghosts_width_px,
+                min_tab_width_px,
+                max_tab_width_px,
+                gap_px,
+                new_tab_btn_width_px,
+                scroll_btn_width_px: TAB_SCROLL_BTN_WIDTH_PX,
+                arrows_phase: None,
+            },
+            &per_tab_floors_px,
+        );
         let arrows_phase = self.tab_scroll_buttons.borrow_mut().step_reveal(
             probe_layout.wants_scroll_buttons,
             now,
             reduce_motion,
         );
-        let layout = compute_tab_bar_layout(TabBarLayoutInput {
-            bar_inner_width_px,
-            scale_factor,
-            live_tab_factors: &live_tab_factors,
-            closing_ghosts_width_px,
-            min_tab_width_px,
-            max_tab_width_px,
-            gap_px,
-            new_tab_btn_width_px,
-            scroll_btn_width_px: TAB_SCROLL_BTN_WIDTH_PX,
-            arrows_phase: Some(arrows_phase),
-        });
+        let layout = compute_tab_bar_layout_with_floors(
+            TabBarLayoutInput {
+                bar_inner_width_px,
+                scale_factor,
+                live_tab_factors: &live_tab_factors,
+                closing_ghosts_width_px,
+                min_tab_width_px,
+                max_tab_width_px,
+                gap_px,
+                new_tab_btn_width_px,
+                scroll_btn_width_px: TAB_SCROLL_BTN_WIDTH_PX,
+                arrows_phase: Some(arrows_phase),
+            },
+            &per_tab_floors_px,
+        );
         let gap_px = layout.snapped_gap_px;
 
         if !layout.is_overflowing {
@@ -207,10 +273,12 @@ impl VetraWindow {
                     actual_left
                 }
             };
-            let next_target = compute_reveal_tab_scroll_target(
+            let settled_widths: Vec<f32> = (0..self.state.tabs.len())
+                .map(|i| layout.resolve_tab_width_with_floor_px(i, per_tab_floors_px[i]))
+                .collect();
+            let next_target = compute_reveal_tab_scroll_target_for_widths(
                 tab_idx,
-                self.state.tabs.len(),
-                layout.base_tab_width_px,
+                &settled_widths,
                 gap_px,
                 layout.settled_strip_viewport_width_px,
                 base_left,
@@ -243,7 +311,7 @@ impl VetraWindow {
             Vec::with_capacity(total_tab_count + active_ghosts.len());
 
         let mut any_favicon_animating = false;
-        let mut remaining_extra_dp_tabs = layout.extra_device_px_tabs;
+        let audio_icon_pos = self.settings.tab_audio_icon_position;
         let active_tab_drag = self.tab_drag.filter(|d| d.dragging);
         let strip_vp_bounds = *self.tab_strip_viewport_bounds.borrow();
         let tab_bounds_snapshot = self.tab_bounds.borrow().clone();
@@ -261,20 +329,13 @@ impl VetraWindow {
 
             let tab_id = tab.id;
             let open_factor = live_tab_factors[idx];
-            let target_tab_w = if open_factor >= 0.999 {
-                if remaining_extra_dp_tabs > 0 {
-                    remaining_extra_dp_tabs -= 1;
-                    layout.tab_width_plus_one_dp()
-                } else {
-                    layout.base_tab_width_px
-                }
-            } else {
-                layout.base_tab_width_px
-            };
+            let (audio_phase, audio_opacity, show_audio) = tab_audio_states[idx];
+            let is_audio_muted = tab.is_audio_muted;
+            let settled_tab_w = layout.resolve_tab_width_with_floor_px(idx, per_tab_floors_px[idx]);
             let rendered_tab_w = if open_factor >= 0.999 {
-                target_tab_w
+                settled_tab_w
             } else {
-                snap_to_device_px((target_tab_w * open_factor).max(0.0), scale_factor)
+                snap_to_device_px((settled_tab_w * open_factor).max(0.0), scale_factor)
             };
             let tab_pad_border_x = style_horizontal_pad_and_max_border(&inactive_style)
                 .max(style_horizontal_pad_and_max_border(&active_style));
@@ -294,11 +355,17 @@ impl VetraWindow {
                 inactive_style.base.font_size
             }
             .unwrap_or(DEFAULT_TAB_FONT_SIZE_PX);
-            let compact = resolve_tab_compact_chrome(
-                layout.base_tab_width_px,
+            let audio_extra_px = if show_audio {
+                (TAB_CONTROL_INNER_HEIGHT_PX + tab_gap_px) * audio_phase
+            } else {
+                0.0
+            };
+            let compact = resolve_tab_compact_chrome_with_extra(
+                settled_tab_w,
                 tab_pad_border_x,
                 tab_gap_px,
                 tab_font_size_px,
+                audio_extra_px,
             );
             let full_title = SharedString::from(tab.title.clone());
             let (favicon_opacity, fav_animating) = if self.tab_favicons.contains_key(&tab_id) {
@@ -367,6 +434,65 @@ impl VetraWindow {
                 })
                 .child(close_btn);
 
+            let audio_wrapper = show_audio.then(|| {
+                let on_toggle_mute = cx.listener(move |this, _, _, cx| {
+                    this.toggle_tab_mute(tab_id, cx);
+                });
+                let audio_glyph = if is_audio_muted {
+                    IconGlyph::VolumeOff
+                } else {
+                    IconGlyph::Volume2
+                };
+                let audio_btn = InteractiveMotion::new(("tab-audio", tab_id.0), move |aframe| {
+                    let audio_bg =
+                        lerp_optional_hsla(None, Some(rgba(0xffffff24).into()), aframe.hover)
+                            .map(|c| apply_press_tint(c, aframe.press));
+                    let icon_opacity = if is_audio_muted {
+                        0.76 + 0.24 * aframe.hover
+                    } else {
+                        1.0
+                    };
+                    let mut btn = div()
+                        .id(("tab-audio", tab_id.0))
+                        .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                        .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.0))
+                        .opacity(icon_opacity)
+                        .on_click(on_toggle_mute)
+                        .child(VectorIcon::new(audio_glyph).size(13.5));
+                    if let Some(bg_c) = audio_bg {
+                        btn = btn.bg(bg_c);
+                    }
+                    btn
+                });
+                let mut wrap = div()
+                    .flex_shrink_0()
+                    .opacity(audio_opacity)
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(gpui::MouseButton::Middle, |_, _, cx| {
+                        cx.stop_propagation();
+                    });
+                if audio_phase < 0.999 {
+                    let clip_w = snap_to_device_px(
+                        (TAB_CONTROL_INNER_HEIGHT_PX * audio_phase).max(0.0),
+                        scale_factor,
+                    );
+                    let neg_gap =
+                        snap_to_device_px(-tab_gap_px * (1.0 - audio_phase), scale_factor);
+                    wrap = wrap.w(px(clip_w)).overflow_hidden();
+                    wrap = match audio_icon_pos {
+                        TabAudioIconPosition::LeftOfCloseButton => wrap.ml(px(neg_gap)),
+                        TabAudioIconPosition::RightOfSiteIcon => wrap.mr(px(neg_gap)),
+                    };
+                }
+                wrap.child(audio_btn)
+            });
+
             let on_activate = cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                 if this.settings.alt_click_toggle_tab_load
                     && super::tabs::is_alt_only_modifier(&event.modifiers)
@@ -431,6 +557,13 @@ impl VetraWindow {
 
                     tab_el = tab_el.child(leading_el);
 
+                    let mut pending_audio = audio_wrapper;
+                    if audio_icon_pos == TabAudioIconPosition::RightOfSiteIcon
+                        && let Some(audio_el) = pending_audio.take()
+                    {
+                        tab_el = tab_el.child(audio_el);
+                    }
+
                     if compact.show_title {
                         tab_el = tab_el.child(
                             div()
@@ -439,6 +572,10 @@ impl VetraWindow {
                                 .truncate()
                                 .child(UiLabel::new(full_title)),
                         );
+                    }
+
+                    if let Some(audio_el) = pending_audio.take() {
+                        tab_el = tab_el.child(audio_el);
                     }
 
                     tab_el.child(close_wrapper)
@@ -495,7 +632,7 @@ impl VetraWindow {
             tab_items.push(item);
         }
 
-        if any_favicon_animating {
+        if any_favicon_animating || any_audio_animating {
             window.request_animation_frame();
         }
 
@@ -512,11 +649,17 @@ impl VetraWindow {
                 .base
                 .font_size
                 .unwrap_or(DEFAULT_TAB_FONT_SIZE_PX);
-            let compact = resolve_tab_compact_chrome(
+            let ghost_audio_extra = if ghost_vis.audio_glyph.is_some() {
+                TAB_CONTROL_INNER_HEIGHT_PX + ghost_gap_px
+            } else {
+                0.0
+            };
+            let compact = resolve_tab_compact_chrome_with_extra(
                 ghost_vis.ghost.initial_width_px,
                 ghost_pad_border_x,
                 ghost_gap_px,
                 ghost_font_size_px,
+                ghost_audio_extra,
             );
             let leading = render_static_tab_leading_visual(
                 ghost_vis.ghost.id,
@@ -540,6 +683,21 @@ impl VetraWindow {
                 ghost_el = ghost_el.justify_between();
             }
             ghost_el = ghost_el.child(leading);
+            let mut ghost_audio_el = ghost_vis.audio_glyph.map(|glyph| {
+                div()
+                    .flex_shrink_0()
+                    .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                    .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(VectorIcon::new(glyph).size(13.5))
+            });
+            if ghost_vis.audio_position == TabAudioIconPosition::RightOfSiteIcon
+                && let Some(audio_el) = ghost_audio_el.take()
+            {
+                ghost_el = ghost_el.child(audio_el);
+            }
             if compact.show_title {
                 ghost_el = ghost_el.child(
                     div()
@@ -548,6 +706,9 @@ impl VetraWindow {
                         .truncate()
                         .child(UiLabel::new(SharedString::from(ghost_vis.title.clone()))),
                 );
+            }
+            if let Some(audio_el) = ghost_audio_el.take() {
+                ghost_el = ghost_el.child(audio_el);
             }
             ghost_el = ghost_el.child(
                 div()

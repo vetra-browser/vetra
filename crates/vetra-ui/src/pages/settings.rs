@@ -10,7 +10,7 @@ use std::time::Instant;
 use vetra_core::{
     HistoryRetention, IdleUnloadTimeout, Language, ShortcutAction, ShortcutBindings, ShortcutGroup,
     TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX,
-    TabMinWidth, format_shortcut_display,
+    TabAudioIconPosition, TabMinWidth, format_shortcut_display,
 };
 
 use super::{HistoryRetentionSelectHandler, SelectDismissHandler, history_retention_label};
@@ -74,6 +74,19 @@ impl SettingsSection {
 pub type SelectSettingsSectionHandler = Rc<dyn Fn(&SettingsSection, &mut Window, &mut App)>;
 pub type LanguageSelectHandler = Rc<dyn Fn(&Language, &mut Window, &mut App)>;
 pub type IdleUnloadTimeoutSelectHandler = Rc<dyn Fn(&IdleUnloadTimeout, &mut Window, &mut App)>;
+pub type TabAudioIconPositionSelectHandler =
+    Rc<dyn Fn(&TabAudioIconPosition, &mut Window, &mut App)>;
+
+pub const fn tab_audio_icon_position_label(
+    position: TabAudioIconPosition,
+    language: Language,
+) -> &'static str {
+    let s = language.strings();
+    match position {
+        TabAudioIconPosition::LeftOfCloseButton => s.tab_audio_icon_left_of_close,
+        TabAudioIconPosition::RightOfSiteIcon => s.tab_audio_icon_right_of_site_icon,
+    }
+}
 
 pub const fn idle_unload_timeout_label(
     timeout: IdleUnloadTimeout,
@@ -132,6 +145,7 @@ pub struct SettingsPageData {
     pub language_select_open: bool,
     pub history_retention_select_open: bool,
     pub idle_unload_select_open: bool,
+    pub tab_audio_icon_select_open: bool,
     pub animations: bool,
     pub system_window_frame: bool,
     pub restore_previous_tabs: bool,
@@ -147,6 +161,7 @@ pub struct SettingsPageData {
     pub tab_min_width_lower_px: u16,
     pub tab_min_width: TabMinWidth,
     pub tab_max_width_px: u16,
+    pub tab_audio_icon_position: TabAudioIconPosition,
     pub shortcuts: ShortcutBindings,
     pub shortcut_edit: ShortcutEditState,
     pub numbered_shortcuts_expanded: bool,
@@ -176,6 +191,9 @@ pub struct SettingsPageActions {
     pub on_dismiss_history_retention_select: SelectDismissHandler,
     pub on_select_history_retention: HistoryRetentionSelectHandler,
     pub on_toggle_auto_hide: ClickHandler,
+    pub on_toggle_tab_audio_icon_select: ClickHandler,
+    pub on_dismiss_tab_audio_icon_select: SelectDismissHandler,
+    pub on_select_tab_audio_icon_position: TabAudioIconPositionSelectHandler,
     pub on_toggle_auto_load_unloaded: ClickHandler,
     pub on_toggle_idle_unload_select: ClickHandler,
     pub on_dismiss_idle_unload_select: SelectDismissHandler,
@@ -441,6 +459,7 @@ pub(super) struct SettingsSearchMatches {
     pub tabs_auto_hide: bool,
     pub tabs_min_width: bool,
     pub tabs_max_width: bool,
+    pub tabs_audio_icon_position: bool,
     pub tabs_restore_on_startup: bool,
     pub tabs_unload_bg_on_startup: bool,
     pub tabs_idle_unload: bool,
@@ -468,7 +487,10 @@ impl SettingsSearchMatches {
     }
 
     pub fn has_tabs_appearance(&self) -> bool {
-        self.tabs_auto_hide || self.tabs_min_width || self.tabs_max_width
+        self.tabs_auto_hide
+            || self.tabs_min_width
+            || self.tabs_max_width
+            || self.tabs_audio_icon_position
     }
 
     pub fn has_tabs_behavior(&self) -> bool {
@@ -607,6 +629,18 @@ pub(super) fn collect_settings_search_matches(
                 s.settings_tab_max_width_description,
             ],
         ),
+        tabs_audio_icon_position: {
+            let mut fields = vec![
+                tabs_title,
+                s.settings_tabs_group_appearance,
+                s.settings_tab_audio_icon_position_title,
+                s.settings_tab_audio_icon_position_description,
+            ];
+            for pos in TabAudioIconPosition::ALL {
+                fields.push(tab_audio_icon_position_label(pos, language));
+            }
+            settings_search_matches(query, &fields)
+        },
         tabs_restore_on_startup: settings_search_matches(
             query,
             &[
@@ -754,6 +788,7 @@ pub fn render_settings_page(
         language_select_open,
         history_retention_select_open,
         idle_unload_select_open,
+        tab_audio_icon_select_open,
         animations,
         system_window_frame,
         restore_previous_tabs,
@@ -769,6 +804,7 @@ pub fn render_settings_page(
         tab_min_width_lower_px,
         tab_min_width,
         tab_max_width_px,
+        tab_audio_icon_position,
         shortcuts,
         shortcut_edit,
         numbered_shortcuts_expanded,
@@ -797,6 +833,9 @@ pub fn render_settings_page(
         on_dismiss_history_retention_select,
         on_select_history_retention,
         on_toggle_auto_hide,
+        on_toggle_tab_audio_icon_select,
+        on_dismiss_tab_audio_icon_select,
+        on_select_tab_audio_icon_position,
         on_toggle_auto_load_unloaded,
         on_toggle_idle_unload_select,
         on_dismiss_idle_unload_select,
@@ -871,6 +910,26 @@ pub fn render_settings_page(
                 opt_id,
                 idle_unload_timeout_label(candidate, language),
                 candidate == idle_unload_timeout,
+            )
+            .on_click(move |_, window, cx| cb(&candidate, window, cx)),
+        );
+    }
+
+    let mut tab_audio_icon_control =
+        Select::new("setting-tab-audio-icon-select", tab_audio_icon_select_open)
+            .width(248.0)
+            .palette(palette)
+            .on_toggle(on_toggle_tab_audio_icon_select)
+            .on_dismiss(on_dismiss_tab_audio_icon_select);
+    for candidate in TabAudioIconPosition::ALL {
+        let opt_id =
+            SharedString::from(format!("setting-tab-audio-icon-{}", candidate.config_key()));
+        let cb = on_select_tab_audio_icon_position.clone();
+        tab_audio_icon_control = tab_audio_icon_control.option(
+            SelectOption::new(
+                opt_id,
+                tab_audio_icon_position_label(candidate, language),
+                candidate == tab_audio_icon_position,
             )
             .on_click(move |_, window, cx| cb(&candidate, window, cx)),
         );
@@ -962,6 +1021,7 @@ pub fn render_settings_page(
                 tabs_auto_hide: active_section == SettingsSection::TabsAndPanels,
                 tabs_min_width: active_section == SettingsSection::TabsAndPanels,
                 tabs_max_width: active_section == SettingsSection::TabsAndPanels,
+                tabs_audio_icon_position: active_section == SettingsSection::TabsAndPanels,
                 tabs_restore_on_startup: active_section == SettingsSection::TabsAndPanels,
                 tabs_unload_bg_on_startup: active_section == SettingsSection::TabsAndPanels
                     && restore_previous_tabs,
@@ -991,6 +1051,7 @@ pub fn render_settings_page(
         let tabs_auto_hide_match = matches.tabs_auto_hide;
         let tabs_min_width_match = matches.tabs_min_width;
         let tabs_max_width_match = matches.tabs_max_width;
+        let tabs_audio_icon_match = matches.tabs_audio_icon_position;
         let tabs_idle_unload_match = matches.tabs_idle_unload;
         let tabs_auto_load_match = matches.tabs_auto_load;
         let has_shortcuts = matches.has_shortcuts();
@@ -1254,6 +1315,26 @@ pub fn render_settings_page(
                                                     .on_change(on_change_tab_max_width),
                                                 )
                                                 .description(s.settings_tab_max_width_description)
+                                                .palette(palette),
+                                            )
+                                        },
+                                    )
+                                    .fast(true),
+                                )
+                                .child(
+                                    AnimatedCollapse::new(
+                                        "search-row-tab-audio-icon-pos",
+                                        tabs_audio_icon_match,
+                                        move || {
+                                            div().w_full().pb(px(16.0)).child(
+                                                SettingRow::new(
+                                                    "setting-tab-audio-icon-position",
+                                                    s.settings_tab_audio_icon_position_title,
+                                                    tab_audio_icon_control,
+                                                )
+                                                .description(
+                                                    s.settings_tab_audio_icon_position_description,
+                                                )
                                                 .palette(palette),
                                             )
                                         },

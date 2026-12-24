@@ -471,6 +471,23 @@ fn tab_leading_visual_and_classes_reflect_loading_favicon_unload_and_internal_st
     );
     assert_eq!(tab_css_classes(&web_tab, true), vec!["tab", "active"]);
 
+    // Audible tabs add `.audible`; muted tabs keep `.muted` while media is still playing
+    // even if the in-page player's own volume drops to 0 (`!is_audible`), and clear on pause.
+    web_tab.is_playing_media = true;
+    web_tab.is_audible = false;
+    assert_eq!(tab_css_classes(&web_tab, false), vec!["tab"]);
+    web_tab.is_audible = true;
+    assert_eq!(tab_css_classes(&web_tab, false), vec!["tab", "audible"]);
+    web_tab.is_audio_muted = true;
+    assert_eq!(
+        tab_css_classes(&web_tab, false),
+        vec!["tab", "audible", "muted"]
+    );
+    web_tab.is_audible = false;
+    assert_eq!(tab_css_classes(&web_tab, false), vec!["tab", "muted"]);
+    web_tab.is_playing_media = false;
+    assert_eq!(tab_css_classes(&web_tab, false), vec!["tab"]);
+
     // Unloaded tabs never show a spinner or `.loading`, even if `is_loading` was stale.
     web_tab.lifecycle = TabLifecycle::Unloaded;
     web_tab.is_loading = true;
@@ -2332,17 +2349,23 @@ fn unloaded_tabs_use_unloaded_css_class_have_no_snowflake_glyph_and_hydrate_cach
 #[test]
 fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
     use crate::dialogs::{
-        TAB_CONTEXT_MENU_HEIGHT, TAB_CONTEXT_MENU_WIDTH, TabContextMenuFlags,
-        clamp_context_menu_origin, resolve_tab_context_menu_flags,
+        TAB_CONTEXT_MENU_WIDTH, TabContextMenuFlags, clamp_context_menu_origin,
+        resolve_tab_context_menu_flags, tab_context_menu_height,
     };
+    use crate::widgets::menu_popup_height;
 
     let mut state = BrowserState::default();
     let t1 = state.open_tab("https://one.test", true);
 
-    // Single active live web tab: reload & unload enabled; unload-others, close-others, close-right disabled.
+    // Silent tab: mute item hidden, height fits 13 items + 4 dividers.
+    assert_eq!(tab_context_menu_height(false), menu_popup_height(13, 4));
+    assert_eq!(tab_context_menu_height(true), menu_popup_height(14, 4));
+
     assert_eq!(
         resolve_tab_context_menu_flags(&state, t1),
         Some(TabContextMenuFlags {
+            show_mute_tab: false,
+            is_audio_muted: false,
             can_reload: true,
             can_copy_address: true,
             can_unload_tab: true,
@@ -2353,14 +2376,34 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
         })
     );
 
+    // Audible tab shows Mute item; muting checks it while keeping it visible during playback,
+    // including when the in-page player itself is muted / set to volume 0 while still playing.
+    state.set_tab_media_state(t1, true, true);
+    state.set_tab_audio_muted(t1, true);
+    assert_eq!(
+        resolve_tab_context_menu_flags(&state, t1).map(|f| (f.show_mute_tab, f.is_audio_muted)),
+        Some((true, true))
+    );
+    state.set_tab_media_state(t1, true, false);
+    assert_eq!(
+        resolve_tab_context_menu_flags(&state, t1).map(|f| (f.show_mute_tab, f.is_audio_muted)),
+        Some((true, true))
+    );
+    // When playback stops, Mute item hides even though session mute stays remembered.
+    state.set_tab_media_state(t1, false, false);
+    assert_eq!(
+        resolve_tab_context_menu_flags(&state, t1).map(|f| f.show_mute_tab),
+        Some(false)
+    );
+
     let t2_unloaded = state.open_tab("https://two.test", false);
     let t3_settings = state.open_tab("vetra://settings", false);
 
-    // Background unloaded tab in the middle: reload enabled, unload-tab disabled,
-    // unload-others enabled (t1 is still live!), close-others & close-right enabled.
     assert_eq!(
         resolve_tab_context_menu_flags(&state, t2_unloaded),
         Some(TabContextMenuFlags {
+            show_mute_tab: false,
+            is_audio_muted: false,
             can_reload: true,
             can_copy_address: true,
             can_unload_tab: false,
@@ -2371,10 +2414,11 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
         })
     );
 
-    // Rightmost internal Settings tab: reload & unload-tab disabled, close-right disabled.
     assert_eq!(
         resolve_tab_context_menu_flags(&state, t3_settings),
         Some(TabContextMenuFlags {
+            show_mute_tab: false,
+            is_audio_muted: false,
             can_reload: false,
             can_copy_address: true,
             can_unload_tab: false,
@@ -2385,20 +2429,19 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
         })
     );
 
-    // After closing a web tab, reopen-closed becomes enabled.
     state.close_tab(t2_unloaded);
     assert_eq!(
         resolve_tab_context_menu_flags(&state, t3_settings).map(|f| f.can_reopen_closed),
         Some(true)
     );
 
-    // Clamping keeps popup inside display edges and flips upward when bottom-docked.
+    let h_silent = tab_context_menu_height(false);
     assert_eq!(
         clamp_context_menu_origin(
             120.0,
             32.0,
             TAB_CONTEXT_MENU_WIDTH,
-            TAB_CONTEXT_MENU_HEIGHT,
+            h_silent,
             0.0,
             0.0,
             1920.0,
@@ -2410,14 +2453,88 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
         1850.0,
         1050.0,
         TAB_CONTEXT_MENU_WIDTH,
-        TAB_CONTEXT_MENU_HEIGHT,
+        h_silent,
         0.0,
         0.0,
         1920.0,
         1080.0,
     );
     assert_eq!(rx, 1920.0 - TAB_CONTEXT_MENU_WIDTH - 4.0);
-    assert_eq!(ry, 1050.0 - TAB_CONTEXT_MENU_HEIGHT);
+    assert_eq!(ry, 1050.0 - h_silent);
+}
+
+#[test]
+fn narrow_tabs_expand_audible_tabs_to_fit_site_icon_audio_icon_and_close_button_with_exact_dp_sum()
+{
+    use crate::tab_layout::{
+        TabBarLayoutInput, compute_tab_bar_layout_with_floors, gpui_round_to_device_px,
+    };
+
+    // 1. Overflowing narrow tabs (`min_tab_width_px = 57`, audible floor = `81`, 20 tabs in 1000px bar):
+    // Tab 3 is audible (`81px`), all other 19 tabs stay at `57px`.
+    let mut floors = [57.0_f32; 20];
+    floors[3] = 81.0;
+    let over = compute_tab_bar_layout_with_floors(
+        TabBarLayoutInput {
+            bar_inner_width_px: 1000.0,
+            scale_factor: 1.0,
+            live_tab_factors: &[1.0; 20],
+            closing_ghosts_width_px: 0.0,
+            min_tab_width_px: 57.0,
+            max_tab_width_px: 240.0,
+            gap_px: 6.0,
+            new_tab_btn_width_px: 28.0,
+            scroll_btn_width_px: 24.0,
+            arrows_phase: None,
+        },
+        &floors,
+    );
+    assert!(over.is_overflowing);
+    assert!((over.resolve_tab_width_with_floor_px(3, 81.0) - 81.0).abs() < 1e-3);
+    assert!((over.resolve_tab_width_with_floor_px(0, 57.0) - 57.0).abs() < 1e-3);
+    // Content width = 19*57 + 81 + 19*6 = 1083 + 81 + 114 = 1278px exact.
+    assert!((over.strip_content_width_px - 1278.0).abs() < 1e-3);
+
+    // 2. Non-overflowing squeezed tabs (`min_tab_width_px = 57`, 16 tabs in 1166px+34px=1200px bar):
+    // Uniform base would be `(1166 - 15*6)/16 = 1076/16 = 67.25px` (< 81px audible floor!).
+    // Water-filling gives Tab 2 its full `81px` floor while sharing `1076 - 81 = 995px` across the
+    // other 15 tabs (`15*66 + 5 = 995px`), summing to exact `1166px` at 1.0x and 1.25x DPI!
+    for sf in [1.0_f32, 1.25, 1.5, 2.0] {
+        let mut floors_16 = [57.0_f32; 16];
+        floors_16[2] = 81.0;
+        let fit = compute_tab_bar_layout_with_floors(
+            TabBarLayoutInput {
+                bar_inner_width_px: 1200.0,
+                scale_factor: sf,
+                live_tab_factors: &[1.0; 16],
+                closing_ghosts_width_px: 0.0,
+                min_tab_width_px: 57.0,
+                max_tab_width_px: 240.0,
+                gap_px: 6.0,
+                new_tab_btn_width_px: 28.0,
+                scroll_btn_width_px: 24.0,
+                arrows_phase: None,
+            },
+            &floors_16,
+        );
+        assert!(!fit.is_overflowing);
+        let audible_w = fit.resolve_tab_width_with_floor_px(2, 81.0);
+        assert!(
+            audible_w >= 81.0 - 1e-3,
+            "sf={sf} got audible_w={audible_w}"
+        );
+        let sum_dp: f32 = (0..16)
+            .map(|i| {
+                gpui_round_to_device_px(fit.resolve_tab_width_with_floor_px(i, floors_16[i]), sf)
+            })
+            .sum::<f32>()
+            + 15.0 * gpui_round_to_device_px(fit.snapped_gap_px, sf);
+        let expected_dp = gpui_round_to_device_px(fit.strip_viewport_width_px, sf);
+        assert!(
+            (sum_dp - expected_dp).abs() < 0.5,
+            "sf={sf}: sum_dp={sum_dp} != expected_dp={expected_dp}"
+        );
+    }
 }
 
 #[test]
@@ -3788,6 +3905,7 @@ fn recently_closed_stack_orders_tabs_and_windows_lifo_skips_blank_and_caps() {
         favicon_png: None,
         nav_entries: Vec::new(),
         nav_index: 0,
+        is_audio_muted: false,
     });
     stack.push_window(SavedWindowSession {
         tabs: vec![
@@ -3825,6 +3943,7 @@ fn recently_closed_stack_orders_tabs_and_windows_lifo_skips_blank_and_caps() {
             favicon_png: None,
             nav_entries: Vec::new(),
             nav_index: 0,
+            is_audio_muted: false,
         });
     }
     assert_eq!(stack.len(), MAX_CLOSED_TABS);

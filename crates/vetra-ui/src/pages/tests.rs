@@ -231,6 +231,7 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         language_select_open: false,
                         history_retention_select_open: false,
                         idle_unload_select_open: false,
+                        tab_audio_icon_select_open: false,
                         animations: true,
                         system_window_frame: false,
                         restore_previous_tabs: true,
@@ -246,6 +247,8 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         tab_min_width_lower_px: 34,
                         tab_min_width: TabMinWidth::Px(80),
                         tab_max_width_px: 240,
+                        tab_audio_icon_position:
+                            vetra_core::TabAudioIconPosition::LeftOfCloseButton,
                         shortcuts: custom.clone(),
                         shortcut_edit: state.clone(),
                         numbered_shortcuts_expanded: false,
@@ -274,6 +277,9 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         on_dismiss_history_retention_select: Box::new(|_, _, _| {}),
                         on_select_history_retention: Rc::new(|_, _, _| {}),
                         on_toggle_auto_hide: Box::new(|_, _, _| {}),
+                        on_toggle_tab_audio_icon_select: Box::new(|_, _, _| {}),
+                        on_dismiss_tab_audio_icon_select: Box::new(|_, _, _| {}),
+                        on_select_tab_audio_icon_position: Rc::new(|_, _, _| {}),
                         on_toggle_auto_load_unloaded: Box::new(|_, _, _| {}),
                         on_toggle_idle_unload_select: Box::new(|_, _, _| {}),
                         on_dismiss_idle_unload_select: Box::new(|_, _, _| {}),
@@ -397,6 +403,22 @@ fn settings_search_normalizes_case_yo_and_matches_across_titles_and_shortcuts() 
     let behavior_en =
         collect_settings_search_matches("behavior", Language::English, "settings.cfg", &bindings);
     assert!(behavior_en.has_tabs_behavior() && !behavior_en.has_tabs_appearance());
+
+    let audio_pos_ru = collect_settings_search_matches(
+        "слева от кнопки закрытия",
+        Language::Russian,
+        "settings.cfg",
+        &bindings,
+    );
+    assert!(audio_pos_ru.has_tabs_appearance() && !audio_pos_ru.has_tabs_behavior());
+
+    let mute_shortcut_ru =
+        collect_settings_search_matches("ctrl+m", Language::Russian, "settings.cfg", &bindings);
+    assert!(
+        mute_shortcut_ru
+            .shortcut_actions
+            .contains(&ShortcutAction::MuteTab)
+    );
 }
 
 #[test]

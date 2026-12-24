@@ -196,6 +196,36 @@ impl WindowControlsSide {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TabAudioIconPosition {
+    #[default]
+    LeftOfCloseButton,
+    RightOfSiteIcon,
+}
+
+impl TabAudioIconPosition {
+    pub const ALL: [Self; 2] = [Self::LeftOfCloseButton, Self::RightOfSiteIcon];
+
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::LeftOfCloseButton => "left_of_close",
+            Self::RightOfSiteIcon => "right_of_icon",
+        }
+    }
+
+    pub fn parse_config_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left_of_close" | "left-of-close" | "before_close" | "before-close" => {
+                Some(Self::LeftOfCloseButton)
+            }
+            "right_of_icon" | "right-of-icon" | "after_icon" | "after-icon" => {
+                Some(Self::RightOfSiteIcon)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub language: Language,
@@ -219,6 +249,7 @@ pub struct AppSettings {
     pub window_controls_side: WindowControlsSide,
     pub tab_min_width: TabMinWidth,
     pub tab_max_width_px: u16,
+    pub tab_audio_icon_position: TabAudioIconPosition,
     pub shortcuts: ShortcutBindings,
 }
 
@@ -246,6 +277,7 @@ impl Default for AppSettings {
             window_controls_side: WindowControlsSide::default(),
             tab_min_width: TabMinWidth::default(),
             tab_max_width_px: DEFAULT_TAB_MAX_WIDTH_PX,
+            tab_audio_icon_position: TabAudioIconPosition::default(),
             shortcuts: ShortcutBindings::default(),
         }
     }
@@ -375,6 +407,10 @@ impl AppSettings {
                     settings.tab_max_width_px = parsed
                         .clamp(TAB_MAX_WIDTH_LOWER_PX as i32, TAB_MAX_WIDTH_UPPER_PX as i32)
                         as u16;
+                } else if key == "tab_audio_icon_position"
+                    && let Some(parsed) = TabAudioIconPosition::parse_config_key(value)
+                {
+                    settings.tab_audio_icon_position = parsed;
                 } else if let Some(action_key) = key.strip_prefix("shortcut.")
                     && let Some(action) = ShortcutAction::from_config_key(action_key)
                 {
@@ -416,7 +452,7 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
-            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\n",
+            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\n",
             self.language.code(),
             self.animations,
             self.system_window_frame,
@@ -438,6 +474,7 @@ impl AppSettings {
             self.window_controls_side.config_key(),
             min_str,
             self.tab_max_width_px,
+            self.tab_audio_icon_position.config_key(),
         );
         for &action in ShortcutAction::ALL {
             let list = self.shortcuts.shortcuts_for(action);
@@ -526,7 +563,8 @@ fn parse_bool(value: &str) -> Result<bool, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppSettings, HistoryRetention, ShortcutAction, TabMinWidth, ToolbarItem, WindowControlsSide,
+        AppSettings, HistoryRetention, ShortcutAction, TabAudioIconPosition, TabMinWidth,
+        ToolbarItem, WindowControlsSide,
     };
     use crate::i18n::Language;
     use crate::paths::{ProfileHostOs, resolve_profile_dir_from_env};
@@ -647,6 +685,7 @@ mod tests {
             window_controls_side: WindowControlsSide::Right,
             tab_min_width: TabMinWidth::Auto,
             tab_max_width_px: 280,
+            tab_audio_icon_position: TabAudioIconPosition::LeftOfCloseButton,
             shortcuts: super::ShortcutBindings::default(),
         };
         let en_text = en_enabled.serialize();
@@ -684,6 +723,7 @@ mod tests {
             window_controls_side: WindowControlsSide::Left,
             tab_min_width: TabMinWidth::Px(110),
             tab_max_width_px: 200,
+            tab_audio_icon_position: TabAudioIconPosition::RightOfSiteIcon,
             shortcuts: super::ShortcutBindings::default(),
         };
         assert_eq!(AppSettings::parse(&ru_disabled.serialize()), ru_disabled);
@@ -1047,6 +1087,7 @@ mod tests {
                 ShortcutAction::ReopenClosedTab,
                 ShortcutAction::NextTab,
                 ShortcutAction::PreviousTab,
+                ShortcutAction::MuteTab,
                 ShortcutAction::DuplicateTab,
                 ShortcutAction::UnloadTab,
                 ShortcutAction::UnloadOtherTabs,
@@ -1216,5 +1257,28 @@ mod tests {
         let parsed = AppSettings::parse(&custom.serialize());
         assert_eq!(parsed.history_retention, HistoryRetention::Weeks2);
         assert!(parsed.url_bar_items.contains(&ToolbarItem::History));
+    }
+
+    #[test]
+    fn round_trips_tab_audio_icon_position_and_default_ctrl_m_mute_shortcut() {
+        let defaults = AppSettings::default();
+        assert_eq!(
+            defaults.tab_audio_icon_position,
+            TabAudioIconPosition::LeftOfCloseButton
+        );
+        assert_eq!(
+            defaults.shortcuts.shortcuts_for(ShortcutAction::MuteTab),
+            &["ctrl+m".to_string()]
+        );
+
+        let mut custom = defaults;
+        custom.tab_audio_icon_position = TabAudioIconPosition::RightOfSiteIcon;
+        let serialized = custom.serialize();
+        assert!(serialized.contains("tab_audio_icon_position = right_of_icon"));
+        let parsed = AppSettings::parse(&serialized);
+        assert_eq!(
+            parsed.tab_audio_icon_position,
+            TabAudioIconPosition::RightOfSiteIcon
+        );
     }
 }

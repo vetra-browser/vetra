@@ -400,6 +400,9 @@ impl VetraWindow {
                         idle_unload_select_open: self
                             .select_state
                             .is_open("setting-idle-unload-select"),
+                        tab_audio_icon_select_open: self
+                            .select_state
+                            .is_open("setting-tab-audio-icon-select"),
                         animations: self.settings.animations,
                         system_window_frame: self.settings.system_window_frame,
                         restore_previous_tabs: self.settings.restore_previous_tabs,
@@ -417,6 +420,7 @@ impl VetraWindow {
                         tab_min_width_lower_px: resolve_theme_min_tab_width_px(&self.stylesheet),
                         tab_min_width: self.settings.tab_min_width,
                         tab_max_width_px: self.settings.tab_max_width_px,
+                        tab_audio_icon_position: self.settings.tab_audio_icon_position,
                         shortcuts: self.settings.shortcuts.clone(),
                         shortcut_edit: self.shortcut_edit.clone(),
                         numbered_shortcuts_expanded: self.numbered_shortcuts_expanded,
@@ -561,6 +565,29 @@ impl VetraWindow {
                         on_toggle_auto_hide: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_auto_hide_tabs(!this.settings.auto_hide_tabs, cx);
                         })),
+                        on_toggle_tab_audio_icon_select: Box::new(cx.listener(
+                            |this, _, window, cx| {
+                                this.address.blur();
+                                this.settings_search.blur();
+                                this.shortcut_edit = ShortcutEditState::Idle;
+                                this.focus_handle.focus(window, cx);
+                                this.select_state.toggle("setting-tab-audio-icon-select");
+                                cx.notify();
+                            },
+                        )),
+                        on_dismiss_tab_audio_icon_select: Box::new(cx.listener(
+                            |this, _, _, cx| {
+                                if this.select_state.dismiss() {
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                        on_select_tab_audio_icon_position: Rc::new(cx.listener(
+                            |this, &position, _, cx| {
+                                this.select_state.dismiss();
+                                this.set_tab_audio_icon_position(position, cx);
+                            },
+                        )),
                         on_toggle_auto_load_unloaded: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_auto_load_unloaded_tabs(
                                 !this.settings.auto_load_unloaded_tabs,

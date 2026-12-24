@@ -250,6 +250,7 @@ pub enum ShortcutAction {
     CloseWindow,
     RestartApp,
     ExitApp,
+    MuteTab,
     DuplicateTab,
     UnloadTab,
     UnloadOtherTabs,
@@ -273,6 +274,7 @@ impl ShortcutAction {
         Self::ReopenClosedTab,
         Self::NextTab,
         Self::PreviousTab,
+        Self::MuteTab,
         Self::DuplicateTab,
         Self::UnloadTab,
         Self::UnloadOtherTabs,
@@ -308,6 +310,7 @@ impl ShortcutAction {
             | Self::ReopenClosedTab
             | Self::NextTab
             | Self::PreviousTab
+            | Self::MuteTab
             | Self::DuplicateTab
             | Self::UnloadTab
             | Self::UnloadOtherTabs
@@ -356,6 +359,7 @@ impl ShortcutAction {
             Self::CloseWindow => "close_window",
             Self::RestartApp => "restart_app",
             Self::ExitApp => "exit_app",
+            Self::MuteTab => "mute_tab",
             Self::DuplicateTab => "duplicate_tab",
             Self::UnloadTab => "unload_tab",
             Self::UnloadOtherTabs => "unload_other_tabs",
@@ -400,6 +404,7 @@ impl ShortcutAction {
             Self::CloseWindow => &["ctrl+shift+w"],
             Self::RestartApp => &[],
             Self::ExitApp => &["ctrl+shift+q"],
+            Self::MuteTab => &["ctrl+m"],
             Self::DuplicateTab
             | Self::UnloadTab
             | Self::UnloadOtherTabs
@@ -441,6 +446,7 @@ impl ShortcutAction {
             Self::CloseWindow => s.shortcut_close_window,
             Self::RestartApp => s.shortcut_restart_app,
             Self::ExitApp => s.shortcut_exit_app,
+            Self::MuteTab => s.shortcut_mute_tab,
             Self::DuplicateTab => s.shortcut_duplicate_tab,
             Self::UnloadTab => s.shortcut_unload_tab,
             Self::UnloadOtherTabs => s.shortcut_unload_other_tabs,

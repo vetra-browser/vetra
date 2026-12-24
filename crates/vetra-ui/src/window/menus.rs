@@ -544,12 +544,14 @@ impl VetraWindow {
         let language = self.settings.language;
         let hints = resolve_tab_context_menu_hints(&self.settings.shortcuts);
         let customizing_toolbar = self.customize_toolbar_active;
-        let popup_w = measure_tab_context_menu_width(language, &hints, customizing_toolbar, window);
+        let popup_w =
+            measure_tab_context_menu_width(language, flags, &hints, customizing_toolbar, window);
+        let popup_h = tab_context_menu_height(flags.show_mute_tab);
         let (clamped_x, clamped_y) = clamp_context_menu_origin(
             raw_x,
             raw_y,
             popup_w,
-            TAB_CONTEXT_MENU_HEIGHT,
+            popup_h,
             f32::from(area_bounds.origin.x),
             f32::from(area_bounds.origin.y),
             f32::from(area_bounds.size.width),
@@ -557,20 +559,34 @@ impl VetraWindow {
         );
         let popup_bounds = bounds(
             point(px(clamped_x), px(clamped_y)),
-            size(px(popup_w), px(TAB_CONTEXT_MENU_HEIGHT)),
+            size(px(popup_w), px(popup_h)),
         );
 
+        let main_window_handle = Window::window_handle(window).downcast::<VetraWindow>();
         let weak_self = cx.entity().downgrade();
         let on_action = Rc::new(move |action: TabContextAction, app: &mut App| {
-            let weak = weak_self.clone();
-            app.spawn(async move |cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.popup_dismiss_watcher_gen = this.popup_dismiss_watcher_gen.wrapping_add(1);
-                    this.tab_context_menu_window = None;
-                    this.execute_tab_context_action(tab_id, action, cx);
-                });
-            })
-            .detach();
+            if let Some(main_handle) = main_window_handle {
+                app.spawn(async move |cx| {
+                    let _ = main_handle.update(cx, |this, main_win, cx| {
+                        this.popup_dismiss_watcher_gen =
+                            this.popup_dismiss_watcher_gen.wrapping_add(1);
+                        this.tab_context_menu_window = None;
+                        this.execute_tab_context_action(tab_id, action, Some(main_win), cx);
+                    });
+                })
+                .detach();
+            } else {
+                let weak = weak_self.clone();
+                app.spawn(async move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.popup_dismiss_watcher_gen =
+                            this.popup_dismiss_watcher_gen.wrapping_add(1);
+                        this.tab_context_menu_window = None;
+                        this.execute_tab_context_action(tab_id, action, None, cx);
+                    });
+                })
+                .detach();
+            }
         });
 
         self.tab_context_menu_opening = true;
@@ -624,7 +640,7 @@ impl VetraWindow {
                     })
                     .unwrap_or((0, parent_scale));
                 let w_px = (popup_w * sf).round().max(1.0) as i32;
-                let h_px = (TAB_CONTEXT_MENU_HEIGHT * sf).round().max(1.0) as i32;
+                let h_px = (popup_h * sf).round().max(1.0) as i32;
                 let (target_x_px, target_y_px) = if let Some((cx_px, cy_px)) = cursor_screen_px {
                     let offset_px =
                         (NAV_HISTORY_CONTEXT_CURSOR_OFFSET_PX * sf).round().max(1.0) as i32;
@@ -650,7 +666,7 @@ impl VetraWindow {
                     target_x_px,
                     target_y_px,
                     popup_w,
-                    TAB_CONTEXT_MENU_HEIGHT,
+                    popup_h,
                     sf,
                     bg_test,
                 );

@@ -55,6 +55,10 @@ pub(crate) enum EngineOp {
     CancelCloseTab {
         tab_id: TabId,
     },
+    SetAudioMuted {
+        tab_id: TabId,
+        muted: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -189,8 +193,11 @@ pub(crate) struct SharedState {
     pub(crate) tab_loads: HashMap<TabId, TabLoadTracker>,
     pub(crate) fullscreen_tabs: HashSet<TabId>,
     pub(crate) playing_media_frames: HashMap<TabId, HashSet<String>>,
+    pub(crate) audible_media_frames: HashMap<TabId, HashSet<String>>,
     pub(crate) media_capture_tabs: HashSet<TabId>,
     pub(crate) reported_media_playing: HashSet<TabId>,
+    pub(crate) reported_media_audible: HashSet<TabId>,
+    pub(crate) muted_tabs: HashSet<TabId>,
     pub(crate) intercepted_shortcuts: HashSet<String>,
     pub(crate) pending_hide_until: HashMap<TabId, std::time::Instant>,
     pub(crate) pending_closes: HashSet<TabId>,
@@ -218,8 +225,11 @@ impl SharedState {
             tab_loads: HashMap::new(),
             fullscreen_tabs: HashSet::new(),
             playing_media_frames: HashMap::new(),
+            audible_media_frames: HashMap::new(),
             media_capture_tabs: HashSet::new(),
             reported_media_playing: HashSet::new(),
+            reported_media_audible: HashSet::new(),
+            muted_tabs: HashSet::new(),
             intercepted_shortcuts: HashSet::new(),
             pending_hide_until: HashMap::new(),
             pending_closes: HashSet::new(),
@@ -256,10 +266,16 @@ impl SharedState {
             .playing_media_frames
             .get(&tab_id)
             .is_some_and(|frames| !frames.is_empty());
+        let has_audible_frames = self
+            .audible_media_frames
+            .get(&tab_id)
+            .is_some_and(|frames| !frames.is_empty());
         let has_capture = self.media_capture_tabs.contains(&tab_id);
         let is_playing = has_frames || has_capture;
+        let is_audible = is_playing && has_audible_frames;
         let was_playing = self.reported_media_playing.contains(&tab_id);
-        if is_playing == was_playing {
+        let was_audible = self.reported_media_audible.contains(&tab_id);
+        if is_playing == was_playing && is_audible == was_audible {
             return false;
         }
         if is_playing {
@@ -267,17 +283,28 @@ impl SharedState {
         } else {
             self.reported_media_playing.remove(&tab_id);
         }
+        if is_audible {
+            self.reported_media_audible.insert(tab_id);
+        } else {
+            self.reported_media_audible.remove(&tab_id);
+        }
         self.push_event_for_tab(
             tab_id,
-            EngineEvent::MediaPlaybackChanged { tab_id, is_playing },
+            EngineEvent::MediaPlaybackChanged {
+                tab_id,
+                is_playing,
+                is_audible,
+            },
         );
         true
     }
 
     pub(crate) fn clear_tab_media_state(&mut self, tab_id: TabId) {
         self.playing_media_frames.remove(&tab_id);
+        self.audible_media_frames.remove(&tab_id);
         self.media_capture_tabs.remove(&tab_id);
         self.reported_media_playing.remove(&tab_id);
+        self.reported_media_audible.remove(&tab_id);
     }
 }
 

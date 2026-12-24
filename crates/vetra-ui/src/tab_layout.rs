@@ -321,6 +321,8 @@ pub(crate) fn resolve_tab_bar_fade_color(
 pub(crate) struct TabBarLayout {
     pub(crate) base_tab_width_px: f32,
     pub(crate) extra_device_px_tabs: usize,
+    pub(crate) extra_device_px_mask: u128,
+    pub(crate) max_tab_width_dp: f32,
     pub(crate) scale_factor: f32,
     pub(crate) snapped_gap_px: f32,
     pub(crate) is_overflowing: bool,
@@ -338,6 +340,7 @@ pub(crate) struct TabBarLayout {
 }
 
 impl TabBarLayout {
+    #[cfg(test)]
     pub(crate) fn tab_width_plus_one_dp(&self) -> f32 {
         let sf = sanitize_scale_factor(self.scale_factor);
         (gpui_round_to_device_px(self.base_tab_width_px, sf) + 1.0) / sf
@@ -349,6 +352,29 @@ impl TabBarLayout {
             self.tab_width_plus_one_dp()
         } else {
             self.base_tab_width_px
+        }
+    }
+
+    pub(crate) fn resolve_tab_width_with_floor_px(&self, idx: usize, floor_px: f32) -> f32 {
+        let sf = sanitize_scale_factor(self.scale_factor);
+        let base_dp = gpui_round_to_device_px(self.base_tab_width_px, sf);
+        let floor_dp = (floor_px.max(24.0) * sf - 1e-4)
+            .ceil()
+            .max(1.0)
+            .min(self.max_tab_width_dp.max(base_dp));
+        if floor_dp > base_dp + 0.5 {
+            floor_dp / sf
+        } else {
+            let has_extra = if idx < 128 {
+                (self.extra_device_px_mask & (1u128 << idx)) != 0
+            } else {
+                idx < self.extra_device_px_tabs
+            };
+            if has_extra {
+                (base_dp + 1.0) / sf
+            } else {
+                base_dp / sf
+            }
         }
     }
 }
@@ -367,7 +393,15 @@ pub(crate) struct TabBarLayoutInput<'a> {
     pub(crate) arrows_phase: Option<f32>,
 }
 
+#[cfg(test)]
 pub(crate) fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayout {
+    compute_tab_bar_layout_with_floors(input, &[])
+}
+
+pub(crate) fn compute_tab_bar_layout_with_floors(
+    input: TabBarLayoutInput<'_>,
+    per_tab_min_widths_px: &[f32],
+) -> TabBarLayout {
     let sf = sanitize_scale_factor(input.scale_factor);
     let gap_dp = gpui_round_to_device_px(input.gap_px.max(0.0), sf).max(0.0);
     let snapped_gap_px = gap_dp / sf;
@@ -390,6 +424,8 @@ pub(crate) fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayo
         return TabBarLayout {
             base_tab_width_px: max_w,
             extra_device_px_tabs: 0,
+            extra_device_px_mask: 0,
+            max_tab_width_dp: max_w_dp,
             scale_factor: sf,
             snapped_gap_px,
             is_overflowing: false,
@@ -407,11 +443,18 @@ pub(crate) fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayo
         };
     }
 
-    let n_eff: f32 = input
-        .live_tab_factors
-        .iter()
-        .map(|f| f.clamp(0.0, 1.0))
-        .sum();
+    let floor_dps: Vec<f32> = (0..n)
+        .map(|i| {
+            let raw = per_tab_min_widths_px
+                .get(i)
+                .copied()
+                .unwrap_or(input.min_tab_width_px)
+                .max(input.min_tab_width_px)
+                .max(24.0);
+            (raw * sf - 1e-4).ceil().max(min_w_dp).min(max_w_dp)
+        })
+        .collect();
+
     let opening_gap_discount_dp: f32 = if n > 1 {
         input
             .live_tab_factors
@@ -426,8 +469,21 @@ pub(crate) fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayo
     let closing_dp = gpui_round_to_device_px(input.closing_ghosts_width_px.max(0.0), sf).max(0.0);
     let all_tabs_settled = closing_dp <= 0.5 && input.live_tab_factors.iter().all(|&f| f >= 0.999);
 
-    let min_live_content_dp = n_eff * min_w_dp + live_gaps_dp + closing_dp;
-    let min_settled_content_dp = (n as f32) * min_w_dp + settled_live_gaps_dp;
+    let min_live_tabs_dp: f32 = floor_dps
+        .iter()
+        .zip(input.live_tab_factors.iter())
+        .map(|(&fl, &raw_f)| {
+            let f = raw_f.clamp(0.0, 1.0);
+            if f >= 0.999 {
+                fl
+            } else {
+                gpui_round_half_toward_zero(fl * f)
+            }
+        })
+        .sum();
+    let min_settled_tabs_dp: f32 = floor_dps.iter().sum();
+    let min_live_content_dp = min_live_tabs_dp + live_gaps_dp + closing_dp;
+    let min_settled_content_dp = min_settled_tabs_dp + settled_live_gaps_dp;
     let is_overflowing = min_live_content_dp > avail_without_arrows_dp + 0.5
         || min_settled_content_dp > avail_without_arrows_dp + 0.5;
 
@@ -465,20 +521,66 @@ pub(crate) fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayo
             let n_i32 = n as i32;
             let min_i32 = min_w_dp as i32;
             let max_i32 = max_w_dp as i32;
-            let (base_i32, extra_device_px_tabs) = if n_i32 * max_i32 <= avail_tabs_i32 {
-                (max_i32, 0)
-            } else {
-                let base = (avail_tabs_i32 / n_i32).clamp(min_i32, max_i32);
-                let rem = (avail_tabs_i32 - n_i32 * base).clamp(0, n_i32 - 1) as usize;
-                (base, if base < max_i32 { rem } else { 0 })
-            };
-            let content_dp = (n * (base_i32 as usize) + extra_device_px_tabs) as f32
-                + settled_live_gaps_dp
-                + closing_dp;
+            let floor_i32: Vec<i32> = floor_dps.iter().map(|&fl| fl as i32).collect();
+
+            let (base_i32, extra_device_px_tabs, extra_mask, total_tabs_i32) =
+                if n_i32 * max_i32 <= avail_tabs_i32 {
+                    (max_i32, 0usize, 0u128, n_i32 * max_i32)
+                } else {
+                    let mut clamped = vec![false; n];
+                    let mut rem_avail = avail_tabs_i32;
+                    let mut rem_count = n_i32;
+                    let mut clamped_sum = 0i32;
+                    loop {
+                        if rem_count <= 0 {
+                            break;
+                        }
+                        let avg = (rem_avail / rem_count).clamp(min_i32, max_i32);
+                        let mut changed = false;
+                        for i in 0..n {
+                            if !clamped[i] && floor_i32[i] > avg {
+                                clamped[i] = true;
+                                rem_avail -= floor_i32[i];
+                                clamped_sum += floor_i32[i];
+                                rem_count -= 1;
+                                changed = true;
+                            }
+                        }
+                        if !changed {
+                            break;
+                        }
+                    }
+                    let (base, extra) = if rem_count > 0 {
+                        let b = (rem_avail / rem_count).clamp(min_i32, max_i32);
+                        let r = if b < max_i32 {
+                            (rem_avail - rem_count * b).clamp(0, rem_count - 1) as usize
+                        } else {
+                            0
+                        };
+                        (b, r)
+                    } else {
+                        (min_i32, 0)
+                    };
+                    let mut mask = 0u128;
+                    let mut left_extra = extra;
+                    for (i, &is_clamped) in clamped.iter().enumerate() {
+                        if !is_clamped && left_extra > 0 {
+                            left_extra -= 1;
+                            if i < 128 {
+                                mask |= 1u128 << i;
+                            }
+                        }
+                    }
+                    let total = clamped_sum + rem_count.max(0) * base + (extra as i32);
+                    (base, extra, mask, total)
+                };
+            let content_dp = (total_tabs_i32 as f32) + settled_live_gaps_dp + closing_dp;
             let viewport_dp = content_dp.min(avail_for_strip_dp);
             TabBarLayout {
                 base_tab_width_px: (base_i32 as f32) / sf,
                 extra_device_px_tabs,
+                extra_device_px_mask: extra_mask,
+                max_tab_width_dp: max_w_dp,
                 scale_factor: sf,
                 snapped_gap_px,
                 is_overflowing: false,
@@ -495,6 +597,11 @@ pub(crate) fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayo
                 settled_max_scroll_px: 0.0,
             }
         } else {
+            let n_eff: f32 = input
+                .live_tab_factors
+                .iter()
+                .map(|f| f.clamp(0.0, 1.0))
+                .sum();
             let avail_tabs_dp = (avail_for_strip_dp - live_gaps_dp - closing_dp).max(0.0);
             let mut base_dp = if n_eff > 1e-3 {
                 (avail_tabs_dp / n_eff).floor().clamp(min_w_dp, max_w_dp)
@@ -503,12 +610,13 @@ pub(crate) fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayo
             };
             let eval_animated_tabs_dp = |candidate_base_dp: f32| -> f32 {
                 let mut total = 0.0_f32;
-                for &raw_f in input.live_tab_factors {
+                for (i, &raw_f) in input.live_tab_factors.iter().enumerate() {
                     let f = raw_f.clamp(0.0, 1.0);
+                    let target_dp = candidate_base_dp.max(floor_dps[i]);
                     if f >= 0.999 {
-                        total += candidate_base_dp;
+                        total += target_dp;
                     } else {
-                        let w_dp = gpui_round_half_toward_zero(candidate_base_dp * f);
+                        let w_dp = gpui_round_half_toward_zero(target_dp * f);
                         let mr_dp = if n > 1 {
                             gpui_round_half_toward_zero(-gap_dp * (1.0 - f))
                         } else {
@@ -521,28 +629,46 @@ pub(crate) fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayo
             };
             let mut animated_tabs_dp = eval_animated_tabs_dp(base_dp);
             let mut raw_content_dp = animated_tabs_dp + settled_live_gaps_dp + closing_dp;
-            while base_dp + 1.0 <= max_w_dp {
-                let next_tabs_dp = eval_animated_tabs_dp(base_dp + 1.0);
-                let next_content_dp = next_tabs_dp + settled_live_gaps_dp + closing_dp;
-                if next_content_dp <= avail_for_strip_dp + 1e-3 {
-                    base_dp += 1.0;
-                    animated_tabs_dp = next_tabs_dp;
-                    raw_content_dp = next_content_dp;
-                } else {
-                    break;
+            if raw_content_dp > avail_for_strip_dp + 1e-3 {
+                while base_dp - 1.0 >= min_w_dp {
+                    base_dp -= 1.0;
+                    animated_tabs_dp = eval_animated_tabs_dp(base_dp);
+                    raw_content_dp = animated_tabs_dp + settled_live_gaps_dp + closing_dp;
+                    if raw_content_dp <= avail_for_strip_dp + 1e-3 {
+                        break;
+                    }
+                }
+            } else {
+                while base_dp + 1.0 <= max_w_dp {
+                    let next_tabs_dp = eval_animated_tabs_dp(base_dp + 1.0);
+                    let next_content_dp = next_tabs_dp + settled_live_gaps_dp + closing_dp;
+                    if next_content_dp <= avail_for_strip_dp + 1e-3 {
+                        base_dp += 1.0;
+                        animated_tabs_dp = next_tabs_dp;
+                        raw_content_dp = next_content_dp;
+                    } else {
+                        break;
+                    }
                 }
             }
-            let settled_count = input
+            let eligible_indices: Vec<usize> = input
                 .live_tab_factors
                 .iter()
-                .filter(|&&f| f >= 0.999)
-                .count();
-            let extra_device_px_tabs = if base_dp < max_w_dp && settled_count > 0 {
+                .enumerate()
+                .filter_map(|(i, &f)| (f >= 0.999 && floor_dps[i] <= base_dp + 0.5).then_some(i))
+                .collect();
+            let extra_device_px_tabs = if base_dp < max_w_dp && !eligible_indices.is_empty() {
                 let rem_dp = (avail_for_strip_dp - raw_content_dp).floor().max(0.0) as usize;
-                rem_dp.min(settled_count)
+                rem_dp.min(eligible_indices.len())
             } else {
                 0
             };
+            let mut extra_mask = 0u128;
+            for &idx in eligible_indices.iter().take(extra_device_px_tabs) {
+                if idx < 128 {
+                    extra_mask |= 1u128 << idx;
+                }
+            }
             let content_dp = (animated_tabs_dp
                 + extra_device_px_tabs as f32
                 + settled_live_gaps_dp
@@ -551,6 +677,8 @@ pub(crate) fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayo
             TabBarLayout {
                 base_tab_width_px: base_dp / sf,
                 extra_device_px_tabs,
+                extra_device_px_mask: extra_mask,
+                max_tab_width_dp: max_w_dp,
                 scale_factor: sf,
                 snapped_gap_px,
                 is_overflowing: false,
@@ -578,6 +706,8 @@ pub(crate) fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayo
         TabBarLayout {
             base_tab_width_px: min_w,
             extra_device_px_tabs: 0,
+            extra_device_px_mask: 0,
+            max_tab_width_dp: max_w_dp,
             scale_factor: sf,
             snapped_gap_px,
             is_overflowing,
@@ -596,28 +726,27 @@ pub(crate) fn compute_tab_bar_layout(input: TabBarLayoutInput<'_>) -> TabBarLayo
     }
 }
 
-pub(crate) fn compute_reveal_tab_scroll_target(
+pub(crate) fn compute_reveal_tab_scroll_target_for_widths(
     tab_index: usize,
-    tab_count: usize,
-    base_tab_width_px: f32,
+    tab_widths_px: &[f32],
     gap_px: f32,
     strip_viewport_width_px: f32,
     current_scroll_px: f32,
 ) -> f32 {
-    if tab_count == 0 || strip_viewport_width_px <= 0.5 {
+    if tab_widths_px.is_empty() || strip_viewport_width_px <= 0.5 {
         return 0.0;
     }
-    let idx = tab_index.min(tab_count - 1);
-    let step = base_tab_width_px + gap_px.max(0.0);
-    let content_w = (tab_count as f32) * base_tab_width_px
-        + (tab_count.saturating_sub(1) as f32) * gap_px.max(0.0);
+    let gap = gap_px.max(0.0);
+    let idx = tab_index.min(tab_widths_px.len() - 1);
+    let content_w: f32 =
+        tab_widths_px.iter().sum::<f32>() + (tab_widths_px.len().saturating_sub(1) as f32) * gap;
     let max_scroll = (content_w - strip_viewport_width_px).max(0.0);
     if max_scroll <= 0.5 {
         return 0.0;
     }
     let cur = current_scroll_px.clamp(0.0, max_scroll);
-    let tab_left = (idx as f32) * step;
-    let tab_right = tab_left + base_tab_width_px;
+    let tab_left: f32 = tab_widths_px[..idx].iter().sum::<f32>() + (idx as f32) * gap;
+    let tab_right = tab_left + tab_widths_px[idx];
     if tab_left < cur {
         tab_left.clamp(0.0, max_scroll)
     } else if tab_right > cur + strip_viewport_width_px {
@@ -627,21 +756,54 @@ pub(crate) fn compute_reveal_tab_scroll_target(
     }
 }
 
+#[cfg(test)]
+pub(crate) fn compute_reveal_tab_scroll_target(
+    tab_index: usize,
+    tab_count: usize,
+    base_tab_width_px: f32,
+    gap_px: f32,
+    strip_viewport_width_px: f32,
+    current_scroll_px: f32,
+) -> f32 {
+    let widths = vec![base_tab_width_px; tab_count];
+    compute_reveal_tab_scroll_target_for_widths(
+        tab_index,
+        &widths,
+        gap_px,
+        strip_viewport_width_px,
+        current_scroll_px,
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TabCompactChrome {
     pub(crate) show_title: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_tab_compact_chrome(
     tab_width_px: f32,
     pad_border_x: f32,
     tab_gap_px: f32,
     font_size_px: f32,
 ) -> TabCompactChrome {
+    resolve_tab_compact_chrome_with_extra(tab_width_px, pad_border_x, tab_gap_px, font_size_px, 0.0)
+}
+
+pub(crate) fn resolve_tab_compact_chrome_with_extra(
+    tab_width_px: f32,
+    pad_border_x: f32,
+    tab_gap_px: f32,
+    font_size_px: f32,
+    extra_controls_px: f32,
+) -> TabCompactChrome {
     let gap = tab_gap_px.max(0.0);
     let fs = font_size_px.max(10.0);
-    let mandatory_px =
-        pad_border_x.max(0.0) + TAB_FAVICON_SIZE_PX + gap + TAB_CONTROL_INNER_HEIGHT_PX;
+    let mandatory_px = pad_border_x.max(0.0)
+        + TAB_FAVICON_SIZE_PX
+        + gap
+        + TAB_CONTROL_INNER_HEIGHT_PX
+        + extra_controls_px.max(0.0);
     let extra_inner_px = tab_width_px - mandatory_px;
     let min_title_px = (fs * 0.85).max(10.0);
     let show_title = extra_inner_px >= gap + min_title_px;

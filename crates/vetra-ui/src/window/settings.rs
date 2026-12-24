@@ -666,6 +666,21 @@ impl VetraWindow {
         cx.notify();
     }
 
+    pub(super) fn set_tab_audio_icon_position(
+        &mut self,
+        position: TabAudioIconPosition,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.tab_audio_icon_position == position {
+            return;
+        }
+        self.settings.tab_audio_icon_position = position;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        cx.notify();
+    }
+
     pub(super) fn set_idle_unload_timeout(
         &mut self,
         timeout: IdleUnloadTimeout,

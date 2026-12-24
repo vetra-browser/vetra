@@ -710,6 +710,21 @@ impl CefEngine {
                 EngineOp::CancelCloseTab { tab_id } => {
                     self.cancel_close_tab_now(tab_id);
                 }
+                EngineOp::SetAudioMuted { tab_id, muted } => {
+                    let browser = self
+                        .shared
+                        .lock()
+                        .expect("cef state lock")
+                        .browsers
+                        .get(&tab_id)
+                        .cloned();
+                    if let Some(browser) = browser
+                        && let Some(host) = browser.host()
+                    {
+                        debug!(?tab_id, muted, "Setting CEF browser audio muted state");
+                        host.set_audio_muted(i32::from(muted));
+                    }
+                }
             }
         }
         if needs_sync {
@@ -1050,6 +1065,27 @@ impl WebEngine for CefEngine {
         Ok(())
     }
 
+    fn set_tab_audio_muted(&self, tab_id: TabId, muted: bool) -> Result<(), EngineError> {
+        let host_id = {
+            let mut state = self.shared.lock().expect("cef state lock");
+            if muted {
+                state.muted_tabs.insert(tab_id);
+            } else {
+                state.muted_tabs.remove(&tab_id);
+            }
+            state
+                .pending_ops
+                .push(EngineOp::SetAudioMuted { tab_id, muted });
+            state.tab_hosts.get(&tab_id).copied()
+        };
+        if let Some(hid) = host_id {
+            notify_pump_wake_host(&self.pump_wake, hid);
+        } else {
+            notify_pump_wake_ui(&self.pump_wake);
+        }
+        Ok(())
+    }
+
     fn exit_fullscreen(&self, tab_id: TabId, will_cause_resize: bool) -> Result<(), EngineError> {
         {
             let mut state = self.shared.lock().expect("cef state lock");
@@ -1186,6 +1222,7 @@ impl WebEngine for CefEngine {
             state.favicon_generations.clear();
             state.tab_loads.clear();
             state.fullscreen_tabs.clear();
+            state.muted_tabs.clear();
             state.pending_hide_until.clear();
             state.pending_closes.clear();
             state.pending_user_closes.clear();

@@ -500,6 +500,16 @@ impl VetraWindow {
             ShortcutAction::ExitApp => {
                 self.exit_app(window, cx);
             }
+            ShortcutAction::MuteTab => {
+                if let Some(active_id) = self
+                    .state
+                    .active_tab()
+                    .filter(|t| t.shows_audio_indicator())
+                    .map(|t| t.id)
+                {
+                    self.toggle_tab_mute(active_id, cx);
+                }
+            }
             ShortcutAction::DuplicateTab => {
                 if let Some(active) = self.state.active_tab {
                     self.duplicate_tab_ui(active, cx);

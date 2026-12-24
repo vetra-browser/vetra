@@ -84,10 +84,21 @@ wrap_client! {
             let frame_id = frame
                 .map(|f| CefString::from(&f.identifier()).to_string())
                 .unwrap_or_default();
-            let is_playing = message
+            let (is_playing, is_audible) = message
                 .argument_list()
-                .is_some_and(|args| args.bool(0) != 0);
-            if media::record_frame_media_playing(&self.shared, self.tab_id, &frame_id, is_playing) {
+                .map(|args| {
+                    let playing = args.bool(0) != 0;
+                    let audible = playing && args.bool(1) != 0;
+                    (playing, audible)
+                })
+                .unwrap_or((false, false));
+            if media::record_frame_media_state(
+                &self.shared,
+                self.tab_id,
+                &frame_id,
+                is_playing,
+                is_audible,
+            ) {
                 notify_pump_wake_ui(&self.pump_wake);
             }
             1

@@ -102,6 +102,13 @@ impl VetraWindow {
             if self.closing_tabs.len() >= MAX_CLOSING_TAB_GHOSTS {
                 self.closing_tabs.remove(0);
             }
+            let audio_glyph = tab
+                .shows_audio_indicator()
+                .then_some(if tab.is_audio_muted {
+                    IconGlyph::VolumeOff
+                } else {
+                    IconGlyph::Volume2
+                });
             self.closing_tabs.push(ClosingTabVisual {
                 ghost: ClosingTabGhost {
                     id,
@@ -115,14 +122,38 @@ impl VetraWindow {
                 favicon_opacity,
                 leading,
                 favicon,
+                audio_glyph,
+                audio_position: self.settings.tab_audio_icon_position,
             });
         }
         self.opening_tabs.remove(&id);
         self.tab_widths.borrow_mut().remove(&id);
     }
 
+    pub(super) fn toggle_tab_mute(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let Some(muted) = self.state.toggle_tab_audio_muted(tab_id) else {
+            return;
+        };
+        let _ = self.engine.set_tab_audio_muted(tab_id, muted);
+        debug!(?tab_id, muted, "Toggled tab audio mute");
+        cx.notify();
+    }
+
     pub(super) fn open_new_tab(&mut self, url: String, cx: &mut Context<Self>) {
         self.open_new_tab_after(None, url, cx);
+    }
+
+    pub(super) fn open_new_tab_before(
+        &mut self,
+        before_id: Option<TabId>,
+        url: String,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.state.open_tab_before(before_id, url, false);
+        if self.settings.animations {
+            self.opening_tabs.insert(id, None);
+        }
+        self.activate_tab_with_load_policy(id, true, cx);
     }
 
     pub(super) fn open_new_tab_after(
@@ -142,6 +173,15 @@ impl VetraWindow {
         let Some(new_id) = self.state.duplicate_tab(source_id, false) else {
             return;
         };
+        if self
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == new_id)
+            .is_some_and(|t| t.is_audio_muted)
+        {
+            let _ = self.engine.set_tab_audio_muted(new_id, true);
+        }
         if let Some(existing_favicon) = self.tab_favicons.get(&source_id).cloned() {
             self.tab_favicons.insert(new_id, existing_favicon);
             self.tab_favicon_opacity.borrow_mut().insert(
@@ -173,6 +213,15 @@ impl VetraWindow {
         match entry {
             RecentlyClosedEntry::Tab(closed) => {
                 let new_id = self.state.restore_closed_tab(closed, false);
+                if self
+                    .state
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == new_id)
+                    .is_some_and(|t| t.is_audio_muted)
+                {
+                    let _ = self.engine.set_tab_audio_muted(new_id, true);
+                }
                 if let Some(png) = self
                     .state
                     .tabs
@@ -600,6 +649,7 @@ impl VetraWindow {
             self.tab_active_visit.remove(id);
             self.tab_favicons.remove(id);
             self.tab_favicon_opacity.borrow_mut().remove(id);
+            self.tab_audio_reveal.borrow_mut().remove(id);
             self.tab_bounds.borrow_mut().remove(id);
             self.tab_slide_offsets.remove(id);
             if self.tab_drag.is_some_and(|d| d.tab_id == *id) {
@@ -607,6 +657,7 @@ impl VetraWindow {
                 self.tab_drag_generation = self.tab_drag_generation.wrapping_add(1);
             }
             self.fullscreen.forget_tab(*id);
+            let _ = self.engine.set_tab_audio_muted(*id, false);
             let _ = self.engine.unload_tab(*id);
             let _ = self
                 .state
@@ -642,12 +693,12 @@ impl VetraWindow {
         &mut self,
         tab_id: TabId,
         action: TabContextAction,
+        main_window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         match action {
-            TabContextAction::NewTabRight => {
-                self.open_new_tab_after(Some(tab_id), InternalPage::NewTab.url().to_string(), cx);
-                self.pending_focus_address_bar = true;
+            TabContextAction::ToggleMute => {
+                self.toggle_tab_mute(tab_id, cx);
             }
             TabContextAction::Reload => {
                 self.reload_or_load_tab(tab_id, cx);
@@ -672,6 +723,19 @@ impl VetraWindow {
             }
             TabContextAction::UnloadOtherTabs => {
                 self.unload_other_tabs_ui(tab_id, cx);
+            }
+            TabContextAction::NewTabLeft => {
+                self.open_new_tab_before(Some(tab_id), InternalPage::NewTab.url().to_string(), cx);
+                self.pending_focus_address_bar = true;
+            }
+            TabContextAction::NewTabRight => {
+                self.open_new_tab_after(Some(tab_id), InternalPage::NewTab.url().to_string(), cx);
+                self.pending_focus_address_bar = true;
+            }
+            TabContextAction::NewWindow => {
+                if let Some(win) = main_window {
+                    self.open_new_window(win, cx);
+                }
             }
             TabContextAction::CloseTab => {
                 self.close_tab(tab_id, cx);
@@ -728,6 +792,7 @@ impl VetraWindow {
         self.tab_active_visit.remove(&id);
         self.tab_favicons.remove(&id);
         self.tab_favicon_opacity.borrow_mut().remove(&id);
+        self.tab_audio_reveal.borrow_mut().remove(&id);
         self.tab_bounds.borrow_mut().remove(&id);
         self.tab_slide_offsets.remove(&id);
         if self.tab_drag.is_some_and(|d| d.tab_id == id) {
@@ -735,6 +800,7 @@ impl VetraWindow {
             self.tab_drag_generation = self.tab_drag_generation.wrapping_add(1);
         }
         self.fullscreen.forget_tab(id);
+        let _ = self.engine.set_tab_audio_muted(id, false);
         if self.state.tabs.len() <= 1 && self.state.tabs.iter().any(|t| t.id == id) {
             let _ = self.engine.unload_tab(id);
             self.confirmed_single_window_close = true;
