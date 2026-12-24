@@ -357,6 +357,46 @@ fn settings_search_normalizes_case_yo_and_matches_across_titles_and_shortcuts() 
         &bindings,
     );
     assert!(empty.is_empty());
+
+    let startup_ru = collect_settings_search_matches(
+        "при запуске",
+        Language::Russian,
+        "settings.cfg",
+        &bindings,
+    );
+    assert!(
+        startup_ru.has_tabs_behavior()
+            && !startup_ru.has_general()
+            && !startup_ru.has_tabs_appearance(),
+        "startup tab restore/unload settings belong to Tabs and panels -> Behavior, not General"
+    );
+
+    let appearance_ru = collect_settings_search_matches(
+        "внешний вид",
+        Language::Russian,
+        "settings.cfg",
+        &bindings,
+    );
+    assert!(
+        appearance_ru.tabs_auto_hide
+            && appearance_ru.tabs_min_width
+            && appearance_ru.tabs_max_width
+            && !appearance_ru.has_tabs_behavior()
+    );
+
+    let behavior_ru =
+        collect_settings_search_matches("поведение", Language::Russian, "settings.cfg", &bindings);
+    assert!(
+        behavior_ru.tabs_restore_on_startup
+            && behavior_ru.tabs_unload_bg_on_startup
+            && behavior_ru.tabs_idle_unload
+            && behavior_ru.tabs_auto_load
+            && !behavior_ru.has_tabs_appearance()
+    );
+
+    let behavior_en =
+        collect_settings_search_matches("behavior", Language::English, "settings.cfg", &bindings);
+    assert!(behavior_en.has_tabs_behavior() && !behavior_en.has_tabs_appearance());
 }
 
 #[test]

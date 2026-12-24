@@ -436,15 +436,15 @@ pub(super) struct SettingsSearchMatches {
     pub general_language: bool,
     pub general_animations: bool,
     pub general_system_frame: bool,
-    pub general_restore_tabs: bool,
-    pub general_unload_bg_tabs_on_startup: bool,
     pub general_history_retention: bool,
     pub general_file: bool,
     pub tabs_auto_hide: bool,
-    pub tabs_auto_load: bool,
-    pub tabs_idle_unload: bool,
     pub tabs_min_width: bool,
     pub tabs_max_width: bool,
+    pub tabs_restore_on_startup: bool,
+    pub tabs_unload_bg_on_startup: bool,
+    pub tabs_idle_unload: bool,
+    pub tabs_auto_load: bool,
     pub shortcut_actions: Vec<ShortcutAction>,
     pub mouse_alt_click: bool,
     pub mouse_close_tab: bool,
@@ -463,18 +463,23 @@ impl SettingsSearchMatches {
         self.general_language
             || self.general_animations
             || self.general_system_frame
-            || self.general_restore_tabs
-            || self.general_unload_bg_tabs_on_startup
             || self.general_history_retention
             || self.general_file
     }
 
-    pub fn has_tabs(&self) -> bool {
-        self.tabs_auto_hide
-            || self.tabs_auto_load
+    pub fn has_tabs_appearance(&self) -> bool {
+        self.tabs_auto_hide || self.tabs_min_width || self.tabs_max_width
+    }
+
+    pub fn has_tabs_behavior(&self) -> bool {
+        self.tabs_restore_on_startup
+            || self.tabs_unload_bg_on_startup
             || self.tabs_idle_unload
-            || self.tabs_min_width
-            || self.tabs_max_width
+            || self.tabs_auto_load
+    }
+
+    pub fn has_tabs(&self) -> bool {
+        self.has_tabs_appearance() || self.has_tabs_behavior()
     }
 
     pub fn has_mouse(&self) -> bool {
@@ -559,22 +564,6 @@ pub(super) fn collect_settings_search_matches(
                 s.settings_system_window_frame_description,
             ],
         ),
-        general_restore_tabs: settings_search_matches(
-            query,
-            &[
-                general_title,
-                s.settings_restore_tabs_title,
-                s.settings_restore_tabs_description,
-            ],
-        ),
-        general_unload_bg_tabs_on_startup: settings_search_matches(
-            query,
-            &[
-                general_title,
-                s.settings_unload_bg_tabs_on_startup_title,
-                s.settings_unload_bg_tabs_on_startup_description,
-            ],
-        ),
         general_history_retention: {
             let mut fields = vec![
                 general_title,
@@ -594,33 +583,16 @@ pub(super) fn collect_settings_search_matches(
             query,
             &[
                 tabs_title,
+                s.settings_tabs_group_appearance,
                 s.settings_auto_hide_tabs_title,
                 s.settings_auto_hide_tabs_description,
             ],
         ),
-        tabs_auto_load: settings_search_matches(
-            query,
-            &[
-                tabs_title,
-                s.settings_auto_load_unloaded_tabs_title,
-                s.settings_auto_load_unloaded_tabs_description,
-            ],
-        ),
-        tabs_idle_unload: {
-            let mut fields = vec![
-                tabs_title,
-                s.settings_idle_unload_title,
-                s.settings_idle_unload_description,
-            ];
-            for t in IdleUnloadTimeout::ALL {
-                fields.push(idle_unload_timeout_label(t, language));
-            }
-            settings_search_matches(query, &fields)
-        },
         tabs_min_width: settings_search_matches(
             query,
             &[
                 tabs_title,
+                s.settings_tabs_group_appearance,
                 s.settings_tab_min_width_title,
                 s.settings_tab_min_width_description,
                 s.settings_tab_min_width_auto,
@@ -630,8 +602,48 @@ pub(super) fn collect_settings_search_matches(
             query,
             &[
                 tabs_title,
+                s.settings_tabs_group_appearance,
                 s.settings_tab_max_width_title,
                 s.settings_tab_max_width_description,
+            ],
+        ),
+        tabs_restore_on_startup: settings_search_matches(
+            query,
+            &[
+                tabs_title,
+                s.settings_tabs_group_behavior,
+                s.settings_restore_tabs_title,
+                s.settings_restore_tabs_description,
+            ],
+        ),
+        tabs_unload_bg_on_startup: settings_search_matches(
+            query,
+            &[
+                tabs_title,
+                s.settings_tabs_group_behavior,
+                s.settings_unload_bg_tabs_on_startup_title,
+                s.settings_unload_bg_tabs_on_startup_description,
+            ],
+        ),
+        tabs_idle_unload: {
+            let mut fields = vec![
+                tabs_title,
+                s.settings_tabs_group_behavior,
+                s.settings_idle_unload_title,
+                s.settings_idle_unload_description,
+            ];
+            for t in IdleUnloadTimeout::ALL {
+                fields.push(idle_unload_timeout_label(t, language));
+            }
+            settings_search_matches(query, &fields)
+        },
+        tabs_auto_load: settings_search_matches(
+            query,
+            &[
+                tabs_title,
+                s.settings_tabs_group_behavior,
+                s.settings_auto_load_unloaded_tabs_title,
+                s.settings_auto_load_unloaded_tabs_description,
             ],
         ),
         shortcut_actions,
@@ -945,16 +957,16 @@ pub fn render_settings_page(
                 general_language: active_section == SettingsSection::General,
                 general_animations: active_section == SettingsSection::General,
                 general_system_frame: active_section == SettingsSection::General,
-                general_restore_tabs: active_section == SettingsSection::General,
-                general_unload_bg_tabs_on_startup: active_section == SettingsSection::General
-                    && restore_previous_tabs,
                 general_history_retention: active_section == SettingsSection::General,
                 general_file: active_section == SettingsSection::General,
                 tabs_auto_hide: active_section == SettingsSection::TabsAndPanels,
-                tabs_auto_load: active_section == SettingsSection::TabsAndPanels,
-                tabs_idle_unload: active_section == SettingsSection::TabsAndPanels,
                 tabs_min_width: active_section == SettingsSection::TabsAndPanels,
                 tabs_max_width: active_section == SettingsSection::TabsAndPanels,
+                tabs_restore_on_startup: active_section == SettingsSection::TabsAndPanels,
+                tabs_unload_bg_on_startup: active_section == SettingsSection::TabsAndPanels
+                    && restore_previous_tabs,
+                tabs_idle_unload: active_section == SettingsSection::TabsAndPanels,
+                tabs_auto_load: active_section == SettingsSection::TabsAndPanels,
                 shortcut_actions: if active_section == SettingsSection::Shortcuts {
                     ShortcutAction::ALL.to_vec()
                 } else {
@@ -974,6 +986,13 @@ pub fn render_settings_page(
         };
         let has_general = matches.has_general();
         let has_tabs = matches.has_tabs();
+        let has_tabs_appearance = matches.has_tabs_appearance();
+        let has_tabs_behavior = matches.has_tabs_behavior();
+        let tabs_auto_hide_match = matches.tabs_auto_hide;
+        let tabs_min_width_match = matches.tabs_min_width;
+        let tabs_max_width_match = matches.tabs_max_width;
+        let tabs_idle_unload_match = matches.tabs_idle_unload;
+        let tabs_auto_load_match = matches.tabs_auto_load;
         let has_shortcuts = matches.has_shortcuts();
         let has_mouse = matches.has_mouse();
         let has_builtin_keys = matches.has_builtin_keys();
@@ -998,9 +1017,9 @@ pub fn render_settings_page(
             on_cancel_shortcut_edit(&dummy, window, cx);
         });
 
-        let show_restore_tabs_row = matches.general_restore_tabs
-            || (is_searching && matches.general_unload_bg_tabs_on_startup);
-        let show_unload_bg_tabs_row = matches.general_unload_bg_tabs_on_startup;
+        let show_restore_tabs_row =
+            matches.tabs_restore_on_startup || (is_searching && matches.tabs_unload_bg_on_startup);
+        let show_unload_bg_tabs_row = matches.tabs_unload_bg_on_startup;
 
         let general_section =
             AnimatedCollapse::new("search-section-general", has_general, move || {
@@ -1082,45 +1101,6 @@ pub fn render_settings_page(
                     )
                     .child(
                         AnimatedCollapse::new(
-                            "search-row-restore-tabs",
-                            show_restore_tabs_row,
-                            move || {
-                                div().w_full().pb(px(16.0)).child(
-                                    SettingToggleRow::new(
-                                        "setting-restore-previous-tabs",
-                                        s.settings_restore_tabs_title,
-                                        restore_previous_tabs,
-                                    )
-                                    .description(s.settings_restore_tabs_description)
-                                    .palette(palette)
-                                    .on_click(on_toggle_restore_tabs),
-                                )
-                            },
-                        )
-                        .fast(true),
-                    )
-                    .child(
-                        AnimatedCollapse::new(
-                            "search-row-unload-bg-tabs-on-startup",
-                            show_unload_bg_tabs_row,
-                            move || {
-                                div().w_full().pl(px(20.0)).pb(px(16.0)).child(
-                                    SettingToggleRow::new(
-                                        "setting-unload-bg-tabs-on-startup",
-                                        s.settings_unload_bg_tabs_on_startup_title,
-                                        unload_background_tabs_on_startup,
-                                    )
-                                    .description(s.settings_unload_bg_tabs_on_startup_description)
-                                    .disabled(!restore_previous_tabs)
-                                    .palette(palette)
-                                    .on_click(on_toggle_unload_bg_tabs_on_startup),
-                                )
-                            },
-                        )
-                        .fast(true),
-                    )
-                    .child(
-                        AnimatedCollapse::new(
                             "search-row-history-retention",
                             matches.general_history_retention,
                             move || {
@@ -1194,109 +1174,191 @@ pub fn render_settings_page(
                 )
                 .child(
                     AnimatedCollapse::new(
-                        "search-row-auto-hide",
-                        matches.tabs_auto_hide,
+                        "search-tabs-appearance-group",
+                        has_tabs_appearance,
                         move || {
-                            div().w_full().pb(px(16.0)).child(
-                                SettingToggleRow::new(
-                                    "setting-auto-hide-tabs",
-                                    s.settings_auto_hide_tabs_title,
-                                    auto_hide_tabs,
+                            div()
+                                .w_full()
+                                .pb(px(12.0))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div().pb(px(12.0)).child(
+                                        SectionHeader::new(s.settings_tabs_group_appearance)
+                                            .palette(palette),
+                                    ),
                                 )
-                                .description(s.settings_auto_hide_tabs_description)
-                                .palette(palette)
-                                .on_click(on_toggle_auto_hide),
-                            )
-                        },
-                    )
-                    .fast(true),
-                )
-                .child(
-                    AnimatedCollapse::new(
-                        "search-row-auto-load",
-                        matches.tabs_auto_load,
-                        move || {
-                            div().w_full().pb(px(16.0)).child(
-                                SettingToggleRow::new(
-                                    "setting-auto-load-unloaded-tabs",
-                                    s.settings_auto_load_unloaded_tabs_title,
-                                    auto_load_unloaded_tabs,
-                                )
-                                .description(s.settings_auto_load_unloaded_tabs_description)
-                                .palette(palette)
-                                .on_click(on_toggle_auto_load_unloaded),
-                            )
-                        },
-                    )
-                    .fast(true),
-                )
-                .child(
-                    AnimatedCollapse::new(
-                        "search-row-idle-unload",
-                        matches.tabs_idle_unload,
-                        move || {
-                            div().w_full().pb(px(16.0)).child(
-                                SettingRow::new(
-                                    "setting-idle-unload",
-                                    s.settings_idle_unload_title,
-                                    idle_unload_control,
-                                )
-                                .description(s.settings_idle_unload_description)
-                                .palette(palette),
-                            )
-                        },
-                    )
-                    .fast(true),
-                )
-                .child(
-                    AnimatedCollapse::new(
-                        "search-row-tab-min-width",
-                        matches.tabs_min_width,
-                        move || {
-                            div().w_full().pb(px(16.0)).child(
-                                SettingRow::new(
-                                    "setting-tab-min-width",
-                                    s.settings_tab_min_width_title,
-                                    Slider::new(
-                                        "setting-tab-min-width-slider",
-                                        shown_min_width_px,
-                                        min_lower,
-                                        min_upper,
+                                .child(
+                                    AnimatedCollapse::new(
+                                        "search-row-auto-hide",
+                                        tabs_auto_hide_match,
+                                        move || {
+                                            div().w_full().pb(px(16.0)).child(
+                                                SettingToggleRow::new(
+                                                    "setting-auto-hide-tabs",
+                                                    s.settings_auto_hide_tabs_title,
+                                                    auto_hide_tabs,
+                                                )
+                                                .description(s.settings_auto_hide_tabs_description)
+                                                .palette(palette)
+                                                .on_click(on_toggle_auto_hide),
+                                            )
+                                        },
                                     )
-                                    .unit(s.settings_px_unit)
-                                    .min_label(s.settings_tab_min_width_auto)
-                                    .palette(palette)
-                                    .on_change(on_change_tab_min_width),
+                                    .fast(true),
                                 )
-                                .description(s.settings_tab_min_width_description)
-                                .palette(palette),
-                            )
+                                .child(
+                                    AnimatedCollapse::new(
+                                        "search-row-tab-min-width",
+                                        tabs_min_width_match,
+                                        move || {
+                                            div().w_full().pb(px(16.0)).child(
+                                                SettingRow::new(
+                                                    "setting-tab-min-width",
+                                                    s.settings_tab_min_width_title,
+                                                    Slider::new(
+                                                        "setting-tab-min-width-slider",
+                                                        shown_min_width_px,
+                                                        min_lower,
+                                                        min_upper,
+                                                    )
+                                                    .unit(s.settings_px_unit)
+                                                    .min_label(s.settings_tab_min_width_auto)
+                                                    .palette(palette)
+                                                    .on_change(on_change_tab_min_width),
+                                                )
+                                                .description(s.settings_tab_min_width_description)
+                                                .palette(palette),
+                                            )
+                                        },
+                                    )
+                                    .fast(true),
+                                )
+                                .child(
+                                    AnimatedCollapse::new(
+                                        "search-row-tab-max-width",
+                                        tabs_max_width_match,
+                                        move || {
+                                            div().w_full().pb(px(16.0)).child(
+                                                SettingRow::new(
+                                                    "setting-tab-max-width",
+                                                    s.settings_tab_max_width_title,
+                                                    Slider::new(
+                                                        "setting-tab-max-width-slider",
+                                                        shown_max_width_px,
+                                                        max_lower,
+                                                        TAB_MAX_WIDTH_UPPER_PX,
+                                                    )
+                                                    .unit(s.settings_px_unit)
+                                                    .palette(palette)
+                                                    .on_change(on_change_tab_max_width),
+                                                )
+                                                .description(s.settings_tab_max_width_description)
+                                                .palette(palette),
+                                            )
+                                        },
+                                    )
+                                    .fast(true),
+                                )
                         },
                     )
                     .fast(true),
                 )
                 .child(
                     AnimatedCollapse::new(
-                        "search-row-tab-max-width",
-                        matches.tabs_max_width,
+                        "search-tabs-behavior-group",
+                        has_tabs_behavior,
                         move || {
-                            div().w_full().pb(px(16.0)).child(
-                                SettingRow::new(
-                                    "setting-tab-max-width",
-                                    s.settings_tab_max_width_title,
-                                    Slider::new(
-                                        "setting-tab-max-width-slider",
-                                        shown_max_width_px,
-                                        max_lower,
-                                        TAB_MAX_WIDTH_UPPER_PX,
-                                    )
-                                    .unit(s.settings_px_unit)
-                                    .palette(palette)
-                                    .on_change(on_change_tab_max_width),
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div().pb(px(12.0)).child(
+                                        SectionHeader::new(s.settings_tabs_group_behavior)
+                                            .palette(palette),
+                                    ),
                                 )
-                                .description(s.settings_tab_max_width_description)
-                                .palette(palette),
-                            )
+                                .child(
+                                    AnimatedCollapse::new(
+                                        "search-row-restore-tabs",
+                                        show_restore_tabs_row,
+                                        move || {
+                                            div().w_full().pb(px(16.0)).child(
+                                                SettingToggleRow::new(
+                                                    "setting-restore-previous-tabs",
+                                                    s.settings_restore_tabs_title,
+                                                    restore_previous_tabs,
+                                                )
+                                                .description(s.settings_restore_tabs_description)
+                                                .palette(palette)
+                                                .on_click(on_toggle_restore_tabs),
+                                            )
+                                        },
+                                    )
+                                    .fast(true),
+                                )
+                                .child(
+                                    AnimatedCollapse::new(
+                                        "search-row-unload-bg-tabs-on-startup",
+                                        show_unload_bg_tabs_row,
+                                        move || {
+                                            div().w_full().pl(px(20.0)).pb(px(16.0)).child(
+                                                SettingToggleRow::new(
+                                                    "setting-unload-bg-tabs-on-startup",
+                                                    s.settings_unload_bg_tabs_on_startup_title,
+                                                    unload_background_tabs_on_startup,
+                                                )
+                                                .description(
+                                                    s.settings_unload_bg_tabs_on_startup_description,
+                                                )
+                                                .disabled(!restore_previous_tabs)
+                                                .palette(palette)
+                                                .on_click(on_toggle_unload_bg_tabs_on_startup),
+                                            )
+                                        },
+                                    )
+                                    .fast(true),
+                                )
+                                .child(
+                                    AnimatedCollapse::new(
+                                        "search-row-idle-unload",
+                                        tabs_idle_unload_match,
+                                        move || {
+                                            div().w_full().pb(px(16.0)).child(
+                                                SettingRow::new(
+                                                    "setting-idle-unload",
+                                                    s.settings_idle_unload_title,
+                                                    idle_unload_control,
+                                                )
+                                                .description(s.settings_idle_unload_description)
+                                                .palette(palette),
+                                            )
+                                        },
+                                    )
+                                    .fast(true),
+                                )
+                                .child(
+                                    AnimatedCollapse::new(
+                                        "search-row-auto-load",
+                                        tabs_auto_load_match,
+                                        move || {
+                                            div().w_full().pb(px(16.0)).child(
+                                                SettingToggleRow::new(
+                                                    "setting-auto-load-unloaded-tabs",
+                                                    s.settings_auto_load_unloaded_tabs_title,
+                                                    auto_load_unloaded_tabs,
+                                                )
+                                                .description(
+                                                    s.settings_auto_load_unloaded_tabs_description,
+                                                )
+                                                .palette(palette)
+                                                .on_click(on_toggle_auto_load_unloaded),
+                                            )
+                                        },
+                                    )
+                                    .fast(true),
+                                )
                         },
                     )
                     .fast(true),

@@ -42,6 +42,8 @@ pub(super) const EN_STRINGS: UiStrings = UiStrings {
     history_retention_never_confirm_title: "Stop saving history?",
     history_retention_confirm_action: "Delete",
     settings_section_tabs: "Tabs and panels",
+    settings_tabs_group_appearance: "Appearance",
+    settings_tabs_group_behavior: "Behavior",
     settings_auto_hide_tabs_title: "Auto-hide tab bar",
     settings_auto_hide_tabs_description: "Hides the tab bar when the cursor leaves the top edge of the window",
     settings_auto_load_unloaded_tabs_title: "Load unloaded tabs immediately on switch",

@@ -42,6 +42,8 @@ pub(super) const RU_STRINGS: UiStrings = UiStrings {
     history_retention_never_confirm_title: "Отключить сохранение истории?",
     history_retention_confirm_action: "Удалить",
     settings_section_tabs: "Вкладки и панели",
+    settings_tabs_group_appearance: "Внешний вид",
+    settings_tabs_group_behavior: "Поведение",
     settings_auto_hide_tabs_title: "Автосворачивание панели вкладок",
     settings_auto_hide_tabs_description: "Скрывает панель вкладок, когда курсор уходит от верхнего края окна",
     settings_auto_load_unloaded_tabs_title: "Загружать выгруженные вкладки сразу при переходе",
