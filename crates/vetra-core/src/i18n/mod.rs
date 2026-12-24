@@ -742,4 +742,30 @@ mod tests {
             "Из истории посещений будет удалена 21 запись."
         );
     }
+
+    #[test]
+    fn startup_background_tabs_labels_use_dont_load_phrasing() {
+        let en = Language::English.strings();
+        let ru = Language::Russian.strings();
+        assert_eq!(
+            en.settings_unload_bg_tabs_on_startup_title,
+            "Don't load background tabs on startup"
+        );
+        assert_eq!(
+            en.settings_unload_bg_tabs_on_startup_description,
+            "Only active tabs load immediately, and all other tabs are restored unloaded"
+        );
+        assert!(
+            !en.settings_unload_bg_tabs_on_startup_description
+                .contains(';')
+        );
+        assert_eq!(
+            ru.settings_unload_bg_tabs_on_startup_title,
+            "Не загружать фоновые вкладки при запуске"
+        );
+        assert_eq!(
+            ru.settings_unload_bg_tabs_on_startup_description,
+            "Сразу загружаются только активные вкладки, а остальные восстанавливаются выгруженными"
+        );
+    }
 }
