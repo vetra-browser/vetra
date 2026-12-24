@@ -200,19 +200,7 @@ impl VetraWindow {
         self.fullscreen_toast_opening = true;
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
         let open_task = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
-                titlebar: None,
-                focus: false,
-                show: false,
-                kind: WindowKind::PopUp,
-                is_resizable: false,
-                is_minimizable: false,
-                display_id,
-                window_background: WindowBackgroundAppearance::Transparent,
-                app_id: Some("vetra-fs-toast".to_string()),
-                ..Default::default()
-            },
+            popup_overlay_window_options(popup_bounds, "vetra-fs-toast", false, display_id),
             move |win, cx| {
                 cx.new(|cx| {
                     FullscreenToastView::new(

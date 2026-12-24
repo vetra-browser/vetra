@@ -4026,3 +4026,71 @@ fn startup_window_order_selects_top_non_minimized_window_and_preserves_tiebreak_
     assert_eq!(top_all_min, None);
     assert!(stack_all_min.is_empty());
 }
+
+#[test]
+fn browser_and_popup_window_options_disable_inactive_frame_throttle() {
+    use super::{
+        APP_NAME, ResolvedInitialWindow, browser_window_options, popup_overlay_window_options,
+    };
+    use gpui::{
+        WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
+        bounds, point, px, size,
+    };
+
+    let gpui_defaults = WindowOptions::default();
+    assert!(
+        gpui_defaults.inactive_frame_interval.is_some(),
+        "expected GPUI default to enable inactive_frame_interval"
+    );
+
+    let sample_rect = bounds(point(px(100.0), px(80.0)), size(px(1280.0), px(820.0)));
+    let browser_opts = browser_window_options(
+        ResolvedInitialWindow {
+            window_bounds: WindowBounds::Windowed(sample_rect),
+            display_id: None,
+            minimized: false,
+        },
+        false,
+        false,
+        true,
+        APP_NAME,
+    );
+    assert_eq!(browser_opts.inactive_frame_interval, None);
+    assert_eq!(
+        browser_opts.low_power_frame_interval,
+        gpui_defaults.low_power_frame_interval
+    );
+    assert_eq!(
+        browser_opts.thermal_frame_interval,
+        gpui_defaults.thermal_frame_interval
+    );
+    assert_eq!(
+        browser_opts.window_decorations,
+        Some(WindowDecorations::Client)
+    );
+    assert!(browser_opts.focus);
+    assert!(browser_opts.show);
+
+    let popup_opts = popup_overlay_window_options(
+        bounds(point(px(40.0), px(60.0)), size(px(240.0), px(180.0))),
+        "vetra-menu",
+        false,
+        None,
+    );
+    assert_eq!(popup_opts.inactive_frame_interval, None);
+    assert_eq!(
+        popup_opts.low_power_frame_interval,
+        gpui_defaults.low_power_frame_interval
+    );
+    assert_eq!(
+        popup_opts.thermal_frame_interval,
+        gpui_defaults.thermal_frame_interval
+    );
+    assert_eq!(popup_opts.kind, WindowKind::PopUp);
+    assert_eq!(
+        popup_opts.window_background,
+        WindowBackgroundAppearance::Transparent
+    );
+    assert!(!popup_opts.focus);
+    assert!(!popup_opts.show);
+}

@@ -367,18 +367,7 @@ impl VetraWindow {
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
         let bg_test = is_background_test_mode();
         let open_task = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
-                titlebar: None,
-                focus: false,
-                show: false,
-                kind: WindowKind::PopUp,
-                is_resizable: false,
-                is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
-                app_id: Some("vetra-nav-history-menu".to_string()),
-                ..Default::default()
-            },
+            popup_overlay_window_options(popup_bounds, "vetra-nav-history-menu", false, None),
             move |win, cx| {
                 cx.new(|cx| {
                     NavHistoryMenuView::new(
@@ -604,18 +593,7 @@ impl VetraWindow {
             * parent_scale)
             .round() as i32;
         let open_task = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
-                titlebar: None,
-                focus: false,
-                show: false,
-                kind: WindowKind::PopUp,
-                is_resizable: false,
-                is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
-                app_id: Some("vetra-tab-menu".to_string()),
-                ..Default::default()
-            },
+            popup_overlay_window_options(popup_bounds, "vetra-tab-menu", false, None),
             move |win, cx| {
                 cx.new(|cx| {
                     TabContextMenuView::new(
@@ -940,18 +918,7 @@ impl VetraWindow {
         let palette = UiPalette::from_stylesheet(&self.stylesheet);
         let bg_test = is_background_test_mode();
         let open_task = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
-                titlebar: None,
-                focus: false,
-                show: false,
-                kind: WindowKind::PopUp,
-                is_resizable: false,
-                is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
-                app_id: Some("vetra-menu".to_string()),
-                ..Default::default()
-            },
+            popup_overlay_window_options(popup_bounds, "vetra-menu", false, None),
             move |win, cx| {
                 cx.new(|cx| {
                     MenuPopupView::new(

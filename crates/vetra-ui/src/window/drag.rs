@@ -1054,18 +1054,12 @@ impl VetraWindow {
         cx.spawn(async move |_, _| {
             let opened = open_task_cx.update(|app| {
                 app.open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(ghost_bounds)),
-                        titlebar: None,
-                        focus: false,
-                        show: false,
-                        kind: WindowKind::PopUp,
-                        is_resizable: false,
-                        is_minimizable: false,
-                        window_background: WindowBackgroundAppearance::Transparent,
-                        app_id: Some("vetra-toolbar-drag-ghost".to_string()),
-                        ..Default::default()
-                    },
+                    popup_overlay_window_options(
+                        ghost_bounds,
+                        "vetra-toolbar-drag-ghost",
+                        false,
+                        None,
+                    ),
                     move |_win, cx| cx.new(|_| ToolbarDragGhostView::new(palette, language, item)),
                 )
             });
@@ -1341,18 +1335,12 @@ impl VetraWindow {
         cx.spawn(async move |_, _| {
             let opened = open_task_cx.update(|app| {
                 app.open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
-                        titlebar: None,
-                        focus: false,
-                        show: false,
-                        kind: WindowKind::PopUp,
-                        is_resizable: false,
-                        is_minimizable: false,
-                        window_background: WindowBackgroundAppearance::Transparent,
-                        app_id: Some("vetra-customize-toolbar-bar".to_string()),
-                        ..Default::default()
-                    },
+                    popup_overlay_window_options(
+                        popup_bounds,
+                        "vetra-customize-toolbar-bar",
+                        false,
+                        None,
+                    ),
                     move |win, cx| {
                         cx.new(|cx| {
                             CustomizeToolbarBarView::new(
@@ -1548,18 +1536,7 @@ impl VetraWindow {
         let bg_test = is_background_test_mode();
 
         let open_task = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
-                titlebar: None,
-                focus: false,
-                show: false,
-                kind: WindowKind::PopUp,
-                is_resizable: false,
-                is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
-                app_id: Some("vetra-toolbar-menu".to_string()),
-                ..Default::default()
-            },
+            popup_overlay_window_options(popup_bounds, "vetra-toolbar-menu", false, None),
             move |win, cx| {
                 cx.new(|cx| {
                     ToolbarContextMenuView::new(

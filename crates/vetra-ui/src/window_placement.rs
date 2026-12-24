@@ -1,4 +1,7 @@
-use gpui::{App, Bounds, Pixels, Window, WindowBounds, bounds, point, px, size};
+use gpui::{
+    App, Bounds, Pixels, SharedString, TitlebarOptions, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowKind, WindowOptions, bounds, point, px, size,
+};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use vetra_core::{SavedWindowPlacement, TabId};
@@ -561,4 +564,62 @@ pub(crate) fn sample_window_placement_state(
 pub(crate) struct PreFullscreenGeometry {
     pub(crate) client_rect: PhysicalRect,
     pub(crate) monitor_rect: PhysicalRect,
+}
+
+pub(crate) fn browser_window_options(
+    resolved_initial_window: ResolvedInitialWindow,
+    system_window_frame: bool,
+    background_test: bool,
+    focus_window: bool,
+    title: &'static str,
+) -> WindowOptions {
+    let initial_window_bounds = resolved_initial_window.window_bounds;
+    let open_maximized = matches!(initial_window_bounds, WindowBounds::Maximized(_));
+    let open_minimized = resolved_initial_window.minimized;
+    // On Windows, `gpui_platform_windows 0.3` shows `WindowBounds::Maximized` windows at their
+    // un-maximized `rcNormalPosition` first and then calls asynchronous `ShowWindowAsync(SW_MAXIMIZE)`.
+    // Defer `show` on Windows for maximized/minimized windows so `SetWindowPlacement` applies the
+    // exact target state synchronously without an intermediate windowed frame or async focus race.
+    let defer_win32_placement = cfg!(target_os = "windows") && (open_minimized || open_maximized);
+    WindowOptions {
+        window_bounds: Some(initial_window_bounds),
+        display_id: resolved_initial_window.display_id,
+        titlebar: Some(TitlebarOptions {
+            title: Some(SharedString::from(title)),
+            appears_transparent: !system_window_frame,
+            ..Default::default()
+        }),
+        window_decorations: Some(if system_window_frame {
+            WindowDecorations::Server
+        } else {
+            WindowDecorations::Client
+        }),
+        focus: !background_test && focus_window && !open_minimized,
+        show: !background_test && !open_minimized && !defer_win32_placement,
+        inactive_frame_interval: None,
+        app_id: Some("vetra".to_string()),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn popup_overlay_window_options(
+    popup_bounds: Bounds<Pixels>,
+    app_id: &'static str,
+    focus: bool,
+    display_id: Option<gpui::DisplayId>,
+) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(popup_bounds)),
+        display_id,
+        titlebar: None,
+        focus,
+        show: false,
+        kind: WindowKind::PopUp,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        inactive_frame_interval: None,
+        app_id: Some(app_id.to_string()),
+        ..Default::default()
+    }
 }

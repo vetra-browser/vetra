@@ -23,10 +23,9 @@ use crate::window_placement::*;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Hsla,
     Image as GpuiImage, ImageFormat, IntoElement, KeyDownEvent, MouseMoveEvent, Pixels, Point,
-    Render, RenderImage, ScrollHandle, SharedString, TextAlign, TextRun, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowHandle,
-    WindowId, WindowKind, WindowOptions, bounds, canvas, deferred, div, fill, point, prelude::*,
-    px, rgba, size,
+    Render, RenderImage, ScrollHandle, SharedString, TextAlign, TextRun, Window, WindowBounds,
+    WindowControlArea, WindowHandle, WindowId, bounds, canvas, deferred, div, fill, point,
+    prelude::*, px, rgba, size,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use raw_window_handle::HasWindowHandle;

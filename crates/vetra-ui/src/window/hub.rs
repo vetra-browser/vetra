@@ -306,35 +306,19 @@ pub(super) fn open_browser_window(
     let initial_window_bounds = resolved_initial_window.window_bounds;
     let open_maximized = matches!(initial_window_bounds, WindowBounds::Maximized(_));
     let open_minimized = resolved_initial_window.minimized;
-    // On Windows, `gpui_platform_windows 0.3` shows `WindowBounds::Maximized` windows at their
-    // un-maximized `rcNormalPosition` first and then calls asynchronous `ShowWindowAsync(SW_MAXIMIZE)`.
-    // Defer `show` on Windows for maximized/minimized windows so `SetWindowPlacement` applies the
-    // exact target state synchronously without an intermediate windowed frame or async focus race.
-    let defer_win32_placement = cfg!(target_os = "windows") && (open_minimized || open_maximized);
     let hub_for_view = hub.clone();
     let hub_for_register = hub.clone();
     let initial_snapshot = restored_window.clone().unwrap_or_default();
 
     info!(?host_id, "Opening GPUI window");
     let open_task = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(initial_window_bounds),
-            display_id: resolved_initial_window.display_id,
-            titlebar: Some(TitlebarOptions {
-                title: Some(SharedString::from(APP_NAME)),
-                appears_transparent: !system_window_frame,
-                ..Default::default()
-            }),
-            window_decorations: Some(if system_window_frame {
-                WindowDecorations::Server
-            } else {
-                WindowDecorations::Client
-            }),
-            focus: !background_test && focus_window && !open_minimized,
-            show: !background_test && !open_minimized && !defer_win32_placement,
-            app_id: Some("vetra".to_string()),
-            ..Default::default()
-        },
+        browser_window_options(
+            resolved_initial_window,
+            system_window_frame,
+            background_test,
+            focus_window,
+            APP_NAME,
+        ),
         move |window, cx| {
             cx.new(|cx| {
                 VetraWindow::new(
