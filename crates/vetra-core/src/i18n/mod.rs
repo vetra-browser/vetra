@@ -176,6 +176,12 @@ pub struct UiStrings {
     pub tab_menu_reload: &'static str,
     pub tab_menu_duplicate: &'static str,
     pub tab_menu_copy_url: &'static str,
+    pub tab_menu_move: &'static str,
+    pub tab_menu_move_left: &'static str,
+    pub tab_menu_move_right: &'static str,
+    pub tab_menu_move_to_beginning: &'static str,
+    pub tab_menu_move_to_end: &'static str,
+    pub tab_menu_move_to_new_window: &'static str,
     pub tab_menu_unload: &'static str,
     pub tab_menu_unload_others: &'static str,
     pub tab_menu_close: &'static str,
@@ -321,6 +327,31 @@ impl Language {
         }
     }
 
+    pub fn format_window_with_tabs(self, count: usize) -> String {
+        match self {
+            Self::English => {
+                if count == 1 {
+                    "Window with 1 tab".to_string()
+                } else {
+                    format!("Window with {count} tabs")
+                }
+            }
+            Self::Russian => {
+                let prep = if (100..200).contains(&count) {
+                    "со"
+                } else {
+                    "с"
+                };
+                let noun = if count % 10 == 1 && count % 100 != 11 {
+                    "вкладкой"
+                } else {
+                    "вкладками"
+                };
+                format!("Окно {prep} {count} {noun}")
+            }
+        }
+    }
+
     pub fn format_history_entries_count(self, count: usize) -> String {
         match self {
             Self::English => {
@@ -422,6 +453,62 @@ fn russian_will_be_deleted_phrase(count: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn format_window_with_tabs_pluralizes_english_and_russian() {
+        assert_eq!(
+            Language::English.format_window_with_tabs(1),
+            "Window with 1 tab"
+        );
+        assert_eq!(
+            Language::English.format_window_with_tabs(2),
+            "Window with 2 tabs"
+        );
+        assert_eq!(
+            Language::English.format_window_with_tabs(5),
+            "Window with 5 tabs"
+        );
+        assert_eq!(
+            Language::English.format_window_with_tabs(65),
+            "Window with 65 tabs"
+        );
+
+        assert_eq!(
+            Language::Russian.format_window_with_tabs(1),
+            "Окно с 1 вкладкой"
+        );
+        assert_eq!(
+            Language::Russian.format_window_with_tabs(2),
+            "Окно с 2 вкладками"
+        );
+        assert_eq!(
+            Language::Russian.format_window_with_tabs(4),
+            "Окно с 4 вкладками"
+        );
+        assert_eq!(
+            Language::Russian.format_window_with_tabs(5),
+            "Окно с 5 вкладками"
+        );
+        assert_eq!(
+            Language::Russian.format_window_with_tabs(11),
+            "Окно с 11 вкладками"
+        );
+        assert_eq!(
+            Language::Russian.format_window_with_tabs(21),
+            "Окно с 21 вкладкой"
+        );
+        assert_eq!(
+            Language::Russian.format_window_with_tabs(22),
+            "Окно с 22 вкладками"
+        );
+        assert_eq!(
+            Language::Russian.format_window_with_tabs(65),
+            "Окно с 65 вкладками"
+        );
+        assert_eq!(
+            Language::Russian.format_window_with_tabs(100),
+            "Окно со 100 вкладками"
+        );
+    }
     use super::Language;
 
     #[test]
@@ -610,6 +697,12 @@ mod tests {
             s.tab_menu_reload,
             s.tab_menu_duplicate,
             s.tab_menu_copy_url,
+            s.tab_menu_move,
+            s.tab_menu_move_left,
+            s.tab_menu_move_right,
+            s.tab_menu_move_to_beginning,
+            s.tab_menu_move_to_end,
+            s.tab_menu_move_to_new_window,
             s.tab_menu_unload,
             s.tab_menu_unload_others,
             s.tab_menu_close,
