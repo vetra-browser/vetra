@@ -10,7 +10,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus,
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsChild, IsWindow, SW_HIDE, SW_SHOWNA,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SetWindowLongPtrW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SetParent, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 
@@ -266,6 +266,57 @@ pub(crate) fn hide_browser_window(browser: &Browser) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = browser;
+    }
+}
+
+pub(crate) fn reparent_browser_window(
+    browser: &Browser,
+    new_parent: cef::sys::cef_window_handle_t,
+    rect: ViewportRect,
+    show_active: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(hwnd) = browser_child_hwnd(browser) else {
+            return;
+        };
+        let new_parent_hwnd = new_parent.0 as HWND;
+        if new_parent_hwnd.is_null() || unsafe { IsWindow(new_parent_hwnd) } == 0 {
+            return;
+        }
+        let style_changed = strip_clip_siblings_style(hwnd);
+        unsafe {
+            SetParent(hwnd, new_parent_hwnd);
+            let mut flags = SWP_NOACTIVATE | SWP_NOCOPYBITS;
+            if style_changed {
+                flags |= SWP_FRAMECHANGED;
+            }
+            if !show_active {
+                flags |= SWP_NOZORDER;
+            }
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                rect.x,
+                rect.y,
+                rect.width.max(1) as i32,
+                rect.height.max(1) as i32,
+                flags,
+            );
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let is_vis = (style & (WS_VISIBLE as isize)) != 0;
+            if show_active {
+                if !is_vis {
+                    ShowWindow(hwnd, SW_SHOWNA);
+                }
+            } else if is_vis {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (browser, new_parent, rect, show_active);
     }
 }
 

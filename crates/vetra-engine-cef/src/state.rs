@@ -45,6 +45,11 @@ pub(crate) enum EngineOp {
     UnloadTab {
         tab_id: TabId,
     },
+    TransferTab {
+        tab_id: TabId,
+        from_host: Option<EngineHostId>,
+        target_host: EngineHostId,
+    },
     TryCloseTab {
         tab_id: TabId,
     },

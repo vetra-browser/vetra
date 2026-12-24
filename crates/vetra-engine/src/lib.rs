@@ -406,6 +406,12 @@ pub trait WebEngine {
     /// Metadata stays in `vetra-core`, so the tab can be seamlessly recreated later.
     fn unload_tab(&self, tab_id: TabId) -> Result<(), EngineError>;
 
+    /// Transfers an existing tab (preserving its live web view if loaded) to `target_host`.
+    fn transfer_tab(&self, tab_id: TabId, target_host: EngineHostId) -> Result<(), EngineError> {
+        let _ = (tab_id, target_host);
+        Ok(())
+    }
+
     /// Requests closing `tab_id` while allowing JavaScript `beforeunload` handlers to prompt.
     /// Backends that support `beforeunload` emit `BeforeUnloadRequested` if the page asks to
     /// stay, and `TabCloseApproved` once closing is allowed to proceed.
@@ -565,6 +571,10 @@ impl WebEngine for HostEngine {
 
     fn unload_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
         self.inner.unload_tab(tab_id)
+    }
+
+    fn transfer_tab(&self, tab_id: TabId, target_host: EngineHostId) -> Result<(), EngineError> {
+        self.inner.transfer_tab(tab_id, target_host)
     }
 
     fn request_close_tab(&self, tab_id: TabId) -> Result<(), EngineError> {

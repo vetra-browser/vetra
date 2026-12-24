@@ -12,7 +12,7 @@ use crate::win32::{
     configure_child_window_style, evacuate_focus_from_hwnd, evacuate_focus_from_inactive_browser,
     focus_parent_window, hide_browser_window, hide_hwnd, is_browser_window_self_visible,
     is_hwnd_self_visible, keep_browser_window_underneath, keep_hwnd_underneath,
-    show_browser_window_top,
+    reparent_browser_window, show_browser_window_top,
 };
 use cef::args::Args;
 use cef::{
@@ -701,6 +701,14 @@ impl CefEngine {
                         needs_sync = true;
                     }
                 }
+                EngineOp::TransferTab {
+                    tab_id,
+                    from_host,
+                    target_host,
+                } => {
+                    self.transfer_tab_now(tab_id, from_host, target_host);
+                    needs_sync = true;
+                }
                 EngineOp::TryCloseTab { tab_id } => {
                     self.try_close_tab_now(tab_id);
                 }
@@ -730,6 +738,54 @@ impl CefEngine {
         if needs_sync {
             self.sync_windows_now();
         }
+    }
+
+    fn transfer_tab_now(
+        &self,
+        tab_id: TabId,
+        from_host: Option<EngineHostId>,
+        target_host: EngineHostId,
+    ) {
+        let (browser, old_parent_raw, new_parent_raw, target_vp, show_active) = {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.remove_tab_from_hide_queues(tab_id);
+            let old_parent = from_host.and_then(|hid| {
+                if hid == target_host {
+                    None
+                } else {
+                    state.hosts.get(&hid).and_then(|h| h.handle)
+                }
+            });
+            state.tab_hosts.insert(tab_id, target_host);
+            let (new_parent, vp, is_active) = state
+                .hosts
+                .get(&target_host)
+                .map(|h| (h.handle, h.viewport, h.active_tab == Some(tab_id)))
+                .unwrap_or((None, ViewportRect::default(), false));
+            let browser = state.browsers.get(&tab_id).cloned();
+            (browser, old_parent, new_parent, vp, is_active)
+        };
+        let Some(browser) = browser else {
+            debug!(?tab_id, ?target_host, "TransferTab queued for non-live tab");
+            return;
+        };
+        let old_parent = old_parent_raw.and_then(|h| Self::raw_handle_to_cef(h).ok());
+        let Some(new_parent) = new_parent_raw.and_then(|h| Self::raw_handle_to_cef(h).ok()) else {
+            debug!(
+                ?tab_id,
+                ?target_host,
+                "TransferTab deferred: target host has no attached window handle"
+            );
+            return;
+        };
+        evacuate_focus_from_inactive_browser(old_parent, &browser);
+        reparent_browser_window(&browser, new_parent, target_vp, show_active);
+        debug!(
+            ?tab_id,
+            ?target_host,
+            show_active,
+            "Transferred live CEF browser window to target host"
+        );
     }
 
     fn flush_pending_destroys(&self) {
@@ -1006,6 +1062,28 @@ impl WebEngine for CefEngine {
         } else {
             notify_pump_wake_ui(&self.pump_wake);
         }
+        Ok(())
+    }
+
+    fn transfer_tab(&self, tab_id: TabId, target_host: EngineHostId) -> Result<(), EngineError> {
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            let prev_host = state.tab_hosts.insert(tab_id, target_host);
+            if let Some(prev_id) = prev_host
+                && prev_id != target_host
+                && let Some(prev) = state.hosts.get_mut(&prev_id)
+                && prev.active_tab == Some(tab_id)
+            {
+                prev.active_tab = None;
+            }
+            state.remove_tab_from_hide_queues(tab_id);
+            state.pending_ops.push(EngineOp::TransferTab {
+                tab_id,
+                from_host: prev_host,
+                target_host,
+            });
+        }
+        notify_pump_wake_host(&self.pump_wake, target_host);
         Ok(())
     }
 
