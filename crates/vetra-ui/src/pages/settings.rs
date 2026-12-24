@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 use vetra_core::{
-    HistoryRetention, Language, ShortcutAction, ShortcutBindings, ShortcutGroup,
+    HistoryRetention, IdleUnloadTimeout, Language, ShortcutAction, ShortcutBindings, ShortcutGroup,
     TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX,
     TabMinWidth, format_shortcut_display,
 };
@@ -73,6 +73,23 @@ impl SettingsSection {
 
 pub type SelectSettingsSectionHandler = Rc<dyn Fn(&SettingsSection, &mut Window, &mut App)>;
 pub type LanguageSelectHandler = Rc<dyn Fn(&Language, &mut Window, &mut App)>;
+pub type IdleUnloadTimeoutSelectHandler = Rc<dyn Fn(&IdleUnloadTimeout, &mut Window, &mut App)>;
+
+pub const fn idle_unload_timeout_label(
+    timeout: IdleUnloadTimeout,
+    language: Language,
+) -> &'static str {
+    let s = language.strings();
+    match timeout {
+        IdleUnloadTimeout::Never => s.idle_unload_never,
+        IdleUnloadTimeout::Minutes10 => s.idle_unload_10m,
+        IdleUnloadTimeout::Minutes30 => s.idle_unload_30m,
+        IdleUnloadTimeout::Hour1 => s.idle_unload_1h,
+        IdleUnloadTimeout::Hours3 => s.idle_unload_3h,
+        IdleUnloadTimeout::Hours6 => s.idle_unload_6h,
+        IdleUnloadTimeout::Hours12 => s.idle_unload_12h,
+    }
+}
 pub type StartShortcutRecordHandler =
     Rc<dyn Fn(&(ShortcutAction, Option<usize>), &mut Window, &mut App)>;
 pub type RemoveShortcutHandler = Rc<dyn Fn(&(ShortcutAction, usize), &mut Window, &mut App)>;
@@ -114,6 +131,7 @@ pub struct SettingsPageData {
     pub overlay_scrollbars: bool,
     pub language_select_open: bool,
     pub history_retention_select_open: bool,
+    pub idle_unload_select_open: bool,
     pub animations: bool,
     pub system_window_frame: bool,
     pub restore_previous_tabs: bool,
@@ -121,6 +139,7 @@ pub struct SettingsPageData {
     pub history_retention: HistoryRetention,
     pub auto_hide_tabs: bool,
     pub auto_load_unloaded_tabs: bool,
+    pub idle_unload_timeout: IdleUnloadTimeout,
     pub alt_click_toggle_tab_load: bool,
     pub middle_click_close_tab: bool,
     pub tab_drag_reorder: bool,
@@ -158,6 +177,9 @@ pub struct SettingsPageActions {
     pub on_select_history_retention: HistoryRetentionSelectHandler,
     pub on_toggle_auto_hide: ClickHandler,
     pub on_toggle_auto_load_unloaded: ClickHandler,
+    pub on_toggle_idle_unload_select: ClickHandler,
+    pub on_dismiss_idle_unload_select: SelectDismissHandler,
+    pub on_select_idle_unload_timeout: IdleUnloadTimeoutSelectHandler,
     pub on_toggle_alt_click_toggle_tab_load: ClickHandler,
     pub on_toggle_middle_click_close_tab: ClickHandler,
     pub on_toggle_tab_drag_reorder: ClickHandler,
@@ -420,6 +442,7 @@ pub(super) struct SettingsSearchMatches {
     pub general_file: bool,
     pub tabs_auto_hide: bool,
     pub tabs_auto_load: bool,
+    pub tabs_idle_unload: bool,
     pub tabs_min_width: bool,
     pub tabs_max_width: bool,
     pub shortcut_actions: Vec<ShortcutAction>,
@@ -447,7 +470,11 @@ impl SettingsSearchMatches {
     }
 
     pub fn has_tabs(&self) -> bool {
-        self.tabs_auto_hide || self.tabs_auto_load || self.tabs_min_width || self.tabs_max_width
+        self.tabs_auto_hide
+            || self.tabs_auto_load
+            || self.tabs_idle_unload
+            || self.tabs_min_width
+            || self.tabs_max_width
     }
 
     pub fn has_mouse(&self) -> bool {
@@ -579,6 +606,17 @@ pub(super) fn collect_settings_search_matches(
                 s.settings_auto_load_unloaded_tabs_description,
             ],
         ),
+        tabs_idle_unload: {
+            let mut fields = vec![
+                tabs_title,
+                s.settings_idle_unload_title,
+                s.settings_idle_unload_description,
+            ];
+            for t in IdleUnloadTimeout::ALL {
+                fields.push(idle_unload_timeout_label(t, language));
+            }
+            settings_search_matches(query, &fields)
+        },
         tabs_min_width: settings_search_matches(
             query,
             &[
@@ -703,6 +741,7 @@ pub fn render_settings_page(
         overlay_scrollbars,
         language_select_open,
         history_retention_select_open,
+        idle_unload_select_open,
         animations,
         system_window_frame,
         restore_previous_tabs,
@@ -710,6 +749,7 @@ pub fn render_settings_page(
         history_retention,
         auto_hide_tabs,
         auto_load_unloaded_tabs,
+        idle_unload_timeout,
         alt_click_toggle_tab_load,
         middle_click_close_tab,
         tab_drag_reorder,
@@ -746,6 +786,9 @@ pub fn render_settings_page(
         on_select_history_retention,
         on_toggle_auto_hide,
         on_toggle_auto_load_unloaded,
+        on_toggle_idle_unload_select,
+        on_dismiss_idle_unload_select,
+        on_select_idle_unload_timeout,
         on_toggle_alt_click_toggle_tab_load,
         on_toggle_middle_click_close_tab,
         on_toggle_tab_drag_reorder,
@@ -798,6 +841,24 @@ pub fn render_settings_page(
                 opt_id,
                 history_retention_label(candidate, language),
                 candidate == history_retention,
+            )
+            .on_click(move |_, window, cx| cb(&candidate, window, cx)),
+        );
+    }
+
+    let mut idle_unload_control =
+        Select::new("setting-idle-unload-select", idle_unload_select_open)
+            .palette(palette)
+            .on_toggle(on_toggle_idle_unload_select)
+            .on_dismiss(on_dismiss_idle_unload_select);
+    for candidate in IdleUnloadTimeout::ALL {
+        let opt_id = SharedString::from(format!("setting-idle-unload-{}", candidate.config_key()));
+        let cb = on_select_idle_unload_timeout.clone();
+        idle_unload_control = idle_unload_control.option(
+            SelectOption::new(
+                opt_id,
+                idle_unload_timeout_label(candidate, language),
+                candidate == idle_unload_timeout,
             )
             .on_click(move |_, window, cx| cb(&candidate, window, cx)),
         );
@@ -891,6 +952,7 @@ pub fn render_settings_page(
                 general_file: active_section == SettingsSection::General,
                 tabs_auto_hide: active_section == SettingsSection::TabsAndPanels,
                 tabs_auto_load: active_section == SettingsSection::TabsAndPanels,
+                tabs_idle_unload: active_section == SettingsSection::TabsAndPanels,
                 tabs_min_width: active_section == SettingsSection::TabsAndPanels,
                 tabs_max_width: active_section == SettingsSection::TabsAndPanels,
                 shortcut_actions: if active_section == SettingsSection::Shortcuts {
@@ -1163,6 +1225,24 @@ pub fn render_settings_page(
                                 .description(s.settings_auto_load_unloaded_tabs_description)
                                 .palette(palette)
                                 .on_click(on_toggle_auto_load_unloaded),
+                            )
+                        },
+                    )
+                    .fast(true),
+                )
+                .child(
+                    AnimatedCollapse::new(
+                        "search-row-idle-unload",
+                        matches.tabs_idle_unload,
+                        move || {
+                            div().w_full().pb(px(16.0)).child(
+                                SettingRow::new(
+                                    "setting-idle-unload",
+                                    s.settings_idle_unload_title,
+                                    idle_unload_control,
+                                )
+                                .description(s.settings_idle_unload_description)
+                                .palette(palette),
                             )
                         },
                     )

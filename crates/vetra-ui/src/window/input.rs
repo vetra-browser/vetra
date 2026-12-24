@@ -268,6 +268,7 @@ impl VetraWindow {
                 BrowserCommand::UnloadInactiveTabs => {
                     let unloaded = self.state.unload_all_inactive();
                     for id in &unloaded {
+                        self.fullscreen.forget_tab(*id);
                         let _ = self.engine.unload_tab(*id);
                     }
                 }

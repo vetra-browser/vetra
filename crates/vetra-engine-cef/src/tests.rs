@@ -2,6 +2,7 @@ use crate::app::resolve_permanent_scrollbar_disable_features;
 use crate::engine::{cef_build_info, format_cef_display_name};
 use crate::handlers::display::{normalize_favicon_candidates, record_downloaded_favicon};
 use crate::handlers::keyboard::handle_pre_key_event;
+use crate::handlers::media::{record_frame_media_playing, record_media_capture_change};
 use crate::handlers::navigation::{RawNavigationEntry, split_navigation_history};
 use crate::state::{
     EngineOp, SharedState, WindowVisibilityPlan, plan_window_visibility_sync,
@@ -758,4 +759,88 @@ fn ensure_tab_loaded_with_empty_url_does_not_emit_loading_state() {
         drained.is_empty(),
         "empty initial URL must not emit stuck loading=true event, got {drained:?}"
     );
+}
+
+#[test]
+fn media_playback_aggregates_frames_and_capture_and_resets_on_main_frame_navigation() {
+    let shared = Mutex::new(SharedState::new());
+    let tab_id = TabId(7);
+    assert!(queue_ensure_tab_loaded(
+        &shared,
+        tab_id,
+        "https://video.example"
+    ));
+    shared
+        .lock()
+        .unwrap()
+        .hosts
+        .get_mut(&vetra_engine::EngineHostId(0));
+
+    let drain_media = |shared: &Mutex<SharedState>| -> Vec<bool> {
+        let mut st = shared.lock().unwrap();
+        let mut out = Vec::new();
+        for ev in st.events.drain(..) {
+            if let EngineEvent::MediaPlaybackChanged {
+                tab_id: id,
+                is_playing,
+            } = ev
+            {
+                assert_eq!(id, tab_id);
+                out.push(is_playing);
+            }
+        }
+        out
+    };
+
+    // Main frame starts playing -> emits true once.
+    assert!(record_frame_media_playing(
+        &shared,
+        tab_id,
+        "frame-main",
+        true
+    ));
+    assert_eq!(drain_media(&shared), vec![true]);
+
+    // Subframe starts playing too -> aggregate stays true, no duplicate event.
+    assert!(!record_frame_media_playing(
+        &shared,
+        tab_id,
+        "frame-sub",
+        true
+    ));
+    assert!(drain_media(&shared).is_empty());
+
+    // Main frame pauses while subframe still plays -> stays true.
+    assert!(!record_frame_media_playing(
+        &shared,
+        tab_id,
+        "frame-main",
+        false
+    ));
+    assert!(drain_media(&shared).is_empty());
+
+    // Mic/camera capture becomes active before subframe stops -> stays true when subframe stops.
+    assert!(!record_media_capture_change(&shared, tab_id, true));
+    assert!(!record_frame_media_playing(
+        &shared,
+        tab_id,
+        "frame-sub",
+        false
+    ));
+    assert!(drain_media(&shared).is_empty());
+
+    // Capture ends -> emits false!
+    assert!(record_media_capture_change(&shared, tab_id, false));
+    assert_eq!(drain_media(&shared), vec![false]);
+
+    // Frame starts playing again, then main-frame navigation starts -> clears frame playback!
+    assert!(record_frame_media_playing(
+        &shared,
+        tab_id,
+        "frame-main",
+        true
+    ));
+    assert_eq!(drain_media(&shared), vec![true]);
+    let _ = record_frame_load_start(&shared, tab_id, true, Some((false, false)));
+    assert_eq!(drain_media(&shared), vec![false]);
 }

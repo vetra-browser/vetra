@@ -2,8 +2,8 @@ use cef::args::Args;
 use cef::rc::Rc;
 use cef::{
     App, BrowserProcessHandler, CefString, CommandLine, ImplApp, ImplBrowserProcessHandler,
-    ImplCommandLine, WrapApp, WrapBrowserProcessHandler, api_hash, execute_process, wrap_app,
-    wrap_browser_process_handler,
+    ImplCommandLine, RenderProcessHandler, WrapApp, WrapBrowserProcessHandler, api_hash,
+    execute_process, wrap_app, wrap_browser_process_handler,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -108,6 +108,7 @@ fn read_cef_switch_value(cmd: &CommandLine, name: &str) -> String {
 wrap_app! {
     struct VetraApp {
         browser_process_handler: Option<BrowserProcessHandler>,
+        render_process_handler: RenderProcessHandler,
     }
 
     impl App {
@@ -143,11 +144,18 @@ wrap_app! {
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
             self.browser_process_handler.clone()
         }
+
+        fn render_process_handler(&self) -> Option<RenderProcessHandler> {
+            Some(self.render_process_handler.clone())
+        }
     }
 }
 
 pub(crate) fn new_app(browser_process_handler: Option<BrowserProcessHandler>) -> App {
-    VetraApp::new(browser_process_handler)
+    VetraApp::new(
+        browser_process_handler,
+        crate::handlers::media::new_render_process_handler(),
+    )
 }
 
 /// Must be called at the very start of `main()` before creating any UI.
@@ -156,7 +164,7 @@ pub(crate) fn new_app(browser_process_handler: Option<BrowserProcessHandler>) ->
 pub fn try_execute_subprocess() -> Option<i32> {
     let _ = api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
     let args = Args::new();
-    let mut app = VetraApp::new(None);
+    let mut app = VetraApp::new(None, crate::handlers::media::new_render_process_handler());
     let code = execute_process(
         Some(args.as_main_args()),
         Some(&mut app),

@@ -42,13 +42,14 @@ use tracing::{debug, error, info, trace, warn};
 use vetra_core::TextInputState;
 use vetra_core::normalize_url;
 use vetra_core::{
-    AppSettings, BrowserCommand, BrowserEvent, BrowserState, BrowsingHistory, ClosedTab,
-    FaviconCache, HistoryClearRange, HistoryEntryId, HistoryRetention, InternalPage, Language,
-    MAX_CLOSED_TABS, SavedSession, SavedWindowPlacement, SavedWindowSession, ScriptEngine,
-    ScriptLogLevel, ShortcutAction, ShortcutBindings, StyleSheet, TabHistoryDeltaPlan,
-    TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan, ToolbarItem, WindowControlsSide,
-    civil_datetime_from_unix_ms, days_from_civil, format_shortcut, format_wall_time,
-    is_recordable_history_url, map_key_to_us_qwerty, parse_stylesheet,
+    AppSettings, AwakeClock, BrowserCommand, BrowserEvent, BrowserState, BrowsingHistory,
+    ClosedTab, FaviconCache, HistoryClearRange, HistoryEntryId, HistoryRetention,
+    IdleUnloadTimeout, InternalPage, Language, MAX_CLOSED_TABS, SavedSession, SavedWindowPlacement,
+    SavedWindowSession, ScriptEngine, ScriptLogLevel, ShortcutAction, ShortcutBindings, StyleSheet,
+    TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan, ToolbarItem,
+    UnloadPolicy, WindowControlsSide, civil_datetime_from_unix_ms, days_from_civil,
+    format_shortcut, format_wall_time, is_recordable_history_url, map_key_to_us_qwerty,
+    parse_stylesheet,
 };
 use vetra_engine::{
     EngineEvent, EngineHostId, HostEngine, NavigationHistoryEntry, PumpWakeSignal, ViewportRect,
@@ -725,6 +726,9 @@ pub(super) enum CloseBatchKind {
     TabsOnly,
     /// Unload only the targeted tabs once every tab has approved leaving.
     UnloadTabs,
+    /// Background automatic idle/scripted tab unload: runs the same `request_close_tab` check,
+    /// silently declining and skipping any tab that triggers `beforeunload` without opening a modal.
+    AutoUnloadIdleTabs,
     /// Close the window once every tab has approved closing; keep all tabs intact on cancel.
     CloseWindow,
     /// Approve every tab in this window for a multi-window exit/restart; keep all tabs alive
@@ -897,8 +901,35 @@ struct VetraWindow {
     session_dirty_since: Option<Instant>,
     window_hub: Rc<RefCell<WindowHub>>,
     host_id: EngineHostId,
-    last_sweep: Instant,
+    awake_clock: AwakeClock,
+    last_sweep_awake: Duration,
     last_window_title: String,
+}
+
+pub(super) const DEFAULT_IDLE_UNLOAD_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+pub(super) fn resolve_effective_unload_policy(timeout: IdleUnloadTimeout) -> UnloadPolicy {
+    let mut policy = UnloadPolicy::from_timeout(timeout);
+    if policy.enabled
+        && let Some(ms) = std::env::var("VETRA_TEST_IDLE_UNLOAD_MS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+    {
+        policy.idle_unload_after = Duration::from_millis(ms);
+    }
+    policy
+}
+
+pub(super) fn idle_unload_sweep_interval() -> Duration {
+    if let Some(ms) = std::env::var("VETRA_TEST_IDLE_SWEEP_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        return Duration::from_millis(ms);
+    }
+    DEFAULT_IDLE_UNLOAD_SWEEP_INTERVAL
 }
 
 impl VetraWindow {
@@ -921,7 +952,10 @@ impl VetraWindow {
         let settings = AppSettings::load_from_file(&config.settings_path);
         let startup_system_window_frame = settings.system_window_frame;
         cx.set_reduce_motion(should_reduce_motion(&settings));
-        let mut state = BrowserState::with_tab_id_allocator(Default::default(), tab_id_allocator);
+        let mut state = BrowserState::with_tab_id_allocator(
+            resolve_effective_unload_policy(settings.idle_unload_timeout),
+            tab_id_allocator,
+        );
         state.set_language(settings.language);
         let existing_disk_session =
             SavedSession::load_from_file(&config.session_path).unwrap_or_default();
@@ -1312,7 +1346,8 @@ impl VetraWindow {
             session_dirty_since,
             window_hub,
             host_id,
-            last_sweep: Instant::now(),
+            awake_clock: AwakeClock::new(initial_now),
+            last_sweep_awake: Duration::ZERO,
             last_window_title: initial_window_title,
         }
     }

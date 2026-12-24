@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 use vetra_core::{
-    CivilDate, HistoryClearRange, HistoryEntryId, HistoryRetention, Language, ShortcutAction,
-    ShortcutBindings, ShortcutGroup, TabId, TabMinWidth,
+    CivilDate, HistoryClearRange, HistoryEntryId, HistoryRetention, IdleUnloadTimeout, Language,
+    ShortcutAction, ShortcutBindings, ShortcutGroup, TabId, TabMinWidth,
 };
 
 #[test]
@@ -230,6 +230,7 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         overlay_scrollbars: false,
                         language_select_open: false,
                         history_retention_select_open: false,
+                        idle_unload_select_open: false,
                         animations: true,
                         system_window_frame: false,
                         restore_previous_tabs: true,
@@ -237,6 +238,7 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         history_retention: HistoryRetention::Forever,
                         auto_hide_tabs: false,
                         auto_load_unloaded_tabs: true,
+                        idle_unload_timeout: IdleUnloadTimeout::Minutes30,
                         alt_click_toggle_tab_load: true,
                         middle_click_close_tab: true,
                         tab_drag_reorder: true,
@@ -273,6 +275,9 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         on_select_history_retention: Rc::new(|_, _, _| {}),
                         on_toggle_auto_hide: Box::new(|_, _, _| {}),
                         on_toggle_auto_load_unloaded: Box::new(|_, _, _| {}),
+                        on_toggle_idle_unload_select: Box::new(|_, _, _| {}),
+                        on_dismiss_idle_unload_select: Box::new(|_, _, _| {}),
+                        on_select_idle_unload_timeout: Rc::new(|_, _, _| {}),
                         on_toggle_alt_click_toggle_tab_load: Box::new(|_, _, _| {}),
                         on_toggle_middle_click_close_tab: Box::new(|_, _, _| {}),
                         on_toggle_tab_drag_reorder: Box::new(|_, _, _| {}),

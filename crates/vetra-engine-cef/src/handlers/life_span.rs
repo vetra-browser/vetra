@@ -121,6 +121,7 @@ wrap_life_span_handler! {
                     state.favicon_generations.remove(&self.tab_id);
                     state.tab_loads.remove(&self.tab_id);
                     state.fullscreen_tabs.remove(&self.tab_id);
+                    state.clear_tab_media_state(self.tab_id);
                     state.remove_tab_from_hide_queues(self.tab_id);
                     state.pending_closes.remove(&self.tab_id);
                     #[cfg(target_os = "windows")]

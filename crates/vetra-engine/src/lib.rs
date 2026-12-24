@@ -265,6 +265,10 @@ pub enum EngineEvent {
     FullscreenExitRequested {
         tab_id: TabId,
     },
+    MediaPlaybackChanged {
+        tab_id: TabId,
+        is_playing: bool,
+    },
     BeforeUnloadRequested {
         tab_id: TabId,
         is_reload: bool,

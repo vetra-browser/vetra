@@ -26,6 +26,14 @@ impl VetraWindow {
         if matches!(self.shortcut_edit, ShortcutEditState::Recording { .. }) {
             self.shortcut_edit = ShortcutEditState::Idle;
         }
+        if self.active_close_batch.as_ref().is_some_and(|b| {
+            b.kind == CloseBatchKind::AutoUnloadIdleTabs
+                && (b.waiting_tab == Some(id)
+                    || b.remaining.contains(&id)
+                    || b.approved.contains(&id))
+        }) {
+            self.cancel_close_batch(cx);
+        }
         let outcome = TabSwitchCtx {
             state: &mut self.state,
             select_state: &mut self.select_state,
@@ -324,14 +332,19 @@ impl VetraWindow {
         self.begin_close_batch(victims, CloseBatchKind::UnloadTabs, cx);
     }
 
-    fn finalize_unload_batch_tabs(
+    pub(super) fn finalize_unload_batch_tabs(
         &mut self,
         ids: &[TabId],
         restore_active: Option<TabId>,
+        is_auto: bool,
         cx: &mut Context<Self>,
     ) {
         let mut unloaded = Vec::new();
         for &id in ids {
+            if is_auto && self.state.active_tab == Some(id) {
+                self.engine.cancel_close_tab(id);
+                continue;
+            }
             if self.state.unload_tab(id) {
                 self.fullscreen.forget_tab(id);
                 let _ = self.engine.unload_tab(id);
@@ -343,7 +356,7 @@ impl VetraWindow {
         }
         let restore_target = restore_active
             .filter(|id| !unloaded.contains(id) && self.state.tabs.iter().any(|t| t.id == *id));
-        if let Some(target) = restore_target {
+        if !is_auto && let Some(target) = restore_target {
             if self.state.active_tab != Some(target) {
                 self.activate_tab(target, cx);
             }
@@ -355,11 +368,18 @@ impl VetraWindow {
             self.reconcile_content_fullscreen_with_active_tab();
             self.sync_active_tab_with_engine();
         }
-        if unloaded.len() == 1 {
+        if is_auto {
+            debug!(
+                count = unloaded.len(),
+                ids = ?unloaded,
+                "Auto-unloaded idle tabs"
+            );
+        } else if unloaded.len() == 1 {
             debug!(tab_id = ?unloaded[0], "Manually unloaded tab");
         } else {
             debug!(count = unloaded.len(), "Manually unloaded tabs");
         }
+        self.sync_session_persistence(Instant::now(), false);
         cx.notify();
     }
 
@@ -456,7 +476,10 @@ impl VetraWindow {
                     self.finalize_close_batch_tabs(&unique, cx);
                 }
                 CloseBatchKind::UnloadTabs => {
-                    self.finalize_unload_batch_tabs(&unique, self.state.active_tab, cx);
+                    self.finalize_unload_batch_tabs(&unique, self.state.active_tab, false, cx);
+                }
+                CloseBatchKind::AutoUnloadIdleTabs => {
+                    self.finalize_unload_batch_tabs(&unique, None, true, cx);
                 }
                 CloseBatchKind::ExitApproval => {
                     self.exit_approved_tabs = unique;
@@ -499,8 +522,12 @@ impl VetraWindow {
                         self.finalize_unload_batch_tabs(
                             &batch.approved,
                             batch.restore_active_tab,
+                            false,
                             cx,
                         );
+                    }
+                    CloseBatchKind::AutoUnloadIdleTabs => {
+                        self.finalize_unload_batch_tabs(&batch.approved, None, true, cx);
                     }
                     CloseBatchKind::ExitApproval => {
                         self.exit_approved_tabs = batch.approved;

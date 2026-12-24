@@ -260,6 +260,28 @@ wrap_display_handler! {
                 notify_pump_wake_ui(&self.pump_wake);
             }
         }
+
+        fn on_media_access_change(
+            &self,
+            browser: Option<&mut Browser>,
+            has_video_access: ::std::os::raw::c_int,
+            has_audio_access: ::std::os::raw::c_int,
+        ) {
+            {
+                let state = self.shared.lock().expect("cef state lock");
+                if !is_current_tab_browser(&state, self.tab_id, browser) {
+                    return;
+                }
+            }
+            let has_access = has_video_access != 0 || has_audio_access != 0;
+            if crate::handlers::media::record_media_capture_change(
+                &self.shared,
+                self.tab_id,
+                has_access,
+            ) {
+                notify_pump_wake_ui(&self.pump_wake);
+            }
+        }
     }
 }
 

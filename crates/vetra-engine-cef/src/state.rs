@@ -188,6 +188,9 @@ pub(crate) struct SharedState {
     pub(crate) favicon_generations: HashMap<TabId, u64>,
     pub(crate) tab_loads: HashMap<TabId, TabLoadTracker>,
     pub(crate) fullscreen_tabs: HashSet<TabId>,
+    pub(crate) playing_media_frames: HashMap<TabId, HashSet<String>>,
+    pub(crate) media_capture_tabs: HashSet<TabId>,
+    pub(crate) reported_media_playing: HashSet<TabId>,
     pub(crate) intercepted_shortcuts: HashSet<String>,
     pub(crate) pending_hide_until: HashMap<TabId, std::time::Instant>,
     pub(crate) pending_closes: HashSet<TabId>,
@@ -214,6 +217,9 @@ impl SharedState {
             favicon_generations: HashMap::new(),
             tab_loads: HashMap::new(),
             fullscreen_tabs: HashSet::new(),
+            playing_media_frames: HashMap::new(),
+            media_capture_tabs: HashSet::new(),
+            reported_media_playing: HashSet::new(),
             intercepted_shortcuts: HashSet::new(),
             pending_hide_until: HashMap::new(),
             pending_closes: HashSet::new(),
@@ -243,6 +249,35 @@ impl SharedState {
         for host in self.hosts.values_mut() {
             host.pending_hide_until.remove(&tab_id);
         }
+    }
+
+    pub(crate) fn sync_tab_media_playing(&mut self, tab_id: TabId) -> bool {
+        let has_frames = self
+            .playing_media_frames
+            .get(&tab_id)
+            .is_some_and(|frames| !frames.is_empty());
+        let has_capture = self.media_capture_tabs.contains(&tab_id);
+        let is_playing = has_frames || has_capture;
+        let was_playing = self.reported_media_playing.contains(&tab_id);
+        if is_playing == was_playing {
+            return false;
+        }
+        if is_playing {
+            self.reported_media_playing.insert(tab_id);
+        } else {
+            self.reported_media_playing.remove(&tab_id);
+        }
+        self.push_event_for_tab(
+            tab_id,
+            EngineEvent::MediaPlaybackChanged { tab_id, is_playing },
+        );
+        true
+    }
+
+    pub(crate) fn clear_tab_media_state(&mut self, tab_id: TabId) {
+        self.playing_media_frames.remove(&tab_id);
+        self.media_capture_tabs.remove(&tab_id);
+        self.reported_media_playing.remove(&tab_id);
     }
 }
 
@@ -385,6 +420,8 @@ pub(crate) fn record_frame_load_start(
         tracker.can_go_back = back;
         tracker.can_go_forward = forward;
     }
+    state.playing_media_frames.remove(&tab_id);
+    let _ = state.sync_tab_media_playing(tab_id);
     emit_tab_load_if_changed(&mut state, tab_id)
 }
 

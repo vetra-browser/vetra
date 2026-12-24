@@ -5,6 +5,7 @@ use crate::shortcuts::{
     split_shortcut_list,
 };
 use crate::storage::write_atomic;
+use crate::tabs::IdleUnloadTimeout;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -205,6 +206,7 @@ pub struct AppSettings {
     pub unload_background_tabs_on_startup: bool,
     pub history_retention: HistoryRetention,
     pub auto_load_unloaded_tabs: bool,
+    pub idle_unload_timeout: IdleUnloadTimeout,
     pub alt_click_toggle_tab_load: bool,
     pub middle_click_close_tab: bool,
     pub tab_drag_reorder: bool,
@@ -231,6 +233,7 @@ impl Default for AppSettings {
             unload_background_tabs_on_startup: false,
             history_retention: HistoryRetention::default(),
             auto_load_unloaded_tabs: true,
+            idle_unload_timeout: IdleUnloadTimeout::default(),
             alt_click_toggle_tab_load: true,
             middle_click_close_tab: true,
             tab_drag_reorder: true,
@@ -310,6 +313,10 @@ impl AppSettings {
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.auto_load_unloaded_tabs = parsed;
+                } else if key == "idle_unload_timeout"
+                    && let Some(parsed) = IdleUnloadTimeout::parse_config_key(value)
+                {
+                    settings.idle_unload_timeout = parsed;
                 } else if key == "alt_click_toggle_tab_load"
                     && let Ok(parsed) = parse_bool(value)
                 {
@@ -409,7 +416,7 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
-            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\n",
+            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\n",
             self.language.code(),
             self.animations,
             self.system_window_frame,
@@ -418,6 +425,7 @@ impl AppSettings {
             self.unload_background_tabs_on_startup,
             self.history_retention.config_key(),
             self.auto_load_unloaded_tabs,
+            self.idle_unload_timeout.config_key(),
             self.alt_click_toggle_tab_load,
             self.middle_click_close_tab,
             self.tab_drag_reorder,
@@ -626,6 +634,7 @@ mod tests {
             unload_background_tabs_on_startup: true,
             history_retention: HistoryRetention::Month1,
             auto_load_unloaded_tabs: true,
+            idle_unload_timeout: super::IdleUnloadTimeout::Hour1,
             alt_click_toggle_tab_load: true,
             middle_click_close_tab: true,
             tab_drag_reorder: true,
@@ -655,6 +664,7 @@ mod tests {
             unload_background_tabs_on_startup: false,
             history_retention: HistoryRetention::Never,
             auto_load_unloaded_tabs: false,
+            idle_unload_timeout: super::IdleUnloadTimeout::Never,
             alt_click_toggle_tab_load: false,
             middle_click_close_tab: false,
             tab_drag_reorder: false,

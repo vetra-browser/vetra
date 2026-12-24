@@ -351,6 +351,7 @@ impl CefEngine {
                 state.favicon_generations.remove(&tab_id);
                 state.tab_loads.remove(&tab_id);
                 state.fullscreen_tabs.remove(&tab_id);
+                state.clear_tab_media_state(tab_id);
             }
             (state.browsers.get(&tab_id).cloned(), recreating, stale_cb)
         };
@@ -468,6 +469,7 @@ impl CefEngine {
                 state.favicon_generations.remove(&tab_id);
                 state.tab_loads.remove(&tab_id);
                 state.fullscreen_tabs.remove(&tab_id);
+                state.clear_tab_media_state(tab_id);
                 state.remove_tab_from_hide_queues(tab_id);
                 state.pending_user_closes.remove(&tab_id);
                 state.push_event_for_tab(tab_id, EngineEvent::TabCloseApproved { tab_id });

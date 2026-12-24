@@ -198,6 +198,8 @@ impl VetraWindow {
             }
         }
         self.settings = loaded;
+        self.state.unload_policy =
+            resolve_effective_unload_policy(self.settings.idle_unload_timeout);
 
         if shortcuts_changed {
             self.shortcut_edit = ShortcutEditState::Idle;
@@ -658,6 +660,22 @@ impl VetraWindow {
             return;
         }
         self.settings.auto_load_unloaded_tabs = enabled;
+        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
+            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_idle_unload_timeout(
+        &mut self,
+        timeout: IdleUnloadTimeout,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.idle_unload_timeout == timeout {
+            return;
+        }
+        self.settings.idle_unload_timeout = timeout;
+        self.state.unload_policy = resolve_effective_unload_policy(timeout);
         if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
             warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
         }

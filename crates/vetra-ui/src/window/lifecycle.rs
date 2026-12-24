@@ -728,9 +728,25 @@ impl VetraWindow {
                     let _ = self.engine.exit_fullscreen(exit_tab, will_resize);
                     needs_redraw = true;
                 }
+                EngineEvent::MediaPlaybackChanged { tab_id, is_playing } => {
+                    if self.state.set_tab_playing_media(tab_id, is_playing) {
+                        debug!(?tab_id, is_playing, "Tab media playback state changed");
+                    }
+                }
                 EngineEvent::BeforeUnloadRequested { tab_id, is_reload } => {
+                    let is_auto_unload = self.active_close_batch.as_ref().is_some_and(|b| {
+                        b.kind == CloseBatchKind::AutoUnloadIdleTabs
+                            && b.waiting_tab == Some(tab_id)
+                    });
                     if !self.state.tabs.iter().any(|t| t.id == tab_id) {
                         let _ = self.engine.respond_before_unload(tab_id, true);
+                    } else if is_auto_unload {
+                        debug!(?tab_id, "Auto-unload skipped tab requesting beforeunload");
+                        let _ = self.engine.respond_before_unload(tab_id, false);
+                        if let Some(batch) = self.active_close_batch.as_mut() {
+                            batch.waiting_tab = None;
+                        }
+                        self.advance_close_batch(cx);
                     } else {
                         if self.state.active_tab != Some(tab_id) {
                             self.activate_tab(tab_id, cx);
@@ -759,7 +775,17 @@ impl VetraWindow {
                         self.active_before_unload_tab = None;
                         self.dismiss_modal_confirm_dialog(cx);
                     }
-                    if self
+                    let is_auto_waiting = self.active_close_batch.as_ref().is_some_and(|b| {
+                        b.kind == CloseBatchKind::AutoUnloadIdleTabs
+                            && b.waiting_tab == Some(tab_id)
+                    });
+                    if is_auto_waiting {
+                        if let Some(batch) = self.active_close_batch.as_mut() {
+                            batch.waiting_tab = None;
+                        }
+                        self.finalize_unload_batch_tabs(&[tab_id], None, true, cx);
+                        self.advance_close_batch(cx);
+                    } else if self
                         .active_close_batch
                         .as_ref()
                         .is_some_and(|b| b.waiting_tab == Some(tab_id))
@@ -854,17 +880,22 @@ impl VetraWindow {
             }
         }
 
-        // 4. Periodic idle tab unload sweep (every 5 seconds when automatic unload is enabled).
+        // 4. Advance active awake clock (excluding OS sleep/hibernation gaps) and run periodic
+        //    idle tab unload sweeps once per awake minute through the shared beforeunload pipeline.
         let now = Instant::now();
+        let awake_now = self.awake_clock.tick(now);
+        self.state.set_awake_elapsed(awake_now);
+
+        let sweep_interval = idle_unload_sweep_interval();
         if self.state.unload_policy.enabled
-            && now.saturating_duration_since(self.last_sweep) >= Duration::from_secs(5)
+            && self.active_close_batch.is_none()
+            && self.active_before_unload_tab.is_none()
+            && awake_now.saturating_sub(self.last_sweep_awake) >= sweep_interval
         {
-            self.last_sweep = now;
-            let unloaded = self.state.sweep_idle_tabs(now);
-            if !unloaded.is_empty() {
-                for id in &unloaded {
-                    let _ = self.engine.unload_tab(*id);
-                }
+            self.last_sweep_awake = awake_now;
+            let candidates = self.state.collect_idle_unload_candidates();
+            if !candidates.is_empty() {
+                self.begin_close_batch(candidates, CloseBatchKind::AutoUnloadIdleTabs, cx);
                 needs_redraw = true;
             }
         }

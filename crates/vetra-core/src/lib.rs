@@ -44,8 +44,9 @@ pub use style::{
     parse_stylesheet, parse_theme_with_defaults,
 };
 pub use tabs::{
-    BrowserState, ClosedTab, MAX_CLOSED_TABS, MAX_TAB_HISTORY_ENTRIES, Tab, TabEngineNavBridge,
-    TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan, UnloadPolicy,
+    AwakeClock, BrowserState, ClosedTab, IdleUnloadTimeout, MAX_CLOSED_TABS,
+    MAX_TAB_HISTORY_ENTRIES, SLEEP_GAP_THRESHOLD, Tab, TabEngineNavBridge, TabHistoryDeltaPlan,
+    TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan, UnloadPolicy,
 };
 pub use text_input::TextInputState;
 pub use url::{InternalPage, normalize_favicon_url_key, normalize_url, url_origin_key};

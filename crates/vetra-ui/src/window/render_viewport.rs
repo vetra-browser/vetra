@@ -397,6 +397,9 @@ impl VetraWindow {
                         history_retention_select_open: self
                             .select_state
                             .is_open("setting-history-retention-select"),
+                        idle_unload_select_open: self
+                            .select_state
+                            .is_open("setting-idle-unload-select"),
                         animations: self.settings.animations,
                         system_window_frame: self.settings.system_window_frame,
                         restore_previous_tabs: self.settings.restore_previous_tabs,
@@ -406,6 +409,7 @@ impl VetraWindow {
                         history_retention: self.settings.history_retention,
                         auto_hide_tabs: self.settings.auto_hide_tabs,
                         auto_load_unloaded_tabs: self.settings.auto_load_unloaded_tabs,
+                        idle_unload_timeout: self.settings.idle_unload_timeout,
                         alt_click_toggle_tab_load: self.settings.alt_click_toggle_tab_load,
                         middle_click_close_tab: self.settings.middle_click_close_tab,
                         tab_drag_reorder: self.settings.tab_drag_reorder,
@@ -563,6 +567,27 @@ impl VetraWindow {
                                 cx,
                             );
                         })),
+                        on_toggle_idle_unload_select: Box::new(cx.listener(
+                            |this, _, window, cx| {
+                                this.address.blur();
+                                this.settings_search.blur();
+                                this.shortcut_edit = ShortcutEditState::Idle;
+                                this.focus_handle.focus(window, cx);
+                                this.select_state.toggle("setting-idle-unload-select");
+                                cx.notify();
+                            },
+                        )),
+                        on_dismiss_idle_unload_select: Box::new(cx.listener(|this, _, _, cx| {
+                            if this.select_state.dismiss() {
+                                cx.notify();
+                            }
+                        })),
+                        on_select_idle_unload_timeout: Rc::new(cx.listener(
+                            |this, &timeout, _, cx| {
+                                this.select_state.dismiss();
+                                this.set_idle_unload_timeout(timeout, cx);
+                            },
+                        )),
                         on_toggle_alt_click_toggle_tab_load: Box::new(cx.listener(
                             |this, _, _, cx| {
                                 this.set_alt_click_toggle_tab_load(

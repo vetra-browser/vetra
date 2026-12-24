@@ -3835,3 +3835,20 @@ fn recently_closed_stack_orders_tabs_and_windows_lifo_skips_blank_and_caps() {
         other => panic!("expected most recent tab, got {other:?}"),
     }
 }
+
+#[test]
+fn idle_unload_sweep_defaults_to_one_minute_and_30_minute_policy() {
+    use super::{DEFAULT_IDLE_UNLOAD_SWEEP_INTERVAL, resolve_effective_unload_policy};
+    use vetra_core::IdleUnloadTimeout;
+
+    assert_eq!(DEFAULT_IDLE_UNLOAD_SWEEP_INTERVAL, Duration::from_secs(60));
+    let default_policy = resolve_effective_unload_policy(IdleUnloadTimeout::default());
+    assert!(default_policy.enabled);
+    assert_eq!(
+        default_policy.idle_unload_after,
+        Duration::from_secs(30 * 60)
+    );
+
+    let never_policy = resolve_effective_unload_policy(IdleUnloadTimeout::Never);
+    assert!(!never_policy.enabled);
+}

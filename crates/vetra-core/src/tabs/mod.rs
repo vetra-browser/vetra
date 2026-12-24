@@ -4,7 +4,7 @@ mod unload;
 pub use navigation::{
     MAX_TAB_HISTORY_ENTRIES, TabEngineNavBridge, TabHistoryDeltaPlan, TabHistoryItem, TabUrlNavPlan,
 };
-pub use unload::UnloadPolicy;
+pub use unload::{AwakeClock, IdleUnloadTimeout, SLEEP_GAP_THRESHOLD, UnloadPolicy};
 
 use crate::i18n::Language;
 use crate::url::{InternalPage, url_origin_key};
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TabId(pub u64);
@@ -44,6 +44,10 @@ pub struct Tab {
     pub engine_bridge: Option<TabEngineNavBridge>,
     #[serde(skip)]
     pub favicon_png: Option<Arc<[u8]>>,
+    #[serde(skip)]
+    pub is_playing_media: bool,
+    #[serde(skip)]
+    pub last_active_awake: Duration,
     #[serde(skip, default = "Instant::now")]
     pub last_active_at: Instant,
 }
@@ -87,6 +91,8 @@ impl Tab {
             nav_index: 0,
             engine_bridge: None,
             favicon_png: None,
+            is_playing_media: false,
+            last_active_awake: Duration::ZERO,
             last_active_at: Instant::now(),
         }
     }
@@ -102,6 +108,7 @@ impl Tab {
     pub(crate) fn mark_unloaded(&mut self) {
         self.lifecycle = TabLifecycle::Unloaded;
         self.is_loading = false;
+        self.is_playing_media = false;
         self.clear_engine_bridge();
     }
 
@@ -143,6 +150,7 @@ pub struct BrowserState {
     pub unload_policy: UnloadPolicy,
     pub hidden_panels: HashSet<String>,
     pub language: Language,
+    awake_elapsed: Duration,
 }
 
 impl Default for BrowserState {
@@ -162,6 +170,7 @@ impl BrowserState {
             unload_policy,
             hidden_panels: HashSet::new(),
             language: Language::default(),
+            awake_elapsed: Duration::ZERO,
         }
     }
 
@@ -194,6 +203,7 @@ impl BrowserState {
     ) -> TabId {
         let id = self.alloc_tab_id();
         let mut tab = Tab::new_localized(id, url, self.language);
+        tab.last_active_awake = self.awake_elapsed;
         if activate {
             tab.lifecycle = TabLifecycle::Active;
             tab.last_active_at = Instant::now();
@@ -238,6 +248,7 @@ impl BrowserState {
         dup.nav_entries = nav_entries;
         dup.nav_index = nav_index;
         dup.sync_nav_flags();
+        dup.last_active_awake = self.awake_elapsed;
         if activate {
             dup.lifecycle = TabLifecycle::Active;
             dup.last_active_at = Instant::now();
@@ -253,8 +264,7 @@ impl BrowserState {
         Some(new_id)
     }
 
-    /// Activates a tab and returns the list of tab IDs that must be unloaded
-    /// immediately to satisfy `unload_policy.max_live_tabs`.
+    /// Activates a tab.
     pub fn activate_tab(&mut self, id: TabId) -> Vec<TabId> {
         self.activate_tab_with_policy(id, true)
     }
@@ -267,9 +277,11 @@ impl BrowserState {
             return Vec::new();
         }
         let now = Instant::now();
+        let awake_now = self.awake_elapsed;
         for tab in &mut self.tabs {
             if tab.id == id {
                 tab.last_active_at = now;
+                tab.last_active_awake = awake_now;
                 if tab.is_internal()
                     || tab.lifecycle != TabLifecycle::Unloaded
                     || auto_load_unloaded
@@ -279,10 +291,11 @@ impl BrowserState {
             } else if tab.lifecycle == TabLifecycle::Active {
                 tab.lifecycle = TabLifecycle::Loaded;
                 tab.last_active_at = now;
+                tab.last_active_awake = awake_now;
             }
         }
         self.active_tab = Some(id);
-        self.enforce_live_limit()
+        Vec::new()
     }
 
     /// Explicitly transitions the currently selected `active_tab` to `TabLifecycle::Active`
@@ -294,20 +307,22 @@ impl BrowserState {
     }
 
     /// Transitions a web tab from `Unloaded` to `Active` (if currently selected) or `Loaded`
-    /// (if in the background), enforcing `max_live_tabs`.
+    /// (if in the background).
     pub fn load_tab_in_place(&mut self, id: TabId) -> Option<Vec<TabId>> {
         let is_selected = self.active_tab == Some(id);
+        let awake_now = self.awake_elapsed;
         let tab = self.tabs.iter_mut().find(|t| t.id == id)?;
         if tab.is_internal() {
             return None;
         }
         tab.last_active_at = Instant::now();
+        tab.last_active_awake = awake_now;
         tab.lifecycle = if is_selected {
             TabLifecycle::Active
         } else {
             TabLifecycle::Loaded
         };
-        Some(self.enforce_live_limit())
+        Some(Vec::new())
     }
 
     fn record_closed_tab(&mut self, index: usize, tab: &Tab) {
@@ -349,6 +364,7 @@ impl BrowserState {
         } else {
             tab.sync_nav_flags();
         }
+        tab.last_active_awake = self.awake_elapsed;
         if activate {
             tab.lifecycle = TabLifecycle::Active;
             tab.last_active_at = Instant::now();
@@ -542,7 +558,6 @@ mod tests {
 
         let mut state = BrowserState::new(UnloadPolicy {
             enabled: true,
-            max_live_tabs: 1,
             idle_unload_after: Duration::from_secs(0),
             protect_pinned: true,
         });
@@ -572,7 +587,6 @@ mod tests {
 
         let mut state = BrowserState::new(UnloadPolicy {
             enabled: true,
-            max_live_tabs: 1,
             idle_unload_after: Duration::from_secs(0),
             protect_pinned: true,
         });
@@ -599,7 +613,6 @@ mod tests {
     fn internal_tabs_default_to_english_titles_and_are_never_unloaded() {
         let mut state = BrowserState::new(UnloadPolicy {
             enabled: true,
-            max_live_tabs: 2,
             idle_unload_after: Duration::from_secs(0),
             protect_pinned: true,
         });
@@ -634,7 +647,8 @@ mod tests {
             TabLifecycle::Loaded
         );
 
-        let swept = state.sweep_idle_tabs(Instant::now() + Duration::from_secs(60));
+        state.advance_awake_time(Duration::from_secs(60));
+        let swept = state.sweep_idle_tabs();
         assert!(swept.is_empty());
     }
 
@@ -672,7 +686,6 @@ mod tests {
     fn retains_favicon_across_same_origin_and_unload_but_clears_on_cross_origin() {
         let mut state = BrowserState::new(UnloadPolicy {
             enabled: true,
-            max_live_tabs: 1,
             idle_unload_after: Duration::from_secs(60),
             protect_pinned: true,
         });
@@ -692,6 +705,7 @@ mod tests {
         );
 
         let _t2 = state.open_tab("https://example.org", true);
+        assert!(state.unload_tab(t1));
         assert_eq!(state.tab_mut(t1).unwrap().lifecycle, TabLifecycle::Unloaded);
         assert_eq!(
             state.tab_mut(t1).unwrap().favicon_png.as_deref(),
