@@ -38,14 +38,21 @@ pub fn unique_work_dir(label: &str) -> PathBuf {
 pub struct SmokeWorkDir {
     root: PathBuf,
     profile_dir: PathBuf,
+    popups_dir: PathBuf,
 }
 
 impl SmokeWorkDir {
     pub fn new(label: &str) -> Self {
         let root = unique_work_dir(label);
         let profile_dir = root.join("profile");
+        let popups_dir = root.join("popups");
         std::fs::create_dir_all(&profile_dir).expect("create temp profile dir");
-        Self { root, profile_dir }
+        std::fs::create_dir_all(&popups_dir).expect("create temp popups dir");
+        Self {
+            root,
+            profile_dir,
+            popups_dir,
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -54,6 +61,10 @@ impl SmokeWorkDir {
 
     pub fn profile_dir(&self) -> &Path {
         &self.profile_dir
+    }
+
+    pub fn popups_dir(&self) -> &Path {
+        &self.popups_dir
     }
 
     pub fn write_profile(&self, filename: &str, content: impl AsRef<[u8]>) {
@@ -122,6 +133,7 @@ impl VetraSession {
             .args(args)
             .env("VETRA_ENGINE", engine)
             .env("VETRA_TEST_BACKGROUND", "1")
+            .env("VETRA_TEST_POPUP_DIR", work_dir.popups_dir())
             .env("VETRA_LOG", "debug")
             .env("VETRA_PROFILE_DIR", work_dir.profile_dir())
             .stdout(Stdio::from(stdout_file))
@@ -633,6 +645,154 @@ pub fn post_left_click(hwnd: windows_sys::Win32::Foundation::HWND, x: i32, y: i3
         let _ = PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON_WPARAM, lparam);
         let _ = PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam);
     }
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone)]
+pub struct PopupMenuItemSnapshot {
+    pub id: String,
+    pub label: String,
+    pub subtitle: String,
+    pub disabled: bool,
+    pub center_x_px: i32,
+    pub center_y_px: i32,
+    pub width_px: i32,
+    pub height_px: i32,
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone)]
+pub struct PopupMenuSnapshot {
+    pub client_w_px: i32,
+    pub client_h_px: i32,
+    pub scale_factor: f32,
+    pub one_line_items: usize,
+    pub two_line_items: usize,
+    pub dividers: usize,
+    pub items: Vec<PopupMenuItemSnapshot>,
+}
+
+#[cfg(target_os = "windows")]
+impl PopupMenuSnapshot {
+    pub fn find_item(&self, id_or_label: &str) -> Option<&PopupMenuItemSnapshot> {
+        self.items
+            .iter()
+            .find(|item| item.id == id_or_label || item.label == id_or_label)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn parse_popup_menu_snapshot(raw: &str) -> Option<PopupMenuSnapshot> {
+    let mut client_w_px = None;
+    let mut client_h_px = None;
+    let mut scale_factor = None;
+    let mut one_line_items = 0usize;
+    let mut two_line_items = 0usize;
+    let mut dividers = 0usize;
+    let mut items = Vec::new();
+
+    for line in raw.lines() {
+        let mut parts = line.split('\t');
+        match parts.next()? {
+            "size" => {
+                client_w_px = parts.next()?.parse().ok();
+                client_h_px = parts.next()?.parse().ok();
+                scale_factor = parts.next()?.parse().ok();
+                one_line_items = parts.next()?.parse().ok()?;
+                two_line_items = parts.next()?.parse().ok()?;
+                dividers = parts.next()?.parse().ok()?;
+            }
+            "item" => {
+                let id = parts.next()?.to_string();
+                let label = parts.next()?.to_string();
+                let subtitle = parts.next()?.to_string();
+                let disabled = parts.next()? != "0";
+                let center_x_px = parts.next()?.parse().ok()?;
+                let center_y_px = parts.next()?.parse().ok()?;
+                let width_px = parts.next()?.parse().ok()?;
+                let height_px = parts.next()?.parse().ok()?;
+                items.push(PopupMenuItemSnapshot {
+                    id,
+                    label,
+                    subtitle,
+                    disabled,
+                    center_x_px,
+                    center_y_px,
+                    width_px,
+                    height_px,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if items.is_empty() {
+        return None;
+    }
+    Some(PopupMenuSnapshot {
+        client_w_px: client_w_px?,
+        client_h_px: client_h_px?,
+        scale_factor: scale_factor?,
+        one_line_items,
+        two_line_items,
+        dividers,
+        items,
+    })
+}
+
+/// Forces a fresh `WM_PAINT` on an open `PopupShell` `HWND` and reads its live rendered
+/// `MenuItem` layout snapshot (eliminating hardcoded Y coordinates and item counts in smoke tests).
+#[cfg(target_os = "windows")]
+pub fn read_popup_menu_snapshot(
+    work_dir: &SmokeWorkDir,
+    menu_hwnd: windows_sys::Win32::Foundation::HWND,
+) -> PopupMenuSnapshot {
+    let hwnd_usize = menu_hwnd as usize;
+    let snapshot_path = work_dir
+        .popups_dir()
+        .join(format!("popup_{hwnd_usize}.tsv"));
+    let _ = std::fs::remove_file(&snapshot_path);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        pump_window_paint(menu_hwnd);
+        if let Ok(raw) = std::fs::read_to_string(&snapshot_path)
+            && let Some(snapshot) = parse_popup_menu_snapshot(&raw)
+        {
+            return snapshot;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!(
+        "timed out waiting for PopupShell snapshot at {} for menu HWND {menu_hwnd:?}",
+        snapshot_path.display()
+    );
+}
+
+/// Looks up a `MenuItem` in `menu_hwnd` by semantic `ElementId` or visible label, verifies it is
+/// enabled, and posts a left-click to its exact rendered hitbox center.
+#[cfg(target_os = "windows")]
+pub fn click_popup_menu_item(
+    work_dir: &SmokeWorkDir,
+    menu_hwnd: windows_sys::Win32::Foundation::HWND,
+    id_or_label: &str,
+) -> PopupMenuItemSnapshot {
+    let snapshot = read_popup_menu_snapshot(work_dir, menu_hwnd);
+    let item = snapshot
+        .find_item(id_or_label)
+        .unwrap_or_else(|| {
+            panic!(
+                "popup menu item {id_or_label:?} not found in {menu_hwnd:?}; rendered items: {:?}",
+                snapshot.items
+            )
+        })
+        .clone();
+    assert!(
+        !item.disabled,
+        "popup menu item {id_or_label:?} is disabled in {menu_hwnd:?}: {item:?}"
+    );
+    post_left_click(menu_hwnd, item.center_x_px, item.center_y_px);
+    item
 }
 
 #[cfg(target_os = "windows")]

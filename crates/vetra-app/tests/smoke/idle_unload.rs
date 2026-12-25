@@ -343,9 +343,10 @@ window.addEventListener('beforeunload', (e) => {
 fn tab_audio_icon_and_context_menu_mute_live_cef_audio_without_pausing_or_activating_background_tab()
  {
     use crate::common::{
-        LocalHttpServer, SmokeWorkDir, VetraSession, assert_no_fatal_logs, client_dims,
-        find_cef_widget_child_hwnd, find_live_gpui_window_hwnd, find_secondary_gpui_window_hwnd,
-        lock_live_smoke, post_left_click, post_right_click, pump_window_paint, read_window_title,
+        LocalHttpServer, SmokeWorkDir, VetraSession, assert_no_fatal_logs, click_popup_menu_item,
+        client_dims, find_cef_widget_child_hwnd, find_live_gpui_window_hwnd,
+        find_secondary_gpui_window_hwnd, lock_live_smoke, post_left_click, post_right_click,
+        pump_window_paint, read_window_title,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -567,8 +568,8 @@ window.addEventListener('click', startTone);
         work_dir.read_profile("vetra.log")
     );
 
-    // 3. Right-click audible Tab 0 -> context menu opens with top "Mute tab" row (14 items = 486px height);
-    //    click row 1 (logical y = 21 out of 486) -> mutes TabId(1) again!
+    // 3. Right-click audible Tab 0 -> context menu opens with "Mute tab" (`tab-ctx-mute`);
+    //    look up and click it dynamically -> mutes TabId(1) again!
     pump_window_paint(gpui_hwnd);
     post_right_click(
         gpui_hwnd,
@@ -592,15 +593,8 @@ window.addEventListener('click', startTone);
         !menu_hwnd.is_null(),
         "expected audible TabContextMenuView popup"
     );
-    let (mw, mh) = client_dims(menu_hwnd);
-    let menu_scale = (mh as f32 / 486.0).max(0.5);
-    pump_window_paint(menu_hwnd);
     let log_len_before_ctx_click = work_dir.read_profile("vetra.log").len();
-    post_left_click(
-        menu_hwnd,
-        (mw / 2).max(16),
-        (21.0 * menu_scale).round() as i32,
-    );
+    click_popup_menu_item(&work_dir, menu_hwnd, "tab-ctx-mute");
     let ctx_mute_deadline = Instant::now() + Duration::from_secs(4);
     let mut muted_via_context_menu = false;
     while Instant::now() < ctx_mute_deadline {

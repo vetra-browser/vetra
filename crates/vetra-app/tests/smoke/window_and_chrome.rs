@@ -6,9 +6,9 @@ use crate::common::find_live_gpui_window_hwnd;
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
 use crate::common::{
-    LocalHttpServer, client_dims, find_all_gpui_window_hwnds, find_cef_widget_child_hwnd,
-    find_secondary_gpui_window_hwnd, post_left_click, post_right_click, pump_window_paint,
-    read_window_title, window_rect,
+    LocalHttpServer, click_popup_menu_item, client_dims, find_all_gpui_window_hwnds,
+    find_cef_widget_child_hwnd, find_secondary_gpui_window_hwnd, post_left_click, post_right_click,
+    pump_window_paint, read_window_title, window_rect,
 };
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
@@ -1262,15 +1262,7 @@ fn toolbar_customize_mode_keeps_cef_viewport_stationary() {
     let mut palette_hwnd = std::ptr::null_mut();
     let mut rect_during = rect_before;
     if !ctx_menu_hwnd.is_null() {
-        let (_mw, mh) = client_dims(ctx_menu_hwnd);
-        // 1 item (32) + padding/border (10) = 42 logical px.
-        let popup_scale = (mh as f32 / 42.0).max(0.5);
-        pump_window_paint(ctx_menu_hwnd);
-        post_left_click(
-            ctx_menu_hwnd,
-            (_mw / 2).max(16),
-            (21.0 * popup_scale).round() as i32,
-        );
+        click_popup_menu_item(&work_dir, ctx_menu_hwnd, "toolbar-menu-customize");
         let palette_deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < palette_deadline {
             unsafe {

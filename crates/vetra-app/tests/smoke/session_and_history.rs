@@ -1,8 +1,9 @@
 #[cfg(all(feature = "cef", target_os = "windows"))]
 use crate::common::{
-    LocalHttpServer, SmokeWorkDir, VetraSession, assert_no_fatal_logs, client_dims,
-    find_cef_widget_child_hwnd, find_live_gpui_window_hwnd, find_secondary_gpui_window_hwnd,
-    lock_live_smoke, post_left_click, post_right_click, pump_window_paint, read_window_title,
+    LocalHttpServer, SmokeWorkDir, VetraSession, assert_no_fatal_logs, click_popup_menu_item,
+    client_dims, find_cef_widget_child_hwnd, find_live_gpui_window_hwnd,
+    find_secondary_gpui_window_hwnd, lock_live_smoke, post_left_click, post_right_click,
+    pump_window_paint, read_popup_menu_snapshot, read_window_title,
 };
 #[cfg(all(feature = "cef", target_os = "windows"))]
 use std::sync::Arc;
@@ -349,13 +350,10 @@ fn tab_context_menu_unloads_active_tab_to_placeholder_reloads_and_respects_auto_
     }
     let opened_menu_1 = !menu_hwnd.is_null();
 
-    // Click "Unload tab" (item 5 after 1 divider: center at logical y = 156 out of 486 total height).
+    // Click "Unload tab" dynamically by item ID in the live rendered context menu.
     let mut unloaded_active_to_placeholder = false;
     if opened_menu_1 {
-        let (mw, mh) = client_dims(menu_hwnd);
-        let scale = (mh as f32 / 486.0).max(0.5);
-        pump_window_paint(menu_hwnd);
-        post_left_click(menu_hwnd, (mw / 2).max(16), (156.0 * scale).round() as i32);
+        click_popup_menu_item(&work_dir, menu_hwnd, "tab-ctx-unload");
         let unload_deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < unload_deadline {
             unsafe {
@@ -395,9 +393,7 @@ fn tab_context_menu_unloads_active_tab_to_placeholder_reloads_and_respects_auto_
         }
         if !menu2.is_null() {
             let (mw, mh) = client_dims(menu2);
-            let scale = (mh as f32 / 486.0).max(0.5);
-            pump_window_paint(menu2);
-            post_left_click(menu2, (mw / 2).max(16), (21.0 * scale).round() as i32);
+            click_popup_menu_item(&work_dir, menu2, "tab-ctx-reload");
             let wake_deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < wake_deadline {
                 unsafe {
@@ -583,15 +579,15 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
     let mut opened_settings_tab = false;
     if !menu1_hwnd.is_null() {
         menu1_dims = client_dims(menu1_hwnd);
-        // 8 items (8 * 32 = 256) + 3 dividers (3 * 7 = 21) + padding/border (10) = 287 logical px.
-        let popup_scale = (menu1_dims.1 as f32 / 287.0).max(0.5);
-        expected_menu_height_px = (287.0 * popup_scale).round() as i32;
-        pump_window_paint(menu1_hwnd);
-        post_left_click(
-            menu1_hwnd,
-            (menu1_dims.0 / 2).max(16),
-            (124.0 * popup_scale).round() as i32,
+        let menu1_snap = read_popup_menu_snapshot(&work_dir, menu1_hwnd);
+        let expected_logical_h = vetra_ui::widgets::menu_popup_height_with_two_line(
+            menu1_snap.one_line_items,
+            menu1_snap.two_line_items,
+            menu1_snap.dividers,
         );
+        expected_menu_height_px = (expected_logical_h * menu1_snap.scale_factor).round() as i32;
+        let settings_item = click_popup_menu_item(&work_dir, menu1_hwnd, "Настройки");
+        assert_eq!(settings_item.id, "menu-settings");
         let settings_deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < settings_deadline {
             unsafe {
@@ -610,7 +606,7 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
         }
     }
 
-    // 2. Wait briefly past menu close-reopen debounce, reopen main menu, and click "Выйти" (item 8, logical y = 266).
+    // 2. Wait briefly past menu close-reopen debounce, reopen main menu, and click "Выйти" by label.
     let mut has_expected_height = false;
     let mut clicked_exit = false;
     if !menu1_hwnd.is_null() {
@@ -634,14 +630,8 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
             std::thread::sleep(Duration::from_millis(25));
         }
         if !menu2_hwnd.is_null() {
-            let (mw, mh) = client_dims(menu2_hwnd);
-            let popup_scale = (mh as f32 / 287.0).max(0.5);
-            pump_window_paint(menu2_hwnd);
-            post_left_click(
-                menu2_hwnd,
-                (mw / 2).max(16),
-                (266.0 * popup_scale).round() as i32,
-            );
+            let exit_item = click_popup_menu_item(&work_dir, menu2_hwnd, "Выйти");
+            assert_eq!(exit_item.id, "menu-exit");
             clicked_exit = true;
             for _ in 0..10 {
                 unsafe {
@@ -674,7 +664,7 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
     );
     assert!(
         has_expected_height,
-        "expected MenuPopupView to include 8 items + 3 dividers (~{expected_menu_height_px}px), got {:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+        "expected MenuPopupView client height to match its rendered items/dividers (~{expected_menu_height_px}px), got {:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
         menu1_dims
     );
     assert!(
@@ -1307,8 +1297,7 @@ setInterval(() => {{
         std::ptr::null_mut()
     };
 
-    // 1. Right-click Tab 0 in Window 1 -> click "Move" (row 3: center y = 117 out of 486) ->
-    //    click "To new window" in SubmenuPopupView (center y = 158 out of 179).
+    // 1. Right-click Tab 0 in Window 1 -> click "Move" -> click "To new window" in SubmenuPopupView.
     pump_window_paint(win1_hwnd);
     post_right_click(win1_hwnd, 48, 16);
     let menu1 = wait_for_popup(&[win1_hwnd], 280, 760);
@@ -1317,10 +1306,7 @@ setInterval(() => {{
         "expected TabContextMenuView popup on Window 1 Tab 0"
     );
 
-    let (m1_w, m1_h) = client_dims(menu1);
-    let m1_scale = (m1_h as f32 / 486.0).max(0.5);
-    pump_window_paint(menu1);
-    post_left_click(menu1, (m1_w / 2).max(16), (117.0 * m1_scale).round() as i32);
+    click_popup_menu_item(&work_dir, menu1, "Move");
 
     let sub1 = wait_for_popup(&[win1_hwnd, menu1], 120, 340);
     assert!(
@@ -1328,10 +1314,7 @@ setInterval(() => {{
         "expected Move SubmenuPopupView to open after clicking Move on Window 1"
     );
 
-    let (s1_w, s1_h) = client_dims(sub1);
-    let s1_scale = (s1_h as f32 / 179.0).max(0.5);
-    pump_window_paint(sub1);
-    post_left_click(sub1, (s1_w / 2).max(16), (158.0 * s1_scale).round() as i32);
+    click_popup_menu_item(&work_dir, sub1, "To new window");
 
     // Wait for Window 2 to open and adopt the live CEF child HWND without reloading `/live`.
     let mut win2_hwnd: HWND = std::ptr::null_mut();
@@ -1396,7 +1379,7 @@ setInterval(() => {{
     );
 
     // 2. Window 2 has only 1 tab, yet Window 1 is open -> Move must be enabled and list Window 1
-    //    as a two-line row ("Window with 1 tab" / "About", center y = 166 out of 236).
+    //    as a two-line row ("Window with 1 tab" / subtitle "About").
     pump_window_paint(win2_hwnd);
     post_right_click(win2_hwnd, 48, 16);
     let menu2 = wait_for_popup(&[win1_hwnd, win2_hwnd], 280, 760);
@@ -1405,10 +1388,7 @@ setInterval(() => {{
         "expected TabContextMenuView popup on single-tab Window 2"
     );
 
-    let (m2_w, m2_h) = client_dims(menu2);
-    let m2_scale = (m2_h as f32 / 486.0).max(0.5);
-    pump_window_paint(menu2);
-    post_left_click(menu2, (m2_w / 2).max(16), (117.0 * m2_scale).round() as i32);
+    click_popup_menu_item(&work_dir, menu2, "Move");
 
     let sub2 = wait_for_popup(&[win1_hwnd, win2_hwnd, menu2], 160, 420);
     assert!(
@@ -1416,10 +1396,9 @@ setInterval(() => {{
         "expected Move SubmenuPopupView to open on single-tab Window 2 when another window exists"
     );
 
-    let (s2_w, s2_h) = client_dims(sub2);
-    let s2_scale = (s2_h as f32 / 236.0).max(0.5);
-    pump_window_paint(sub2);
-    post_left_click(sub2, (s2_w / 2).max(16), (166.0 * s2_scale).round() as i32);
+    let win1_target = click_popup_menu_item(&work_dir, sub2, "Window with 1 tab");
+    assert_eq!(win1_target.id, "tab-move-win-0");
+    assert_eq!(win1_target.subtitle, "About");
 
     // Wait for Window 1 to re-adopt `/live` as its active tab and for emptied Window 2 to close.
     let mut transferred_back = false;

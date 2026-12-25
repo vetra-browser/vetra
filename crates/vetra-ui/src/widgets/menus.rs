@@ -1,8 +1,12 @@
 use gpui::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, ElementId, FocusHandle, IntoElement,
-    KeyDownEvent, RenderImage, RenderOnce, SharedString, TextRun, Window, div, img, prelude::*, px,
+    KeyDownEvent, RenderImage, RenderOnce, SharedString, TextRun, Window, canvas, div, img,
+    prelude::*, px,
 };
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 use super::{
     ClickHandler, Divider, IconGlyph, KeyDownHandler, MENU_ITEM_HEIGHT_PX, MENU_POPUP_BORDER_PX,
@@ -27,6 +31,53 @@ const MENU_ITEM_SUBTITLE_ICON_PX: f32 = 12.0;
 const MENU_ITEM_SUBTITLE_GAP_PX: f32 = 6.0;
 
 pub type HoverHandler = Box<dyn Fn(bool, &mut Window, &mut App)>;
+
+struct PopupTestItemRecord {
+    id: String,
+    label: String,
+    subtitle: String,
+    disabled: bool,
+    center_x_px: i32,
+    center_y_px: i32,
+    width_px: i32,
+    height_px: i32,
+}
+
+struct PopupTestProbeState {
+    one_line_items: usize,
+    two_line_items: usize,
+    dividers: usize,
+    records: Vec<PopupTestItemRecord>,
+    last_written: String,
+}
+
+fn test_popup_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::var_os("VETRA_TEST_POPUP_DIR")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+    })
+    .as_deref()
+}
+
+fn format_element_id(id: &ElementId) -> String {
+    match id {
+        ElementId::Name(name) => name.to_string(),
+        ElementId::NamedChild(parent, child) => format!("{}/{child}", format_element_id(parent)),
+        other => format!("{other:?}"),
+    }
+}
+
+fn sanitize_tsv_field(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| match ch {
+            '\t' | '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MenuRowMeasure<'a> {
@@ -212,6 +263,7 @@ pub struct MenuItem {
     palette: UiPalette,
     on_click: Option<ClickHandler>,
     on_hover: Option<HoverHandler>,
+    test_probe: Option<Rc<RefCell<PopupTestProbeState>>>,
 }
 
 impl MenuItem {
@@ -230,7 +282,17 @@ impl MenuItem {
             palette: UiPalette::default(),
             on_click: None,
             on_hover: None,
+            test_probe: None,
         }
+    }
+
+    fn is_two_line(&self) -> bool {
+        self.subtitle.is_some()
+    }
+
+    fn with_test_probe(mut self, probe: Option<Rc<RefCell<PopupTestProbeState>>>) -> Self {
+        self.test_probe = probe;
+        self
     }
 
     pub fn subtitle(mut self, text: impl Into<SharedString>) -> Self {
@@ -348,6 +410,17 @@ impl RenderOnce for MenuItem {
         let submenu_open = self.submenu_open;
         let on_click = self.on_click;
         let on_hover = self.on_hover;
+        let probe_meta = self.test_probe.map(|slot| {
+            (
+                slot,
+                sanitize_tsv_field(&format_element_id(&id)),
+                sanitize_tsv_field(label.as_ref()),
+                subtitle
+                    .as_ref()
+                    .map(|s| sanitize_tsv_field(s.text.as_ref()))
+                    .unwrap_or_default(),
+            )
+        });
 
         InteractiveMotion::new(id.clone(), move |frame| {
             let hover_t = frame.hover.max(frame.active);
@@ -374,6 +447,33 @@ impl RenderOnce for MenuItem {
                 .text_size(px(MENU_ITEM_LABEL_TEXT_SIZE_PX))
                 .line_height(px(18.0))
                 .text_color(cur_fg);
+
+            if let Some((slot, item_id, item_label, item_subtitle)) = probe_meta {
+                row = row.relative().child(
+                    canvas(
+                        move |bounds, window, _cx| {
+                            let scale = window.scale_factor();
+                            let x = f32::from(bounds.origin.x) * scale;
+                            let y = f32::from(bounds.origin.y) * scale;
+                            let w = f32::from(bounds.size.width) * scale;
+                            let h = f32::from(bounds.size.height) * scale;
+                            slot.borrow_mut().records.push(PopupTestItemRecord {
+                                id: item_id.clone(),
+                                label: item_label.clone(),
+                                subtitle: item_subtitle.clone(),
+                                disabled,
+                                center_x_px: (x + w * 0.5).round() as i32,
+                                center_y_px: (y + h * 0.5).round() as i32,
+                                width_px: w.round() as i32,
+                                height_px: h.round() as i32,
+                            });
+                        },
+                        |_bounds, (), _window, _cx| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
+            }
 
             if let Some(bg_c) = cur_bg {
                 row = row.bg(bg_c);
@@ -619,12 +719,34 @@ impl RenderOnce for PopupShell {
             PopupShellEntry::Item(item) => item.has_leading_slot(),
             PopupShellEntry::Divider | PopupShellEntry::Custom(_) => false,
         });
+        let popup_test_dir = test_popup_dir();
+        let probe_state = popup_test_dir.map(|_| {
+            let mut one_line_items = 0usize;
+            let mut two_line_items = 0usize;
+            let mut dividers = 0usize;
+            for entry in &self.entries {
+                match entry {
+                    PopupShellEntry::Item(item) if item.is_two_line() => two_line_items += 1,
+                    PopupShellEntry::Item(_) => one_line_items += 1,
+                    PopupShellEntry::Divider => dividers += 1,
+                    PopupShellEntry::Custom(_) => {}
+                }
+            }
+            Rc::new(RefCell::new(PopupTestProbeState {
+                one_line_items,
+                two_line_items,
+                dividers,
+                records: Vec::with_capacity(one_line_items + two_line_items),
+                last_written: String::new(),
+            }))
+        });
         let children: Vec<AnyElement> = self
             .entries
             .into_iter()
             .map(|entry| match entry {
                 PopupShellEntry::Item(item) => item
                     .reserve_leading_slot(reserve_leading)
+                    .with_test_probe(probe_state.clone())
                     .into_any_element(),
                 PopupShellEntry::Divider => Divider::menu().palette(p).into_any_element(),
                 PopupShellEntry::Custom(el) => el,
@@ -672,7 +794,7 @@ impl RenderOnce for PopupShell {
             )
         };
 
-        let root = div()
+        let mut root = div()
             .size_full()
             .p(px(MENU_POPUP_PADDING_PX))
             .flex()
@@ -691,8 +813,68 @@ impl RenderOnce for PopupShell {
                 if let Some(ref handler) = extra_handler {
                     handler(event, window, cx);
                 }
-            })
-            .child(content);
+            });
+        if let Some(ref probe_state) = probe_state {
+            let before_state = probe_state.clone();
+            root = root.relative().child(
+                canvas(
+                    move |_bounds, _window, _cx| {
+                        before_state.borrow_mut().records.clear();
+                    },
+                    |_bounds, (), _window, _cx| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+        root = root.child(content);
+        if let (Some(dir), Some(after_state)) = (popup_test_dir, probe_state) {
+            root = root.child(
+                canvas(
+                    move |_bounds, window, _cx| {
+                        let hwnd = crate::platform::raw_window_hwnd_usize(window);
+                        if hwnd == 0 {
+                            return;
+                        }
+                        let scale = window.scale_factor();
+                        let vp = window.viewport_size();
+                        let cw = (f32::from(vp.width) * scale).round() as i32;
+                        let ch = (f32::from(vp.height) * scale).round() as i32;
+                        let mut state = after_state.borrow_mut();
+                        let mut out = format!(
+                            "size\t{cw}\t{ch}\t{scale:.4}\t{}\t{}\t{}\n",
+                            state.one_line_items, state.two_line_items, state.dividers
+                        );
+                        for rec in &state.records {
+                            let dis = u8::from(rec.disabled);
+                            out.push_str(&format!(
+                                "item\t{}\t{}\t{}\t{dis}\t{}\t{}\t{}\t{}\n",
+                                rec.id,
+                                rec.label,
+                                rec.subtitle,
+                                rec.center_x_px,
+                                rec.center_y_px,
+                                rec.width_px,
+                                rec.height_px,
+                            ));
+                        }
+                        let target = dir.join(format!("popup_{hwnd}.tsv"));
+                        if state.last_written != out || !target.exists() {
+                            let _ = std::fs::create_dir_all(dir);
+                            let tmp = dir.join(format!("popup_{hwnd}.tmp"));
+                            if std::fs::write(&tmp, out.as_bytes()).is_ok()
+                                && std::fs::rename(&tmp, &target).is_ok()
+                            {
+                                state.last_written = out;
+                            }
+                        }
+                    },
+                    |_bounds, (), _window, _cx| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
         if closing {
             root.with_animation(
                 "popup-shell-exit",
