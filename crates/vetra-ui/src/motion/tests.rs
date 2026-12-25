@@ -518,22 +518,22 @@ fn tab_scroll_buttons_state_animates_entrance_exit_midflight_reversal_and_edge_o
 }
 
 #[test]
-fn reconcile_stationary_hover_highlights_next_close_button_without_mouse_move() {
+fn reconcile_stationary_pointer_highlights_next_close_button_and_clears_stuck_press() {
     let flags = Cell::new(PointerFlags::default());
 
     // Next tab's close button slides under stationary in-window cursor after closing a tab:
     // flips `hovered` to true and requests one animation frame.
-    assert!(reconcile_stationary_hover(&flags, true, true));
+    assert!(reconcile_stationary_pointer(&flags, true, true, true));
     assert!(flags.get().hovered);
     // Subsequent settled frames with stationary cursor do not request redundant frames.
-    assert!(!reconcile_stationary_hover(&flags, true, true));
+    assert!(!reconcile_stationary_pointer(&flags, true, true, true));
 
     // Element scrolls away from stationary cursor while pressed: clears `hovered`, keeps `pressed`.
     flags.set(PointerFlags {
         hovered: true,
         pressed: true,
     });
-    assert!(reconcile_stationary_hover(&flags, true, false));
+    assert!(reconcile_stationary_pointer(&flags, true, false, true));
     assert_eq!(
         flags.get(),
         PointerFlags {
@@ -543,8 +543,41 @@ fn reconcile_stationary_hover_highlights_next_close_button_without_mouse_move() 
     );
 
     // Cursor outside window never triggers hover even if coordinates match.
-    assert!(!reconcile_stationary_hover(&flags, false, true));
+    assert!(!reconcile_stationary_pointer(&flags, false, true, true));
     assert!(!flags.get().hovered);
+
+    // If `WM_LBUTTONUP` was consumed by Win32's NC tracking loop or a child CEF HWND,
+    // releasing the physical primary button clears `pressed` even without a `MouseUpEvent`.
+    assert!(reconcile_stationary_pointer(&flags, true, false, false));
+    assert_eq!(
+        flags.get(),
+        PointerFlags {
+            hovered: false,
+            pressed: false,
+        }
+    );
+
+    // Dragging off a pressed button and releasing also clears `pressed` on the next move event.
+    flags.set(PointerFlags {
+        hovered: true,
+        pressed: true,
+    });
+    assert!(InteractiveMotion::handle_pointer_move(&flags, false, true));
+    assert_eq!(
+        flags.get(),
+        PointerFlags {
+            hovered: false,
+            pressed: true,
+        }
+    );
+    assert!(InteractiveMotion::handle_pointer_move(&flags, false, false));
+    assert_eq!(
+        flags.get(),
+        PointerFlags {
+            hovered: false,
+            pressed: false,
+        }
+    );
 }
 
 #[test]

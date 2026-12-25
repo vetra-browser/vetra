@@ -25,15 +25,18 @@ pub(crate) struct PointerFlags {
     pub(crate) pressed: bool,
 }
 
-pub(super) fn reconcile_stationary_hover(
+pub(super) fn reconcile_stationary_pointer(
     flags: &Cell<PointerFlags>,
     cursor_in_window: bool,
     hitbox_hovered: bool,
+    left_button_still_down: bool,
 ) -> bool {
     let hovered_now = cursor_in_window && hitbox_hovered;
     let mut cur = flags.get();
-    if cur.hovered != hovered_now {
+    let pressed_now = cur.pressed && left_button_still_down;
+    if cur.hovered != hovered_now || cur.pressed != pressed_now {
         cur.hovered = hovered_now;
+        cur.pressed = pressed_now;
         flags.set(cur);
         true
     } else {
@@ -193,6 +196,23 @@ impl InteractiveMotion {
         if cur.pressed || cur.hovered != hovered {
             cur.pressed = false;
             cur.hovered = hovered;
+            flags.set(cur);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn handle_pointer_move(
+        flags: &Cell<PointerFlags>,
+        hovered: bool,
+        left_button_down: bool,
+    ) -> bool {
+        let mut cur = flags.get();
+        let next_pressed = cur.pressed && left_button_down;
+        if cur.hovered != hovered || cur.pressed != next_pressed {
+            cur.hovered = hovered;
+            cur.pressed = next_pressed;
             flags.set(cur);
             true
         } else {
@@ -375,7 +395,18 @@ impl Element for InteractiveMotion {
             } else {
                 window.is_window_hovered()
             };
-            if reconcile_stationary_hover(flags, cursor_in_window, hitbox.is_hovered(window)) {
+            let left_button_still_down =
+                if cfg!(all(target_os = "windows", not(test))) && flags.get().pressed {
+                    crate::platform::left_mouse_button_down()
+                } else {
+                    true
+                };
+            if reconcile_stationary_pointer(
+                flags,
+                cursor_in_window,
+                hitbox.is_hovered(window),
+                left_button_still_down,
+            ) {
                 window.request_animation_frame();
             }
 
@@ -384,13 +415,11 @@ impl Element for InteractiveMotion {
             // suppresses parent `pressed` state cleanly (e.g. `#tab-close` inside `.tab`).
             let hb_move = hitbox.clone();
             let flags_move = flags.clone();
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
                     let hovered = hb_move.is_hovered(window);
-                    let mut cur = flags_move.get();
-                    if cur.hovered != hovered {
-                        cur.hovered = hovered;
-                        flags_move.set(cur);
+                    let left_down = event.pressed_button == Some(MouseButton::Left);
+                    if Self::handle_pointer_move(&flags_move, hovered, left_down) {
                         cx.notify(current_view);
                     }
                 }

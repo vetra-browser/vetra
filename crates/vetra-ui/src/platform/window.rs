@@ -1183,6 +1183,17 @@ unsafe extern "system" fn window_controls_diag_wndproc(
         // CallWindowProcW runs the modal SC_MOVE loop until mouse-up, so clear the flag once it returns.
         WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
     }
+    if msg == WM_NCLBUTTONDOWN && matches!(wparam, 8 | 9 | 20) {
+        // DefWindowProcW runs a modal non-client button tracking loop that consumes WM_LBUTTONUP
+        // without forwarding a client MouseUpEvent to GPUI. Invalidate once it returns so
+        // InteractiveMotion reconciles `pressed` even if the cursor did not move after release.
+        unsafe {
+            if windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd) != 0 {
+                let _ =
+                    windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+        }
+    }
 
     match msg {
         WM_NCHITTEST => {
