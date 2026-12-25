@@ -212,6 +212,7 @@ wrap_life_span_handler! {
             let mut state = self.shared.lock().expect("cef state lock");
             state.live_cef_browser_count += 1;
             let was_expected = state.pending_creates.remove(&self.tab_id);
+            let reload_ignore_cache = state.pending_reload_ignore_cache.remove(&self.tab_id);
             let deferred_url = state.pending_navigations.remove(&self.tab_id);
             let needs_reparent = state.pending_reparent_tabs.remove(&self.tab_id);
             state.browsers.insert(self.tab_id, browser.clone());
@@ -241,6 +242,11 @@ wrap_life_span_handler! {
                     state.pending_ops.push(EngineOp::Navigate {
                         tab_id: self.tab_id,
                         url,
+                    });
+                }
+                if reload_ignore_cache {
+                    state.pending_ops.push(EngineOp::ReloadIgnoreCache {
+                        tab_id: self.tab_id,
                     });
                 }
             } else {
@@ -340,6 +346,7 @@ wrap_life_span_handler! {
                     );
                 }
                 if !state.pending_creates.contains(&self.tab_id) {
+                    state.pending_reload_ignore_cache.remove(&self.tab_id);
                     state.pending_navigations.remove(&self.tab_id);
                     state.favicon_generations.remove(&self.tab_id);
                     state.tab_loads.remove(&self.tab_id);

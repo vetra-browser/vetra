@@ -28,7 +28,7 @@ fn intercepts_registered_shortcuts_in_pre_key_event_and_passes_web_keys_through(
     let shift_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_SHIFT_DOWN.0 as u32;
     let repeat_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_IS_REPEAT.0 as u32;
 
-    let shared = test_shared_state(&["ctrl+b", "ctrl+shift+b", "f9"]);
+    let shared = test_shared_state(&["ctrl+b", "ctrl+shift+b", "ctrl+shift+r", "ctrl+f5", "f9"]);
     let tab = TabId(1);
 
     // Ctrl+B on RAWKEYDOWN -> intercepted (1) and queued once.
@@ -81,6 +81,23 @@ fn intercepts_registered_shortcuts_in_pre_key_event_and_passes_web_keys_through(
     };
     assert_eq!(handle_pre_key_event(&shared, tab, &f9), 1);
 
+    // Hard-reload defaults Ctrl+Shift+R (0x52) and Ctrl+F5 (0x74) -> intercepted (1).
+    let ctrl_shift_r = KeyEvent {
+        type_: KeyEventType::RAWKEYDOWN,
+        modifiers: ctrl_flag | shift_flag,
+        windows_key_code: i32::from(b'R'),
+        ..KeyEvent::default()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &ctrl_shift_r), 1);
+
+    let ctrl_f5 = KeyEvent {
+        type_: KeyEventType::RAWKEYDOWN,
+        modifiers: ctrl_flag,
+        windows_key_code: 0x74,
+        ..KeyEvent::default()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &ctrl_f5), 1);
+
     let events = std::mem::take(&mut shared.lock().unwrap().events);
     assert_eq!(
         events,
@@ -93,6 +110,12 @@ fn intercepts_registered_shortcuts_in_pre_key_event_and_passes_web_keys_through(
             },
             EngineEvent::HotkeyIntercepted {
                 shortcut: "f9".into(),
+            },
+            EngineEvent::HotkeyIntercepted {
+                shortcut: "ctrl+shift+r".into(),
+            },
+            EngineEvent::HotkeyIntercepted {
+                shortcut: "ctrl+f5".into(),
             },
         ]
     );

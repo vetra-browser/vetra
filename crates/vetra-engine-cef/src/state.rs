@@ -41,6 +41,9 @@ pub(crate) enum EngineOp {
     Reload {
         tab_id: TabId,
     },
+    ReloadIgnoreCache {
+        tab_id: TabId,
+    },
     StopLoad {
         tab_id: TabId,
     },
@@ -222,6 +225,7 @@ pub(crate) struct SharedState {
     pub(crate) browsers: HashMap<TabId, Browser>,
     pub(crate) live_cef_browser_count: usize,
     pub(crate) pending_creates: HashSet<TabId>,
+    pub(crate) pending_reload_ignore_cache: HashSet<TabId>,
     pub(crate) pending_reparent_tabs: HashSet<TabId>,
     pub(crate) pending_unloads: HashSet<TabId>,
     pub(crate) pending_navigations: HashMap<TabId, String>,
@@ -269,6 +273,7 @@ impl SharedState {
             browsers: HashMap::new(),
             live_cef_browser_count: 0,
             pending_creates: HashSet::new(),
+            pending_reload_ignore_cache: HashSet::new(),
             pending_reparent_tabs: HashSet::new(),
             pending_unloads: HashSet::new(),
             pending_navigations: HashMap::new(),
@@ -323,6 +328,7 @@ impl SharedState {
         for tab_id in tab_ids {
             self.tab_hosts.remove(&tab_id);
             self.pending_creates.remove(&tab_id);
+            self.pending_reload_ignore_cache.remove(&tab_id);
             self.pending_navigations.remove(&tab_id);
             self.favicon_generations.remove(&tab_id);
             self.tab_loads.remove(&tab_id);

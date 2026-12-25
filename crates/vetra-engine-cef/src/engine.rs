@@ -419,6 +419,7 @@ impl CefEngine {
             let recreating = state.pending_creates.contains(&tab_id);
             if !recreating {
                 state.pending_creates.remove(&tab_id);
+                state.pending_reload_ignore_cache.remove(&tab_id);
                 state.pending_navigations.remove(&tab_id);
                 state.favicon_generations.remove(&tab_id);
                 state.tab_loads.remove(&tab_id);
@@ -706,6 +707,19 @@ impl CefEngine {
                         .cloned();
                     if let Some(browser) = browser {
                         browser.reload();
+                    }
+                }
+                EngineOp::ReloadIgnoreCache { tab_id } => {
+                    let browser = {
+                        let mut state = self.shared.lock().expect("cef state lock");
+                        let live = state.browsers.get(&tab_id).cloned();
+                        if live.is_none() && state.pending_creates.contains(&tab_id) {
+                            state.pending_reload_ignore_cache.insert(tab_id);
+                        }
+                        live
+                    };
+                    if let Some(browser) = browser {
+                        browser.reload_ignore_cache();
                     }
                 }
                 EngineOp::StopLoad { tab_id } => {
@@ -1141,6 +1155,17 @@ impl WebEngine for CefEngine {
         Ok(())
     }
 
+    fn reload_ignore_cache(&self, tab_id: TabId) -> Result<(), EngineError> {
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state
+                .pending_ops
+                .push(EngineOp::ReloadIgnoreCache { tab_id });
+        }
+        notify_pump_wake_ui(&self.pump_wake);
+        Ok(())
+    }
+
     fn stop_load(&self, tab_id: TabId) -> Result<(), EngineError> {
         if queue_stop_load(&self.shared, tab_id) {
             notify_pump_wake_ui(&self.pump_wake);
@@ -1175,6 +1200,7 @@ impl WebEngine for CefEngine {
         let host_id = {
             let mut state = self.shared.lock().expect("cef state lock");
             state.pending_creates.remove(&tab_id);
+            state.pending_reload_ignore_cache.remove(&tab_id);
             if state.browsers.contains_key(&tab_id) {
                 state.pending_unloads.insert(tab_id);
             }

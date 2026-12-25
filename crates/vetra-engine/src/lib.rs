@@ -468,6 +468,11 @@ pub trait WebEngine {
     fn go_forward(&self, tab_id: TabId) -> Result<(), EngineError>;
     fn reload(&self, tab_id: TabId) -> Result<(), EngineError>;
 
+    /// Reloads `tab_id` bypassing the local HTTP cache.
+    fn reload_ignore_cache(&self, tab_id: TabId) -> Result<(), EngineError> {
+        self.reload(tab_id)
+    }
+
     /// Stops any in-progress load for `tab_id`.
     fn stop_load(&self, tab_id: TabId) -> Result<(), EngineError> {
         let _ = tab_id;
@@ -689,6 +694,10 @@ impl WebEngine for HostEngine {
         self.inner.reload(tab_id)
     }
 
+    fn reload_ignore_cache(&self, tab_id: TabId) -> Result<(), EngineError> {
+        self.inner.reload_ignore_cache(tab_id)
+    }
+
     fn stop_load(&self, tab_id: TabId) -> Result<(), EngineError> {
         self.inner.stop_load(tab_id)
     }
@@ -789,6 +798,7 @@ struct StubState {
     anonymous_hosts: HashSet<EngineHostId>,
     active: Option<TabId>,
     events: Vec<EngineEvent>,
+    reloads: Vec<(TabId, bool)>,
 }
 
 impl Default for StubState {
@@ -801,6 +811,7 @@ impl Default for StubState {
             anonymous_hosts: HashSet::new(),
             active: None,
             events: Vec::new(),
+            reloads: Vec::new(),
         }
     }
 }
@@ -823,6 +834,10 @@ impl StubEngine {
 
     pub fn is_host_anonymous(&self, host_id: EngineHostId) -> bool {
         self.state.borrow().anonymous_hosts.contains(&host_id)
+    }
+
+    pub fn take_reloads(&self) -> Vec<(TabId, bool)> {
+        std::mem::take(&mut self.state.borrow_mut().reloads)
     }
 }
 
@@ -895,7 +910,13 @@ impl WebEngine for StubEngine {
         Ok(())
     }
 
-    fn reload(&self, _tab_id: TabId) -> Result<(), EngineError> {
+    fn reload(&self, tab_id: TabId) -> Result<(), EngineError> {
+        self.state.borrow_mut().reloads.push((tab_id, false));
+        Ok(())
+    }
+
+    fn reload_ignore_cache(&self, tab_id: TabId) -> Result<(), EngineError> {
+        self.state.borrow_mut().reloads.push((tab_id, true));
         Ok(())
     }
 
@@ -949,6 +970,7 @@ impl WebEngine for StubEngine {
         st.live_tabs.clear();
         st.muted_tabs.clear();
         st.anonymous_hosts.clear();
+        st.reloads.clear();
     }
 }
 
