@@ -119,7 +119,7 @@ impl CefEngine {
         })
     }
 
-    fn raw_handle_to_cef(
+    pub(crate) fn raw_handle_to_cef(
         handle: RawWindowHandle,
     ) -> Result<cef::sys::cef_window_handle_t, EngineError> {
         match handle {
@@ -799,6 +799,9 @@ impl CefEngine {
                 .map(|h| (h.handle, h.viewport, h.active_tab == Some(tab_id)))
                 .unwrap_or((None, ViewportRect::default(), false));
             let browser = state.browsers.get(&tab_id).cloned();
+            if browser.is_none() && state.pending_creates.contains(&tab_id) {
+                state.pending_reparent_tabs.insert(tab_id);
+            }
             (browser, old_parent, new_parent, vp, is_active)
         };
         let Some(browser) = browser else {
@@ -1244,6 +1247,10 @@ impl WebEngine for CefEngine {
         } else {
             slot.remove(&host_id);
         }
+    }
+
+    fn set_tab_id_allocator(&self, allocator: Arc<std::sync::atomic::AtomicU64>) {
+        self.shared.lock().expect("cef state lock").tab_id_allocator = Some(allocator);
     }
 
     fn tick(&self) {

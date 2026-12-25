@@ -1568,6 +1568,9 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_popup_window {
+            return;
+        }
         self.close_all_popup_menus(cx);
 
         let customizing = self.customize_toolbar_active;

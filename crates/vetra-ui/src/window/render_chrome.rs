@@ -1141,6 +1141,9 @@ impl VetraWindow {
 
         for (item_idx, &key) in panel_keys.iter().enumerate() {
             let item = key.item;
+            if self.is_popup_window && item == ToolbarItem::Menu {
+                continue;
+            }
             let is_dragged = active_drag
                 .is_some_and(|d| d.panel == current_panel && d.index == item_idx)
                 || self

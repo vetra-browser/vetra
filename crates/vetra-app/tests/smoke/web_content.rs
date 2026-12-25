@@ -438,20 +438,25 @@ window.addEventListener('load', () => {
 fn cef_runs_with_os_sandbox_and_intercepts_popups_without_breaking_exit() {
     let _guard = lock_live_smoke();
 
+    let blank_written_with_opener = Arc::new(AtomicBool::new(false));
+    let blank_written_srv = blank_written_with_opener.clone();
     let popup_target_hit = Arc::new(AtomicBool::new(false));
     let popup_target_hit_srv = popup_target_hit.clone();
     let mut server = LocalHttpServer::start(move |path| {
         if path == "/popup-test" {
             let html = br#"<!doctype html><html><body style="margin:0;width:100vw;height:100vh;">
-<button id="go" style="width:100vw;height:100vh;" onclick="window.open('/popup-target', '_blank', 'width=400,height=300')">Open</button>
+<button id="go" style="width:100vw;height:100vh;" onclick="const w = window.open('', '_blank', 'width=400,height=400 top=200,left=600'); if (w) { w.document.write('<title>Blank Popup</title><script>fetch(\'/popup-blank-ok?opener=\' + Boolean(window.opener)).then(() => { location.href = \'/popup-target\'; });<\/script>'); w.document.close(); }">Open</button>
 </body></html>"#;
             ("200 OK", "text/html; charset=utf-8", html.to_vec())
+        } else if path == "/popup-blank-ok?opener=true" {
+            blank_written_srv.store(true, Ordering::Release);
+            ("200 OK", "text/plain", b"ok".to_vec())
         } else if path == "/popup-target" {
             popup_target_hit_srv.store(true, Ordering::Release);
             (
                 "200 OK",
                 "text/html; charset=utf-8",
-                b"<title>Popup Tab</title><p>ok</p>".to_vec(),
+                b"<title>Popup Window</title><p>ok</p><script>setTimeout(() => window.close(), 150);</script>".to_vec(),
             )
         } else {
             ("404 Not Found", "text/plain", b"not found".to_vec())
@@ -478,7 +483,7 @@ fn cef_runs_with_os_sandbox_and_intercepts_popups_without_breaking_exit() {
     let cef_hwnd = crate::common::find_cef_widget_child_hwnd(main_hwnd);
     assert!(!cef_hwnd.is_null(), "expected live CEF child HWND");
 
-    // Click inside the CEF page to trigger a user-gesture window.open('/popup-target').
+    // Click inside the CEF page to trigger a user-gesture blank popup window with document.write + opener.
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
     const MK_LBUTTON: usize = 0x0001;
@@ -502,6 +507,11 @@ fn cef_runs_with_os_sandbox_and_intercepts_popups_without_breaking_exit() {
     while Instant::now() < deadline && !popup_target_hit.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert!(
+        session.wait_for_log("Browser window closed", Duration::from_secs(6)),
+        "expected popup window to open as EngineHostId(2) and close via window.close()\nLOG:\n{}",
+        std::fs::read_to_string(work_dir.profile_dir().join("vetra.log")).unwrap_or_default()
+    );
 
     let clean = session.close_gracefully(main_hwnd, Duration::from_secs(6));
     let (stdout, stderr) = session.finish_and_read_logs();
@@ -510,12 +520,20 @@ fn cef_runs_with_os_sandbox_and_intercepts_popups_without_breaking_exit() {
 
     assert_no_fatal_logs("cef-sandbox-popup", &stdout, &stderr);
     assert!(
+        blank_written_with_opener.load(Ordering::Acquire),
+        "expected blank window.open('') popup to support document.write with live window.opener\nLOG:\n{log}"
+    );
+    assert!(
         popup_target_hit.load(Ordering::Acquire),
-        "expected intercepted window.open to open /popup-target in a Vetra tab\nLOG:\n{log}"
+        "expected popup window to navigate to /popup-target\nLOG:\n{log}"
+    );
+    assert!(
+        log.contains("GPUI window opened host_id=EngineHostId(2)"),
+        "expected popup request with width/height to open a dedicated Vetra popup window\nLOG:\n{log}"
     );
     assert!(
         clean,
-        "expected clean exit after intercepted window.open popup\nLOG:\n{log}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "expected clean exit after popup window lifecycle\nLOG:\n{log}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         log.contains("sandbox=true"),

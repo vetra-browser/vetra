@@ -1,7 +1,8 @@
 use cef::{Browser, ImplBrowser, JsdialogCallback};
 use raw_window_handle::RawWindowHandle;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use vetra_core::TabId;
 use vetra_engine::{EngineEvent, EngineHostId, ViewportRect};
 
@@ -188,10 +189,13 @@ pub(crate) struct HostState {
 
 pub(crate) struct SharedState {
     pub(crate) shutting_down: bool,
+    pub(crate) tab_id_allocator: Option<Arc<AtomicU64>>,
+    pub(crate) fallback_popup_tab_id: u64,
     pub(crate) hosts: HashMap<EngineHostId, HostState>,
     pub(crate) tab_hosts: HashMap<TabId, EngineHostId>,
     pub(crate) browsers: HashMap<TabId, Browser>,
     pub(crate) pending_creates: HashSet<TabId>,
+    pub(crate) pending_reparent_tabs: HashSet<TabId>,
     pub(crate) pending_unloads: HashSet<TabId>,
     pub(crate) pending_navigations: HashMap<TabId, String>,
     pub(crate) favicon_generations: HashMap<TabId, u64>,
@@ -220,10 +224,13 @@ impl SharedState {
     pub(crate) fn new() -> Self {
         Self {
             shutting_down: false,
+            tab_id_allocator: None,
+            fallback_popup_tab_id: 100_000,
             hosts: HashMap::new(),
             tab_hosts: HashMap::new(),
             browsers: HashMap::new(),
             pending_creates: HashSet::new(),
+            pending_reparent_tabs: HashSet::new(),
             pending_unloads: HashSet::new(),
             pending_navigations: HashMap::new(),
             favicon_generations: HashMap::new(),
@@ -246,6 +253,16 @@ impl SharedState {
             pending_destroy_hwnds: Vec::new(),
             #[cfg(target_os = "windows")]
             pending_approved_close_hwnds: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn alloc_popup_tab_id(&mut self) -> TabId {
+        if let Some(ref alloc) = self.tab_id_allocator {
+            TabId(alloc.fetch_add(1, Ordering::Relaxed))
+        } else {
+            let id = self.fallback_popup_tab_id;
+            self.fallback_popup_tab_id += 1;
+            TabId(id)
         }
     }
 

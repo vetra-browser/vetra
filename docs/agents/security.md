@@ -8,8 +8,9 @@
    - On Linux and macOS, `no_sandbox: 0` is enabled by default (with `VETRA_NO_SANDBOX=1` available only as an explicit escape hatch for restricted CI containers).
    - Never disable Chromium Site Isolation, CORB/ORB, Same-Origin Policy, or TLS certificate validation.
 2. **Popup Interception (`LifeSpanHandler::on_before_popup`)**:
-   - Always return `1` from `on_before_popup` so CEF never spawns an unmanaged top-level popup window sharing `VetraClient` with the opener tab (which both bypasses Vetra's address bar / tab model and corrupts `SharedState.browsers` / `tab_hosts` on popup close).
-   - Block popups without `user_gesture != 0` and reject non-`http(s)` schemes (`vetra://`, `file://`, `javascript:`, `chrome://`, `devtools://`). Forward allowed popups via `EngineEvent::PopupRequested` into Vetra's normal tab model.
+   - Block popups without `user_gesture != 0` and reject non-`http(s)` / non-blank schemes (`vetra://`, `file://`, `javascript:`, `chrome://`, `devtools://`), allowing `http://`, `https://`, `""`, and `about:blank`.
+   - For allowed popups, allocate a fresh collision-free `TabId` from `WindowHub`'s shared allocator, assign a brand-new `VetraClient` (never sharing the opener tab's client), configure `window_info` as a hidden Alloy child (`RuntimeStyle::ALLOY`), and return `0` so `window.opener`, `document.write`, OAuth `postMessage`, and `window.close()` stay intact.
+   - Route standard new-tab requests into the current window via `insert_live_tab_after`, and route popup-window requests (`NEW_POPUP` / `is_popup` / `width` or `height`) into a dedicated compact Vetra popup window (address bar with IDN guard, no tab strip, clamped to visible screen bounds, excluded from `session.cfg` and `RecentlyClosedStack`) that adopts and reparents the live browser via `TransferTab`.
 3. **IDN Homograph Protection & Self-XSS Paste Stripping (`crates/vetra-core/src/url.rs`)**:
    - `format_url_for_display` forces mixed-script labels, Cyrillic/Greek labels under Latin TLDs (e.g. Cyrillic `аpple.com`), and confusable characters to Punycode (`xn--...`) while preserving legitimate single-script IDNs under matching TLDs (e.g. `.рф`).
    - `sanitize_address_bar_paste` strips leading `javascript:` schemes (including control-char/whitespace obfuscation and repeated prefixes) on clipboard paste into the address bar.

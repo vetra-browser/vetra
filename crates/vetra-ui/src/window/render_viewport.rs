@@ -1021,10 +1021,11 @@ impl Render for VetraWindow {
 
         if !visual_fullscreen {
             let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
-            let tab_bar_visible = self.state.is_panel_visible("tab-bar");
+            let tab_bar_visible = !self.is_popup_window && self.state.is_panel_visible("tab-bar");
 
             // Respect user-chosen panel order (settings.tab_bar_above_url_bar) with CSS fallback.
-            let tab_bar_rendered = self.tab_bar_slide.should_render_panel();
+            let tab_bar_rendered =
+                !self.is_popup_window && self.tab_bar_slide.should_render_panel();
             let (default_tab_order, default_url_order) = if self.settings.tab_bar_above_url_bar {
                 (1, 2)
             } else {

@@ -231,6 +231,14 @@ pub struct NavigationHistoryEntry {
     pub title: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopupWindowSpec {
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
     UrlChanged {
@@ -282,10 +290,12 @@ pub enum EngineEvent {
     TabCloseApproved {
         tab_id: TabId,
     },
-    PopupRequested {
+    PopupCreated {
         source_tab_id: TabId,
+        tab_id: TabId,
         url: String,
         activate: bool,
+        popup_window: Option<PopupWindowSpec>,
     },
     HotkeyIntercepted {
         shortcut: String,
@@ -480,6 +490,12 @@ pub trait WebEngine {
     fn set_pump_wake_signal_for(&self, host_id: EngineHostId, signal: Option<Arc<PumpWakeSignal>>) {
         let _ = host_id;
         self.set_pump_wake_signal(signal);
+    }
+
+    /// Registers the UI's shared `TabId` counter so engine-initiated popups can allocate
+    /// collision-free `TabId`s synchronously inside `on_before_popup`.
+    fn set_tab_id_allocator(&self, allocator: Arc<std::sync::atomic::AtomicU64>) {
+        let _ = allocator;
     }
 
     /// Pumps the engine message loop (no-op for backends running on their own thread).

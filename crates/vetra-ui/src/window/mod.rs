@@ -879,6 +879,7 @@ struct VetraWindow {
     tab_submenu_hwnd: usize,
     tab_submenu_timer_gen: u64,
     pending_adopt_transfer_tab: Rc<Cell<Option<TabId>>>,
+    is_popup_window: bool,
     nav_back_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     nav_fwd_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     right_pressed_nav: Option<NavHistoryDirection>,
@@ -986,6 +987,7 @@ impl VetraWindow {
         tab_id_allocator: Arc<AtomicU64>,
         restored_window: Option<SavedWindowSession>,
         adopted_tab: Option<Tab>,
+        is_popup_window: bool,
         engine_rc: Rc<dyn WebEngine>,
         restart_requested: Arc<AtomicBool>,
         unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
@@ -1178,15 +1180,18 @@ impl VetraWindow {
         window.on_window_should_close(cx, move |window, cx| {
             weak_for_close
                 .update(cx, |this, cx| {
-                    let (open_count, exiting_all) = {
+                    let (regular_open_count, exiting_all) = {
                         let hub = this.window_hub.borrow();
-                        (hub.windows.len(), hub.exiting_all)
+                        (
+                            hub.windows.iter().filter(|w| !w.is_popup).count(),
+                            hub.exiting_all,
+                        )
                     };
                     if this.confirmed_single_window_close || exiting_all {
                         this.close_close_confirm_dialog(cx);
                         this.prepare_for_window_close(window, cx);
                         true
-                    } else if open_count > 1 {
+                    } else if !this.is_popup_window && regular_open_count > 1 {
                         this.open_close_confirm_dialog(window, cx);
                         false
                     } else if this.has_live_attached_web_tabs() {
@@ -1334,6 +1339,7 @@ impl VetraWindow {
             tab_submenu_hwnd: 0,
             tab_submenu_timer_gen: 0,
             pending_adopt_transfer_tab: Rc::new(Cell::new(pending_adopt_transfer_tab_id)),
+            is_popup_window,
             nav_back_btn_bounds: Rc::new(RefCell::new(None)),
             nav_fwd_btn_bounds: Rc::new(RefCell::new(None)),
             right_pressed_nav: None,

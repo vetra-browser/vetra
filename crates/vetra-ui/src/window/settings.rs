@@ -514,7 +514,12 @@ impl VetraWindow {
                 minimized: false,
             }
         } else {
-            let cascaded = cascade_window_placement(self.tracked_window_placement.as_ref());
+            let base_placement = if self.is_popup_window {
+                self.window_hub.borrow().last_regular_window_placement()
+            } else {
+                self.tracked_window_placement.clone()
+            };
+            let cascaded = cascade_window_placement(base_placement.as_ref());
             resolve_initial_window_for_app(cascaded.as_ref(), cx)
         };
         let hub = self.window_hub.clone();
@@ -530,6 +535,7 @@ impl VetraWindow {
             !background_test,
             false,
             true,
+            false,
             cx,
         )
         .detach();

@@ -210,6 +210,7 @@ pub(super) struct BrowserWindowEntry {
     pub(super) hwnd_raw: usize,
     pub(super) snapshot: SavedWindowSession,
     pub(super) closed_via_last_tab: bool,
+    pub(super) is_popup: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -255,11 +256,31 @@ impl WindowHub {
         id
     }
 
+    /// Returns the most recent regular (non-popup) window's placement so opening a new browser
+    /// window from a compact popup (e.g. via `Ctrl+N`) inherits normal window dimensions instead
+    /// of the popup's small size.
+    pub(super) fn last_regular_window_placement(&self) -> Option<SavedWindowPlacement> {
+        self.windows
+            .iter()
+            .rev()
+            .find(|w| !w.is_popup)
+            .and_then(|w| w.snapshot.window.clone())
+            .or_else(|| {
+                self.last_saved_session
+                    .additional_windows
+                    .last()
+                    .and_then(|w| w.window.clone())
+                    .or_else(|| self.last_saved_session.window.clone())
+            })
+    }
+
     pub(super) fn aggregate_session(&self) -> SavedSession {
         let persist = self.persist_tab_history;
-        let multi = self.windows.len() > 1;
+        let regular_windows: Vec<&BrowserWindowEntry> =
+            self.windows.iter().filter(|w| !w.is_popup).collect();
+        let multi = regular_windows.len() > 1;
         let rank_by_hwnd: HashMap<usize, usize> = if multi {
-            let hwnds: Vec<usize> = self.windows.iter().map(|w| w.hwnd_raw).collect();
+            let hwnds: Vec<usize> = regular_windows.iter().map(|w| w.hwnd_raw).collect();
             sort_hwnds_by_z_order(&hwnds)
                 .into_iter()
                 .enumerate()
@@ -269,8 +290,8 @@ impl WindowHub {
             HashMap::new()
         };
         SavedSession::from_windows(
-            self.windows
-                .iter()
+            regular_windows
+                .into_iter()
                 .map(|entry| {
                     let mut snap = if persist {
                         entry.snapshot.clone()
@@ -413,6 +434,7 @@ pub(super) fn open_browser_window(
     paint_immediately: bool,
     focus_after_restart: bool,
     focus_address_bar: bool,
+    is_popup_window: bool,
     cx: &mut App,
 ) -> gpui::Task<Option<usize>> {
     let (
@@ -474,6 +496,7 @@ pub(super) fn open_browser_window(
                     tab_id_allocator,
                     restored_window,
                     adopted_tab,
+                    is_popup_window,
                     engine_for_window,
                     restart_for_window,
                     unsaved_fav_for_window,
@@ -507,6 +530,7 @@ pub(super) fn open_browser_window(
                     hwnd_raw,
                     snapshot,
                     closed_via_last_tab: false,
+                    is_popup: is_popup_window,
                 });
             }
             if background_test {
@@ -631,6 +655,8 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             let _ = existing_session.save_to_file(&config.session_path);
         }
         let pump_wake = PumpWakeSignal::new();
+        let tab_id_allocator = Arc::new(AtomicU64::new(1));
+        engine_for_app.set_tab_id_allocator(tab_id_allocator.clone());
         let hub = Rc::new(RefCell::new(WindowHub {
             shared_engine: engine_for_app.clone(),
             restart_requested: restart_for_app.clone(),
@@ -648,7 +674,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                 app_version: config.app_version.clone(),
                 initial_urls: config.initial_urls.clone(),
             },
-            tab_id_allocator: Arc::new(AtomicU64::new(1)),
+            tab_id_allocator,
             next_host_id: 1,
             windows: Vec::new(),
             exiting_all: false,
@@ -673,8 +699,9 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                 };
                 let entry = inner.windows.remove(pos);
                 let exiting_all = inner.exiting_all;
-                if !exiting_all {
-                    if inner.windows.is_empty() && entry.closed_via_last_tab {
+                if !exiting_all && !entry.is_popup {
+                    let remaining_regular = inner.windows.iter().filter(|w| !w.is_popup).count();
+                    if remaining_regular == 0 && entry.closed_via_last_tab {
                         let empty_session = SavedSession::from_windows(vec![SavedWindowSession {
                             tabs: Vec::new(),
                             active_index: 0,
@@ -698,7 +725,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                             }
                         }
                     } else {
-                        let to_save = if inner.windows.is_empty() {
+                        let to_save = if remaining_regular == 0 {
                             let mut snap = if inner.persist_tab_history {
                                 entry.snapshot.clone()
                             } else {
@@ -959,6 +986,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                 first_is_top || total_launch_count == 1,
                 focus_after_restart && windows_to_launch.is_empty(),
                 false,
+                false,
                 cx,
             );
             if windows_to_launch.is_empty() {
@@ -990,6 +1018,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                                 persist_window_test,
                                 is_top,
                                 is_top,
+                                false,
                                 false,
                                 false,
                                 app,

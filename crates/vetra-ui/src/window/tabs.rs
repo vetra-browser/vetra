@@ -518,6 +518,7 @@ impl VetraWindow {
                     !background_test,
                     false,
                     false,
+                    false,
                     cx,
                 )
                 .detach();
@@ -1155,6 +1156,7 @@ impl VetraWindow {
             persist_window_test,
             !background_test,
             !background_test,
+            false,
             false,
             false,
             cx,

@@ -264,6 +264,35 @@ impl BrowserState {
         self.insert_new_tab(insert_at, url, activate)
     }
 
+    /// Inserts a tab whose engine browser was already created with a pre-allocated [`TabId`]
+    /// (for example, an in-window `window.open` / `target="_blank"` popup that preserves
+    /// `window.opener`).
+    pub fn insert_live_tab_after(
+        &mut self,
+        id: TabId,
+        after_id: Option<TabId>,
+        url: impl Into<String>,
+        activate: bool,
+    ) {
+        let insert_at = after_id
+            .and_then(|anchor| self.tabs.iter().position(|t| t.id == anchor))
+            .map(|idx| idx + 1)
+            .unwrap_or(self.tabs.len());
+        let mut tab = Tab::new_localized(id, url, self.language);
+        tab.parent = after_id;
+        tab.last_active_awake = self.awake_elapsed;
+        tab.lifecycle = if activate {
+            tab.last_active_at = Instant::now();
+            TabLifecycle::Active
+        } else {
+            TabLifecycle::Loaded
+        };
+        self.tabs.insert(insert_at, tab);
+        if activate {
+            self.activate_tab(id);
+        }
+    }
+
     pub fn duplicate_tab(&mut self, id: TabId, activate: bool) -> Option<TabId> {
         let idx = self.tabs.iter().position(|t| t.id == id)?;
         let (url, title, favicon_png, is_internal, nav_entries, nav_index, is_audio_muted) = {
