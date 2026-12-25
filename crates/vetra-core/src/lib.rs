@@ -1,6 +1,7 @@
 pub mod favicons;
 pub mod history;
 pub mod i18n;
+pub mod link_clicks;
 pub mod logging;
 pub mod paths;
 pub mod script;
@@ -21,6 +22,7 @@ pub use history::{
     local_day_start_unix_ms,
 };
 pub use i18n::{Language, UiStrings};
+pub use link_clicks::{LinkClickBindings, LinkClickGesture, LinkOpenAction};
 pub use logging::{DEFAULT_LOG_FILTER, ResolvedLogFilter, resolve_log_filter};
 pub use paths::{ProfileHostOs, default_profile_dir, resolve_profile_dir_from_env};
 pub use script::{

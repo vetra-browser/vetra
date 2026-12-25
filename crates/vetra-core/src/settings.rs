@@ -293,6 +293,7 @@ pub struct AppSettings {
     pub menu_button_icon: MenuButtonIcon,
     pub menu_button_logo_color: bool,
     pub menu_button_logo_chevron: bool,
+    pub link_clicks: crate::LinkClickBindings,
     pub shortcuts: ShortcutBindings,
 }
 
@@ -324,6 +325,7 @@ impl Default for AppSettings {
             menu_button_icon: MenuButtonIcon::default(),
             menu_button_logo_color: false,
             menu_button_logo_chevron: true,
+            link_clicks: crate::LinkClickBindings::default(),
             shortcuts: ShortcutBindings::default(),
         }
     }
@@ -348,6 +350,12 @@ impl AppSettings {
 
     pub fn parse(content: &str) -> Self {
         let mut settings = Self::default();
+        let mut explicit_link_opens: Vec<(crate::LinkOpenAction, Vec<crate::LinkClickGesture>)> =
+            Vec::new();
+        let mut legacy_link_gestures: Vec<(
+            crate::LinkClickGesture,
+            Option<crate::LinkOpenAction>,
+        )> = Vec::new();
         let mut explicit_shortcuts: Vec<(ShortcutAction, Vec<String>)> = Vec::new();
         let mut saw_tab_bar_items = false;
         let mut saw_url_bar_items = false;
@@ -469,6 +477,32 @@ impl AppSettings {
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.menu_button_logo_chevron = parsed;
+                } else if let Some(action_key) = key.strip_prefix("link_open.")
+                    && let Some(action) = crate::LinkOpenAction::parse_config_key(action_key)
+                {
+                    let mut parsed_list = Vec::new();
+                    let trimmed_val = value.trim();
+                    if !trimmed_val.is_empty() && !trimmed_val.eq_ignore_ascii_case("none") {
+                        for part in trimmed_val.split('|') {
+                            if let Some(gesture) = crate::LinkClickGesture::parse_token(part)
+                                && !parsed_list.contains(&gesture)
+                            {
+                                parsed_list.push(gesture);
+                            }
+                        }
+                    }
+                    if let Some((_, existing)) =
+                        explicit_link_opens.iter_mut().find(|(a, _)| *a == action)
+                    {
+                        *existing = parsed_list;
+                    } else {
+                        explicit_link_opens.push((action, parsed_list));
+                    }
+                } else if let Some(gesture) = crate::LinkClickGesture::parse_config_key(key)
+                    && let Some(opt_action) =
+                        crate::LinkOpenAction::parse_optional_config_key(value)
+                {
+                    legacy_link_gestures.push((gesture, opt_action));
                 } else if let Some(action_key) = key.strip_prefix("shortcut.")
                     && let Some(action) = ShortcutAction::from_config_key(action_key)
                 {
@@ -497,6 +531,14 @@ impl AppSettings {
             && settings.tab_max_width_px < min_px
         {
             settings.tab_max_width_px = min_px;
+        }
+        if !explicit_link_opens.is_empty() {
+            settings.link_clicks =
+                crate::LinkClickBindings::from_explicit_overrides(&explicit_link_opens);
+        } else if !legacy_link_gestures.is_empty() {
+            for (gesture, opt_action) in legacy_link_gestures {
+                settings.link_clicks.set_action(gesture, opt_action);
+            }
         }
         if !explicit_shortcuts.is_empty() {
             settings.shortcuts = ShortcutBindings::from_explicit_overrides(&explicit_shortcuts);
@@ -537,6 +579,19 @@ impl AppSettings {
             self.menu_button_logo_color,
             self.menu_button_logo_chevron,
         );
+        for &action in crate::LinkOpenAction::ALL {
+            let list = self.link_clicks.gestures_for(action);
+            if list.is_empty() {
+                out.push_str(&format!("link_open.{} = none\n", action.config_key()));
+            } else {
+                let formatted: Vec<&'static str> = list.iter().map(|g| g.short_key()).collect();
+                out.push_str(&format!(
+                    "link_open.{} = {}\n",
+                    action.config_key(),
+                    formatted.join(" | ")
+                ));
+            }
+        }
         for &action in ShortcutAction::ALL {
             let list = self.shortcuts.shortcuts_for(action);
             if list.is_empty() {
@@ -750,6 +805,7 @@ mod tests {
             menu_button_icon: MenuButtonIcon::Bars,
             menu_button_logo_color: false,
             menu_button_logo_chevron: true,
+            link_clicks: crate::LinkClickBindings::default(),
             shortcuts: super::ShortcutBindings::default(),
         };
         let en_text = en_enabled.serialize();
@@ -791,6 +847,15 @@ mod tests {
             menu_button_icon: MenuButtonIcon::Logo,
             menu_button_logo_color: true,
             menu_button_logo_chevron: false,
+            link_clicks: {
+                let mut lc = crate::LinkClickBindings::default();
+                lc.set_action(
+                    crate::LinkClickGesture::MiddleClick,
+                    Some(crate::LinkOpenAction::ForegroundTab),
+                );
+                lc.set_action(crate::LinkClickGesture::ShiftClick, None);
+                lc
+            },
             shortcuts: super::ShortcutBindings::default(),
         };
         assert_eq!(AppSettings::parse(&ru_disabled.serialize()), ru_disabled);
@@ -1372,5 +1437,191 @@ mod tests {
 
         let fallback = AppSettings::parse("menu_button_icon = unknown_icon\n");
         assert_eq!(fallback.menu_button_icon, MenuButtonIcon::Bars);
+    }
+
+    #[test]
+    fn round_trips_link_click_bindings_and_defaults_to_chrome_standard() {
+        use crate::{LinkClickBindings, LinkClickGesture, LinkOpenAction};
+
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.link_clicks, LinkClickBindings::default());
+        assert_eq!(
+            defaults
+                .link_clicks
+                .action_for(LinkClickGesture::MiddleClick),
+            Some(LinkOpenAction::BackgroundTab)
+        );
+        assert_eq!(
+            defaults
+                .link_clicks
+                .action_for(LinkClickGesture::ShiftMiddleClick),
+            Some(LinkOpenAction::ForegroundTab)
+        );
+        assert_eq!(
+            defaults.link_clicks.action_for(LinkClickGesture::CtrlClick),
+            Some(LinkOpenAction::BackgroundTab)
+        );
+        assert_eq!(
+            defaults
+                .link_clicks
+                .action_for(LinkClickGesture::ShiftClick),
+            Some(LinkOpenAction::NewWindow)
+        );
+        assert_eq!(
+            defaults
+                .link_clicks
+                .action_for(LinkClickGesture::CtrlShiftClick),
+            Some(LinkOpenAction::ForegroundTab)
+        );
+
+        let mut custom = defaults;
+        assert!(custom.link_clicks.set_action(
+            LinkClickGesture::MiddleClick,
+            Some(LinkOpenAction::ForegroundTab),
+        ));
+        assert!(!custom.link_clicks.set_action(
+            LinkClickGesture::MiddleClick,
+            Some(LinkOpenAction::ForegroundTab),
+        ));
+        custom.link_clicks.set_action(
+            LinkClickGesture::ShiftMiddleClick,
+            Some(LinkOpenAction::BackgroundTab),
+        );
+        custom
+            .link_clicks
+            .set_action(LinkClickGesture::CtrlClick, Some(LinkOpenAction::NewWindow));
+        custom.link_clicks.set_action(
+            LinkClickGesture::ShiftClick,
+            Some(LinkOpenAction::ForegroundTab),
+        );
+        custom.link_clicks.set_action(
+            LinkClickGesture::CtrlShiftClick,
+            Some(LinkOpenAction::NewWindow),
+        );
+
+        let serialized = custom.serialize();
+        assert!(serialized.contains("link_open.background_tab = shift_middle_click\n"));
+        assert!(serialized.contains("link_open.foreground_tab = middle_click | shift_click\n"));
+        assert!(serialized.contains("link_open.new_window = ctrl_click | ctrl_shift_click\n"));
+
+        let parsed = AppSettings::parse(&serialized);
+        assert_eq!(parsed.link_clicks, custom.link_clicks);
+
+        // Legacy per-gesture config keys still parse cleanly for backwards compatibility.
+        let aliases = AppSettings::parse(
+            "link_shift_click = active_tab\nlink_ctrl_shift_click = none\nlink_middle_click = invalid_mode\n",
+        );
+        assert_eq!(
+            aliases.link_clicks.action_for(LinkClickGesture::ShiftClick),
+            Some(LinkOpenAction::ForegroundTab)
+        );
+        assert_eq!(
+            aliases
+                .link_clicks
+                .action_for(LinkClickGesture::CtrlShiftClick),
+            None
+        );
+        assert_eq!(
+            aliases
+                .link_clicks
+                .action_for(LinkClickGesture::MiddleClick),
+            Some(LinkOpenAction::BackgroundTab)
+        );
+    }
+
+    #[test]
+    fn link_click_bindings_group_by_action_detect_conflicts_support_unbinding_reset_and_round_trip()
+    {
+        use crate::{LinkClickBindings, LinkClickGesture, LinkOpenAction};
+
+        let mut bindings = LinkClickBindings::default();
+        assert!(bindings.is_all_default());
+        assert_eq!(
+            bindings.gestures_for(LinkOpenAction::BackgroundTab),
+            &[LinkClickGesture::MiddleClick, LinkClickGesture::CtrlClick]
+        );
+        assert_eq!(
+            bindings.gestures_for(LinkOpenAction::ForegroundTab),
+            &[
+                LinkClickGesture::ShiftMiddleClick,
+                LinkClickGesture::CtrlShiftClick
+            ]
+        );
+        assert_eq!(
+            bindings.gestures_for(LinkOpenAction::NewWindow),
+            &[LinkClickGesture::ShiftClick]
+        );
+
+        // Selecting Shift+Click for ForegroundTab without force_steal reports conflict with NewWindow.
+        assert_eq!(
+            bindings.assign_gesture(
+                LinkOpenAction::ForegroundTab,
+                Some(0),
+                LinkClickGesture::ShiftClick,
+                false,
+            ),
+            Err(LinkOpenAction::NewWindow)
+        );
+        // Confirming with force_steal steals Shift+Click from NewWindow and replaces slot 0 in place.
+        assert_eq!(
+            bindings.assign_gesture(
+                LinkOpenAction::ForegroundTab,
+                Some(0),
+                LinkClickGesture::ShiftClick,
+                true,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            bindings.gestures_for(LinkOpenAction::ForegroundTab),
+            &[
+                LinkClickGesture::ShiftClick,
+                LinkClickGesture::CtrlShiftClick
+            ]
+        );
+        assert!(bindings.gestures_for(LinkOpenAction::NewWindow).is_empty());
+        assert_eq!(
+            bindings.action_for(LinkClickGesture::ShiftMiddleClick),
+            None
+        );
+        assert!(!bindings.is_action_default(LinkOpenAction::ForegroundTab));
+        assert!(!bindings.is_action_default(LinkOpenAction::NewWindow));
+        assert!(!bindings.is_all_default());
+
+        // Resetting NewWindow detects that its default (Shift+Click) is currently held by ForegroundTab.
+        assert_eq!(
+            bindings.reset_action(LinkOpenAction::NewWindow, false),
+            Err((LinkClickGesture::ShiftClick, LinkOpenAction::ForegroundTab))
+        );
+        assert_eq!(
+            bindings.reset_action(LinkOpenAction::NewWindow, true),
+            Ok(())
+        );
+        assert!(bindings.is_action_default(LinkOpenAction::NewWindow));
+        assert_eq!(
+            bindings.gestures_for(LinkOpenAction::ForegroundTab),
+            &[LinkClickGesture::CtrlShiftClick]
+        );
+
+        // Removing the remaining gesture on ForegroundTab leaves it unbound (`none`) and round-trips.
+        assert!(bindings.remove_gesture_at(LinkOpenAction::ForegroundTab, 0));
+        assert!(
+            bindings
+                .gestures_for(LinkOpenAction::ForegroundTab)
+                .is_empty()
+        );
+        assert_eq!(bindings.action_for(LinkClickGesture::CtrlShiftClick), None);
+
+        let mut settings = AppSettings {
+            link_clicks: bindings,
+            ..AppSettings::default()
+        };
+        let serialized = settings.serialize();
+        assert!(serialized.contains("link_open.foreground_tab = none\n"));
+        let reparsed = AppSettings::parse(&serialized);
+        assert_eq!(reparsed.link_clicks, settings.link_clicks);
+
+        settings.link_clicks.reset_all();
+        assert!(settings.link_clicks.is_all_default());
     }
 }

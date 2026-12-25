@@ -216,8 +216,19 @@ impl BrowserState {
         url: impl Into<String>,
         activate: bool,
     ) -> TabId {
+        self.insert_new_tab_with_parent(insert_at, None, url, activate)
+    }
+
+    fn insert_new_tab_with_parent(
+        &mut self,
+        insert_at: Option<usize>,
+        parent: Option<TabId>,
+        url: impl Into<String>,
+        activate: bool,
+    ) -> TabId {
         let id = self.alloc_tab_id();
         let mut tab = Tab::new_localized(id, url, self.language);
+        tab.parent = parent;
         tab.last_active_awake = self.awake_elapsed;
         if activate {
             tab.lifecycle = TabLifecycle::Active;
@@ -236,6 +247,25 @@ impl BrowserState {
             self.activate_tab(id);
         }
         id
+    }
+
+    fn child_insertion_index(&self, parent_id: Option<TabId>) -> Option<usize> {
+        let anchor = parent_id?;
+        let anchor_idx = self.tabs.iter().position(|t| t.id == anchor)?;
+        let mut group = HashSet::new();
+        group.insert(anchor);
+        let mut idx = anchor_idx + 1;
+        while idx < self.tabs.len() {
+            if let Some(p) = self.tabs[idx].parent
+                && group.contains(&p)
+            {
+                group.insert(self.tabs[idx].id);
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        Some(idx)
     }
 
     pub fn open_tab(&mut self, url: impl Into<String>, activate: bool) -> TabId {
@@ -264,6 +294,19 @@ impl BrowserState {
         self.insert_new_tab(insert_at, url, activate)
     }
 
+    /// Opens a child tab spawned from `parent_id` (such as middle-clicking or Ctrl-clicking links),
+    /// appending after any contiguous sibling/descendant tabs already opened from `parent_id` so
+    /// consecutive link clicks stay in click order (`1, 2, 3`).
+    pub fn open_child_tab_after(
+        &mut self,
+        parent_id: Option<TabId>,
+        url: impl Into<String>,
+        activate: bool,
+    ) -> TabId {
+        let insert_at = self.child_insertion_index(parent_id);
+        self.insert_new_tab_with_parent(insert_at, parent_id, url, activate)
+    }
+
     /// Inserts a tab whose engine browser was already created with a pre-allocated [`TabId`]
     /// (for example, an in-window `window.open` / `target="_blank"` popup that preserves
     /// `window.opener`).
@@ -274,9 +317,8 @@ impl BrowserState {
         url: impl Into<String>,
         activate: bool,
     ) {
-        let insert_at = after_id
-            .and_then(|anchor| self.tabs.iter().position(|t| t.id == anchor))
-            .map(|idx| idx + 1)
+        let insert_at = self
+            .child_insertion_index(after_id)
             .unwrap_or(self.tabs.len());
         let mut tab = Tab::new_localized(id, url, self.language);
         tab.parent = after_id;
@@ -547,7 +589,8 @@ impl BrowserState {
         if from_idx == clamped_to {
             return None;
         }
-        let tab = self.tabs.remove(from_idx);
+        let mut tab = self.tabs.remove(from_idx);
+        tab.parent = None;
         self.tabs.insert(clamped_to, tab);
         Some((from_idx, clamped_to))
     }
@@ -1056,5 +1099,48 @@ mod tests {
         state.set_tab_media_state(t1, false, false);
         assert!(!state.tabs[0].shows_audio_indicator());
         assert!(state.tabs[0].is_audio_muted);
+    }
+
+    #[test]
+    fn child_tabs_preserve_click_order_across_plain_and_popup_links_and_detach_on_manual_move() {
+        let mut state = BrowserState::default();
+        let tab_a = state.open_tab("https://source.example", true);
+        let tab_b = state.open_tab("https://neighbor.example", false);
+
+        // Three consecutive middle-clicks from `tab_a` (mixing normal links and `target="_blank"`
+        // live popups) must queue in click order `[A, 1, 2, 3, B]` while keeping `A` active.
+        let c1 = state.open_child_tab_after(Some(tab_a), "https://1.example", false);
+        let c2 = state.alloc_tab_id();
+        state.insert_live_tab_after(c2, Some(tab_a), "https://2.example", false);
+        let c3 = state.open_child_tab_after(Some(tab_a), "https://3.example", false);
+
+        let ids = |s: &BrowserState| s.tabs.iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(&state), vec![tab_a, c1, c2, c3, tab_b]);
+        assert_eq!(state.active_tab, Some(tab_a));
+        assert_eq!(state.tab_mut(c1).unwrap().parent, Some(tab_a));
+        assert_eq!(state.tab_mut(c2).unwrap().parent, Some(tab_a));
+        assert_eq!(state.tab_mut(c3).unwrap().parent, Some(tab_a));
+
+        // Visiting `c1`, opening nested child `c1a`, returning to `tab_a`, and Shift+MMB opening
+        // `c4` keeps the whole opener subtree grouped `[A, 1, 1a, 2, 3, 4, B]` and activates `c4`.
+        state.activate_tab(c1);
+        let c1a = state.open_child_tab_after(Some(c1), "https://1a.example", false);
+        state.activate_tab(tab_a);
+        let c4 = state.open_child_tab_after(Some(tab_a), "https://4.example", true);
+        assert_eq!(ids(&state), vec![tab_a, c1, c1a, c2, c3, c4, tab_b]);
+        assert_eq!(state.active_tab, Some(c4));
+
+        // Explicit context-menu "New tab to the right" (`open_tab_after`) still inserts
+        // immediately right of the clicked tab rather than jumping past its child group.
+        let immediate_right = state.open_tab_after(Some(tab_a), InternalPage::NewTab.url(), true);
+        assert_eq!(
+            ids(&state),
+            vec![tab_a, immediate_right, c1, c1a, c2, c3, c4, tab_b]
+        );
+        assert_eq!(state.tab_mut(immediate_right).unwrap().parent, None);
+
+        // Manually dragging/moving a child tab detaches its automatic opener grouping.
+        assert!(state.move_tab(c3, 0).is_some());
+        assert_eq!(state.tab_mut(c3).unwrap().parent, None);
     }
 }
