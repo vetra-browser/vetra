@@ -1,5 +1,30 @@
 use std::path::Path;
 
+/// Ensures `dir` exists and restricts its permissions to owner-only (`0700`) on Unix.
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Restricts `path` permissions to owner read/write only (`0600`) on Unix.
+pub fn restrict_file_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 /// Atomically writes `bytes` to `path` via a sibling `.tmp` file and rename,
 /// falling back to direct write if rename fails on the host filesystem.
 pub(crate) fn write_atomic(
@@ -10,7 +35,7 @@ pub(crate) fn write_atomic(
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = ensure_private_dir(parent);
     }
     let data = bytes.as_ref();
     let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
@@ -19,12 +44,15 @@ pub(crate) fn write_atomic(
     };
     let tmp_path = path.with_file_name(tmp_name);
     if std::fs::write(&tmp_path, data).is_ok() {
+        let _ = restrict_file_permissions(&tmp_path);
         if std::fs::rename(&tmp_path, path).is_ok() {
             return Ok(());
         }
         let _ = std::fs::remove_file(&tmp_path);
     }
-    std::fs::write(path, data)
+    std::fs::write(path, data)?;
+    let _ = restrict_file_permissions(path);
+    Ok(())
 }
 
 /// Ensures a seeded/migrated profile file (such as `theme.css` or `init.js`) is up to date.
@@ -42,9 +70,10 @@ where
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            ensure_private_dir(parent)?;
         }
         std::fs::write(path, updated)?;
+        let _ = restrict_file_permissions(path);
         return Ok(true);
     }
     Ok(false)

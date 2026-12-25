@@ -4,7 +4,18 @@ use rquickjs::{Context, Function, Object, Runtime};
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use thiserror::Error;
+
+/// Maximum heap memory a user `init.js` script may allocate in QuickJS (16 MiB).
+pub const SCRIPT_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum call stack size for QuickJS execution (256 KiB).
+pub const SCRIPT_MAX_STACK_BYTES: usize = 256 * 1024;
+/// Maximum wall-clock duration for a single `init.js` load, hotkey, or event callback
+/// before QuickJS interrupts execution so an infinite loop cannot freeze the browser UI.
+pub const SCRIPT_EXECUTION_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub const DEFAULT_INIT_JS: &str = include_str!("../../../assets/default_init.js");
 
@@ -191,15 +202,39 @@ pub enum BrowserEvent {
     TabActivated(u64),
 }
 
+struct ExecutionDeadlineGuard {
+    deadline_ns: Arc<AtomicU64>,
+}
+
+impl Drop for ExecutionDeadlineGuard {
+    fn drop(&mut self) {
+        self.deadline_ns.store(0, Ordering::Release);
+    }
+}
+
 pub struct ScriptEngine {
     _runtime: Runtime,
     context: Context,
     queue: Rc<RefCell<Vec<BrowserCommand>>>,
+    epoch: Instant,
+    deadline_ns: Arc<AtomicU64>,
 }
 
 impl ScriptEngine {
     pub fn new() -> Result<Self, ScriptError> {
         let runtime = Runtime::new().map_err(|e| ScriptError::Js(e.to_string()))?;
+        runtime.set_memory_limit(SCRIPT_MEMORY_LIMIT_BYTES);
+        runtime.set_max_stack_size(SCRIPT_MAX_STACK_BYTES);
+        let epoch = Instant::now();
+        let deadline_ns = Arc::new(AtomicU64::new(0));
+        let deadline_check = deadline_ns.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            let limit = deadline_check.load(Ordering::Acquire);
+            if limit == 0 {
+                return false;
+            }
+            epoch.elapsed().as_nanos() as u64 >= limit
+        })));
         let context = Context::full(&runtime).map_err(|e| ScriptError::Js(e.to_string()))?;
         let queue = Rc::new(RefCell::new(Vec::new()));
 
@@ -207,9 +242,21 @@ impl ScriptEngine {
             _runtime: runtime,
             context,
             queue,
+            epoch,
+            deadline_ns,
         };
         engine.install_api()?;
         Ok(engine)
+    }
+
+    fn arm_timeout(&self) -> ExecutionDeadlineGuard {
+        let now_ns = self.epoch.elapsed().as_nanos() as u64;
+        let timeout_ns = SCRIPT_EXECUTION_TIMEOUT.as_nanos() as u64;
+        let limit = now_ns.saturating_add(timeout_ns).max(1);
+        self.deadline_ns.store(limit, Ordering::Release);
+        ExecutionDeadlineGuard {
+            deadline_ns: self.deadline_ns.clone(),
+        }
     }
 
     fn install_api(&self) -> Result<(), ScriptError> {
@@ -402,6 +449,7 @@ impl ScriptEngine {
     }
 
     pub fn load_script(&mut self, source: &str) -> Result<Vec<BrowserCommand>, ScriptError> {
+        let _guard = self.arm_timeout();
         self.context.with(|ctx| -> Result<(), ScriptError> {
             ctx.eval::<(), _>(
                 "globalThis.__vetra_hotkeys = Object.create(null); globalThis.__vetra_events = Object.create(null);",
@@ -418,6 +466,7 @@ impl ScriptEngine {
         &mut self,
         shortcut: &str,
     ) -> Result<(bool, Vec<BrowserCommand>), ScriptError> {
+        let _guard = self.arm_timeout();
         let handled = self.context.with(|ctx| -> Result<bool, ScriptError> {
             let func: Function = ctx
                 .globals()
@@ -430,6 +479,7 @@ impl ScriptEngine {
     }
 
     pub fn emit_event(&mut self, event: BrowserEvent) -> Result<Vec<BrowserCommand>, ScriptError> {
+        let _guard = self.arm_timeout();
         self.context.with(|ctx| -> Result<(), ScriptError> {
             let func: Function = ctx
                 .globals()
@@ -714,6 +764,35 @@ mod tests {
             migrate_or_seed_user_script_js(Some(&prev_default)).as_deref(),
             Some(DEFAULT_INIT_JS),
             "previous untouched default_init.js with discardInactive() must auto-migrate"
+        );
+    }
+
+    #[test]
+    fn interrupts_infinite_loop_and_caps_memory_in_user_scripts() {
+        let mut engine = ScriptEngine::new().expect("create script engine");
+        let start = Instant::now();
+        let res = engine.load_script("while (true) {}");
+        assert!(res.is_err(), "infinite loop must be interrupted");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "interruption should return promptly"
+        );
+
+        let oom = engine.load_script(
+            "const chunks = []; for (let i = 0; i < 64; i++) { chunks.push('x'.repeat(1024 * 1024)); }",
+        );
+        assert!(oom.is_err(), "memory bomb must fail under memory limit");
+
+        // Engine remains usable after recovering from an interrupted/OOM script.
+        let ok = engine
+            .load_script("vetra.log('recovered');")
+            .expect("script engine should recover");
+        assert_eq!(
+            ok,
+            vec![BrowserCommand::Log {
+                level: ScriptLogLevel::Info,
+                message: "recovered".into(),
+            }]
         );
     }
 }

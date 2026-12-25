@@ -346,7 +346,7 @@ pub(crate) fn address_bar_text_for_tab(tab: &vetra_core::Tab) -> String {
     if tab.internal_page() == Some(InternalPage::NewTab) {
         String::new()
     } else {
-        tab.url.clone()
+        vetra_core::format_url_for_display(&tab.url)
     }
 }
 
@@ -1234,7 +1234,8 @@ impl VetraWindow {
             host_attached,
             last_viewport,
             config,
-            address: TextInputController::new(initial_addr, initial_now),
+            address: TextInputController::new(initial_addr, initial_now)
+                .with_paste_sanitizer(vetra_core::sanitize_address_bar_paste),
             focus_handle,
             theme_dirty,
             script_dirty,

@@ -37,6 +37,7 @@ pub use shortcuts::{
     ShortcutAction, ShortcutBindings, ShortcutGroup, format_shortcut, format_shortcut_display,
     map_key_to_us_qwerty, normalize_shortcut, parse_browser_shortcut,
 };
+pub use storage::{ensure_private_dir, restrict_file_permissions};
 pub use style::{
     Color, ColorStop, DEFAULT_THEME_CSS, DisplayMode, Edges, FlexDirection, Length, LinearGradient,
     Selector, StyleDeclaration, StyleError, StyleSheet, TransitionSpec,
@@ -49,4 +50,7 @@ pub use tabs::{
     TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan, UnloadPolicy,
 };
 pub use text_input::TextInputState;
-pub use url::{InternalPage, normalize_favicon_url_key, normalize_url, url_origin_key};
+pub use url::{
+    InternalPage, format_url_for_display, normalize_favicon_url_key, normalize_url,
+    sanitize_address_bar_paste, url_origin_key,
+};

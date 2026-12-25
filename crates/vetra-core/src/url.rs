@@ -112,6 +112,156 @@ pub fn normalize_favicon_url_key(url: &str) -> Option<String> {
     Some(format!("{origin}{suffix}"))
 }
 
+/// Sanitizes text pasted into the address bar by stripping leading `javascript:`
+/// schemes (including whitespace/control-character obfuscation and repeated prefixes)
+/// to mitigate Self-XSS attacks, matching Chrome/Firefox/Edge behavior.
+pub fn sanitize_address_bar_paste(raw: &str) -> String {
+    let mut s = raw.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    loop {
+        let mut stripped_len = 0usize;
+        let mut matched = String::new();
+        for (idx, ch) in s.char_indices() {
+            if ch.is_control() || ch == '\t' || ch == '\r' || ch == '\n' {
+                stripped_len = idx + ch.len_utf8();
+                continue;
+            }
+            matched.push(ch.to_ascii_lowercase());
+            stripped_len = idx + ch.len_utf8();
+            if matched.len() >= "javascript:".len() {
+                break;
+            }
+        }
+        if matched == "javascript:" {
+            s = s[stripped_len..].trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+        } else {
+            break;
+        }
+    }
+    s.to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LabelScript {
+    Latin,
+    Cyrillic,
+    Greek,
+    OtherNonAscii,
+}
+
+fn classify_idn_char(ch: char) -> Option<LabelScript> {
+    if ch.is_ascii_digit() || ch == '-' {
+        return None;
+    }
+    if ch.is_ascii_alphabetic() {
+        return Some(LabelScript::Latin);
+    }
+    let cp = ch as u32;
+    if (0x0400..=0x04FF).contains(&cp) {
+        // Reject Cyrillic palochka (`Ӏ`/`ӏ`, U+04C0/U+04CF) and similar confusables.
+        if cp == 0x04C0 || cp == 0x04CF {
+            return Some(LabelScript::OtherNonAscii);
+        }
+        return Some(LabelScript::Cyrillic);
+    }
+    if (0x0370..=0x03FF).contains(&cp) {
+        return Some(LabelScript::Greek);
+    }
+    Some(LabelScript::OtherNonAscii)
+}
+
+fn is_safe_unicode_host(unicode_host: &str) -> bool {
+    let labels: Vec<&str> = unicode_host.split('.').filter(|l| !l.is_empty()).collect();
+    let Some(&tld) = labels.last() else {
+        return true;
+    };
+    let tld_is_cyrillic = !tld.is_ascii()
+        && tld
+            .chars()
+            .filter_map(classify_idn_char)
+            .all(|s| s == LabelScript::Cyrillic);
+
+    for &label in &labels {
+        if label.is_ascii() {
+            continue;
+        }
+        let mut seen: Option<LabelScript> = None;
+        for ch in label.chars() {
+            let Some(script) = classify_idn_char(ch) else {
+                continue;
+            };
+            if script == LabelScript::OtherNonAscii {
+                return false;
+            }
+            match seen {
+                None => seen = Some(script),
+                Some(prev) if prev != script => {
+                    // Mixed scripts within a single label (e.g. Cyrillic `а` + Latin `pple`).
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        match seen {
+            // Whole-script Cyrillic labels are only safe under a Cyrillic TLD (e.g. `.рф`).
+            Some(LabelScript::Cyrillic) if !tld_is_cyrillic => return false,
+            // Whole-script Greek labels under non-Greek TLDs are classic homograph vectors.
+            Some(LabelScript::Greek) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Formats an HTTP(S) URL for safe display in the address bar, forcing suspicious
+/// mixed-script or confusable IDN hostnames (such as Cyrillic homographs under `.com`)
+/// to Punycode (`xn--...`) while preserving legitimate single-script domains (e.g. `.рф`).
+pub fn format_url_for_display(url: &str) -> String {
+    let trimmed = url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_string();
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return trimmed.to_string();
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let suffix = &rest[authority_end..];
+    if authority.is_empty() {
+        return trimmed.to_string();
+    }
+
+    let (userinfo_prefix, host_port) = match authority.rsplit_once('@') {
+        Some((user, hp)) => (&authority[..user.len() + 1], hp),
+        None => ("", authority),
+    };
+    if host_port.starts_with('[') {
+        return trimmed.to_string();
+    }
+    let (host, port_suffix) = match host_port.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+            (h, &host_port[h.len()..])
+        }
+        _ => (host_port, ""),
+    };
+
+    if host.is_ascii() && !host.to_ascii_lowercase().contains("xn--") {
+        return trimmed.to_string();
+    }
+
+    let ascii_host = match idna::domain_to_ascii_cow(host.as_bytes(), idna::AsciiDenyList::URL) {
+        Ok(h) => h.into_owned(),
+        Err(_) => return trimmed.to_string(),
+    };
+    let (unicode_host, unicode_res) = idna::domain_to_unicode(&ascii_host);
+    let display_host = if unicode_res.is_ok() && is_safe_unicode_host(&unicode_host) {
+        unicode_host
+    } else {
+        ascii_host
+    };
+
+    format!("{scheme}://{userinfo_prefix}{display_host}{port_suffix}{suffix}")
+}
+
 pub fn is_recordable_history_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty()
@@ -144,5 +294,50 @@ mod tests {
         assert_eq!(normalize_url("vetra://about"), "vetra://about");
         assert_eq!(normalize_url("VETRA://Credits/"), "vetra://credits");
         assert_eq!(normalize_url("VETRA://Licenses/"), "vetra://credits");
+    }
+
+    #[test]
+    fn forces_homograph_idn_domains_to_punycode_and_allows_legitimate_cyrillic_tld() {
+        // Mixed-script spoof: Cyrillic 'а' (U+0430) + Latin "pple.com"
+        assert_eq!(
+            format_url_for_display("https://\u{0430}pple.com/login"),
+            "https://xn--pple-43d.com/login"
+        );
+        // Already-punycoded mixed-script spoof stays punycode
+        assert_eq!(
+            format_url_for_display("https://xn--pple-43d.com/login"),
+            "https://xn--pple-43d.com/login"
+        );
+        // Whole-script Cyrillic spoof under Latin .com (Cyrillic "а" "р" "е")
+        assert_eq!(
+            format_url_for_display("https://\u{0430}\u{0440}\u{0435}.com/"),
+            "https://xn--80ak6a.com/"
+        );
+        // Legitimate Cyrillic domain under Cyrillic .рф TLD displays as Unicode
+        assert_eq!(
+            format_url_for_display("https://xn--d1abbgf6aiiy.xn--p1ai/"),
+            "https://\u{043f}\u{0440}\u{0435}\u{0437}\u{0438}\u{0434}\u{0435}\u{043d}\u{0442}.\u{0440}\u{0444}/"
+        );
+        // Plain ASCII URLs stay untouched
+        assert_eq!(
+            format_url_for_display("https://example.com:8443/path?a=1#frag"),
+            "https://example.com:8443/path?a=1#frag"
+        );
+    }
+
+    #[test]
+    fn strips_javascript_scheme_on_address_bar_paste() {
+        assert_eq!(
+            sanitize_address_bar_paste("javascript:alert(1)"),
+            "alert(1)"
+        );
+        assert_eq!(
+            sanitize_address_bar_paste("  JaVa\tScRiPt:javascript:alert(1)"),
+            "alert(1)"
+        );
+        assert_eq!(
+            sanitize_address_bar_paste("https://example.com/?q=javascript:1"),
+            "https://example.com/?q=javascript:1"
+        );
     }
 }

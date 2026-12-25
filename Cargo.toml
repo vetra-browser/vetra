@@ -19,6 +19,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 cssparser = "0.38"
+idna = "1.1"
 rquickjs = "0.15"
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.23"

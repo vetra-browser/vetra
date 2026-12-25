@@ -27,6 +27,7 @@ pub(crate) struct TextInputController {
     pub(crate) caret_active_at: Instant,
     pub(crate) shaped_line: Rc<RefCell<Option<ShapedLine>>>,
     pub(crate) text_origin_x: Rc<RefCell<f32>>,
+    paste_sanitizer: Option<fn(&str) -> String>,
 }
 
 impl TextInputController {
@@ -38,7 +39,13 @@ impl TextInputController {
             caret_active_at: now,
             shaped_line: Rc::new(RefCell::new(None)),
             text_origin_x: Rc::new(RefCell::new(0.0)),
+            paste_sanitizer: None,
         }
+    }
+
+    pub(crate) fn with_paste_sanitizer(mut self, sanitizer: fn(&str) -> String) -> Self {
+        self.paste_sanitizer = Some(sanitizer);
+        self
     }
 
     pub(crate) fn index_for_x(&self, window_x: f32) -> usize {
@@ -139,7 +146,11 @@ impl TextInputController {
                     if let Some(item) = cx.read_from_clipboard()
                         && let Some(text) = item.text()
                     {
-                        self.input.insert_str(&text);
+                        let sanitized = match self.paste_sanitizer {
+                            Some(f) => f(&text),
+                            None => text,
+                        };
+                        self.input.insert_str(&sanitized);
                         TextInputKeyOutcome::TextChanged
                     } else {
                         TextInputKeyOutcome::Handled
