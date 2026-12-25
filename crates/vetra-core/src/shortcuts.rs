@@ -239,6 +239,7 @@ pub enum ShortcutAction {
     NextTab,
     PreviousTab,
     ReloadTab,
+    ReloadTabIgnoreCache,
     GoBack,
     GoForward,
     FocusAddressBar,
@@ -293,6 +294,7 @@ impl ShortcutAction {
         Self::GoBack,
         Self::GoForward,
         Self::ReloadTab,
+        Self::ReloadTabIgnoreCache,
         Self::FocusAddressBar,
         Self::FindInPage,
         Self::ToggleFullscreen,
@@ -321,6 +323,7 @@ impl ShortcutAction {
             Self::GoBack
             | Self::GoForward
             | Self::ReloadTab
+            | Self::ReloadTabIgnoreCache
             | Self::FocusAddressBar
             | Self::FindInPage
             | Self::ToggleFullscreen
@@ -351,6 +354,7 @@ impl ShortcutAction {
             Self::NextTab => "next_tab",
             Self::PreviousTab => "previous_tab",
             Self::ReloadTab => "reload_tab",
+            Self::ReloadTabIgnoreCache => "reload_tab_ignore_cache",
             Self::GoBack => "go_back",
             Self::GoForward => "go_forward",
             Self::FocusAddressBar => "focus_address_bar",
@@ -397,6 +401,7 @@ impl ShortcutAction {
             Self::NextTab => &["ctrl+tab", "ctrl+pagedown"],
             Self::PreviousTab => &["ctrl+shift+tab", "ctrl+pageup"],
             Self::ReloadTab => &["ctrl+r", "f5"],
+            Self::ReloadTabIgnoreCache => &["ctrl+shift+r", "ctrl+f5"],
             Self::GoBack => &["alt+left"],
             Self::GoForward => &["alt+right"],
             Self::FocusAddressBar => &["ctrl+l", "alt+d", "f6"],
@@ -440,6 +445,7 @@ impl ShortcutAction {
             Self::NextTab => s.shortcut_next_tab,
             Self::PreviousTab => s.shortcut_previous_tab,
             Self::ReloadTab => s.shortcut_reload_tab,
+            Self::ReloadTabIgnoreCache => s.shortcut_reload_tab_ignore_cache,
             Self::GoBack => s.shortcut_go_back,
             Self::GoForward => s.shortcut_go_forward,
             Self::FocusAddressBar => s.shortcut_focus_address_bar,

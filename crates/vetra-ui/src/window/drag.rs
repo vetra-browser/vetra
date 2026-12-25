@@ -1574,6 +1574,18 @@ impl VetraWindow {
         self.close_all_popup_menus(cx);
 
         let customizing = self.customize_toolbar_active;
+        let clicked_item =
+            target_item.and_then(|(panel, index)| self.panel_items(panel).get(index).copied());
+        let is_reload_button = !customizing && clicked_item == Some(ToolbarItem::Reload);
+        let reload_no_cache_hint = is_reload_button
+            .then(|| {
+                self.settings
+                    .shortcuts
+                    .primary_display(ShortcutAction::ReloadTabIgnoreCache)
+                    .map(SharedString::from)
+            })
+            .flatten();
+        let can_reload_active = self.state.active_tab().is_some_and(|t| !t.is_internal());
         let remove_target = if customizing { target_item } else { None };
         let hide_when_empty_dir = remove_target.and_then(|(panel, index)| {
             let item = self.panel_items(panel).get(index).copied()?;
@@ -1599,12 +1611,17 @@ impl VetraWindow {
         let popup_w = measure_toolbar_context_menu_width(
             self.settings.language,
             self.customize_toolbar_active,
+            is_reload_button,
+            reload_no_cache_hint.as_deref(),
             remove_target.is_some(),
             hide_when_empty_dir.is_some(),
             window,
         );
-        let popup_h =
-            toolbar_context_menu_height(remove_target.is_some(), hide_when_empty_dir.is_some());
+        let popup_h = toolbar_context_menu_height(
+            is_reload_button,
+            remove_target.is_some(),
+            hide_when_empty_dir.is_some(),
+        );
         let (local_x, local_y) = clamp_context_menu_origin(
             f32::from(cursor_local.x),
             f32::from(cursor_local.y),
@@ -1675,6 +1692,29 @@ impl VetraWindow {
             (checked, cb)
         });
 
+        let reload_ignore_cache = is_reload_button.then(|| {
+            let weak_reload = cx.entity().downgrade();
+            let on_trigger = Rc::new(move |app: &mut App| {
+                let weak = weak_reload.clone();
+                app.spawn(async move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.popup_dismiss_watcher_gen =
+                            this.popup_dismiss_watcher_gen.wrapping_add(1);
+                        this.toolbar_context_menu_window = None;
+                        if let Some(active_id) = this.state.active_tab {
+                            this.reload_or_load_tab_with_cache_mode(active_id, true, cx);
+                        }
+                    });
+                })
+                .detach();
+            }) as Rc<dyn Fn(&mut App)>;
+            ToolbarReloadActionSpec {
+                enabled: can_reload_active,
+                hint: reload_no_cache_hint,
+                on_trigger,
+            }
+        });
+
         self.toolbar_context_menu_opening = true;
         cx.notify();
         let palette = self.ui_palette();
@@ -1689,6 +1729,7 @@ impl VetraWindow {
                         palette,
                         language,
                         customizing,
+                        reload_ignore_cache,
                         on_toggle,
                         on_remove_item,
                         hide_when_empty,

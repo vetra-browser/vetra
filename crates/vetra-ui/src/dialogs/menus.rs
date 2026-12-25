@@ -46,10 +46,16 @@ pub fn measure_main_menu_width(
     measure_menu_popup_width(&rows, false, MENU_POPUP_DEFAULT_MAX_WIDTH, window)
 }
 
-pub fn toolbar_context_menu_height(has_remove_item: bool, has_hide_when_empty: bool) -> f32 {
+pub fn toolbar_context_menu_height(
+    has_reload_ignore_cache: bool,
+    has_remove_item: bool,
+    has_hide_when_empty: bool,
+) -> f32 {
     if has_remove_item {
         let items = if has_hide_when_empty { 3 } else { 2 };
         menu_popup_height(items, 1)
+    } else if has_reload_ignore_cache {
+        menu_popup_height(2, 1)
     } else {
         menu_popup_height(1, 0)
     }
@@ -58,6 +64,8 @@ pub fn toolbar_context_menu_height(has_remove_item: bool, has_hide_when_empty: b
 pub fn measure_toolbar_context_menu_width(
     language: Language,
     customizing_toolbar: bool,
+    has_reload_ignore_cache: bool,
+    reload_ignore_cache_hint: Option<&str>,
     has_remove_item: bool,
     has_hide_when_empty: bool,
     window: &Window,
@@ -74,6 +82,11 @@ pub fn measure_toolbar_context_menu_width(
         if has_hide_when_empty {
             rows.push((strings.nav_menu_hide_when_empty, None));
         }
+    } else if has_reload_ignore_cache {
+        rows.push((
+            strings.toolbar_menu_reload_ignore_cache,
+            reload_ignore_cache_hint,
+        ));
     }
     rows.push((toggle_label, None));
     measure_menu_popup_width(
@@ -1202,11 +1215,19 @@ impl Render for NavHistoryMenuView {
 type AppCallback = Rc<dyn Fn(&mut App)>;
 type HideWhenEmptyToggle = (bool, AppCallback);
 
+#[derive(Clone)]
+pub struct ToolbarReloadActionSpec {
+    pub enabled: bool,
+    pub hint: Option<SharedString>,
+    pub on_trigger: AppCallback,
+}
+
 pub struct ToolbarContextMenuView {
     focus_handle: FocusHandle,
     palette: UiPalette,
     language: Language,
     customizing_toolbar: bool,
+    reload_ignore_cache: Option<ToolbarReloadActionSpec>,
     on_toggle_customize: AppCallback,
     on_remove_item: Option<AppCallback>,
     hide_when_empty: Option<HideWhenEmptyToggle>,
@@ -1218,6 +1239,7 @@ impl ToolbarContextMenuView {
         palette: UiPalette,
         language: Language,
         customizing_toolbar: bool,
+        reload_ignore_cache: Option<ToolbarReloadActionSpec>,
         on_toggle_customize: AppCallback,
         on_remove_item: Option<AppCallback>,
         hide_when_empty: Option<HideWhenEmptyToggle>,
@@ -1229,6 +1251,7 @@ impl ToolbarContextMenuView {
             palette,
             language,
             customizing_toolbar,
+            reload_ignore_cache,
             on_toggle_customize,
             on_remove_item,
             hide_when_empty,
@@ -1245,9 +1268,22 @@ impl ToolbarContextMenuView {
         cx.notify();
     }
 
+    pub fn set_reload_ignore_cache_hint(
+        &mut self,
+        hint: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref mut spec) = self.reload_ignore_cache {
+            spec.hint = hint;
+            cx.notify();
+        }
+    }
+
     pub fn set_customizing_toolbar(&mut self, customizing_toolbar: bool, cx: &mut Context<Self>) {
         self.customizing_toolbar = customizing_toolbar;
-        if !customizing_toolbar {
+        if customizing_toolbar {
+            self.reload_ignore_cache = None;
+        } else {
             self.on_remove_item = None;
             self.hide_when_empty = None;
         }
@@ -1294,6 +1330,24 @@ impl Render for ToolbarContextMenuView {
                 );
             }
             shell = shell.divider();
+        } else if !self.customizing_toolbar
+            && let Some(spec) = self.reload_ignore_cache.clone()
+        {
+            let on_reload_no_cache = spec.on_trigger;
+            let mut item = MenuItem::new(
+                "toolbar-menu-reload-ignore-cache",
+                strings.toolbar_menu_reload_ignore_cache,
+            )
+            .palette(p)
+            .disabled(!spec.enabled)
+            .on_click(cx.listener(move |_this, _, window, cx| {
+                crate::platform::remove_gpui_window_cleanly(window);
+                on_reload_no_cache(cx);
+            }));
+            if let Some(hint) = spec.hint {
+                item = item.hint(hint);
+            }
+            shell = shell.item(item).divider();
         }
 
         shell.item(

@@ -243,6 +243,8 @@ fn collects_script_and_builtin_intercepted_shortcuts() {
         "ctrl+shift+tab",
         "ctrl+r",
         "f5",
+        "ctrl+shift+r",
+        "ctrl+f5",
         "alt+left",
         "alt+right",
         "ctrl+l",
@@ -964,13 +966,13 @@ fn shortcut_capture_state_machine_handles_recording_escape_conflict_replace_and_
         replace_index: None,
     };
     assert_eq!(
-        record_key_during_capture(&mut edit, &mut bindings, true, true, false, "К"),
+        record_key_during_capture(&mut edit, &mut bindings, true, true, false, "В"),
         CaptureKeyOutcome::SavedAndChanged
     );
     assert_eq!(edit, ShortcutEditState::Idle);
     assert_eq!(
         bindings.shortcuts_for(ShortcutAction::DuplicateTab),
-        &["ctrl+shift+r".to_string()]
+        &["ctrl+shift+d".to_string()]
     );
 
     // Recording an already-assigned shortcut transitions into Conflict without overwriting yet.
@@ -1005,7 +1007,7 @@ fn shortcut_capture_state_machine_handles_recording_escape_conflict_replace_and_
     let hints = resolve_tab_context_menu_hints(&bindings);
     assert_eq!(hints.close_tab.as_deref(), Some("Ctrl+F4"));
     assert_eq!(hints.unload_tab.as_deref(), Some("Ctrl+W"));
-    assert_eq!(hints.duplicate.as_deref(), Some("Ctrl+Shift+R"));
+    assert_eq!(hints.duplicate.as_deref(), Some("Ctrl+Shift+D"));
 }
 
 #[test]
@@ -4829,4 +4831,105 @@ fn anonymous_theme_palette_title_and_recently_closed_isolation_work() {
     assert!(!stub.is_host_anonymous(h2));
     let _ = stub.detach_host(h1);
     assert!(!stub.is_host_anonymous(h1));
+}
+
+#[test]
+fn reload_button_ctrl_click_and_context_menu_layout_support_ignore_cache() {
+    use super::{should_reload_button_click_ignore_cache, toolbar_context_menu_height};
+    use crate::widgets::menu_popup_height;
+    use gpui::{
+        Bounds, ClickEvent, KeyboardButton, KeyboardClickEvent, Modifiers, MouseButton,
+        MouseClickEvent, MouseDownEvent, MouseUpEvent, point, px,
+    };
+    use vetra_core::TabId;
+    use vetra_engine::WebEngine;
+
+    let make_mouse_click = |modifiers: Modifiers| {
+        ClickEvent::Mouse(MouseClickEvent {
+            down: MouseDownEvent {
+                button: MouseButton::Left,
+                position: point(px(12.0), px(8.0)),
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            },
+            up: MouseUpEvent {
+                button: MouseButton::Left,
+                position: point(px(12.0), px(8.0)),
+                modifiers,
+                click_count: 1,
+            },
+        })
+    };
+
+    let plain = Modifiers::default();
+    let shift = Modifiers {
+        shift: true,
+        ..plain
+    };
+    let ctrl = Modifiers {
+        control: true,
+        ..plain
+    };
+    let cmd = Modifiers {
+        platform: true,
+        ..plain
+    };
+    let ctrl_shift = Modifiers {
+        control: true,
+        shift: true,
+        ..plain
+    };
+
+    assert!(!should_reload_button_click_ignore_cache(&make_mouse_click(
+        plain
+    )));
+    assert!(!should_reload_button_click_ignore_cache(&make_mouse_click(
+        shift
+    )));
+    assert!(should_reload_button_click_ignore_cache(&make_mouse_click(
+        ctrl
+    )));
+    assert!(should_reload_button_click_ignore_cache(&make_mouse_click(
+        cmd
+    )));
+    assert!(should_reload_button_click_ignore_cache(&make_mouse_click(
+        ctrl_shift
+    )));
+    assert!(!should_reload_button_click_ignore_cache(
+        &ClickEvent::Keyboard(KeyboardClickEvent {
+            button: KeyboardButton::Enter,
+            bounds: Bounds::default(),
+        })
+    ));
+
+    // Toolbar context menu heights:
+    // - Normal mode on ordinary button -> 1 item ("Customize toolbar"), 0 dividers.
+    // - Normal mode on Reload button -> 2 items ("Reload without cache", "Customize toolbar"), 1 divider.
+    // - Customize mode on Reload button -> 2 items ("Remove from toolbar", "Done customizing"), 1 divider.
+    // - Customize mode on Back/Forward -> 3 items ("Remove", "Hide when empty", "Done"), 1 divider.
+    assert_eq!(
+        toolbar_context_menu_height(false, false, false),
+        menu_popup_height(1, 0)
+    );
+    assert_eq!(
+        toolbar_context_menu_height(true, false, false),
+        menu_popup_height(2, 1)
+    );
+    assert_eq!(
+        toolbar_context_menu_height(false, true, false),
+        menu_popup_height(2, 1)
+    );
+    assert_eq!(
+        toolbar_context_menu_height(false, true, true),
+        menu_popup_height(3, 1)
+    );
+
+    let stub = vetra_engine::StubEngine::default();
+    stub.reload(TabId(1)).expect("normal reload");
+    stub.reload_ignore_cache(TabId(1)).expect("hard reload");
+    assert_eq!(
+        stub.take_reloads(),
+        vec![(TabId(1), false), (TabId(1), true)]
+    );
 }

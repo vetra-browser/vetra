@@ -1085,6 +1085,24 @@ mod tests {
             &["ctrl+r".to_string(), "f5".to_string()]
         );
         assert_eq!(
+            bindings.shortcuts_for(ShortcutAction::ReloadTabIgnoreCache),
+            &["ctrl+shift+r".to_string(), "ctrl+f5".to_string()]
+        );
+        assert_eq!(
+            bindings
+                .primary_display(ShortcutAction::ReloadTabIgnoreCache)
+                .as_deref(),
+            Some("Ctrl+Shift+R")
+        );
+        assert_eq!(
+            bindings.action_for_shortcut("Ctrl+Shift+К"),
+            Some(ShortcutAction::ReloadTabIgnoreCache)
+        );
+        assert_eq!(
+            bindings.action_for_shortcut("Ctrl+F5"),
+            Some(ShortcutAction::ReloadTabIgnoreCache)
+        );
+        assert_eq!(
             bindings.shortcuts_for(ShortcutAction::OpenSettings),
             &["ctrl+,".to_string()]
         );
@@ -1194,6 +1212,10 @@ mod tests {
             text.contains("shortcut.reload_tab = Ctrl+R | F5\n"),
             "serialized text:\n{text}"
         );
+        assert!(
+            text.contains("shortcut.reload_tab_ignore_cache = Ctrl+Shift+R | Ctrl+F5\n"),
+            "serialized text:\n{text}"
+        );
         let reparsed = AppSettings::parse(&text);
         assert_eq!(reparsed, settings);
 
@@ -1264,6 +1286,7 @@ mod tests {
                 ShortcutAction::GoBack,
                 ShortcutAction::GoForward,
                 ShortcutAction::ReloadTab,
+                ShortcutAction::ReloadTabIgnoreCache,
                 ShortcutAction::FocusAddressBar,
                 ShortcutAction::FindInPage,
                 ShortcutAction::ToggleFullscreen,

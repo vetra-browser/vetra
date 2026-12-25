@@ -1479,15 +1479,22 @@ impl VetraWindow {
                                 cx.stop_propagation();
                             }
                         });
-                    let on_click = Box::new(cx.listener(move |this, _, _, cx| {
-                        if let Some(active_id) = this.state.active_tab {
-                            if active_tab_shows_stop_button(this.state.active_tab()) {
-                                this.stop_tab_loading(active_id, cx);
-                            } else {
-                                this.reload_or_load_tab(active_id, cx);
+                    let on_click =
+                        Box::new(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                            if let Some(active_id) = this.state.active_tab {
+                                if active_tab_shows_stop_button(this.state.active_tab()) {
+                                    this.stop_tab_loading(active_id, cx);
+                                } else {
+                                    let ignore_cache =
+                                        should_reload_button_click_ignore_cache(event);
+                                    this.reload_or_load_tab_with_cache_mode(
+                                        active_id,
+                                        ignore_cache,
+                                        cx,
+                                    );
+                                }
                             }
-                        }
-                    }));
+                        }));
                     let btn = InteractiveMotion::new("nav-reload", move |frame| {
                         let icon_slot = if customizing {
                             nav_icon_slot(IconGlyph::RotateCw)

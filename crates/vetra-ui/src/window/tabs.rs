@@ -43,6 +43,11 @@ pub(super) fn spawn_child_tab_in_state(
     id
 }
 
+pub(super) fn should_reload_button_click_ignore_cache(event: &gpui::ClickEvent) -> bool {
+    let mods = event.modifiers();
+    mods.control || mods.platform
+}
+
 impl VetraWindow {
     pub(super) fn sync_active_tab_with_engine(&mut self) {
         sync_active_tab_to_engine(
@@ -699,6 +704,15 @@ impl VetraWindow {
     }
 
     pub(super) fn reload_or_load_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        self.reload_or_load_tab_with_cache_mode(tab_id, false, cx);
+    }
+
+    pub(super) fn reload_or_load_tab_with_cache_mode(
+        &mut self,
+        tab_id: TabId,
+        ignore_cache: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some((is_internal, is_unloaded, url)) =
             self.state.tabs.iter().find(|t| t.id == tab_id).map(|t| {
                 (
@@ -736,9 +750,16 @@ impl VetraWindow {
             } else if *self.host_attached.borrow() {
                 let _ = self.engine.ensure_tab_loaded(tab_id, &url);
             }
+            if ignore_cache && *self.host_attached.borrow() {
+                let _ = self.engine.reload_ignore_cache(tab_id);
+            }
         } else {
             self.record_or_redirect_tab_visit(tab_id, &url, Instant::now());
-            let _ = self.engine.reload(tab_id);
+            if ignore_cache {
+                let _ = self.engine.reload_ignore_cache(tab_id);
+            } else {
+                let _ = self.engine.reload(tab_id);
+            }
         }
         cx.notify();
     }

@@ -17,6 +17,7 @@ use drag::CustomizeParentGeometryKey;
 use hub::*;
 pub use hub::{AppConfig, run_app};
 use page_menu::PageContextMenuState;
+use tabs::should_reload_button_click_ignore_cache;
 
 use crate::platform::*;
 use crate::tab_layout::*;
@@ -67,10 +68,10 @@ use crate::dialogs::{
     NavHistoryMenuEntry, NavHistoryMenuView, PageContextMenuView, PageSubmenuEvent, SubmenuEntry,
     SubmenuItemSpec, SubmenuPopupView, TabContextAction, TabContextMenuFlags, TabContextMenuView,
     TabMoveWindowTarget, TabSubmenuEvent, ToolbarContextMenuView, ToolbarDragGhostView,
-    clamp_context_menu_origin, clamp_submenu_origin, compute_customize_palette_height,
-    compute_nav_history_menu_height, fullscreen_toast_copy, measure_fullscreen_toast_width,
-    measure_main_menu_width, measure_nav_history_menu_width, measure_page_context_menu_width,
-    measure_submenu_popup_width, measure_tab_context_menu_width,
+    ToolbarReloadActionSpec, clamp_context_menu_origin, clamp_submenu_origin,
+    compute_customize_palette_height, compute_nav_history_menu_height, fullscreen_toast_copy,
+    measure_fullscreen_toast_width, measure_main_menu_width, measure_nav_history_menu_width,
+    measure_page_context_menu_width, measure_submenu_popup_width, measure_tab_context_menu_width,
     measure_toolbar_context_menu_width, page_context_menu_submenu_row_top_y,
     render_menu_button_content, render_static_menu_button_content,
     resolve_page_context_menu_box_size, resolve_page_menu_shortcut_hints,

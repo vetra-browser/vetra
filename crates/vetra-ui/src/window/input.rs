@@ -83,6 +83,16 @@ impl VetraWindow {
         if let Some(tab_menu) = self.tab_context_menu_window {
             let _ = tab_menu.update(cx, |view, _win, cx| view.set_hints(tab_hints, cx));
         }
+        if let Some(tb_menu) = self.toolbar_context_menu_window {
+            let reload_no_cache_hint = self
+                .settings
+                .shortcuts
+                .primary_display(ShortcutAction::ReloadTabIgnoreCache)
+                .map(SharedString::from);
+            let _ = tb_menu.update(cx, |view, _win, cx| {
+                view.set_reload_ignore_cache_hint(reload_no_cache_hint, cx);
+            });
+        }
         if let Some(toast) = self.fullscreen_toast_window {
             let fs_shortcuts = self
                 .settings
@@ -437,6 +447,11 @@ impl VetraWindow {
             ShortcutAction::ReloadTab => {
                 if let Some(active) = self.state.active_tab {
                     self.reload_or_load_tab(active, cx);
+                }
+            }
+            ShortcutAction::ReloadTabIgnoreCache => {
+                if let Some(active) = self.state.active_tab {
+                    self.reload_or_load_tab_with_cache_mode(active, true, cx);
                 }
             }
             ShortcutAction::GoBack => {

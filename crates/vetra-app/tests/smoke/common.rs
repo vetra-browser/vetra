@@ -285,6 +285,25 @@ impl LocalHttpServer {
     where
         F: Fn(&str) -> (&'static str, &'static str, Vec<u8>) + Send + 'static,
     {
+        Self::start_with_request(move |target, _raw_request| {
+            let (status, content_type, body) = handler(target);
+            (status, content_type, Vec::new(), body)
+        })
+    }
+
+    pub fn start_with_request<F>(handler: F) -> Self
+    where
+        F: Fn(
+                &str,
+                &str,
+            ) -> (
+                &'static str,
+                &'static str,
+                Vec<(&'static str, String)>,
+                Vec<u8>,
+            ) + Send
+            + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind local smoke HTTP server");
         listener
             .set_nonblocking(true)
@@ -299,7 +318,7 @@ impl LocalHttpServer {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                        let mut buf = [0u8; 2048];
+                        let mut buf = [0u8; 4096];
                         let n = stream.read(&mut buf).unwrap_or(0);
                         let req = String::from_utf8_lossy(&buf[..n]);
                         let target = req
@@ -308,11 +327,15 @@ impl LocalHttpServer {
                             .and_then(|line| line.split_whitespace().nth(1))
                             .unwrap_or("/");
 
-                        let (status, content_type, body) = handler(target);
-                        let header = format!(
-                            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        let (status, content_type, extra_headers, body) = handler(target, &req);
+                        let mut header = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
                             body.len()
                         );
+                        for (name, value) in extra_headers {
+                            header.push_str(&format!("{name}: {value}\r\n"));
+                        }
+                        header.push_str("Connection: close\r\n\r\n");
                         let _ = stream.write_all(header.as_bytes());
                         let _ = stream.write_all(&body);
                         let _ = stream.flush();
