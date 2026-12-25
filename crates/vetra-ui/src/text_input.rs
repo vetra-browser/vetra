@@ -122,11 +122,11 @@ impl TextInputController {
         self.caret_active_at = Instant::now();
         if ctrl && !alt {
             match key_canonical {
-                "a" => {
+                "a" if !shift => {
                     self.input.select_all();
                     TextInputKeyOutcome::Handled
                 }
-                "c" => {
+                "c" if !shift => {
                     if self.input.has_selection() {
                         cx.write_to_clipboard(ClipboardItem::new_string(
                             self.input.selected_text().to_string(),
@@ -134,7 +134,7 @@ impl TextInputController {
                     }
                     TextInputKeyOutcome::Handled
                 }
-                "x" => {
+                "x" if !shift => {
                     if let Some(cut) = self.input.cut_selected() {
                         cx.write_to_clipboard(ClipboardItem::new_string(cut));
                         TextInputKeyOutcome::TextChanged
@@ -142,7 +142,7 @@ impl TextInputController {
                         TextInputKeyOutcome::Handled
                     }
                 }
-                "v" => {
+                "v" if !shift => {
                     if let Some(item) = cx.read_from_clipboard()
                         && let Some(text) = item.text()
                     {
