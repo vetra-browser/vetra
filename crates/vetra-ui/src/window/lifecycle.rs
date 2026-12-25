@@ -485,6 +485,7 @@ impl VetraWindow {
 
         // 1. Drain engine events (tick already ran outside App borrow).
         let events = self.engine.drain_events();
+        let had_engine_events = !events.is_empty();
 
         for ev in events {
             match ev {
@@ -885,14 +886,15 @@ impl VetraWindow {
             needs_redraw = true;
         }
 
-        // 3b. Hot-reload settings.cfg (e.g. edited after revealing via Settings link)
+        // 3b. Hot-reload settings.cfg (e.g. edited externally after revealing via Settings link)
         if !self.settings_slider_dragging
             && self.settings_dirty.swap(false, Ordering::AcqRel)
             && let Ok(raw) = std::fs::read_to_string(&self.config.settings_path)
-            && !raw.trim().is_empty()
         {
-            let loaded = AppSettings::parse(&raw);
-            if loaded != self.settings {
+            let persistence = self.window_hub.borrow().settings_persistence.clone();
+            if let Some(loaded) = persistence.parse_if_external_change(&raw)
+                && loaded != self.settings
+            {
                 self.apply_loaded_settings(loaded, cx);
                 info!("Hot-reloaded settings.cfg");
                 needs_redraw = true;
@@ -930,7 +932,7 @@ impl VetraWindow {
             needs_redraw = true;
         }
         self.sync_window_title(window);
-        self.sync_session_persistence(now, false);
+        self.sync_periodic_session_persistence(now, had_engine_events || needs_redraw);
         self.sync_favicons_persistence(now, false);
         if self.sync_history_persistence(now, false) {
             needs_redraw = true;
@@ -974,6 +976,7 @@ impl VetraWindow {
     }
 
     pub(super) fn stage_unsaved_session_snapshot(&mut self, now: Instant) {
+        self.last_periodic_session_stage_at = Some(now);
         let mine = self.current_window_session();
         let current = {
             let mut hub = self.window_hub.borrow_mut();
@@ -999,9 +1002,27 @@ impl VetraWindow {
         }
     }
 
+    pub(super) fn sync_periodic_session_persistence(
+        &mut self,
+        now: Instant,
+        had_session_events: bool,
+    ) {
+        if should_stage_periodic_session_snapshot(
+            self.last_periodic_session_stage_at,
+            now,
+            had_session_events,
+        ) {
+            self.stage_unsaved_session_snapshot(now);
+        }
+        self.flush_due_session_persistence(now, false);
+    }
+
     pub(super) fn sync_session_persistence(&mut self, now: Instant, force: bool) {
         self.stage_unsaved_session_snapshot(now);
+        self.flush_due_session_persistence(now, force);
+    }
 
+    fn flush_due_session_persistence(&mut self, now: Instant, force: bool) {
         let exiting_all = self.window_hub.borrow().exiting_all;
         if exiting_all {
             return;

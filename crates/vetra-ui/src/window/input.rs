@@ -89,9 +89,7 @@ impl VetraWindow {
     }
 
     pub(super) fn persist_and_sync_shortcuts(&mut self, cx: &mut Context<Self>) {
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         self.sync_intercepted_shortcuts();
         self.sync_dialog_shortcut_hints(cx);
         cx.notify();
@@ -869,6 +867,7 @@ impl VetraWindow {
             };
             if self.settings.window_controls_side != target_side {
                 self.settings.window_controls_side = target_side;
+                self.broadcast_settings_to_sibling_windows(cx);
             }
             self.window_controls_drag = Some(drag);
             cx.notify();
@@ -890,6 +889,7 @@ impl VetraWindow {
                 self.settings.tab_bar_above_url_bar = want_tab_above;
                 drag.start_y = cur_y;
                 drag.dirty = true;
+                self.broadcast_settings_to_sibling_windows(cx);
             }
             self.chrome_bar_drag = Some(drag);
             cx.notify();

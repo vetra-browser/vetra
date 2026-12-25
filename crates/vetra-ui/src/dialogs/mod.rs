@@ -3,10 +3,13 @@ mod menus;
 mod modal;
 mod toast;
 
-pub(crate) use customize::toolbar_item_icon;
 pub use customize::{
-    CUSTOMIZE_TOOLBAR_PALETTE_WIDTH, CustomizeToolbarBarView, ToolbarDragGhostView,
-    compute_customize_palette_height, toolbar_drag_ghost_size,
+    CUSTOMIZE_TOOLBAR_PALETTE_WIDTH, CustomizeToolbarBarView, MenuButtonIconConfig,
+    ToolbarDragGhostView, compute_customize_palette_height, toolbar_drag_ghost_size,
+    toolbar_drag_ghost_size_for,
+};
+pub(crate) use customize::{
+    render_menu_button_content, render_static_menu_button_content, toolbar_item_icon,
 };
 pub use menus::{
     MENU_POPUP_HEIGHT, MenuPopupView, NavHistoryDirection, NavHistoryMenuAction,
@@ -34,6 +37,7 @@ pub use toast::{
 
 #[cfg(test)]
 mod tests {
+    use super::customize::{MenuIconSwapState, MenuPrimaryVisual, menu_button_shows_chevron};
     use super::{MENU_POPUP_HEIGHT, ModalConfirmKeyOutcome, resolve_modal_confirm_key};
     use crate::widgets::menu_popup_height;
 
@@ -82,6 +86,103 @@ mod tests {
         assert_eq!(
             resolve_modal_confirm_key(1, 2, "escape", false, false),
             Some(ModalConfirmKeyOutcome::Cancel)
+        );
+    }
+
+    #[test]
+    fn customize_palette_height_stays_stationary_across_menu_icon_choices() {
+        let bars = super::MenuButtonIconConfig {
+            icon: vetra_core::MenuButtonIcon::Bars,
+            logo_color: false,
+            logo_chevron: true,
+        };
+        let logo = super::MenuButtonIconConfig {
+            icon: vetra_core::MenuButtonIcon::Logo,
+            logo_color: true,
+            logo_chevron: true,
+        };
+        assert_eq!(
+            super::compute_customize_palette_height(2, bars),
+            super::compute_customize_palette_height(2, logo),
+            "switching between bars and logo must not resize/jump the customize HWND"
+        );
+    }
+
+    #[test]
+    fn menu_icon_swap_and_chevron_reveal_animate_smoothly_and_respect_reduce_motion() {
+        use std::time::{Duration, Instant};
+
+        let bars = super::MenuButtonIconConfig::default();
+        let logo_with_chevron = super::MenuButtonIconConfig {
+            icon: vetra_core::MenuButtonIcon::Logo,
+            logo_color: false,
+            logo_chevron: true,
+        };
+        let logo_color_no_chevron = super::MenuButtonIconConfig {
+            icon: vetra_core::MenuButtonIcon::Logo,
+            logo_color: true,
+            logo_chevron: false,
+        };
+        assert!(!menu_button_shows_chevron(bars));
+        assert!(menu_button_shows_chevron(logo_with_chevron));
+        assert!(!menu_button_shows_chevron(logo_color_no_chevron));
+
+        let t0 = Instant::now();
+        let mut swap = MenuIconSwapState::new(MenuPrimaryVisual::from_config(bars));
+        let rest = swap.step(MenuPrimaryVisual::from_config(bars), t0, false);
+        assert!(!rest.animating);
+        assert_eq!(rest.outgoing, None);
+        assert_eq!(rest.incoming.1, 1.0);
+
+        // Switching Bars -> Mono Logo begins smooth crossfade + scale transition.
+        let start = swap.step(
+            MenuPrimaryVisual::from_config(logo_with_chevron),
+            t0 + Duration::from_millis(16),
+            false,
+        );
+        assert!(start.animating);
+        assert!(start.outgoing.is_some());
+
+        let mid = swap.step(
+            MenuPrimaryVisual::from_config(logo_with_chevron),
+            t0 + Duration::from_millis(86),
+            false,
+        );
+        assert!(mid.animating);
+        let (out_vis, out_alpha, out_scale) = mid.outgoing.expect("outgoing icon mid-crossfade");
+        assert_eq!(out_vis, MenuPrimaryVisual::from_config(bars));
+        assert!(out_alpha > 0.05 && out_alpha < 0.95);
+        assert!((0.80..1.0).contains(&out_scale));
+        assert!(mid.incoming.1 > 0.05 && mid.incoming.1 < 0.95);
+        assert!(mid.incoming.2 > 0.80 && mid.incoming.2 < 1.0);
+
+        let settled = swap.step(
+            MenuPrimaryVisual::from_config(logo_with_chevron),
+            t0 + Duration::from_millis(220),
+            false,
+        );
+        assert!(!settled.animating);
+        assert_eq!(settled.outgoing, None);
+        assert_eq!(
+            settled.incoming,
+            (MenuPrimaryVisual::from_config(logo_with_chevron), 1.0, 1.0)
+        );
+
+        // With `reduce_motion = true`, switching Mono Logo -> Color Logo snaps immediately.
+        let reduced = swap.step(
+            MenuPrimaryVisual::from_config(logo_color_no_chevron),
+            t0 + Duration::from_millis(240),
+            true,
+        );
+        assert!(!reduced.animating);
+        assert_eq!(reduced.outgoing, None);
+        assert_eq!(
+            reduced.incoming,
+            (
+                MenuPrimaryVisual::from_config(logo_color_no_chevron),
+                1.0,
+                1.0
+            )
         );
     }
 }

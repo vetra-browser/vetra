@@ -11,6 +11,8 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+use drag::CustomizeParentGeometryKey;
 use hub::*;
 pub use hub::{AppConfig, run_app};
 
@@ -58,17 +60,18 @@ use vetra_engine::{
 use crate::dialogs::{
     CLOSE_CONFIRM_DIALOG_HEIGHT, CLOSE_CONFIRM_DIALOG_WIDTH, CUSTOMIZE_TOOLBAR_PALETTE_WIDTH,
     CloseConfirmDialogView, CustomizeToolbarBarView, FULLSCREEN_TOAST_HEIGHT, FullscreenToastView,
-    MENU_POPUP_HEIGHT, MenuPopupView, ModalConfirmActionSpec, ModalConfirmSpec, ModalOverlayDriver,
-    NavHistoryDirection, NavHistoryMenuAction, NavHistoryMenuEntry, NavHistoryMenuView,
-    SubmenuEntry, SubmenuItemSpec, SubmenuPopupView, TabContextAction, TabContextMenuFlags,
-    TabContextMenuView, TabMoveWindowTarget, TabSubmenuEvent, ToolbarContextMenuView,
-    ToolbarDragGhostView, clamp_context_menu_origin, clamp_submenu_origin,
-    compute_customize_palette_height, compute_nav_history_menu_height, fullscreen_toast_copy,
-    measure_fullscreen_toast_width, measure_main_menu_width, measure_nav_history_menu_width,
-    measure_submenu_popup_width, measure_tab_context_menu_width,
-    measure_toolbar_context_menu_width, resolve_tab_context_menu_flags,
+    MENU_POPUP_HEIGHT, MenuButtonIconConfig, MenuPopupView, ModalConfirmActionSpec,
+    ModalConfirmSpec, ModalOverlayDriver, NavHistoryDirection, NavHistoryMenuAction,
+    NavHistoryMenuEntry, NavHistoryMenuView, SubmenuEntry, SubmenuItemSpec, SubmenuPopupView,
+    TabContextAction, TabContextMenuFlags, TabContextMenuView, TabMoveWindowTarget,
+    TabSubmenuEvent, ToolbarContextMenuView, ToolbarDragGhostView, clamp_context_menu_origin,
+    clamp_submenu_origin, compute_customize_palette_height, compute_nav_history_menu_height,
+    fullscreen_toast_copy, measure_fullscreen_toast_width, measure_main_menu_width,
+    measure_nav_history_menu_width, measure_submenu_popup_width, measure_tab_context_menu_width,
+    measure_toolbar_context_menu_width, render_menu_button_content,
+    render_static_menu_button_content, resolve_tab_context_menu_flags,
     resolve_tab_context_menu_hints, submenu_popup_height, tab_context_menu_height,
-    tab_context_menu_move_row_top_y, toolbar_context_menu_height, toolbar_drag_ghost_size,
+    tab_context_menu_move_row_top_y, toolbar_context_menu_height, toolbar_drag_ghost_size_for,
     toolbar_item_icon,
 };
 use crate::fullscreen_anim;
@@ -906,6 +909,7 @@ struct VetraWindow {
     customize_toolbar_bar_window: Option<WindowHandle<CustomizeToolbarBarView>>,
     customize_toolbar_bar_hwnd: usize,
     customize_toolbar_bar_last_anchor: Option<(i32, i32, i32, i32, f32)>,
+    customize_toolbar_last_parent_geom: Option<drag::CustomizeParentGeometryKey>,
     customize_toolbar_scrim_hwnd: usize,
     customize_toolbar_scrim_last_rect: Option<ModalScrimGeometry>,
     drag_ghost_opening: bool,
@@ -940,6 +944,7 @@ struct VetraWindow {
     last_saved_session: SavedSession,
     pending_session: SavedSession,
     session_dirty_since: Option<Instant>,
+    last_periodic_session_stage_at: Option<Instant>,
     window_hub: Rc<RefCell<WindowHub>>,
     host_id: EngineHostId,
     awake_clock: AwakeClock,
@@ -1358,6 +1363,7 @@ impl VetraWindow {
             customize_toolbar_bar_window: None,
             customize_toolbar_bar_hwnd: 0,
             customize_toolbar_bar_last_anchor: None,
+            customize_toolbar_last_parent_geom: None,
             customize_toolbar_scrim_hwnd: 0,
             customize_toolbar_scrim_last_rect: None,
             drag_ghost_opening: false,
@@ -1392,6 +1398,7 @@ impl VetraWindow {
             last_saved_session: existing_disk_session,
             pending_session: initial_session,
             session_dirty_since,
+            last_periodic_session_stage_at: Some(initial_now),
             window_hub,
             host_id,
             awake_clock: AwakeClock::new(initial_now),
@@ -1405,7 +1412,8 @@ impl Drop for VetraWindow {
     fn drop(&mut self) {
         if self.settings_slider_dragging {
             self.settings_slider_dragging = false;
-            let _ = self.settings.save_to_file(&self.config.settings_path);
+            let persistence = self.window_hub.borrow().settings_persistence.clone();
+            persistence.flush_now(Some(self.settings.clone()));
         }
         self.sync_session_persistence(Instant::now(), true);
         let _ = self.sync_history_persistence(Instant::now(), true);

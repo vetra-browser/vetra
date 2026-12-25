@@ -28,13 +28,14 @@ pub(crate) use scrim::{
     set_dimming_scrim_opacity_factor, set_dimming_scrim_passthrough,
 };
 pub(crate) use window::{
-    SavedWin32Placement, activate_browser_window, apply_background_test_window_fullscreen,
-    apply_hidden_test_window_bounds, apply_window_z_order, bring_restarted_window_to_front,
-    ensure_initial_window_maximized, ensure_initial_window_minimized,
-    finalize_win32_fullscreen_transition, flush_window_paint_now, is_hwnd_minimized,
-    query_hwnd_minimized_state, raw_window_hwnd_usize, request_system_window_move,
-    set_window_enabled, show_window_in_background_test_mode, sort_hwnds_by_z_order,
-    spawn_detached_restart, update_non_minimized_windows, window_controls_rect_contains_point,
+    HighResTimerGuard, SavedWin32Placement, activate_browser_window,
+    apply_background_test_window_fullscreen, apply_hidden_test_window_bounds, apply_window_z_order,
+    bring_restarted_window_to_front, ensure_initial_window_maximized,
+    ensure_initial_window_minimized, finalize_win32_fullscreen_transition, flush_window_paint_now,
+    is_hwnd_minimized, query_hwnd_minimized_state, raw_window_hwnd_usize,
+    request_system_window_move, set_window_enabled, show_window_in_background_test_mode,
+    sort_hwnds_by_z_order, spawn_detached_restart, update_non_minimized_windows,
+    window_controls_rect_contains_point,
 };
 #[cfg(target_os = "windows")]
 pub(crate) use window::{

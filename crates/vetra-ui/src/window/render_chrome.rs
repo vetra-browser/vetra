@@ -1750,6 +1750,7 @@ impl VetraWindow {
                         });
                     let menu_border_insets = style_border_widths(&inactive_st.base);
                     let menu_radius = inactive_st.base.border_radius.unwrap_or(6.0);
+                    let menu_icon_cfg = MenuButtonIconConfig::from_settings(&self.settings);
                     let btn = InteractiveMotion::new("nav-menu", move |frame| {
                         let mut el = apply_animated_interactive_style(
                             div()
@@ -1780,7 +1781,11 @@ impl VetraWindow {
                                 .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
                         }
                         el.child(bounds_probe)
-                            .child(nav_icon_slot(IconGlyph::Menu))
+                            .child(
+                                render_menu_button_content("nav-menu-graphic", menu_icon_cfg, 14.0)
+                                    .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
+                                    .flex_shrink_0(),
+                            )
                             .when(customizing, |el| {
                                 el.child(customize_outline_overlay(
                                     menu_border_insets,

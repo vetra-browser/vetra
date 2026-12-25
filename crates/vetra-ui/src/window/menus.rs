@@ -348,9 +348,7 @@ impl VetraWindow {
                 self.settings.hide_forward_when_empty = !self.settings.hide_forward_when_empty;
             }
         }
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         cx.notify();
     }
 

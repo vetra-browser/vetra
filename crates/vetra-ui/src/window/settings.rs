@@ -1,6 +1,92 @@
 use super::*;
 
 impl VetraWindow {
+    pub(super) fn is_ui_animating(&self, reduce_motion: bool) -> bool {
+        !reduce_motion
+            && (self.customize_toolbar_active
+                || !self.opening_tabs.is_empty()
+                || !self.closing_tabs.is_empty()
+                || !self.tab_fade_ghosts.is_empty()
+                || !self.tab_item_fade_in.is_empty()
+                || !self.toolbar_fade_ghosts.is_empty()
+                || !self.toolbar_item_fade_in.is_empty()
+                || self.toolbar_slide_last_step.is_some()
+                || self.tab_slide_last_step.is_some()
+                || self.chrome_reveal_started_at.is_some()
+                || !self.tab_bar_slide.is_settled()
+                || !self.tab_scroll_buttons.borrow().is_settled()
+                || self.tab_bar_smooth_scroll.borrow().active
+                || self.settings_smooth_scroll.borrow().active
+                || self.history_smooth_scroll.borrow().active
+                || self.about_smooth_scroll.borrow().active
+                || self.credits_smooth_scroll.borrow().active)
+    }
+
+    pub(super) fn bump_animation_pacing(&self) {
+        if !is_hwnd_minimized(self.window_hwnd.load(Ordering::Relaxed)) {
+            self.pending_paint_flush.store(true, Ordering::Release);
+        }
+        if !should_reduce_motion(&self.settings) {
+            self.window_hub
+                .borrow_mut()
+                .bump_ui_animation_boost(Instant::now());
+        }
+    }
+
+    pub(super) fn broadcast_settings_to_sibling_windows(&self, cx: &mut Context<Self>) {
+        self.bump_animation_pacing();
+        let (siblings, pump_wake): (Vec<WindowHandle<VetraWindow>>, Arc<PumpWakeSignal>) = {
+            let hub = self.window_hub.borrow();
+            let handles = hub
+                .windows
+                .iter()
+                .filter(|entry| entry.host_id != self.host_id)
+                .map(|entry| entry.handle)
+                .collect();
+            (handles, hub.pump_wake.clone())
+        };
+        if siblings.is_empty() {
+            return;
+        }
+        let snapshot = self.settings.clone();
+        cx.spawn(async move |_, cx| {
+            let mut updated_any = false;
+            for handle in siblings {
+                let _ = handle.update(cx, |view, _win, cx| {
+                    if view.settings != snapshot {
+                        view.apply_loaded_settings(snapshot.clone(), cx);
+                        if !is_hwnd_minimized(view.window_hwnd.load(Ordering::Relaxed)) {
+                            view.pending_paint_flush.store(true, Ordering::Release);
+                        }
+                        cx.notify();
+                        updated_any = true;
+                    }
+                });
+            }
+            if updated_any {
+                pump_wake.wake_ui_now();
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn persist_and_sync_settings(&self, cx: &mut Context<Self>) {
+        self.broadcast_settings_to_sibling_windows(cx);
+        let persistence = self.window_hub.borrow().settings_persistence.clone();
+        if persistence.stage_for_background_write(self.settings.clone()) {
+            cx.background_executor()
+                .spawn(async move {
+                    persistence.drain_pending_writes();
+                })
+                .detach();
+        }
+    }
+
+    pub(super) fn flush_settings_now(&self) {
+        let persistence = self.window_hub.borrow().settings_persistence.clone();
+        persistence.flush_now(Some(self.settings.clone()));
+    }
+
     pub(super) fn queue_toolbar_crossfade(
         &mut self,
         key: ToolbarItemKey,
@@ -49,6 +135,15 @@ impl VetraWindow {
         let restore_turned_on =
             !self.settings.restore_previous_tabs && loaded.restore_previous_tabs;
         let retention_changed = self.settings.history_retention != loaded.history_retention;
+        let menu_icon_changed = self.settings.menu_button_icon != loaded.menu_button_icon
+            || self.settings.menu_button_logo_color != loaded.menu_button_logo_color
+            || self.settings.menu_button_logo_chevron != loaded.menu_button_logo_chevron;
+        let toolbar_layout_changed = self.settings.tab_bar_items != loaded.tab_bar_items
+            || self.settings.url_bar_items != loaded.url_bar_items
+            || self.settings.tab_bar_above_url_bar != loaded.tab_bar_above_url_bar
+            || self.settings.window_controls_side != loaded.window_controls_side
+            || self.settings.hide_back_when_empty != loaded.hide_back_when_empty
+            || self.settings.hide_forward_when_empty != loaded.hide_forward_when_empty;
         if !should_reduce_motion(&loaded)
             && (self.settings.tab_bar_items != loaded.tab_bar_items
                 || self.settings.url_bar_items != loaded.url_bar_items)
@@ -276,6 +371,14 @@ impl VetraWindow {
             }
         }
 
+        if menu_icon_changed {
+            self.sync_customize_palette_state(cx);
+        }
+
+        if menu_icon_changed || toolbar_layout_changed || auto_hide_changed {
+            self.bump_animation_pacing();
+        }
+
         if retention_changed {
             let now_ms = current_unix_ms();
             let now_inst = Instant::now();
@@ -313,9 +416,7 @@ impl VetraWindow {
             return;
         }
         self.settings.language = language;
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         self.state.set_language(language);
         if let Some(menu) = self.menu_window {
             let _ = menu.update(cx, |view, _win, cx| view.set_language(language, cx));
@@ -353,9 +454,7 @@ impl VetraWindow {
             return;
         }
         self.settings.animations = enabled;
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         if !enabled {
             self.opening_tabs.clear();
             self.closing_tabs.clear();
@@ -375,9 +474,7 @@ impl VetraWindow {
             return;
         }
         self.settings.system_window_frame = enabled;
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         cx.notify();
     }
 
@@ -390,7 +487,7 @@ impl VetraWindow {
     pub(super) fn prepare_for_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_slider_dragging {
             self.settings_slider_dragging = false;
-            let _ = self.settings.save_to_file(&self.config.settings_path);
+            self.flush_settings_now();
         }
         self.refresh_tracked_window_placement(window, cx);
         self.close_customize_toolbar_bar(cx);
@@ -639,9 +736,7 @@ impl VetraWindow {
     }
 
     pub(super) fn restart_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings before restart");
-        }
+        self.flush_settings_now();
         self.exit_all_windows(true, window, cx);
     }
 
@@ -650,9 +745,7 @@ impl VetraWindow {
             return;
         }
         self.settings.restore_previous_tabs = enabled;
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         if enabled {
             self.sync_session_persistence(Instant::now(), true);
         }
@@ -668,9 +761,7 @@ impl VetraWindow {
             return;
         }
         self.settings.unload_background_tabs_on_startup = enabled;
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         cx.notify();
     }
 
@@ -679,9 +770,7 @@ impl VetraWindow {
             return;
         }
         self.settings.auto_load_unloaded_tabs = enabled;
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         cx.notify();
     }
 
@@ -694,9 +783,7 @@ impl VetraWindow {
             return;
         }
         self.settings.tab_audio_icon_position = position;
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         cx.notify();
     }
 
@@ -710,9 +797,7 @@ impl VetraWindow {
         }
         self.settings.idle_unload_timeout = timeout;
         self.state.unload_policy = resolve_effective_unload_policy(timeout);
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         cx.notify();
     }
 
@@ -721,9 +806,7 @@ impl VetraWindow {
             return;
         }
         self.settings.alt_click_toggle_tab_load = enabled;
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         cx.notify();
     }
 
@@ -735,9 +818,7 @@ impl VetraWindow {
         if !enabled {
             self.middle_pressed_tab = None;
         }
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         cx.notify();
     }
 
@@ -749,9 +830,7 @@ impl VetraWindow {
         if !enabled && self.tab_drag.is_some() {
             self.finish_tab_drag(cx);
         }
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         cx.notify();
     }
 
@@ -760,17 +839,13 @@ impl VetraWindow {
             return;
         }
         self.settings.tab_bar_wheel_scroll = enabled;
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         cx.notify();
     }
 
     pub(super) fn set_auto_hide_tabs(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.auto_hide_tabs = enabled;
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         if enabled {
             self.state
                 .set_panel_visible("tab-bar", self.pointer_near_top);
@@ -792,8 +867,12 @@ impl VetraWindow {
             .set_tab_min_width_with_floor_px(width_px, floor_px);
         let changed = (self.settings.tab_min_width, self.settings.tab_max_width_px) != prev;
         self.settings_slider_dragging = is_dragging;
-        if !is_dragging && let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        if is_dragging {
+            if changed {
+                self.broadcast_settings_to_sibling_windows(cx);
+            }
+        } else {
+            self.persist_and_sync_settings(cx);
         }
         if changed || !is_dragging {
             cx.notify();
@@ -812,8 +891,12 @@ impl VetraWindow {
             .set_tab_max_width_with_floor_px(width_px, floor_px);
         let changed = (self.settings.tab_min_width, self.settings.tab_max_width_px) != prev;
         self.settings_slider_dragging = is_dragging;
-        if !is_dragging && let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
+        if is_dragging {
+            if changed {
+                self.broadcast_settings_to_sibling_windows(cx);
+            }
+        } else {
+            self.persist_and_sync_settings(cx);
         }
         if changed || !is_dragging {
             cx.notify();

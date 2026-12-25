@@ -1,5 +1,43 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CustomizeParentGeometryKey {
+    origin_x_bits: u32,
+    origin_y_bits: u32,
+    size_w_bits: u32,
+    size_h_bits: u32,
+    vp_w_bits: u32,
+    vp_h_bits: u32,
+    scale_bits: u32,
+    chrome_bottom_bits: u32,
+    bar_height_bits: u32,
+    is_fullscreen: bool,
+}
+
+impl CustomizeParentGeometryKey {
+    pub(super) fn new(
+        parent_bounds: Bounds<Pixels>,
+        parent_vp: gpui::Size<Pixels>,
+        scale_factor: f32,
+        chrome_bottom: f32,
+        bar_height: f32,
+        is_fullscreen: bool,
+    ) -> Self {
+        Self {
+            origin_x_bits: f32::from(parent_bounds.origin.x).to_bits(),
+            origin_y_bits: f32::from(parent_bounds.origin.y).to_bits(),
+            size_w_bits: f32::from(parent_bounds.size.width).to_bits(),
+            size_h_bits: f32::from(parent_bounds.size.height).to_bits(),
+            vp_w_bits: f32::from(parent_vp.width).to_bits(),
+            vp_h_bits: f32::from(parent_vp.height).to_bits(),
+            scale_bits: scale_factor.to_bits(),
+            chrome_bottom_bits: chrome_bottom.to_bits(),
+            bar_height_bits: bar_height.to_bits(),
+            is_fullscreen,
+        }
+    }
+}
+
 impl VetraWindow {
     pub(super) fn set_customize_toolbar_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.customize_toolbar_active == active {
@@ -19,6 +57,7 @@ impl VetraWindow {
         self.hide_drag_ghost(cx);
         if active {
             self.customize_toolbar_started_at = Some(Instant::now());
+            self.bump_animation_pacing();
             self.address.blur();
             self.nav_press_state = None;
             *self.nav_hold_task.borrow_mut() = None;
@@ -79,12 +118,48 @@ impl VetraWindow {
             let available =
                 available_palette_items(&self.settings.tab_bar_items, &self.settings.url_bar_items);
             let is_default = is_toolbar_layout_default(&self.settings);
+            let menu_icon = MenuButtonIconConfig::from_settings(&self.settings);
             let _ = bar.update(cx, |view, _win, cx| {
                 view.set_available_items(available, cx);
                 view.set_is_default_order(is_default, cx);
+                view.set_menu_icon(menu_icon, cx);
                 view.set_drop_hover(false, cx);
             });
         }
+    }
+
+    pub(super) fn set_menu_button_icon(
+        &mut self,
+        icon: vetra_core::MenuButtonIcon,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.menu_button_icon == icon {
+            return;
+        }
+        self.settings.menu_button_icon = icon;
+        self.persist_and_sync_settings(cx);
+        self.sync_customize_palette_state(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_menu_button_logo_color(&mut self, color: bool, cx: &mut Context<Self>) {
+        if self.settings.menu_button_logo_color == color {
+            return;
+        }
+        self.settings.menu_button_logo_color = color;
+        self.persist_and_sync_settings(cx);
+        self.sync_customize_palette_state(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_menu_button_logo_chevron(&mut self, chevron: bool, cx: &mut Context<Self>) {
+        if self.settings.menu_button_logo_chevron == chevron {
+            return;
+        }
+        self.settings.menu_button_logo_chevron = chevron;
+        self.persist_and_sync_settings(cx);
+        self.sync_customize_palette_state(cx);
+        cx.notify();
     }
 
     pub(super) fn remove_toolbar_item_at(
@@ -98,9 +173,7 @@ impl VetraWindow {
             return;
         }
         items.remove(index);
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         self.sync_customize_palette_state(cx);
         cx.notify();
     }
@@ -348,9 +421,7 @@ impl VetraWindow {
             self.remove_toolbar_item_at(drag.panel, drag.index, cx);
         } else {
             if drag.dirty {
-                if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-                    warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-                }
+                self.persist_and_sync_settings(cx);
                 self.sync_customize_palette_state(cx);
             }
             cx.notify();
@@ -484,6 +555,9 @@ impl VetraWindow {
             }
         }
         self.toolbar_drag = Some(drag);
+        if layout_changed {
+            self.broadcast_settings_to_sibling_windows(cx);
+        }
         if over_palette_changed || layout_changed {
             cx.notify();
         }
@@ -601,11 +675,8 @@ impl VetraWindow {
                         if !left_mouse_button_down() {
                             this.palette_drag = None;
                             this.hide_drag_ghost(cx);
-                            if drag.placed.is_some()
-                                && let Err(err) =
-                                    this.settings.save_to_file(&this.config.settings_path)
-                            {
-                                warn!(%err, path = %this.config.settings_path.display(), "Failed to save settings");
+                            if drag.placed.is_some() {
+                                this.persist_and_sync_settings(cx);
                             }
                             this.sync_customize_palette_state(cx);
                             cx.notify();
@@ -656,9 +727,12 @@ impl VetraWindow {
                                     this.toolbar_item_bounds
                                         .get(&k)
                                         .and_then(|slot| *slot.borrow())
-                                        .map(|b| (k, f32::from(b.origin.x), f32::from(b.size.width)))
+                                        .map(|b| {
+                                            (k, f32::from(b.origin.x), f32::from(b.size.width))
+                                        })
                                 })
                                 .collect();
+                            let prev_placed = drag.placed;
                             match drag.placed {
                                 None => {
                                     let insert_idx = compute_toolbar_insert_index_by_key(
@@ -708,7 +782,11 @@ impl VetraWindow {
                                     }
                                 }
                             }
+                            let changed_slot = drag.placed != prev_placed;
                             this.palette_drag = Some(drag);
+                            if changed_slot {
+                                this.broadcast_settings_to_sibling_windows(cx);
+                            }
                             cx.notify();
                         } else if let Some((prev_panel, prev_idx)) = drag.placed {
                             let items = this.panel_items_mut(prev_panel);
@@ -717,6 +795,7 @@ impl VetraWindow {
                             }
                             drag.placed = None;
                             this.palette_drag = Some(drag);
+                            this.broadcast_settings_to_sibling_windows(cx);
                             this.sync_customize_palette_state(cx);
                             cx.notify();
                         }
@@ -977,7 +1056,8 @@ impl VetraWindow {
         if hwnd == 0 {
             return;
         }
-        let (ghost_w, ghost_h) = toolbar_drag_ghost_size(item);
+        let (ghost_w, ghost_h) =
+            toolbar_drag_ghost_size_for(item, MenuButtonIconConfig::from_settings(&self.settings));
         let bg_test = is_background_test_mode();
         cx.foreground_executor()
             .spawn(async move {
@@ -1009,10 +1089,11 @@ impl VetraWindow {
         let language = self.settings.language;
         let bg_test = is_background_test_mode();
 
-        let (ghost_w, ghost_h) = toolbar_drag_ghost_size(item);
+        let menu_icon = MenuButtonIconConfig::from_settings(&self.settings);
+        let (ghost_w, ghost_h) = toolbar_drag_ghost_size_for(item, menu_icon);
         if let Some(existing) = self.drag_ghost_window {
             let _ = existing.update(cx, |view, win, cx| {
-                view.set_state(palette, language, item, cx);
+                view.set_state(palette, language, item, menu_icon, cx);
                 win.refresh();
                 cx.notify();
             });
@@ -1060,7 +1141,9 @@ impl VetraWindow {
                         false,
                         None,
                     ),
-                    move |_win, cx| cx.new(|_| ToolbarDragGhostView::new(palette, language, item)),
+                    move |_win, cx| {
+                        cx.new(|_| ToolbarDragGhostView::new(palette, language, item, menu_icon))
+                    },
                 )
             });
             match opened.await {
@@ -1082,23 +1165,33 @@ impl VetraWindow {
                                     .drag_ghost_last_screen_pos
                                     .unwrap_or((screen_x_px, screen_y_px, sf));
                                 let _ = handle.update(cx, |ghost, win, cx| {
+                                    let active_menu_icon =
+                                        MenuButtonIconConfig::from_settings(&view.settings);
                                     ghost.set_state(
                                         UiPalette::from_stylesheet(&view.stylesheet),
                                         view.settings.language,
                                         active_item,
+                                        active_menu_icon,
                                         cx,
                                     );
                                     win.refresh();
                                 });
-                                Some((cx_px, cy_px, cur_sf, active_item))
+                                Some((
+                                    cx_px,
+                                    cy_px,
+                                    cur_sf,
+                                    active_item,
+                                    MenuButtonIconConfig::from_settings(&view.settings),
+                                ))
                             } else {
                                 None
                             }
                         })
                         .ok()
                         .flatten();
-                    if let Some((cx_px, cy_px, cur_sf, active_item)) = show_target {
-                        let (gw, gh) = toolbar_drag_ghost_size(active_item);
+                    if let Some((cx_px, cy_px, cur_sf, active_item, active_menu_icon)) = show_target
+                    {
+                        let (gw, gh) = toolbar_drag_ghost_size_for(active_item, active_menu_icon);
                         configure_drag_ghost_hwnd(
                             ghost_hwnd,
                             owner_hwnd_raw,
@@ -1135,6 +1228,7 @@ impl VetraWindow {
         self.customize_toolbar_bar_opening = false;
         self.customize_toolbar_bar_hwnd = 0;
         self.customize_toolbar_bar_last_anchor = None;
+        self.customize_toolbar_last_parent_geom = None;
         self.customize_toolbar_scrim_last_rect = None;
         self.close_drag_ghost(cx);
         let scrim = std::mem::take(&mut self.customize_toolbar_scrim_hwnd);
@@ -1181,11 +1275,28 @@ impl VetraWindow {
         };
         let available_items =
             available_palette_items(&self.settings.tab_bar_items, &self.settings.url_bar_items);
+        let menu_icon = MenuButtonIconConfig::from_settings(&self.settings);
         let bar_width = CUSTOMIZE_TOOLBAR_PALETTE_WIDTH;
-        let bar_height = compute_customize_palette_height(available_items.len());
+        let bar_height = compute_customize_palette_height(available_items.len(), menu_icon);
         let parent_vp = window.viewport_size();
         let vp_w = f32::from(parent_vp.width);
         let vp_h = f32::from(parent_vp.height);
+        let is_fs = self.is_fullscreen() || window.is_fullscreen();
+        let geom_key = CustomizeParentGeometryKey::new(
+            parent_bounds,
+            parent_vp,
+            parent_scale,
+            chrome_bottom,
+            bar_height,
+            is_fs,
+        );
+        if self.customize_toolbar_bar_window.is_some()
+            && self.customize_toolbar_scrim_hwnd != 0
+            && self.customize_toolbar_last_parent_geom == Some(geom_key)
+        {
+            return;
+        }
+        self.customize_toolbar_last_parent_geom = Some(geom_key);
         let bg_test = is_background_test_mode();
 
         let (client_x_px, client_y_px) =
@@ -1217,7 +1328,7 @@ impl VetraWindow {
             fallback_full_rect,
             parent_scale,
             self.startup_system_window_frame,
-            self.is_fullscreen() || window.is_fullscreen(),
+            is_fs,
         );
         let scrim_geom = compute_customize_scrim_geometry(full_scrim_geom, scrim_y_px);
         let scrim_created = self.customize_toolbar_scrim_hwnd == 0;
@@ -1305,6 +1416,36 @@ impl VetraWindow {
             })
             .detach();
         });
+        let weak_menu_icon = cx.entity().downgrade();
+        let on_set_menu_icon = Rc::new(move |icon: vetra_core::MenuButtonIcon, app: &mut App| {
+            let weak = weak_menu_icon.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.set_menu_button_icon(icon, cx);
+                });
+            })
+            .detach();
+        });
+        let weak_menu_color = cx.entity().downgrade();
+        let on_set_menu_logo_color = Rc::new(move |color: bool, app: &mut App| {
+            let weak = weak_menu_color.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.set_menu_button_logo_color(color, cx);
+                });
+            })
+            .detach();
+        });
+        let weak_menu_chevron = cx.entity().downgrade();
+        let on_set_menu_logo_chevron = Rc::new(move |chevron: bool, app: &mut App| {
+            let weak = weak_menu_chevron.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.set_menu_button_logo_chevron(chevron, cx);
+                });
+            })
+            .detach();
+        });
         let weak_reset = cx.entity().downgrade();
         let on_reset = Rc::new(move |app: &mut App| {
             let weak = weak_reset.clone();
@@ -1320,10 +1461,6 @@ impl VetraWindow {
             let weak = weak_done.clone();
             app.spawn(async move |cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.customize_toolbar_bar_opening = false;
-                    this.customize_toolbar_bar_window = None;
-                    this.customize_toolbar_bar_hwnd = 0;
-                    this.customize_toolbar_bar_last_anchor = None;
                     this.set_customize_toolbar_active(false, cx);
                 });
             })
@@ -1348,7 +1485,11 @@ impl VetraWindow {
                                 language,
                                 is_default_order,
                                 available_items,
+                                menu_icon,
                                 on_start_drag,
+                                on_set_menu_icon,
+                                on_set_menu_logo_color,
+                                on_set_menu_logo_chevron,
                                 on_reset,
                                 on_done,
                                 win,
@@ -1396,6 +1537,7 @@ impl VetraWindow {
                         view.customize_toolbar_bar_opening = false;
                         view.customize_toolbar_bar_hwnd = 0;
                         view.customize_toolbar_bar_last_anchor = None;
+                        view.customize_toolbar_last_parent_geom = None;
                     });
                     warn!(%err, "Failed to open customize toolbar palette");
                 }
@@ -1405,15 +1547,16 @@ impl VetraWindow {
     }
 
     pub(super) fn reset_toolbar_items(&mut self, cx: &mut Context<Self>) {
-        self.settings.tab_bar_items = ToolbarItem::default_tab_bar_order();
-        self.settings.url_bar_items = ToolbarItem::default_order();
-        self.settings.tab_bar_above_url_bar = true;
-        self.settings.window_controls_side = WindowControlsSide::Right;
-        self.toolbar_slide_offsets.clear();
-        self.toolbar_slide_last_step = None;
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        let mut next = self.settings.clone();
+        next.tab_bar_items = ToolbarItem::default_tab_bar_order();
+        next.url_bar_items = ToolbarItem::default_order();
+        next.tab_bar_above_url_bar = true;
+        next.window_controls_side = WindowControlsSide::Right;
+        next.menu_button_icon = vetra_core::MenuButtonIcon::default();
+        next.menu_button_logo_color = false;
+        next.menu_button_logo_chevron = true;
+        self.apply_loaded_settings(next, cx);
+        self.persist_and_sync_settings(cx);
         self.sync_customize_palette_state(cx);
         cx.notify();
     }

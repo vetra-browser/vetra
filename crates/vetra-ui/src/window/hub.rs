@@ -10,6 +10,141 @@ pub struct AppConfig {
 }
 
 const NEW_WINDOW_CASCADE_PX: f32 = 28.0;
+pub(super) const IDLE_PUMP_INTERVAL: Duration = Duration::from_millis(16);
+pub(super) const FAST_ANIMATION_PUMP_INTERVAL: Duration = Duration::from_millis(4);
+pub(super) const UI_ANIMATION_BOOST_HOLD: Duration = Duration::from_millis(600);
+pub(super) const PERIODIC_SESSION_STAGE_INTERVAL: Duration = Duration::from_millis(250);
+const CURSOR_POLL_MIN_INTERVAL: Duration = Duration::from_millis(12);
+
+pub(super) fn resolve_pump_max_interval(
+    any_window_animating: bool,
+    boost_until: Option<Instant>,
+    now: Instant,
+) -> Duration {
+    if any_window_animating || boost_until.is_some_and(|until| now < until) {
+        FAST_ANIMATION_PUMP_INTERVAL
+    } else {
+        IDLE_PUMP_INTERVAL
+    }
+}
+
+pub(super) fn should_stage_periodic_session_snapshot(
+    last_staged_at: Option<Instant>,
+    now: Instant,
+    had_session_events: bool,
+) -> bool {
+    had_session_events
+        || last_staged_at.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= PERIODIC_SESSION_STAGE_INTERVAL
+        })
+}
+
+pub(super) fn push_unique_paint_target(
+    out: &mut Vec<(usize, bool)>,
+    hwnd_raw: usize,
+    force_flush: bool,
+) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    if let Some(existing) = out.iter_mut().find(|(h, _)| *h == hwnd_raw) {
+        existing.1 |= force_flush;
+    } else {
+        out.push((hwnd_raw, force_flush));
+    }
+}
+
+#[derive(Default)]
+struct SettingsPersistenceState {
+    pending: Option<AppSettings>,
+    writer_armed: bool,
+    last_written_raw: Option<String>,
+}
+
+/// Coalesces off-thread `settings.cfg` writes so `write_atomic` never stalls Frame 0 of UI
+/// animations on the main thread, while tagging own written bytes so `notify` file-watcher
+/// callbacks neither revert rapid clicks nor log duplicate `"Hot-reloaded settings.cfg"` echoes.
+pub(super) struct SettingsPersistence {
+    path: PathBuf,
+    state: Mutex<SettingsPersistenceState>,
+    write_lock: Mutex<()>,
+}
+
+impl SettingsPersistence {
+    pub(super) fn new(path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            state: Mutex::new(SettingsPersistenceState::default()),
+            write_lock: Mutex::new(()),
+        })
+    }
+
+    /// Stages `settings` for background persistence. Returns `true` when the caller should
+    /// spawn a background drain worker (at most one active drain loop is armed at a time).
+    pub(super) fn stage_for_background_write(&self, settings: AppSettings) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        guard.pending = Some(settings);
+        if guard.writer_armed {
+            false
+        } else {
+            guard.writer_armed = true;
+            true
+        }
+    }
+
+    pub(super) fn drain_pending_writes(&self) {
+        let Ok(_serial) = self.write_lock.lock() else {
+            return;
+        };
+        loop {
+            let next = {
+                let Ok(mut guard) = self.state.lock() else {
+                    return;
+                };
+                let Some(next) = guard.pending.take() else {
+                    guard.writer_armed = false;
+                    return;
+                };
+                guard.last_written_raw = Some(next.serialize());
+                next
+            };
+            if let Err(err) = next.save_to_file(&self.path) {
+                warn!(%err, path = %self.path.display(), "Failed to save settings");
+            }
+        }
+    }
+
+    pub(super) fn flush_now(&self, latest: Option<AppSettings>) {
+        if let Some(settings) = latest
+            && let Ok(mut guard) = self.state.lock()
+        {
+            guard.pending = Some(settings);
+            guard.writer_armed = true;
+        }
+        self.drain_pending_writes();
+    }
+
+    /// Parses `raw_on_disk` only when it came from an external edit rather than an in-flight
+    /// or just-completed write issued by Vetra itself.
+    pub(super) fn parse_if_external_change(&self, raw_on_disk: &str) -> Option<AppSettings> {
+        if raw_on_disk.trim().is_empty() {
+            return None;
+        }
+        let Ok(guard) = self.state.lock() else {
+            return Some(AppSettings::parse(raw_on_disk));
+        };
+        if guard.writer_armed || guard.pending.is_some() {
+            return None;
+        }
+        if guard.last_written_raw.as_deref() == Some(raw_on_disk) {
+            return None;
+        }
+        drop(guard);
+        Some(AppSettings::parse(raw_on_disk))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) enum RecentlyClosedEntry {
@@ -91,6 +226,9 @@ pub(super) struct WindowHub {
     pub(super) unsaved_session: Arc<Mutex<Option<SavedSession>>>,
     pub(super) unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
     pub(super) shared_history: Arc<Mutex<SharedHistoryStore>>,
+    pub(super) settings_persistence: Arc<SettingsPersistence>,
+    pub(super) pump_wake: Arc<PumpWakeSignal>,
+    pub(super) ui_animation_boost_until: Option<Instant>,
     pub(super) config: AppConfig,
     pub(super) tab_id_allocator: Arc<AtomicU64>,
     pub(super) next_host_id: u64,
@@ -103,6 +241,14 @@ pub(super) struct WindowHub {
 }
 
 impl WindowHub {
+    pub(super) fn bump_ui_animation_boost(&mut self, now: Instant) {
+        let candidate = now + UI_ANIMATION_BOOST_HOLD;
+        self.ui_animation_boost_until = Some(match self.ui_animation_boost_until {
+            Some(prev) if prev > candidate => prev,
+            _ => candidate,
+        });
+        self.pump_wake.wake_ui_now();
+    }
     pub(super) fn alloc_host_id(&mut self) -> EngineHostId {
         let id = EngineHostId(self.next_host_id);
         self.next_host_id += 1;
@@ -470,6 +616,8 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     }
     let shared_history = Arc::new(Mutex::new(SharedHistoryStore::new(loaded_history)));
     let shared_history_for_app = shared_history.clone();
+    let settings_persistence = SettingsPersistence::new(config.settings_path.clone());
+    let settings_persistence_for_app = settings_persistence.clone();
 
     gpui_platform::application().run(move |cx: &mut App| {
         let background_test = is_background_test_mode();
@@ -482,12 +630,16 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             existing_session.clear_tab_history();
             let _ = existing_session.save_to_file(&config.session_path);
         }
+        let pump_wake = PumpWakeSignal::new();
         let hub = Rc::new(RefCell::new(WindowHub {
             shared_engine: engine_for_app.clone(),
             restart_requested: restart_for_app.clone(),
             unsaved_session: unsaved_for_app.clone(),
             unsaved_favicons: unsaved_favicons_for_app.clone(),
             shared_history: shared_history_for_app.clone(),
+            settings_persistence: settings_persistence_for_app.clone(),
+            pump_wake: pump_wake.clone(),
+            ui_animation_boost_until: None,
             config: AppConfig {
                 theme_path: config.theme_path.clone(),
                 script_path: config.script_path.clone(),
@@ -512,6 +664,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         let quitting_for_close = quitting_for_app.clone();
         let unsaved_fav_for_close = unsaved_favicons_for_app.clone();
         let shared_history_for_close = shared_history_for_app.clone();
+        let settings_persist_for_close = settings_persistence_for_app.clone();
         cx.on_window_closed(move |cx, window_id| {
             let (removed, remaining_browser_windows, exiting_all, shared_engine) = {
                 let mut inner = hub_for_close.borrow_mut();
@@ -582,6 +735,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                 "Browser window closed"
             );
             if remaining_browser_windows == 0 {
+                settings_persist_for_close.flush_now(None);
                 flush_unsaved_favicons_slot(&unsaved_fav_for_close, &favicons_path_for_close);
                 flush_shared_history_slot(&shared_history_for_close, &history_path_for_close);
                 quitting_for_close.store(true, Ordering::Release);
@@ -595,16 +749,18 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         // prevents `N` open windows from multiplying `do_message_loop_work()` calls by `N`,
         // and `update_non_minimized_windows` ensures every non-minimized window receives
         // `WM_PAINT` even when CEF burst ticks hit `gpui_platform_windows`'s 10ms task budget.
-        let pump_wake = PumpWakeSignal::new();
         engine_for_app.set_pump_wake_signal(Some(pump_wake.clone()));
         let engine_for_pump = engine_for_app.clone();
         let hub_for_pump = hub.clone();
         let quitting_for_pump = quitting_for_app.clone();
         cx.spawn(async move |cx| {
-            const MAX_PUMP_INTERVAL: Duration = Duration::from_millis(16);
             let bg_executor = cx.background_executor().clone();
+            let mut max_pump_interval = IDLE_PUMP_INTERVAL;
+            let mut high_res_timer_guard: Option<HighResTimerGuard> = None;
+            let mut cached_cursor_polls: HashMap<usize, (Instant, Option<ClientCursorPoll>)> =
+                HashMap::new();
             loop {
-                wait_for_next_pump_turn(&pump_wake, &bg_executor, MAX_PUMP_INTERVAL).await;
+                wait_for_next_pump_turn(&pump_wake, &bg_executor, max_pump_interval).await;
                 if quitting_for_pump.load(Ordering::Acquire) {
                     break;
                 }
@@ -614,34 +770,93 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                 if quitting_for_pump.load(Ordering::Acquire) {
                     break;
                 }
-                let targets: Vec<(WindowHandle<VetraWindow>, usize, f32, Arc<AtomicBool>)> = cx
-                    .update(|app| {
-                        hub_for_pump
-                            .borrow()
-                            .windows
-                            .iter()
-                            .filter_map(|entry| {
-                                entry
-                                    .handle
-                                    .read_with(app, |view, _| {
-                                        (
-                                            entry.handle,
-                                            view.window_hwnd.load(Ordering::Relaxed),
-                                            f32::from_bits(
-                                                view.window_scale_bits.load(Ordering::Relaxed),
-                                            ),
-                                            view.pending_paint_flush.clone(),
-                                        )
-                                    })
-                                    .ok()
-                            })
-                            .collect()
-                    });
-                for &(handle, hwnd_raw, scale, _) in &targets {
+                type PumpWindowTarget = (
+                    WindowHandle<VetraWindow>,
+                    usize,
+                    f32,
+                    Arc<AtomicBool>,
+                    Vec<usize>,
+                );
+                let (targets, any_animating, boost_until): (
+                    Vec<PumpWindowTarget>,
+                    bool,
+                    Option<Instant>,
+                ) = cx.update(|app| {
+                    let reduce_motion = app.reduce_motion();
+                    let mut inner = hub_for_pump.borrow_mut();
+                    let now = Instant::now();
+                    if inner
+                        .ui_animation_boost_until
+                        .is_some_and(|until| now >= until)
+                    {
+                        inner.ui_animation_boost_until = None;
+                    }
+                    let boost_until = inner.ui_animation_boost_until;
+                    let mut any_anim = false;
+                    let targets = inner
+                        .windows
+                        .iter()
+                        .filter_map(|entry| {
+                            entry
+                                .handle
+                                .read_with(app, |view, _| {
+                                    if view.is_ui_animating(reduce_motion) {
+                                        any_anim = true;
+                                    }
+                                    let mut popups =
+                                        Vec::with_capacity(view.active_popup_hwnds.len() + 2);
+                                    if view.customize_toolbar_bar_hwnd != 0 {
+                                        popups.push(view.customize_toolbar_bar_hwnd);
+                                    }
+                                    if view.drag_ghost_hwnd != 0 {
+                                        popups.push(view.drag_ghost_hwnd);
+                                    }
+                                    popups.extend(
+                                        view.active_popup_hwnds.iter().copied().filter(|&h| h != 0),
+                                    );
+                                    (
+                                        entry.handle,
+                                        view.window_hwnd.load(Ordering::Relaxed),
+                                        f32::from_bits(
+                                            view.window_scale_bits.load(Ordering::Relaxed),
+                                        ),
+                                        view.pending_paint_flush.clone(),
+                                        popups,
+                                    )
+                                })
+                                .ok()
+                        })
+                        .collect();
+                    (targets, any_anim, boost_until)
+                });
+                let now_poll = Instant::now();
+                max_pump_interval = resolve_pump_max_interval(any_animating, boost_until, now_poll);
+                if max_pump_interval == FAST_ANIMATION_PUMP_INTERVAL {
+                    if high_res_timer_guard.is_none() {
+                        high_res_timer_guard = Some(HighResTimerGuard::acquire());
+                    }
+                } else {
+                    high_res_timer_guard = None;
+                }
+                for &(handle, hwnd_raw, scale, _, _) in &targets {
                     if quitting_for_pump.load(Ordering::Acquire) {
                         break;
                     }
-                    let leave_poll = poll_client_cursor_logical(hwnd_raw, scale);
+                    let leave_poll = match cached_cursor_polls.get(&hwnd_raw) {
+                        Some(&(sampled_at, cached))
+                            if now_poll.saturating_duration_since(sampled_at)
+                                < CURSOR_POLL_MIN_INTERVAL =>
+                        {
+                            cached
+                        }
+                        _ => {
+                            let fresh = poll_client_cursor_logical(hwnd_raw, scale);
+                            if hwnd_raw != 0 {
+                                cached_cursor_polls.insert(hwnd_raw, (now_poll, fresh));
+                            }
+                            fresh
+                        }
+                    };
                     cx.update(|app| {
                         let _ = handle.update(app, |view, window, cx| {
                             view.on_tick(leave_poll, window, cx);
@@ -649,13 +864,21 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                     });
                 }
                 if !quitting_for_pump.load(Ordering::Acquire) && !targets.is_empty() {
-                    let windows_to_paint: Vec<(usize, bool)> = targets
-                        .iter()
-                        .map(|&(_, h, _, ref pending)| (h, pending.load(Ordering::Acquire)))
-                        .collect();
+                    let mut windows_to_paint = Vec::with_capacity(targets.len() * 2);
+                    for &(_, h, _, ref pending, ref popups) in &targets {
+                        push_unique_paint_target(
+                            &mut windows_to_paint,
+                            h,
+                            pending.load(Ordering::Acquire),
+                        );
+                        for &popup_hwnd in popups {
+                            push_unique_paint_target(&mut windows_to_paint, popup_hwnd, false);
+                        }
+                    }
                     update_non_minimized_windows(&windows_to_paint);
                 }
             }
+            drop(high_res_timer_guard);
             engine_for_pump.set_pump_wake_signal(None);
         })
         .detach();
@@ -816,6 +1039,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         }
     });
 
+    settings_persistence.flush_now(None);
     flush_unsaved_session_slot(&unsaved_session, &session_path_after_run);
     flush_unsaved_favicons_slot(&unsaved_favicons, &favicons_path_after_run);
     flush_shared_history_slot(&shared_history, &history_path_after_run);

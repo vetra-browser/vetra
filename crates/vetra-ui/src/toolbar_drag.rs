@@ -135,6 +135,9 @@ pub(crate) fn is_toolbar_layout_default(settings: &AppSettings) -> bool {
         && settings.url_bar_items == ToolbarItem::DEFAULT_ORDER
         && settings.tab_bar_above_url_bar
         && settings.window_controls_side == WindowControlsSide::Right
+        && settings.menu_button_icon == vetra_core::MenuButtonIcon::default()
+        && !settings.menu_button_logo_color
+        && settings.menu_button_logo_chevron
 }
 
 pub(crate) const TOOLBAR_CROSSFADE_DURATION: Duration = Duration::from_millis(180);

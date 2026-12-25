@@ -897,11 +897,7 @@ impl Render for VetraWindow {
                     *this.tab_scroll_hold_task.borrow_mut() = None;
                     if let Some(drag) = this.window_controls_drag.take() {
                         if drag.initial_side != this.settings.window_controls_side {
-                            if let Err(err) =
-                                this.settings.save_to_file(&this.config.settings_path)
-                            {
-                                warn!(%err, path = %this.config.settings_path.display(), "Failed to save settings");
-                            }
+                            this.persist_and_sync_settings(cx);
                             if let Some(bar) = this.customize_toolbar_bar_window {
                                 let is_default = is_toolbar_layout_default(&this.settings);
                                 let _ = bar.update(cx, |view, _win, cx| {
@@ -913,11 +909,7 @@ impl Render for VetraWindow {
                     }
                     if let Some(drag) = this.chrome_bar_drag.take() {
                         if drag.dirty {
-                            if let Err(err) =
-                                this.settings.save_to_file(&this.config.settings_path)
-                            {
-                                warn!(%err, path = %this.config.settings_path.display(), "Failed to save settings");
-                            }
+                            this.persist_and_sync_settings(cx);
                             if let Some(bar) = this.customize_toolbar_bar_window {
                                 let is_default = is_toolbar_layout_default(&this.settings);
                                 let _ = bar.update(cx, |view, _win, cx| {
@@ -1302,6 +1294,7 @@ impl Render for VetraWindow {
             }
             if !self.toolbar_fade_ghosts.is_empty() {
                 let ghost_color = UiPalette::from_stylesheet(&self.stylesheet).text_strong;
+                let menu_icon_cfg = MenuButtonIconConfig::from_settings(&self.settings);
                 for ghost in &self.toolbar_fade_ghosts {
                     let opacity = ghost.opacity(now, reduce_motion);
                     if opacity <= 0.005 {
@@ -1319,7 +1312,14 @@ impl Render for VetraWindow {
                             .justify_center()
                             .opacity(opacity)
                             .text_color(ghost_color)
-                            .child(VectorIcon::new(toolbar_item_icon(ghost.payload)).size(14.0)),
+                            .child(if ghost.payload == ToolbarItem::Menu {
+                                render_static_menu_button_content(menu_icon_cfg, 14.0)
+                                    .into_any_element()
+                            } else {
+                                VectorIcon::new(toolbar_item_icon(ghost.payload))
+                                    .size(14.0)
+                                    .into_any_element()
+                            }),
                     );
                 }
             }

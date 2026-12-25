@@ -4298,3 +4298,179 @@ fn submenu_two_line_window_targets_measure_subtitle_and_two_line_height() {
         ]
     );
 }
+
+#[test]
+fn settings_persistence_coalesces_writes_and_filters_own_watcher_echoes() {
+    use super::SettingsPersistence;
+    use vetra_core::{AppSettings, MenuButtonIcon};
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("vetra_settings_persist_test_{unique}"));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("settings.cfg");
+
+    let persistence = SettingsPersistence::new(path.clone());
+
+    let s1 = AppSettings {
+        menu_button_icon: MenuButtonIcon::Logo,
+        menu_button_logo_chevron: true,
+        ..Default::default()
+    };
+    assert!(
+        persistence.stage_for_background_write(s1.clone()),
+        "first staged write should request spawning a background writer"
+    );
+
+    // While `s2` is staged in memory before disk catches up, a stale watcher read of `s1`
+    // must never overwrite newer in-memory state.
+    let mut s2 = s1.clone();
+    s2.menu_button_logo_chevron = false;
+    s2.menu_button_logo_color = true;
+    assert!(
+        !persistence.stage_for_background_write(s2.clone()),
+        "second staged write while writer is armed must coalesce without spawning duplicate writers"
+    );
+    assert_eq!(
+        persistence.parse_if_external_change(&s1.serialize()),
+        None,
+        "stale disk content must be ignored while a newer in-app write is pending"
+    );
+
+    persistence.drain_pending_writes();
+    let on_disk_raw = std::fs::read_to_string(&path).expect("settings.cfg written");
+    let on_disk = AppSettings::parse(&on_disk_raw);
+    assert_eq!(on_disk.menu_button_icon, MenuButtonIcon::Logo);
+    assert!(!on_disk.menu_button_logo_chevron);
+    assert!(on_disk.menu_button_logo_color);
+
+    // Watcher echo of our own write must be filtered out.
+    assert_eq!(
+        persistence.parse_if_external_change(&on_disk_raw),
+        None,
+        "own written bytes must not trigger a redundant hot-reload"
+    );
+
+    // Genuine external edit in a text editor must still hot-reload immediately.
+    let mut external = s2;
+    external.menu_button_icon = MenuButtonIcon::VerticalDots;
+    let external_raw = external.serialize();
+    std::fs::write(&path, &external_raw).expect("external write");
+    let parsed_external = persistence
+        .parse_if_external_change(&external_raw)
+        .expect("external edit must be accepted");
+    assert_eq!(
+        parsed_external.menu_button_icon,
+        MenuButtonIcon::VerticalDots
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn customize_parent_geometry_cache_detects_stationary_and_changed_frames() {
+    use super::CustomizeParentGeometryKey;
+    use gpui::{bounds, point, px, size};
+
+    let b1 = bounds(point(px(100.0), px(80.0)), size(px(1280.0), px(820.0)));
+    let vp1 = size(px(1280.0), px(820.0));
+    let k1 = CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, 310.0, false);
+    let k_same = CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, 310.0, false);
+    assert_eq!(k1, k_same);
+
+    let b_moved = bounds(point(px(101.0), px(80.0)), size(px(1280.0), px(820.0)));
+    assert_ne!(
+        k1,
+        CustomizeParentGeometryKey::new(b_moved, vp1, 1.25, 76.0, 310.0, false)
+    );
+    assert_ne!(
+        k1,
+        CustomizeParentGeometryKey::new(b1, vp1, 1.5, 76.0, 310.0, false)
+    );
+    assert_ne!(
+        k1,
+        CustomizeParentGeometryKey::new(b1, vp1, 1.25, 40.0, 310.0, false)
+    );
+    assert_ne!(
+        k1,
+        CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, 386.0, false)
+    );
+    assert_ne!(
+        k1,
+        CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, 310.0, true)
+    );
+}
+
+#[test]
+fn pump_frame_pacing_boosts_during_active_animations_and_relaxes_when_idle() {
+    use super::{
+        FAST_ANIMATION_PUMP_INTERVAL, IDLE_PUMP_INTERVAL, UI_ANIMATION_BOOST_HOLD,
+        resolve_pump_max_interval,
+    };
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    assert_eq!(
+        resolve_pump_max_interval(false, None, t0),
+        IDLE_PUMP_INTERVAL
+    );
+    assert_eq!(
+        resolve_pump_max_interval(true, None, t0),
+        FAST_ANIMATION_PUMP_INTERVAL
+    );
+
+    let boost_until = Some(t0 + UI_ANIMATION_BOOST_HOLD);
+    assert_eq!(
+        resolve_pump_max_interval(false, boost_until, t0 + Duration::from_millis(120)),
+        FAST_ANIMATION_PUMP_INTERVAL
+    );
+    assert_eq!(
+        resolve_pump_max_interval(
+            false,
+            boost_until,
+            t0 + UI_ANIMATION_BOOST_HOLD + Duration::from_millis(5)
+        ),
+        IDLE_PUMP_INTERVAL
+    );
+}
+
+#[test]
+fn periodic_session_stage_throttles_rapid_idle_ticks_but_allows_event_ticks() {
+    use super::{PERIODIC_SESSION_STAGE_INTERVAL, should_stage_periodic_session_snapshot};
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    assert!(should_stage_periodic_session_snapshot(None, t0, false));
+    assert!(
+        !should_stage_periodic_session_snapshot(Some(t0), t0 + Duration::from_millis(2), false),
+        "1-2ms idle CEF pump ticks must not re-clone session state and walk desktop Z-order"
+    );
+    assert!(
+        should_stage_periodic_session_snapshot(Some(t0), t0 + Duration::from_millis(2), true),
+        "ticks that processed session-relevant engine events must stage immediately"
+    );
+    assert!(should_stage_periodic_session_snapshot(
+        Some(t0),
+        t0 + PERIODIC_SESSION_STAGE_INTERVAL,
+        false
+    ));
+}
+
+#[test]
+fn push_unique_paint_target_deduplicates_and_merges_force_flush() {
+    use super::push_unique_paint_target;
+
+    let mut out = Vec::new();
+    push_unique_paint_target(&mut out, 0, true);
+    assert!(out.is_empty(), "zero HWND must never be queued");
+
+    push_unique_paint_target(&mut out, 101, false);
+    push_unique_paint_target(&mut out, 202, false);
+    push_unique_paint_target(&mut out, 101, true);
+    push_unique_paint_target(&mut out, 202, false);
+    push_unique_paint_target(&mut out, 303, false);
+
+    assert_eq!(out, vec![(101, true), (202, false), (303, false)]);
+}

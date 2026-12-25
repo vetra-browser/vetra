@@ -706,7 +706,7 @@ pub(crate) fn flush_window_paint_now(hwnd_raw: usize) {
     if hwnd_raw != 0 {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::Graphics::Gdi::{
-            RDW_INTERNALPAINT, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+            RDW_INTERNALPAINT, RDW_INVALIDATE, RDW_NOCHILDREN, RDW_UPDATENOW, RedrawWindow,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow};
 
@@ -717,7 +717,7 @@ pub(crate) fn flush_window_paint_now(hwnd_raw: usize) {
                     hwnd,
                     std::ptr::null(),
                     std::ptr::null_mut(),
-                    RDW_INVALIDATE | RDW_INTERNALPAINT | RDW_UPDATENOW,
+                    RDW_INVALIDATE | RDW_INTERNALPAINT | RDW_UPDATENOW | RDW_NOCHILDREN,
                 );
                 tracing::debug!(
                     hwnd = hwnd_raw,
@@ -731,27 +731,71 @@ pub(crate) fn flush_window_paint_now(hwnd_raw: usize) {
     let _ = hwnd_raw;
 }
 
-/// Services any pending `WM_PAINT` on each open non-minimized browser window.
+/// RAII 1ms system timer-resolution guard on Windows, held strictly while UI animations are
+/// active so async frame/pump timers do not coalesce onto 15.625ms (~32 FPS) OS ticks.
+pub(crate) struct HighResTimerGuard {
+    #[cfg(target_os = "windows")]
+    active: bool,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(uPeriod: u32) -> u32;
+    fn timeEndPeriod(uPeriod: u32) -> u32;
+}
+
+impl HighResTimerGuard {
+    pub(crate) fn acquire() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            let active = if super::is_background_test_mode() {
+                false
+            } else {
+                unsafe { timeBeginPeriod(1) == 0 }
+            };
+            Self { active }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.active {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+/// Services any pending `WM_PAINT` directly on each open non-minimized GPUI browser and popup
+/// `HWND` without touching child `CefBrowserWindow`s or scanning thread-wide Z-order.
 ///
-/// `gpui_platform_windows 0.3` only peeks a single `PM_QS_PAINT` message when foreground tasks
-/// exceed `MAIN_TASK_TIMEOUT` (10ms) and immediately re-posts `WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD`
-/// ahead of synthesized `WM_PAINT`s, which otherwise lets the topmost window in Z-order consume
-/// every paint slot while starving lower Z-order browser windows during multi-second tab loads.
-/// Must only be called outside GPUI's `App` / `Window` borrow.
+/// Both Win32's `GetMessageW(NULL)` and `gpui_platform_windows 0.3`'s `PeekMessageW(NULL, PM_QS_PAINT)`
+/// synthesize `WM_PAINT` in top-to-bottom Z-order across all HWNDs on the UI thread. Because our
+/// GPUI host `HWND` omits `WS_CLIPCHILDREN` and `gpui_platform_windows`'s `VSyncProvider` calls
+/// `RedrawWindow(hwnd, None, None, RDW_INVALIDATE)` without `RDW_NOCHILDREN`, external-pump CEF
+/// `WS_CHILD` windows inside the foreground browser window can hold an unvalidated dirty region
+/// above background browser windows and starve them down to ~5 FPS. Calling `RedrawWindow` with
+/// `RDW_UPDATENOW | RDW_NOCHILDREN` per GPUI `HWND` delivers `WM_PAINT` strictly when that GPUI
+/// window itself was invalidated (or immediately when `force_flush` is set) while excluding all
+/// child CEF HWNDs. Must only be called outside GPUI's `App` / `Window` borrow.
 pub(crate) fn update_non_minimized_windows(windows: &[(usize, bool)]) {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::Graphics::Gdi::{
-            RDW_INTERNALPAINT, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+            RDW_INTERNALPAINT, RDW_INVALIDATE, RDW_NOCHILDREN, RDW_UPDATENOW, RedrawWindow,
         };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, IsIconic, IsWindow, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW,
-            TranslateMessage, WM_PAINT,
-        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
 
         unsafe {
-            let mut msg: MSG = std::mem::zeroed();
             for &(hwnd_raw, force_flush) in windows {
                 if hwnd_raw == 0 {
                     continue;
@@ -760,17 +804,12 @@ pub(crate) fn update_non_minimized_windows(windows: &[(usize, bool)]) {
                 if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
                     continue;
                 }
-                if force_flush {
-                    let _ = RedrawWindow(
-                        hwnd,
-                        std::ptr::null(),
-                        std::ptr::null_mut(),
-                        RDW_INVALIDATE | RDW_INTERNALPAINT | RDW_UPDATENOW,
-                    );
-                } else if PeekMessageW(&mut msg, hwnd, WM_PAINT, WM_PAINT, PM_REMOVE) != 0 {
-                    let _ = TranslateMessage(&msg);
-                    let _ = DispatchMessageW(&msg);
-                }
+                let flags = if force_flush {
+                    RDW_INVALIDATE | RDW_INTERNALPAINT | RDW_UPDATENOW | RDW_NOCHILDREN
+                } else {
+                    RDW_UPDATENOW | RDW_NOCHILDREN
+                };
+                let _ = RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), flags);
             }
         }
     }
@@ -1355,6 +1394,272 @@ pub(crate) fn spawn_detached_restart() {
         }
         Err(err) => {
             warn!(%err, exe = %exe.display(), "Failed to spawn restarted Vetra instance");
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::update_non_minimized_windows;
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow, ValidateRect};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HWND_TOP,
+        RegisterClassW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW,
+        SetWindowPos, WM_PAINT, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        WS_VISIBLE,
+    };
+
+    const HOST_CLASS_NAME: &[u16] = &[
+        b'V' as u16,
+        b'e' as u16,
+        b't' as u16,
+        b'r' as u16,
+        b'a' as u16,
+        b'P' as u16,
+        b'a' as u16,
+        b'i' as u16,
+        b'n' as u16,
+        b't' as u16,
+        b'H' as u16,
+        b'o' as u16,
+        b's' as u16,
+        b't' as u16,
+        b'T' as u16,
+        b'e' as u16,
+        b's' as u16,
+        b't' as u16,
+        0,
+    ];
+    const CHILD_CLASS_NAME: &[u16] = &[
+        b'V' as u16,
+        b'e' as u16,
+        b't' as u16,
+        b'r' as u16,
+        b'a' as u16,
+        b'P' as u16,
+        b'a' as u16,
+        b'i' as u16,
+        b'n' as u16,
+        b't' as u16,
+        b'C' as u16,
+        b'h' as u16,
+        b'i' as u16,
+        b'l' as u16,
+        b'd' as u16,
+        b'T' as u16,
+        b'e' as u16,
+        b's' as u16,
+        b't' as u16,
+        0,
+    ];
+
+    unsafe extern "system" fn validating_host_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_PAINT {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const AtomicUsize;
+            if !ptr.is_null() {
+                unsafe { (*ptr).fetch_add(1, Ordering::Relaxed) };
+            }
+            unsafe {
+                let _ = ValidateRect(hwnd, std::ptr::null());
+            }
+            return 0;
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    unsafe extern "system" fn unvalidated_cef_child_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_PAINT {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const AtomicUsize;
+            if !ptr.is_null() {
+                unsafe { (*ptr).fetch_add(1, Ordering::Relaxed) };
+            }
+            // Intentionally return 0 WITHOUT calling BeginPaint / ValidateRect, mirroring
+            // an external-message-pump Chromium/CEF child HWND whose dirty region stays active
+            // until a later `do_message_loop_work()` turn.
+            return 0;
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn ensure_test_window_classes() {
+        static REGISTER: Once = Once::new();
+        REGISTER.call_once(|| unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let host_wc = WNDCLASSW {
+                lpfnWndProc: Some(validating_host_wndproc),
+                hInstance: hinst,
+                lpszClassName: HOST_CLASS_NAME.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            let _ = RegisterClassW(&host_wc);
+            let child_wc = WNDCLASSW {
+                lpfnWndProc: Some(unvalidated_cef_child_wndproc),
+                hInstance: hinst,
+                lpszClassName: CHILD_CLASS_NAME.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            let _ = RegisterClassW(&child_wc);
+        });
+    }
+
+    struct DestroyHwndGuard(HWND);
+    impl Drop for DestroyHwndGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn update_non_minimized_windows_paints_lower_z_order_window_despite_unvalidated_cef_child() {
+        ensure_test_window_classes();
+        let fg_paints = AtomicUsize::new(0);
+        let bg_paints = AtomicUsize::new(0);
+        let child_paints = AtomicUsize::new(0);
+
+        unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            // Intentionally omit `WS_CLIPCHILDREN` to match Vetra's unclipped GPUI host backdrop.
+            let host_style = WS_POPUP | WS_VISIBLE;
+
+            let hwnd_bg = CreateWindowExW(
+                ex_style,
+                HOST_CLASS_NAME.as_ptr(),
+                HOST_CLASS_NAME.as_ptr(),
+                host_style,
+                -28_000,
+                -28_000,
+                320,
+                200,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            assert!(!hwnd_bg.is_null(), "failed to create background test HWND");
+            let _bg_guard = DestroyHwndGuard(hwnd_bg);
+
+            let hwnd_fg = CreateWindowExW(
+                ex_style,
+                HOST_CLASS_NAME.as_ptr(),
+                HOST_CLASS_NAME.as_ptr(),
+                host_style,
+                -27_500,
+                -28_000,
+                320,
+                200,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            assert!(!hwnd_fg.is_null(), "failed to create foreground test HWND");
+            let _fg_guard = DestroyHwndGuard(hwnd_fg);
+
+            let hwnd_child = CreateWindowExW(
+                0,
+                CHILD_CLASS_NAME.as_ptr(),
+                CHILD_CLASS_NAME.as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                40,
+                320,
+                160,
+                hwnd_fg,
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            assert!(!hwnd_child.is_null(), "failed to create child test HWND");
+
+            // Place `hwnd_fg` strictly above `hwnd_bg` in Z-order.
+            let swp = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+            let _ = SetWindowPos(hwnd_fg, HWND_TOP, 0, 0, 0, 0, swp);
+            let _ = SetWindowPos(hwnd_bg, hwnd_fg, 0, 0, 0, 0, swp);
+
+            // Clear any initial creation invalidations before attaching counters.
+            let _ = ValidateRect(hwnd_fg, std::ptr::null());
+            let _ = ValidateRect(hwnd_child, std::ptr::null());
+            let _ = ValidateRect(hwnd_bg, std::ptr::null());
+
+            let _ = SetWindowLongPtrW(hwnd_fg, GWLP_USERDATA, &fg_paints as *const _ as isize);
+            let _ = SetWindowLongPtrW(hwnd_bg, GWLP_USERDATA, &bg_paints as *const _ as isize);
+            let _ = SetWindowLongPtrW(
+                hwnd_child,
+                GWLP_USERDATA,
+                &child_paints as *const _ as isize,
+            );
+
+            // 1. A forced host flush (`pending_paint_flush = true`) must repaint the GPUI host
+            //    without recursively invalidating or forcing `WM_PAINT` onto child CEF HWNDs.
+            update_non_minimized_windows(&[(hwnd_fg as usize, true)]);
+            assert_eq!(fg_paints.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                child_paints.load(Ordering::Relaxed),
+                0,
+                "forced host flush must pass RDW_NOCHILDREN so CEF child HWNDs are not dirtied"
+            );
+
+            // 2. Across 10 simulated `VSyncProvider` VBlanks (where `gpui_platform_windows` calls
+            //    `RedrawWindow(hwnd, None, None, RDW_INVALIDATE)` without `RDW_NOCHILDREN`,
+            //    leaving `hwnd_child` dirty above `hwnd_bg`), BOTH `hwnd_fg` AND `hwnd_bg` must
+            //    receive `WM_PAINT` on every single frame with zero Z-order starvation.
+            fg_paints.store(0, Ordering::Relaxed);
+            bg_paints.store(0, Ordering::Relaxed);
+            child_paints.store(0, Ordering::Relaxed);
+
+            for frame in 1..=10 {
+                let _ = RedrawWindow(
+                    hwnd_fg,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    RDW_INVALIDATE,
+                );
+                let _ = RedrawWindow(
+                    hwnd_bg,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    RDW_INVALIDATE,
+                );
+                update_non_minimized_windows(&[
+                    (hwnd_bg as usize, false),
+                    (hwnd_fg as usize, false),
+                ]);
+                assert_eq!(
+                    fg_paints.load(Ordering::Relaxed),
+                    frame,
+                    "foreground window missed WM_PAINT on frame {frame}"
+                );
+                assert_eq!(
+                    bg_paints.load(Ordering::Relaxed),
+                    frame,
+                    "background window starved of WM_PAINT on frame {frame}"
+                );
+            }
+
+            // 3. Between VBlanks (when neither host HWND has been invalidated again), calling
+            //    `update_non_minimized_windows` with `force_flush = false` must be a pure no-op.
+            update_non_minimized_windows(&[(hwnd_bg as usize, false), (hwnd_fg as usize, false)]);
+            assert_eq!(fg_paints.load(Ordering::Relaxed), 10);
+            assert_eq!(bg_paints.load(Ordering::Relaxed), 10);
         }
     }
 }

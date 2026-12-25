@@ -626,9 +626,7 @@ impl VetraWindow {
         cx: &mut Context<Self>,
     ) {
         self.settings.history_retention = retention;
-        if let Err(err) = self.settings.save_to_file(&self.config.settings_path) {
-            warn!(%err, path = %self.config.settings_path.display(), "Failed to save settings");
-        }
+        self.persist_and_sync_settings(cx);
         let now_ms = current_unix_ms();
         let now_inst = Instant::now();
         if let Ok(mut guard) = self.shared_history.lock()
