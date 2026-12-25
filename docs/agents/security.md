@@ -18,14 +18,19 @@
    - Enforce `SCRIPT_MEMORY_LIMIT_BYTES` (`16 MiB`), `SCRIPT_MAX_STACK_BYTES` (`256 KiB`), and `SCRIPT_EXECUTION_TIMEOUT` (`250 ms` via `set_interrupt_handler`) so an accidental infinite loop or memory leak in `init.js` aborts cleanly instead of hanging the browser UI.
 5. **Profile File Permissions (`crates/vetra-core/src/storage.rs`)**:
    - On Unix (Linux/macOS), create profile directories with `0700` (`ensure_private_dir`) and restrict profile files (`session.cfg`, `history.cfg`, `settings.cfg`, `favicons.cache`, `theme.css`, `init.js`, `vetra.log`) to `0600` (`restrict_file_permissions`). On Windows, `%LOCALAPPDATA%` inherits user-private NTFS ACLs.
+6. **Anonymous Mode (`crates/vetra-engine-cef/src/engine.rs`, `crates/vetra-ui/src/{window/,platform/window.rs}`)**:
+   - **Shared in-memory CEF `RequestContext`**: `CefEngine::anonymous_request_context` lazily creates one off-the-record context via `cef::request_context_create_context(Some(&RequestContextSettings::default()), None)` for hosts marked `set_host_anonymous(host_id, true)` so all open anonymous windows share one RAM-only cookie/storage session (and popups opened from anonymous tabs inherit it automatically). `detach_host` drops `anonymous_request_context` as soon as the last anonymous host detaches (and `shutdown()` drops it before `cef::shutdown()`).
+   - **Strict disk & state isolation**: anonymous windows never write to `session.cfg` (`WindowHub::aggregate_session`), `history.cfg` (`record_or_redirect_tab_visit` / `update_recorded_tab_visit_title`), or `favicons.cache` (RAM-only, never loaded from or saved to disk). Closed tabs/windows go to `WindowHub::anonymous_recently_closed` (supporting `Ctrl+Shift+T` while at least one anonymous window is open, wiped when the last anonymous window closes). Popups, `OpenUrlFromTab` (`NewWindow`), and `MoveToNewWindow` inherit `is_anonymous`; `MoveToWindow` targets filter strictly by `is_anonymous`.
+   - **Future per-site state (RAM-only & no profile bleed)**: whenever adding new per-site persisted state — such as per-site page zoom levels, granted site permissions (camera/mic/notifications/geolocation/etc.), site overrides, autofill/form data, or download history — anonymous mode MUST NOT read saved per-site state from the regular profile (start from clean defaults) and MUST NOT persist changes anywhere except RAM, discarding them completely when the last anonymous window closes.
+   - **Windows OS-level privacy (`apply_anonymous_window_privacy`)**: fixed non-leaking window title (`format_anonymous_window_title`), `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` (fallback `WDA_MONITOR`) to exclude the window from screen capture/recording, and `DWMWA_FORCE_ICONIC_REPRESENTATION` + `DWMWA_HAS_ICONIC_BITMAP` with a `GWLP_WNDPROC` subclass (`VetraAnonOrigWndProc`) handling `WM_DWMSENDICONICTHUMBNAIL` and `WM_DWMSENDICONICLIVEPREVIEWBITMAP` with a static dark-plum placeholder bitmap for Alt+Tab, Win+Tab, and taskbar hover.
 
 ## Future Security Requirements (When Implementing Upcoming Features)
 
 1. **Site Permissions & Downloads**:
    - Implement explicit CEF `PermissionHandler` / `MediaAccessHandler` UI prompts with per-origin allow/deny/revoke state for camera, microphone, geolocation, notifications, clipboard, and screen capture.
    - Implement `DownloadHandler` with filename sanitization (strip path traversal, control characters, reserved Windows device names), no silent/automatic downloads outside the user's downloads folder, and clear warnings for executable file types.
-2. **Private / Incognito Mode & Container Isolation**:
-   - Back private windows with an isolated in-memory CEF `RequestContext` (no disk cache/cookies) and guarantee private tabs never write to `history.cfg`, `session.cfg`, or `favicons.cache`.
+2. **Container Isolation**:
+   - Support persistent per-container CEF `RequestContext` partitions (separate cookie/storage jars per user-defined container) beyond the single ephemeral anonymous session.
 3. **Address Bar Security Indicator**:
    - Display explicit HTTPS vs. insecure HTTP / TLS error indicators in the address bar alongside the host.
 4. **Mandatory Secret Encryption (Passwords, Payment Cards, Sync Tokens)**:
