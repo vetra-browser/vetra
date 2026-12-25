@@ -9,6 +9,15 @@ impl VetraWindow {
         if let Some(tab_menu) = self.tab_context_menu_window {
             let _ = tab_menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
+        if let Some(tab_sub) = self.tab_submenu_window {
+            let _ = tab_sub.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
+        if let Some(page_menu) = self.page_context_menu.window {
+            let _ = page_menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
+        if let Some(page_sub) = self.page_context_menu.submenu_window {
+            let _ = page_sub.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
         if let Some(nav_menu) = self.nav_history_menu_window {
             let _ = nav_menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
@@ -106,7 +115,7 @@ impl VetraWindow {
         self.fullscreen_toast_dismissed_in_trigger = false;
         if let Some(existing) = self.fullscreen_toast_window.take() {
             let _ = existing.update(cx, |_, win, _| {
-                win.remove_window();
+                remove_gpui_window_cleanly(win);
             });
         }
     }
@@ -237,7 +246,7 @@ impl VetraWindow {
                             cx.notify();
                         });
                     } else {
-                        let _ = handle.update(cx, |_, win, _| win.remove_window());
+                        let _ = handle.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
                     }
                 });
             }

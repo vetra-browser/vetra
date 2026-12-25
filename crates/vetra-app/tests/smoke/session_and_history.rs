@@ -633,6 +633,7 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
             let exit_item = click_popup_menu_item(&work_dir, menu2_hwnd, "Выйти");
             assert_eq!(exit_item.id, "menu-exit");
             clicked_exit = true;
+            const WM_NCHITTEST_MSG: u32 = 0x0084;
             for _ in 0..10 {
                 unsafe {
                     if IsWindow(menu2_hwnd) != 0 {
@@ -640,6 +641,7 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
                     }
                     if IsWindow(gpui_hwnd) != 0 {
                         let _ = PostMessageW(gpui_hwnd, WM_PAINT, 0, 0);
+                        let _ = PostMessageW(gpui_hwnd, WM_NCHITTEST_MSG, 0, (40 << 16) | 200);
                     }
                 }
                 if !session.is_running() {

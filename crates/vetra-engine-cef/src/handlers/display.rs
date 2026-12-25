@@ -4,7 +4,7 @@ use cef::rc::Rc;
 use cef::{
     Browser, CefString, CefStringList, DisplayHandler, DownloadImageCallback, Frame, Image,
     ImplBinaryValue, ImplBrowser, ImplBrowserHost, ImplDisplayHandler, ImplDownloadImageCallback,
-    ImplImage, WrapDisplayHandler, WrapDownloadImageCallback, wrap_display_handler,
+    ImplFrame, ImplImage, WrapDisplayHandler, WrapDownloadImageCallback, wrap_display_handler,
     wrap_download_image_callback,
 };
 use std::collections::HashSet;
@@ -177,11 +177,19 @@ wrap_display_handler! {
         fn on_address_change(
             &self,
             browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             url: Option<&CefString>,
         ) {
+            if frame.as_ref().is_some_and(|f| f.is_main() == 0) {
+                return;
+            }
             if let Some(url) = url {
                 let url_str = url.to_string();
+                let (_, disp_url) = crate::handlers::navigation::inspect_visible_navigation_urls(
+                    browser.as_deref(),
+                );
+                let resolved_url =
+                    crate::handlers::navigation::resolve_navigation_entry_url(&url_str, &disp_url);
                 let mut state = self.shared.lock().expect("cef state lock");
                 if !is_current_tab_browser(&state, self.tab_id, browser) {
                     return;
@@ -190,7 +198,7 @@ wrap_display_handler! {
                     self.tab_id,
                     EngineEvent::UrlChanged {
                         tab_id: self.tab_id,
-                        url: url_str,
+                        url: resolved_url,
                     },
                 );
             }
@@ -199,6 +207,19 @@ wrap_display_handler! {
         fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
             if let Some(title) = title {
                 let title_str = title.to_string();
+                let (vis_url, vis_disp) =
+                    crate::handlers::navigation::inspect_visible_navigation_urls(
+                        browser.as_deref(),
+                    );
+                let entry_url =
+                    crate::handlers::navigation::resolve_navigation_entry_url(&vis_url, &vis_disp);
+                let resolved_title = if vetra_core::strip_view_source_prefix(&entry_url).is_some() {
+                    crate::handlers::navigation::resolve_navigation_entry_title(
+                        &entry_url, &title_str,
+                    )
+                } else {
+                    title_str
+                };
                 let mut state = self.shared.lock().expect("cef state lock");
                 if !is_current_tab_browser(&state, self.tab_id, browser) {
                     return;
@@ -207,7 +228,7 @@ wrap_display_handler! {
                     self.tab_id,
                     EngineEvent::TitleChanged {
                         tab_id: self.tab_id,
-                        title: title_str,
+                        title: resolved_title,
                     },
                 );
             }

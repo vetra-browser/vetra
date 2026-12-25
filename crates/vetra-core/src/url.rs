@@ -55,6 +55,13 @@ impl InternalPage {
     }
 }
 
+pub fn strip_view_source_prefix(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    const PREFIX: &str = "view-source:";
+    (trimmed.len() >= PREFIX.len() && trimmed[..PREFIX.len()].eq_ignore_ascii_case(PREFIX))
+        .then(|| &trimmed[PREFIX.len()..])
+}
+
 pub fn normalize_url(input: &str) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -63,7 +70,25 @@ pub fn normalize_url(input: &str) -> String {
     if let Some(page) = InternalPage::parse(trimmed) {
         return page.url().to_string();
     }
-    if trimmed.contains("://") || trimmed.starts_with("about:") || trimmed.starts_with("data:") {
+    if let Some(raw_inner) = strip_view_source_prefix(trimmed) {
+        let inner = raw_inner.trim();
+        if inner.is_empty() {
+            return "view-source:".to_string();
+        }
+        let inner_lower = inner.to_ascii_lowercase();
+        if inner.contains("://")
+            || inner_lower.starts_with("about:")
+            || inner_lower.starts_with("data:")
+        {
+            return format!("view-source:{inner}");
+        }
+        if !inner.contains(' ') && inner.contains('.') {
+            return format!("view-source:https://{inner}");
+        }
+        return format!("view-source:{inner}");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("://") || lower.starts_with("about:") || lower.starts_with("data:") {
         return trimmed.to_string();
     }
     if !trimmed.contains(' ') && trimmed.contains('.') {
@@ -217,6 +242,13 @@ fn is_safe_unicode_host(unicode_host: &str) -> bool {
 /// to Punycode (`xn--...`) while preserving legitimate single-script domains (e.g. `.рф`).
 pub fn format_url_for_display(url: &str) -> String {
     let trimmed = url.trim();
+    if let Some(inner) = strip_view_source_prefix(trimmed) {
+        let inner_trimmed = inner.trim();
+        if inner_trimmed.is_empty() {
+            return "view-source:".to_string();
+        }
+        return format!("view-source:{}", format_url_for_display(inner_trimmed));
+    }
     let Some((scheme, rest)) = trimmed.split_once("://") else {
         return trimmed.to_string();
     };
@@ -271,7 +303,9 @@ pub fn is_recordable_history_url(url: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    !lower.starts_with("vetra://") && !lower.starts_with("javascript:")
+    !lower.starts_with("vetra://")
+        && !lower.starts_with("javascript:")
+        && !lower.starts_with("view-source:")
 }
 
 #[cfg(test)]
@@ -289,6 +323,14 @@ mod tests {
             normalize_url("rust gpui browser"),
             "https://duckduckgo.com/?q=rust+gpui+browser"
         );
+        assert_eq!(
+            normalize_url("view-source:https://example.com/page"),
+            "view-source:https://example.com/page"
+        );
+        assert_eq!(
+            normalize_url("view-source:example.com/page"),
+            "view-source:https://example.com/page"
+        );
         assert_eq!(normalize_url("VETRA://NewTab/"), "vetra://newtab");
         assert_eq!(normalize_url("VETRA://Settings/"), "vetra://settings");
         assert_eq!(normalize_url("vetra://about"), "vetra://about");
@@ -302,6 +344,14 @@ mod tests {
         assert_eq!(
             format_url_for_display("https://\u{0430}pple.com/login"),
             "https://xn--pple-43d.com/login"
+        );
+        assert_eq!(
+            format_url_for_display("view-source:https://\u{0430}pple.com/login"),
+            "view-source:https://xn--pple-43d.com/login"
+        );
+        assert_eq!(
+            format_url_for_display("view-source:https://example.com/docs"),
+            "view-source:https://example.com/docs"
         );
         // Already-punycoded mixed-script spoof stays punycode
         assert_eq!(

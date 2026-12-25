@@ -19,7 +19,10 @@ impl VetraWindow {
                 || self.settings_smooth_scroll.borrow().active
                 || self.history_smooth_scroll.borrow().active
                 || self.about_smooth_scroll.borrow().active
-                || self.credits_smooth_scroll.borrow().active)
+                || self.credits_smooth_scroll.borrow().active
+                || self.closing_tab_submenu_window.is_some()
+                || self.page_context_menu.closing_window.is_some()
+                || self.page_context_menu.closing_submenu_window.is_some())
     }
 
     pub(super) fn bump_animation_pacing(&self) {
@@ -497,6 +500,13 @@ impl VetraWindow {
             self.flush_settings_now();
         }
         self.refresh_tracked_window_placement(window, cx);
+        self.active_popup_hwnds.clear();
+        self.close_menu_popup(cx);
+        self.close_tab_context_menu(cx);
+        self.close_nav_history_menu(cx);
+        self.close_toolbar_context_menu(cx);
+        self.close_fullscreen_toast(cx);
+        self.close_page_context_menu(false, cx);
         self.close_customize_toolbar_bar(cx);
         let close_now = Instant::now();
         let mine = self.current_window_session();
@@ -795,7 +805,7 @@ impl VetraWindow {
             }
             for (_, handle) in all_windows {
                 let _ = handle.update(cx, |_, win, _| {
-                    win.remove_window();
+                    remove_gpui_window_cleanly(win);
                 });
             }
         })

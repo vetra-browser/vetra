@@ -1,10 +1,18 @@
-use cef::{Browser, ImplBrowser, JsdialogCallback};
+use cef::{Browser, ImplBrowser, JsdialogCallback, Registration, RunContextMenuCallback};
 use raw_window_handle::RawWindowHandle;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use vetra_core::TabId;
-use vetra_engine::{EngineEvent, EngineHostId, ViewportRect};
+use vetra_core::{PageSaveFormat, TabId};
+use vetra_engine::{EngineContextCommand, EngineEvent, EngineHostId, ViewportRect};
+
+pub(crate) struct ActiveCefContextMenu {
+    pub(crate) menu_id: u64,
+    pub(crate) frame_id: String,
+    pub(crate) callback: RunContextMenuCallback,
+    pub(crate) enabled_commands: HashSet<i32>,
+}
 
 pub(crate) enum EngineOp {
     EnsureTabLoaded {
@@ -67,6 +75,20 @@ pub(crate) enum EngineOp {
     },
     ReleaseDeferredMedia {
         tab_id: TabId,
+    },
+    ExecuteContextMenuCommand {
+        tab_id: TabId,
+        menu_id: u64,
+        command: EngineContextCommand,
+    },
+    DismissContextMenu {
+        tab_id: TabId,
+        menu_id: u64,
+    },
+    SavePage {
+        tab_id: TabId,
+        path: PathBuf,
+        format: PageSaveFormat,
     },
 }
 
@@ -198,6 +220,7 @@ pub(crate) struct SharedState {
     pub(crate) hosts: HashMap<EngineHostId, HostState>,
     pub(crate) tab_hosts: HashMap<TabId, EngineHostId>,
     pub(crate) browsers: HashMap<TabId, Browser>,
+    pub(crate) live_cef_browser_count: usize,
     pub(crate) pending_creates: HashSet<TabId>,
     pub(crate) pending_reparent_tabs: HashSet<TabId>,
     pub(crate) pending_unloads: HashSet<TabId>,
@@ -218,8 +241,17 @@ pub(crate) struct SharedState {
     pub(crate) pending_closes: HashSet<TabId>,
     pub(crate) pending_user_closes: HashSet<TabId>,
     pub(crate) pending_before_unload_callbacks: HashMap<TabId, JsdialogCallback>,
+    pub(crate) active_context_menus: HashMap<TabId, ActiveCefContextMenu>,
+    pub(crate) last_context_link_text: HashMap<TabId, String>,
+    pub(crate) next_context_menu_id: u64,
+    pub(crate) next_devtools_msg_id: i32,
+    pub(crate) pending_devtools_registrations: HashMap<(TabId, i32), Registration>,
     pub(crate) events: Vec<EngineEvent>,
     pub(crate) pending_ops: Vec<EngineOp>,
+    pub(crate) pending_detached_browsers: Vec<Browser>,
+    pub(crate) pending_cancel_context_menus: Vec<ActiveCefContextMenu>,
+    pub(crate) pending_approve_before_unload: Vec<JsdialogCallback>,
+    pub(crate) pending_drop_anonymous_ctx: bool,
     #[cfg(target_os = "windows")]
     pub(crate) pending_destroy_hwnds: Vec<usize>,
     #[cfg(target_os = "windows")]
@@ -235,6 +267,7 @@ impl SharedState {
             hosts: HashMap::new(),
             tab_hosts: HashMap::new(),
             browsers: HashMap::new(),
+            live_cef_browser_count: 0,
             pending_creates: HashSet::new(),
             pending_reparent_tabs: HashSet::new(),
             pending_unloads: HashSet::new(),
@@ -255,13 +288,75 @@ impl SharedState {
             pending_closes: HashSet::new(),
             pending_user_closes: HashSet::new(),
             pending_before_unload_callbacks: HashMap::new(),
+            active_context_menus: HashMap::new(),
+            last_context_link_text: HashMap::new(),
+            next_context_menu_id: 1,
+            next_devtools_msg_id: 1,
+            pending_devtools_registrations: HashMap::new(),
             events: Vec::new(),
             pending_ops: Vec::new(),
+            pending_detached_browsers: Vec::new(),
+            pending_cancel_context_menus: Vec::new(),
+            pending_approve_before_unload: Vec::new(),
+            pending_drop_anonymous_ctx: false,
             #[cfg(target_os = "windows")]
             pending_destroy_hwnds: Vec::new(),
             #[cfg(target_os = "windows")]
             pending_approved_close_hwnds: HashMap::new(),
         }
+    }
+
+    /// Removes `host_id` and all its owned tab records under lock without invoking any Win32 or
+    /// CEF calls, queuing native browser/HWND/callback teardown for `flush_pending_destroys()` or
+    /// `shutdown()` strictly outside GPUI's `App` borrow.
+    pub(crate) fn detach_host_state(&mut self, host_id: EngineHostId) -> Vec<Registration> {
+        let removed_was_anonymous = self.hosts.remove(&host_id).is_some_and(|h| h.is_anonymous);
+        if removed_was_anonymous && !self.hosts.values().any(|h| h.is_anonymous) {
+            self.pending_drop_anonymous_ctx = true;
+        }
+        let tab_ids: Vec<TabId> = self
+            .tab_hosts
+            .iter()
+            .filter_map(|(&tab_id, &owner)| (owner == host_id).then_some(tab_id))
+            .collect();
+        let mut regs = Vec::new();
+        for tab_id in tab_ids {
+            self.tab_hosts.remove(&tab_id);
+            self.pending_creates.remove(&tab_id);
+            self.pending_navigations.remove(&tab_id);
+            self.favicon_generations.remove(&tab_id);
+            self.tab_loads.remove(&tab_id);
+            self.fullscreen_tabs.remove(&tab_id);
+            self.media_deferred_tabs.remove(&tab_id);
+            self.pending_closes.remove(&tab_id);
+            self.pending_user_closes.remove(&tab_id);
+            self.last_context_link_text.remove(&tab_id);
+            regs.extend(self.take_tab_devtools_registrations(tab_id));
+            if let Some(menu) = self.active_context_menus.remove(&tab_id) {
+                self.pending_cancel_context_menus.push(menu);
+            }
+            if let Some(cb) = self.pending_before_unload_callbacks.remove(&tab_id) {
+                self.pending_approve_before_unload.push(cb);
+            }
+            self.remove_tab_from_hide_queues(tab_id);
+            if let Some(browser) = self.browsers.remove(&tab_id) {
+                self.pending_detached_browsers.push(browser);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let approved_ids: Vec<TabId> = self
+                .pending_approved_close_hwnds
+                .iter()
+                .filter_map(|(&tid, &(owner, _))| (owner == host_id).then_some(tid))
+                .collect();
+            for tid in approved_ids {
+                if let Some((_, hwnd)) = self.pending_approved_close_hwnds.remove(&tid) {
+                    self.pending_destroy_hwnds.push(hwnd);
+                }
+            }
+        }
+        regs
     }
 
     pub(crate) fn alloc_popup_tab_id(&mut self) -> TabId {
@@ -272,6 +367,38 @@ impl SharedState {
             self.fallback_popup_tab_id += 1;
             TabId(id)
         }
+    }
+
+    pub(crate) fn alloc_context_menu_id(&mut self) -> u64 {
+        let id = self.next_context_menu_id;
+        self.next_context_menu_id = self.next_context_menu_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub(crate) fn alloc_devtools_message_id(&mut self) -> i32 {
+        let id = self.next_devtools_msg_id;
+        self.next_devtools_msg_id = if self.next_devtools_msg_id >= i32::MAX - 1 {
+            1
+        } else {
+            self.next_devtools_msg_id + 1
+        };
+        id
+    }
+
+    pub(crate) fn take_tab_devtools_registrations(&mut self, tab_id: TabId) -> Vec<Registration> {
+        let keys: Vec<(TabId, i32)> = self
+            .pending_devtools_registrations
+            .keys()
+            .copied()
+            .filter(|(tid, _)| *tid == tab_id)
+            .collect();
+        let mut regs = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(reg) = self.pending_devtools_registrations.remove(&k) {
+                regs.push(reg);
+            }
+        }
+        regs
     }
 
     pub(crate) fn push_event_for_tab(&mut self, tab_id: TabId, event: EngineEvent) {
@@ -618,4 +745,67 @@ pub(crate) fn record_fullscreen_mode_change(
         );
     }
     changed
+}
+
+#[cfg(test)]
+mod detach_tests {
+    use super::*;
+
+    #[test]
+    fn detach_host_state_queues_deferred_teardowns_and_guards_shared_anonymous_context() {
+        let mut state = SharedState::new();
+        let host_a = EngineHostId(1);
+        let host_b = EngineHostId(2);
+        state.hosts.insert(
+            host_a,
+            HostState {
+                is_anonymous: true,
+                ..Default::default()
+            },
+        );
+        state.hosts.insert(
+            host_b,
+            HostState {
+                is_anonymous: true,
+                ..Default::default()
+            },
+        );
+        state.tab_hosts.insert(TabId(10), host_a);
+        state.tab_hosts.insert(TabId(20), host_b);
+        state.pending_creates.insert(TabId(10));
+        #[cfg(target_os = "windows")]
+        {
+            state
+                .pending_approved_close_hwnds
+                .insert(TabId(10), (host_a, 0x1111));
+            state
+                .pending_approved_close_hwnds
+                .insert(TabId(20), (host_b, 0x2222));
+        }
+
+        let _ = state.detach_host_state(host_a);
+        assert!(
+            !state.pending_drop_anonymous_ctx,
+            "shared anonymous RequestContext must stay alive while another anonymous host exists"
+        );
+        assert!(!state.tab_hosts.contains_key(&TabId(10)));
+        assert!(state.tab_hosts.contains_key(&TabId(20)));
+        assert!(!state.pending_creates.contains(&TabId(10)));
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(state.pending_destroy_hwnds, vec![0x1111]);
+            assert!(state.pending_approved_close_hwnds.contains_key(&TabId(20)));
+        }
+
+        let _ = state.detach_host_state(host_b);
+        assert!(
+            state.pending_drop_anonymous_ctx,
+            "closing the last anonymous host must queue anonymous RequestContext drop"
+        );
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(state.pending_destroy_hwnds, vec![0x1111, 0x2222]);
+            assert!(state.pending_approved_close_hwnds.is_empty());
+        }
+    }
 }

@@ -1525,7 +1525,7 @@ impl VetraWindow {
         if let Some(handle) = handle {
             cx.spawn(async move |_, cx| {
                 let _ = handle.update(cx, |_, win, _| {
-                    win.remove_window();
+                    remove_gpui_window_cleanly(win);
                 });
             })
             .detach();

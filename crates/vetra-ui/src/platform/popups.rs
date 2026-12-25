@@ -21,10 +21,12 @@ pub(crate) fn align_popup_hwnd_origin_for_cursor(
     } else {
         (cursor_x + offset_px).max(area_left + margin)
     };
-    let y = if cursor_y + offset_px + win_h > area_bottom - margin {
-        (cursor_y - offset_px - win_h).max(area_top + margin)
-    } else {
+    let y = if cursor_y + offset_px + win_h <= area_bottom - margin {
         (cursor_y + offset_px).max(area_top + margin)
+    } else if cursor_y - offset_px - win_h >= area_top + margin {
+        cursor_y - offset_px - win_h
+    } else {
+        (area_bottom - margin - win_h).max(area_top + margin)
     };
     (x, y)
 }
@@ -443,7 +445,7 @@ pub(crate) fn move_drag_ghost_hwnd(
         }
         let hwnd = hwnd_raw as HWND;
         unsafe {
-            if IsWindow(hwnd) == 0 {
+            if IsWindow(hwnd) == 0 || is_hwnd_quiesced_for_removal(hwnd) {
                 return;
             }
             let s = if scale_factor.is_finite() && scale_factor > 0.01 {
@@ -523,7 +525,7 @@ pub(crate) fn resize_popup_hwnd(
         }
         let hwnd = hwnd_raw as HWND;
         unsafe {
-            if IsWindow(hwnd) == 0 {
+            if IsWindow(hwnd) == 0 || is_hwnd_quiesced_for_removal(hwnd) {
                 return;
             }
             let s = if scale_factor.is_finite() && scale_factor > 0.01 {
@@ -660,17 +662,32 @@ unsafe extern "system" fn clickthrough_popup_wndproc(
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn is_hwnd_quiesced_for_removal(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    !hwnd.is_null()
+        && !unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetPropW(
+                hwnd,
+                REMOVED_ORIG_WNDPROC_PROP.as_ptr(),
+            )
+        }
+        .is_null()
+}
+
+#[cfg(target_os = "windows")]
 pub(crate) fn ensure_clickthrough_popup_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWLP_WNDPROC, GetWindowLongPtrW, IsWindow, SetPropW, SetWindowLongPtrW,
+        GWLP_WNDPROC, GetPropW, GetWindowLongPtrW, IsWindow, SetPropW, SetWindowLongPtrW,
     };
 
     if hwnd.is_null() {
         return;
     }
     unsafe {
-        if IsWindow(hwnd) == 0 {
+        if IsWindow(hwnd) == 0
+            || is_hwnd_quiesced_for_removal(hwnd)
+            || !GetPropW(hwnd, CLICKTHROUGH_ORIG_WNDPROC_PROP.as_ptr()).is_null()
+        {
             return;
         }
         let hook_fn: unsafe extern "system" fn(
@@ -694,6 +711,131 @@ pub(crate) fn ensure_clickthrough_popup_hwnd(hwnd: windows_sys::Win32::Foundatio
     }
 }
 
+pub(crate) fn make_popup_hwnd_clickthrough(hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    if hwnd_raw != 0 {
+        ensure_clickthrough_popup_hwnd(hwnd_raw as windows_sys::Win32::Foundation::HWND);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = hwnd_raw;
+}
+
+#[cfg(target_os = "windows")]
+const REMOVED_ORIG_WNDPROC_PROP: &[u16] = &[
+    b'V' as u16,
+    b'e' as u16,
+    b't' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'R' as u16,
+    b'm' as u16,
+    b'W' as u16,
+    b'n' as u16,
+    b'd' as u16,
+    b'P' as u16,
+    b'r' as u16,
+    b'o' as u16,
+    b'c' as u16,
+    0,
+];
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn removed_gpui_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Graphics::Gdi::ValidateRect;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GetPropW, HTNOWHERE, MA_NOACTIVATE, RemovePropW,
+        WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+        WM_PAINT,
+    };
+
+    match msg {
+        WM_PAINT => {
+            unsafe {
+                let _ = ValidateRect(hwnd, std::ptr::null());
+            }
+            return 0;
+        }
+        WM_ERASEBKGND => return 1,
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as _,
+        WM_NCHITTEST => return HTNOWHERE as _,
+        WM_NCCALCSIZE if wparam != 0 => return 0,
+        WM_DESTROY | WM_NCDESTROY => {
+            let orig = unsafe { GetPropW(hwnd, REMOVED_ORIG_WNDPROC_PROP.as_ptr()) };
+            if msg == WM_NCDESTROY && !orig.is_null() {
+                unsafe {
+                    let _ = RemovePropW(hwnd, REMOVED_ORIG_WNDPROC_PROP.as_ptr());
+                }
+            }
+            if !orig.is_null() {
+                let orig_fn: unsafe extern "system" fn(
+                    windows_sys::Win32::Foundation::HWND,
+                    u32,
+                    windows_sys::Win32::Foundation::WPARAM,
+                    windows_sys::Win32::Foundation::LPARAM,
+                )
+                    -> windows_sys::Win32::Foundation::LRESULT =
+                    unsafe { std::mem::transmute(orig) };
+                return unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) };
+            }
+        }
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Quiesces a GPUI `HWND` immediately upon removal (`Window::remove_window` / `on_window_closed`)
+/// so late Win32 messages (`WM_PAINT`, `WM_SIZE`, `WM_MOVE`, `WM_MOUSEMOVE`, `WM_NCHITTEST`, input)
+/// arriving before `gpui_platform_windows`'s async `DestroyWindow` task executes never invoke
+/// callbacks for an already-removed `WindowId` (`ERROR : ... window not found`), while forwarding
+/// `WM_DESTROY` and `WM_NCDESTROY` cleanly down the original `wndproc` chain.
+pub(crate) fn quiesce_removed_gpui_hwnd(hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HANDLE, HWND};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWLP_WNDPROC, GetWindowLongPtrW, IsWindow, SetPropW, SetWindowLongPtrW,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 || is_hwnd_quiesced_for_removal(hwnd) {
+                return;
+            }
+            let hook_fn: unsafe extern "system" fn(
+                HWND,
+                u32,
+                windows_sys::Win32::Foundation::WPARAM,
+                windows_sys::Win32::Foundation::LPARAM,
+            )
+                -> windows_sys::Win32::Foundation::LRESULT = removed_gpui_wndproc;
+            let hook_addr = hook_fn as usize as isize;
+            let cur_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+            if cur_proc != 0
+                && cur_proc != hook_addr
+                && SetPropW(hwnd, REMOVED_ORIG_WNDPROC_PROP.as_ptr(), cur_proc as HANDLE) != 0
+            {
+                let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook_addr);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = hwnd_raw;
+}
+
+pub(crate) fn remove_gpui_window_cleanly(window: &mut gpui::Window) {
+    let hwnd_raw = super::raw_window_hwnd_usize(window);
+    quiesce_removed_gpui_hwnd(hwnd_raw);
+    window.remove_window();
+}
+
 /// Marks a `WindowKind::PopUp` `HWND` as `WS_EX_NOACTIVATE` and overrides `gpui_platform_windows`'s
 /// `WM_MOUSEACTIVATE => MA_ACTIVATE` with `MA_NOACTIVATE` so clicking the popup neither darkens its
 /// Windows 11 DWM shadow to active-window shadow nor steals Win32 keyboard focus from CEF / host.
@@ -701,21 +843,24 @@ pub(crate) fn ensure_clickthrough_popup_hwnd(hwnd: windows_sys::Win32::Foundatio
 pub(crate) fn ensure_noactivate_popup_hwnd(toast_hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GWLP_WNDPROC, GetWindowLongPtrW, IsWindow, SetPropW, SetWindowLongPtrW,
-        WS_EX_NOACTIVATE,
+        GWL_EXSTYLE, GWLP_WNDPROC, GetPropW, GetWindowLongPtrW, IsWindow, SetPropW,
+        SetWindowLongPtrW, WS_EX_NOACTIVATE,
     };
 
     if toast_hwnd.is_null() {
         return;
     }
     unsafe {
-        if IsWindow(toast_hwnd) == 0 {
+        if IsWindow(toast_hwnd) == 0 || is_hwnd_quiesced_for_removal(toast_hwnd) {
             return;
         }
         let ex_style = GetWindowLongPtrW(toast_hwnd, GWL_EXSTYLE);
         let noactivate_bit = WS_EX_NOACTIVATE as isize;
         if (ex_style & noactivate_bit) == 0 {
             let _ = SetWindowLongPtrW(toast_hwnd, GWL_EXSTYLE, ex_style | noactivate_bit);
+        }
+        if !GetPropW(toast_hwnd, NOACTIVATE_ORIG_WNDPROC_PROP.as_ptr()).is_null() {
+            return;
         }
 
         let hook_fn: unsafe extern "system" fn(
@@ -767,7 +912,7 @@ pub(crate) fn sync_fullscreen_toast_hwnd(
         }
         let toast_hwnd = toast_hwnd_raw as HWND;
         unsafe {
-            if IsWindow(toast_hwnd) == 0 {
+            if IsWindow(toast_hwnd) == 0 || is_hwnd_quiesced_for_removal(toast_hwnd) {
                 return;
             }
             ensure_noactivate_popup_hwnd(toast_hwnd);

@@ -1176,6 +1176,108 @@ fn popup_noactivate_hook_sets_exstyle_and_returns_ma_noactivate_without_eating_c
     }
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn quiesce_removed_gpui_hwnd_absorbs_late_paint_resize_and_hittest_while_forwarding_destroy() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_WNDPROC, HTCLIENT, HTNOWHERE,
+        SendMessageW, SetWindowLongPtrW, WM_DESTROY, WM_MOUSEMOVE, WM_MOVE, WM_NCDESTROY,
+        WM_NCHITTEST, WM_PAINT, WM_SIZE, WS_POPUP,
+    };
+
+    static LATE_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+    static DESTROYS: AtomicUsize = AtomicUsize::new(0);
+    static NCDESTROYS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn fake_gpui_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_PAINT | WM_SIZE | WM_MOVE | WM_MOUSEMOVE => {
+                LATE_CALLBACKS.fetch_add(1, Ordering::SeqCst);
+                0
+            }
+            WM_NCHITTEST => {
+                LATE_CALLBACKS.fetch_add(1, Ordering::SeqCst);
+                HTCLIENT as LRESULT
+            }
+            WM_DESTROY => {
+                DESTROYS.fetch_add(1, Ordering::SeqCst);
+                0
+            }
+            WM_NCDESTROY => {
+                NCDESTROYS.fetch_add(1, Ordering::SeqCst);
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    LATE_CALLBACKS.store(0, Ordering::SeqCst);
+    DESTROYS.store(0, Ordering::SeqCst);
+    NCDESTROYS.store(0, Ordering::SeqCst);
+    let class_static: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let title: Vec<u16> = "vetra-quiesce-test\0".encode_utf16().collect();
+
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            class_static.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            120,
+            50,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert!(!hwnd.is_null(), "expected test popup HWND");
+        let fn_ptr: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+            fake_gpui_wndproc;
+        let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, fn_ptr as usize as isize);
+
+        // Chain over `ensure_noactivate_popup_hwnd` and ensure double-call AND late post-removal
+        // subclass attempts (`sync_fullscreen_toast_hwnd` / `make_popup_hwnd_clickthrough`) stay
+        // acyclic and never overwrite `ORIG_WNDPROC_PROP` into a `CallWindowProcW` loop.
+        super::ensure_noactivate_popup_hwnd(hwnd);
+        super::quiesce_removed_gpui_hwnd(hwnd as usize);
+        super::quiesce_removed_gpui_hwnd(hwnd as usize);
+        super::ensure_noactivate_popup_hwnd(hwnd);
+        super::make_popup_hwnd_clickthrough(hwnd as usize);
+
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+        let _ = SendMessageW(hwnd, WM_PAINT, 0, 0);
+        assert_eq!(
+            GetUpdateRect(hwnd, std::ptr::null_mut(), 0),
+            0,
+            "WM_PAINT on quiesced HWND must validate update region so Windows does not spin"
+        );
+        let _ = SendMessageW(hwnd, WM_SIZE, 0, (40 << 16) | 120);
+        let _ = SendMessageW(hwnd, WM_MOVE, 0, 0);
+        let _ = SendMessageW(hwnd, WM_MOUSEMOVE, 0, 0);
+        let ht = SendMessageW(hwnd, WM_NCHITTEST, 0, 0);
+        assert_eq!(ht, HTNOWHERE as LRESULT);
+        assert_eq!(
+            LATE_CALLBACKS.load(Ordering::SeqCst),
+            0,
+            "late messages after remove_window must not invoke dead GPUI WindowId callbacks"
+        );
+
+        let _ = DestroyWindow(hwnd);
+        assert_eq!(DESTROYS.load(Ordering::SeqCst), 1);
+        assert_eq!(NCDESTROYS.load(Ordering::SeqCst), 1);
+    }
+}
+
 #[test]
 fn resolve_initial_window_placement_handles_multimonitor_dpi_taskbar_and_unplugged_display() {
     use super::{
@@ -3021,7 +3123,7 @@ fn nav_menu_toggle_debounce_guards_same_direction_only() {
 
 #[test]
 fn align_popup_origin_avoids_cursor_pixel() {
-    use super::align_popup_hwnd_origin_for_cursor;
+    use super::{align_popup_hwnd_origin_for_cursor, clamp_context_menu_origin};
     // Normal placement opens strictly to the right/below the cursor pixel.
     assert_eq!(
         align_popup_hwnd_origin_for_cursor(20, 60, 260, 120, 0, 0, 1920, 1080, 2),
@@ -3031,6 +3133,16 @@ fn align_popup_origin_avoids_cursor_pixel() {
     let (x, y) = align_popup_hwnd_origin_for_cursor(1900, 1050, 260, 120, 0, 0, 1920, 1080, 2);
     assert!(x + 260 < 1900);
     assert!(y + 120 < 1050);
+
+    // Tall combined menu clicked near vertical center (fits neither wholly below nor wholly above):
+    // hugs the bottom work-area margin rather than jumping all the way to y = 4, while keeping X
+    // strictly right of the cursor so no item sits under the cursor pixel.
+    let (mx, my) = align_popup_hwnd_origin_for_cursor(500, 500, 260, 620, 0, 0, 1920, 1080, 2);
+    assert_eq!(mx, 502);
+    assert_eq!(my, 1080 - 4 - 620);
+    let (cx, cy) = clamp_context_menu_origin(500.0, 500.0, 260.0, 620.0, 0.0, 0.0, 1920.0, 1080.0);
+    assert_eq!(cx, 500.0);
+    assert_eq!(cy, 1080.0 - 4.0 - 620.0);
 }
 
 #[test]

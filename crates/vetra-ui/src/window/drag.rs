@@ -1032,7 +1032,7 @@ impl VetraWindow {
         self.drag_ghost_last_screen_pos = None;
         if let Some(existing) = self.drag_ghost_window.take() {
             let _ = existing.update(cx, |_, win, _| {
-                win.remove_window();
+                remove_gpui_window_cleanly(win);
             });
         }
     }
@@ -1235,7 +1235,7 @@ impl VetraWindow {
         destroy_dimming_scrim_hwnd(scrim);
         if let Some(existing) = self.customize_toolbar_bar_window.take() {
             let _ = existing.update(cx, |_, win, _| {
-                win.remove_window();
+                remove_gpui_window_cleanly(win);
             });
         }
     }
@@ -1528,7 +1528,7 @@ impl VetraWindow {
                                 cx.notify();
                             });
                         } else {
-                            let _ = handle.update(cx, |_, win, _| win.remove_window());
+                            let _ = handle.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
                         }
                     });
                 }
@@ -1741,9 +1741,7 @@ impl VetraWindow {
                 let _ = this.update(cx, |view, cx| {
                     view.toolbar_context_menu_opening = false;
                     view.toolbar_context_menu_window = Some(handle);
-                    if !bg_test {
-                        view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
-                    }
+                    view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
                 });
             }
             Err(err) => {

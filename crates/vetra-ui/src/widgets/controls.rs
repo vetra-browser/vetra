@@ -1120,6 +1120,7 @@ pub(crate) fn build_anchored_select_menu(
             scrollbar_id: menu_scrollbar_id,
             palette: p,
             overlay,
+            scroll_handle: None,
             rows: Some(rows),
         })
     } else {

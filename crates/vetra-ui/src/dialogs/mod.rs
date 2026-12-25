@@ -1,6 +1,7 @@
 mod customize;
 mod menus;
 mod modal;
+mod page_menu;
 mod toast;
 
 pub use customize::{
@@ -30,6 +31,11 @@ pub use modal::{
 };
 #[cfg(test)]
 pub use modal::{ModalConfirmKeyOutcome, resolve_modal_confirm_key};
+pub use page_menu::{
+    PageContextMenuView, PageSubmenuEvent, measure_page_context_menu_width,
+    page_context_menu_submenu_row_top_y, resolve_page_context_menu_box_size,
+    resolve_page_menu_shortcut_hints,
+};
 pub use toast::{
     FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, fullscreen_toast_copy,
     measure_fullscreen_toast_width,

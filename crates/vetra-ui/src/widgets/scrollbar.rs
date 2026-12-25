@@ -485,6 +485,7 @@ pub(super) struct SelectMenuScrollHost {
     pub scrollbar_id: ElementId,
     pub palette: UiPalette,
     pub overlay: bool,
+    pub scroll_handle: Option<ScrollHandle>,
     pub rows: Option<Vec<AnyElement>>,
 }
 
@@ -512,11 +513,19 @@ impl Element for SelectMenuScrollHost {
         let scrollbar_id = self.scrollbar_id.clone();
         let palette = self.palette;
         let overlay = self.overlay;
+        let ext_scroll_handle = self.scroll_handle.clone();
         window.with_element_state(
             global_id.expect("SelectMenuScrollHost has ElementId"),
             |state: Option<(ScrollHandle, SmoothScrollHandle)>, window| {
-                let (scroll_handle, smooth_scroll) =
-                    state.unwrap_or_else(|| (ScrollHandle::new(), new_smooth_scroll_handle()));
+                let (mut scroll_handle, smooth_scroll) = state.unwrap_or_else(|| {
+                    (
+                        ext_scroll_handle.clone().unwrap_or_default(),
+                        new_smooth_scroll_handle(),
+                    )
+                });
+                if let Some(ext) = ext_scroll_handle {
+                    scroll_handle = ext;
+                }
                 let right_pad = if overlay {
                     MENU_POPUP_PADDING_PX
                 } else {

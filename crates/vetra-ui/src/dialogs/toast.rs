@@ -87,6 +87,7 @@ pub struct FullscreenToastView {
     toast_hwnd_raw: usize,
     parent_hwnd_raw: usize,
     cursor_in_keep_zone: bool,
+    close_scheduled: bool,
     last_applied_phase_q: Option<i32>,
     hold_wake_deadline: Option<Instant>,
     _hold_timer: Option<Task<()>>,
@@ -152,6 +153,7 @@ impl FullscreenToastView {
             toast_hwnd_raw,
             parent_hwnd_raw,
             cursor_in_keep_zone: opened_by_cursor,
+            close_scheduled: false,
             last_applied_phase_q: None,
             hold_wake_deadline: None,
             _hold_timer: None,
@@ -273,7 +275,7 @@ impl FullscreenToastView {
         let shortcut_exit = format_shortcut(ctrl, shift, alt, &ks.key)
             .is_some_and(|sc| self.fullscreen_shortcuts.iter().any(|bound| bound == &sc));
         if esc_exit || shortcut_exit {
-            window.remove_window();
+            crate::platform::remove_gpui_window_cleanly(window);
             (self.on_exit_fullscreen)(cx);
         }
     }
@@ -294,7 +296,16 @@ impl Render for FullscreenToastView {
 
         let (phase, animating, should_close) = self.motion.step(now, reduce_motion);
         if should_close {
-            window.remove_window();
+            if !self.close_scheduled {
+                self.close_scheduled = true;
+                let handle = window.window_handle();
+                cx.spawn(async move |_, cx| {
+                    let _ = handle.update(cx, |_, win, _| {
+                        crate::platform::remove_gpui_window_cleanly(win);
+                    });
+                })
+                .detach();
+            }
         } else {
             let phase_q = (phase * 2000.0).round() as i32;
             if self.last_applied_phase_q != Some(phase_q) {
@@ -382,7 +393,7 @@ impl Render for FullscreenToastView {
                             .optical_baseline()
                             .palette(p)
                             .on_click(cx.listener(move |_, _, window, cx| {
-                                window.remove_window();
+                                crate::platform::remove_gpui_window_cleanly(window);
                                 on_exit(cx);
                             })),
                     )

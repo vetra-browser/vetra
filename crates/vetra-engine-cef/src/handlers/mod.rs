@@ -1,4 +1,6 @@
+pub(crate) mod context_menu;
 pub(crate) mod display;
+pub(crate) mod download;
 pub(crate) mod js_dialog;
 pub(crate) mod keyboard;
 pub(crate) mod life_span;
@@ -11,9 +13,10 @@ use crate::app::{PumpWakeSlot, notify_pump_wake_ui};
 use crate::state::{SharedState, is_current_tab_browser};
 use cef::rc::Rc;
 use cef::{
-    Browser, CefString, Client, DisplayHandler, Frame, ImplClient, ImplFrame, ImplListValue,
-    ImplProcessMessage, JsdialogHandler, KeyboardHandler, LifeSpanHandler, LoadHandler, ProcessId,
-    ProcessMessage, RequestHandler, WrapClient, wrap_client,
+    Browser, CefString, Client, ContextMenuHandler, DisplayHandler, DownloadHandler, Frame,
+    ImplClient, ImplFrame, ImplListValue, ImplProcessMessage, JsdialogHandler, KeyboardHandler,
+    LifeSpanHandler, LoadHandler, ProcessId, ProcessMessage, RequestHandler, WrapClient,
+    wrap_client,
 };
 use std::sync::{Arc, Mutex};
 use vetra_core::TabId;
@@ -26,6 +29,8 @@ struct ClientHandlers {
     request: RequestHandler,
     keyboard: KeyboardHandler,
     js_dialog: JsdialogHandler,
+    context_menu: ContextMenuHandler,
+    download: DownloadHandler,
 }
 
 wrap_client! {
@@ -61,6 +66,14 @@ wrap_client! {
             Some(self.handlers.js_dialog.clone())
         }
 
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(self.handlers.context_menu.clone())
+        }
+
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(self.handlers.download.clone())
+        }
+
         fn on_process_message_received(
             &self,
             browser: Option<&mut Browser>,
@@ -72,6 +85,49 @@ wrap_client! {
                 return 0;
             };
             let msg_name = CefString::from(&message.name()).to_string();
+            let mut browser = browser;
+            if msg_name == media::IPC_CONTEXT_TARGET {
+                let link_text = message
+                    .argument_list()
+                    .map(|args| CefString::from(&args.string(0)).to_string())
+                    .unwrap_or_default();
+                let mut state = self.shared.lock().expect("cef state lock");
+                if !state.shutting_down
+                    && is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut())
+                {
+                    if link_text.trim().is_empty() {
+                        state.last_context_link_text.remove(&self.tab_id);
+                    } else {
+                        state.last_context_link_text.insert(self.tab_id, link_text);
+                    }
+                }
+                return 1;
+            }
+            if msg_name == media::IPC_CONTEXT_IMAGE_DATA {
+                let data_url = message
+                    .argument_list()
+                    .map(|args| CefString::from(&args.string(0)).to_string())
+                    .unwrap_or_default();
+                if data_url.starts_with("data:image/png;base64,") {
+                    let valid = {
+                        let state = self.shared.lock().expect("cef state lock");
+                        !state.shutting_down
+                            && is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut())
+                    };
+                    if valid {
+                        crate::page_ops::start_copy_image_download(
+                            browser.as_deref(),
+                            self.tab_id,
+                            &data_url,
+                            "",
+                            false,
+                            Arc::downgrade(&self.shared),
+                            self.pump_wake.clone(),
+                        );
+                    }
+                }
+                return 1;
+            }
             if msg_name != media::IPC_MEDIA_PLAYING {
                 return 0;
             }
@@ -118,6 +174,8 @@ pub(crate) fn new_client(
         request: request::new(tab_id, shared.clone(), pump_wake.clone()),
         keyboard: keyboard::new(tab_id, shared.clone(), pump_wake.clone()),
         js_dialog: js_dialog::new(tab_id, shared.clone(), pump_wake.clone()),
+        context_menu: context_menu::new(tab_id, shared.clone(), pump_wake.clone()),
+        download: download::new(tab_id, shared.clone()),
     };
     VetraClient::new(tab_id, shared, pump_wake, handlers)
 }

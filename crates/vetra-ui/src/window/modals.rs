@@ -18,7 +18,7 @@ impl VetraWindow {
         if let Some(handle) = closing_win {
             let _ = handle.update(cx, |view, win, _| {
                 view.disarm_exit_callback();
-                win.remove_window();
+                remove_gpui_window_cleanly(win);
             });
         }
         if closing_scrim != 0 {
@@ -32,6 +32,7 @@ impl VetraWindow {
 
     pub(super) fn close_close_confirm_dialog(&mut self, cx: &mut Context<Self>) {
         self.close_confirm_opening = false;
+        self.close_confirm_hwnd = 0;
         let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
         let active_scrim = std::mem::replace(&mut self.close_confirm_scrim_hwnd, 0);
         let active_win = self.close_confirm_window.take();
@@ -47,19 +48,20 @@ impl VetraWindow {
         if let Some(existing) = active_win {
             let _ = existing.update(cx, |view, win, _| {
                 view.disarm_exit_callback();
-                win.remove_window();
+                remove_gpui_window_cleanly(win);
             });
         }
         if let Some(closing) = closing_win {
             let _ = closing.update(cx, |view, win, _| {
                 view.disarm_exit_callback();
-                win.remove_window();
+                remove_gpui_window_cleanly(win);
             });
         }
     }
 
     pub(super) fn dismiss_modal_confirm_dialog(&mut self, cx: &mut Context<Self>) {
         self.close_confirm_opening = false;
+        self.close_confirm_hwnd = 0;
         let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
         let scrim_hwnd = std::mem::replace(&mut self.close_confirm_scrim_hwnd, 0);
         let Some(modal_handle) = self.close_confirm_window.take() else {
@@ -86,7 +88,7 @@ impl VetraWindow {
         if let Some(prev) = prev_closing_win {
             let _ = prev.update(cx, |view, win, _| {
                 view.disarm_exit_callback();
-                win.remove_window();
+                remove_gpui_window_cleanly(win);
             });
         }
 
@@ -101,7 +103,7 @@ impl VetraWindow {
                 }
                 let _ = modal_handle.update(cx, |view, win, _| {
                     view.disarm_exit_callback();
-                    win.remove_window();
+                    remove_gpui_window_cleanly(win);
                 });
             })
             .detach();
@@ -155,7 +157,7 @@ impl VetraWindow {
                 }
                 let _ = modal_handle.update(cx, |view, win, _| {
                     view.disarm_exit_callback();
-                    win.remove_window();
+                    remove_gpui_window_cleanly(win);
                 });
                 let _ = this.update(cx, |view, _| {
                     let matches = view
@@ -291,14 +293,15 @@ impl VetraWindow {
                     );
                     if !bg_test {
                         win.activate_window();
-                        view.focus_dialog(win, cx);
                     }
+                    view.focus_dialog(win, cx);
                     win.refresh();
                     cx.notify();
                 });
                 let attached = this
                     .update(cx, |view, _| {
                         view.close_confirm_opening = false;
+                        view.close_confirm_hwnd = popup_hwnd;
                         view.close_confirm_scrim_hwnd = scrim_hwnd;
                         view.close_confirm_window = Some(handle);
                     })
@@ -307,7 +310,7 @@ impl VetraWindow {
                     set_window_enabled(parent_hwnd_raw, true);
                     destroy_dimming_scrim_hwnd(scrim_hwnd);
                     let _ = handle.update(cx, |_, win, _| {
-                        win.remove_window();
+                        remove_gpui_window_cleanly(win);
                     });
                 }
             }

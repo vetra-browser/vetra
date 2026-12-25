@@ -337,7 +337,7 @@ impl Render for MenuPopupView {
         let mut new_window_item = MenuItem::new("menu-new-window", strings.menu_new_window)
             .palette(p)
             .on_click(cx.listener(move |_this, _, window, cx| {
-                window.remove_window();
+                crate::platform::remove_gpui_window_cleanly(window);
                 on_new_window(cx);
             }));
         if let Some(ref hint) = self.new_window_hint {
@@ -349,7 +349,7 @@ impl Render for MenuPopupView {
         )
         .palette(p)
         .on_click(cx.listener(move |_this, _, window, cx| {
-            window.remove_window();
+            crate::platform::remove_gpui_window_cleanly(window);
             on_new_anonymous_window(cx);
         }));
         if let Some(ref hint) = self.new_anonymous_window_hint {
@@ -358,7 +358,7 @@ impl Render for MenuPopupView {
         let mut history_item = MenuItem::new("menu-history", strings.menu_history)
             .palette(p)
             .on_click(cx.listener(move |_this, _, window, cx| {
-                window.remove_window();
+                crate::platform::remove_gpui_window_cleanly(window);
                 on_history(cx);
             }));
         if let Some(ref hint) = self.history_hint {
@@ -367,7 +367,7 @@ impl Render for MenuPopupView {
         let mut settings_item = MenuItem::new("menu-settings", strings.menu_settings)
             .palette(p)
             .on_click(cx.listener(move |_this, _, window, cx| {
-                window.remove_window();
+                crate::platform::remove_gpui_window_cleanly(window);
                 on_settings(cx);
             }));
         if let Some(ref hint) = self.settings_hint {
@@ -377,7 +377,7 @@ impl Render for MenuPopupView {
         let mut close_window_item = MenuItem::new("menu-close-window", strings.menu_close_window)
             .palette(p)
             .on_click(cx.listener(move |_this, _, window, cx| {
-                window.remove_window();
+                crate::platform::remove_gpui_window_cleanly(window);
                 on_close_window(cx);
             }));
         if let Some(ref hint) = self.close_window_hint {
@@ -387,7 +387,7 @@ impl Render for MenuPopupView {
         let mut restart_item = MenuItem::new("menu-restart", strings.menu_restart)
             .palette(p)
             .on_click(cx.listener(move |_this, _, window, cx| {
-                window.remove_window();
+                crate::platform::remove_gpui_window_cleanly(window);
                 on_restart(cx);
             }));
         if let Some(ref hint) = self.restart_hint {
@@ -397,7 +397,7 @@ impl Render for MenuPopupView {
         let mut exit_item = MenuItem::new("menu-exit", strings.menu_exit)
             .palette(p)
             .on_click(cx.listener(move |_this, _, window, cx| {
-                window.remove_window();
+                crate::platform::remove_gpui_window_cleanly(window);
                 on_exit(cx);
             }));
         if let Some(ref hint) = self.exit_hint {
@@ -413,7 +413,7 @@ impl Render for MenuPopupView {
                 MenuItem::new("menu-customize-toolbar", customize_label)
                     .palette(p)
                     .on_click(cx.listener(move |_this, _, window, cx| {
-                        window.remove_window();
+                        crate::platform::remove_gpui_window_cleanly(window);
                         on_customize(cx);
                     })),
             )
@@ -424,7 +424,7 @@ impl Render for MenuPopupView {
                 MenuItem::new("menu-about", strings.menu_about)
                     .palette(p)
                     .on_click(cx.listener(move |_this, _, window, cx| {
-                        window.remove_window();
+                        crate::platform::remove_gpui_window_cleanly(window);
                         on_about(cx);
                     })),
             )
@@ -606,6 +606,11 @@ impl SubmenuPopupView {
         cx.notify();
         true
     }
+
+    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
+        self.palette = palette;
+        cx.notify();
+    }
 }
 
 impl Render for SubmenuPopupView {
@@ -628,7 +633,7 @@ impl Render for SubmenuPopupView {
                     if let Some(ref cb) = on_dismiss {
                         cb(cx);
                     } else {
-                        window.remove_window();
+                        crate::platform::remove_gpui_window_cleanly(window);
                     }
                 }
             });
@@ -743,10 +748,12 @@ pub fn clamp_context_menu_origin(
     } else {
         cursor_x.max(min_x)
     };
-    let y = if cursor_y + popup_h > max_bottom {
-        (cursor_y - popup_h).max(min_y)
-    } else {
+    let y = if cursor_y + popup_h <= max_bottom {
         cursor_y.max(min_y)
+    } else if cursor_y - popup_h >= min_y {
+        cursor_y - popup_h
+    } else {
+        (max_bottom - popup_h).max(min_y)
     };
     (x, y)
 }
@@ -900,7 +907,7 @@ impl Render for TabContextMenuView {
                     }
                 })
                 .on_click(cx.listener(move |_this, _, window, cx| {
-                    window.remove_window();
+                    crate::platform::remove_gpui_window_cleanly(window);
                     cb(action, cx);
                 }));
             if let Some(h) = hint {
@@ -1163,7 +1170,7 @@ impl Render for NavHistoryMenuView {
                 let id =
                     gpui::ElementId::Name(SharedString::from(format!("nav-hist-{dir_tag}-{idx}")));
                 let on_click = cx.listener(move |_this, _, window, cx| {
-                    window.remove_window();
+                    crate::platform::remove_gpui_window_cleanly(window);
                     cb(NavHistoryMenuAction::GoToDelta(delta), cx);
                 });
                 let mut item = MenuItem::new(id, title).palette(p).on_click(on_click);
@@ -1180,7 +1187,7 @@ impl Render for NavHistoryMenuView {
         let customize_id =
             gpui::ElementId::Name(SharedString::from(format!("nav-hist-customize-{dir_tag}")));
         let on_customize = cx.listener(move |_this, _, window, cx| {
-            window.remove_window();
+            crate::platform::remove_gpui_window_cleanly(window);
             customize_cb(NavHistoryMenuAction::CustomizeToolbar, cx);
         });
 
@@ -1268,7 +1275,7 @@ impl Render for ToolbarContextMenuView {
                 MenuItem::new("toolbar-menu-remove-item", strings.menu_remove_toolbar_item)
                     .palette(p)
                     .on_click(cx.listener(move |_this, _, window, cx| {
-                        window.remove_window();
+                        crate::platform::remove_gpui_window_cleanly(window);
                         on_remove(cx);
                     })),
             );
@@ -1281,7 +1288,7 @@ impl Render for ToolbarContextMenuView {
                     .palette(p)
                     .checked(checked)
                     .on_click(cx.listener(move |_this, _, window, cx| {
-                        window.remove_window();
+                        crate::platform::remove_gpui_window_cleanly(window);
                         on_toggle_hide(cx);
                     })),
                 );
@@ -1293,7 +1300,7 @@ impl Render for ToolbarContextMenuView {
             MenuItem::new("toolbar-menu-customize", toggle_label)
                 .palette(p)
                 .on_click(cx.listener(move |_this, _, window, cx| {
-                    window.remove_window();
+                    crate::platform::remove_gpui_window_cleanly(window);
                     on_toggle(cx);
                 })),
         )

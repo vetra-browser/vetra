@@ -6,7 +6,8 @@ use cef::{
     ImplV8Handler, ImplV8Value, ProcessId, ProcessMessage, RenderProcessHandler, V8Context,
     V8Exception, V8Handler, V8Value, WrapRenderProcessHandler, WrapV8Handler,
     dictionary_value_create, process_message_create, v8_context_get_current_context,
-    v8_value_create_bool, v8_value_create_function, wrap_render_process_handler, wrap_v8_handler,
+    v8_value_create_bool, v8_value_create_function, v8_value_create_string,
+    wrap_render_process_handler, wrap_v8_handler,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -14,6 +15,10 @@ use vetra_core::TabId;
 
 pub(crate) const IPC_MEDIA_PLAYING: &str = "vetra.media_playing";
 pub(crate) const IPC_MEDIA_RELEASE: &str = "vetra.media_release";
+pub(crate) const IPC_CONTEXT_TARGET: &str = "vetra.context_target";
+pub(crate) const IPC_CONTEXT_MEDIA_ACTION: &str = "vetra.context_media_action";
+pub(crate) const IPC_CONTEXT_COPY_IMAGE: &str = "vetra.context_copy_image";
+pub(crate) const IPC_CONTEXT_IMAGE_DATA: &str = "vetra.context_image_data";
 pub(crate) const EXTRA_INFO_DEFER_MEDIA_KEY: &str = "vetra.defer_media";
 
 /// Self-contained media playback observer and background-tab autoplay gate installed into each
@@ -28,12 +33,14 @@ pub(crate) const EXTRA_INFO_DEFER_MEDIA_KEY: &str = "vetra.defer_media";
 ///   muted background playback), pauses declarative `<video autoplay>` / `<audio autoplay>`
 ///   elements, and suspends running `AudioContext` instances until the returned `releaseDeferred`
 ///   closure is invoked on first tab activation (or when the user turns off the setting).
-const MEDIA_TRACKER_INSTALLER_JS: &str = r#"(function(report, initiallyDeferred) {
+const MEDIA_TRACKER_INSTALLER_JS: &str = r#"(function(report, reportContextTarget, initiallyDeferred) {
   if (typeof window !== 'object' || !window) return null;
   const trackedMedia = new Set();
   const boundMedia = new WeakSet();
   const activeAudioNodes = new Set();
   let isDeferred = Boolean(initiallyDeferred);
+  let lastContextMedia = null;
+  let lastContextImage = null;
   const deferredMedia = new Map();
   const deferredAudioContexts = new Map();
   let internalPauseDepth = 0;
@@ -354,7 +361,57 @@ const MEDIA_TRACKER_INSTALLER_JS: &str = r#"(function(report, initiallyDeferred)
     window.addEventListener('DOMContentLoaded', scanExisting, { once: true, passive: true });
   }
 
-  return function releaseDeferred() {
+  function inspectContextAncestors(start) {
+    let anchorText = '';
+    let mediaEl = null;
+    let imageEl = null;
+    let imgAlt = '';
+    let cur = start;
+    let hops = 0;
+    while (cur && hops < 48) {
+      hops += 1;
+      try {
+        const tag = cur.tagName ? String(cur.tagName).toUpperCase() : '';
+        if (tag === 'IMG') {
+          if (!imageEl) {
+            imageEl = cur;
+          }
+          if (!imgAlt && typeof cur.alt === 'string') {
+            imgAlt = cur.alt.trim();
+          }
+        }
+        if (!mediaEl && (tag === 'VIDEO' || tag === 'AUDIO')) {
+          mediaEl = cur;
+        }
+        if (!anchorText && tag === 'A' && cur.hasAttribute && cur.hasAttribute('href')) {
+          const raw = (typeof cur.innerText === 'string' && cur.innerText.trim())
+            ? cur.innerText
+            : (typeof cur.textContent === 'string' ? cur.textContent : '');
+          anchorText = raw.replace(/\s+/g, ' ').trim();
+        }
+      } catch (_) {}
+      if (cur.parentElement) {
+        cur = cur.parentElement;
+      } else if (cur.parentNode && cur.parentNode.host) {
+        cur = cur.parentNode.host;
+      } else {
+        break;
+      }
+    }
+    return { anchorText: anchorText || imgAlt, mediaEl: mediaEl, imageEl: imageEl };
+  }
+
+  window.addEventListener('contextmenu', function(e) {
+    const target = (e && typeof e.composedPath === 'function' && e.composedPath()[0]) || (e && e.target);
+    const found = inspectContextAncestors(target);
+    lastContextMedia = found.mediaEl;
+    lastContextImage = found.imageEl;
+    if (typeof reportContextTarget === 'function') {
+      try { reportContextTarget(found.anchorText || ''); } catch (_) {}
+    }
+  }, { capture: true, passive: true });
+
+  function releaseDeferred() {
     if (!isDeferred) return;
     isDeferred = false;
     const mediaEntries = Array.from(deferredMedia.entries());
@@ -425,6 +482,65 @@ const MEDIA_TRACKER_INSTALLER_JS: &str = r#"(function(report, initiallyDeferred)
       } catch (_) {}
     }
     sync();
+  }
+
+  function runContextMediaAction(action) {
+    let el = lastContextMedia;
+    if ((!el || !el.isConnected) && document && typeof document.querySelector === 'function') {
+      el = document.querySelector('video, audio');
+    }
+    if (!el) return;
+    try {
+      if (action === 'play_pause') {
+        if (el.paused) {
+          el.play();
+        } else {
+          el.pause();
+        }
+      } else if (action === 'toggle_mute') {
+        el.muted = !el.muted;
+      } else if (action === 'toggle_loop') {
+        el.loop = !el.loop;
+      } else if (action === 'toggle_controls') {
+        el.controls = !el.controls;
+      } else if (action === 'toggle_pip') {
+        if (document && document.pictureInPictureElement === el && typeof document.exitPictureInPicture === 'function') {
+          document.exitPictureInPicture();
+        } else if (typeof el.requestPictureInPicture === 'function') {
+          el.requestPictureInPicture();
+        }
+      }
+    } catch (_) {}
+    sync();
+  }
+
+  function captureContextImageDataUrl() {
+    const img = lastContextImage;
+    if (!img || !document || typeof document.createElement !== 'function') return '';
+    try {
+      const w = img.naturalWidth || img.width || 0;
+      const h = img.naturalHeight || img.height || 0;
+      if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return '';
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx2d = canvas.getContext('2d');
+      if (!ctx2d) return '';
+      ctx2d.drawImage(img, 0, 0, w, h);
+      return canvas.toDataURL('image/png') || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  return function dispatchBrowserCommand(kind, arg) {
+    if (kind === 'media') {
+      runContextMediaAction(arg);
+    } else if (kind === 'capture_image') {
+      return captureContextImageDataUrl();
+    } else {
+      releaseDeferred();
+    }
   };
 })"#;
 
@@ -472,6 +588,66 @@ pub(crate) fn send_release_deferred_media_to_browser(browser: &Browser) {
     }
 }
 
+pub(crate) fn send_context_copy_image_to_frame(frame: Option<&Frame>) {
+    let Some(frame) = frame else { return };
+    if frame.is_valid() == 0 {
+        return;
+    }
+    let name = CefString::from(IPC_CONTEXT_COPY_IMAGE);
+    let Some(mut msg) = process_message_create(Some(&name)) else {
+        return;
+    };
+    frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+}
+
+fn send_context_image_data_ipc(frame: Option<&Frame>, data_url: &str) {
+    let Some(frame) = frame else { return };
+    if frame.is_valid() == 0 || data_url.is_empty() {
+        return;
+    }
+    let name = CefString::from(IPC_CONTEXT_IMAGE_DATA);
+    let Some(mut msg) = process_message_create(Some(&name)) else {
+        return;
+    };
+    if let Some(args) = msg.argument_list() {
+        let cef_data = CefString::from(data_url);
+        let _ = args.set_string(0, Some(&cef_data));
+    }
+    frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
+}
+
+pub(crate) fn send_context_media_action_to_frame(frame: Option<&Frame>, action: &str) {
+    let Some(frame) = frame else { return };
+    if frame.is_valid() == 0 {
+        return;
+    }
+    let name = CefString::from(IPC_CONTEXT_MEDIA_ACTION);
+    let Some(mut msg) = process_message_create(Some(&name)) else {
+        return;
+    };
+    if let Some(args) = msg.argument_list() {
+        let cef_act = CefString::from(action);
+        let _ = args.set_string(0, Some(&cef_act));
+    }
+    frame.send_process_message(ProcessId::RENDERER, Some(&mut msg));
+}
+
+fn send_context_target_ipc(frame: Option<&Frame>, link_text: &str) {
+    let Some(frame) = frame else { return };
+    if frame.is_valid() == 0 {
+        return;
+    }
+    let name = CefString::from(IPC_CONTEXT_TARGET);
+    let Some(mut msg) = process_message_create(Some(&name)) else {
+        return;
+    };
+    if let Some(args) = msg.argument_list() {
+        let cef_txt = CefString::from(link_text);
+        let _ = args.set_string(0, Some(&cef_txt));
+    }
+    frame.send_process_message(ProcessId::BROWSER, Some(&mut msg));
+}
+
 fn send_media_playing_ipc(frame: Option<&Frame>, playing: bool, audible: bool) {
     let Some(frame) = frame else { return };
     if frame.is_valid() == 0 {
@@ -515,12 +691,37 @@ wrap_v8_handler! {
     }
 }
 
-type ReleaseCallbackMap = HashMap<i32, Vec<(V8Context, V8Value)>>;
+wrap_v8_handler! {
+    struct VetraContextTargetV8Handler;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _retval: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> ::std::os::raw::c_int {
+            let link_text = arguments
+                .and_then(|args| args.first())
+                .and_then(|val| val.as_ref())
+                .filter(|val| val.is_string() != 0)
+                .map(|val| CefString::from(&val.string_value()).to_string())
+                .unwrap_or_default();
+            let frame = v8_context_get_current_context().and_then(|ctx| ctx.frame());
+            send_context_target_ipc(frame.as_ref(), &link_text);
+            1
+        }
+    }
+}
+
+type FrameCommandCallbackMap = HashMap<i32, Vec<(String, V8Context, V8Value)>>;
 
 wrap_render_process_handler! {
     struct VetraRenderProcessHandler {
         deferred_browsers: Arc<Mutex<HashSet<i32>>>,
-        release_callbacks: Arc<Mutex<ReleaseCallbackMap>>,
+        frame_callbacks: Arc<Mutex<FrameCommandCallbackMap>>,
     }
 
     impl RenderProcessHandler {
@@ -555,20 +756,24 @@ wrap_render_process_handler! {
                 .lock()
                 .expect("renderer deferred browsers lock")
                 .remove(&browser_id);
-            self.release_callbacks
+            self.frame_callbacks
                 .lock()
-                .expect("renderer release callbacks lock")
+                .expect("renderer frame callbacks lock")
                 .remove(&browser_id);
         }
 
         fn on_context_created(
             &self,
             browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             context: Option<&mut V8Context>,
         ) {
             let Some(context) = context else { return };
             let browser_id = browser.as_ref().map(|b| b.identifier());
+            let frame_id = frame
+                .as_ref()
+                .map(|f| CefString::from(&f.identifier()).to_string())
+                .unwrap_or_default();
             let initially_deferred = browser_id.is_some_and(|id| {
                 self.deferred_browsers
                     .lock()
@@ -579,8 +784,13 @@ wrap_render_process_handler! {
                 return;
             }
             let mut handler = VetraMediaV8Handler::new();
+            let mut ctx_handler = VetraContextTargetV8Handler::new();
             let fn_name = CefString::from("vetraReportMedia");
-            if let Some(report_fn) = v8_value_create_function(Some(&fn_name), Some(&mut handler)) {
+            let ctx_fn_name = CefString::from("vetraReportContextTarget");
+            if let (Some(report_fn), Some(report_ctx_fn)) = (
+                v8_value_create_function(Some(&fn_name), Some(&mut handler)),
+                v8_value_create_function(Some(&ctx_fn_name), Some(&mut ctx_handler)),
+            ) {
                 let defer_val = v8_value_create_bool(i32::from(initially_deferred));
                 let code = CefString::from(MEDIA_TRACKER_INSTALLER_JS);
                 let mut installer: Option<V8Value> = None;
@@ -595,18 +805,17 @@ wrap_render_process_handler! {
                 if ok != 0
                     && let Some(installer_fn) = installer
                 {
-                    let args = [Some(report_fn), defer_val];
+                    let args = [Some(report_fn), Some(report_ctx_fn), defer_val];
                     let ret = installer_fn.execute_function(None, Some(&args));
-                    if initially_deferred
-                        && let (Some(bid), Some(release_fn)) = (browser_id, ret)
-                        && release_fn.is_function() != 0
+                    if let (Some(bid), Some(dispatch_fn)) = (browser_id, ret)
+                        && dispatch_fn.is_function() != 0
                     {
-                        self.release_callbacks
+                        self.frame_callbacks
                             .lock()
-                            .expect("renderer release callbacks lock")
+                            .expect("renderer frame callbacks lock")
                             .entry(bid)
                             .or_default()
-                            .push((context.clone(), release_fn));
+                            .push((frame_id, context.clone(), dispatch_fn));
                     }
                 }
             }
@@ -623,11 +832,11 @@ wrap_render_process_handler! {
                 (browser.as_ref().map(|b| b.identifier()), context)
             {
                 let mut map = self
-                    .release_callbacks
+                    .frame_callbacks
                     .lock()
-                    .expect("renderer release callbacks lock");
+                    .expect("renderer frame callbacks lock");
                 if let Some(entries) = map.get_mut(&bid) {
-                    entries.retain(|(ctx, _)| {
+                    entries.retain(|(_, ctx, _)| {
                         ctx.is_valid() != 0 && ctx.is_same(Some(released_ctx)) == 0
                     });
                     if entries.is_empty() {
@@ -641,7 +850,7 @@ wrap_render_process_handler! {
         fn on_process_message_received(
             &self,
             browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             _source_process: ProcessId,
             message: Option<&mut ProcessMessage>,
         ) -> ::std::os::raw::c_int {
@@ -649,29 +858,108 @@ wrap_render_process_handler! {
                 return 0;
             };
             let msg_name = CefString::from(&message.name()).to_string();
-            if msg_name != IPC_MEDIA_RELEASE {
-                return 0;
-            }
-            let Some(browser_id) = browser.as_ref().map(|b| b.identifier()) else {
-                return 1;
-            };
-            self.deferred_browsers
-                .lock()
-                .expect("renderer deferred browsers lock")
-                .remove(&browser_id);
-            let callbacks = self
-                .release_callbacks
-                .lock()
-                .expect("renderer release callbacks lock")
-                .remove(&browser_id)
-                .unwrap_or_default();
-            for (ctx, release_fn) in callbacks {
-                if ctx.is_valid() != 0 && ctx.enter() != 0 {
-                    let _ = release_fn.execute_function(None, Some(&[]));
-                    let _ = ctx.exit();
+            if msg_name == IPC_MEDIA_RELEASE {
+                let Some(browser_id) = browser.as_ref().map(|b| b.identifier()) else {
+                    return 1;
+                };
+                self.deferred_browsers
+                    .lock()
+                    .expect("renderer deferred browsers lock")
+                    .remove(&browser_id);
+                let callbacks = self
+                    .frame_callbacks
+                    .lock()
+                    .expect("renderer frame callbacks lock")
+                    .get(&browser_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let rel_kind = CefString::from("release");
+                for (_, ctx, dispatch_fn) in callbacks {
+                    if ctx.is_valid() != 0 && ctx.enter() != 0 {
+                        let kind_val = v8_value_create_string(Some(&rel_kind));
+                        let _ = dispatch_fn.execute_function(None, Some(&[kind_val]));
+                        let _ = ctx.exit();
+                    }
                 }
+                return 1;
             }
-            1
+            if msg_name == IPC_CONTEXT_MEDIA_ACTION {
+                let Some(browser_id) = browser.as_ref().map(|b| b.identifier()) else {
+                    return 1;
+                };
+                let target_fid = frame
+                    .as_ref()
+                    .map(|f| CefString::from(&f.identifier()).to_string())
+                    .unwrap_or_default();
+                let action = message
+                    .argument_list()
+                    .map(|args| CefString::from(&args.string(0)).to_string())
+                    .unwrap_or_default();
+                if action.is_empty() {
+                    return 1;
+                }
+                let callbacks = self
+                    .frame_callbacks
+                    .lock()
+                    .expect("renderer frame callbacks lock")
+                    .get(&browser_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let media_kind = CefString::from("media");
+                let act_str = CefString::from(action.as_str());
+                for (fid, ctx, dispatch_fn) in callbacks {
+                    if (!target_fid.is_empty() && fid != target_fid) || ctx.is_valid() == 0 {
+                        continue;
+                    }
+                    if ctx.enter() != 0 {
+                        let kind_val = v8_value_create_string(Some(&media_kind));
+                        let act_val = v8_value_create_string(Some(&act_str));
+                        let _ = dispatch_fn.execute_function(None, Some(&[kind_val, act_val]));
+                        let _ = ctx.exit();
+                    }
+                }
+                return 1;
+            }
+            if msg_name == IPC_CONTEXT_COPY_IMAGE {
+                let Some(browser_id) = browser.as_ref().map(|b| b.identifier()) else {
+                    return 1;
+                };
+                let target_fid = frame
+                    .as_ref()
+                    .map(|f| CefString::from(&f.identifier()).to_string())
+                    .unwrap_or_default();
+                let callbacks = self
+                    .frame_callbacks
+                    .lock()
+                    .expect("renderer frame callbacks lock")
+                    .get(&browser_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let cap_kind = CefString::from("capture_image");
+                let mut captured = String::new();
+                for (fid, ctx, dispatch_fn) in callbacks {
+                    if (!target_fid.is_empty() && fid != target_fid) || ctx.is_valid() == 0 {
+                        continue;
+                    }
+                    if ctx.enter() != 0 {
+                        let kind_val = v8_value_create_string(Some(&cap_kind));
+                        if let Some(ret) = dispatch_fn.execute_function(None, Some(&[kind_val]))
+                            && ret.is_string() != 0
+                        {
+                            captured = CefString::from(&ret.string_value()).to_string();
+                        }
+                        let _ = ctx.exit();
+                    }
+                    if !captured.is_empty() {
+                        break;
+                    }
+                }
+                if captured.starts_with("data:image/png;base64,") {
+                    send_context_image_data_ipc(frame.as_deref(), &captured);
+                }
+                return 1;
+            }
+            0
         }
     }
 }

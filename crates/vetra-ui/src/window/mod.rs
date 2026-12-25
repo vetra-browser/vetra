@@ -4,6 +4,7 @@ mod input;
 mod lifecycle;
 mod menus;
 mod modals;
+mod page_menu;
 mod render_chrome;
 mod render_viewport;
 mod settings;
@@ -15,6 +16,7 @@ mod tests;
 use drag::CustomizeParentGeometryKey;
 use hub::*;
 pub use hub::{AppConfig, run_app};
+use page_menu::PageContextMenuState;
 
 use crate::platform::*;
 use crate::tab_layout::*;
@@ -62,17 +64,19 @@ use crate::dialogs::{
     CloseConfirmDialogView, CustomizeToolbarBarView, FULLSCREEN_TOAST_HEIGHT, FullscreenToastView,
     MENU_POPUP_HEIGHT, MenuButtonIconConfig, MenuPopupView, ModalConfirmActionSpec,
     ModalConfirmSpec, ModalOverlayDriver, NavHistoryDirection, NavHistoryMenuAction,
-    NavHistoryMenuEntry, NavHistoryMenuView, SubmenuEntry, SubmenuItemSpec, SubmenuPopupView,
-    TabContextAction, TabContextMenuFlags, TabContextMenuView, TabMoveWindowTarget,
-    TabSubmenuEvent, ToolbarContextMenuView, ToolbarDragGhostView, clamp_context_menu_origin,
-    clamp_submenu_origin, compute_customize_palette_height, compute_nav_history_menu_height,
-    fullscreen_toast_copy, measure_fullscreen_toast_width, measure_main_menu_width,
-    measure_nav_history_menu_width, measure_submenu_popup_width, measure_tab_context_menu_width,
-    measure_toolbar_context_menu_width, render_menu_button_content,
-    render_static_menu_button_content, resolve_tab_context_menu_flags,
-    resolve_tab_context_menu_hints, submenu_popup_height, tab_context_menu_height,
-    tab_context_menu_move_row_top_y, toolbar_context_menu_height, toolbar_drag_ghost_size_for,
-    toolbar_item_icon,
+    NavHistoryMenuEntry, NavHistoryMenuView, PageContextMenuView, PageSubmenuEvent, SubmenuEntry,
+    SubmenuItemSpec, SubmenuPopupView, TabContextAction, TabContextMenuFlags, TabContextMenuView,
+    TabMoveWindowTarget, TabSubmenuEvent, ToolbarContextMenuView, ToolbarDragGhostView,
+    clamp_context_menu_origin, clamp_submenu_origin, compute_customize_palette_height,
+    compute_nav_history_menu_height, fullscreen_toast_copy, measure_fullscreen_toast_width,
+    measure_main_menu_width, measure_nav_history_menu_width, measure_page_context_menu_width,
+    measure_submenu_popup_width, measure_tab_context_menu_width,
+    measure_toolbar_context_menu_width, page_context_menu_submenu_row_top_y,
+    render_menu_button_content, render_static_menu_button_content,
+    resolve_page_context_menu_box_size, resolve_page_menu_shortcut_hints,
+    resolve_tab_context_menu_flags, resolve_tab_context_menu_hints, submenu_popup_height,
+    tab_context_menu_height, tab_context_menu_move_row_top_y, toolbar_context_menu_height,
+    toolbar_drag_ghost_size_for, toolbar_item_icon,
 };
 use crate::fullscreen_anim;
 use crate::fullscreen_anim::{
@@ -987,6 +991,7 @@ struct VetraWindow {
     menu_popup_closed_at: Option<Instant>,
     close_confirm_opening: bool,
     close_confirm_window: Option<WindowHandle<CloseConfirmDialogView>>,
+    close_confirm_hwnd: usize,
     close_confirm_scrim_hwnd: usize,
     closing_confirm_window: Option<WindowHandle<CloseConfirmDialogView>>,
     closing_confirm_scrim_cell: Option<Rc<Cell<usize>>>,
@@ -1009,6 +1014,7 @@ struct VetraWindow {
     closing_tab_submenu_window: Option<WindowHandle<SubmenuPopupView>>,
     tab_submenu_hwnd: usize,
     tab_submenu_timer_gen: u64,
+    page_context_menu: PageContextMenuState,
     pending_adopt_transfer_tab: Rc<Cell<Option<TabId>>>,
     is_popup_window: bool,
     nav_back_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -1537,6 +1543,7 @@ impl VetraWindow {
             menu_popup_closed_at: None,
             close_confirm_opening: false,
             close_confirm_window: None,
+            close_confirm_hwnd: 0,
             close_confirm_scrim_hwnd: 0,
             closing_confirm_window: None,
             closing_confirm_scrim_cell: None,
@@ -1559,6 +1566,7 @@ impl VetraWindow {
             closing_tab_submenu_window: None,
             tab_submenu_hwnd: 0,
             tab_submenu_timer_gen: 0,
+            page_context_menu: PageContextMenuState::default(),
             pending_adopt_transfer_tab: Rc::new(Cell::new(pending_adopt_transfer_tab_id)),
             is_popup_window,
             nav_back_btn_bounds: Rc::new(RefCell::new(None)),

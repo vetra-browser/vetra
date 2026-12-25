@@ -3,6 +3,7 @@ pub mod history;
 pub mod i18n;
 pub mod link_clicks;
 pub mod logging;
+pub mod page_menu;
 pub mod paths;
 pub mod script;
 pub mod session;
@@ -24,6 +25,14 @@ pub use history::{
 pub use i18n::{Language, UiStrings};
 pub use link_clicks::{LinkClickBindings, LinkClickGesture, LinkOpenAction};
 pub use logging::{DEFAULT_LOG_FILTER, ResolvedLogFilter, resolve_log_filter};
+pub use page_menu::{
+    PageContextEditFlags, PageContextMediaFlags, PageContextMediaKind, PageContextMenuRequest,
+    PageContextTabSnapshot, PageMenuAction, PageMenuEntrySpec, PageMenuRowKind, PageMenuRowSpec,
+    PageMenuShortcutHints, PageMenuSubmenuKind, PageSaveFormat, build_page_context_menu,
+    extract_cdp_snapshot_data, extract_plain_text_url, is_safe_openable_link_url,
+    is_safe_openable_media_url, resolve_effective_page_url, sanitize_download_filename,
+    suggest_page_save_filename, truncate_menu_quote,
+};
 pub use paths::{ProfileHostOs, default_profile_dir, resolve_profile_dir_from_env};
 pub use script::{
     BrowserCommand, BrowserEvent, DEFAULT_INIT_JS, ScriptEngine, ScriptError, ScriptLogLevel,
@@ -54,5 +63,5 @@ pub use tabs::{
 pub use text_input::TextInputState;
 pub use url::{
     InternalPage, format_url_for_display, normalize_favicon_url_key, normalize_url,
-    sanitize_address_bar_paste, url_origin_key,
+    sanitize_address_bar_paste, strip_view_source_prefix, url_origin_key,
 };

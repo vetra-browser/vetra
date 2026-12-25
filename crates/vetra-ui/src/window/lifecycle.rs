@@ -332,7 +332,7 @@ impl VetraWindow {
             self.address.blur();
             if let Some(existing) = self.menu_window.take() {
                 let _ = existing.update(cx, |_, win, _| {
-                    win.remove_window();
+                    remove_gpui_window_cleanly(win);
                 });
             }
             self.menu_popup_opening = false;
@@ -520,13 +520,21 @@ impl VetraWindow {
                         && let Some(tab) = self.state.tab_mut(tab_id)
                         && !tab.is_internal()
                     {
-                        tab.title = title.clone();
-                        tab.update_current_nav_title(&title);
+                        let resolved_title = if vetra_core::strip_view_source_prefix(&tab.url)
+                            .is_some()
+                            && vetra_core::strip_view_source_prefix(&title).is_none()
+                        {
+                            tab.url.clone()
+                        } else {
+                            title
+                        };
+                        tab.title = resolved_title.clone();
+                        tab.update_current_nav_title(&resolved_title);
                         let tab_url = tab.url.clone();
                         self.update_recorded_tab_visit_title(
                             tab_id,
                             &tab_url,
-                            &title,
+                            &resolved_title,
                             Instant::now(),
                         );
                         needs_redraw = true;
@@ -1047,6 +1055,26 @@ impl VetraWindow {
                     } else if self.handle_browser_shortcut(&shortcut, window, cx) {
                         needs_redraw = true;
                     }
+                }
+                EngineEvent::ContextMenuRequested { tab_id, request } => {
+                    self.open_page_context_menu(tab_id, request, window, cx);
+                    needs_redraw = true;
+                }
+                EngineEvent::ClipboardImageReady {
+                    tab_id: _,
+                    png_bytes,
+                    width,
+                    height,
+                    bgra_bytes,
+                } => {
+                    write_image_to_clipboard(
+                        self.window_hwnd.load(Ordering::Relaxed),
+                        &png_bytes,
+                        width,
+                        height,
+                        &bgra_bytes,
+                        cx,
+                    );
                 }
             }
         }

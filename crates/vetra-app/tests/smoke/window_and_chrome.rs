@@ -526,6 +526,11 @@ document.addEventListener('fullscreenchange', () => {
         let close_x = (tw - (21.0 * scale).round() as i32).max(1);
         let close_y = (th / 2).max(1);
         unsafe {
+            let _ = windows_sys::Win32::Graphics::Gdi::InvalidateRect(
+                toast_hwnd_initial,
+                std::ptr::null(),
+                0,
+            );
             let _ = SendMessageW(toast_hwnd_initial, WM_PAINT, 0, 0);
         }
         post_left_click(toast_hwnd_initial, close_x, close_y);
@@ -636,6 +641,11 @@ document.addEventListener('fullscreenchange', () => {
                 let bg_x = (24.0 * scale).round().max(2.0) as i32;
                 let bg_y = (th / 2).max(1);
                 unsafe {
+                    let _ = windows_sys::Win32::Graphics::Gdi::InvalidateRect(
+                        esc_toast_hwnd,
+                        std::ptr::null(),
+                        0,
+                    );
                     let _ = SendMessageW(esc_toast_hwnd, WM_PAINT, 0, 0);
                 }
                 post_left_click(esc_toast_hwnd, bg_x, bg_y);
@@ -717,6 +727,11 @@ document.addEventListener('fullscreenchange', () => {
             let exit_link_x = ((15.0 + 0.395 * text_w_logical) * scale).round() as i32;
             let exit_link_y = (th / 2).max(1);
             unsafe {
+                let _ = windows_sys::Win32::Graphics::Gdi::InvalidateRect(
+                    link_toast_hwnd,
+                    std::ptr::null(),
+                    0,
+                );
                 let _ = SendMessageW(link_toast_hwnd, WM_PAINT, 0, 0);
             }
             post_left_click(link_toast_hwnd, exit_link_x, exit_link_y);

@@ -652,8 +652,10 @@ window.addEventListener('beforeunload', (e) => {
     // Wait for the dirty tab to finish loading.
     let load_deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < load_deadline {
-        if session.stdout().contains("title=\"Dirty Tab\"")
-            || session.stdout().contains("Main frame finished loading")
+        let out = session.stdout();
+        if out.contains("TabId(2) loading=false")
+            || out.contains("title=\"Dirty Tab\"")
+            || out.contains("Main frame finished loading")
         {
             break;
         }
@@ -714,7 +716,9 @@ window.addEventListener('beforeunload', (e) => {
     let still_alive_after_prompt = session.is_running();
     let exited_cleanly = if still_alive_after_prompt && !modal_hwnd.is_null() {
         const VK_RETURN: usize = 0x0D;
+        crate::common::pump_window_paint(modal_hwnd);
         std::thread::sleep(Duration::from_millis(120));
+        crate::common::pump_window_paint(modal_hwnd);
         unsafe {
             let _ = PostMessageW(modal_hwnd, WM_KEYDOWN, VK_RETURN, 0x001C_0001);
             let _ = PostMessageW(modal_hwnd, WM_KEYUP, VK_RETURN, 0xC01C_0001u32 as isize);
@@ -859,6 +863,7 @@ window.addEventListener('beforeunload', (e) => {
             .into_iter()
             .find(|h| *h != main_gpui_hwnd)
         {
+            crate::common::pump_window_paint(modal_hwnd);
             unsafe {
                 let _ = PostMessageW(modal_hwnd, WM_KEYDOWN, VK_RETURN, 0x001C_0001);
                 let _ = PostMessageW(modal_hwnd, WM_KEYUP, VK_RETURN, 0xC01C_0001u32 as isize);
@@ -954,27 +959,35 @@ window.addEventListener('beforeunload', (e) => {
     const VK_F8: usize = 0x77;
     const VK_ESCAPE: usize = 0x1B;
     const VK_RETURN: usize = 0x0D;
-    let _ = focus_and_press_cef_key(pid, VK_F8, 0x0042_0001);
-
-    let wait_for_modal = |session: &mut VetraSession, expected_count: usize| -> bool {
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while Instant::now() < deadline {
-            if !session.is_running() {
-                return false;
+    let trigger_f8_and_wait_for_modal =
+        |session: &mut VetraSession, expected_count: usize| -> bool {
+            let _ = focus_and_press_cef_key(pid, VK_F8, 0x0042_0001);
+            let mut last_attempt = Instant::now();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline {
+                if !session.is_running() {
+                    return false;
+                }
+                let out = session.stdout();
+                let prompt_count = out
+                    .matches("CEF requested beforeunload confirmation")
+                    .count();
+                if prompt_count >= expected_count && find_all_gpui_window_hwnds(pid).len() >= 2 {
+                    return true;
+                }
+                let intercept_count = out.matches("Intercepted browser shortcut in CEF").count();
+                if intercept_count < expected_count
+                    && last_attempt.elapsed() >= Duration::from_millis(750)
+                {
+                    let _ = focus_and_press_cef_key(pid, VK_F8, 0x0042_0001);
+                    last_attempt = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(60));
             }
-            let count = session
-                .stdout()
-                .matches("CEF requested beforeunload confirmation")
-                .count();
-            if count >= expected_count && find_all_gpui_window_hwnds(pid).len() >= 2 {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(60));
-        }
-        false
-    };
+            false
+        };
 
-    let saw_first_prompt = wait_for_modal(&mut session, 1);
+    let saw_first_prompt = trigger_f8_and_wait_for_modal(&mut session, 1);
     let kept_loaded_before_answer = !find_cef_widget_child_hwnd(main_gpui_hwnd).is_null();
 
     // Cancel first -> tab MUST remain loaded and re-prompt on the next unload attempt.
@@ -984,24 +997,29 @@ window.addEventListener('beforeunload', (e) => {
             .into_iter()
             .find(|h| *h != main_gpui_hwnd)
         {
+            crate::common::pump_window_paint(modal_hwnd);
             unsafe {
                 let _ = PostMessageW(modal_hwnd, WM_KEYDOWN, VK_ESCAPE, 0x0001_0001);
                 let _ = PostMessageW(modal_hwnd, WM_KEYUP, VK_ESCAPE, 0xC001_0001u32 as isize);
             }
         }
+        let close_modal_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < close_modal_deadline && find_all_gpui_window_hwnds(pid).len() > 1 {
+            std::thread::sleep(Duration::from_millis(40));
+        }
     }
-    std::thread::sleep(Duration::from_millis(250));
+    std::thread::sleep(Duration::from_millis(120));
     let still_loaded_after_cancel = !find_cef_widget_child_hwnd(main_gpui_hwnd).is_null();
 
     // Trigger unload again -> must re-prompt; confirm Leave -> tab MUST unload.
-    let _ = focus_and_press_cef_key(pid, VK_F8, 0x0042_0001);
-    let saw_second_prompt = wait_for_modal(&mut session, 2);
+    let saw_second_prompt = trigger_f8_and_wait_for_modal(&mut session, 2);
     if saw_second_prompt {
         std::thread::sleep(Duration::from_millis(120));
         if let Some(modal_hwnd) = find_all_gpui_window_hwnds(pid)
             .into_iter()
             .find(|h| *h != main_gpui_hwnd)
         {
+            crate::common::pump_window_paint(modal_hwnd);
             unsafe {
                 let _ = PostMessageW(modal_hwnd, WM_KEYDOWN, VK_RETURN, 0x001C_0001);
                 let _ = PostMessageW(modal_hwnd, WM_KEYUP, VK_RETURN, 0xC01C_0001u32 as isize);

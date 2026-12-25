@@ -1322,7 +1322,7 @@ unsafe extern "system" fn window_controls_diag_wndproc(
 pub(crate) fn ensure_window_controls_diag_hook(hwnd_raw: usize) {
     use windows_sys::Win32::Foundation::{HANDLE, HWND};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWLP_WNDPROC, GetWindowLongPtrW, IsWindow, SetPropW, SetWindowLongPtrW,
+        GWLP_WNDPROC, GetPropW, GetWindowLongPtrW, IsWindow, SetPropW, SetWindowLongPtrW,
     };
 
     if hwnd_raw == 0 {
@@ -1330,7 +1330,10 @@ pub(crate) fn ensure_window_controls_diag_hook(hwnd_raw: usize) {
     }
     let hwnd = hwnd_raw as HWND;
     unsafe {
-        if IsWindow(hwnd) == 0 {
+        if IsWindow(hwnd) == 0
+            || super::popups::is_hwnd_quiesced_for_removal(hwnd)
+            || !GetPropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr()).is_null()
+        {
             return;
         }
         let hook_fn: unsafe extern "system" fn(
@@ -1602,8 +1605,8 @@ pub(crate) fn apply_anonymous_window_privacy(hwnd_raw: usize) {
             DwmSetWindowAttribute,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWLP_WNDPROC, GetWindowLongPtrW, IsWindow, SetPropW, SetWindowDisplayAffinity,
-            SetWindowLongPtrW, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
+            GWLP_WNDPROC, GetPropW, GetWindowLongPtrW, IsWindow, SetPropW,
+            SetWindowDisplayAffinity, SetWindowLongPtrW, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
         };
 
         if hwnd_raw == 0 {
@@ -1611,7 +1614,7 @@ pub(crate) fn apply_anonymous_window_privacy(hwnd_raw: usize) {
         }
         let hwnd = hwnd_raw as HWND;
         unsafe {
-            if IsWindow(hwnd) == 0 {
+            if IsWindow(hwnd) == 0 || super::popups::is_hwnd_quiesced_for_removal(hwnd) {
                 return;
             }
             if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
@@ -1627,7 +1630,8 @@ pub(crate) fn apply_anonymous_window_privacy(hwnd_raw: usize) {
                 -> windows_sys::Win32::Foundation::LRESULT = anonymous_privacy_wndproc;
             let hook_addr = hook_fn as usize as isize;
             let cur_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-            if cur_proc != 0
+            if GetPropW(hwnd, ANON_PRIVACY_ORIG_WNDPROC_PROP.as_ptr()).is_null()
+                && cur_proc != 0
                 && cur_proc != hook_addr
                 && SetPropW(
                     hwnd,

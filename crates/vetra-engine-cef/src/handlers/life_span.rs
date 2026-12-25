@@ -210,6 +210,7 @@ wrap_life_span_handler! {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             let Some(browser) = browser else { return };
             let mut state = self.shared.lock().expect("cef state lock");
+            state.live_cef_browser_count += 1;
             let was_expected = state.pending_creates.remove(&self.tab_id);
             let deferred_url = state.pending_navigations.remove(&self.tab_id);
             let needs_reparent = state.pending_reparent_tabs.remove(&self.tab_id);
@@ -318,6 +319,7 @@ wrap_life_span_handler! {
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             let (stale_cb, approved_user_close) = {
                 let mut state = self.shared.lock().expect("cef state lock");
+                state.live_cef_browser_count = state.live_cef_browser_count.saturating_sub(1);
                 let matches_current = match (state.browsers.get(&self.tab_id), browser) {
                     (Some(cur), Some(closing)) => cur.is_same(Some(closing)) != 0,
                     (None, _) => true,

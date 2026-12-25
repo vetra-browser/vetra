@@ -1,7 +1,12 @@
+mod clipboard;
+mod file_dialog;
 mod input;
 mod popups;
 mod scrim;
 mod window;
+
+pub(crate) use clipboard::write_image_to_clipboard;
+pub(crate) use file_dialog::{SavePageDialogStrings, show_save_page_dialog_blocking};
 
 pub(crate) use input::{
     ClientCursorPoll, any_mouse_button_down, capture_cursor_screen_pos, client_point_to_screen_px,
@@ -14,7 +19,9 @@ pub(crate) use popups::{
     align_popup_hwnd_origin_for_anchor, align_popup_hwnd_origin_for_cursor,
     configure_drag_ghost_hwnd, configure_frameless_popup_menu_hwnd,
     configure_owned_floating_panel_hwnd, configure_owned_modal_dialog_hwnd, hide_drag_ghost_hwnd,
-    move_drag_ghost_hwnd, resize_popup_hwnd, sync_fullscreen_toast_hwnd, was_menu_recently_closed,
+    make_popup_hwnd_clickthrough, move_drag_ghost_hwnd, quiesce_removed_gpui_hwnd,
+    remove_gpui_window_cleanly, resize_popup_hwnd, sync_fullscreen_toast_hwnd,
+    was_menu_recently_closed,
 };
 pub(crate) use scrim::{
     CUSTOMIZE_SCRIM_ALPHA, DimmingScrimInput, MODAL_SCRIM_ALPHA, ModalScrimGeometry,

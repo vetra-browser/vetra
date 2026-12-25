@@ -794,6 +794,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                     inner.shared_engine.clone(),
                 )
             };
+            quiesce_removed_gpui_hwnd(removed.hwnd_raw);
             let _ = shared_engine.detach_host(removed.host_id);
             info!(
                 host_id = ?removed.host_id,
@@ -805,9 +806,18 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                 settings_persist_for_close.flush_now(None);
                 flush_unsaved_favicons_slot(&unsaved_fav_for_close, &favicons_path_for_close);
                 flush_shared_history_slot(&shared_history_for_close, &history_path_for_close);
-                quitting_for_close.store(true, Ordering::Release);
-                cx.quit();
             }
+            let quitting_flag = quitting_for_close.clone();
+            cx.spawn(async move |cx| {
+                // Execute detached CEF browser & child-HWND teardown outside `RefCell<App>` before
+                // exiting the platform loop when the last browser window closed.
+                shared_engine.tick();
+                if remaining_browser_windows == 0 {
+                    quitting_flag.store(true, Ordering::Release);
+                    cx.update(|app| app.quit());
+                }
+            })
+            .detach();
         })
         .detach();
 
@@ -871,12 +881,21 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                                         any_anim = true;
                                     }
                                     let mut popups =
-                                        Vec::with_capacity(view.active_popup_hwnds.len() + 2);
+                                        Vec::with_capacity(view.active_popup_hwnds.len() + 5);
                                     if view.customize_toolbar_bar_hwnd != 0 {
                                         popups.push(view.customize_toolbar_bar_hwnd);
                                     }
                                     if view.drag_ghost_hwnd != 0 {
                                         popups.push(view.drag_ghost_hwnd);
+                                    }
+                                    if view.close_confirm_hwnd != 0 {
+                                        popups.push(view.close_confirm_hwnd);
+                                    }
+                                    if view.page_context_menu.closing_hwnd != 0 {
+                                        popups.push(view.page_context_menu.closing_hwnd);
+                                    }
+                                    if view.page_context_menu.closing_submenu_hwnd != 0 {
+                                        popups.push(view.page_context_menu.closing_submenu_hwnd);
                                     }
                                     popups.extend(
                                         view.active_popup_hwnds.iter().copied().filter(|&h| h != 0),

@@ -22,7 +22,7 @@ impl VetraWindow {
         *opening = false;
         if let Some(existing) = handle.take() {
             let _ = existing.update(cx, |_, win, _| {
-                win.remove_window();
+                remove_gpui_window_cleanly(win);
             });
         }
     }
@@ -63,6 +63,8 @@ impl VetraWindow {
         self.is_menu_popup_open(cx)
             || self.is_tab_context_menu_open(cx)
             || self.is_tab_submenu_open(cx)
+            || self.is_page_context_menu_open(cx)
+            || self.is_page_submenu_open(cx)
             || self.is_nav_history_menu_open(cx)
             || self.is_toolbar_context_menu_open(cx)
     }
@@ -80,7 +82,7 @@ impl VetraWindow {
         }
         if let Some(closing) = self.closing_tab_submenu_window.take() {
             let _ = closing.update(cx, |_, win, _| {
-                win.remove_window();
+                remove_gpui_window_cleanly(win);
             });
         }
         Self::close_popup_window(
@@ -113,13 +115,13 @@ impl VetraWindow {
         };
         if !self.settings.animations {
             let _ = existing.update(cx, |_, win, _| {
-                win.remove_window();
+                remove_gpui_window_cleanly(win);
             });
             return;
         }
         if let Some(prev_closing) = self.closing_tab_submenu_window.replace(existing) {
             let _ = prev_closing.update(cx, |_, win, _| {
-                win.remove_window();
+                remove_gpui_window_cleanly(win);
             });
         }
         let _ = existing.update(cx, |view, _win, cx| {
@@ -134,7 +136,7 @@ impl VetraWindow {
                     view.closing_tab_submenu_window = None;
                 }
                 let _ = existing.update(cx, |_, win, _| {
-                    win.remove_window();
+                    remove_gpui_window_cleanly(win);
                 });
             });
         })
@@ -180,6 +182,7 @@ impl VetraWindow {
         self.active_popup_hwnds.clear();
         self.close_menu_popup(cx);
         self.close_tab_context_menu(cx);
+        self.close_page_context_menu(true, cx);
         self.close_nav_history_menu(cx);
         self.close_toolbar_context_menu(cx);
     }
@@ -208,6 +211,9 @@ impl VetraWindow {
         }
         if !self.active_popup_hwnds.contains(&popup_hwnd) {
             self.active_popup_hwnds.push(popup_hwnd);
+        }
+        if is_background_test_mode() {
+            return;
         }
         self.popup_dismiss_watcher_gen = self.popup_dismiss_watcher_gen.wrapping_add(1);
         let watcher_gen = self.popup_dismiss_watcher_gen;
@@ -366,9 +372,10 @@ impl VetraWindow {
         self.menu_popup_opening = false;
         if let Some(existing) = self.menu_window.take() {
             let _ = existing.update(cx, |_, win, _| {
-                win.remove_window();
+                remove_gpui_window_cleanly(win);
             });
         }
+        self.close_page_context_menu(false, cx);
         self.close_tab_context_menu(cx);
         self.close_nav_history_menu(cx);
 
@@ -514,9 +521,7 @@ impl VetraWindow {
                         synced_entries =
                             Some(view.build_nav_history_menu_entries(menu_tid, menu_dir, cx));
                     }
-                    if !bg_test {
-                        view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
-                    }
+                    view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
                 });
                 let (final_w, final_h) = if let Some(latest_entries) = synced_entries {
                     let h = compute_nav_history_menu_height(latest_entries.len());
@@ -728,7 +733,7 @@ impl VetraWindow {
         }
         if let Some(closing) = self.closing_tab_submenu_window.take() {
             let _ = closing.update(cx, |_, win, _| {
-                win.remove_window();
+                remove_gpui_window_cleanly(win);
             });
         }
         let Some((tab_id, flags)) = self.tab_context_menu_target else {
@@ -941,7 +946,7 @@ impl VetraWindow {
                     view.tab_submenu_opening = false;
                     if !view.is_tab_context_menu_open(cx) {
                         let _ = handle.update(cx, |_, win, _| {
-                            win.remove_window();
+                            remove_gpui_window_cleanly(win);
                         });
                         return;
                     }
@@ -950,9 +955,7 @@ impl VetraWindow {
                     if submenu_hwnd != 0 && !view.active_popup_hwnds.contains(&submenu_hwnd) {
                         view.active_popup_hwnds.push(submenu_hwnd);
                     }
-                    if !bg_test {
-                        view.spawn_popup_dismiss_watcher(submenu_hwnd, cx);
-                    }
+                    view.spawn_popup_dismiss_watcher(submenu_hwnd, cx);
                 });
             }
             Err(err) => {
@@ -997,9 +1000,10 @@ impl VetraWindow {
         self.menu_popup_opening = false;
         if let Some(existing) = self.menu_window.take() {
             let _ = existing.update(cx, |_, win, _| {
-                win.remove_window();
+                remove_gpui_window_cleanly(win);
             });
         }
+        self.close_page_context_menu(false, cx);
         self.close_tab_context_menu(cx);
 
         let parent_bounds = window.bounds();
@@ -1176,9 +1180,7 @@ impl VetraWindow {
                     ));
                     view.tab_context_menu_area_px =
                         Some((area_left_px, area_top_px, area_right_px, area_bottom_px));
-                    if !bg_test {
-                        view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
-                    }
+                    view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
                 });
             }
             Err(err) => {
@@ -1528,9 +1530,7 @@ impl VetraWindow {
                 let _ = this.update(cx, |view, cx| {
                     view.menu_popup_opening = false;
                     view.menu_window = Some(handle);
-                    if !bg_test {
-                        view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
-                    }
+                    view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
                 });
             }
             Err(err) => {

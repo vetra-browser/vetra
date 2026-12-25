@@ -1,12 +1,13 @@
 use raw_window_handle::RawWindowHandle;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use vetra_core::{LinkClickGesture, LinkOpenAction, TabId};
+use vetra_core::{LinkClickGesture, LinkOpenAction, PageContextMenuRequest, PageSaveFormat, TabId};
 
 const MIN_ENGINE_REWAKE_FLOOR: Duration = Duration::from_millis(1);
 
@@ -324,6 +325,46 @@ pub enum EngineEvent {
     HotkeyIntercepted {
         shortcut: String,
     },
+    ContextMenuRequested {
+        tab_id: TabId,
+        request: PageContextMenuRequest,
+    },
+    ClipboardImageReady {
+        tab_id: TabId,
+        png_bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        bgra_bytes: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineContextCommand {
+    Print,
+    InspectElement { x_dip: i32, y_dip: i32 },
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    PastePlain,
+    Delete,
+    SelectAll,
+    ReplaceMisspelling { word: String },
+    AddToDictionary { word: String },
+    CopyLinkToText,
+    SaveLinkAs { url: String },
+    SaveImageAs { url: String },
+    CopyImage { url: String },
+    MediaTogglePlay,
+    MediaToggleMute,
+    MediaToggleLoop,
+    MediaToggleControls,
+    MediaTogglePictureInPicture,
+    CopyVideoFrame,
+    SaveVideoFrameAs,
+    SaveMediaAs { url: String },
+    ReloadFrame,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,6 +550,34 @@ pub trait WebEngine {
         Ok(())
     }
 
+    /// Executes an action chosen from a previously emitted `ContextMenuRequested` event.
+    fn execute_context_menu_command(
+        &self,
+        tab_id: TabId,
+        menu_id: u64,
+        command: EngineContextCommand,
+    ) -> Result<(), EngineError> {
+        let _ = (tab_id, menu_id, command);
+        Ok(())
+    }
+
+    /// Releases any pending engine state/callback for an open page context menu when dismissed.
+    fn dismiss_context_menu(&self, tab_id: TabId, menu_id: u64) {
+        let _ = (tab_id, menu_id);
+    }
+
+    /// Saves the current document of `tab_id` to `path` in the requested `format`
+    /// (`.mhtml` single-file snapshot, `.html` document source, or `.pdf`).
+    fn save_page(
+        &self,
+        tab_id: TabId,
+        path: PathBuf,
+        format: PageSaveFormat,
+    ) -> Result<(), EngineError> {
+        let _ = (tab_id, path, format);
+        Ok(())
+    }
+
     /// Updates the set of browser-level shortcuts (canonical lowercased form, e.g. `"ctrl+b"`)
     /// that the engine must intercept before the web page and report via `HotkeyIntercepted`.
     fn set_intercepted_shortcuts(&self, shortcuts: &[String]) -> Result<(), EngineError> {
@@ -666,6 +735,29 @@ impl WebEngine for HostEngine {
 
     fn exit_fullscreen(&self, tab_id: TabId, will_cause_resize: bool) -> Result<(), EngineError> {
         self.inner.exit_fullscreen(tab_id, will_cause_resize)
+    }
+
+    fn execute_context_menu_command(
+        &self,
+        tab_id: TabId,
+        menu_id: u64,
+        command: EngineContextCommand,
+    ) -> Result<(), EngineError> {
+        self.inner
+            .execute_context_menu_command(tab_id, menu_id, command)
+    }
+
+    fn dismiss_context_menu(&self, tab_id: TabId, menu_id: u64) {
+        self.inner.dismiss_context_menu(tab_id, menu_id);
+    }
+
+    fn save_page(
+        &self,
+        tab_id: TabId,
+        path: PathBuf,
+        format: PageSaveFormat,
+    ) -> Result<(), EngineError> {
+        self.inner.save_page(tab_id, path, format)
     }
 
     fn set_intercepted_shortcuts(&self, shortcuts: &[String]) -> Result<(), EngineError> {

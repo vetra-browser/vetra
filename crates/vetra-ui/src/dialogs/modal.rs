@@ -151,6 +151,7 @@ pub struct ModalOverlayDriver {
     scale_factor: f32,
     background_test: bool,
     action_dispatched: bool,
+    close_scheduled: bool,
     last_synced: Option<(i32, u8)>,
     on_exit_complete: Option<ModalAppCallback>,
 }
@@ -174,6 +175,7 @@ impl ModalOverlayDriver {
             },
             background_test: false,
             action_dispatched: false,
+            close_scheduled: false,
             last_synced: None,
             on_exit_complete: None,
         }
@@ -264,10 +266,19 @@ impl ModalOverlayDriver {
     ) -> ModalMotionFrame {
         let frame = self.motion.step(Instant::now(), cx.reduce_motion());
         if frame.should_close {
-            let cb = self.on_exit_complete.take();
-            window.remove_window();
-            if let Some(cb) = cb {
-                cb(cx);
+            if !self.close_scheduled {
+                self.close_scheduled = true;
+                let cb = self.on_exit_complete.take();
+                let handle = window.window_handle();
+                cx.spawn(async move |_, cx| {
+                    let _ = handle.update(cx, |_, win, _| {
+                        crate::platform::remove_gpui_window_cleanly(win);
+                    });
+                    if let Some(cb) = cb {
+                        cx.update(|app| cb(app));
+                    }
+                })
+                .detach();
             }
             return frame;
         }

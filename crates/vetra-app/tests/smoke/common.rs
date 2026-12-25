@@ -266,9 +266,11 @@ pub fn assert_no_fatal_logs(context: &str, stdout: &str, stderr: &str) {
     assert!(
         !stdout.contains("RefCell")
             && !stderr.contains("RefCell")
+            && !stdout.contains("window not found")
+            && !stderr.contains("window not found")
             && !stderr.contains("panicked")
             && !stderr.contains("FATAL"),
-        "unexpected RefCell/panic/FATAL during {context}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "unexpected RefCell/window-not-found/panic/FATAL during {context}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
 }
 
@@ -751,13 +753,14 @@ pub fn read_popup_menu_snapshot(
     let snapshot_path = work_dir
         .popups_dir()
         .join(format!("popup_{hwnd_usize}.tsv"));
-    let _ = std::fs::remove_file(&snapshot_path);
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         pump_window_paint(menu_hwnd);
+        let (cw, ch) = client_dims(menu_hwnd);
         if let Ok(raw) = std::fs::read_to_string(&snapshot_path)
             && let Some(snapshot) = parse_popup_menu_snapshot(&raw)
+            && ((cw <= 0 || ch <= 0) || (snapshot.client_w_px == cw && snapshot.client_h_px == ch))
         {
             return snapshot;
         }

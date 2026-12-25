@@ -1,7 +1,7 @@
 use gpui::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, ElementId, FocusHandle, IntoElement,
-    KeyDownEvent, RenderImage, RenderOnce, SharedString, TextRun, Window, canvas, div, img,
-    prelude::*, px,
+    KeyDownEvent, RenderImage, RenderOnce, ScrollHandle, SharedString, TextRun, Window, canvas,
+    div, img, prelude::*, px,
 };
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -10,8 +10,8 @@ use std::sync::{Arc, OnceLock};
 
 use super::{
     ClickHandler, Divider, IconGlyph, KeyDownHandler, MENU_ITEM_HEIGHT_PX, MENU_POPUP_BORDER_PX,
-    MENU_POPUP_PADDING_PX, MENU_TWO_LINE_ITEM_HEIGHT_PX, UiLabel, UiPalette, VectorIcon,
-    sync_window_hover_state,
+    MENU_POPUP_PADDING_PX, MENU_TWO_LINE_ITEM_HEIGHT_PX, SelectMenuScrollHost, UiLabel, UiPalette,
+    VectorIcon, sync_window_hover_state, system_prefers_overlay_scrollbars,
 };
 use crate::motion::{
     InteractiveMotion, POPUP_ENTER_DURATION, POPUP_EXIT_DURATION, apply_press_tint,
@@ -645,6 +645,7 @@ pub struct PopupShell {
     enter_offset_x: f32,
     enter_offset_y: f32,
     palette: UiPalette,
+    scroll_handle: Option<ScrollHandle>,
     on_key_down: Option<KeyDownHandler>,
     entries: Vec<PopupShellEntry>,
 }
@@ -658,9 +659,15 @@ impl PopupShell {
             enter_offset_x: 0.0,
             enter_offset_y: -4.0,
             palette: UiPalette::default(),
+            scroll_handle: None,
             on_key_down: None,
             entries: Vec::new(),
         }
+    }
+
+    pub fn scroll_handle(mut self, scroll_handle: Option<ScrollHandle>) -> Self {
+        self.scroll_handle = scroll_handle;
+        self
     }
 
     pub fn closing(mut self, closing: bool) -> Self {
@@ -794,9 +801,9 @@ impl RenderOnce for PopupShell {
             )
         };
 
+        let scroll_handle = self.scroll_handle;
         let mut root = div()
             .size_full()
-            .p(px(MENU_POPUP_PADDING_PX))
             .flex()
             .flex_col()
             .bg(p.popup_bg)
@@ -807,13 +814,16 @@ impl RenderOnce for PopupShell {
             .track_focus(&self.focus_handle)
             .on_key_down(move |event, window, cx| {
                 if close_on_escape && event.keystroke.key.eq_ignore_ascii_case("escape") {
-                    window.remove_window();
+                    crate::platform::remove_gpui_window_cleanly(window);
                     return;
                 }
                 if let Some(ref handler) = extra_handler {
                     handler(event, window, cx);
                 }
             });
+        if scroll_handle.is_none() {
+            root = root.p(px(MENU_POPUP_PADDING_PX));
+        }
         if let Some(ref probe_state) = probe_state {
             let before_state = probe_state.clone();
             root = root.relative().child(
@@ -827,7 +837,19 @@ impl RenderOnce for PopupShell {
                 .inset_0(),
             );
         }
-        root = root.child(content);
+        root = if let Some(handle) = scroll_handle {
+            root.child(SelectMenuScrollHost {
+                id: ElementId::Name(SharedString::from("popup-shell-scroll-host")),
+                scroll_id: ElementId::Name(SharedString::from("popup-shell-scroll")),
+                scrollbar_id: ElementId::Name(SharedString::from("popup-shell-scrollbar")),
+                palette: p,
+                overlay: system_prefers_overlay_scrollbars(),
+                scroll_handle: Some(handle),
+                rows: Some(vec![content.into_any_element()]),
+            })
+        } else {
+            root.child(content)
+        };
         if let (Some(dir), Some(after_state)) = (popup_test_dir, probe_state) {
             root = root.child(
                 canvas(
@@ -1047,7 +1069,7 @@ impl RenderOnce for DialogShell {
                     return;
                 }
                 if close_on_escape && event.keystroke.key.eq_ignore_ascii_case("escape") {
-                    window.remove_window();
+                    crate::platform::remove_gpui_window_cleanly(window);
                     return;
                 }
                 if let Some(ref handler) = extra_handler {
