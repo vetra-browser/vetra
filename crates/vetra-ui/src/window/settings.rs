@@ -501,7 +501,45 @@ impl VetraWindow {
     }
 
     pub(super) fn open_new_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refresh_tracked_window_placement(window, cx);
+        self.open_new_window_with_urls(
+            vec![InternalPage::NewTab.url().to_string()],
+            true,
+            true,
+            Some(window),
+            cx,
+        );
+    }
+
+    pub(super) fn open_new_window_with_urls(
+        &mut self,
+        initial_urls: Vec<String>,
+        focus_window: bool,
+        focus_address_bar: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_new_regular_window(
+            None,
+            initial_urls,
+            focus_window,
+            focus_address_bar,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn open_new_regular_window(
+        &mut self,
+        adopted_tab: Option<Tab>,
+        initial_urls: Vec<String>,
+        focus_window: bool,
+        focus_address_bar: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(win) = window {
+            self.refresh_tracked_window_placement(win, cx);
+        }
         let background_test = is_background_test_mode();
         let persist_window_test = is_persist_window_test_mode();
         let resolved_initial_window = if background_test && !persist_window_test {
@@ -526,15 +564,15 @@ impl VetraWindow {
         open_browser_window(
             hub,
             None,
-            None,
-            vec![InternalPage::NewTab.url().to_string()],
+            adopted_tab,
+            initial_urls,
             resolved_initial_window,
             background_test,
             persist_window_test,
-            !background_test,
+            focus_window && !background_test,
             !background_test,
             false,
-            true,
+            focus_address_bar,
             false,
             cx,
         )

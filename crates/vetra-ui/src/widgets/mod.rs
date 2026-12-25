@@ -14,6 +14,7 @@
 mod collapse;
 mod controls;
 mod icons;
+mod links;
 mod menus;
 mod palette;
 mod scrollbar;
@@ -32,6 +33,7 @@ use std::rc::Rc;
 pub use collapse::*;
 pub use controls::*;
 pub use icons::*;
+pub use links::*;
 pub use menus::*;
 pub use palette::*;
 pub use scrollbar::*;

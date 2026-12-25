@@ -544,3 +544,553 @@ fn cef_runs_with_os_sandbox_and_intercepts_popups_without_breaking_exit() {
         "CEF must not fall back to sandbox=false when launched via vetra.exe\nLOG:\n{log}"
     );
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn middle_click_on_links_opens_background_tabs_in_click_order_without_navigating_source_tab() {
+    let _guard = lock_live_smoke();
+
+    let bg_one_hit = Arc::new(AtomicBool::new(false));
+    let bg_one_srv = bg_one_hit.clone();
+    let bg_two_hit = Arc::new(AtomicBool::new(false));
+    let bg_two_srv = bg_two_hit.clone();
+    let bg_three_hit = Arc::new(AtomicBool::new(false));
+    let bg_three_srv = bg_three_hit.clone();
+
+    let mut server = LocalHttpServer::start(move |path| match path {
+        "/links" => {
+            let html = br#"<!doctype html><html><head><title>Source Links</title></head>
+<body style="margin:0;padding:0;overflow:hidden;">
+<a id="l1" href="/bg-one" style="display:block;width:100vw;height:33.3vh;background:#1e293b;">One</a>
+<a id="l2" href="/bg-two" target="_blank" style="display:block;width:100vw;height:33.3vh;background:#334155;">Two</a>
+<a id="l3" href="/bg-three" style="display:block;width:100vw;height:33.4vh;background:#475569;">Three</a>
+</body></html>"#;
+            ("200 OK", "text/html; charset=utf-8", html.to_vec())
+        }
+        "/bg-one" => {
+            bg_one_srv.store(true, Ordering::Release);
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head><title>BG One</title></head><body>1</body></html>"
+                    .to_vec(),
+            )
+        }
+        "/bg-two" => {
+            bg_two_srv.store(true, Ordering::Release);
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head><title>BG Two</title></head><body>2</body></html>"
+                    .to_vec(),
+            )
+        }
+        "/bg-three" => {
+            bg_three_srv.store(true, Ordering::Release);
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head><title>BG Three</title></head><body>3</body></html>"
+                    .to_vec(),
+            )
+        }
+        _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+    });
+
+    let work_dir = SmokeWorkDir::new("cef-middle-click-links");
+    let mut session = VetraSession::spawn(&work_dir, "cef");
+    assert!(
+        session.wait_for_log("GPUI window opened", Duration::from_secs(12)),
+        "vetra exited prematurely or did not open GPUI window"
+    );
+
+    let links_url = server.url("/links");
+    let bg_one_url = server.url("/bg-one");
+    let bg_two_url = server.url("/bg-two");
+    let bg_three_url = server.url("/bg-three");
+
+    work_dir.write_profile(
+        "init.js",
+        format!("vetra.tabs.navigate(\"{links_url}\");\n"),
+    );
+    assert!(
+        session.wait_for_log("Tab TabId(1) loading=false", Duration::from_secs(10)),
+        "links page did not finish loading\nLOG:\n{}",
+        work_dir.read_profile("vetra.log")
+    );
+    std::thread::sleep(Duration::from_millis(220));
+
+    let main_hwnd = find_live_gpui_window_hwnd(session.pid());
+    let cef_hwnd = crate::common::find_cef_widget_child_hwnd(main_hwnd);
+    assert!(!cef_hwnd.is_null(), "expected live CEF child HWND");
+
+    let (client_w, client_h) = unsafe {
+        let mut rc = windows_sys::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let ok = windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(cef_hwnd, &mut rc);
+        assert!(ok != 0, "GetClientRect failed on CEF child HWND");
+        ((rc.right - rc.left).max(60), (rc.bottom - rc.top).max(60))
+    };
+
+    // Middle-click all three stacked links in order (plain <a>, <a target="_blank">, plain <a>).
+    const WM_MBUTTONDOWN: u32 = 0x0207;
+    const WM_MBUTTONUP: u32 = 0x0208;
+    const MK_MBUTTON: usize = 0x0010;
+    let x = client_w / 2;
+    for y in [client_h / 6, client_h / 2, (client_h * 5) / 6] {
+        let lparam: isize = ((y as isize) << 16) | ((x as isize) & 0xFFFF);
+        unsafe {
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                cef_hwnd,
+                WM_MBUTTONDOWN,
+                MK_MBUTTON,
+                lparam,
+            );
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                cef_hwnd,
+                WM_MBUTTONUP,
+                0,
+                lparam,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(90));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if bg_one_hit.load(Ordering::Acquire)
+            && bg_two_hit.load(Ordering::Acquire)
+            && bg_three_hit.load(Ordering::Acquire)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Allow title/URL updates to flush into session state before closing.
+    std::thread::sleep(Duration::from_millis(250));
+
+    let clean = session.close_gracefully(main_hwnd, Duration::from_secs(6));
+    let (stdout, stderr) = session.finish_and_read_logs();
+    let log = work_dir.read_profile("vetra.log");
+    server.stop();
+
+    assert_no_fatal_logs("cef-middle-click-links", &stdout, &stderr);
+    assert!(
+        clean,
+        "expected clean exit after middle-clicking links\nLOG:\n{log}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    let saved_urls: Vec<String> =
+        vetra_core::SavedSession::load_from_file(&work_dir.profile_dir().join("session.cfg"))
+            .map(|s| s.tabs.iter().map(|t| t.url.clone()).collect())
+            .unwrap_or_default();
+    assert!(
+        bg_one_hit.load(Ordering::Acquire)
+            && bg_two_hit.load(Ordering::Acquire)
+            && bg_three_hit.load(Ordering::Acquire),
+        "expected all three middle-clicked links to load immediately in the background (hits=({}, {}, {}), saved_urls={saved_urls:?})\nLOG:\n{log}",
+        bg_one_hit.load(Ordering::Acquire),
+        bg_two_hit.load(Ordering::Acquire),
+        bg_three_hit.load(Ordering::Acquire),
+    );
+
+    let saved =
+        vetra_core::SavedSession::load_from_file(&work_dir.profile_dir().join("session.cfg"))
+            .expect("expected persisted session.cfg after clean exit");
+    let urls: Vec<String> = saved.tabs.iter().map(|t| t.url.clone()).collect();
+    assert_eq!(
+        saved.active_index, 0,
+        "source tab must stay active when middle-clicking links in background, got tabs={urls:?}"
+    );
+    assert_eq!(
+        urls,
+        vec![links_url, bg_one_url, bg_two_url, bg_three_url],
+        "background tabs opened via middle-click must preserve click order right of source tab without navigating source tab"
+    );
+}
+
+/// Verifies two end-to-end link-click contracts in live CEF:
+/// 1. Under default Chrome bindings (`Shift + Click -> New window`), `Shift + Left-click` on an
+///    `<a target="_blank">` link opens a full regular browser window (matching plain `<a href>`),
+///    leaving the source window on its original tab.
+/// 2. Live-updating `link_shift_click = foreground_tab` in `settings.cfg` (Vivaldi-style mapping)
+///    immediately remaps `Shift + Left-click` on both plain `<a href>` and `<a target="_blank">`
+///    to open active foreground tabs in the current window instead of spawning a new window.
+#[test]
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn shift_click_opens_target_blank_in_new_window_by_default_and_hot_reloads_custom_link_bindings() {
+    use crate::common::{
+        LocalHttpServer, client_dims, find_all_gpui_window_hwnds, find_cef_widget_child_hwnd,
+        read_window_title,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindow, PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT,
+    };
+
+    const MK_LBUTTON: usize = 0x0001;
+    const MK_SHIFT: usize = 0x0004;
+
+    let blank_default_hit = Arc::new(AtomicBool::new(false));
+    let plain_hit = Arc::new(AtomicBool::new(false));
+    let blank_custom_hit = Arc::new(AtomicBool::new(false));
+    let unbound_hit = Arc::new(AtomicBool::new(false));
+
+    let blank_default_srv = blank_default_hit.clone();
+    let plain_srv = plain_hit.clone();
+    let blank_custom_srv = blank_custom_hit.clone();
+    let unbound_srv = unbound_hit.clone();
+
+    let mut server = LocalHttpServer::start(move |path| {
+        match path {
+        "/links" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            b"<!doctype html><html><head><title>Links Hub</title><style>html,body{margin:0;padding:0;height:100vh;}a{display:block;width:100vw;height:50vh;line-height:50vh;text-align:center;font-size:28px;}</style></head><body>\
+              <a id=\"l_plain\" href=\"/plain\">Plain Link</a>\
+              <a id=\"l_blank\" href=\"/blank-default\" target=\"_blank\">Blank Default</a>\
+              </body></html>"
+                .to_vec(),
+        ),
+        "/blank-default" => {
+            blank_default_srv.store(true, Ordering::Release);
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head><title>Blank Default</title></head><body>default window</body></html>"
+                    .to_vec(),
+            )
+        }
+        "/plain" => {
+            plain_srv.store(true, Ordering::Release);
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head><title>Plain Target</title><style>html,body{margin:0;padding:0;height:100vh;}a{display:block;width:100vw;height:100vh;line-height:100vh;text-align:center;font-size:28px;}</style></head><body>\
+                  <a id=\"l_blank_custom\" href=\"/blank-custom\" target=\"_blank\">Blank Custom</a>\
+                  </body></html>"
+                    .to_vec(),
+            )
+        }
+        "/blank-custom" => {
+            blank_custom_srv.store(true, Ordering::Release);
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head><title>Blank Custom</title><style>html,body{margin:0;padding:0;height:100vh;}a{display:block;width:100vw;height:100vh;line-height:100vh;text-align:center;font-size:28px;}</style></head><body>\
+                  <a id=\"l_unbound\" href=\"/unbound-ignored\">Unbound Target</a>\
+                  </body></html>"
+                    .to_vec(),
+            )
+        }
+        "/unbound-ignored" => {
+            unbound_srv.store(true, Ordering::Release);
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head><title>Unbound Should Not Open</title></head><body>unexpected</body></html>"
+                    .to_vec(),
+            )
+        }
+        _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+    }
+    });
+
+    let work_dir = SmokeWorkDir::new("cef-shift-click-and-custom-link-bindings");
+    let mut session = VetraSession::spawn(&work_dir, "cef");
+    assert!(
+        session.wait_for_log("GPUI window opened", Duration::from_secs(12)),
+        "vetra exited prematurely or did not open GPUI window"
+    );
+
+    let links_url = server.url("/links");
+    let plain_url = server.url("/plain");
+    let blank_custom_url = server.url("/blank-custom");
+
+    work_dir.write_profile(
+        "init.js",
+        format!("vetra.tabs.navigate(\"{links_url}\");\n"),
+    );
+    assert!(
+        session.wait_for_log("Tab TabId(1) loading=false", Duration::from_secs(10)),
+        "links page did not finish loading\nLOG:\n{}",
+        work_dir.read_profile("vetra.log")
+    );
+    std::thread::sleep(Duration::from_millis(220));
+
+    let pid = session.pid();
+    let win1_hwnd = find_live_gpui_window_hwnd(pid);
+    let cef1_hwnd = find_cef_widget_child_hwnd(win1_hwnd);
+    assert!(
+        !cef1_hwnd.is_null(),
+        "expected live CEF child HWND in Window 1"
+    );
+
+    let (cw1, ch1) = client_dims(cef1_hwnd);
+    let cw1 = cw1.max(60);
+    let ch1 = ch1.max(60);
+
+    // 1. Default Chrome binding: Shift + Left-click on <a target="_blank"> (bottom 50vh) must open
+    //    a second full regular browser window while keeping Window 1 on "Links Hub • Vetra".
+    let x = cw1 / 2;
+    let y_bottom = (ch1 * 3) / 4;
+    let lparam_bottom: isize = ((y_bottom as isize) << 16) | ((x as isize) & 0xFFFF);
+    unsafe {
+        let _ = PostMessageW(
+            cef1_hwnd,
+            WM_LBUTTONDOWN,
+            MK_LBUTTON | MK_SHIFT,
+            lparam_bottom,
+        );
+        let _ = PostMessageW(cef1_hwnd, WM_LBUTTONUP, MK_SHIFT, lparam_bottom);
+    }
+
+    let mut win2_hwnd: windows_sys::Win32::Foundation::HWND = std::ptr::null_mut();
+    let win2_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < win2_deadline {
+        unsafe {
+            let _ = PostMessageW(win1_hwnd, WM_PAINT, 0, 0);
+        }
+        for cand in find_all_gpui_window_hwnds(pid) {
+            if cand == win1_hwnd {
+                continue;
+            }
+            let (w, h) = client_dims(cand);
+            if w >= 700 && h >= 500 {
+                unsafe {
+                    let _ = PostMessageW(cand, WM_PAINT, 0, 0);
+                }
+                if !find_cef_widget_child_hwnd(cand).is_null()
+                    && read_window_title(cand) == "Blank Default • Vetra"
+                {
+                    win2_hwnd = cand;
+                    break;
+                }
+            }
+        }
+        if !win2_hwnd.is_null() && blank_default_hit.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !win2_hwnd.is_null()
+            && blank_default_hit.load(Ordering::Acquire)
+            && read_window_title(win1_hwnd) == "Links Hub • Vetra",
+        "expected Shift+Click on <a target=\"_blank\"> to open a second regular browser window on Blank Default while keeping Window 1 on Links Hub (win2={win2_hwnd:?}, win1_title={:?})\nLOG:\n{}",
+        read_window_title(win1_hwnd),
+        work_dir.read_profile("vetra.log")
+    );
+
+    // Close Window 2 by middle-clicking its sole tab in `#tab-bar` (`WM_CLOSE` on one of two
+    // regular windows intentionally opens the multi-window close confirmation modal).
+    unsafe {
+        let _ = PostMessageW(win2_hwnd, WM_PAINT, 0, 0);
+    }
+    std::thread::sleep(Duration::from_millis(60));
+    const WM_MBUTTONDOWN: u32 = 0x0207;
+    const WM_MBUTTONUP: u32 = 0x0208;
+    const MK_MBUTTON: usize = 0x0010;
+    let tab0_lparam: isize = (18isize << 16) | 96isize;
+    unsafe {
+        let _ = PostMessageW(win2_hwnd, WM_MBUTTONDOWN, MK_MBUTTON, tab0_lparam);
+        let _ = PostMessageW(win2_hwnd, WM_MBUTTONUP, 0, tab0_lparam);
+    }
+    let close_w2_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < close_w2_deadline && unsafe { IsWindow(win2_hwnd) } != 0 {
+        unsafe {
+            let _ = PostMessageW(win2_hwnd, WM_PAINT, 0, 0);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert_eq!(
+        unsafe { IsWindow(win2_hwnd) },
+        0,
+        "expected secondary window to close cleanly when its sole tab is middle-clicked"
+    );
+
+    // 2. Steal Shift+Click onto ForegroundTab (action-oriented link_open.foreground_tab) in
+    //    settings.cfg and verify live hot-reload across both plain <a href="/plain"> and
+    //    <a href="/blank-custom" target="_blank">.
+    let settings_path = work_dir.profile_dir().join("settings.cfg");
+    let mut custom_settings = vetra_core::AppSettings::load_from_file(&settings_path);
+    let _ = custom_settings.link_clicks.assign_gesture(
+        vetra_core::LinkOpenAction::ForegroundTab,
+        None,
+        vetra_core::LinkClickGesture::ShiftClick,
+        true,
+    );
+    custom_settings
+        .save_to_file(&settings_path)
+        .expect("write custom settings.cfg");
+    std::thread::sleep(Duration::from_millis(320));
+    unsafe {
+        let _ = PostMessageW(win1_hwnd, WM_PAINT, 0, 0);
+    }
+
+    let y_top = ch1 / 4;
+    let lparam_top: isize = ((y_top as isize) << 16) | ((x as isize) & 0xFFFF);
+    unsafe {
+        let _ = PostMessageW(cef1_hwnd, WM_LBUTTONDOWN, MK_LBUTTON | MK_SHIFT, lparam_top);
+        let _ = PostMessageW(cef1_hwnd, WM_LBUTTONUP, MK_SHIFT, lparam_top);
+    }
+
+    let plain_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < plain_deadline {
+        unsafe {
+            let _ = PostMessageW(win1_hwnd, WM_PAINT, 0, 0);
+        }
+        if plain_hit.load(Ordering::Acquire)
+            && read_window_title(win1_hwnd) == "Plain Target • Vetra"
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        read_window_title(win1_hwnd),
+        "Plain Target • Vetra",
+        "expected remapped Shift+Click on plain <a> to activate Plain Target tab in Window 1"
+    );
+    assert_eq!(
+        find_all_gpui_window_hwnds(pid).len(),
+        1,
+        "remapped Shift+Click must not spawn a second window"
+    );
+
+    // Wait past TAB_SWITCH_HIDE_GRACE (120ms) so `find_cef_widget_child_hwnd` resolves the
+    // newly active `/plain` tab, then Shift+Click its `<a target="_blank" href="/blank-custom">`.
+    std::thread::sleep(Duration::from_millis(220));
+    let cef_plain_hwnd = find_cef_widget_child_hwnd(win1_hwnd);
+    assert!(
+        !cef_plain_hwnd.is_null(),
+        "expected visible CEF child HWND for /plain"
+    );
+    let (cw_p, ch_p) = client_dims(cef_plain_hwnd);
+    let lparam_mid: isize =
+        (((ch_p.max(60) / 2) as isize) << 16) | (((cw_p.max(60) / 2) as isize) & 0xFFFF);
+    unsafe {
+        let _ = PostMessageW(
+            cef_plain_hwnd,
+            WM_LBUTTONDOWN,
+            MK_LBUTTON | MK_SHIFT,
+            lparam_mid,
+        );
+        let _ = PostMessageW(cef_plain_hwnd, WM_LBUTTONUP, MK_SHIFT, lparam_mid);
+    }
+
+    let custom_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < custom_deadline {
+        unsafe {
+            let _ = PostMessageW(win1_hwnd, WM_PAINT, 0, 0);
+        }
+        if blank_custom_hit.load(Ordering::Acquire)
+            && read_window_title(win1_hwnd) == "Blank Custom • Vetra"
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        read_window_title(win1_hwnd),
+        "Blank Custom • Vetra",
+        "expected remapped Shift+Click on <a target=\"_blank\"> to activate Blank Custom tab in Window 1"
+    );
+    assert_eq!(
+        find_all_gpui_window_hwnds(pid).len(),
+        1,
+        "remapped Shift+Click on <a target=\"_blank\"> must not spawn a second window"
+    );
+
+    // 3. Unbind Shift+Click completely (as when clicking `×` on its chip in settings) and
+    //    verify Shift+Click on `/blank-custom`'s link is ignored without opening a tab/window.
+    assert!(
+        custom_settings
+            .link_clicks
+            .gestures_for(vetra_core::LinkOpenAction::ForegroundTab)
+            .contains(&vetra_core::LinkClickGesture::ShiftClick),
+        "expected Shift+Click to be assigned to ForegroundTab before unbinding"
+    );
+    if let Some(shift_idx) = custom_settings
+        .link_clicks
+        .gestures_for(vetra_core::LinkOpenAction::ForegroundTab)
+        .iter()
+        .position(|&g| g == vetra_core::LinkClickGesture::ShiftClick)
+    {
+        assert!(
+            custom_settings
+                .link_clicks
+                .remove_gesture_at(vetra_core::LinkOpenAction::ForegroundTab, shift_idx)
+        );
+    }
+    custom_settings
+        .save_to_file(&settings_path)
+        .expect("write unbound Shift+Click settings.cfg");
+    std::thread::sleep(Duration::from_millis(320));
+    unsafe {
+        let _ = PostMessageW(win1_hwnd, WM_PAINT, 0, 0);
+    }
+    let cef_blank_hwnd = find_cef_widget_child_hwnd(win1_hwnd);
+    assert!(
+        !cef_blank_hwnd.is_null(),
+        "expected visible CEF child HWND for /blank-custom"
+    );
+    let (cw_b, ch_b) = client_dims(cef_blank_hwnd);
+    let lparam_blank: isize =
+        (((ch_b.max(60) / 2) as isize) << 16) | (((cw_b.max(60) / 2) as isize) & 0xFFFF);
+    unsafe {
+        let _ = PostMessageW(
+            cef_blank_hwnd,
+            WM_LBUTTONDOWN,
+            MK_LBUTTON | MK_SHIFT,
+            lparam_blank,
+        );
+        let _ = PostMessageW(cef_blank_hwnd, WM_LBUTTONUP, MK_SHIFT, lparam_blank);
+    }
+    let ignore_until = Instant::now() + Duration::from_millis(550);
+    while Instant::now() < ignore_until {
+        unsafe {
+            let _ = PostMessageW(win1_hwnd, WM_PAINT, 0, 0);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !unbound_hit.load(Ordering::Acquire),
+        "expected unbound Shift+Click to be ignored without loading /unbound-ignored"
+    );
+    assert_eq!(
+        read_window_title(win1_hwnd),
+        "Blank Custom • Vetra",
+        "unbound Shift+Click must keep Blank Custom active"
+    );
+    assert_eq!(
+        find_all_gpui_window_hwnds(pid).len(),
+        1,
+        "unbound Shift+Click must not spawn a second window"
+    );
+
+    std::thread::sleep(Duration::from_millis(250));
+    let clean = session.close_gracefully(win1_hwnd, Duration::from_secs(6));
+    let (stdout, stderr) = session.finish_and_read_logs();
+    let log = work_dir.read_profile("vetra.log");
+    server.stop();
+
+    assert_no_fatal_logs("cef-shift-click-and-custom-link-bindings", &stdout, &stderr);
+    assert!(
+        clean,
+        "expected clean exit after Shift+Click and custom link-click binding checks\nLOG:\n{log}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+
+    let saved =
+        vetra_core::SavedSession::load_from_file(&work_dir.profile_dir().join("session.cfg"))
+            .expect("expected persisted session.cfg after clean exit");
+    let urls: Vec<String> = saved.tabs.iter().map(|t| t.url.clone()).collect();
+    assert_eq!(
+        saved.active_index, 2,
+        "expected Blank Custom tab to remain active"
+    );
+    assert_eq!(urls, vec![links_url, plain_url, blank_custom_url]);
+}

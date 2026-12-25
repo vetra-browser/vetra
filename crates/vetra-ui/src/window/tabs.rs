@@ -10,6 +10,39 @@ pub(super) fn is_alt_only_modifier(modifiers: &gpui::Modifiers) -> bool {
     modifiers.alt && !modifiers.control && !modifiers.shift && !modifiers.platform
 }
 
+pub(super) fn spawn_child_tab_in_state(
+    state: &mut BrowserState,
+    engine: &dyn WebEngine,
+    host_attached: bool,
+    parent_id: Option<TabId>,
+    url: String,
+    activate: bool,
+) -> TabId {
+    let id = state.open_child_tab_after(parent_id, url, false);
+    if !activate {
+        let (is_internal, tab_url) = state
+            .tab_mut(id)
+            .map(|tab| (tab.is_internal(), tab.url.clone()))
+            .unwrap_or((true, String::new()));
+        if !is_internal && !tab_url.trim().is_empty() {
+            let evicted = state.load_tab_in_place(id).unwrap_or_default();
+            for dead_id in evicted {
+                let _ = engine.unload_tab(dead_id);
+            }
+            if let Some(tab) = state.tab_mut(id) {
+                tab.begin_engine_session();
+            }
+            if host_attached {
+                let _ = engine.ensure_tab_loaded(id, &tab_url);
+                if engine.backend_name() == "stub" {
+                    let _ = engine.navigate(id, &tab_url);
+                }
+            }
+        }
+    }
+    id
+}
+
 impl VetraWindow {
     pub(super) fn sync_active_tab_with_engine(&mut self) {
         sync_active_tab_to_engine(
@@ -411,6 +444,114 @@ impl VetraWindow {
             self.opening_tabs.insert(id, None);
         }
         self.activate_tab_with_load_policy(id, true, cx);
+    }
+
+    pub(super) fn open_child_tab_with_url(
+        &mut self,
+        parent_id: Option<TabId>,
+        raw_url: String,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<TabId> {
+        if raw_url.trim().is_empty() {
+            return None;
+        }
+        let url = normalize_url(&raw_url);
+        let id = spawn_child_tab_in_state(
+            &mut self.state,
+            self.engine.as_ref(),
+            *self.host_attached.borrow(),
+            parent_id,
+            url,
+            activate,
+        );
+        self.refresh_tab_cached_favicon(id, Some(cx));
+        if self.settings.animations {
+            self.opening_tabs.insert(id, None);
+            self.bump_animation_pacing();
+        }
+        if activate {
+            self.pending_reveal_tab.set(Some(id));
+            self.activate_tab_with_load_policy(id, true, cx);
+        } else {
+            self.sync_session_persistence(Instant::now(), false);
+            cx.notify();
+        }
+        Some(id)
+    }
+
+    pub(super) fn insert_adopted_live_popup_tab(
+        &mut self,
+        tab_id: TabId,
+        after_id: Option<TabId>,
+        url: String,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .insert_live_tab_after(tab_id, after_id, url, activate);
+        if let Some(tab) = self.state.tab_mut(tab_id) {
+            tab.begin_engine_session();
+        }
+        self.refresh_tab_cached_favicon(tab_id, Some(cx));
+        if self.settings.animations {
+            self.opening_tabs.insert(tab_id, None);
+            self.bump_animation_pacing();
+        }
+        if activate {
+            self.pending_reveal_tab.set(Some(tab_id));
+            self.sync_active_tab_with_engine();
+        }
+        self.sync_session_persistence(Instant::now(), false);
+        cx.notify();
+    }
+
+    pub(super) fn open_url_from_link(
+        &mut self,
+        source_tab_id: Option<TabId>,
+        raw_url: String,
+        disposition: OpenTabDisposition,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if raw_url.trim().is_empty() {
+            return;
+        }
+        let url = normalize_url(&raw_url);
+        match disposition {
+            OpenTabDisposition::NewWindow => {
+                self.open_new_window_with_urls(vec![url], true, false, window, cx);
+            }
+            OpenTabDisposition::BackgroundTab | OpenTabDisposition::ForegroundTab => {
+                let activate = disposition == OpenTabDisposition::ForegroundTab;
+                if self.is_popup_window {
+                    let regular_target = self
+                        .window_hub
+                        .borrow()
+                        .windows
+                        .iter()
+                        .rev()
+                        .find(|w| !w.is_popup)
+                        .map(|w| (w.handle, w.hwnd_raw));
+                    if let Some((target_handle, target_hwnd)) = regular_target {
+                        cx.spawn(async move |_this, cx| {
+                            let _ = target_handle.update(cx, |target, _win, cx| {
+                                let anchor = target.state.active_tab;
+                                target.open_child_tab_with_url(anchor, url, activate, cx);
+                            });
+                            if activate && !is_background_test_mode() && target_hwnd != 0 {
+                                activate_browser_window(target_hwnd);
+                            }
+                        })
+                        .detach();
+                    } else {
+                        self.open_new_window_with_urls(vec![url], activate, false, window, cx);
+                    }
+                } else {
+                    self.open_child_tab_with_url(source_tab_id, url, activate, cx);
+                }
+            }
+        }
     }
 
     pub(super) fn duplicate_tab_ui(&mut self, source_id: TabId, cx: &mut Context<Self>) {

@@ -2,6 +2,7 @@ mod about;
 mod credits;
 mod history;
 mod settings;
+mod settings_search;
 mod tab_pages;
 
 #[cfg(test)]
@@ -15,18 +16,19 @@ use std::rc::Rc;
 
 use crate::motion::{PAGE_ENTER_DURATION, m3_emphasized_decelerate};
 use crate::widgets::{
-    ABOUT_APP_ICON_SIZE_PX, AppIcon, FLUENT_SCROLLBAR_THICKNESS_PX, SmoothScrollHandle, UiPalette,
-    VerticalScrollbar,
+    ABOUT_APP_ICON_SIZE_PX, AppIcon, FLUENT_SCROLLBAR_THICKNESS_PX, LinkClickDisposition,
+    SmoothScrollHandle, UiPalette, VerticalScrollbar,
 };
 
 pub use about::*;
 pub use credits::*;
 pub use history::*;
 pub use settings::*;
+pub use settings_search::*;
 pub use tab_pages::*;
 
 pub type SelectDismissHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
-pub type OpenUrlHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+pub type OpenUrlHandler = Rc<dyn Fn(&(String, LinkClickDisposition), &mut Window, &mut App)>;
 pub type ToggleSectionHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 pub(super) struct PageShellConfig {

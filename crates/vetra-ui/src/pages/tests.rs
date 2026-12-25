@@ -217,9 +217,32 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
         },
     ];
 
+    let mut custom_links = vetra_core::LinkClickBindings::default();
+    custom_links.remove_gesture_at(vetra_core::LinkOpenAction::NewWindow, 0);
+    let link_edit_states = [
+        crate::pages::LinkClickEditState::Idle,
+        crate::pages::LinkClickEditState::Selecting {
+            action: vetra_core::LinkOpenAction::BackgroundTab,
+            replace_index: Some(0),
+        },
+        crate::pages::LinkClickEditState::Selecting {
+            action: vetra_core::LinkOpenAction::NewWindow,
+            replace_index: None,
+        },
+        crate::pages::LinkClickEditState::Conflict {
+            action: vetra_core::LinkOpenAction::ForegroundTab,
+            conflicting_action: vetra_core::LinkOpenAction::BackgroundTab,
+            pending: crate::pages::PendingLinkClickOp::Assign {
+                replace_index: None,
+                gesture: vetra_core::LinkClickGesture::MiddleClick,
+            },
+        },
+    ];
+
     for lang in Language::ALL {
         for &section in SettingsSection::ALL {
-            for state in &edit_states {
+            for (idx, state) in edit_states.iter().enumerate() {
+                let link_edit = link_edit_states[idx % link_edit_states.len()].clone();
                 let _el = render_settings_page(
                     SettingsPageData {
                         palette: UiPalette::dark(),
@@ -244,6 +267,8 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         middle_click_close_tab: true,
                         tab_drag_reorder: true,
                         tab_bar_wheel_scroll: true,
+                        link_clicks: custom_links.clone(),
+                        link_click_edit: link_edit,
                         tab_min_width_lower_px: 34,
                         tab_min_width: TabMinWidth::Px(80),
                         tab_max_width_px: 240,
@@ -288,6 +313,13 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         on_toggle_middle_click_close_tab: Box::new(|_, _, _| {}),
                         on_toggle_tab_drag_reorder: Box::new(|_, _, _| {}),
                         on_toggle_tab_bar_wheel_scroll: Box::new(|_, _, _| {}),
+                        on_toggle_link_click_picker: Rc::new(|_, _, _| {}),
+                        on_dismiss_link_click_picker: Rc::new(|_, _, _| {}),
+                        on_select_link_click_gesture: Rc::new(|_, _, _| {}),
+                        on_remove_link_click_gesture: Rc::new(|_, _, _| {}),
+                        on_reset_link_click_action: Rc::new(|_, _, _| {}),
+                        on_confirm_link_click_conflict: Box::new(|_, _, _| {}),
+                        on_cancel_link_click_edit: Box::new(|_, _, _| {}),
                         on_change_tab_min_width: Rc::new(|_, _, _| {}),
                         on_change_tab_max_width: Rc::new(|_, _, _| {}),
                         on_start_record_shortcut: Rc::new(|_, _, _| {}),
@@ -363,6 +395,30 @@ fn settings_search_normalizes_case_yo_and_matches_across_titles_and_shortcuts() 
         &bindings,
     );
     assert!(empty.is_empty());
+
+    let link_mmb_ru =
+        collect_settings_search_matches("скм", Language::Russian, "settings.cfg", &bindings);
+    assert!(
+        link_mmb_ru
+            .mouse_link_actions
+            .contains(&vetra_core::LinkOpenAction::BackgroundTab)
+            && link_mmb_ru
+                .mouse_link_actions
+                .contains(&vetra_core::LinkOpenAction::ForegroundTab)
+            && link_mmb_ru.has_mouse()
+    );
+
+    let link_shift_en = collect_settings_search_matches(
+        "shift + click",
+        Language::English,
+        "settings.cfg",
+        &bindings,
+    );
+    assert!(
+        link_shift_en
+            .mouse_link_actions
+            .contains(&vetra_core::LinkOpenAction::NewWindow)
+    );
 
     let startup_ru = collect_settings_search_matches(
         "при запуске",
@@ -594,5 +650,69 @@ fn shortcuts_settings_places_numbered_tabs_disclosure_inside_tabs_before_navigat
                 group: ShortcutGroup::NavigationAndWindow,
             },
         ]
+    );
+}
+
+#[test]
+fn settings_search_matches_action_oriented_mouse_link_rows_and_assigned_gestures() {
+    use super::collect_settings_search_matches_with_links;
+    use vetra_core::{LinkClickBindings, LinkClickGesture, LinkOpenAction};
+
+    let shortcuts = ShortcutBindings::default();
+    let mut links = LinkClickBindings::default();
+
+    let bg_ru = collect_settings_search_matches_with_links(
+        "фоновой вкладке",
+        Language::Russian,
+        "settings.cfg",
+        &shortcuts,
+        &links,
+    );
+    assert_eq!(
+        bg_ru.mouse_link_actions,
+        vec![LinkOpenAction::BackgroundTab]
+    );
+
+    let mmb_ru = collect_settings_search_matches_with_links(
+        "скм",
+        Language::Russian,
+        "settings.cfg",
+        &shortcuts,
+        &links,
+    );
+    assert!(
+        mmb_ru
+            .mouse_link_actions
+            .contains(&LinkOpenAction::BackgroundTab)
+    );
+    assert!(
+        mmb_ru
+            .mouse_link_actions
+            .contains(&LinkOpenAction::ForegroundTab)
+    );
+    assert!(
+        !mmb_ru
+            .mouse_link_actions
+            .contains(&LinkOpenAction::NewWindow)
+    );
+
+    // Reassigning Shift+Click from NewWindow to ForegroundTab makes "shift + click" match
+    // ForegroundTab instead of NewWindow.
+    let _ = links.assign_gesture(
+        LinkOpenAction::ForegroundTab,
+        None,
+        LinkClickGesture::ShiftClick,
+        true,
+    );
+    let shift_en = collect_settings_search_matches_with_links(
+        "shift + click",
+        Language::English,
+        "settings.cfg",
+        &shortcuts,
+        &links,
+    );
+    assert_eq!(
+        shift_en.mouse_link_actions,
+        vec![LinkOpenAction::ForegroundTab]
     );
 }

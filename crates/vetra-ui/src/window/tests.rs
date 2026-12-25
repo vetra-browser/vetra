@@ -983,6 +983,95 @@ fn shortcut_capture_state_machine_handles_recording_escape_conflict_replace_and_
     assert_eq!(hints.duplicate.as_deref(), Some("Ctrl+Shift+R"));
 }
 
+#[test]
+fn link_click_state_machine_handles_dropdown_conflict_replace_per_row_reset_and_reset_all() {
+    use super::{
+        LinkClickSelectOutcome, ShortcutBindings, are_all_shortcuts_and_link_clicks_default,
+        confirm_pending_link_click_conflict, reset_link_click_action, select_link_click_gesture,
+    };
+    use crate::pages::{LinkClickEditState, PendingLinkClickOp};
+    use vetra_core::{LinkClickBindings, LinkClickGesture, LinkOpenAction};
+
+    let shortcuts = ShortcutBindings::default();
+    let mut links = LinkClickBindings::default();
+    let mut edit = LinkClickEditState::Selecting {
+        action: LinkOpenAction::ForegroundTab,
+        replace_index: Some(0),
+    };
+    assert!(are_all_shortcuts_and_link_clicks_default(
+        &shortcuts, &links
+    ));
+
+    // Selecting the same gesture already at slot 0 closes the dropdown with NoChange.
+    assert_eq!(
+        select_link_click_gesture(
+            &mut edit,
+            &mut links,
+            LinkOpenAction::ForegroundTab,
+            Some(0),
+            LinkClickGesture::ShiftMiddleClick,
+        ),
+        LinkClickSelectOutcome::NoChange
+    );
+    assert_eq!(edit, LinkClickEditState::Idle);
+
+    // Selecting Shift+Click (owned by NewWindow) transitions to Conflict without mutating yet.
+    assert_eq!(
+        select_link_click_gesture(
+            &mut edit,
+            &mut links,
+            LinkOpenAction::ForegroundTab,
+            Some(0),
+            LinkClickGesture::ShiftClick,
+        ),
+        LinkClickSelectOutcome::ConflictPending
+    );
+    assert_eq!(
+        edit,
+        LinkClickEditState::Conflict {
+            action: LinkOpenAction::ForegroundTab,
+            conflicting_action: LinkOpenAction::NewWindow,
+            pending: PendingLinkClickOp::Assign {
+                replace_index: Some(0),
+                gesture: LinkClickGesture::ShiftClick,
+            },
+        }
+    );
+
+    // Confirming Replace steals Shift+Click into ForegroundTab slot 0 and marks bindings non-default.
+    assert!(confirm_pending_link_click_conflict(&mut edit, &mut links));
+    assert_eq!(edit, LinkClickEditState::Idle);
+    assert!(!are_all_shortcuts_and_link_clicks_default(
+        &shortcuts, &links
+    ));
+    assert_eq!(
+        links.gestures_for(LinkOpenAction::ForegroundTab),
+        &[
+            LinkClickGesture::ShiftClick,
+            LinkClickGesture::CtrlShiftClick
+        ]
+    );
+    assert!(links.gestures_for(LinkOpenAction::NewWindow).is_empty());
+
+    // Per-row Reset on NewWindow enters Conflict because Shift+Click is now on ForegroundTab.
+    assert_eq!(
+        reset_link_click_action(&mut edit, &mut links, LinkOpenAction::NewWindow),
+        LinkClickSelectOutcome::ConflictPending
+    );
+    assert_eq!(
+        edit,
+        LinkClickEditState::Conflict {
+            action: LinkOpenAction::NewWindow,
+            conflicting_action: LinkOpenAction::ForegroundTab,
+            pending: PendingLinkClickOp::ResetAction {
+                conflicting_gesture: LinkClickGesture::ShiftClick,
+            },
+        }
+    );
+    assert!(confirm_pending_link_click_conflict(&mut edit, &mut links));
+    assert!(links.is_action_default(LinkOpenAction::NewWindow));
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn popup_noactivate_hook_sets_exstyle_and_returns_ma_noactivate_without_eating_clicks() {
@@ -4473,4 +4562,70 @@ fn push_unique_paint_target_deduplicates_and_merges_force_flush() {
     push_unique_paint_target(&mut out, 303, false);
 
     assert_eq!(out, vec![(101, true), (202, false), (303, false)]);
+}
+
+#[test]
+fn spawn_child_tab_for_link_loads_background_web_tabs_immediately_in_click_order() {
+    use super::tabs::spawn_child_tab_in_state;
+    use vetra_core::{BrowserState, TabLifecycle};
+    use vetra_engine::{StubEngine, WebEngine};
+
+    let mut state = BrowserState::default();
+    let engine = StubEngine::default();
+    let source = state.open_tab("https://forum.example", true);
+    let tail = state.open_tab("https://other.example", false);
+    let _ = state.load_tab_in_place(source);
+    let _ = engine.ensure_tab_loaded(source, "https://forum.example");
+    let _ = engine.set_active_tab(Some(source));
+    let _ = engine.drain_events();
+
+    // Open two web links and one internal page in the background from `source`.
+    let bg1 = spawn_child_tab_in_state(
+        &mut state,
+        &engine,
+        true,
+        Some(source),
+        "https://forum.example/post-1".to_string(),
+        false,
+    );
+    let bg2 = spawn_child_tab_in_state(
+        &mut state,
+        &engine,
+        true,
+        Some(source),
+        "https://forum.example/post-2".to_string(),
+        false,
+    );
+    let bg_credits = spawn_child_tab_in_state(
+        &mut state,
+        &engine,
+        true,
+        Some(source),
+        "vetra://credits".to_string(),
+        false,
+    );
+
+    assert_eq!(state.active_tab, Some(source));
+    assert_eq!(
+        state.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![source, bg1, bg2, bg_credits, tail]
+    );
+    assert_eq!(state.tab_mut(bg1).unwrap().lifecycle, TabLifecycle::Loaded);
+    assert_eq!(state.tab_mut(bg2).unwrap().lifecycle, TabLifecycle::Loaded);
+    assert_eq!(
+        state.tab_mut(bg_credits).unwrap().lifecycle,
+        TabLifecycle::Loaded
+    );
+    assert!(state.tab_mut(bg1).unwrap().engine_bridge.is_some());
+    assert!(state.tab_mut(bg2).unwrap().engine_bridge.is_some());
+
+    let events = engine.drain_events();
+    assert!(events.contains(&vetra_engine::EngineEvent::UrlChanged {
+        tab_id: bg1,
+        url: "https://forum.example/post-1".to_string(),
+    }));
+    assert!(events.contains(&vetra_engine::EngineEvent::UrlChanged {
+        tab_id: bg2,
+        url: "https://forum.example/post-2".to_string(),
+    }));
 }

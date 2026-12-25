@@ -115,7 +115,7 @@ pub(crate) fn new_client(
         life_span: life_span::new(tab_id, shared.clone(), pump_wake.clone()),
         display: display::new(tab_id, shared.clone(), pump_wake.clone()),
         load: load::new(tab_id, shared.clone()),
-        request: request::new(tab_id, shared.clone()),
+        request: request::new(tab_id, shared.clone(), pump_wake.clone()),
         keyboard: keyboard::new(tab_id, shared.clone(), pump_wake.clone()),
         js_dialog: js_dialog::new(tab_id, shared.clone(), pump_wake.clone()),
     };

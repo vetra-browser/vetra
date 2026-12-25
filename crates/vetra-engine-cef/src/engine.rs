@@ -174,11 +174,12 @@ impl CefEngine {
     }
 
     fn sync_host_windows_now(&self, host_id: EngineHostId) {
-        let (viewport, viewport_changed, active, snapshot, approved_close_hwnds) = {
+        let (host_handle, viewport, viewport_changed, active, snapshot, approved_close_hwnds) = {
             let mut state = self.shared.lock().expect("cef state lock");
             let Some(host) = state.hosts.get_mut(&host_id) else {
                 return;
             };
+            let handle = host.handle;
             let vp = host.viewport;
             let vp_changed = host.last_synced_viewport != vp;
             host.last_synced_viewport = vp;
@@ -198,8 +199,13 @@ impl CefEngine {
                 .collect();
             #[cfg(not(target_os = "windows"))]
             let approved = Vec::new();
-            (vp, vp_changed, act, list, approved)
+            (handle, vp, vp_changed, act, list, approved)
         };
+        if let Some(handle) = host_handle
+            && let Ok(parent_cef) = Self::raw_handle_to_cef(handle)
+        {
+            crate::win32::ensure_mouse_gesture_hook(parent_cef);
+        }
         tracing::debug!(
             ?host_id,
             ?viewport,
@@ -1331,6 +1337,7 @@ impl WebEngine for CefEngine {
             return;
         }
         self.pump_wake.lock().expect("pump wake slot lock").clear();
+        crate::win32::uninstall_mouse_gesture_hook();
         info!("Shutting down CEF engine");
         let (browsers, stale_cbs): (Vec<Browser>, Vec<_>) = {
             let mut state = self.shared.lock().expect("cef state lock");

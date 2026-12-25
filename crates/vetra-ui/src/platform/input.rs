@@ -145,6 +145,18 @@ pub(crate) fn left_mouse_button_down() -> bool {
     }
 }
 
+pub(crate) fn middle_mouse_button_down() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MBUTTON};
+        unsafe { (GetAsyncKeyState(VK_MBUTTON as i32) as u16 & 0x8000) != 0 }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 pub(crate) fn any_mouse_button_down() -> bool {
     #[cfg(target_os = "windows")]
     {

@@ -1,7 +1,9 @@
 use crate::app::{PumpWakeSlot, notify_pump_wake_ui};
 use crate::engine::CefEngine;
 use crate::state::{EngineOp, SharedState, is_current_tab_browser};
-use crate::win32::configure_child_window_style;
+use crate::win32::{
+    RecordedMouseGesture, configure_child_window_style, take_recent_mouse_gesture_for_browser,
+};
 use cef::rc::Rc;
 use cef::{
     Browser, BrowserSettings, CefString, Client, DictionaryValue, Frame, ImplBrowser,
@@ -9,7 +11,7 @@ use cef::{
     WindowInfo, WindowOpenDisposition, WrapLifeSpanHandler, wrap_life_span_handler,
 };
 use std::sync::{Arc, Mutex};
-use vetra_core::TabId;
+use vetra_core::{LinkClickGesture, TabId};
 use vetra_engine::{EngineEvent, PopupWindowSpec};
 
 pub(crate) fn is_allowed_popup_url(raw: &str) -> bool {
@@ -23,10 +25,21 @@ pub(crate) fn is_allowed_popup_url(raw: &str) -> bool {
     scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
 }
 
+#[cfg(test)]
 pub(crate) fn classify_popup_request(
     target_disposition: WindowOpenDisposition,
     features: Option<&PopupFeatures>,
 ) -> (bool, Option<PopupWindowSpec>) {
+    let (activate, _, spec) =
+        classify_popup_request_with_gesture(target_disposition, features, None);
+    (activate, spec)
+}
+
+pub(crate) fn classify_popup_request_with_gesture(
+    target_disposition: WindowOpenDisposition,
+    features: Option<&PopupFeatures>,
+    recent_gesture: Option<RecordedMouseGesture>,
+) -> (bool, Option<LinkClickGesture>, Option<PopupWindowSpec>) {
     let is_popup_window = target_disposition == WindowOpenDisposition::NEW_POPUP
         || features.is_some_and(|f| f.is_popup != 0 || f.width_set != 0 || f.height_set != 0);
     if is_popup_window {
@@ -43,10 +56,25 @@ pub(crate) fn classify_popup_request(
                 width: None,
                 height: None,
             });
-        (true, Some(spec))
+        (true, None, Some(spec))
+    } else if target_disposition == WindowOpenDisposition::NEW_WINDOW {
+        (true, Some(LinkClickGesture::ShiftClick), None)
+    } else if target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB {
+        let gesture = match recent_gesture {
+            Some(g) if !g.is_middle && g.ctrl => LinkClickGesture::CtrlClick,
+            _ => LinkClickGesture::MiddleClick,
+        };
+        (false, Some(gesture), None)
     } else {
-        let activate = target_disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB;
-        (activate, None)
+        let gesture = match recent_gesture {
+            Some(g) if g.is_middle && g.shift => Some(LinkClickGesture::ShiftMiddleClick),
+            Some(g) if g.is_middle => Some(LinkClickGesture::MiddleClick),
+            Some(g) if g.ctrl && g.shift => Some(LinkClickGesture::CtrlShiftClick),
+            Some(g) if g.ctrl => Some(LinkClickGesture::CtrlClick),
+            Some(g) if g.shift => Some(LinkClickGesture::ShiftClick),
+            _ => None,
+        };
+        (true, gesture, None)
     }
 }
 
@@ -92,8 +120,21 @@ wrap_life_span_handler! {
             let (Some(window_info), Some(client_slot)) = (window_info, client) else {
                 return 1;
             };
-            let (activate, popup_window) =
-                classify_popup_request(target_disposition, popup_features);
+            let mut browser = browser;
+            let is_valid_tab = {
+                let state = self.shared.lock().expect("cef state lock");
+                !state.shutting_down
+                    && is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut())
+            };
+            if !is_valid_tab {
+                return 1;
+            }
+            let recent_gesture = take_recent_mouse_gesture_for_browser(browser.as_deref());
+            let (activate, gesture, popup_window) = classify_popup_request_with_gesture(
+                target_disposition,
+                popup_features,
+                recent_gesture,
+            );
             let setup = {
                 let mut state = self.shared.lock().expect("cef state lock");
                 if state.shutting_down || !is_current_tab_browser(&state, self.tab_id, browser) {
@@ -119,6 +160,7 @@ wrap_life_span_handler! {
                             tab_id: popup_tab_id,
                             url: display_url,
                             activate,
+                            gesture,
                             popup_window,
                         },
                     );

@@ -1,0 +1,439 @@
+use vetra_core::{
+    HistoryRetention, IdleUnloadTimeout, Language, LinkClickGesture, LinkOpenAction,
+    ShortcutAction, ShortcutBindings, TabAudioIconPosition, format_shortcut_display,
+};
+
+use super::{
+    history_retention_label, idle_unload_timeout_label, shortcut_group_title,
+    tab_audio_icon_position_label,
+};
+
+pub fn normalize_settings_search_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for ch in input.chars().flat_map(char::to_lowercase) {
+        let ch = if ch == 'ё' { 'е' } else { ch };
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+pub fn settings_search_matches(query: &str, fields: &[&str]) -> bool {
+    let norm_query = normalize_settings_search_text(query);
+    if norm_query.is_empty() {
+        return true;
+    }
+    let haystack = fields
+        .iter()
+        .map(|f| normalize_settings_search_text(f))
+        .collect::<Vec<_>>()
+        .join(" ");
+    norm_query.split(' ').all(|term| haystack.contains(term))
+}
+
+const fn link_click_search_aliases(gesture: LinkClickGesture) -> &'static [&'static str] {
+    match gesture {
+        LinkClickGesture::MiddleClick => &["middle-click", "mmb", "скм", "средний клик", "колесо"],
+        LinkClickGesture::ShiftMiddleClick => &[
+            "shift+middle-click",
+            "shift + middle-click",
+            "shift+mmb",
+            "shift+скм",
+            "shift + скм",
+        ],
+        LinkClickGesture::CtrlClick => &[
+            "ctrl+click",
+            "ctrl + click",
+            "ctrl+lmb",
+            "ctrl+лкм",
+            "ctrl + лкм",
+        ],
+        LinkClickGesture::ShiftClick => &[
+            "shift+click",
+            "shift + click",
+            "shift+lmb",
+            "shift+лкм",
+            "shift + лкм",
+        ],
+        LinkClickGesture::CtrlShiftClick => &[
+            "ctrl+shift+click",
+            "ctrl + shift + click",
+            "ctrl+shift+lmb",
+            "ctrl+shift+лкм",
+            "ctrl + shift + лкм",
+        ],
+    }
+}
+
+pub(super) struct SettingsSearchMatches {
+    pub general_language: bool,
+    pub general_animations: bool,
+    pub general_system_frame: bool,
+    pub general_history_retention: bool,
+    pub general_file: bool,
+    pub tabs_auto_hide: bool,
+    pub tabs_min_width: bool,
+    pub tabs_max_width: bool,
+    pub tabs_audio_icon_position: bool,
+    pub tabs_restore_on_startup: bool,
+    pub tabs_unload_bg_on_startup: bool,
+    pub tabs_idle_unload: bool,
+    pub tabs_auto_load: bool,
+    pub shortcut_actions: Vec<ShortcutAction>,
+    pub mouse_link_actions: Vec<LinkOpenAction>,
+    pub mouse_alt_click: bool,
+    pub mouse_close_tab: bool,
+    pub mouse_tab_menu: bool,
+    pub mouse_tab_drag: bool,
+    pub mouse_nav_history: bool,
+    pub mouse_bar_double_click: bool,
+    pub mouse_bar_drag_move: bool,
+    pub mouse_tab_bar_wheel: bool,
+    pub builtin_key_escape: bool,
+    pub builtin_key_scroll: bool,
+}
+
+impl SettingsSearchMatches {
+    pub fn has_general(&self) -> bool {
+        self.general_language
+            || self.general_animations
+            || self.general_system_frame
+            || self.general_history_retention
+            || self.general_file
+    }
+
+    pub fn has_tabs_appearance(&self) -> bool {
+        self.tabs_auto_hide
+            || self.tabs_min_width
+            || self.tabs_max_width
+            || self.tabs_audio_icon_position
+    }
+
+    pub fn has_tabs_behavior(&self) -> bool {
+        self.tabs_restore_on_startup
+            || self.tabs_unload_bg_on_startup
+            || self.tabs_idle_unload
+            || self.tabs_auto_load
+    }
+
+    pub fn has_tabs(&self) -> bool {
+        self.has_tabs_appearance() || self.has_tabs_behavior()
+    }
+
+    pub fn has_mouse(&self) -> bool {
+        !self.mouse_link_actions.is_empty()
+            || self.mouse_alt_click
+            || self.mouse_close_tab
+            || self.mouse_tab_menu
+            || self.mouse_tab_drag
+            || self.mouse_nav_history
+            || self.mouse_bar_double_click
+            || self.mouse_bar_drag_move
+            || self.mouse_tab_bar_wheel
+    }
+
+    pub fn has_builtin_keys(&self) -> bool {
+        self.builtin_key_escape || self.builtin_key_scroll
+    }
+
+    pub fn has_shortcuts(&self) -> bool {
+        !self.shortcut_actions.is_empty() || self.has_mouse() || self.has_builtin_keys()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_general() && !self.has_tabs() && !self.has_shortcuts()
+    }
+}
+
+#[cfg(test)]
+pub(super) fn collect_settings_search_matches(
+    query: &str,
+    language: Language,
+    settings_path: &str,
+    shortcuts: &ShortcutBindings,
+) -> SettingsSearchMatches {
+    let default_links = vetra_core::LinkClickBindings::default();
+    collect_settings_search_matches_with_links(
+        query,
+        language,
+        settings_path,
+        shortcuts,
+        &default_links,
+    )
+}
+
+pub(super) fn collect_settings_search_matches_with_links(
+    query: &str,
+    language: Language,
+    settings_path: &str,
+    shortcuts: &ShortcutBindings,
+    link_clicks: &vetra_core::LinkClickBindings,
+) -> SettingsSearchMatches {
+    let s = language.strings();
+    let general_title = s.settings_section_general;
+    let tabs_title = s.settings_section_tabs;
+    let shortcuts_title = s.settings_section_shortcuts;
+
+    let mut shortcut_actions = Vec::new();
+    for &action in ShortcutAction::ALL {
+        let group_title = shortcut_group_title(action.group(), s);
+        let action_title = action.title(language);
+        let mut fields: Vec<String> = vec![
+            shortcuts_title.to_string(),
+            group_title.to_string(),
+            action_title.to_string(),
+        ];
+        for raw in shortcuts.shortcuts_for(action) {
+            fields.push(raw.clone());
+            if let Some(display) = format_shortcut_display(raw) {
+                fields.push(display);
+            }
+        }
+        let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+        if settings_search_matches(query, &field_refs) {
+            shortcut_actions.push(action);
+        }
+    }
+
+    let mut mouse_link_actions = Vec::new();
+    for &action in LinkOpenAction::ALL {
+        let mut fields = vec![
+            shortcuts_title,
+            s.settings_shortcuts_group_mouse,
+            action.title(language),
+        ];
+        for &gesture in link_clicks.gestures_for(action) {
+            fields.push(gesture.display_label(language));
+            fields.push(gesture.short_key());
+            fields.extend_from_slice(link_click_search_aliases(gesture));
+        }
+        if settings_search_matches(query, &fields) {
+            mouse_link_actions.push(action);
+        }
+    }
+
+    SettingsSearchMatches {
+        general_language: settings_search_matches(
+            query,
+            &[
+                general_title,
+                s.settings_language_title,
+                s.settings_language_description,
+                language.autonym(),
+            ],
+        ),
+        general_animations: settings_search_matches(
+            query,
+            &[
+                general_title,
+                s.settings_animations_title,
+                s.settings_animations_description,
+            ],
+        ),
+        general_system_frame: settings_search_matches(
+            query,
+            &[
+                general_title,
+                s.settings_system_window_frame_title,
+                s.settings_system_window_frame_description,
+            ],
+        ),
+        general_history_retention: {
+            let mut fields = vec![
+                general_title,
+                s.settings_history_retention_title,
+                s.settings_history_retention_description,
+            ];
+            for r in HistoryRetention::ALL {
+                fields.push(history_retention_label(r, language));
+            }
+            settings_search_matches(query, &fields)
+        },
+        general_file: settings_search_matches(
+            query,
+            &[general_title, s.settings_file_label, settings_path],
+        ),
+        tabs_auto_hide: settings_search_matches(
+            query,
+            &[
+                tabs_title,
+                s.settings_tabs_group_appearance,
+                s.settings_auto_hide_tabs_title,
+                s.settings_auto_hide_tabs_description,
+            ],
+        ),
+        tabs_min_width: settings_search_matches(
+            query,
+            &[
+                tabs_title,
+                s.settings_tabs_group_appearance,
+                s.settings_tab_min_width_title,
+                s.settings_tab_min_width_description,
+                s.settings_tab_min_width_auto,
+            ],
+        ),
+        tabs_max_width: settings_search_matches(
+            query,
+            &[
+                tabs_title,
+                s.settings_tabs_group_appearance,
+                s.settings_tab_max_width_title,
+                s.settings_tab_max_width_description,
+            ],
+        ),
+        tabs_audio_icon_position: {
+            let mut fields = vec![
+                tabs_title,
+                s.settings_tabs_group_appearance,
+                s.settings_tab_audio_icon_position_title,
+                s.settings_tab_audio_icon_position_description,
+            ];
+            for pos in TabAudioIconPosition::ALL {
+                fields.push(tab_audio_icon_position_label(pos, language));
+            }
+            settings_search_matches(query, &fields)
+        },
+        tabs_restore_on_startup: settings_search_matches(
+            query,
+            &[
+                tabs_title,
+                s.settings_tabs_group_behavior,
+                s.settings_restore_tabs_title,
+                s.settings_restore_tabs_description,
+            ],
+        ),
+        tabs_unload_bg_on_startup: settings_search_matches(
+            query,
+            &[
+                tabs_title,
+                s.settings_tabs_group_behavior,
+                s.settings_unload_bg_tabs_on_startup_title,
+                s.settings_unload_bg_tabs_on_startup_description,
+            ],
+        ),
+        tabs_idle_unload: {
+            let mut fields = vec![
+                tabs_title,
+                s.settings_tabs_group_behavior,
+                s.settings_idle_unload_title,
+                s.settings_idle_unload_description,
+            ];
+            for t in IdleUnloadTimeout::ALL {
+                fields.push(idle_unload_timeout_label(t, language));
+            }
+            settings_search_matches(query, &fields)
+        },
+        tabs_auto_load: settings_search_matches(
+            query,
+            &[
+                tabs_title,
+                s.settings_tabs_group_behavior,
+                s.settings_auto_load_unloaded_tabs_title,
+                s.settings_auto_load_unloaded_tabs_description,
+            ],
+        ),
+        shortcut_actions,
+        mouse_link_actions,
+        mouse_alt_click: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.settings_alt_click_toggle_tab_load_title,
+                s.settings_alt_click_toggle_tab_load_description,
+            ],
+        ),
+        mouse_close_tab: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.gesture_close_tab_title,
+                s.gesture_close_tab_badge,
+            ],
+        ),
+        mouse_tab_menu: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.gesture_tab_menu_title,
+                s.gesture_tab_menu_badge,
+            ],
+        ),
+        mouse_tab_drag: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.gesture_tab_drag_title,
+                s.gesture_tab_drag_badge,
+            ],
+        ),
+        mouse_nav_history: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.gesture_nav_history_title,
+                s.gesture_nav_history_badge,
+            ],
+        ),
+        mouse_bar_double_click: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.gesture_bar_double_click_title,
+                s.gesture_bar_double_click_badge,
+            ],
+        ),
+        mouse_bar_drag_move: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.gesture_bar_drag_move_title,
+                s.gesture_bar_drag_move_badge,
+            ],
+        ),
+        mouse_tab_bar_wheel: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.gesture_tab_bar_wheel_title,
+                s.gesture_tab_bar_wheel_badge,
+            ],
+        ),
+        builtin_key_escape: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_builtin_keys,
+                s.builtin_key_escape_title,
+                s.builtin_key_escape_badge,
+            ],
+        ),
+        builtin_key_scroll: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_builtin_keys,
+                s.builtin_key_scroll_title,
+                s.builtin_key_scroll_badge,
+            ],
+        ),
+    }
+}

@@ -2,7 +2,9 @@ use gpui::{IntoElement, ScrollHandle, div, prelude::*, px};
 use vetra_core::Language;
 
 use super::{PageShellConfig, about_header_app_icon, page_shell};
-use crate::widgets::{ClickHandler, Divider, KeyValueRow, SmoothScrollHandle, TextLink, UiPalette};
+use crate::widgets::{
+    ClickHandler, Divider, KeyValueRow, LinkClickHandler, SmoothScrollHandle, TextLink, UiPalette,
+};
 
 pub const APP_AUTHOR_LABEL: &str = "Alexander Popov (AlexWayfer)";
 pub const APP_AUTHOR_URL: &str = "https://github.com/AlexWayfer";
@@ -22,9 +24,9 @@ pub struct AboutPageData {
 }
 
 pub struct AboutPageActions {
-    pub on_open_author_url: ClickHandler,
+    pub on_open_author_url: LinkClickHandler,
     pub on_open_profile_dir: ClickHandler,
-    pub on_open_credits: ClickHandler,
+    pub on_open_credits: LinkClickHandler,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +103,7 @@ pub fn render_about_page(data: AboutPageData, actions: AboutPageActions) -> impl
             AboutRowAction::None => base_row,
             AboutRowAction::AuthorUrl => {
                 if let Some(cb) = on_author.take() {
-                    base_row.link("about-author-link", cb)
+                    base_row.url_link("about-author-link", cb)
                 } else {
                     base_row
                 }
@@ -166,7 +168,7 @@ pub fn render_about_page(data: AboutPageData, actions: AboutPageActions) -> impl
                 .child(
                     TextLink::new("about-credits-link", s.about_credits_link)
                         .palette(palette)
-                        .on_click(on_open_credits),
+                        .on_link_click(on_open_credits),
                 ),
         );
 

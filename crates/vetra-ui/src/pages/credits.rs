@@ -58,7 +58,9 @@ fn render_featured_component_card(
         let open_cb = on_open_url.clone();
         let link_el = TextLink::new(link.id, link.label)
             .palette(palette)
-            .on_click(move |_, window, cx| open_cb(&target_url, window, cx));
+            .on_link_click(move |&disp, window, cx| {
+                open_cb(&(target_url.clone(), disp), window, cx)
+            });
 
         if let Some(prefix) = link.prefix {
             links_row = links_row.child(
@@ -288,7 +290,9 @@ pub fn render_credits_page(data: CreditsPageData, actions: CreditsPageActions) -
                     .child(
                         TextLink::new(link_id, label)
                             .palette(palette)
-                            .on_click(move |_, window, cx| open_cb(pkg_url, window, cx)),
+                            .on_link_click(move |&disp, window, cx| {
+                                open_cb(&(pkg_url.to_string(), disp), window, cx)
+                            }),
                     )
                     .child(
                         div()

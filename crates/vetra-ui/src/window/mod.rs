@@ -53,8 +53,8 @@ use vetra_core::{
     map_key_to_us_qwerty, parse_stylesheet,
 };
 use vetra_engine::{
-    EngineEvent, EngineHostId, HostEngine, NavigationHistoryEntry, PumpWakeSignal, ViewportRect,
-    WebEngine,
+    EngineEvent, EngineHostId, HostEngine, NavigationHistoryEntry, OpenTabDisposition,
+    PumpWakeSignal, ViewportRect, WebEngine,
 };
 
 use crate::dialogs::{
@@ -89,21 +89,22 @@ use crate::motion::{
 use crate::pages::{
     APP_AUTHOR_LABEL, APP_AUTHOR_URL, AboutPageActions, AboutPageData, CreditsPageActions,
     CreditsPageData, HistoryDayGroupView, HistoryEntryRowView, HistoryPageActions, HistoryPageData,
-    NewTabPageData, PendingShortcutOp, SettingsPageActions, SettingsPageData, SettingsSection,
-    ShortcutEditState, UnloadedTabPageData, apply_history_day_group_toggle,
-    apply_history_item_toggle, history_clear_range_label, render_about_page, render_credits_page,
-    render_history_page, render_new_tab_page, render_settings_page, render_unloaded_tab_page,
-    resolve_group_check_state,
+    LinkClickEditState, NewTabPageData, PendingLinkClickOp, PendingShortcutOp, SettingsPageActions,
+    SettingsPageData, SettingsSection, ShortcutEditState, UnloadedTabPageData,
+    apply_history_day_group_toggle, apply_history_item_toggle, history_clear_range_label,
+    render_about_page, render_credits_page, render_history_page, render_new_tab_page,
+    render_settings_page, render_unloaded_tab_page, resolve_group_check_state,
 };
 use crate::style_bridge::{
     ResolvedInteractiveStyle, apply_animated_interactive_style, apply_style,
     resolve_css_motion_springs, resolve_interactive_style,
 };
 use crate::widgets::{
-    AnimatedHorizontalReveal, ButtonVariant, IconGlyph, MenuItemSubtitle, MenuItemSubtitleLeading,
-    SelectState, SliderChangeEvent, SmoothScrollHandle, TabStripScrollOverlay, UiLabel, UiPalette,
-    VectorIcon, keyboard_scroll_target_top, new_smooth_scroll_handle,
-    resolve_optical_baseline_delta, sync_window_hover_state, system_prefers_overlay_scrollbars,
+    AnimatedHorizontalReveal, ButtonVariant, IconGlyph, LinkClickDisposition, MenuItemSubtitle,
+    MenuItemSubtitleLeading, ResolvedLinkClick, SelectState, SliderChangeEvent, SmoothScrollHandle,
+    TabStripScrollOverlay, UiLabel, UiPalette, VectorIcon, keyboard_scroll_target_top,
+    new_smooth_scroll_handle, resolve_optical_baseline_delta, sync_window_hover_state,
+    system_prefers_overlay_scrollbars,
 };
 
 const HISTORY_PAGE_INITIAL_LIMIT: usize = 200;
@@ -717,6 +718,111 @@ fn confirm_pending_shortcut_conflict(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkClickSelectOutcome {
+    NoChange,
+    SavedAndChanged,
+    ConflictPending,
+}
+
+fn select_link_click_gesture(
+    edit_state: &mut LinkClickEditState,
+    bindings: &mut vetra_core::LinkClickBindings,
+    action: vetra_core::LinkOpenAction,
+    replace_index: Option<usize>,
+    gesture: vetra_core::LinkClickGesture,
+) -> LinkClickSelectOutcome {
+    let assigned = bindings.gestures_for(action);
+    let already_same = match replace_index {
+        Some(idx) => assigned.get(idx).copied() == Some(gesture),
+        None => assigned.contains(&gesture),
+    };
+    if already_same {
+        *edit_state = LinkClickEditState::Idle;
+        return LinkClickSelectOutcome::NoChange;
+    }
+
+    match bindings.assign_gesture(action, replace_index, gesture, false) {
+        Ok(()) => {
+            *edit_state = LinkClickEditState::Idle;
+            LinkClickSelectOutcome::SavedAndChanged
+        }
+        Err(conflicting_action) => {
+            *edit_state = LinkClickEditState::Conflict {
+                action,
+                conflicting_action,
+                pending: PendingLinkClickOp::Assign {
+                    replace_index,
+                    gesture,
+                },
+            };
+            LinkClickSelectOutcome::ConflictPending
+        }
+    }
+}
+
+fn reset_link_click_action(
+    edit_state: &mut LinkClickEditState,
+    bindings: &mut vetra_core::LinkClickBindings,
+    action: vetra_core::LinkOpenAction,
+) -> LinkClickSelectOutcome {
+    if bindings.is_action_default(action) {
+        *edit_state = LinkClickEditState::Idle;
+        return LinkClickSelectOutcome::NoChange;
+    }
+    match bindings.reset_action(action, false) {
+        Ok(()) => {
+            *edit_state = LinkClickEditState::Idle;
+            LinkClickSelectOutcome::SavedAndChanged
+        }
+        Err((conflicting_gesture, conflicting_action)) => {
+            *edit_state = LinkClickEditState::Conflict {
+                action,
+                conflicting_action,
+                pending: PendingLinkClickOp::ResetAction {
+                    conflicting_gesture,
+                },
+            };
+            LinkClickSelectOutcome::ConflictPending
+        }
+    }
+}
+
+fn confirm_pending_link_click_conflict(
+    edit_state: &mut LinkClickEditState,
+    bindings: &mut vetra_core::LinkClickBindings,
+) -> bool {
+    let current = std::mem::take(edit_state);
+    match current {
+        LinkClickEditState::Conflict {
+            action, pending, ..
+        } => match pending {
+            PendingLinkClickOp::Assign {
+                replace_index,
+                gesture,
+            } => {
+                let _ = bindings.assign_gesture(action, replace_index, gesture, true);
+                true
+            }
+            PendingLinkClickOp::ResetAction { .. } => {
+                let _ = bindings.reset_action(action, true);
+                true
+            }
+        },
+        other => {
+            *edit_state = other;
+            false
+        }
+    }
+}
+
+fn are_all_shortcuts_and_link_clicks_default(
+    shortcuts: &ShortcutBindings,
+    link_clicks: &vetra_core::LinkClickBindings,
+) -> bool {
+    shortcuts.is_all_default() && link_clicks.is_all_default()
+}
+
 fn format_window_title(active_tab_title: Option<&str>) -> String {
     match active_tab_title.map(str::trim) {
         Some(title) if !title.is_empty() && title != APP_NAME => {
@@ -838,6 +944,7 @@ struct VetraWindow {
     observed_history_revision: u64,
     tab_active_visit: HashMap<TabId, (usize, HistoryEntryId, bool)>,
     shortcut_edit: ShortcutEditState,
+    link_click_edit: LinkClickEditState,
     numbered_shortcuts_expanded: bool,
     prefers_overlay_scrollbars: bool,
     select_state: SelectState,
@@ -1298,6 +1405,7 @@ impl VetraWindow {
             observed_history_revision,
             tab_active_visit: HashMap::new(),
             shortcut_edit: ShortcutEditState::Idle,
+            link_click_edit: LinkClickEditState::Idle,
             numbered_shortcuts_expanded: false,
             prefers_overlay_scrollbars: system_prefers_overlay_scrollbars(),
             select_state: SelectState::new(),

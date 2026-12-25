@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Waker;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use vetra_core::TabId;
+use vetra_core::{LinkClickGesture, LinkOpenAction, TabId};
 
 const MIN_ENGINE_REWAKE_FLOOR: Duration = Duration::from_millis(1);
 
@@ -239,6 +239,23 @@ pub struct PopupWindowSpec {
     pub height: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenTabDisposition {
+    BackgroundTab,
+    ForegroundTab,
+    NewWindow,
+}
+
+impl OpenTabDisposition {
+    pub const fn from_link_open_action(action: LinkOpenAction) -> Self {
+        match action {
+            LinkOpenAction::BackgroundTab => Self::BackgroundTab,
+            LinkOpenAction::ForegroundTab => Self::ForegroundTab,
+            LinkOpenAction::NewWindow => Self::NewWindow,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
     UrlChanged {
@@ -295,7 +312,14 @@ pub enum EngineEvent {
         tab_id: TabId,
         url: String,
         activate: bool,
+        gesture: Option<LinkClickGesture>,
         popup_window: Option<PopupWindowSpec>,
+    },
+    OpenUrlFromTab {
+        source_tab_id: TabId,
+        url: String,
+        disposition: OpenTabDisposition,
+        gesture: Option<LinkClickGesture>,
     },
     HotkeyIntercepted {
         shortcut: String,

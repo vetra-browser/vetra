@@ -849,3 +849,309 @@ fn media_playback_aggregates_frames_and_capture_and_resets_on_main_frame_navigat
     let _ = record_frame_load_start(&shared, tab_id, true, Some((false, false)));
     assert_eq!(drain_media(&shared), vec![(false, false)]);
 }
+
+#[test]
+fn handles_open_url_from_tab_dispositions_and_blocks_ungestured_or_unsafe_schemes() {
+    use crate::handlers::request::handle_open_url_from_tab;
+    use cef::WindowOpenDisposition;
+    use vetra_engine::{EngineHostId, OpenTabDisposition};
+
+    let shared = Mutex::new(SharedState::new());
+    let tab_id = TabId(3);
+    assert!(queue_ensure_tab_loaded(
+        &shared,
+        tab_id,
+        "https://news.example"
+    ));
+
+    // Middle-click / Ctrl+Click -> cancels current-tab navigation (1) and emits BackgroundTab.
+    assert_eq!(
+        handle_open_url_from_tab(
+            &shared,
+            tab_id,
+            "https://news.example/item-1",
+            WindowOpenDisposition::NEW_BACKGROUND_TAB,
+            true,
+        ),
+        1
+    );
+    // Shift+Middle-click / Ctrl+Shift+Click -> cancels (1) and emits ForegroundTab.
+    assert_eq!(
+        handle_open_url_from_tab(
+            &shared,
+            tab_id,
+            "https://news.example/item-2",
+            WindowOpenDisposition::NEW_FOREGROUND_TAB,
+            true,
+        ),
+        1
+    );
+    // Shift+Click -> cancels (1) and emits NewWindow.
+    assert_eq!(
+        handle_open_url_from_tab(
+            &shared,
+            tab_id,
+            "https://news.example/item-3",
+            WindowOpenDisposition::NEW_WINDOW,
+            true,
+        ),
+        1
+    );
+    // Renderer-initiated current-tab navigation -> returns 0 so normal navigation proceeds.
+    assert_eq!(
+        handle_open_url_from_tab(
+            &shared,
+            tab_id,
+            "https://news.example/same-tab",
+            WindowOpenDisposition::CURRENT_TAB,
+            true,
+        ),
+        0
+    );
+
+    // Missing user gesture -> blocked (1), zero events emitted.
+    for disp in [
+        WindowOpenDisposition::NEW_BACKGROUND_TAB,
+        WindowOpenDisposition::NEW_FOREGROUND_TAB,
+        WindowOpenDisposition::NEW_WINDOW,
+    ] {
+        assert_eq!(
+            handle_open_url_from_tab(&shared, tab_id, "https://spam.example", disp, false),
+            1
+        );
+    }
+
+    // Unsafe / internal / empty schemes -> blocked (1), zero events emitted.
+    for bad_url in [
+        "",
+        "   ",
+        "javascript:alert(1)",
+        "vetra://settings",
+        "file:///C:/Windows/win.ini",
+        "chrome://version",
+        "devtools://devtools/bundled/inspector.html",
+    ] {
+        assert_eq!(
+            handle_open_url_from_tab(
+                &shared,
+                tab_id,
+                bad_url,
+                WindowOpenDisposition::NEW_BACKGROUND_TAB,
+                true,
+            ),
+            1,
+            "expected unsafe scheme {bad_url:?} to be cancelled"
+        );
+    }
+
+    let host_events: Vec<EngineEvent> = shared
+        .lock()
+        .unwrap()
+        .hosts
+        .get_mut(&EngineHostId(0))
+        .map(|h| {
+            h.events
+                .drain(..)
+                .filter(|ev| matches!(ev, EngineEvent::OpenUrlFromTab { .. }))
+                .collect()
+        })
+        .unwrap_or_default();
+    let global_open_events: Vec<EngineEvent> = shared
+        .lock()
+        .unwrap()
+        .events
+        .drain(..)
+        .filter(|ev| matches!(ev, EngineEvent::OpenUrlFromTab { .. }))
+        .collect();
+    let mut emitted = host_events;
+    emitted.extend(global_open_events);
+
+    assert_eq!(
+        emitted,
+        vec![
+            EngineEvent::OpenUrlFromTab {
+                source_tab_id: tab_id,
+                url: "https://news.example/item-1".to_string(),
+                disposition: OpenTabDisposition::BackgroundTab,
+                gesture: Some(vetra_core::LinkClickGesture::MiddleClick),
+            },
+            EngineEvent::OpenUrlFromTab {
+                source_tab_id: tab_id,
+                url: "https://news.example/item-2".to_string(),
+                disposition: OpenTabDisposition::ForegroundTab,
+                gesture: Some(vetra_core::LinkClickGesture::CtrlShiftClick),
+            },
+            EngineEvent::OpenUrlFromTab {
+                source_tab_id: tab_id,
+                url: "https://news.example/item-3".to_string(),
+                disposition: OpenTabDisposition::NewWindow,
+                gesture: Some(vetra_core::LinkClickGesture::ShiftClick),
+            },
+        ]
+    );
+}
+
+#[test]
+fn classifies_link_gestures_across_open_url_and_popup_handlers_including_shift_click_on_target_blank()
+ {
+    use crate::handlers::life_span::classify_popup_request_with_gesture;
+    use crate::handlers::request::classify_open_url_trigger;
+    use crate::win32::RecordedMouseGesture;
+    use cef::{PopupFeatures, WindowOpenDisposition};
+    use vetra_core::LinkClickGesture;
+    use vetra_engine::OpenTabDisposition;
+
+    let plain_left = RecordedMouseGesture {
+        is_middle: false,
+        ctrl: false,
+        shift: false,
+    };
+    let middle = RecordedMouseGesture {
+        is_middle: true,
+        ctrl: false,
+        shift: false,
+    };
+    let shift_middle = RecordedMouseGesture {
+        is_middle: true,
+        ctrl: false,
+        shift: true,
+    };
+    let ctrl_left = RecordedMouseGesture {
+        is_middle: false,
+        ctrl: true,
+        shift: false,
+    };
+    let shift_left = RecordedMouseGesture {
+        is_middle: false,
+        ctrl: false,
+        shift: true,
+    };
+    let ctrl_shift_left = RecordedMouseGesture {
+        is_middle: false,
+        ctrl: true,
+        shift: true,
+    };
+
+    // Regular <a href> via on_open_urlfrom_tab distinguishes all 5 gestures.
+    assert_eq!(
+        classify_open_url_trigger(WindowOpenDisposition::NEW_BACKGROUND_TAB, Some(middle)),
+        Some((
+            OpenTabDisposition::BackgroundTab,
+            LinkClickGesture::MiddleClick
+        ))
+    );
+    assert_eq!(
+        classify_open_url_trigger(WindowOpenDisposition::NEW_BACKGROUND_TAB, Some(ctrl_left)),
+        Some((
+            OpenTabDisposition::BackgroundTab,
+            LinkClickGesture::CtrlClick
+        ))
+    );
+    assert_eq!(
+        classify_open_url_trigger(
+            WindowOpenDisposition::NEW_FOREGROUND_TAB,
+            Some(shift_middle),
+        ),
+        Some((
+            OpenTabDisposition::ForegroundTab,
+            LinkClickGesture::ShiftMiddleClick
+        ))
+    );
+    assert_eq!(
+        classify_open_url_trigger(
+            WindowOpenDisposition::NEW_FOREGROUND_TAB,
+            Some(ctrl_shift_left),
+        ),
+        Some((
+            OpenTabDisposition::ForegroundTab,
+            LinkClickGesture::CtrlShiftClick
+        ))
+    );
+    assert_eq!(
+        classify_open_url_trigger(WindowOpenDisposition::NEW_WINDOW, Some(shift_left)),
+        Some((OpenTabDisposition::NewWindow, LinkClickGesture::ShiftClick))
+    );
+
+    // <a target="_blank"> via on_before_popup:
+    // 1) Unmodified left-click (or keyboard Enter without mouse gesture) keeps gesture = None
+    //    so remapping Ctrl+Shift+Click or Shift+Middle-click never hijacks plain target="_blank".
+    assert_eq!(
+        classify_popup_request_with_gesture(
+            WindowOpenDisposition::NEW_FOREGROUND_TAB,
+            None,
+            Some(plain_left),
+        ),
+        (true, None, None)
+    );
+    assert_eq!(
+        classify_popup_request_with_gesture(WindowOpenDisposition::NEW_FOREGROUND_TAB, None, None,),
+        (true, None, None)
+    );
+
+    // 2) Shift + Left-click on <a target="_blank"> emits NEW_WINDOW -> ShiftClick gesture!
+    assert_eq!(
+        classify_popup_request_with_gesture(
+            WindowOpenDisposition::NEW_WINDOW,
+            None,
+            Some(shift_left),
+        ),
+        (true, Some(LinkClickGesture::ShiftClick), None)
+    );
+    assert_eq!(
+        classify_popup_request_with_gesture(WindowOpenDisposition::NEW_WINDOW, None, None),
+        (true, Some(LinkClickGesture::ShiftClick), None)
+    );
+
+    // 3) Middle-click, Ctrl+Click, Shift+Middle-click, Ctrl+Shift+Click on <a target="_blank">
+    //    carry their exact LinkClickGesture so custom settings apply identically to <a href>.
+    assert_eq!(
+        classify_popup_request_with_gesture(
+            WindowOpenDisposition::NEW_BACKGROUND_TAB,
+            None,
+            Some(middle),
+        ),
+        (false, Some(LinkClickGesture::MiddleClick), None)
+    );
+    assert_eq!(
+        classify_popup_request_with_gesture(
+            WindowOpenDisposition::NEW_BACKGROUND_TAB,
+            None,
+            Some(ctrl_left),
+        ),
+        (false, Some(LinkClickGesture::CtrlClick), None)
+    );
+    assert_eq!(
+        classify_popup_request_with_gesture(
+            WindowOpenDisposition::NEW_FOREGROUND_TAB,
+            None,
+            Some(shift_middle),
+        ),
+        (true, Some(LinkClickGesture::ShiftMiddleClick), None)
+    );
+    assert_eq!(
+        classify_popup_request_with_gesture(
+            WindowOpenDisposition::NEW_FOREGROUND_TAB,
+            None,
+            Some(ctrl_shift_left),
+        ),
+        (true, Some(LinkClickGesture::CtrlShiftClick), None)
+    );
+
+    // 4) Explicit sized JS popups (e.g. OAuth window.open with width/height) keep gesture = None
+    //    and open as compact popup windows even if Shift was held.
+    let sized = PopupFeatures {
+        width: 480,
+        width_set: 1,
+        height: 640,
+        height_set: 1,
+        ..PopupFeatures::default()
+    };
+    let (act, gesture, popup_spec) = classify_popup_request_with_gesture(
+        WindowOpenDisposition::NEW_WINDOW,
+        Some(&sized),
+        Some(shift_left),
+    );
+    assert!(act);
+    assert_eq!(gesture, None);
+    assert!(popup_spec.is_some());
+}

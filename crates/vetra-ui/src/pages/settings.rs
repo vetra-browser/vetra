@@ -1,6 +1,6 @@
 use gpui::{
-    Animation, AnimationExt, App, IntoElement, ScrollHandle, ShapedLine, SharedString, Window, div,
-    prelude::*, px,
+    Animation, AnimationExt, App, IntoElement, MouseDownEvent, ScrollHandle, ShapedLine,
+    SharedString, Window, div, prelude::*, px,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -8,20 +8,26 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 use vetra_core::{
-    HistoryRetention, IdleUnloadTimeout, Language, ShortcutAction, ShortcutBindings, ShortcutGroup,
-    TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX,
-    TabAudioIconPosition, TabMinWidth, format_shortcut_display,
+    HistoryRetention, IdleUnloadTimeout, Language, LinkClickBindings, LinkClickGesture,
+    LinkOpenAction, ShortcutAction, ShortcutBindings, ShortcutGroup, TAB_MAX_WIDTH_LOWER_PX,
+    TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabAudioIconPosition,
+    TabMinWidth, format_shortcut_display,
 };
 
-use super::{HistoryRetentionSelectHandler, SelectDismissHandler, history_retention_label};
+use super::{
+    HistoryRetentionSelectHandler, SelectDismissHandler, SettingsSearchMatches,
+    collect_settings_search_matches_with_links, history_retention_label,
+    normalize_settings_search_text,
+};
 use crate::motion::{PAGE_ENTER_DURATION, lerp_hsla, m3_emphasized_decelerate};
 use crate::widgets::{
     AnimatedCollapse, AnimatedHorizontalReveal, Button, ButtonSize, CaptionText, ClickHandler,
-    DisclosureCard, Divider, FLUENT_SCROLLBAR_THICKNESS_PX, IconButton, IconGlyph, SearchInput,
-    SectionHeader, Select, SelectOption, SettingRow, SettingToggleRow, ShortcutActionRow,
-    ShortcutAppendChipSpec, ShortcutBindingChipSpec, ShortcutConflictBanner, ShortcutEmptyChipSpec,
-    SidebarNavItem, Slider, SliderChangeHandler, SmoothScrollHandle, TextInputMouseDownHandler,
-    TextLink, UiPalette, VectorIcon, VerticalScrollbar,
+    DisclosureCard, Divider, FLUENT_SCROLLBAR_THICKNESS_PX, IconButton, IconGlyph,
+    SELECT_DEFAULT_WIDTH_PX, SearchInput, SectionHeader, Select, SelectOption, SettingRow,
+    SettingToggleRow, ShortcutActionRow, ShortcutAppendChipSpec, ShortcutBindingChipSpec,
+    ShortcutConflictBanner, ShortcutDropdownSpec, ShortcutEmptyChipSpec, SidebarNavItem, Slider,
+    SliderChangeHandler, SmoothScrollHandle, TextInputMouseDownHandler, TextLink, UiPalette,
+    VectorIcon, VerticalScrollbar, build_anchored_select_menu,
 };
 
 pub const SETTINGS_SIDEBAR_WIDTH_PX: f32 = 236.0;
@@ -76,6 +82,14 @@ pub type LanguageSelectHandler = Rc<dyn Fn(&Language, &mut Window, &mut App)>;
 pub type IdleUnloadTimeoutSelectHandler = Rc<dyn Fn(&IdleUnloadTimeout, &mut Window, &mut App)>;
 pub type TabAudioIconPositionSelectHandler =
     Rc<dyn Fn(&TabAudioIconPosition, &mut Window, &mut App)>;
+pub type ToggleLinkClickPickerHandler =
+    Rc<dyn Fn(&(LinkOpenAction, Option<usize>), &mut Window, &mut App)>;
+pub type LinkClickPickerDismissHandler = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+pub type SelectLinkClickGestureHandler =
+    Rc<dyn Fn(&(LinkOpenAction, Option<usize>, LinkClickGesture), &mut Window, &mut App)>;
+pub type RemoveLinkClickGestureHandler =
+    Rc<dyn Fn(&(LinkOpenAction, usize), &mut Window, &mut App)>;
+pub type ResetLinkClickActionHandler = Rc<dyn Fn(&LinkOpenAction, &mut Window, &mut App)>;
 
 pub const fn tab_audio_icon_position_label(
     position: TabAudioIconPosition,
@@ -135,6 +149,32 @@ pub enum ShortcutEditState {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingLinkClickOp {
+    Assign {
+        replace_index: Option<usize>,
+        gesture: LinkClickGesture,
+    },
+    ResetAction {
+        conflicting_gesture: LinkClickGesture,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LinkClickEditState {
+    #[default]
+    Idle,
+    Selecting {
+        action: LinkOpenAction,
+        replace_index: Option<usize>,
+    },
+    Conflict {
+        action: LinkOpenAction,
+        conflicting_action: LinkOpenAction,
+        pending: PendingLinkClickOp,
+    },
+}
+
 pub struct SettingsPageData {
     pub palette: UiPalette,
     pub language: Language,
@@ -158,6 +198,8 @@ pub struct SettingsPageData {
     pub middle_click_close_tab: bool,
     pub tab_drag_reorder: bool,
     pub tab_bar_wheel_scroll: bool,
+    pub link_clicks: LinkClickBindings,
+    pub link_click_edit: LinkClickEditState,
     pub tab_min_width_lower_px: u16,
     pub tab_min_width: TabMinWidth,
     pub tab_max_width_px: u16,
@@ -202,6 +244,13 @@ pub struct SettingsPageActions {
     pub on_toggle_middle_click_close_tab: ClickHandler,
     pub on_toggle_tab_drag_reorder: ClickHandler,
     pub on_toggle_tab_bar_wheel_scroll: ClickHandler,
+    pub on_toggle_link_click_picker: ToggleLinkClickPickerHandler,
+    pub on_dismiss_link_click_picker: LinkClickPickerDismissHandler,
+    pub on_select_link_click_gesture: SelectLinkClickGestureHandler,
+    pub on_remove_link_click_gesture: RemoveLinkClickGestureHandler,
+    pub on_reset_link_click_action: ResetLinkClickActionHandler,
+    pub on_confirm_link_click_conflict: ClickHandler,
+    pub on_cancel_link_click_edit: ClickHandler,
     pub on_change_tab_min_width: SliderChangeHandler,
     pub on_change_tab_max_width: SliderChangeHandler,
     pub on_start_record_shortcut: StartShortcutRecordHandler,
@@ -264,6 +313,7 @@ fn build_shortcut_action_row(
             label: label.into(),
             muted: !is_empty_recording,
             recording: is_empty_recording,
+            dropdown: None,
             on_click: Box::new(move |_, window, cx| {
                 if is_empty_recording {
                     cb_cancel(window, cx);
@@ -290,6 +340,7 @@ fn build_shortcut_action_row(
                 canonical: canonical.clone(),
                 label,
                 recording: is_chip_recording,
+                dropdown: None,
                 on_click: Box::new(move |_, window, cx| {
                     if is_chip_recording {
                         cb_cancel(window, cx);
@@ -387,6 +438,234 @@ fn build_shortcut_action_row(
     row
 }
 
+fn build_link_click_gesture_dropdown(
+    action: LinkOpenAction,
+    replace_index: Option<usize>,
+    assigned: &[LinkClickGesture],
+    language: Language,
+    on_select: &SelectLinkClickGestureHandler,
+    on_dismiss: &LinkClickPickerDismissHandler,
+) -> ShortcutDropdownSpec {
+    let key_id = action.config_key();
+    let slot_tag = match replace_index {
+        Some(idx) => format!("chip-{idx}"),
+        None => "add".to_string(),
+    };
+    let current_at_slot = replace_index.and_then(|idx| assigned.get(idx).copied());
+    let mut options = Vec::with_capacity(LinkClickGesture::ALL.len());
+    for &gesture in LinkClickGesture::ALL {
+        let (selected, disabled) = match replace_index {
+            Some(_) => {
+                let is_current = current_at_slot == Some(gesture);
+                let on_other_chip_in_row = !is_current && assigned.contains(&gesture);
+                (is_current, on_other_chip_in_row)
+            }
+            None => {
+                let already_on_row = assigned.contains(&gesture);
+                (already_on_row, already_on_row)
+            }
+        };
+        let opt_id = SharedString::from(format!(
+            "link-open-opt-{key_id}-{slot_tag}-{}",
+            gesture.short_key()
+        ));
+        let cb_select = on_select.clone();
+        options.push(
+            SelectOption::new(opt_id, gesture.display_label(language), selected)
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    cb_select(&(action, replace_index, gesture), window, cx)
+                }),
+        );
+    }
+    let cb_dismiss = on_dismiss.clone();
+    ShortcutDropdownSpec {
+        width_px: SELECT_DEFAULT_WIDTH_PX,
+        options,
+        on_dismiss: Some(Box::new(move |ev, window, cx| cb_dismiss(ev, window, cx))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_link_click_action_row(
+    action: LinkOpenAction,
+    bindings: &LinkClickBindings,
+    link_click_edit: &LinkClickEditState,
+    language: Language,
+    palette: UiPalette,
+    on_toggle_picker: &ToggleLinkClickPickerHandler,
+    on_dismiss_picker: &LinkClickPickerDismissHandler,
+    on_select_gesture: &SelectLinkClickGestureHandler,
+    on_remove: &RemoveLinkClickGestureHandler,
+    on_reset_action: &ResetLinkClickActionHandler,
+    on_confirm_conflict: &WindowActionCallback,
+    on_cancel_edit: &WindowActionCallback,
+) -> ShortcutActionRow {
+    let s = language.strings();
+    let key_id = action.config_key();
+    let assigned = bindings.gestures_for(action);
+    let is_default = bindings.is_action_default(action);
+
+    let (is_selecting_row, selecting_replace_idx) = match link_click_edit {
+        LinkClickEditState::Selecting {
+            action: sel_action,
+            replace_index,
+        } if *sel_action == action => (true, *replace_index),
+        _ => (false, None),
+    };
+
+    let mut row = ShortcutActionRow::new(
+        SharedString::from(format!("link-open-row-{key_id}")),
+        action.title(language),
+    )
+    .recording_active(is_selecting_row)
+    .palette(palette);
+
+    if assigned.is_empty() {
+        let is_empty_open = is_selecting_row && selecting_replace_idx.is_none();
+        let dropdown = is_empty_open.then(|| {
+            build_link_click_gesture_dropdown(
+                action,
+                None,
+                assigned,
+                language,
+                on_select_gesture,
+                on_dismiss_picker,
+            )
+        });
+        let cb_toggle = on_toggle_picker.clone();
+        row = row.empty_chip(ShortcutEmptyChipSpec {
+            label: s.settings_shortcut_not_set.into(),
+            muted: !is_empty_open,
+            recording: false,
+            dropdown,
+            on_click: Box::new(move |_, window, cx| cb_toggle(&(action, None), window, cx)),
+        });
+    } else {
+        for (idx, &gesture) in assigned.iter().enumerate() {
+            let is_chip_open = is_selecting_row && selecting_replace_idx == Some(idx);
+            let dropdown = is_chip_open.then(|| {
+                build_link_click_gesture_dropdown(
+                    action,
+                    Some(idx),
+                    assigned,
+                    language,
+                    on_select_gesture,
+                    on_dismiss_picker,
+                )
+            });
+            let cb_toggle = on_toggle_picker.clone();
+            let cb_remove = on_remove.clone();
+            row = row.binding_chip(ShortcutBindingChipSpec {
+                canonical: gesture.short_key().to_string(),
+                label: gesture.display_label(language).into(),
+                recording: false,
+                dropdown,
+                on_click: Box::new(move |_, window, cx| {
+                    cb_toggle(&(action, Some(idx)), window, cx)
+                }),
+                on_remove: Box::new(move |_, window, cx| cb_remove(&(action, idx), window, cx)),
+            });
+        }
+    }
+
+    let can_append = !assigned.is_empty() && assigned.len() < LinkClickGesture::ALL.len();
+    let is_add_open = is_selecting_row && selecting_replace_idx.is_none() && can_append;
+    let add_dropdown = is_add_open.then(|| {
+        build_link_click_gesture_dropdown(
+            action,
+            None,
+            assigned,
+            language,
+            on_select_gesture,
+            on_dismiss_picker,
+        )
+    });
+    let cb_add = on_toggle_picker.clone();
+    let add_btn_id = gpui::ElementId::from(SharedString::from(format!("link-open-add-{key_id}")));
+    row = row.control(
+        AnimatedHorizontalReveal::new(
+            SharedString::from(format!("link-open-add-rev-{key_id}")),
+            can_append,
+            move || {
+                let btn = IconButton::new(add_btn_id.clone(), IconGlyph::Plus)
+                    .box_size(28.0)
+                    .icon_size(13.0)
+                    .active(is_add_open)
+                    .palette(palette)
+                    .on_click(move |_, window, cx| cb_add(&(action, None), window, cx));
+                if let Some(dd) = add_dropdown {
+                    div()
+                        .relative()
+                        .flex_shrink_0()
+                        .child(btn)
+                        .child(build_anchored_select_menu(
+                            &add_btn_id,
+                            dd.width_px,
+                            palette,
+                            dd.options,
+                            dd.on_dismiss,
+                        ))
+                        .into_any_element()
+                } else {
+                    btn.into_any_element()
+                }
+            },
+        )
+        .leading_gap_px(6.0),
+    );
+
+    let cb_reset = on_reset_action.clone();
+    let reset_btn_id = SharedString::from(format!("link-open-reset-{key_id}"));
+    row = row.end_control(
+        AnimatedHorizontalReveal::new(
+            SharedString::from(format!("link-open-reset-rev-{key_id}")),
+            !is_default,
+            move || {
+                IconButton::new(reset_btn_id, IconGlyph::RotateCw)
+                    .ghost()
+                    .box_size(28.0)
+                    .icon_size(13.0)
+                    .palette(palette)
+                    .on_click(move |_, window, cx| cb_reset(&action, window, cx))
+            },
+        )
+        .leading_gap_px(6.0),
+    );
+
+    if let LinkClickEditState::Conflict {
+        action: conflict_target,
+        conflicting_action,
+        pending,
+    } = link_click_edit
+        && *conflict_target == action
+    {
+        let gesture = match pending {
+            PendingLinkClickOp::Assign { gesture, .. } => *gesture,
+            PendingLinkClickOp::ResetAction {
+                conflicting_gesture,
+            } => *conflicting_gesture,
+        };
+        let message = language.format_shortcut_conflict(
+            gesture.display_label(language),
+            conflicting_action.title(language),
+        );
+        let cb_confirm = on_confirm_conflict.clone();
+        let cb_cancel = on_cancel_edit.clone();
+        row = row.conflict(ShortcutConflictBanner {
+            message: SharedString::from(message),
+            replace_id: SharedString::from(format!("link-open-conflict-replace-{key_id}")).into(),
+            replace_label: s.settings_shortcut_replace.into(),
+            on_replace: Box::new(move |_, window, cx| cb_confirm(window, cx)),
+            cancel_id: SharedString::from(format!("link-open-conflict-cancel-{key_id}")).into(),
+            cancel_label: s.settings_shortcut_cancel.into(),
+            on_cancel: Box::new(move |_, window, cx| cb_cancel(window, cx)),
+        });
+    }
+
+    row
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShortcutSettingsBlockSpec {
     Tabs {
@@ -408,369 +687,14 @@ pub(crate) const SHORTCUT_SETTINGS_BLOCKS: &[ShortcutSettingsBlockSpec] = &[
     },
 ];
 
-fn shortcut_group_title(group: ShortcutGroup, s: &vetra_core::UiStrings) -> &'static str {
+pub(super) fn shortcut_group_title(
+    group: ShortcutGroup,
+    s: &vetra_core::UiStrings,
+) -> &'static str {
     match group {
         ShortcutGroup::Tabs => s.settings_shortcuts_group_tabs,
         ShortcutGroup::NumberedTabs => s.settings_shortcuts_group_numbered_tabs,
         ShortcutGroup::NavigationAndWindow => s.settings_shortcuts_group_navigation,
-    }
-}
-
-pub fn normalize_settings_search_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut prev_space = true;
-    for ch in input.chars().flat_map(char::to_lowercase) {
-        let ch = if ch == 'ё' { 'е' } else { ch };
-        if ch.is_whitespace() {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
-}
-
-pub fn settings_search_matches(query: &str, fields: &[&str]) -> bool {
-    let norm_query = normalize_settings_search_text(query);
-    if norm_query.is_empty() {
-        return true;
-    }
-    let haystack = fields
-        .iter()
-        .map(|f| normalize_settings_search_text(f))
-        .collect::<Vec<_>>()
-        .join(" ");
-    norm_query.split(' ').all(|term| haystack.contains(term))
-}
-
-pub(super) struct SettingsSearchMatches {
-    pub general_language: bool,
-    pub general_animations: bool,
-    pub general_system_frame: bool,
-    pub general_history_retention: bool,
-    pub general_file: bool,
-    pub tabs_auto_hide: bool,
-    pub tabs_min_width: bool,
-    pub tabs_max_width: bool,
-    pub tabs_audio_icon_position: bool,
-    pub tabs_restore_on_startup: bool,
-    pub tabs_unload_bg_on_startup: bool,
-    pub tabs_idle_unload: bool,
-    pub tabs_auto_load: bool,
-    pub shortcut_actions: Vec<ShortcutAction>,
-    pub mouse_alt_click: bool,
-    pub mouse_close_tab: bool,
-    pub mouse_tab_menu: bool,
-    pub mouse_tab_drag: bool,
-    pub mouse_nav_history: bool,
-    pub mouse_bar_double_click: bool,
-    pub mouse_bar_drag_move: bool,
-    pub mouse_tab_bar_wheel: bool,
-    pub builtin_key_escape: bool,
-    pub builtin_key_scroll: bool,
-}
-
-impl SettingsSearchMatches {
-    pub fn has_general(&self) -> bool {
-        self.general_language
-            || self.general_animations
-            || self.general_system_frame
-            || self.general_history_retention
-            || self.general_file
-    }
-
-    pub fn has_tabs_appearance(&self) -> bool {
-        self.tabs_auto_hide
-            || self.tabs_min_width
-            || self.tabs_max_width
-            || self.tabs_audio_icon_position
-    }
-
-    pub fn has_tabs_behavior(&self) -> bool {
-        self.tabs_restore_on_startup
-            || self.tabs_unload_bg_on_startup
-            || self.tabs_idle_unload
-            || self.tabs_auto_load
-    }
-
-    pub fn has_tabs(&self) -> bool {
-        self.has_tabs_appearance() || self.has_tabs_behavior()
-    }
-
-    pub fn has_mouse(&self) -> bool {
-        self.mouse_alt_click
-            || self.mouse_close_tab
-            || self.mouse_tab_menu
-            || self.mouse_tab_drag
-            || self.mouse_nav_history
-            || self.mouse_bar_double_click
-            || self.mouse_bar_drag_move
-            || self.mouse_tab_bar_wheel
-    }
-
-    pub fn has_builtin_keys(&self) -> bool {
-        self.builtin_key_escape || self.builtin_key_scroll
-    }
-
-    pub fn has_shortcuts(&self) -> bool {
-        !self.shortcut_actions.is_empty() || self.has_mouse() || self.has_builtin_keys()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        !self.has_general() && !self.has_tabs() && !self.has_shortcuts()
-    }
-}
-
-pub(super) fn collect_settings_search_matches(
-    query: &str,
-    language: Language,
-    settings_path: &str,
-    shortcuts: &ShortcutBindings,
-) -> SettingsSearchMatches {
-    let s = language.strings();
-    let general_title = s.settings_section_general;
-    let tabs_title = s.settings_section_tabs;
-    let shortcuts_title = s.settings_section_shortcuts;
-
-    let mut shortcut_actions = Vec::new();
-    for &action in ShortcutAction::ALL {
-        let group_title = shortcut_group_title(action.group(), s);
-        let action_title = action.title(language);
-        let mut fields: Vec<String> = vec![
-            shortcuts_title.to_string(),
-            group_title.to_string(),
-            action_title.to_string(),
-        ];
-        for raw in shortcuts.shortcuts_for(action) {
-            fields.push(raw.clone());
-            if let Some(display) = format_shortcut_display(raw) {
-                fields.push(display);
-            }
-        }
-        let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
-        if settings_search_matches(query, &field_refs) {
-            shortcut_actions.push(action);
-        }
-    }
-
-    SettingsSearchMatches {
-        general_language: settings_search_matches(
-            query,
-            &[
-                general_title,
-                s.settings_language_title,
-                s.settings_language_description,
-                language.autonym(),
-            ],
-        ),
-        general_animations: settings_search_matches(
-            query,
-            &[
-                general_title,
-                s.settings_animations_title,
-                s.settings_animations_description,
-            ],
-        ),
-        general_system_frame: settings_search_matches(
-            query,
-            &[
-                general_title,
-                s.settings_system_window_frame_title,
-                s.settings_system_window_frame_description,
-            ],
-        ),
-        general_history_retention: {
-            let mut fields = vec![
-                general_title,
-                s.settings_history_retention_title,
-                s.settings_history_retention_description,
-            ];
-            for r in HistoryRetention::ALL {
-                fields.push(history_retention_label(r, language));
-            }
-            settings_search_matches(query, &fields)
-        },
-        general_file: settings_search_matches(
-            query,
-            &[general_title, s.settings_file_label, settings_path],
-        ),
-        tabs_auto_hide: settings_search_matches(
-            query,
-            &[
-                tabs_title,
-                s.settings_tabs_group_appearance,
-                s.settings_auto_hide_tabs_title,
-                s.settings_auto_hide_tabs_description,
-            ],
-        ),
-        tabs_min_width: settings_search_matches(
-            query,
-            &[
-                tabs_title,
-                s.settings_tabs_group_appearance,
-                s.settings_tab_min_width_title,
-                s.settings_tab_min_width_description,
-                s.settings_tab_min_width_auto,
-            ],
-        ),
-        tabs_max_width: settings_search_matches(
-            query,
-            &[
-                tabs_title,
-                s.settings_tabs_group_appearance,
-                s.settings_tab_max_width_title,
-                s.settings_tab_max_width_description,
-            ],
-        ),
-        tabs_audio_icon_position: {
-            let mut fields = vec![
-                tabs_title,
-                s.settings_tabs_group_appearance,
-                s.settings_tab_audio_icon_position_title,
-                s.settings_tab_audio_icon_position_description,
-            ];
-            for pos in TabAudioIconPosition::ALL {
-                fields.push(tab_audio_icon_position_label(pos, language));
-            }
-            settings_search_matches(query, &fields)
-        },
-        tabs_restore_on_startup: settings_search_matches(
-            query,
-            &[
-                tabs_title,
-                s.settings_tabs_group_behavior,
-                s.settings_restore_tabs_title,
-                s.settings_restore_tabs_description,
-            ],
-        ),
-        tabs_unload_bg_on_startup: settings_search_matches(
-            query,
-            &[
-                tabs_title,
-                s.settings_tabs_group_behavior,
-                s.settings_unload_bg_tabs_on_startup_title,
-                s.settings_unload_bg_tabs_on_startup_description,
-            ],
-        ),
-        tabs_idle_unload: {
-            let mut fields = vec![
-                tabs_title,
-                s.settings_tabs_group_behavior,
-                s.settings_idle_unload_title,
-                s.settings_idle_unload_description,
-            ];
-            for t in IdleUnloadTimeout::ALL {
-                fields.push(idle_unload_timeout_label(t, language));
-            }
-            settings_search_matches(query, &fields)
-        },
-        tabs_auto_load: settings_search_matches(
-            query,
-            &[
-                tabs_title,
-                s.settings_tabs_group_behavior,
-                s.settings_auto_load_unloaded_tabs_title,
-                s.settings_auto_load_unloaded_tabs_description,
-            ],
-        ),
-        shortcut_actions,
-        mouse_alt_click: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.settings_alt_click_toggle_tab_load_title,
-                s.settings_alt_click_toggle_tab_load_description,
-            ],
-        ),
-        mouse_close_tab: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.gesture_close_tab_title,
-                s.gesture_close_tab_badge,
-            ],
-        ),
-        mouse_tab_menu: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.gesture_tab_menu_title,
-                s.gesture_tab_menu_badge,
-            ],
-        ),
-        mouse_tab_drag: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.gesture_tab_drag_title,
-                s.gesture_tab_drag_badge,
-            ],
-        ),
-        mouse_nav_history: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.gesture_nav_history_title,
-                s.gesture_nav_history_badge,
-            ],
-        ),
-        mouse_bar_double_click: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.gesture_bar_double_click_title,
-                s.gesture_bar_double_click_badge,
-            ],
-        ),
-        mouse_bar_drag_move: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.gesture_bar_drag_move_title,
-                s.gesture_bar_drag_move_badge,
-            ],
-        ),
-        mouse_tab_bar_wheel: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.gesture_tab_bar_wheel_title,
-                s.gesture_tab_bar_wheel_badge,
-            ],
-        ),
-        builtin_key_escape: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_builtin_keys,
-                s.builtin_key_escape_title,
-                s.builtin_key_escape_badge,
-            ],
-        ),
-        builtin_key_scroll: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_builtin_keys,
-                s.builtin_key_scroll_title,
-                s.builtin_key_scroll_badge,
-            ],
-        ),
     }
 }
 
@@ -801,6 +725,8 @@ pub fn render_settings_page(
         middle_click_close_tab,
         tab_drag_reorder,
         tab_bar_wheel_scroll,
+        link_clicks,
+        link_click_edit,
         tab_min_width_lower_px,
         tab_min_width,
         tab_max_width_px,
@@ -844,6 +770,13 @@ pub fn render_settings_page(
         on_toggle_middle_click_close_tab,
         on_toggle_tab_drag_reorder,
         on_toggle_tab_bar_wheel_scroll,
+        on_toggle_link_click_picker,
+        on_dismiss_link_click_picker,
+        on_select_link_click_gesture,
+        on_remove_link_click_gesture,
+        on_reset_link_click_action,
+        on_confirm_link_click_conflict,
+        on_cancel_link_click_edit,
         on_change_tab_min_width,
         on_change_tab_max_width,
         on_start_record_shortcut,
@@ -1010,7 +943,13 @@ pub fn render_settings_page(
 
     let section_body = {
         let matches = if is_searching {
-            collect_settings_search_matches(&search_query, language, &settings_path, &shortcuts)
+            collect_settings_search_matches_with_links(
+                &search_query,
+                language,
+                &settings_path,
+                &shortcuts,
+                &link_clicks,
+            )
         } else {
             SettingsSearchMatches {
                 general_language: active_section == SettingsSection::General,
@@ -1029,6 +968,11 @@ pub fn render_settings_page(
                 tabs_auto_load: active_section == SettingsSection::TabsAndPanels,
                 shortcut_actions: if active_section == SettingsSection::Shortcuts {
                     ShortcutAction::ALL.to_vec()
+                } else {
+                    Vec::new()
+                },
+                mouse_link_actions: if active_section == SettingsSection::Shortcuts {
+                    LinkOpenAction::ALL.to_vec()
                 } else {
                     Vec::new()
                 },
@@ -1057,6 +1001,7 @@ pub fn render_settings_page(
         let has_shortcuts = matches.has_shortcuts();
         let has_mouse = matches.has_mouse();
         let has_builtin_keys = matches.has_builtin_keys();
+        let mouse_link_action_matches = matches.mouse_link_actions.clone();
         let mouse_alt_click_match = matches.mouse_alt_click;
         let mouse_close_tab_match = matches.mouse_close_tab;
         let mouse_tab_menu_match = matches.mouse_tab_menu;
@@ -1076,6 +1021,14 @@ pub fn render_settings_page(
         let cancel_rc: WindowActionCallback = Rc::new(move |window, cx| {
             let dummy = gpui::ClickEvent::default();
             on_cancel_shortcut_edit(&dummy, window, cx);
+        });
+        let confirm_link_rc: WindowActionCallback = Rc::new(move |window, cx| {
+            let dummy = gpui::ClickEvent::default();
+            on_confirm_link_click_conflict(&dummy, window, cx);
+        });
+        let cancel_link_rc: WindowActionCallback = Rc::new(move |window, cx| {
+            let dummy = gpui::ClickEvent::default();
+            on_cancel_link_click_edit(&dummy, window, cx);
         });
 
         let show_restore_tabs_row =
@@ -1448,7 +1401,7 @@ pub fn render_settings_page(
         .fast(true);
 
         let matched_set: HashSet<ShortcutAction> = matches.shortcut_actions.into_iter().collect();
-        let all_shortcuts_default = shortcuts.is_all_default();
+        let all_shortcuts_default = shortcuts.is_all_default() && link_clicks.is_all_default();
         let shortcuts_section =
             AnimatedCollapse::new("search-section-shortcuts", has_shortcuts, move || {
                 let mut header_row = div()
@@ -1706,7 +1659,7 @@ pub fn render_settings_page(
                                 .text_color(palette.text_strong)
                                 .child(label)
                         };
-                        div()
+                        let mut mouse_col = div()
                             .w_full()
                             .pt(px(6.0))
                             .pb(px(10.0))
@@ -1717,7 +1670,38 @@ pub fn render_settings_page(
                                     SectionHeader::new(s.settings_shortcuts_group_mouse)
                                         .palette(palette),
                                 ),
-                            )
+                            );
+
+                        for &action in LinkOpenAction::ALL {
+                            let row_visible = mouse_link_action_matches.contains(&action);
+                            let lc = link_clicks.clone();
+                            let le = link_click_edit.clone();
+                            let tog_cb = on_toggle_link_click_picker.clone();
+                            let dis_cb = on_dismiss_link_click_picker.clone();
+                            let sel_cb = on_select_link_click_gesture.clone();
+                            let rem_cb = on_remove_link_click_gesture.clone();
+                            let res_cb = on_reset_link_click_action.clone();
+                            let cfm_cb = confirm_link_rc.clone();
+                            let can_cb = cancel_link_rc.clone();
+                            let collapse_id = SharedString::from(format!(
+                                "search-mouse-link-action-{}",
+                                action.config_key()
+                            ));
+                            mouse_col = mouse_col.child(
+                                AnimatedCollapse::new(collapse_id, row_visible, move || {
+                                    div()
+                                        .w_full()
+                                        .pb(px(10.0))
+                                        .child(build_link_click_action_row(
+                                            action, &lc, &le, language, palette, &tog_cb, &dis_cb,
+                                            &sel_cb, &rem_cb, &res_cb, &cfm_cb, &can_cb,
+                                        ))
+                                })
+                                .fast(true),
+                            );
+                        }
+
+                        mouse_col
                             .child(
                                 AnimatedCollapse::new(
                                     "search-mouse-row-alt-click",

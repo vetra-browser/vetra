@@ -827,6 +827,7 @@ impl VetraWindow {
                     tab_id,
                     url,
                     activate,
+                    gesture,
                     popup_window,
                 } => {
                     if let Some(spec) = popup_window {
@@ -891,20 +892,122 @@ impl VetraWindow {
                         )
                         .detach();
                     } else {
-                        self.state.insert_live_tab_after(
-                            tab_id,
-                            Some(source_tab_id),
-                            url,
-                            activate,
-                        );
-                        if self.settings.animations {
-                            self.opening_tabs.insert(tab_id, None);
-                        }
-                        if activate {
-                            self.sync_active_tab_with_engine();
+                        let resolved_disposition = match gesture {
+                            Some(g) => self
+                                .settings
+                                .link_clicks
+                                .action_for(g)
+                                .map(OpenTabDisposition::from_link_open_action),
+                            None => Some(if activate {
+                                OpenTabDisposition::ForegroundTab
+                            } else {
+                                OpenTabDisposition::BackgroundTab
+                            }),
+                        };
+                        let Some(effective_disposition) = resolved_disposition else {
+                            let _ = self.engine.unload_tab(tab_id);
+                            continue;
+                        };
+                        if effective_disposition == OpenTabDisposition::NewWindow {
+                            let mut tab = Tab::new_localized(tab_id, url, self.settings.language);
+                            tab.parent = Some(source_tab_id);
+                            tab.lifecycle = TabLifecycle::Active;
+                            tab.begin_engine_session();
+                            self.open_new_regular_window(
+                                Some(tab),
+                                Vec::new(),
+                                true,
+                                false,
+                                Some(window),
+                                cx,
+                            );
+                        } else {
+                            let eff_activate =
+                                effective_disposition == OpenTabDisposition::ForegroundTab;
+                            if self.is_popup_window {
+                                let regular_target = self
+                                    .window_hub
+                                    .borrow()
+                                    .windows
+                                    .iter()
+                                    .rev()
+                                    .find(|w| !w.is_popup)
+                                    .map(|w| (w.host_id, w.handle, w.hwnd_raw));
+                                if let Some((target_host, target_handle, target_hwnd)) =
+                                    regular_target
+                                {
+                                    let _ = self.engine.transfer_tab(tab_id, target_host);
+                                    cx.spawn(async move |_this, cx| {
+                                        let _ = target_handle.update(cx, |target, _win, cx| {
+                                            let anchor = target.state.active_tab;
+                                            target.insert_adopted_live_popup_tab(
+                                                tab_id,
+                                                anchor,
+                                                url,
+                                                eff_activate,
+                                                cx,
+                                            );
+                                        });
+                                        if eff_activate
+                                            && !is_background_test_mode()
+                                            && target_hwnd != 0
+                                        {
+                                            activate_browser_window(target_hwnd);
+                                        }
+                                    })
+                                    .detach();
+                                } else {
+                                    let mut tab =
+                                        Tab::new_localized(tab_id, url, self.settings.language);
+                                    tab.parent = Some(source_tab_id);
+                                    tab.lifecycle = TabLifecycle::Active;
+                                    tab.begin_engine_session();
+                                    self.open_new_regular_window(
+                                        Some(tab),
+                                        Vec::new(),
+                                        eff_activate,
+                                        false,
+                                        Some(window),
+                                        cx,
+                                    );
+                                }
+                            } else {
+                                self.insert_adopted_live_popup_tab(
+                                    tab_id,
+                                    Some(source_tab_id),
+                                    url,
+                                    eff_activate,
+                                    cx,
+                                );
+                            }
                         }
                     }
                     needs_redraw = true;
+                }
+                EngineEvent::OpenUrlFromTab {
+                    source_tab_id,
+                    url,
+                    disposition,
+                    gesture,
+                } => {
+                    let resolved_disposition = match gesture {
+                        Some(g) => self
+                            .settings
+                            .link_clicks
+                            .action_for(g)
+                            .map(OpenTabDisposition::from_link_open_action),
+                        None => Some(disposition),
+                    };
+                    if let Some(effective_disposition) = resolved_disposition {
+                        self.open_url_from_link(
+                            Some(source_tab_id),
+                            url,
+                            effective_disposition,
+                            Some(window),
+                            cx,
+                        );
+                        needs_redraw = true;
+                    }
                 }
                 EngineEvent::HotkeyIntercepted { shortcut } => {
                     if let ShortcutEditState::Recording {

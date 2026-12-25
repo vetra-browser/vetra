@@ -335,20 +335,53 @@ impl VetraWindow {
                             this.select_state.dismiss();
                             this.request_clear_history_range(window, cx);
                         })),
-                        on_open_settings: Box::new(cx.listener(|this, _, _, cx| {
-                            this.settings_section = SettingsSection::General;
-                            this.open_internal_tab(InternalPage::Settings, cx);
-                        })),
+                        on_open_settings: Box::new(cx.listener(
+                            |this, &disp: &LinkClickDisposition, window, cx| {
+                                match disp.resolve_link_click(&this.settings.link_clicks, None) {
+                                    ResolvedLinkClick::Open(open_disp) => {
+                                        this.settings_section = SettingsSection::General;
+                                        this.open_url_from_link(
+                                            this.state.active_tab,
+                                            InternalPage::Settings.url().to_string(),
+                                            open_disp,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    }
+                                    ResolvedLinkClick::Default => {
+                                        this.settings_section = SettingsSection::General;
+                                        this.open_internal_tab(InternalPage::Settings, cx);
+                                    }
+                                    ResolvedLinkClick::Ignored => {}
+                                }
+                            },
+                        )),
                         on_open_entry: Rc::new(cx.listener(
-                            |this, (url, in_new_tab): &(String, bool), _, cx| {
-                                if *in_new_tab {
-                                    this.open_new_tab_after(this.state.active_tab, url.clone(), cx);
-                                } else if let Some(active_id) = this.state.active_tab {
-                                    this.address.input.set_text(url.clone());
-                                    this.address.blur();
-                                    this.navigate_tab_normalized(active_id, url.clone(), Some(cx));
-                                    this.sync_session_persistence(Instant::now(), false);
-                                    cx.notify();
+                            |this, (url, disp): &(String, LinkClickDisposition), window, cx| {
+                                match disp.resolve_link_click(&this.settings.link_clicks, None) {
+                                    ResolvedLinkClick::Open(open_disp) => {
+                                        this.open_url_from_link(
+                                            this.state.active_tab,
+                                            url.clone(),
+                                            open_disp,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    }
+                                    ResolvedLinkClick::Default => {
+                                        if let Some(active_id) = this.state.active_tab {
+                                            this.address.input.set_text(url.clone());
+                                            this.address.blur();
+                                            this.navigate_tab_normalized(
+                                                active_id,
+                                                url.clone(),
+                                                Some(cx),
+                                            );
+                                            this.sync_session_persistence(Instant::now(), false);
+                                            cx.notify();
+                                        }
+                                    }
+                                    ResolvedLinkClick::Ignored => {}
                                 }
                             },
                         )),
@@ -435,6 +468,8 @@ impl VetraWindow {
                         middle_click_close_tab: self.settings.middle_click_close_tab,
                         tab_drag_reorder: self.settings.tab_drag_reorder,
                         tab_bar_wheel_scroll: self.settings.tab_bar_wheel_scroll,
+                        link_clicks: self.settings.link_clicks.clone(),
+                        link_click_edit: self.link_click_edit.clone(),
                         tab_min_width_lower_px: resolve_theme_min_tab_width_px(&self.stylesheet),
                         tab_min_width: self.settings.tab_min_width,
                         tab_max_width_px: self.settings.tab_max_width_px,
@@ -469,6 +504,14 @@ impl VetraWindow {
                                 &this.settings_scroll,
                                 &this.settings_smooth_scroll,
                             );
+                            if switched
+                                || matches!(
+                                    this.link_click_edit,
+                                    LinkClickEditState::Selecting { .. }
+                                )
+                            {
+                                this.link_click_edit = LinkClickEditState::Idle;
+                            }
                             if had_search && !switched {
                                 this.reset_settings_scroll();
                             }
@@ -481,6 +524,12 @@ impl VetraWindow {
                                 if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. })
                                 {
                                     this.shortcut_edit = ShortcutEditState::Idle;
+                                }
+                                if matches!(
+                                    this.link_click_edit,
+                                    LinkClickEditState::Selecting { .. }
+                                ) {
+                                    this.link_click_edit = LinkClickEditState::Idle;
                                 }
                                 this.focus_handle.focus(window, cx);
                                 let _ = this.engine.focus_host();
@@ -509,6 +558,7 @@ impl VetraWindow {
                             this.settings_search.caret_active_at = Instant::now();
                             this.select_state.dismiss();
                             this.shortcut_edit = ShortcutEditState::Idle;
+                            this.link_click_edit = LinkClickEditState::Idle;
                             this.reset_settings_scroll();
                             this.focus_handle.focus(window, cx);
                             let _ = this.engine.focus_host();
@@ -522,6 +572,7 @@ impl VetraWindow {
                             this.address.blur();
                             this.settings_search.blur();
                             this.shortcut_edit = ShortcutEditState::Idle;
+                            this.link_click_edit = LinkClickEditState::Idle;
                             this.focus_handle.focus(window, cx);
                             this.select_state.toggle("setting-language-select");
                             cx.notify();
@@ -561,6 +612,7 @@ impl VetraWindow {
                                 this.address.blur();
                                 this.settings_search.blur();
                                 this.shortcut_edit = ShortcutEditState::Idle;
+                                this.link_click_edit = LinkClickEditState::Idle;
                                 this.focus_handle.focus(window, cx);
                                 this.select_state.toggle("setting-history-retention-select");
                                 cx.notify();
@@ -588,6 +640,7 @@ impl VetraWindow {
                                 this.address.blur();
                                 this.settings_search.blur();
                                 this.shortcut_edit = ShortcutEditState::Idle;
+                                this.link_click_edit = LinkClickEditState::Idle;
                                 this.focus_handle.focus(window, cx);
                                 this.select_state.toggle("setting-tab-audio-icon-select");
                                 cx.notify();
@@ -617,6 +670,7 @@ impl VetraWindow {
                                 this.address.blur();
                                 this.settings_search.blur();
                                 this.shortcut_edit = ShortcutEditState::Idle;
+                                this.link_click_edit = LinkClickEditState::Idle;
                                 this.focus_handle.focus(window, cx);
                                 this.select_state.toggle("setting-idle-unload-select");
                                 cx.notify();
@@ -655,6 +709,92 @@ impl VetraWindow {
                         on_toggle_tab_bar_wheel_scroll: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_tab_bar_wheel_scroll(!this.settings.tab_bar_wheel_scroll, cx);
                         })),
+                        on_toggle_link_click_picker: Rc::new(cx.listener(
+                            |this, &(action, replace_index), window, cx| {
+                                this.address.blur();
+                                this.settings_search.blur();
+                                this.select_state.dismiss();
+                                this.shortcut_edit = ShortcutEditState::Idle;
+                                this.focus_handle.focus(window, cx);
+                                let next = LinkClickEditState::Selecting {
+                                    action,
+                                    replace_index,
+                                };
+                                if this.link_click_edit == next {
+                                    this.link_click_edit = LinkClickEditState::Idle;
+                                } else {
+                                    this.link_click_edit = next;
+                                }
+                                cx.notify();
+                            },
+                        )),
+                        on_dismiss_link_click_picker: Rc::new(cx.listener(|this, _, _, cx| {
+                            if matches!(this.link_click_edit, LinkClickEditState::Selecting { .. })
+                            {
+                                this.link_click_edit = LinkClickEditState::Idle;
+                                cx.notify();
+                            }
+                        })),
+                        on_select_link_click_gesture: Rc::new(cx.listener(
+                            |this, &(action, replace_index, gesture), _, cx| {
+                                match select_link_click_gesture(
+                                    &mut this.link_click_edit,
+                                    &mut this.settings.link_clicks,
+                                    action,
+                                    replace_index,
+                                    gesture,
+                                ) {
+                                    LinkClickSelectOutcome::SavedAndChanged => {
+                                        this.persist_and_sync_settings(cx);
+                                        cx.notify();
+                                    }
+                                    LinkClickSelectOutcome::NoChange
+                                    | LinkClickSelectOutcome::ConflictPending => {
+                                        cx.notify();
+                                    }
+                                }
+                            },
+                        )),
+                        on_remove_link_click_gesture: Rc::new(cx.listener(
+                            |this, &(action, index), _, cx| {
+                                this.link_click_edit = LinkClickEditState::Idle;
+                                if this.settings.link_clicks.remove_gesture_at(action, index) {
+                                    this.persist_and_sync_settings(cx);
+                                }
+                                cx.notify();
+                            },
+                        )),
+                        on_reset_link_click_action: Rc::new(cx.listener(|this, &action, _, cx| {
+                            match reset_link_click_action(
+                                &mut this.link_click_edit,
+                                &mut this.settings.link_clicks,
+                                action,
+                            ) {
+                                LinkClickSelectOutcome::SavedAndChanged => {
+                                    this.persist_and_sync_settings(cx);
+                                    cx.notify();
+                                }
+                                LinkClickSelectOutcome::NoChange
+                                | LinkClickSelectOutcome::ConflictPending => {
+                                    cx.notify();
+                                }
+                            }
+                        })),
+                        on_confirm_link_click_conflict: Box::new(cx.listener(|this, _, _, cx| {
+                            if confirm_pending_link_click_conflict(
+                                &mut this.link_click_edit,
+                                &mut this.settings.link_clicks,
+                            ) {
+                                this.persist_and_sync_settings(cx);
+                            }
+                            cx.notify();
+                        })),
+                        on_cancel_link_click_edit: Box::new(cx.listener(|this, _, _, cx| {
+                            if this.link_click_edit != LinkClickEditState::Idle {
+                                this.link_click_edit = LinkClickEditState::Idle;
+                                cx.notify();
+                            }
+                        })),
                         on_change_tab_min_width: Rc::new(cx.listener(
                             |this, event: &SliderChangeEvent, _window, cx| {
                                 this.set_tab_min_width(event.value, event.is_dragging, cx);
@@ -670,6 +810,7 @@ impl VetraWindow {
                                 this.address.blur();
                                 this.settings_search.blur();
                                 this.select_state.dismiss();
+                                this.link_click_edit = LinkClickEditState::Idle;
                                 this.shortcut_edit = ShortcutEditState::Recording {
                                     action,
                                     replace_index,
@@ -711,8 +852,17 @@ impl VetraWindow {
                         )),
                         on_reset_all_shortcuts: Box::new(cx.listener(|this, _, _, cx| {
                             this.shortcut_edit = ShortcutEditState::Idle;
-                            this.settings.shortcuts.reset_all();
-                            this.persist_and_sync_shortcuts(cx);
+                            this.link_click_edit = LinkClickEditState::Idle;
+                            if !are_all_shortcuts_and_link_clicks_default(
+                                &this.settings.shortcuts,
+                                &this.settings.link_clicks,
+                            ) {
+                                this.settings.shortcuts.reset_all();
+                                this.settings.link_clicks.reset_all();
+                                this.persist_and_sync_shortcuts(cx);
+                            } else {
+                                cx.notify();
+                            }
                         })),
                         on_confirm_shortcut_conflict: Box::new(cx.listener(|this, _, _, cx| {
                             if confirm_pending_shortcut_conflict(
@@ -765,15 +915,44 @@ impl VetraWindow {
                         profile_dir,
                     };
                     let about_actions = AboutPageActions {
-                        on_open_author_url: Box::new(cx.listener(|this, _, _, cx| {
-                            this.open_new_tab(APP_AUTHOR_URL.to_string(), cx);
-                        })),
+                        on_open_author_url: Box::new(cx.listener(
+                            |this, &disp: &LinkClickDisposition, window, cx| {
+                                if let ResolvedLinkClick::Open(open_disp) = disp.resolve_link_click(
+                                    &this.settings.link_clicks,
+                                    Some(OpenTabDisposition::ForegroundTab),
+                                ) {
+                                    this.open_url_from_link(
+                                        this.state.active_tab,
+                                        APP_AUTHOR_URL.to_string(),
+                                        open_disp,
+                                        Some(window),
+                                        cx,
+                                    );
+                                }
+                            },
+                        )),
                         on_open_profile_dir: Box::new(cx.listener(|this, _, _, cx| {
                             this.open_profile_directory(cx);
                         })),
-                        on_open_credits: Box::new(cx.listener(|this, _, _, cx| {
-                            this.open_internal_tab(InternalPage::Credits, cx);
-                        })),
+                        on_open_credits: Box::new(cx.listener(
+                            |this, &disp: &LinkClickDisposition, window, cx| {
+                                match disp.resolve_link_click(&this.settings.link_clicks, None) {
+                                    ResolvedLinkClick::Open(open_disp) => {
+                                        this.open_url_from_link(
+                                            this.state.active_tab,
+                                            InternalPage::Credits.url().to_string(),
+                                            open_disp,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    }
+                                    ResolvedLinkClick::Default => {
+                                        this.open_internal_tab(InternalPage::Credits, cx);
+                                    }
+                                    ResolvedLinkClick::Ignored => {}
+                                }
+                            },
+                        )),
                     };
                     container
                         .child(page_overlay.child(render_about_page(about_data, about_actions)))
@@ -793,9 +972,22 @@ impl VetraWindow {
                         expanded_ids: self.credits_expanded.clone(),
                     };
                     let credits_actions = CreditsPageActions {
-                        on_open_url: Rc::new(cx.listener(|this, url: &str, _, cx| {
-                            this.open_new_tab(url.to_string(), cx);
-                        })),
+                        on_open_url: Rc::new(cx.listener(
+                            |this, (url, disp): &(String, LinkClickDisposition), window, cx| {
+                                if let ResolvedLinkClick::Open(open_disp) = disp.resolve_link_click(
+                                    &this.settings.link_clicks,
+                                    Some(OpenTabDisposition::ForegroundTab),
+                                ) {
+                                    this.open_url_from_link(
+                                        this.state.active_tab,
+                                        url.clone(),
+                                        open_disp,
+                                        Some(window),
+                                        cx,
+                                    );
+                                }
+                            },
+                        )),
                         on_toggle_section: Rc::new(cx.listener(|this, section_id: &str, _, cx| {
                             if !this.credits_expanded.remove(section_id) {
                                 this.credits_expanded.insert(section_id.to_string());

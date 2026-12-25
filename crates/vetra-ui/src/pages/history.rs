@@ -1,6 +1,6 @@
 use gpui::{
-    App, ClickEvent, IntoElement, MouseButton, MouseUpEvent, RenderImage, ScrollHandle, ShapedLine,
-    SharedString, Window, div, img, prelude::*, px,
+    App, ClickEvent, IntoElement, MouseButton, RenderImage, ScrollHandle, ShapedLine, SharedString,
+    Window, div, img, prelude::*, px,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -14,13 +14,14 @@ use super::{PageShellConfig, SelectDismissHandler, page_shell};
 use crate::motion::{InteractiveMotion, apply_press_tint, lerp_hsla, spatial_fast_spring};
 use crate::widgets::{
     AnimatedCollapse, Button, ButtonSize, ButtonVariant, Checkbox, ClickHandler, IconGlyph,
-    SearchInput, Select, SelectOption, SmoothScrollHandle, TextInputMouseDownHandler, TextLink,
-    UiPalette, VectorIcon,
+    LinkClickDisposition, LinkClickHandler, SearchInput, Select, SelectOption, SmoothScrollHandle,
+    TextInputMouseDownHandler, TextLink, UiPalette, VectorIcon,
 };
 
 pub type HistoryRetentionSelectHandler = Rc<dyn Fn(&HistoryRetention, &mut Window, &mut App)>;
 pub type HistoryClearRangeSelectHandler = Rc<dyn Fn(&HistoryClearRange, &mut Window, &mut App)>;
-pub type OpenHistoryEntryHandler = Rc<dyn Fn(&(String, bool), &mut Window, &mut App)>;
+pub type OpenHistoryEntryHandler =
+    Rc<dyn Fn(&(String, LinkClickDisposition), &mut Window, &mut App)>;
 pub type ToggleHistoryEntryHandler = Rc<dyn Fn(&(HistoryEntryId, bool), &mut Window, &mut App)>;
 pub type ToggleHistoryDayGroupHandler = Rc<dyn Fn(&Vec<HistoryEntryId>, &mut Window, &mut App)>;
 
@@ -184,7 +185,7 @@ pub struct HistoryPageActions {
     pub on_dismiss_clear_range_select: SelectDismissHandler,
     pub on_select_clear_range: HistoryClearRangeSelectHandler,
     pub on_request_clear_range: ClickHandler,
-    pub on_open_settings: ClickHandler,
+    pub on_open_settings: LinkClickHandler,
     pub on_open_entry: OpenHistoryEntryHandler,
     pub on_toggle_entry: ToggleHistoryEntryHandler,
     pub on_toggle_day_group: ToggleHistoryDayGroupHandler,
@@ -321,7 +322,7 @@ pub fn render_history_page(data: HistoryPageData, actions: HistoryPageActions) -
                 .child(
                     TextLink::new("history-open-settings-link", s.history_open_settings_link)
                         .palette(palette)
-                        .on_click(on_open_settings),
+                        .on_link_click(on_open_settings),
                 )
         },
     )
@@ -560,17 +561,14 @@ pub fn render_history_page(data: HistoryPageData, actions: HistoryPageActions) -
                         .flex_row()
                         .items_center()
                         .gap(px(10.0))
-                        .on_mouse_down(MouseButton::Middle, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_mouse_up(MouseButton::Middle, move |_: &MouseUpEvent, window, cx| {
-                            cx.stop_propagation();
-                            open_mid_cb(&(mid_url.clone(), true), window, cx);
+                        .on_aux_click(move |event: &ClickEvent, window, cx| {
+                            if let Some(disp) = LinkClickDisposition::from_aux_click(event) {
+                                open_mid_cb(&(mid_url.clone(), disp), window, cx);
+                            }
                         })
                         .on_click(move |event: &ClickEvent, window, cx| {
-                            let mods = event.modifiers();
-                            let in_new_tab = mods.control || mods.platform;
-                            open_cb(&(click_url.clone(), in_new_tab), window, cx);
+                            let disp = LinkClickDisposition::from_primary_click(event);
+                            open_cb(&(click_url.clone(), disp), window, cx);
                         });
 
                     if paint_bg {
@@ -635,6 +633,7 @@ pub fn render_history_page(data: HistoryPageData, actions: HistoryPageActions) -
                         )
                 })
                 .active(is_selected)
+                .middle_pressable(true)
                 .active_spring(Some(spatial_fast_spring()));
 
                 rows_col = rows_col.child(row_el);

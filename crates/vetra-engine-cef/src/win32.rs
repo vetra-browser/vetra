@@ -4,15 +4,31 @@ use vetra_engine::ViewportRect;
 #[cfg(target_os = "windows")]
 use cef::{ImplBrowser, ImplBrowserHost};
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Foundation::HWND;
+use std::cell::Cell;
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetFocus};
+use std::time::{Duration, Instant};
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetActiveWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+    VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
+};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsChild, IsWindow, SW_HIDE, SW_SHOWNA,
+    CallNextHookEx, DestroyWindow, GWL_STYLE, GetWindowLongPtrW, GetWindowThreadProcessId,
+    HC_ACTION, HHOOK, HWND_TOP, IsChild, IsWindow, MSG, PM_REMOVE, SW_HIDE, SW_SHOWNA,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SetParent, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WS_CLIPSIBLINGS, WS_VISIBLE,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_GETMESSAGE, WM_KEYDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_SYSKEYDOWN, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecordedMouseGesture {
+    pub(crate) is_middle: bool,
+    pub(crate) ctrl: bool,
+    pub(crate) shift: bool,
+}
 
 #[cfg(target_os = "windows")]
 fn browser_child_hwnd(browser: &Browser) -> Option<HWND> {
@@ -332,5 +348,139 @@ pub(crate) fn destroy_child_hwnds(hwnds: Vec<usize>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+const MK_SHIFT_FLAG: usize = 0x0004;
+#[cfg(target_os = "windows")]
+const MK_CONTROL_FLAG: usize = 0x0008;
+#[cfg(target_os = "windows")]
+const RECENT_MOUSE_CLICK_MAX_AGE: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "windows")]
+thread_local! {
+    static MOUSE_GESTURE_HOOK: Cell<isize> = const { Cell::new(0) };
+    static LAST_MOUSE_CLICK: Cell<Option<(usize, RecordedMouseGesture, Instant)>> = const { Cell::new(None) };
+}
+
+#[cfg(target_os = "windows")]
+const fn is_modifier_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_SHIFT
+            | VK_LSHIFT
+            | VK_RSHIFT
+            | VK_CONTROL
+            | VK_LCONTROL
+            | VK_RCONTROL
+            | VK_MENU
+            | VK_LMENU
+            | VK_RMENU
+    )
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn mouse_gesture_getmsg_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HC_ACTION as i32 && (wparam as u32 & PM_REMOVE) != 0 && lparam != 0 {
+        let msg = unsafe { &*(lparam as *const MSG) };
+        if msg.message == WM_LBUTTONUP || msg.message == WM_MBUTTONUP {
+            let is_middle = msg.message == WM_MBUTTONUP;
+            let ctrl = (msg.wParam & MK_CONTROL_FLAG) != 0
+                || unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+            let shift =
+                (msg.wParam & MK_SHIFT_FLAG) != 0 || unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+            LAST_MOUSE_CLICK.with(|slot| {
+                slot.set(Some((
+                    msg.hwnd as usize,
+                    RecordedMouseGesture {
+                        is_middle,
+                        ctrl,
+                        shift,
+                    },
+                    Instant::now(),
+                )));
+            });
+        } else if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
+            let vk = msg.wParam as u16;
+            if !is_modifier_vk(vk) {
+                LAST_MOUSE_CLICK.with(|slot| slot.set(None));
+            }
+        }
+    }
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+pub(crate) fn ensure_mouse_gesture_hook(anchor: cef::sys::cef_window_handle_t) {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = anchor.0 as HWND;
+        if hwnd.is_null() || MOUSE_GESTURE_HOOK.with(Cell::get) != 0 {
+            return;
+        }
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
+        if tid != 0 {
+            let hook = unsafe {
+                SetWindowsHookExW(
+                    WH_GETMESSAGE,
+                    Some(mouse_gesture_getmsg_proc),
+                    std::ptr::null_mut(),
+                    tid,
+                )
+            };
+            if !hook.is_null() {
+                MOUSE_GESTURE_HOOK.with(|slot| slot.set(hook as isize));
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = anchor;
+    }
+}
+
+pub(crate) fn uninstall_mouse_gesture_hook() {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = MOUSE_GESTURE_HOOK.with(|slot| slot.replace(0));
+        LAST_MOUSE_CLICK.with(|slot| slot.set(None));
+        if raw != 0 {
+            unsafe {
+                let _ = UnhookWindowsHookEx(raw as HHOOK);
+            }
+        }
+    }
+}
+
+pub(crate) fn take_recent_mouse_gesture_for_browser(
+    browser: Option<&Browser>,
+) -> Option<RecordedMouseGesture> {
+    #[cfg(target_os = "windows")]
+    {
+        let browser = browser?;
+        let cef_hwnd = browser_child_hwnd(browser)?;
+        LAST_MOUSE_CLICK.with(|slot| {
+            let (raw_hwnd, gesture, at) = slot.get()?;
+            if at.elapsed() > RECENT_MOUSE_CLICK_MAX_AGE {
+                slot.set(None);
+                return None;
+            }
+            let click_hwnd = raw_hwnd as HWND;
+            if click_hwnd == cef_hwnd || unsafe { IsChild(cef_hwnd, click_hwnd) } != 0 {
+                slot.set(None);
+                Some(gesture)
+            } else {
+                None
+            }
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = browser;
+        None
     }
 }

@@ -5,8 +5,8 @@ mod window;
 
 pub(crate) use input::{
     ClientCursorPoll, any_mouse_button_down, capture_cursor_screen_pos, client_point_to_screen_px,
-    is_point_inside_hwnd_rect, left_mouse_button_down, poll_client_cursor_logical,
-    screen_point_to_client_logical,
+    is_point_inside_hwnd_rect, left_mouse_button_down, middle_mouse_button_down,
+    poll_client_cursor_logical, screen_point_to_client_logical,
 };
 #[cfg(all(test, target_os = "windows"))]
 pub(crate) use popups::ensure_noactivate_popup_hwnd;

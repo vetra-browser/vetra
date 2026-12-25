@@ -469,10 +469,22 @@ pub(crate) struct ShortcutChipVisuals {
     pub remove_opacity: f32,
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_shortcut_chip_visuals(
     p: UiPalette,
     muted: bool,
     has_remove_action: bool,
+    frame: MotionFrame,
+    change_pulse: f32,
+) -> ShortcutChipVisuals {
+    resolve_shortcut_chip_visuals_with_menu(p, muted, has_remove_action, false, frame, change_pulse)
+}
+
+pub(crate) fn resolve_shortcut_chip_visuals_with_menu(
+    p: UiPalette,
+    muted: bool,
+    has_remove_action: bool,
+    keep_remove_when_active: bool,
     frame: MotionFrame,
     change_pulse: f32,
 ) -> ShortcutChipVisuals {
@@ -500,10 +512,12 @@ pub(crate) fn resolve_shortcut_chip_visuals(
     );
     let outer_border = lerp_hsla(p.control_border, p.accent_border, border_emph);
 
-    let rem_vis = if has_remove_action {
-        (1.0 - active_t).clamp(0.0, 1.0)
-    } else {
+    let rem_vis = if !has_remove_action {
         0.0
+    } else if keep_remove_when_active {
+        1.0
+    } else {
+        (1.0 - active_t).clamp(0.0, 1.0)
     };
     ShortcutChipVisuals {
         bg,
@@ -708,6 +722,7 @@ pub struct ShortcutChip {
     id: ElementId,
     label: SharedString,
     recording: bool,
+    menu_open: bool,
     muted: bool,
     palette: UiPalette,
     on_click: Option<ClickHandler>,
@@ -720,6 +735,7 @@ impl ShortcutChip {
             id: id.into(),
             label: label.into(),
             recording: false,
+            menu_open: false,
             muted: false,
             palette: UiPalette::default(),
             on_click: None,
@@ -729,6 +745,11 @@ impl ShortcutChip {
 
     pub fn recording(mut self, recording: bool) -> Self {
         self.recording = recording;
+        self
+    }
+
+    pub fn menu_open(mut self, menu_open: bool) -> Self {
+        self.menu_open = menu_open;
         self
     }
 
@@ -784,10 +805,12 @@ impl Element for ShortcutChip {
         let main_id = ElementId::NamedChild(Arc::new(id.clone()), SharedString::from("main"));
         let label = self.label.clone();
         let recording = self.recording;
+        let menu_open = self.menu_open;
         let muted = self.muted;
         let on_click = self.on_click.take();
         let on_remove = self.on_remove.take();
         let has_remove_action = on_remove.is_some();
+        let keep_remove_when_active = menu_open && !recording;
         let reduce_motion = cx.reduce_motion();
 
         window.with_element_state(
@@ -814,11 +837,21 @@ impl Element for ShortcutChip {
 
                 let cell_probe = st.label_w_cell.clone();
                 let motion = InteractiveMotion::new(main_id.clone(), move |frame| {
-                    let vis =
-                        resolve_shortcut_chip_visuals(p, muted, has_remove_action, frame, pulse);
+                    let vis = resolve_shortcut_chip_visuals_with_menu(
+                        p,
+                        muted,
+                        has_remove_action,
+                        keep_remove_when_active,
+                        frame,
+                        pulse,
+                    );
                     let show_rem_slot = vis.remove_width_px > 0.25 && on_remove.is_some();
                     let right_pad = if has_remove_action {
-                        7.0 + 3.0 * frame.active.clamp(0.0, 1.0)
+                        if keep_remove_when_active {
+                            7.0
+                        } else {
+                            7.0 + 3.0 * frame.active.clamp(0.0, 1.0)
+                        }
                     } else {
                         10.0
                     };
@@ -926,7 +959,7 @@ impl Element for ShortcutChip {
 
                     shell
                 })
-                .active(recording);
+                .active(recording || menu_open);
 
                 let mut any = motion.into_any_element();
                 let layout_id = any.request_layout(window, cx);
@@ -980,10 +1013,17 @@ struct CachedConflictVisuals {
     cancel_label: SharedString,
 }
 
+pub struct ShortcutDropdownSpec {
+    pub width_px: f32,
+    pub options: Vec<super::SelectOption>,
+    pub on_dismiss: Option<super::DismissHandler>,
+}
+
 pub struct ShortcutBindingChipSpec {
     pub canonical: String,
     pub label: SharedString,
     pub recording: bool,
+    pub dropdown: Option<ShortcutDropdownSpec>,
     pub on_click: ClickHandler,
     pub on_remove: ClickHandler,
 }
@@ -992,6 +1032,7 @@ pub struct ShortcutEmptyChipSpec {
     pub label: SharedString,
     pub muted: bool,
     pub recording: bool,
+    pub dropdown: Option<ShortcutDropdownSpec>,
     pub on_click: ClickHandler,
 }
 
@@ -1257,7 +1298,7 @@ impl Element for ShortcutActionRow {
                     );
 
                     if !slot.closing {
-                        let live_chip: Option<ShortcutChip> = match &slot.kind {
+                        let live_chip: Option<AnyElement> = match &slot.kind {
                             ChipSlotKind::Binding(target_canonical) => {
                                 let found = binding_specs.iter_mut().find_map(|opt| {
                                     if opt
@@ -1277,11 +1318,28 @@ impl Element for ShortcutActionRow {
                                         false,
                                         spec.recording,
                                     );
-                                    ShortcutChip::new(chip_id, spec.label)
+                                    let chip = ShortcutChip::new(chip_id.clone(), spec.label)
                                         .recording(spec.recording)
+                                        .menu_open(spec.dropdown.is_some())
                                         .palette(p)
                                         .on_click(spec.on_click)
-                                        .on_remove(rem_id, spec.on_remove)
+                                        .on_remove(rem_id, spec.on_remove);
+                                    if let Some(dd) = spec.dropdown {
+                                        div()
+                                            .relative()
+                                            .flex_shrink_0()
+                                            .child(chip)
+                                            .child(super::build_anchored_select_menu(
+                                                &chip_id,
+                                                dd.width_px,
+                                                p,
+                                                dd.options,
+                                                dd.on_dismiss,
+                                            ))
+                                            .into_any_element()
+                                    } else {
+                                        chip.into_any_element()
+                                    }
                                 })
                             }
                             ChipSlotKind::Empty => empty_chip.take().map(|spec| {
@@ -1292,11 +1350,28 @@ impl Element for ShortcutActionRow {
                                     spec.muted,
                                     spec.recording,
                                 );
-                                ShortcutChip::new(chip_id, spec.label)
+                                let chip = ShortcutChip::new(chip_id.clone(), spec.label)
                                     .muted(spec.muted)
                                     .recording(spec.recording)
+                                    .menu_open(spec.dropdown.is_some())
                                     .palette(p)
-                                    .on_click(spec.on_click)
+                                    .on_click(spec.on_click);
+                                if let Some(dd) = spec.dropdown {
+                                    div()
+                                        .relative()
+                                        .flex_shrink_0()
+                                        .child(chip)
+                                        .child(super::build_anchored_select_menu(
+                                            &chip_id,
+                                            dd.width_px,
+                                            p,
+                                            dd.options,
+                                            dd.on_dismiss,
+                                        ))
+                                        .into_any_element()
+                                } else {
+                                    chip.into_any_element()
+                                }
                             }),
                             ChipSlotKind::AppendRecording => append_chip.take().map(|spec| {
                                 st.reconciler.update_frozen_visuals(
@@ -1310,12 +1385,13 @@ impl Element for ShortcutActionRow {
                                     .recording(true)
                                     .palette(p)
                                     .on_click(spec.on_click)
+                                    .into_any_element()
                             }),
                         };
 
-                        if let Some(chip) = live_chip {
+                        if let Some(chip_el) = live_chip {
                             controls_row = controls_row.child(
-                                AnimatedHorizontalReveal::new(reveal_id, true, move || chip)
+                                AnimatedHorizontalReveal::new(reveal_id, true, move || chip_el)
                                     .leading_gap_px(6.0)
                                     .animate_on_mount(slot.animate_on_mount),
                             );

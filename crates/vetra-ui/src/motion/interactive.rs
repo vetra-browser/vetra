@@ -109,6 +109,7 @@ pub struct InteractiveMotion {
     is_active: bool,
     disabled: bool,
     pressable: bool,
+    middle_pressable: bool,
     hover_spring: Option<SpringConfig>,
     press_spring: Option<SpringConfig>,
     active_spring: Option<SpringConfig>,
@@ -128,6 +129,7 @@ impl InteractiveMotion {
             is_active: false,
             disabled: false,
             pressable: true,
+            middle_pressable: false,
             hover_spring: Some(effects_fast_spring()),
             press_spring: Some(spatial_fast_spring()),
             active_spring: Some(effects_standard_spring()),
@@ -148,6 +150,11 @@ impl InteractiveMotion {
 
     pub fn pressable(mut self, pressable: bool) -> Self {
         self.pressable = pressable;
+        self
+    }
+
+    pub fn middle_pressable(mut self, middle_pressable: bool) -> Self {
+        self.middle_pressable = middle_pressable;
         self
     }
 
@@ -395,9 +402,11 @@ impl Element for InteractiveMotion {
             } else {
                 window.is_window_hovered()
             };
-            let left_button_still_down =
+            let middle_pressable = self.middle_pressable;
+            let press_button_still_down =
                 if cfg!(all(target_os = "windows", not(test))) && flags.get().pressed {
                     crate::platform::left_mouse_button_down()
+                        || (middle_pressable && crate::platform::middle_mouse_button_down())
                 } else {
                     true
                 };
@@ -405,7 +414,7 @@ impl Element for InteractiveMotion {
                 flags,
                 cursor_in_window,
                 hitbox.is_hovered(window),
-                left_button_still_down,
+                press_button_still_down,
             ) {
                 window.request_animation_frame();
             }
@@ -418,8 +427,9 @@ impl Element for InteractiveMotion {
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
                     let hovered = hb_move.is_hovered(window);
-                    let left_down = event.pressed_button == Some(MouseButton::Left);
-                    if Self::handle_pointer_move(&flags_move, hovered, left_down) {
+                    let press_down = event.pressed_button == Some(MouseButton::Left)
+                        || (middle_pressable && event.pressed_button == Some(MouseButton::Middle));
+                    if Self::handle_pointer_move(&flags_move, hovered, press_down) {
                         cx.notify(current_view);
                     }
                 }
@@ -429,7 +439,9 @@ impl Element for InteractiveMotion {
             let hb_down = hitbox.clone();
             let flags_down = flags.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                let matches_btn = event.button == MouseButton::Left
+                    || (middle_pressable && event.button == MouseButton::Middle);
+                if phase == DispatchPhase::Bubble && matches_btn {
                     let hovered = hb_down.is_hovered(window);
                     if Self::handle_pointer_down(pressable, &flags_down, hovered) {
                         cx.notify(current_view);
@@ -440,7 +452,9 @@ impl Element for InteractiveMotion {
             let hb_up = hitbox.clone();
             let flags_up = flags.clone();
             window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                let matches_btn = event.button == MouseButton::Left
+                    || (middle_pressable && event.button == MouseButton::Middle);
+                if phase == DispatchPhase::Capture && matches_btn {
                     let hovered = hb_up.is_hovered(window);
                     if Self::handle_pointer_up(&flags_up, hovered) {
                         cx.notify(current_view);

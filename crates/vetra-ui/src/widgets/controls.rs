@@ -290,6 +290,7 @@ pub struct IconButton {
     box_size_px: f32,
     icon_size_px: f32,
     ghost: bool,
+    active: bool,
     disabled: bool,
     palette: UiPalette,
     on_click: Option<ClickHandler>,
@@ -303,6 +304,7 @@ impl IconButton {
             box_size_px: 28.0,
             icon_size_px: 14.0,
             ghost: false,
+            active: false,
             disabled: false,
             palette: UiPalette::default(),
             on_click: None,
@@ -321,6 +323,11 @@ impl IconButton {
 
     pub fn ghost(mut self) -> Self {
         self.ghost = true;
+        self
+    }
+
+    pub fn active(mut self, active: bool) -> Self {
+        self.active = active;
         self
     }
 
@@ -351,14 +358,16 @@ impl RenderOnce for IconButton {
         let box_size_px = self.box_size_px;
         let icon_size_px = self.icon_size_px;
         let ghost = self.ghost;
+        let active = self.active;
         let disabled = self.disabled;
         let on_click = self.on_click;
 
         InteractiveMotion::new(id.clone(), move |frame| {
+            let emph = frame.hover.max(frame.active);
             let base_bg = if ghost { None } else { Some(p.control_bg) };
-            let cur_bg = lerp_optional_hsla(base_bg, Some(p.control_hover_bg), frame.hover)
+            let cur_bg = lerp_optional_hsla(base_bg, Some(p.control_hover_bg), emph)
                 .map(|c| apply_press_tint(c, frame.press));
-            let cur_fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
+            let cur_fg = lerp_hsla(p.text_primary, p.text_strong, emph);
 
             let mut el = div()
                 .id(id)
@@ -377,7 +386,8 @@ impl RenderOnce for IconButton {
                 el = el.bg(bg_color);
             }
             if !ghost {
-                let border_color = lerp_hsla(p.control_border, p.card_hover_border, frame.hover);
+                let closed_border = lerp_hsla(p.control_border, p.card_hover_border, frame.hover);
+                let border_color = lerp_hsla(closed_border, p.accent_border, frame.active);
                 el = el.border_1().border_color(border_color);
             }
 
@@ -389,6 +399,8 @@ impl RenderOnce for IconButton {
                 el
             }
         })
+        .active(active)
+        .active_spring(Some(spatial_fast_spring()))
         .disabled(disabled)
     }
 }
@@ -972,154 +984,167 @@ impl RenderOnce for Select {
             .child(trigger);
 
         if is_open {
-            let menu_id =
-                ElementId::NamedChild(Arc::new(self.id.clone()), SharedString::from("menu"));
-            let menu_scroll_id =
-                ElementId::NamedChild(Arc::new(self.id.clone()), SharedString::from("menu-scroll"));
-            let menu_scrollbar_id = ElementId::NamedChild(
-                Arc::new(self.id.clone()),
-                SharedString::from("menu-scrollbar"),
-            );
-            let menu_host_id = ElementId::NamedChild(
-                Arc::new(self.id.clone()),
-                SharedString::from("menu-scroll-host"),
-            );
-            let menu_anim_id =
-                ElementId::NamedChild(Arc::new(self.id.clone()), SharedString::from("menu-enter"));
-            let max_h = select_popup_height(SELECT_MAX_VISIBLE_ITEMS);
-            let needs_scroll = self.options.len() > SELECT_MAX_VISIBLE_ITEMS;
-            let overlay = system_prefers_overlay_scrollbars();
-
-            let mut rows = Vec::with_capacity(self.options.len());
-            for opt in self.options {
-                let row_fg = if opt.selected {
-                    p.text_strong
-                } else {
-                    p.text_primary
-                };
-                let hover_bg = p.popup_item_hover_bg;
-                let hover_fg = p.text_strong;
-                let opt_id = opt.id;
-                let opt_label = opt.label;
-                let opt_selected = opt.selected;
-                let opt_disabled = opt.disabled;
-                let opt_click = opt.on_click;
-                let link_color = p.link;
-
-                let row = InteractiveMotion::new(opt_id.clone(), move |frame| {
-                    let check_slot: AnyElement = if opt_selected {
-                        VectorIcon::new(IconGlyph::Check)
-                            .size(14.0)
-                            .color(link_color)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .w(px(14.0))
-                            .h(px(14.0))
-                            .flex_shrink_0()
-                            .into_any_element()
-                    };
-
-                    let cur_fg = lerp_hsla(row_fg, hover_fg, frame.hover);
-                    let cur_bg = lerp_optional_hsla(None, Some(hover_bg), frame.hover)
-                        .map(|c| apply_press_tint(c, frame.press));
-
-                    let mut r = div()
-                        .id(opt_id)
-                        .w_full()
-                        .h(px(MENU_ITEM_HEIGHT_PX))
-                        .px(px(8.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .rounded(px(5.0))
-                        .text_size(px(14.0))
-                        .line_height(px(20.0))
-                        .text_color(cur_fg)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .child(UiLabel::new(opt_label)),
-                        )
-                        .child(check_slot);
-
-                    if let Some(bg_c) = cur_bg {
-                        r = r.bg(bg_c);
-                    }
-                    if opt_disabled {
-                        r = r.opacity(0.45);
-                    } else if let Some(handler) = opt_click {
-                        r = r.on_click(handler);
-                    }
-                    r
-                })
-                .disabled(opt_disabled);
-
-                rows.push(row.into_any_element());
-            }
-
-            let mut menu_panel = div()
-                .id(menu_id)
-                .occlude()
-                .relative()
-                .w(px(self.width_px))
-                .max_h(px(max_h))
-                .bg(p.popup_bg)
-                .border_1()
-                .border_color(p.popup_border)
-                .rounded(px(8.0))
-                .overflow_hidden();
-
-            if let Some(on_dismiss) = self.on_dismiss {
-                menu_panel = menu_panel.on_mouse_down_out(move |event, window, cx| {
-                    cx.stop_propagation();
-                    on_dismiss(event, window, cx);
-                });
-            }
-
-            menu_panel = if needs_scroll {
-                menu_panel.h(px(max_h)).child(SelectMenuScrollHost {
-                    id: menu_host_id,
-                    scroll_id: menu_scroll_id,
-                    scrollbar_id: menu_scrollbar_id,
-                    palette: p,
-                    overlay,
-                    rows: Some(rows),
-                })
-            } else {
-                menu_panel
-                    .p(px(MENU_POPUP_PADDING_PX))
-                    .flex()
-                    .flex_col()
-                    .children(rows)
-            };
-
-            let animated_panel = menu_panel.with_animation(
-                menu_anim_id,
-                Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
-                |panel, t| panel.opacity(t).mt(px(-6.0 * (1.0 - t))),
-            );
-
-            wrapper = wrapper.child(
-                div().absolute().left_0().bottom_0().child(
-                    deferred(
-                        anchored()
-                            .snap_to_window_with_margin(px(8.0))
-                            .offset(point(px(0.0), px(4.0)))
-                            .child(animated_panel),
-                    )
-                    .with_priority(10),
-                ),
-            );
+            wrapper = wrapper.child(build_anchored_select_menu(
+                &self.id,
+                self.width_px,
+                p,
+                self.options,
+                self.on_dismiss,
+            ));
         }
 
         wrapper
     }
+}
+
+pub(crate) fn build_anchored_select_menu(
+    base_id: &ElementId,
+    width_px: f32,
+    p: UiPalette,
+    options: Vec<SelectOption>,
+    on_dismiss: Option<DismissHandler>,
+) -> gpui::Div {
+    let menu_id = ElementId::NamedChild(Arc::new(base_id.clone()), SharedString::from("menu"));
+    let menu_scroll_id =
+        ElementId::NamedChild(Arc::new(base_id.clone()), SharedString::from("menu-scroll"));
+    let menu_scrollbar_id = ElementId::NamedChild(
+        Arc::new(base_id.clone()),
+        SharedString::from("menu-scrollbar"),
+    );
+    let menu_host_id = ElementId::NamedChild(
+        Arc::new(base_id.clone()),
+        SharedString::from("menu-scroll-host"),
+    );
+    let menu_anim_id =
+        ElementId::NamedChild(Arc::new(base_id.clone()), SharedString::from("menu-enter"));
+    let max_h = select_popup_height(SELECT_MAX_VISIBLE_ITEMS);
+    let needs_scroll = options.len() > SELECT_MAX_VISIBLE_ITEMS;
+    let overlay = system_prefers_overlay_scrollbars();
+
+    let mut rows = Vec::with_capacity(options.len());
+    for opt in options {
+        let row_fg = if opt.selected {
+            p.text_strong
+        } else {
+            p.text_primary
+        };
+        let hover_bg = p.popup_item_hover_bg;
+        let hover_fg = p.text_strong;
+        let opt_id = opt.id;
+        let opt_label = opt.label;
+        let opt_selected = opt.selected;
+        let opt_disabled = opt.disabled;
+        let opt_click = opt.on_click;
+        let link_color = p.link;
+
+        let row = InteractiveMotion::new(opt_id.clone(), move |frame| {
+            let check_slot: AnyElement = if opt_selected {
+                VectorIcon::new(IconGlyph::Check)
+                    .size(14.0)
+                    .color(link_color)
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .flex_shrink_0()
+                    .into_any_element()
+            };
+
+            let cur_fg = lerp_hsla(row_fg, hover_fg, frame.hover);
+            let cur_bg = lerp_optional_hsla(None, Some(hover_bg), frame.hover)
+                .map(|c| apply_press_tint(c, frame.press));
+
+            let mut r = div()
+                .id(opt_id)
+                .w_full()
+                .h(px(MENU_ITEM_HEIGHT_PX))
+                .px(px(8.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .rounded(px(5.0))
+                .text_size(px(14.0))
+                .line_height(px(20.0))
+                .text_color(cur_fg)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .child(UiLabel::new(opt_label)),
+                )
+                .child(check_slot);
+
+            if let Some(bg_c) = cur_bg {
+                r = r.bg(bg_c);
+            }
+            if opt_disabled {
+                r = r.opacity(0.45);
+            } else if let Some(handler) = opt_click {
+                r = r.on_click(handler);
+            }
+            r
+        })
+        .disabled(opt_disabled);
+
+        rows.push(row.into_any_element());
+    }
+
+    let mut menu_panel = div()
+        .id(menu_id)
+        .occlude()
+        .relative()
+        .w(px(width_px))
+        .max_h(px(max_h))
+        .bg(p.popup_bg)
+        .border_1()
+        .border_color(p.popup_border)
+        .rounded(px(8.0))
+        .overflow_hidden();
+
+    if let Some(on_dismiss) = on_dismiss {
+        menu_panel = menu_panel.on_mouse_down_out(move |event, window, cx| {
+            cx.stop_propagation();
+            on_dismiss(event, window, cx);
+        });
+    }
+
+    menu_panel = if needs_scroll {
+        menu_panel.h(px(max_h)).child(SelectMenuScrollHost {
+            id: menu_host_id,
+            scroll_id: menu_scroll_id,
+            scrollbar_id: menu_scrollbar_id,
+            palette: p,
+            overlay,
+            rows: Some(rows),
+        })
+    } else {
+        menu_panel
+            .p(px(MENU_POPUP_PADDING_PX))
+            .flex()
+            .flex_col()
+            .children(rows)
+    };
+
+    let animated_panel = menu_panel.with_animation(
+        menu_anim_id,
+        Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
+        |panel, t| panel.opacity(t).mt(px(-6.0 * (1.0 - t))),
+    );
+
+    div().absolute().left_0().bottom_0().child(
+        deferred(
+            anchored()
+                .snap_to_window_with_margin(px(8.0))
+                .offset(point(px(0.0), px(4.0)))
+                .child(animated_panel),
+        )
+        .with_priority(10),
+    )
 }
 
 #[derive(IntoElement)]
@@ -1281,177 +1306,6 @@ impl RenderOnce for SectionHeader {
             .line_height(px(22.0))
             .text_color(self.palette.text_secondary)
             .child(self.title)
-    }
-}
-
-#[derive(IntoElement)]
-pub struct TextLink {
-    id: ElementId,
-    label: SharedString,
-    text_size_px: Option<f32>,
-    optical_baseline: bool,
-    palette: UiPalette,
-    on_click: Option<ClickHandler>,
-}
-
-impl TextLink {
-    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
-        Self {
-            id: id.into(),
-            label: label.into(),
-            text_size_px: None,
-            optical_baseline: false,
-            palette: UiPalette::default(),
-            on_click: None,
-        }
-    }
-
-    pub fn text_size(mut self, text_size_px: f32) -> Self {
-        self.text_size_px = Some(text_size_px);
-        self
-    }
-
-    pub fn optical_baseline(mut self) -> Self {
-        self.optical_baseline = true;
-        self
-    }
-
-    pub fn palette(mut self, palette: UiPalette) -> Self {
-        self.palette = palette;
-        self
-    }
-
-    pub fn on_click(
-        mut self,
-        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_click = Some(Box::new(handler));
-        self
-    }
-}
-
-impl RenderOnce for TextLink {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let p = self.palette;
-        let id = self.id;
-        let label = self.label;
-        let text_size_px = self.text_size_px;
-        let optical_baseline = self.optical_baseline;
-        let on_click = self.on_click;
-
-        InteractiveMotion::new(id.clone(), move |frame| {
-            let cur_fg =
-                apply_press_tint(lerp_hsla(p.link, p.link_hover, frame.hover), frame.press);
-            let mut el = div()
-                .id(id)
-                .min_w(px(0.0))
-                .cursor_pointer()
-                .text_color(cur_fg)
-                .underline();
-
-            if optical_baseline {
-                el = el.flex_shrink_0();
-            }
-            if let Some(sz) = text_size_px {
-                el = el.text_size(px(sz));
-            }
-            if let Some(handler) = on_click {
-                el = el.on_click(handler);
-            }
-
-            if optical_baseline {
-                el.child(UiLabel::new(label))
-            } else {
-                el.child(label)
-            }
-        })
-    }
-}
-
-#[derive(IntoElement)]
-pub struct KeyValueRow {
-    label: SharedString,
-    value: SharedString,
-    label_width_px: f32,
-    palette: UiPalette,
-    link: Option<(ElementId, ClickHandler)>,
-}
-
-impl KeyValueRow {
-    pub fn new(label: impl Into<SharedString>, value: impl Into<SharedString>) -> Self {
-        Self {
-            label: label.into(),
-            value: value.into(),
-            label_width_px: 108.0,
-            palette: UiPalette::default(),
-            link: None,
-        }
-    }
-
-    pub fn label_width(mut self, label_width_px: f32) -> Self {
-        self.label_width_px = label_width_px;
-        self
-    }
-
-    pub fn palette(mut self, palette: UiPalette) -> Self {
-        self.palette = palette;
-        self
-    }
-
-    pub fn link(
-        mut self,
-        id: impl Into<ElementId>,
-        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.link = Some((id.into(), Box::new(handler)));
-        self
-    }
-}
-
-impl RenderOnce for KeyValueRow {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let p = self.palette;
-        let value_el: AnyElement = if let Some((id, handler)) = self.link
-            && !self.value.is_empty()
-        {
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_row()
-                .child(TextLink {
-                    id,
-                    label: self.value,
-                    text_size_px: None,
-                    optical_baseline: false,
-                    palette: p,
-                    on_click: Some(handler),
-                })
-                .into_any_element()
-        } else {
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .text_color(p.text_primary)
-                .child(self.value)
-                .into_any_element()
-        };
-
-        div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .gap(px(10.0))
-            .text_size(px(15.0))
-            .line_height(px(22.0))
-            .child(
-                div()
-                    .w(px(self.label_width_px))
-                    .flex_shrink_0()
-                    .text_color(p.text_muted)
-                    .child(self.label),
-            )
-            .child(value_el)
     }
 }
 

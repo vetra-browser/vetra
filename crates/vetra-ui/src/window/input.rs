@@ -704,6 +704,7 @@ impl VetraWindow {
                         self.settings_search.input.set_text("");
                         self.select_state.dismiss();
                         self.shortcut_edit = ShortcutEditState::Idle;
+                        self.link_click_edit = LinkClickEditState::Idle;
                         self.reset_settings_scroll();
                     } else {
                         self.settings_search.blur();
@@ -714,6 +715,7 @@ impl VetraWindow {
                 TextInputKeyOutcome::TextChanged => {
                     self.select_state.dismiss();
                     self.shortcut_edit = ShortcutEditState::Idle;
+                    self.link_click_edit = LinkClickEditState::Idle;
                     self.reset_settings_scroll();
                     cx.notify();
                     return;
@@ -768,9 +770,16 @@ impl VetraWindow {
             }
         }
 
-        if !ctrl && !alt && key_canonical == "escape" && self.select_state.dismiss() {
-            cx.notify();
-            return;
+        if !ctrl && !alt && key_canonical == "escape" {
+            let mut dismissed = self.select_state.dismiss();
+            if self.link_click_edit != LinkClickEditState::Idle {
+                self.link_click_edit = LinkClickEditState::Idle;
+                dismissed = true;
+            }
+            if dismissed {
+                cx.notify();
+                return;
+            }
         }
 
         if !ctrl

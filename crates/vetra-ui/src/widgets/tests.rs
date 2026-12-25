@@ -902,6 +902,24 @@ fn shortcut_chip_and_row_animate_recording_remove_slot_value_change_pulse_and_bo
     assert_ne!(mid.outer_border, p.control_border);
     assert_ne!(mid.outer_border, p.accent_border);
 
+    // Dropdown-open chip (`keep_remove_when_active = true`) highlights border in accent while
+    // keeping its `×` remove slot steady at full width so opening the menu never twitches width.
+    let menu_vis = super::shortcut_editor::resolve_shortcut_chip_visuals_with_menu(
+        p,
+        false,
+        true,
+        true,
+        MotionFrame {
+            hover: 0.0,
+            press: 0.0,
+            active: 1.0,
+        },
+        0.0,
+    );
+    assert_eq!(menu_vis.outer_border, p.accent_border);
+    assert_eq!(menu_vis.remove_width_px, 24.0);
+    assert_eq!(menu_vis.remove_opacity, 1.0);
+
     // 2. Initial mount of a chip produces zero pulse, whereas changing its shortcut (e.g. Reset
     //    `"Alt+T"` -> `"Ctrl+T"`) triggers a smooth accent confirmation pulse that settles to 0.
     let mut pulse_state = ChipValuePulseState::new();
@@ -1097,4 +1115,200 @@ fn large_button_size_matches_select_trigger_height_radius_and_typography() {
     assert_eq!(lg.text_px, 14.0);
     assert_eq!(lg.line_height_px, 20.0);
     assert_eq!(lg.icon_px, 15.0);
+}
+
+#[test]
+fn link_click_disposition_maps_primary_and_middle_clicks_and_rejects_non_middle_aux() {
+    use gpui::{
+        Bounds, ClickEvent, KeyboardButton, KeyboardClickEvent, Modifiers, MouseButton,
+        MouseClickEvent, MouseDownEvent, MouseUpEvent,
+    };
+
+    let make_mouse_click = |down_btn: MouseButton, up_btn: MouseButton, modifiers: Modifiers| {
+        ClickEvent::Mouse(MouseClickEvent {
+            down: MouseDownEvent {
+                button: down_btn,
+                position: point(px(12.0), px(8.0)),
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            },
+            up: MouseUpEvent {
+                button: up_btn,
+                position: point(px(12.0), px(8.0)),
+                modifiers,
+                click_count: 1,
+            },
+        })
+    };
+
+    let plain = Modifiers::default();
+    let ctrl = Modifiers {
+        control: true,
+        ..plain
+    };
+    let cmd = Modifiers {
+        platform: true,
+        ..plain
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..plain
+    };
+    let ctrl_shift = Modifiers {
+        control: true,
+        shift: true,
+        ..plain
+    };
+    let cmd_shift = Modifiers {
+        platform: true,
+        shift: true,
+        ..plain
+    };
+
+    assert_eq!(
+        LinkClickDisposition::from_primary_click(&make_mouse_click(
+            MouseButton::Left,
+            MouseButton::Left,
+            plain
+        )),
+        LinkClickDisposition::Default
+    );
+    assert_eq!(
+        LinkClickDisposition::from_primary_click(&ClickEvent::Keyboard(KeyboardClickEvent {
+            button: KeyboardButton::Enter,
+            bounds: Bounds::default(),
+        })),
+        LinkClickDisposition::Default
+    );
+    assert_eq!(
+        LinkClickDisposition::from_primary_click(&make_mouse_click(
+            MouseButton::Left,
+            MouseButton::Left,
+            ctrl
+        )),
+        LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::CtrlClick)
+    );
+    assert_eq!(
+        LinkClickDisposition::from_primary_click(&make_mouse_click(
+            MouseButton::Left,
+            MouseButton::Left,
+            cmd
+        )),
+        LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::CtrlClick)
+    );
+    assert_eq!(
+        LinkClickDisposition::from_primary_click(&make_mouse_click(
+            MouseButton::Left,
+            MouseButton::Left,
+            ctrl_shift
+        )),
+        LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::CtrlShiftClick)
+    );
+    assert_eq!(
+        LinkClickDisposition::from_primary_click(&make_mouse_click(
+            MouseButton::Left,
+            MouseButton::Left,
+            cmd_shift
+        )),
+        LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::CtrlShiftClick)
+    );
+    assert_eq!(
+        LinkClickDisposition::from_primary_click(&make_mouse_click(
+            MouseButton::Left,
+            MouseButton::Left,
+            shift
+        )),
+        LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::ShiftClick)
+    );
+
+    // Middle-click -> MiddleClick; Shift + Middle-click -> ShiftMiddleClick.
+    assert_eq!(
+        LinkClickDisposition::from_aux_click(&make_mouse_click(
+            MouseButton::Middle,
+            MouseButton::Middle,
+            plain
+        )),
+        Some(LinkClickDisposition::Gesture(
+            vetra_core::LinkClickGesture::MiddleClick
+        ))
+    );
+    assert_eq!(
+        LinkClickDisposition::from_aux_click(&make_mouse_click(
+            MouseButton::Middle,
+            MouseButton::Middle,
+            shift
+        )),
+        Some(LinkClickDisposition::Gesture(
+            vetra_core::LinkClickGesture::ShiftMiddleClick
+        ))
+    );
+
+    let defaults = vetra_core::LinkClickBindings::default();
+    assert_eq!(
+        LinkClickDisposition::Default.resolve_link_click(&defaults, None),
+        super::ResolvedLinkClick::Default
+    );
+    assert_eq!(
+        LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::ShiftClick)
+            .resolve_link_click(&defaults, None),
+        super::ResolvedLinkClick::Open(vetra_engine::OpenTabDisposition::NewWindow)
+    );
+
+    let mut vivaldi = defaults.clone();
+    vivaldi.set_action(
+        vetra_core::LinkClickGesture::ShiftClick,
+        Some(vetra_core::LinkOpenAction::ForegroundTab),
+    );
+    vivaldi.set_action(
+        vetra_core::LinkClickGesture::CtrlShiftClick,
+        Some(vetra_core::LinkOpenAction::NewWindow),
+    );
+    assert_eq!(
+        LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::ShiftClick)
+            .resolve_link_click(&vivaldi, None),
+        super::ResolvedLinkClick::Open(vetra_engine::OpenTabDisposition::ForegroundTab)
+    );
+    assert_eq!(
+        LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::CtrlShiftClick)
+            .resolve_link_click(&vivaldi, None),
+        super::ResolvedLinkClick::Open(vetra_engine::OpenTabDisposition::NewWindow)
+    );
+
+    // Right-click or mismatched down/up buttons must be ignored.
+    assert_eq!(
+        LinkClickDisposition::from_aux_click(&make_mouse_click(
+            MouseButton::Right,
+            MouseButton::Right,
+            plain
+        )),
+        None
+    );
+    assert_eq!(
+        LinkClickDisposition::from_aux_click(&make_mouse_click(
+            MouseButton::Middle,
+            MouseButton::Right,
+            plain
+        )),
+        None
+    );
+
+    // Unbinding a modified gesture must resolve to `ResolvedLinkClick::Ignored` (never falling
+    // back to same-tab `Default` navigation on internal pages).
+    let mut unbound = vetra_core::LinkClickBindings::default();
+    assert!(unbound.remove_gesture_at(vetra_core::LinkOpenAction::NewWindow, 0));
+    assert_eq!(
+        LinkClickDisposition::Default.resolve_link_click(&unbound, None),
+        super::ResolvedLinkClick::Default
+    );
+    assert_eq!(
+        LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::MiddleClick)
+            .resolve_link_click(&unbound, None),
+        super::ResolvedLinkClick::Open(vetra_engine::OpenTabDisposition::BackgroundTab)
+    );
+    assert_eq!(
+        LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::ShiftClick)
+            .resolve_link_click(&unbound, None),
+        super::ResolvedLinkClick::Ignored
+    );
 }
