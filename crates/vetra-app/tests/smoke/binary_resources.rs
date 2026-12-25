@@ -23,8 +23,8 @@ fn embeds_app_icon_resources_in_binary() {
         framed_ico.display()
     );
 
-    let bin = env!("CARGO_BIN_EXE_vetra");
-    let wide_bin: Vec<u16> = OsStr::new(bin)
+    let bin = super::common::vetra_exe_path();
+    let wide_bin: Vec<u16> = OsStr::new(bin.as_os_str())
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
@@ -125,8 +125,11 @@ fn embeds_version_info_app_name_in_binary() {
             .collect()
     }
 
-    let bin = env!("CARGO_BIN_EXE_vetra");
-    let wide_bin = wide_nul(bin);
+    let bin = super::common::vetra_exe_path();
+    let wide_bin: Vec<u16> = OsStr::new(bin.as_os_str())
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
 
     unsafe {
         let mut handle = 0u32;

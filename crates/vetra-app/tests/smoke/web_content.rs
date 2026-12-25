@@ -432,3 +432,97 @@ window.addEventListener('load', () => {
         "expected permanent Fluent scrollbar gutter (~15px) by default on websites, got {gutter_px}px"
     );
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn cef_runs_with_os_sandbox_and_intercepts_popups_without_breaking_exit() {
+    let _guard = lock_live_smoke();
+
+    let popup_target_hit = Arc::new(AtomicBool::new(false));
+    let popup_target_hit_srv = popup_target_hit.clone();
+    let mut server = LocalHttpServer::start(move |path| {
+        if path == "/popup-test" {
+            let html = br#"<!doctype html><html><body style="margin:0;width:100vw;height:100vh;">
+<button id="go" style="width:100vw;height:100vh;" onclick="window.open('/popup-target', '_blank', 'width=400,height=300')">Open</button>
+</body></html>"#;
+            ("200 OK", "text/html; charset=utf-8", html.to_vec())
+        } else if path == "/popup-target" {
+            popup_target_hit_srv.store(true, Ordering::Release);
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<title>Popup Tab</title><p>ok</p>".to_vec(),
+            )
+        } else {
+            ("404 Not Found", "text/plain", b"not found".to_vec())
+        }
+    });
+
+    let work_dir = SmokeWorkDir::new("cef-sandbox-popup");
+    let mut session = VetraSession::spawn(&work_dir, "cef");
+    assert!(
+        session.wait_for_log("GPUI window opened", Duration::from_secs(12)),
+        "vetra exited prematurely or did not open GPUI window"
+    );
+
+    let url = server.url("/popup-test");
+    work_dir.write_profile("init.js", format!("vetra.tabs.navigate(\"{url}\");\n"));
+    assert!(
+        session.wait_for_log("Tab TabId(1) loading=false", Duration::from_secs(10)),
+        "popup test page did not finish loading\nLOG:\n{}",
+        std::fs::read_to_string(work_dir.profile_dir().join("vetra.log")).unwrap_or_default()
+    );
+    std::thread::sleep(Duration::from_millis(200));
+
+    let main_hwnd = find_live_gpui_window_hwnd(session.pid());
+    let cef_hwnd = crate::common::find_cef_widget_child_hwnd(main_hwnd);
+    assert!(!cef_hwnd.is_null(), "expected live CEF child HWND");
+
+    // Click inside the CEF page to trigger a user-gesture window.open('/popup-target').
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const MK_LBUTTON: usize = 0x0001;
+    let lparam: isize = (160 << 16) | 160;
+    unsafe {
+        let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+            cef_hwnd,
+            WM_LBUTTONDOWN,
+            MK_LBUTTON,
+            lparam,
+        );
+        let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+            cef_hwnd,
+            WM_LBUTTONUP,
+            0,
+            lparam,
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && !popup_target_hit.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let clean = session.close_gracefully(main_hwnd, Duration::from_secs(6));
+    let (stdout, stderr) = session.finish_and_read_logs();
+    let log = std::fs::read_to_string(work_dir.profile_dir().join("vetra.log")).unwrap_or_default();
+    server.stop();
+
+    assert_no_fatal_logs("cef-sandbox-popup", &stdout, &stderr);
+    assert!(
+        popup_target_hit.load(Ordering::Acquire),
+        "expected intercepted window.open to open /popup-target in a Vetra tab\nLOG:\n{log}"
+    );
+    assert!(
+        clean,
+        "expected clean exit after intercepted window.open popup\nLOG:\n{log}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        log.contains("sandbox=true"),
+        "expected CEF to initialize with OS-level sandbox enabled\nLOG:\n{log}"
+    );
+    assert!(
+        !log.contains("sandbox=false"),
+        "CEF must not fall back to sandbox=false when launched via vetra.exe\nLOG:\n{log}"
+    );
+}

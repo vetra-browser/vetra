@@ -203,6 +203,8 @@ impl PumpWakeSignal {
 pub enum EngineError {
     #[error("Web engine initialization failed: {0}")]
     Init(String),
+    #[error("Another Vetra instance is already using this profile")]
+    AlreadyRunning,
     #[error("Web view operation failed: {0}")]
     Operation(String),
     #[error("Unsupported platform handle")]
@@ -279,6 +281,11 @@ pub enum EngineEvent {
     },
     TabCloseApproved {
         tab_id: TabId,
+    },
+    PopupRequested {
+        source_tab_id: TabId,
+        url: String,
+        activate: bool,
     },
     HotkeyIntercepted {
         shortcut: String,

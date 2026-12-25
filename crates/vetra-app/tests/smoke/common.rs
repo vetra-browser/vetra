@@ -87,6 +87,18 @@ pub struct VetraSession {
     finished: bool,
 }
 
+pub fn vetra_exe_path() -> PathBuf {
+    let direct = PathBuf::from(env!("CARGO_BIN_EXE_vetra-direct"));
+    #[cfg(target_os = "windows")]
+    {
+        let bootstrap = direct.with_file_name("vetra.exe");
+        if bootstrap.is_file() {
+            return bootstrap;
+        }
+    }
+    direct
+}
+
 impl VetraSession {
     pub fn spawn(work_dir: &SmokeWorkDir, engine: &str) -> Self {
         Self::spawn_with(work_dir, engine, "", &[], &[])
@@ -99,7 +111,7 @@ impl VetraSession {
         args: &[&str],
         extra_envs: &[(&str, &str)],
     ) -> Self {
-        let bin = env!("CARGO_BIN_EXE_vetra");
+        let bin = vetra_exe_path();
         let stdout_path = work_dir.root().join(format!("stdout{log_suffix}.log"));
         let stderr_path = work_dir.root().join(format!("stderr{log_suffix}.log"));
         let stdout_file = File::create(&stdout_path).expect("create stdout log");

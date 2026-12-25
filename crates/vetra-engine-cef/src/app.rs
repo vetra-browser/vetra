@@ -57,6 +57,17 @@ wrap_browser_process_handler! {
         fn on_schedule_message_pump_work(&self, delay_ms: i64) {
             notify_pump_schedule_cef(&self.pump_wake, delay_ms);
         }
+
+        fn on_already_running_app_relaunch(
+            &self,
+            _command_line: Option<&mut CommandLine>,
+            _current_directory: Option<&CefString>,
+        ) -> std::os::raw::c_int {
+            tracing::info!(
+                "Absorbed second Vetra launch against the active profile (suppressed default Chromium window)"
+            );
+            1
+        }
     }
 }
 
@@ -162,13 +173,15 @@ pub(crate) fn new_app(browser_process_handler: Option<BrowserProcessHandler>) ->
 /// If this process was launched by CEF as a renderer/GPU/utility subprocess,
 /// returns `Some(exit_code)` and the caller must exit immediately.
 pub fn try_execute_subprocess() -> Option<i32> {
+    try_execute_subprocess_with_sandbox(std::ptr::null_mut())
+}
+
+/// Same as [`try_execute_subprocess`], forwarding a Windows CEF bootstrap `sandbox_info`
+/// pointer so renderer/GPU/utility subprocesses run inside Chromium's OS-level sandbox.
+pub fn try_execute_subprocess_with_sandbox(sandbox_info: *mut u8) -> Option<i32> {
     let _ = api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
     let args = Args::new();
     let mut app = VetraApp::new(None, crate::handlers::media::new_render_process_handler());
-    let code = execute_process(
-        Some(args.as_main_args()),
-        Some(&mut app),
-        std::ptr::null_mut(),
-    );
+    let code = execute_process(Some(args.as_main_args()), Some(&mut app), sandbox_info);
     if code >= 0 { Some(code) } else { None }
 }

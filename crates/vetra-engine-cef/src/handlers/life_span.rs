@@ -1,13 +1,25 @@
 use crate::app::{PumpWakeSlot, notify_pump_wake_ui};
-use crate::state::{EngineOp, SharedState};
+use crate::state::{EngineOp, SharedState, is_current_tab_browser};
 use cef::rc::Rc;
 use cef::{
-    Browser, ImplBrowser, ImplBrowserHost, ImplLifeSpanHandler, LifeSpanHandler,
-    WrapLifeSpanHandler, wrap_life_span_handler,
+    Browser, BrowserSettings, CefString, Client, DictionaryValue, Frame, ImplBrowser,
+    ImplBrowserHost, ImplLifeSpanHandler, LifeSpanHandler, PopupFeatures, WindowInfo,
+    WindowOpenDisposition, WrapLifeSpanHandler, wrap_life_span_handler,
 };
 use std::sync::{Arc, Mutex};
 use vetra_core::TabId;
 use vetra_engine::EngineEvent;
+
+pub(crate) fn is_allowed_popup_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some((scheme, _)) = trimmed.split_once("://") else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+}
 
 wrap_life_span_handler! {
     struct VetraLifeSpanHandler {
@@ -17,6 +29,62 @@ wrap_life_span_handler! {
     }
 
     impl LifeSpanHandler {
+        fn on_before_popup(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: ::std::os::raw::c_int,
+            target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let url = target_url.map(|u| u.to_string()).unwrap_or_default();
+            if user_gesture == 0 {
+                tracing::debug!(
+                    tab_id = ?self.tab_id,
+                    "Blocked popup without user gesture"
+                );
+                return 1;
+            }
+            if !is_allowed_popup_url(&url) {
+                tracing::debug!(
+                    tab_id = ?self.tab_id,
+                    "Blocked popup with disallowed URL scheme"
+                );
+                return 1;
+            }
+            let activate = target_disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB;
+            let emitted = {
+                let mut state = self.shared.lock().expect("cef state lock");
+                if state.shutting_down || !is_current_tab_browser(&state, self.tab_id, browser) {
+                    false
+                } else {
+                    state.push_event_for_tab(
+                        self.tab_id,
+                        EngineEvent::PopupRequested {
+                            source_tab_id: self.tab_id,
+                            url,
+                            activate,
+                        },
+                    );
+                    true
+                }
+            };
+            if emitted {
+                notify_pump_wake_ui(&self.pump_wake);
+            }
+            // Always cancel CEF's unmanaged native popup window so popups never bypass
+            // Vetra's tab model or share `VetraClient` with the opener tab.
+            1
+        }
+
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             let Some(browser) = browser else { return };
             let mut state = self.shared.lock().expect("cef state lock");
@@ -154,4 +222,21 @@ pub(crate) fn new(
     pump_wake: PumpWakeSlot,
 ) -> LifeSpanHandler {
     VetraLifeSpanHandler::new(tab_id, shared, pump_wake)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_popup_url;
+
+    #[test]
+    fn popup_url_filter_allows_only_http_and_https() {
+        assert!(is_allowed_popup_url("https://example.com/page"));
+        assert!(is_allowed_popup_url("HTTP://localhost:8080/test"));
+        assert!(!is_allowed_popup_url(""));
+        assert!(!is_allowed_popup_url("about:blank"));
+        assert!(!is_allowed_popup_url("vetra://settings"));
+        assert!(!is_allowed_popup_url("file:///C:/Windows/win.ini"));
+        assert!(!is_allowed_popup_url("javascript:alert(1)"));
+        assert!(!is_allowed_popup_url("chrome://settings"));
+    }
 }

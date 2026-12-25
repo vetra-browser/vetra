@@ -506,7 +506,9 @@ impl VetraWindow {
                     if updated {
                         self.record_or_redirect_tab_visit(tab_id, &url, Instant::now());
                         if self.state.active_tab == Some(tab_id) && !self.address.focused {
-                            self.address.input.set_text(url);
+                            self.address
+                                .input
+                                .set_text(vetra_core::format_url_for_display(&url));
                         }
                         needs_redraw = true;
                     }
@@ -817,6 +819,24 @@ impl VetraWindow {
                         self.advance_close_batch(cx);
                     } else {
                         self.finalize_close_tab(tab_id, cx);
+                    }
+                    needs_redraw = true;
+                }
+                EngineEvent::PopupRequested {
+                    source_tab_id,
+                    url,
+                    activate,
+                } => {
+                    if activate {
+                        self.open_new_tab_after(Some(source_tab_id), url, cx);
+                    } else {
+                        let id = self
+                            .state
+                            .open_tab_after(Some(source_tab_id), url.clone(), false);
+                        if self.settings.animations {
+                            self.opening_tabs.insert(id, None);
+                        }
+                        let _ = self.engine.ensure_tab_loaded(id, &url);
                     }
                     needs_redraw = true;
                 }

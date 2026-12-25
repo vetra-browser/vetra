@@ -41,10 +41,25 @@ pub struct CefEngine {
 
 impl CefEngine {
     pub fn new(cache_dir: Option<&std::path::Path>) -> Result<Self, EngineError> {
+        Self::new_with_sandbox(cache_dir, std::ptr::null_mut())
+    }
+
+    pub fn new_with_sandbox(
+        cache_dir: Option<&std::path::Path>,
+        sandbox_info: *mut u8,
+    ) -> Result<Self, EngineError> {
         let _ = api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
         let args = Args::new();
+        let disable_sandbox_env = std::env::var("VETRA_NO_SANDBOX").as_deref() == Ok("1");
+        let use_sandbox = if disable_sandbox_env {
+            false
+        } else if cfg!(target_os = "windows") {
+            !sandbox_info.is_null()
+        } else {
+            true
+        };
         let mut settings = Settings {
-            no_sandbox: 1,
+            no_sandbox: i32::from(!use_sandbox),
             external_message_pump: 1,
             multi_threaded_message_loop: 0,
             ..Default::default()
@@ -59,20 +74,41 @@ impl CefEngine {
         let pump_wake: PumpWakeSlot = Arc::new(Mutex::new(HashMap::new()));
         let bph = new_browser_process_handler(pump_wake.clone());
         let mut app = new_app(Some(bph));
+        let cef_sandbox_ptr = if use_sandbox {
+            sandbox_info
+        } else {
+            std::ptr::null_mut()
+        };
         let ok = initialize(
             Some(args.as_main_args()),
             Some(&settings),
             Some(&mut app),
-            std::ptr::null_mut(),
+            cef_sandbox_ptr,
         );
         if ok == 0 {
-            return Err(EngineError::Init(
-                "cef::initialize returned 0 (check CEF binaries/resources in PATH or target dir)"
-                    .into(),
-            ));
+            let exit_code = cef::get_exit_code();
+            let already_running = exit_code
+                == cef::sys::cef_resultcode_t::CEF_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED as i32
+                || exit_code == cef::sys::cef_resultcode_t::CEF_RESULT_CODE_PROFILE_IN_USE as i32;
+            if already_running {
+                return Err(EngineError::AlreadyRunning);
+            }
+            return Err(EngineError::Init(format!(
+                "cef::initialize returned 0 (exit_code={exit_code}; check CEF binaries/resources in PATH or target dir)"
+            )));
         }
 
-        info!("CEF initialized (external message pump, native child window mode)");
+        if use_sandbox {
+            info!(
+                sandbox = true,
+                "CEF initialized (external message pump, native child window mode)"
+            );
+        } else {
+            warn!(
+                sandbox = false,
+                "CEF initialized without OS sandbox (launch via vetra.exe bootstrap for sandbox)"
+            );
+        }
 
         Ok(Self {
             initialized: AtomicBool::new(true),
