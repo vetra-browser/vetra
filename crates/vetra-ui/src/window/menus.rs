@@ -760,6 +760,7 @@ impl VetraWindow {
         };
 
         let strings = self.settings.language.strings();
+        let move_hints = resolve_tab_move_submenu_hints(&self.settings.shortcuts);
         let make_cb = |action: TabContextAction| {
             let main_h = main_handle;
             Rc::new(move |app: &mut App| {
@@ -777,7 +778,7 @@ impl VetraWindow {
             SubmenuEntry::Item(SubmenuItemSpec {
                 id: "tab-move-left".into(),
                 label: strings.tab_menu_move_left.into(),
-                hint: None,
+                hint: move_hints.move_left,
                 subtitle: None,
                 icon: None,
                 image: None,
@@ -787,7 +788,7 @@ impl VetraWindow {
             SubmenuEntry::Item(SubmenuItemSpec {
                 id: "tab-move-right".into(),
                 label: strings.tab_menu_move_right.into(),
-                hint: None,
+                hint: move_hints.move_right,
                 subtitle: None,
                 icon: None,
                 image: None,
@@ -797,7 +798,7 @@ impl VetraWindow {
             SubmenuEntry::Item(SubmenuItemSpec {
                 id: "tab-move-beginning".into(),
                 label: strings.tab_menu_move_to_beginning.into(),
-                hint: None,
+                hint: move_hints.move_to_beginning,
                 subtitle: None,
                 icon: None,
                 image: None,
@@ -807,7 +808,7 @@ impl VetraWindow {
             SubmenuEntry::Item(SubmenuItemSpec {
                 id: "tab-move-end".into(),
                 label: strings.tab_menu_move_to_end.into(),
-                hint: None,
+                hint: move_hints.move_to_end,
                 subtitle: None,
                 icon: None,
                 image: None,
@@ -845,7 +846,7 @@ impl VetraWindow {
         entries.push(SubmenuEntry::Item(SubmenuItemSpec {
             id: "tab-move-new-window".into(),
             label: strings.tab_menu_move_to_new_window.into(),
-            hint: None,
+            hint: move_hints.move_to_new_window,
             subtitle: None,
             icon: None,
             image: None,

@@ -83,6 +83,12 @@ impl VetraWindow {
         if let Some(tab_menu) = self.tab_context_menu_window {
             let _ = tab_menu.update(cx, |view, _win, cx| view.set_hints(tab_hints, cx));
         }
+        if let Some(tab_sub) = self.tab_submenu_window {
+            let move_hints = resolve_tab_move_submenu_hints(&self.settings.shortcuts);
+            let _ = tab_sub.update(cx, |view, _win, cx| {
+                view.set_move_submenu_hints(&move_hints, cx);
+            });
+        }
         if let Some(tb_menu) = self.toolbar_context_menu_window {
             let reload_no_cache_hint = self
                 .settings
@@ -426,6 +432,22 @@ impl VetraWindow {
                 self.open_new_tab(InternalPage::NewTab.url().to_string(), cx);
                 self.focus_address_bar(window, cx);
             }
+            ShortcutAction::NewTabLeft => {
+                self.open_new_tab_before(
+                    self.state.active_tab,
+                    InternalPage::NewTab.url().to_string(),
+                    cx,
+                );
+                self.focus_address_bar(window, cx);
+            }
+            ShortcutAction::NewTabRight => {
+                self.open_new_tab_after(
+                    self.state.active_tab,
+                    InternalPage::NewTab.url().to_string(),
+                    cx,
+                );
+                self.focus_address_bar(window, cx);
+            }
             ShortcutAction::CloseTab => {
                 if let Some(active) = self.state.active_tab {
                     self.close_tab(active, cx);
@@ -442,6 +464,36 @@ impl VetraWindow {
             ShortcutAction::PreviousTab => {
                 if let Some(prev_id) = self.state.adjacent_tab_id(-1) {
                     self.activate_tab(prev_id, cx);
+                }
+            }
+            ShortcutAction::MoveTabLeft => {
+                if let Some(active) = self.state.active_tab
+                    && let Some(idx) = self.state.tabs.iter().position(|t| t.id == active)
+                {
+                    self.move_tab_within_window(active, idx.saturating_sub(1), cx);
+                }
+            }
+            ShortcutAction::MoveTabRight => {
+                if let Some(active) = self.state.active_tab
+                    && let Some(idx) = self.state.tabs.iter().position(|t| t.id == active)
+                {
+                    self.move_tab_within_window(active, idx + 1, cx);
+                }
+            }
+            ShortcutAction::MoveTabToBeginning => {
+                if let Some(active) = self.state.active_tab {
+                    self.move_tab_within_window(active, 0, cx);
+                }
+            }
+            ShortcutAction::MoveTabToEnd => {
+                if let Some(active) = self.state.active_tab {
+                    let last = self.state.tabs.len().saturating_sub(1);
+                    self.move_tab_within_window(active, last, cx);
+                }
+            }
+            ShortcutAction::MoveTabToNewWindow => {
+                if let Some(active) = self.state.active_tab {
+                    self.move_tab_to_new_window(active, Some(window), cx);
                 }
             }
             ShortcutAction::ReloadTab => {
@@ -532,6 +584,11 @@ impl VetraWindow {
             ShortcutAction::DuplicateTab => {
                 if let Some(active) = self.state.active_tab {
                     self.duplicate_tab_ui(active, cx);
+                }
+            }
+            ShortcutAction::CopyTabAddress => {
+                if let Some(active) = self.state.active_tab {
+                    self.copy_tab_address(active, cx);
                 }
             }
             ShortcutAction::UnloadTab => {

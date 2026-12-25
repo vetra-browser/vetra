@@ -1159,9 +1159,15 @@ impl VetraWindow {
         if jumped_candidate_pre && let Some(ref old) = old_strip {
             self.queue_tab_crossfade_out(tab_id, old.is_scrollable, fade_now);
         }
-        if self.state.move_tab(tab_id, to_index).is_none() {
+        let Some((from_idx, final_idx)) = self.state.move_tab(tab_id, to_index) else {
             return;
-        }
+        };
+        debug!(
+            ?tab_id,
+            from_index = from_idx,
+            to_index = final_idx,
+            "Moved tab within window"
+        );
         let new_order: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
         if old_order != new_order
             && let Some(ref old) = old_strip
@@ -1359,6 +1365,20 @@ impl VetraWindow {
         .detach();
     }
 
+    pub(super) fn copy_tab_address(&self, tab_id: TabId, cx: &mut App) {
+        if let Some(url) = self
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.url.trim().to_string())
+            && !url.is_empty()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(url));
+            debug!(?tab_id, "Copied tab address to clipboard");
+        }
+    }
+
     pub(super) fn execute_tab_context_action(
         &mut self,
         tab_id: TabId,
@@ -1377,16 +1397,7 @@ impl VetraWindow {
                 self.duplicate_tab_ui(tab_id, cx);
             }
             TabContextAction::CopyAddress => {
-                if let Some(url) = self
-                    .state
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == tab_id)
-                    .map(|t| t.url.trim().to_string())
-                    && !url.is_empty()
-                {
-                    cx.write_to_clipboard(ClipboardItem::new_string(url));
-                }
+                self.copy_tab_address(tab_id, cx);
             }
             TabContextAction::MoveLeft => {
                 if let Some(idx) = self.state.tabs.iter().position(|t| t.id == tab_id) {

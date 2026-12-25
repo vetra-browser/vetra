@@ -134,15 +134,18 @@ pub fn measure_tab_context_menu_width(
     rows.extend_from_slice(&[
         (strings.tab_menu_reload, hints.reload.as_deref()),
         (strings.tab_menu_duplicate, hints.duplicate.as_deref()),
-        (strings.tab_menu_copy_url, None),
+        (strings.tab_menu_copy_url, hints.copy_address.as_deref()),
         (strings.tab_menu_move, None),
         (strings.tab_menu_unload, hints.unload_tab.as_deref()),
         (
             strings.tab_menu_unload_others,
             hints.unload_others.as_deref(),
         ),
-        (strings.tab_menu_new_tab_left, None),
-        (strings.tab_menu_new_tab_right, None),
+        (strings.tab_menu_new_tab_left, hints.new_tab_left.as_deref()),
+        (
+            strings.tab_menu_new_tab_right,
+            hints.new_tab_right.as_deref(),
+        ),
         (strings.menu_new_window, hints.new_window.as_deref()),
         (
             strings.menu_new_anonymous_window,
@@ -624,6 +627,29 @@ impl SubmenuPopupView {
         self.palette = palette;
         cx.notify();
     }
+
+    pub fn set_move_submenu_hints(&mut self, hints: &TabMoveSubmenuHints, cx: &mut Context<Self>) {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if let SubmenuEntry::Item(spec) = entry {
+                let next_hint = match spec.id.as_ref() {
+                    "tab-move-left" => hints.move_left.clone(),
+                    "tab-move-right" => hints.move_right.clone(),
+                    "tab-move-beginning" => hints.move_to_beginning.clone(),
+                    "tab-move-end" => hints.move_to_end.clone(),
+                    "tab-move-new-window" => hints.move_to_new_window.clone(),
+                    _ => continue,
+                };
+                if spec.hint != next_hint {
+                    spec.hint = next_hint;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
 }
 
 impl Render for SubmenuPopupView {
@@ -772,12 +798,44 @@ pub fn clamp_context_menu_origin(
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TabMoveSubmenuHints {
+    pub move_left: Option<SharedString>,
+    pub move_right: Option<SharedString>,
+    pub move_to_beginning: Option<SharedString>,
+    pub move_to_end: Option<SharedString>,
+    pub move_to_new_window: Option<SharedString>,
+}
+
+pub fn resolve_tab_move_submenu_hints(shortcuts: &ShortcutBindings) -> TabMoveSubmenuHints {
+    TabMoveSubmenuHints {
+        move_left: shortcuts
+            .primary_display(ShortcutAction::MoveTabLeft)
+            .map(SharedString::from),
+        move_right: shortcuts
+            .primary_display(ShortcutAction::MoveTabRight)
+            .map(SharedString::from),
+        move_to_beginning: shortcuts
+            .primary_display(ShortcutAction::MoveTabToBeginning)
+            .map(SharedString::from),
+        move_to_end: shortcuts
+            .primary_display(ShortcutAction::MoveTabToEnd)
+            .map(SharedString::from),
+        move_to_new_window: shortcuts
+            .primary_display(ShortcutAction::MoveTabToNewWindow)
+            .map(SharedString::from),
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TabContextMenuHints {
     pub mute_tab: Option<SharedString>,
     pub reload: Option<SharedString>,
     pub duplicate: Option<SharedString>,
+    pub copy_address: Option<SharedString>,
     pub unload_tab: Option<SharedString>,
     pub unload_others: Option<SharedString>,
+    pub new_tab_left: Option<SharedString>,
+    pub new_tab_right: Option<SharedString>,
     pub new_window: Option<SharedString>,
     pub new_anonymous_window: Option<SharedString>,
     pub close_tab: Option<SharedString>,
@@ -797,11 +855,20 @@ pub fn resolve_tab_context_menu_hints(shortcuts: &ShortcutBindings) -> TabContex
         duplicate: shortcuts
             .primary_display(ShortcutAction::DuplicateTab)
             .map(SharedString::from),
+        copy_address: shortcuts
+            .primary_display(ShortcutAction::CopyTabAddress)
+            .map(SharedString::from),
         unload_tab: shortcuts
             .primary_display(ShortcutAction::UnloadTab)
             .map(SharedString::from),
         unload_others: shortcuts
             .primary_display(ShortcutAction::UnloadOtherTabs)
+            .map(SharedString::from),
+        new_tab_left: shortcuts
+            .primary_display(ShortcutAction::NewTabLeft)
+            .map(SharedString::from),
+        new_tab_right: shortcuts
+            .primary_display(ShortcutAction::NewTabRight)
             .map(SharedString::from),
         new_window: shortcuts
             .primary_display(ShortcutAction::NewWindow)
@@ -987,7 +1054,7 @@ impl Render for TabContextMenuView {
             .item(make_item(
                 "tab-ctx-copy-url",
                 strings.tab_menu_copy_url,
-                None,
+                hints.copy_address,
                 flags.can_copy_address,
                 TabContextAction::CopyAddress,
             ))
@@ -1011,14 +1078,14 @@ impl Render for TabContextMenuView {
             .item(make_item(
                 "tab-ctx-new-left",
                 strings.tab_menu_new_tab_left,
-                None,
+                hints.new_tab_left,
                 true,
                 TabContextAction::NewTabLeft,
             ))
             .item(make_item(
                 "tab-ctx-new-right",
                 strings.tab_menu_new_tab_right,
-                None,
+                hints.new_tab_right,
                 true,
                 TabContextAction::NewTabRight,
             ))

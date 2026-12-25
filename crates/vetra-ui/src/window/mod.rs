@@ -75,9 +75,9 @@ use crate::dialogs::{
     measure_toolbar_context_menu_width, page_context_menu_submenu_row_top_y,
     render_menu_button_content, render_static_menu_button_content,
     resolve_page_context_menu_box_size, resolve_page_menu_shortcut_hints,
-    resolve_tab_context_menu_flags, resolve_tab_context_menu_hints, submenu_popup_height,
-    tab_context_menu_height, tab_context_menu_move_row_top_y, toolbar_context_menu_height,
-    toolbar_drag_ghost_size_for, toolbar_item_icon,
+    resolve_tab_context_menu_flags, resolve_tab_context_menu_hints, resolve_tab_move_submenu_hints,
+    submenu_popup_height, tab_context_menu_height, tab_context_menu_move_row_top_y,
+    toolbar_context_menu_height, toolbar_drag_ghost_size_for, toolbar_item_icon,
 };
 use crate::fullscreen_anim;
 use crate::fullscreen_anim::{

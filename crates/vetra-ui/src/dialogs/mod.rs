@@ -20,8 +20,8 @@ pub use menus::{
     clamp_submenu_origin, compute_nav_history_menu_height, measure_main_menu_width,
     measure_nav_history_menu_width, measure_submenu_popup_width, measure_tab_context_menu_width,
     measure_toolbar_context_menu_width, resolve_tab_context_menu_flags,
-    resolve_tab_context_menu_hints, submenu_popup_height, tab_context_menu_height,
-    tab_context_menu_move_row_top_y, toolbar_context_menu_height,
+    resolve_tab_context_menu_hints, resolve_tab_move_submenu_hints, submenu_popup_height,
+    tab_context_menu_height, tab_context_menu_move_row_top_y, toolbar_context_menu_height,
 };
 #[cfg(test)]
 pub(crate) use menus::{TAB_CONTEXT_MENU_WIDTH, collect_submenu_measurement_rows};
@@ -189,6 +189,63 @@ mod tests {
                 1.0,
                 1.0
             )
+        );
+    }
+
+    #[test]
+    fn tab_context_and_move_submenu_hints_reflect_default_and_custom_shortcuts() {
+        use vetra_core::{ShortcutAction, ShortcutBindings};
+
+        let mut bindings = ShortcutBindings::default();
+        let ctx_defaults = super::resolve_tab_context_menu_hints(&bindings);
+        assert_eq!(ctx_defaults.copy_address.as_deref(), Some("Ctrl+Shift+C"));
+        assert_eq!(ctx_defaults.new_tab_left, None);
+        assert_eq!(ctx_defaults.new_tab_right, None);
+
+        let move_defaults = super::resolve_tab_move_submenu_hints(&bindings);
+        assert_eq!(
+            move_defaults.move_left.as_deref(),
+            Some("Ctrl+Shift+PageUp")
+        );
+        assert_eq!(
+            move_defaults.move_right.as_deref(),
+            Some("Ctrl+Shift+PageDown")
+        );
+        assert_eq!(move_defaults.move_to_beginning, None);
+        assert_eq!(move_defaults.move_to_end, None);
+        assert_eq!(move_defaults.move_to_new_window, None);
+
+        bindings
+            .assign_shortcut(ShortcutAction::MoveTabToBeginning, None, "Alt+Home", true)
+            .expect("assign MoveTabToBeginning");
+        bindings
+            .assign_shortcut(ShortcutAction::MoveTabToEnd, None, "Alt+End", true)
+            .expect("assign MoveTabToEnd");
+        bindings
+            .assign_shortcut(
+                ShortcutAction::MoveTabToNewWindow,
+                None,
+                "Ctrl+Shift+M",
+                true,
+            )
+            .expect("assign MoveTabToNewWindow");
+        bindings
+            .assign_shortcut(ShortcutAction::NewTabLeft, None, "Alt+[", true)
+            .expect("assign NewTabLeft");
+        bindings
+            .assign_shortcut(ShortcutAction::NewTabRight, None, "Alt+]", true)
+            .expect("assign NewTabRight");
+
+        let ctx_custom = super::resolve_tab_context_menu_hints(&bindings);
+        assert_eq!(ctx_custom.new_tab_left.as_deref(), Some("Alt+["));
+        assert_eq!(ctx_custom.new_tab_right.as_deref(), Some("Alt+]"));
+
+        let move_custom = super::resolve_tab_move_submenu_hints(&bindings);
+        assert_eq!(move_custom.move_to_beginning.as_deref(), Some("Alt+Home"));
+        assert_eq!(move_custom.move_to_end.as_deref(), Some("Alt+End"));
+        assert_eq!(
+            move_custom.move_to_new_window.as_deref(),
+            Some("Ctrl+Shift+M")
         );
     }
 }

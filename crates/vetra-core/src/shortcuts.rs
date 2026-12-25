@@ -234,10 +234,17 @@ pub enum ShortcutGroup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ShortcutAction {
     NewTab,
+    NewTabLeft,
+    NewTabRight,
     CloseTab,
     ReopenClosedTab,
     NextTab,
     PreviousTab,
+    MoveTabLeft,
+    MoveTabRight,
+    MoveTabToBeginning,
+    MoveTabToEnd,
+    MoveTabToNewWindow,
     ReloadTab,
     ReloadTabIgnoreCache,
     GoBack,
@@ -254,6 +261,7 @@ pub enum ShortcutAction {
     ExitApp,
     MuteTab,
     DuplicateTab,
+    CopyTabAddress,
     UnloadTab,
     UnloadOtherTabs,
     CloseOtherTabs,
@@ -272,12 +280,20 @@ pub enum ShortcutAction {
 impl ShortcutAction {
     pub const ALL: &'static [Self] = &[
         Self::NewTab,
+        Self::NewTabLeft,
+        Self::NewTabRight,
         Self::CloseTab,
         Self::ReopenClosedTab,
         Self::NextTab,
         Self::PreviousTab,
+        Self::MoveTabLeft,
+        Self::MoveTabRight,
+        Self::MoveTabToBeginning,
+        Self::MoveTabToEnd,
+        Self::MoveTabToNewWindow,
         Self::MuteTab,
         Self::DuplicateTab,
+        Self::CopyTabAddress,
         Self::UnloadTab,
         Self::UnloadOtherTabs,
         Self::CloseOtherTabs,
@@ -310,12 +326,20 @@ impl ShortcutAction {
     pub const fn group(self) -> ShortcutGroup {
         match self {
             Self::NewTab
+            | Self::NewTabLeft
+            | Self::NewTabRight
             | Self::CloseTab
             | Self::ReopenClosedTab
             | Self::NextTab
             | Self::PreviousTab
+            | Self::MoveTabLeft
+            | Self::MoveTabRight
+            | Self::MoveTabToBeginning
+            | Self::MoveTabToEnd
+            | Self::MoveTabToNewWindow
             | Self::MuteTab
             | Self::DuplicateTab
+            | Self::CopyTabAddress
             | Self::UnloadTab
             | Self::UnloadOtherTabs
             | Self::CloseOtherTabs
@@ -349,10 +373,17 @@ impl ShortcutAction {
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::NewTab => "new_tab",
+            Self::NewTabLeft => "new_tab_left",
+            Self::NewTabRight => "new_tab_right",
             Self::CloseTab => "close_tab",
             Self::ReopenClosedTab => "reopen_closed_tab",
             Self::NextTab => "next_tab",
             Self::PreviousTab => "previous_tab",
+            Self::MoveTabLeft => "move_tab_left",
+            Self::MoveTabRight => "move_tab_right",
+            Self::MoveTabToBeginning => "move_tab_to_beginning",
+            Self::MoveTabToEnd => "move_tab_to_end",
+            Self::MoveTabToNewWindow => "move_tab_to_new_window",
             Self::ReloadTab => "reload_tab",
             Self::ReloadTabIgnoreCache => "reload_tab_ignore_cache",
             Self::GoBack => "go_back",
@@ -369,6 +400,7 @@ impl ShortcutAction {
             Self::ExitApp => "exit_app",
             Self::MuteTab => "mute_tab",
             Self::DuplicateTab => "duplicate_tab",
+            Self::CopyTabAddress => "copy_tab_address",
             Self::UnloadTab => "unload_tab",
             Self::UnloadOtherTabs => "unload_other_tabs",
             Self::CloseOtherTabs => "close_other_tabs",
@@ -400,6 +432,8 @@ impl ShortcutAction {
             Self::ReopenClosedTab => &["ctrl+shift+t"],
             Self::NextTab => &["ctrl+tab", "ctrl+pagedown"],
             Self::PreviousTab => &["ctrl+shift+tab", "ctrl+pageup"],
+            Self::MoveTabLeft => &["ctrl+shift+pageup"],
+            Self::MoveTabRight => &["ctrl+shift+pagedown"],
             Self::ReloadTab => &["ctrl+r", "f5"],
             Self::ReloadTabIgnoreCache => &["ctrl+shift+r", "ctrl+f5"],
             Self::GoBack => &["alt+left"],
@@ -415,7 +449,13 @@ impl ShortcutAction {
             Self::RestartApp => &[],
             Self::ExitApp => &["ctrl+shift+q"],
             Self::MuteTab => &["ctrl+m"],
-            Self::DuplicateTab
+            Self::CopyTabAddress => &["ctrl+shift+c"],
+            Self::NewTabLeft
+            | Self::NewTabRight
+            | Self::MoveTabToBeginning
+            | Self::MoveTabToEnd
+            | Self::MoveTabToNewWindow
+            | Self::DuplicateTab
             | Self::UnloadTab
             | Self::UnloadOtherTabs
             | Self::CloseOtherTabs
@@ -440,10 +480,17 @@ impl ShortcutAction {
         let s = language.strings();
         match self {
             Self::NewTab => s.shortcut_new_tab,
+            Self::NewTabLeft => s.shortcut_new_tab_left,
+            Self::NewTabRight => s.shortcut_new_tab_right,
             Self::CloseTab => s.shortcut_close_tab,
             Self::ReopenClosedTab => s.shortcut_reopen_closed_tab,
             Self::NextTab => s.shortcut_next_tab,
             Self::PreviousTab => s.shortcut_previous_tab,
+            Self::MoveTabLeft => s.shortcut_move_tab_left,
+            Self::MoveTabRight => s.shortcut_move_tab_right,
+            Self::MoveTabToBeginning => s.shortcut_move_tab_to_beginning,
+            Self::MoveTabToEnd => s.shortcut_move_tab_to_end,
+            Self::MoveTabToNewWindow => s.shortcut_move_tab_to_new_window,
             Self::ReloadTab => s.shortcut_reload_tab,
             Self::ReloadTabIgnoreCache => s.shortcut_reload_tab_ignore_cache,
             Self::GoBack => s.shortcut_go_back,
@@ -460,6 +507,7 @@ impl ShortcutAction {
             Self::ExitApp => s.shortcut_exit_app,
             Self::MuteTab => s.shortcut_mute_tab,
             Self::DuplicateTab => s.shortcut_duplicate_tab,
+            Self::CopyTabAddress => s.shortcut_copy_tab_address,
             Self::UnloadTab => s.shortcut_unload_tab,
             Self::UnloadOtherTabs => s.shortcut_unload_other_tabs,
             Self::CloseOtherTabs => s.shortcut_close_other_tabs,
@@ -801,6 +849,124 @@ mod tests {
         assert_eq!(
             format_shortcut_display("ctrl+pagedown").as_deref(),
             Some("Ctrl+PageDown")
+        );
+    }
+
+    #[test]
+    fn tab_movement_and_context_actions_expose_expected_defaults_keys_and_interception() {
+        assert_eq!(ShortcutAction::NewTabLeft.config_key(), "new_tab_left");
+        assert_eq!(
+            ShortcutAction::NewTabLeft.default_shortcuts(),
+            &[] as &[&str]
+        );
+        assert_eq!(ShortcutAction::NewTabLeft.group(), ShortcutGroup::Tabs);
+        assert!(ShortcutAction::NewTabLeft.intercept_in_web_pages());
+
+        assert_eq!(ShortcutAction::NewTabRight.config_key(), "new_tab_right");
+        assert_eq!(
+            ShortcutAction::NewTabRight.default_shortcuts(),
+            &[] as &[&str]
+        );
+        assert_eq!(ShortcutAction::NewTabRight.group(), ShortcutGroup::Tabs);
+        assert!(ShortcutAction::NewTabRight.intercept_in_web_pages());
+
+        assert_eq!(ShortcutAction::MoveTabLeft.config_key(), "move_tab_left");
+        assert_eq!(
+            ShortcutAction::MoveTabLeft.default_shortcuts(),
+            &["ctrl+shift+pageup"]
+        );
+        assert_eq!(ShortcutAction::MoveTabLeft.group(), ShortcutGroup::Tabs);
+        assert!(ShortcutAction::MoveTabLeft.intercept_in_web_pages());
+
+        assert_eq!(ShortcutAction::MoveTabRight.config_key(), "move_tab_right");
+        assert_eq!(
+            ShortcutAction::MoveTabRight.default_shortcuts(),
+            &["ctrl+shift+pagedown"]
+        );
+        assert_eq!(ShortcutAction::MoveTabRight.group(), ShortcutGroup::Tabs);
+        assert!(ShortcutAction::MoveTabRight.intercept_in_web_pages());
+
+        assert_eq!(
+            ShortcutAction::MoveTabToBeginning.config_key(),
+            "move_tab_to_beginning"
+        );
+        assert_eq!(
+            ShortcutAction::MoveTabToBeginning.default_shortcuts(),
+            &[] as &[&str]
+        );
+        assert_eq!(
+            ShortcutAction::MoveTabToBeginning.group(),
+            ShortcutGroup::Tabs
+        );
+        assert!(ShortcutAction::MoveTabToBeginning.intercept_in_web_pages());
+
+        assert_eq!(ShortcutAction::MoveTabToEnd.config_key(), "move_tab_to_end");
+        assert_eq!(
+            ShortcutAction::MoveTabToEnd.default_shortcuts(),
+            &[] as &[&str]
+        );
+        assert_eq!(ShortcutAction::MoveTabToEnd.group(), ShortcutGroup::Tabs);
+        assert!(ShortcutAction::MoveTabToEnd.intercept_in_web_pages());
+
+        assert_eq!(
+            ShortcutAction::MoveTabToNewWindow.config_key(),
+            "move_tab_to_new_window"
+        );
+        assert_eq!(
+            ShortcutAction::MoveTabToNewWindow.default_shortcuts(),
+            &[] as &[&str]
+        );
+        assert_eq!(
+            ShortcutAction::MoveTabToNewWindow.group(),
+            ShortcutGroup::Tabs
+        );
+        assert!(ShortcutAction::MoveTabToNewWindow.intercept_in_web_pages());
+
+        assert_eq!(
+            ShortcutAction::CopyTabAddress.config_key(),
+            "copy_tab_address"
+        );
+        assert_eq!(
+            ShortcutAction::CopyTabAddress.default_shortcuts(),
+            &["ctrl+shift+c"]
+        );
+        assert_eq!(ShortcutAction::CopyTabAddress.group(), ShortcutGroup::Tabs);
+        assert!(ShortcutAction::CopyTabAddress.intercept_in_web_pages());
+
+        let defaults = ShortcutBindings::default();
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+Shift+PageUp"),
+            Some(ShortcutAction::MoveTabLeft)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+Shift+PageDown"),
+            Some(ShortcutAction::MoveTabRight)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl-Shift-C"),
+            Some(ShortcutAction::CopyTabAddress)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+Shift+С"),
+            Some(ShortcutAction::CopyTabAddress)
+        );
+        assert_eq!(
+            defaults
+                .primary_display(ShortcutAction::MoveTabLeft)
+                .as_deref(),
+            Some("Ctrl+Shift+PageUp")
+        );
+        assert_eq!(
+            defaults
+                .primary_display(ShortcutAction::MoveTabRight)
+                .as_deref(),
+            Some("Ctrl+Shift+PageDown")
+        );
+        assert_eq!(
+            defaults
+                .primary_display(ShortcutAction::CopyTabAddress)
+                .as_deref(),
+            Some("Ctrl+Shift+C")
         );
     }
 }

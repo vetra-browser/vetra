@@ -480,3 +480,254 @@ fn reload_ignore_cache_works_via_reload_button_context_menu_and_cef_shortcut() {
     );
     assert_no_fatal_logs("reload ignore cache smoke test", &stdout, &stderr);
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn tab_movement_and_new_window_shortcuts_intercept_in_cef() {
+    use crate::common::describe_child_hwnds;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowTextLengthW, GetWindowTextW, IsWindow, PostMessageW, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT,
+    };
+
+    fn strip_ansi(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn read_window_title(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+        unsafe {
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            String::from_utf16_lossy(&buf[..copied.max(0) as usize])
+        }
+    }
+
+    let _live_guard = lock_live_smoke();
+    let server = LocalHttpServer::start(|path| match path {
+        "/move" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            b"<!doctype html><title>Move Probe</title><h1>Move Probe</h1>".to_vec(),
+        ),
+        _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+    });
+    let move_url = server.url("/move");
+
+    let work_dir = SmokeWorkDir::new("tab-move-shortcuts");
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\n\
+         restore_previous_tabs = true\n\
+         shortcut.move_tab_right = F7\n\
+         shortcut.move_tab_to_end = F8\n\
+         shortcut.move_tab_left = F9\n\
+         shortcut.move_tab_to_beginning = F10\n\
+         shortcut.move_tab_to_new_window = F12\n\
+         shortcut.close_tab = F4\n",
+    );
+    work_dir.write_profile(
+        "session.cfg",
+        format!(
+            "active_index = 0\n\
+             tab = 0\t{move_url}\tMove Probe\n\
+             tab = 1\tvetra://about\tAbout\n\
+             tab = 1\tvetra://credits\tLicenses\n"
+        ),
+    );
+
+    let mut session = VetraSession::spawn(&work_dir, "cef");
+    let pid = session.pid();
+    let cef_hwnd = wait_for_render_widget_hwnd(&mut session, None, Duration::from_secs(20));
+    assert!(
+        !cef_hwnd.is_null(),
+        "expected visible Chrome_RenderWidgetHostHWND for active TabId(1)\nSTDOUT:\n{}\nSTDERR:\n{}",
+        session.stdout(),
+        session.stderr(),
+    );
+    let win1_hwnd = find_live_gpui_window_hwnd(pid);
+    let title_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < title_deadline && read_window_title(win1_hwnd) != "Move Probe • Vetra"
+    {
+        pump_window_paint(win1_hwnd);
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+
+    const VK_F4: usize = 0x73;
+    const VK_F7: usize = 0x76;
+    const VK_F8: usize = 0x77;
+    const VK_F9: usize = 0x78;
+    const VK_F10: usize = 0x79;
+    const VK_F12: usize = 0x7B;
+
+    let press_and_wait_move = |session: &mut VetraSession,
+                               vk: usize,
+                               scan: usize,
+                               shortcut_tag: &str,
+                               expected_log: &str,
+                               step_name: &str| {
+        std::thread::sleep(Duration::from_millis(80));
+        let _ = focus_and_press_cef_key(pid, vk, scan);
+        let mut last_try = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if !session.is_running() {
+                break;
+            }
+            let clean = strip_ansi(&session.stdout());
+            if clean.contains(expected_log) {
+                return;
+            }
+            if !clean.contains(shortcut_tag) && last_try.elapsed() >= Duration::from_millis(750) {
+                pump_window_paint(win1_hwnd);
+                let _ = focus_and_press_cef_key(pid, vk, scan);
+                last_try = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!(
+            "timed out waiting for {step_name} ({expected_log}); children={}\nSTDOUT:\n{}\nSTDERR:\n{}",
+            describe_child_hwnds(win1_hwnd),
+            session.stdout(),
+            session.stderr()
+        );
+    };
+
+    // 1. Move right (0 -> 1), move to end (1 -> 2), move left (2 -> 1), move to beginning (1 -> 0).
+    press_and_wait_move(
+        &mut session,
+        VK_F7,
+        0x0041_0001,
+        "shortcut=f7",
+        "Moved tab within window tab_id=TabId(1) from_index=0 to_index=1",
+        "MoveTabRight",
+    );
+    press_and_wait_move(
+        &mut session,
+        VK_F8,
+        0x0042_0001,
+        "shortcut=f8",
+        "Moved tab within window tab_id=TabId(1) from_index=1 to_index=2",
+        "MoveTabToEnd",
+    );
+    press_and_wait_move(
+        &mut session,
+        VK_F9,
+        0x0043_0001,
+        "shortcut=f9",
+        "Moved tab within window tab_id=TabId(1) from_index=2 to_index=1",
+        "MoveTabLeft",
+    );
+    press_and_wait_move(
+        &mut session,
+        VK_F10,
+        0x0044_0001,
+        "shortcut=f10",
+        "Moved tab within window tab_id=TabId(1) from_index=1 to_index=0",
+        "MoveTabToBeginning",
+    );
+
+    // 2. Move active live CEF tab to a new window via F12.
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = focus_and_press_cef_key(pid, VK_F12, 0x0058_0001);
+    let mut last_f12 = Instant::now();
+    let mut win2_hwnd = std::ptr::null_mut();
+    let detach_deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < detach_deadline {
+        unsafe {
+            let _ = PostMessageW(win1_hwnd, WM_PAINT, 0, 0);
+        }
+        for cand in find_all_gpui_window_hwnds(pid) {
+            if cand == win1_hwnd {
+                continue;
+            }
+            let (cw, ch) = client_dims(cand);
+            if cw >= 700 && ch >= 500 {
+                unsafe {
+                    let _ = PostMessageW(cand, WM_PAINT, 0, 0);
+                }
+                if !find_cef_widget_child_hwnd(cand).is_null()
+                    && read_window_title(cand) == "Move Probe • Vetra"
+                {
+                    win2_hwnd = cand;
+                    break;
+                }
+            }
+        }
+        if !win2_hwnd.is_null() && read_window_title(win1_hwnd) == "About • Vetra" {
+            break;
+        }
+        if last_f12.elapsed() >= Duration::from_millis(850)
+            && !strip_ansi(&session.stdout()).contains("shortcut=f12")
+        {
+            let _ = focus_and_press_cef_key(pid, VK_F12, 0x0058_0001);
+            last_f12 = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !win2_hwnd.is_null()
+            && !find_cef_widget_child_hwnd(win2_hwnd).is_null()
+            && find_cef_widget_child_hwnd(win1_hwnd).is_null()
+            && read_window_title(win1_hwnd) == "About • Vetra",
+        "expected MoveTabToNewWindow shortcut (F12) to detach live CEF tab into Window 2!\nSTDOUT:\n{}\nSTDERR:\n{}",
+        session.stdout(),
+        session.stderr()
+    );
+
+    // 3. Close single-tab Window 2 via `shortcut.close_tab = F4` inside its CEF child HWND,
+    //    then close remaining single Window 1 cleanly via WM_CLOSE.
+    let mut win2_closed = false;
+    let close2_deadline = Instant::now() + Duration::from_secs(6);
+    let mut last_f4 = Instant::now() - Duration::from_secs(1);
+    while Instant::now() < close2_deadline {
+        if unsafe { IsWindow(win2_hwnd) } == 0 {
+            win2_closed = true;
+            break;
+        }
+        if last_f4.elapsed() >= Duration::from_millis(750) {
+            let child2 = find_cef_widget_child_hwnd(win2_hwnd);
+            if !child2.is_null() {
+                unsafe {
+                    let _ = PostMessageW(child2, WM_LBUTTONDOWN, 0x0001, (4 << 16) | 4);
+                    let _ = PostMessageW(child2, WM_LBUTTONUP, 0, (4 << 16) | 4);
+                    std::thread::sleep(Duration::from_millis(80));
+                    let _ = PostMessageW(child2, WM_KEYDOWN, VK_F4, 0x003E_0001);
+                    let _ = PostMessageW(child2, WM_KEYUP, VK_F4, 0xC03E_0001u32 as isize);
+                }
+            }
+            last_f4 = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        win2_closed,
+        "expected Window 2 to close cleanly after closing its sole tab via F4"
+    );
+
+    let exited_cleanly = session.close_gracefully(win1_hwnd, Duration::from_secs(8));
+    let (stdout, stderr) = session.finish_and_read_logs();
+    assert!(
+        exited_cleanly,
+        "vetra hung or failed on clean WM_CLOSE exit\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_no_fatal_logs("tab movement shortcuts smoke test", &stdout, &stderr);
+}
