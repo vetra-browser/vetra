@@ -23,12 +23,15 @@
    - **Strict disk & state isolation**: anonymous windows never write to `session.cfg` (`WindowHub::aggregate_session`), `history.cfg` (`record_or_redirect_tab_visit` / `update_recorded_tab_visit_title`), or `favicons.cache` (RAM-only, never loaded from or saved to disk). Closed tabs/windows go to `WindowHub::anonymous_recently_closed` (supporting `Ctrl+Shift+T` while at least one anonymous window is open, wiped when the last anonymous window closes). Popups, `OpenUrlFromTab` (`NewWindow`), and `MoveToNewWindow` inherit `is_anonymous`; `MoveToWindow` targets filter strictly by `is_anonymous`.
    - **Future per-site state (RAM-only & no profile bleed)**: whenever adding new per-site persisted state — such as per-site page zoom levels, granted site permissions (camera/mic/notifications/geolocation/etc.), site overrides, autofill/form data, or download history — anonymous mode MUST NOT read saved per-site state from the regular profile (start from clean defaults) and MUST NOT persist changes anywhere except RAM, discarding them completely when the last anonymous window closes.
    - **Windows OS-level privacy (`apply_anonymous_window_privacy`)**: fixed non-leaking window title (`format_anonymous_window_title`), `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` (fallback `WDA_MONITOR`) to exclude the window from screen capture/recording, and `DWMWA_FORCE_ICONIC_REPRESENTATION` + `DWMWA_HAS_ICONIC_BITMAP` with a `GWLP_WNDPROC` subclass (`VetraAnonOrigWndProc`) handling `WM_DWMSENDICONICTHUMBNAIL` and `WM_DWMSENDICONICLIVEPREVIEWBITMAP` with a static dark-plum placeholder bitmap for Alt+Tab, Win+Tab, and taskbar hover.
+7. **Context-Menu URL Guards & Download Filename Sanitization (`crates/vetra-core/src/{page_menu,url}.rs`, `crates/vetra-engine-cef/src/handlers/download.rs`)**:
+   - `is_safe_openable_link_url` and `is_safe_openable_media_url` restrict context-menu tab/window opens to `http(s)://` (plus `data:image|video|audio/` for media previews), `view-source:` is excluded from `is_recordable_history_url`, and anonymous windows omit `Open in new window` so anonymous links cannot accidentally leak into regular profile windows.
+   - `VetraDownloadHandler` sanitizes suggested download filenames via `sanitize_download_filename` (stripping path traversal, control characters, invalid Windows path characters, and reserved device stems `CON`/`PRN`/`AUX`/`NUL`/`COM1`..`9`/`LPT1`..`9`), prompts via the OS Save As dialog by default (`show_dialog = 1`), and persists zero download history to disk.
 
 ## Future Security Requirements (When Implementing Upcoming Features)
 
-1. **Site Permissions & Downloads**:
+1. **Site Permissions & Download Warnings**:
    - Implement explicit CEF `PermissionHandler` / `MediaAccessHandler` UI prompts with per-origin allow/deny/revoke state for camera, microphone, geolocation, notifications, clipboard, and screen capture.
-   - Implement `DownloadHandler` with filename sanitization (strip path traversal, control characters, reserved Windows device names), no silent/automatic downloads outside the user's downloads folder, and clear warnings for executable file types.
+   - Add download-progress UI and explicit user warnings for executable download file types (`.exe`, `.msi`, `.bat`, `.ps1`, `.cmd`, `.scr`).
 2. **Container Isolation**:
    - Support persistent per-container CEF `RequestContext` partitions (separate cookie/storage jars per user-defined container) beyond the single ephemeral anonymous session.
 3. **Address Bar Security Indicator**:
