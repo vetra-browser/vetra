@@ -226,6 +226,46 @@ impl TabAudioIconPosition {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MenuButtonIcon {
+    #[default]
+    Bars,
+    VerticalDots,
+    HorizontalDots,
+    Logo,
+}
+
+impl MenuButtonIcon {
+    pub const ALL: [Self; 4] = [
+        Self::Bars,
+        Self::VerticalDots,
+        Self::HorizontalDots,
+        Self::Logo,
+    ];
+
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::Bars => "bars",
+            Self::VerticalDots => "vertical_dots",
+            Self::HorizontalDots => "horizontal_dots",
+            Self::Logo => "logo",
+        }
+    }
+
+    pub fn parse_config_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bars" | "hamburger" | "lines" | "menu" => Some(Self::Bars),
+            "vertical_dots" | "vertical-dots" | "dots_vertical" | "dots-vertical" | "kebab" => {
+                Some(Self::VerticalDots)
+            }
+            "horizontal_dots" | "horizontal-dots" | "dots_horizontal" | "dots-horizontal"
+            | "ellipsis" => Some(Self::HorizontalDots),
+            "logo" | "brand" | "vetra" => Some(Self::Logo),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub language: Language,
@@ -250,6 +290,9 @@ pub struct AppSettings {
     pub tab_min_width: TabMinWidth,
     pub tab_max_width_px: u16,
     pub tab_audio_icon_position: TabAudioIconPosition,
+    pub menu_button_icon: MenuButtonIcon,
+    pub menu_button_logo_color: bool,
+    pub menu_button_logo_chevron: bool,
     pub shortcuts: ShortcutBindings,
 }
 
@@ -278,6 +321,9 @@ impl Default for AppSettings {
             tab_min_width: TabMinWidth::default(),
             tab_max_width_px: DEFAULT_TAB_MAX_WIDTH_PX,
             tab_audio_icon_position: TabAudioIconPosition::default(),
+            menu_button_icon: MenuButtonIcon::default(),
+            menu_button_logo_color: false,
+            menu_button_logo_chevron: true,
             shortcuts: ShortcutBindings::default(),
         }
     }
@@ -411,6 +457,18 @@ impl AppSettings {
                     && let Some(parsed) = TabAudioIconPosition::parse_config_key(value)
                 {
                     settings.tab_audio_icon_position = parsed;
+                } else if key == "menu_button_icon"
+                    && let Some(parsed) = MenuButtonIcon::parse_config_key(value)
+                {
+                    settings.menu_button_icon = parsed;
+                } else if key == "menu_button_logo_color"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.menu_button_logo_color = parsed;
+                } else if key == "menu_button_logo_chevron"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.menu_button_logo_chevron = parsed;
                 } else if let Some(action_key) = key.strip_prefix("shortcut.")
                     && let Some(action) = ShortcutAction::from_config_key(action_key)
                 {
@@ -452,7 +510,7 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
-            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\n",
+            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
             self.language.code(),
             self.animations,
             self.system_window_frame,
@@ -475,6 +533,9 @@ impl AppSettings {
             min_str,
             self.tab_max_width_px,
             self.tab_audio_icon_position.config_key(),
+            self.menu_button_icon.config_key(),
+            self.menu_button_logo_color,
+            self.menu_button_logo_chevron,
         );
         for &action in ShortcutAction::ALL {
             let list = self.shortcuts.shortcuts_for(action);
@@ -563,8 +624,8 @@ fn parse_bool(value: &str) -> Result<bool, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppSettings, HistoryRetention, ShortcutAction, TabAudioIconPosition, TabMinWidth,
-        ToolbarItem, WindowControlsSide,
+        AppSettings, HistoryRetention, MenuButtonIcon, ShortcutAction, TabAudioIconPosition,
+        TabMinWidth, ToolbarItem, WindowControlsSide,
     };
     use crate::i18n::Language;
     use crate::paths::{ProfileHostOs, resolve_profile_dir_from_env};
@@ -686,6 +747,9 @@ mod tests {
             tab_min_width: TabMinWidth::Auto,
             tab_max_width_px: 280,
             tab_audio_icon_position: TabAudioIconPosition::LeftOfCloseButton,
+            menu_button_icon: MenuButtonIcon::Bars,
+            menu_button_logo_color: false,
+            menu_button_logo_chevron: true,
             shortcuts: super::ShortcutBindings::default(),
         };
         let en_text = en_enabled.serialize();
@@ -724,6 +788,9 @@ mod tests {
             tab_min_width: TabMinWidth::Px(110),
             tab_max_width_px: 200,
             tab_audio_icon_position: TabAudioIconPosition::RightOfSiteIcon,
+            menu_button_icon: MenuButtonIcon::Logo,
+            menu_button_logo_color: true,
+            menu_button_logo_chevron: false,
             shortcuts: super::ShortcutBindings::default(),
         };
         assert_eq!(AppSettings::parse(&ru_disabled.serialize()), ru_disabled);
@@ -1280,5 +1347,30 @@ mod tests {
             parsed.tab_audio_icon_position,
             TabAudioIconPosition::RightOfSiteIcon
         );
+    }
+
+    #[test]
+    fn round_trips_menu_button_icon_and_logo_options() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.menu_button_icon, MenuButtonIcon::Bars);
+        assert!(!defaults.menu_button_logo_color);
+        assert!(defaults.menu_button_logo_chevron);
+
+        let mut custom = defaults;
+        custom.menu_button_icon = MenuButtonIcon::Logo;
+        custom.menu_button_logo_color = true;
+        custom.menu_button_logo_chevron = false;
+        let serialized = custom.serialize();
+        assert!(serialized.contains("menu_button_icon = logo"));
+        assert!(serialized.contains("menu_button_logo_color = true"));
+        assert!(serialized.contains("menu_button_logo_chevron = false"));
+
+        let parsed = AppSettings::parse(&serialized);
+        assert_eq!(parsed.menu_button_icon, MenuButtonIcon::Logo);
+        assert!(parsed.menu_button_logo_color);
+        assert!(!parsed.menu_button_logo_chevron);
+
+        let fallback = AppSettings::parse("menu_button_icon = unknown_icon\n");
+        assert_eq!(fallback.menu_button_icon, MenuButtonIcon::Bars);
     }
 }
