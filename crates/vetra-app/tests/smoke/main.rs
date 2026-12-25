@@ -1,3 +1,4 @@
+mod background_media;
 mod binary_resources;
 mod common;
 mod hotkeys;

@@ -259,6 +259,7 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         system_window_frame: false,
                         restore_previous_tabs: true,
                         unload_background_tabs_on_startup: false,
+                        defer_background_tab_media: true,
                         history_retention: HistoryRetention::Forever,
                         auto_hide_tabs: false,
                         auto_load_unloaded_tabs: true,
@@ -298,6 +299,7 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         on_toggle_system_window_frame: Box::new(|_, _, _| {}),
                         on_toggle_restore_tabs: Box::new(|_, _, _| {}),
                         on_toggle_unload_bg_tabs_on_startup: Box::new(|_, _, _| {}),
+                        on_toggle_defer_bg_tab_media: Box::new(|_, _, _| {}),
                         on_toggle_history_retention_select: Box::new(|_, _, _| {}),
                         on_dismiss_history_retention_select: Box::new(|_, _, _| {}),
                         on_select_history_retention: Rc::new(|_, _, _| {}),
@@ -432,6 +434,27 @@ fn settings_search_normalizes_case_yo_and_matches_across_titles_and_shortcuts() 
             && !startup_ru.has_tabs_appearance(),
         "startup tab restore/unload settings belong to Tabs and panels -> Behavior, not General"
     );
+
+    let defer_media_ru = collect_settings_search_matches(
+        "видео и звук в фоновых",
+        Language::Russian,
+        "settings.cfg",
+        &bindings,
+    );
+    assert!(
+        defer_media_ru.has_tabs_behavior()
+            && defer_media_ru.tabs_defer_bg_media
+            && !defer_media_ru.has_general()
+            && !defer_media_ru.has_tabs_appearance()
+    );
+
+    let defer_media_en = collect_settings_search_matches(
+        "video and audio in background",
+        Language::English,
+        "settings.cfg",
+        &bindings,
+    );
+    assert!(defer_media_en.has_tabs_behavior() && defer_media_en.tabs_defer_bg_media);
 
     let appearance_ru = collect_settings_search_matches(
         "внешний вид",

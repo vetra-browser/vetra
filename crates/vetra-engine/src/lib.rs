@@ -496,6 +496,12 @@ pub trait WebEngine {
         Ok(())
     }
 
+    /// Controls whether newly loaded background tabs defer media autoplay until the tab
+    /// becomes active for the first time (or this setting is turned off).
+    fn set_defer_background_tab_media(&self, enabled: bool) {
+        let _ = enabled;
+    }
+
     /// Requests the web view of `tab_id` to exit HTML5 content fullscreen.
     /// `will_cause_resize` tells the engine whether exiting fullscreen will resize the viewport.
     fn exit_fullscreen(&self, tab_id: TabId, will_cause_resize: bool) -> Result<(), EngineError> {
@@ -654,6 +660,10 @@ impl WebEngine for HostEngine {
         self.inner.set_tab_audio_muted(tab_id, muted)
     }
 
+    fn set_defer_background_tab_media(&self, enabled: bool) {
+        self.inner.set_defer_background_tab_media(enabled);
+    }
+
     fn exit_fullscreen(&self, tab_id: TabId, will_cause_resize: bool) -> Result<(), EngineError> {
         self.inner.exit_fullscreen(tab_id, will_cause_resize)
     }
@@ -679,14 +689,28 @@ impl WebEngine for HostEngine {
     }
 }
 
-#[derive(Default)]
 struct StubState {
     viewport: ViewportRect,
     live_tabs: HashMap<TabId, String>,
     muted_tabs: HashSet<TabId>,
+    defer_background_tab_media: bool,
     anonymous_hosts: HashSet<EngineHostId>,
     active: Option<TabId>,
     events: Vec<EngineEvent>,
+}
+
+impl Default for StubState {
+    fn default() -> Self {
+        Self {
+            viewport: ViewportRect::default(),
+            live_tabs: HashMap::new(),
+            muted_tabs: HashSet::new(),
+            defer_background_tab_media: true,
+            anonymous_hosts: HashSet::new(),
+            active: None,
+            events: Vec::new(),
+        }
+    }
 }
 
 /// Lightweight in-memory stub engine for unit tests and headless UI development
@@ -699,6 +723,10 @@ pub struct StubEngine {
 impl StubEngine {
     pub fn is_tab_audio_muted(&self, tab_id: TabId) -> bool {
         self.state.borrow().muted_tabs.contains(&tab_id)
+    }
+
+    pub fn defer_background_tab_media(&self) -> bool {
+        self.state.borrow().defer_background_tab_media
     }
 
     pub fn is_host_anonymous(&self, host_id: EngineHostId) -> bool {
@@ -812,6 +840,10 @@ impl WebEngine for StubEngine {
             st.muted_tabs.remove(&tab_id);
         }
         Ok(())
+    }
+
+    fn set_defer_background_tab_media(&self, enabled: bool) {
+        self.state.borrow_mut().defer_background_tab_media = enabled;
     }
 
     fn tick(&self) {}

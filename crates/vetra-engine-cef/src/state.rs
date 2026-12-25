@@ -65,6 +65,9 @@ pub(crate) enum EngineOp {
         tab_id: TabId,
         muted: bool,
     },
+    ReleaseDeferredMedia {
+        tab_id: TabId,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -208,6 +211,8 @@ pub(crate) struct SharedState {
     pub(crate) reported_media_playing: HashSet<TabId>,
     pub(crate) reported_media_audible: HashSet<TabId>,
     pub(crate) muted_tabs: HashSet<TabId>,
+    pub(crate) defer_background_tab_media: bool,
+    pub(crate) media_deferred_tabs: HashSet<TabId>,
     pub(crate) intercepted_shortcuts: HashSet<String>,
     pub(crate) pending_hide_until: HashMap<TabId, std::time::Instant>,
     pub(crate) pending_closes: HashSet<TabId>,
@@ -243,6 +248,8 @@ impl SharedState {
             reported_media_playing: HashSet::new(),
             reported_media_audible: HashSet::new(),
             muted_tabs: HashSet::new(),
+            defer_background_tab_media: true,
+            media_deferred_tabs: HashSet::new(),
             intercepted_shortcuts: HashSet::new(),
             pending_hide_until: HashMap::new(),
             pending_closes: HashSet::new(),
@@ -329,6 +336,44 @@ impl SharedState {
         self.reported_media_playing.remove(&tab_id);
         self.reported_media_audible.remove(&tab_id);
     }
+
+    pub(crate) fn should_defer_new_tab_media(&self, host_id: EngineHostId, tab_id: TabId) -> bool {
+        self.defer_background_tab_media
+            && self.hosts.get(&host_id).and_then(|h| h.active_tab) != Some(tab_id)
+    }
+
+    pub(crate) fn activate_tab_on_host(
+        &mut self,
+        host_id: EngineHostId,
+        tab_id: Option<TabId>,
+    ) -> bool {
+        let host = self.hosts.entry(host_id).or_default();
+        host.active_tab = tab_id;
+        let released = tab_id.is_some_and(|active_id| self.media_deferred_tabs.remove(&active_id));
+        if let Some(active_id) = tab_id
+            && released
+        {
+            self.pending_ops
+                .push(EngineOp::ReleaseDeferredMedia { tab_id: active_id });
+        }
+        self.pending_ops.push(EngineOp::SyncWindows);
+        released
+    }
+
+    pub(crate) fn set_defer_background_tab_media_policy(&mut self, enabled: bool) -> usize {
+        self.defer_background_tab_media = enabled;
+        if enabled || self.media_deferred_tabs.is_empty() {
+            return 0;
+        }
+        let mut released_ids: Vec<TabId> = self.media_deferred_tabs.drain().collect();
+        released_ids.sort_by_key(|id| id.0);
+        let count = released_ids.len();
+        for tab_id in released_ids {
+            self.pending_ops
+                .push(EngineOp::ReleaseDeferredMedia { tab_id });
+        }
+        count
+    }
 }
 
 pub(crate) fn is_current_tab_browser(
@@ -387,6 +432,11 @@ pub(crate) fn queue_ensure_tab_loaded_for(
     }
     state.pending_unloads.remove(&tab_id);
     state.tab_hosts.insert(tab_id, host_id);
+    if state.should_defer_new_tab_media(host_id, tab_id) {
+        state.media_deferred_tabs.insert(tab_id);
+    } else {
+        state.media_deferred_tabs.remove(&tab_id);
+    }
     let has_url = !initial_url.trim().is_empty();
     state.tab_loads.insert(
         tab_id,

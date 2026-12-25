@@ -132,6 +132,8 @@ impl VetraWindow {
         let animations_changed = self.settings.animations != loaded.animations;
         let auto_hide_changed = self.settings.auto_hide_tabs != loaded.auto_hide_tabs;
         let shortcuts_changed = self.settings.shortcuts != loaded.shortcuts;
+        let defer_bg_media_changed =
+            self.settings.defer_background_tab_media != loaded.defer_background_tab_media;
         let restore_turned_on =
             !self.settings.restore_previous_tabs && loaded.restore_previous_tabs;
         let retention_changed = self.settings.history_retention != loaded.history_retention;
@@ -308,6 +310,11 @@ impl VetraWindow {
             self.shortcut_edit = ShortcutEditState::Idle;
             self.sync_intercepted_shortcuts();
             self.sync_dialog_shortcut_hints(cx);
+        }
+
+        if defer_bg_media_changed {
+            self.engine
+                .set_defer_background_tab_media(self.settings.defer_background_tab_media);
         }
 
         if animations_changed {
@@ -825,6 +832,16 @@ impl VetraWindow {
             return;
         }
         self.settings.unload_background_tabs_on_startup = enabled;
+        self.persist_and_sync_settings(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_defer_background_tab_media(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.defer_background_tab_media == enabled {
+            return;
+        }
+        self.settings.defer_background_tab_media = enabled;
+        self.engine.set_defer_background_tab_media(enabled);
         self.persist_and_sync_settings(cx);
         cx.notify();
     }

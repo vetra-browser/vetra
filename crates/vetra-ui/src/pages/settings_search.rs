@@ -88,6 +88,7 @@ pub(super) struct SettingsSearchMatches {
     pub tabs_audio_icon_position: bool,
     pub tabs_restore_on_startup: bool,
     pub tabs_unload_bg_on_startup: bool,
+    pub tabs_defer_bg_media: bool,
     pub tabs_idle_unload: bool,
     pub tabs_auto_load: bool,
     pub shortcut_actions: Vec<ShortcutAction>,
@@ -123,6 +124,7 @@ impl SettingsSearchMatches {
     pub fn has_tabs_behavior(&self) -> bool {
         self.tabs_restore_on_startup
             || self.tabs_unload_bg_on_startup
+            || self.tabs_defer_bg_media
             || self.tabs_idle_unload
             || self.tabs_auto_load
     }
@@ -320,6 +322,15 @@ pub(super) fn collect_settings_search_matches_with_links(
                 s.settings_tabs_group_behavior,
                 s.settings_unload_bg_tabs_on_startup_title,
                 s.settings_unload_bg_tabs_on_startup_description,
+            ],
+        ),
+        tabs_defer_bg_media: settings_search_matches(
+            query,
+            &[
+                tabs_title,
+                s.settings_tabs_group_behavior,
+                s.settings_defer_bg_tab_media_title,
+                s.settings_defer_bg_tab_media_description,
             ],
         ),
         tabs_idle_unload: {

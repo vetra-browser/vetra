@@ -29,6 +29,8 @@ pub(super) const EN_STRINGS: UiStrings = UiStrings {
     settings_restore_tabs_description: "Restore tabs from the previous session when launching the browser",
     settings_unload_bg_tabs_on_startup_title: "Don't load background tabs on startup",
     settings_unload_bg_tabs_on_startup_description: "Only active tabs load immediately, and all other tabs are restored unloaded",
+    settings_defer_bg_tab_media_title: "Don't play video and audio in background tabs until opened",
+    settings_defer_bg_tab_media_description: "Defers media autoplay in new and restored background tabs until switching to the tab",
     settings_history_retention_title: "Keep browsing history",
     settings_history_retention_description: "How long visited pages stay in browsing history",
     history_retention_never: "Don't save",

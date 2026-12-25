@@ -190,6 +190,7 @@ pub struct SettingsPageData {
     pub system_window_frame: bool,
     pub restore_previous_tabs: bool,
     pub unload_background_tabs_on_startup: bool,
+    pub defer_background_tab_media: bool,
     pub history_retention: HistoryRetention,
     pub auto_hide_tabs: bool,
     pub auto_load_unloaded_tabs: bool,
@@ -229,6 +230,7 @@ pub struct SettingsPageActions {
     pub on_toggle_system_window_frame: ClickHandler,
     pub on_toggle_restore_tabs: ClickHandler,
     pub on_toggle_unload_bg_tabs_on_startup: ClickHandler,
+    pub on_toggle_defer_bg_tab_media: ClickHandler,
     pub on_toggle_history_retention_select: ClickHandler,
     pub on_dismiss_history_retention_select: SelectDismissHandler,
     pub on_select_history_retention: HistoryRetentionSelectHandler,
@@ -717,6 +719,7 @@ pub fn render_settings_page(
         system_window_frame,
         restore_previous_tabs,
         unload_background_tabs_on_startup,
+        defer_background_tab_media,
         history_retention,
         auto_hide_tabs,
         auto_load_unloaded_tabs,
@@ -755,6 +758,7 @@ pub fn render_settings_page(
         on_toggle_system_window_frame,
         on_toggle_restore_tabs,
         on_toggle_unload_bg_tabs_on_startup,
+        on_toggle_defer_bg_tab_media,
         on_toggle_history_retention_select,
         on_dismiss_history_retention_select,
         on_select_history_retention,
@@ -964,6 +968,7 @@ pub fn render_settings_page(
                 tabs_restore_on_startup: active_section == SettingsSection::TabsAndPanels,
                 tabs_unload_bg_on_startup: active_section == SettingsSection::TabsAndPanels
                     && restore_previous_tabs,
+                tabs_defer_bg_media: active_section == SettingsSection::TabsAndPanels,
                 tabs_idle_unload: active_section == SettingsSection::TabsAndPanels,
                 tabs_auto_load: active_section == SettingsSection::TabsAndPanels,
                 shortcut_actions: if active_section == SettingsSection::Shortcuts {
@@ -996,6 +1001,7 @@ pub fn render_settings_page(
         let tabs_min_width_match = matches.tabs_min_width;
         let tabs_max_width_match = matches.tabs_max_width;
         let tabs_audio_icon_match = matches.tabs_audio_icon_position;
+        let tabs_defer_bg_media_match = matches.tabs_defer_bg_media;
         let tabs_idle_unload_match = matches.tabs_idle_unload;
         let tabs_auto_load_match = matches.tabs_auto_load;
         let has_shortcuts = matches.has_shortcuts();
@@ -1349,6 +1355,27 @@ pub fn render_settings_page(
                                                 .disabled(!restore_previous_tabs)
                                                 .palette(palette)
                                                 .on_click(on_toggle_unload_bg_tabs_on_startup),
+                                            )
+                                        },
+                                    )
+                                    .fast(true),
+                                )
+                                .child(
+                                    AnimatedCollapse::new(
+                                        "search-row-defer-bg-tab-media",
+                                        tabs_defer_bg_media_match,
+                                        move || {
+                                            div().w_full().pb(px(16.0)).child(
+                                                SettingToggleRow::new(
+                                                    "setting-defer-bg-tab-media",
+                                                    s.settings_defer_bg_tab_media_title,
+                                                    defer_background_tab_media,
+                                                )
+                                                .description(
+                                                    s.settings_defer_bg_tab_media_description,
+                                                )
+                                                .palette(palette)
+                                                .on_click(on_toggle_defer_bg_tab_media),
                                             )
                                         },
                                     )

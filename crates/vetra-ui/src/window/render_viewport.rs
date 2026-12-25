@@ -462,6 +462,7 @@ impl VetraWindow {
                         unload_background_tabs_on_startup: self
                             .settings
                             .unload_background_tabs_on_startup,
+                        defer_background_tab_media: self.settings.defer_background_tab_media,
                         history_retention: self.settings.history_retention,
                         auto_hide_tabs: self.settings.auto_hide_tabs,
                         auto_load_unloaded_tabs: self.settings.auto_load_unloaded_tabs,
@@ -609,6 +610,12 @@ impl VetraWindow {
                                 );
                             },
                         )),
+                        on_toggle_defer_bg_tab_media: Box::new(cx.listener(|this, _, _, cx| {
+                            this.set_defer_background_tab_media(
+                                !this.settings.defer_background_tab_media,
+                                cx,
+                            );
+                        })),
                         on_toggle_history_retention_select: Box::new(cx.listener(
                             |this, _, window, cx| {
                                 this.address.blur();

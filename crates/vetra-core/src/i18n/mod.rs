@@ -40,6 +40,8 @@ pub struct UiStrings {
     pub settings_restore_tabs_description: &'static str,
     pub settings_unload_bg_tabs_on_startup_title: &'static str,
     pub settings_unload_bg_tabs_on_startup_description: &'static str,
+    pub settings_defer_bg_tab_media_title: &'static str,
+    pub settings_defer_bg_tab_media_description: &'static str,
     pub settings_history_retention_title: &'static str,
     pub settings_history_retention_description: &'static str,
     pub history_retention_never: &'static str,

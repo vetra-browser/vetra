@@ -54,11 +54,17 @@ wrap_load_handler! {
             _transition_type: TransitionType,
         ) {
             let mut browser = browser;
-            {
+            let (valid, should_release_media) = {
                 let state = self.shared.lock().expect("cef state lock");
-                if !is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut()) {
-                    return;
-                }
+                let valid = is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut());
+                let release = valid && !state.media_deferred_tabs.contains(&self.tab_id);
+                (valid, release)
+            };
+            if !valid {
+                return;
+            }
+            if should_release_media {
+                super::media::send_release_deferred_media_to_frame(frame.as_deref());
             }
             let is_main = is_main_cef_frame(frame);
             let nav_caps = if is_main {
@@ -76,11 +82,17 @@ wrap_load_handler! {
             _http_status_code: ::std::os::raw::c_int,
         ) {
             let mut browser = browser;
-            {
+            let (valid, should_release_media) = {
                 let state = self.shared.lock().expect("cef state lock");
-                if !is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut()) {
-                    return;
-                }
+                let valid = is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut());
+                let release = valid && !state.media_deferred_tabs.contains(&self.tab_id);
+                (valid, release)
+            };
+            if !valid {
+                return;
+            }
+            if should_release_media {
+                super::media::send_release_deferred_media_to_frame(frame.as_deref());
             }
             let is_main = is_main_cef_frame(frame);
             let nav_caps = if is_main {

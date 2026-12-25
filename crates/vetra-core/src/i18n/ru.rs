@@ -29,6 +29,8 @@ pub(super) const RU_STRINGS: UiStrings = UiStrings {
     settings_restore_tabs_description: "Восстанавливает открытые вкладки прошлой сессии при старте браузера",
     settings_unload_bg_tabs_on_startup_title: "Не загружать фоновые вкладки при запуске",
     settings_unload_bg_tabs_on_startup_description: "Сразу загружаются только активные вкладки, а остальные восстанавливаются выгруженными",
+    settings_defer_bg_tab_media_title: "Не воспроизводить видео и звук в фоновых вкладках до их открытия",
+    settings_defer_bg_tab_media_description: "Откладывает автозапуск медиа в новых и восстановленных фоновых вкладках до первого перехода на вкладку",
     settings_history_retention_title: "Срок хранения истории",
     settings_history_retention_description: "Как долго посещённые сайты хранятся в журнале истории",
     history_retention_never: "Не хранить",

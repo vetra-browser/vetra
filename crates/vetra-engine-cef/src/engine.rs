@@ -310,7 +310,7 @@ impl CefEngine {
     }
 
     fn create_browser_now(&self, host_id: EngineHostId, tab_id: TabId, initial_url: &str) {
-        let (viewport, is_active, is_anonymous) = {
+        let (viewport, is_active, is_anonymous, defer_media) = {
             let state = self.shared.lock().expect("cef state lock");
             if state.browsers.contains_key(&tab_id) || !state.pending_creates.contains(&tab_id) {
                 return;
@@ -322,6 +322,7 @@ impl CefEngine {
                 host.viewport,
                 host.active_tab == Some(tab_id),
                 host.is_anonymous,
+                state.media_deferred_tabs.contains(&tab_id),
             )
         };
 
@@ -333,6 +334,7 @@ impl CefEngine {
             );
             let mut state = self.shared.lock().expect("cef state lock");
             state.tab_loads.remove(&tab_id);
+            state.media_deferred_tabs.remove(&tab_id);
             if state.pending_creates.remove(&tab_id) {
                 state.push_event_for_tab(
                     tab_id,
@@ -376,18 +378,20 @@ impl CefEngine {
             None
         };
 
+        let mut extra_info = handlers::media::build_browser_extra_info(defer_media);
         let created = browser_host_create_browser(
             Some(&window_info),
             Some(&mut client),
             Some(&url),
             Some(&browser_settings),
-            None,
+            extra_info.as_mut(),
             request_ctx.as_mut(),
         );
         if created == 0 {
             warn!(?tab_id, "browser_host_create_browser returned 0");
             let mut state = self.shared.lock().expect("cef state lock");
             state.tab_loads.remove(&tab_id);
+            state.media_deferred_tabs.remove(&tab_id);
             if state.pending_creates.remove(&tab_id) {
                 state.push_event_for_tab(
                     tab_id,
@@ -415,6 +419,7 @@ impl CefEngine {
                 state.favicon_generations.remove(&tab_id);
                 state.tab_loads.remove(&tab_id);
                 state.fullscreen_tabs.remove(&tab_id);
+                state.media_deferred_tabs.remove(&tab_id);
                 state.clear_tab_media_state(tab_id);
             }
             (state.browsers.get(&tab_id).cloned(), recreating, stale_cb)
@@ -533,6 +538,7 @@ impl CefEngine {
                 state.favicon_generations.remove(&tab_id);
                 state.tab_loads.remove(&tab_id);
                 state.fullscreen_tabs.remove(&tab_id);
+                state.media_deferred_tabs.remove(&tab_id);
                 state.clear_tab_media_state(tab_id);
                 state.remove_tab_from_hide_queues(tab_id);
                 state.pending_user_closes.remove(&tab_id);
@@ -797,6 +803,20 @@ impl CefEngine {
                         host.set_audio_muted(i32::from(muted));
                     }
                 }
+                EngineOp::ReleaseDeferredMedia { tab_id } => {
+                    let browser = {
+                        let state = self.shared.lock().expect("cef state lock");
+                        if state.media_deferred_tabs.contains(&tab_id) {
+                            None
+                        } else {
+                            state.browsers.get(&tab_id).cloned()
+                        }
+                    };
+                    if let Some(browser) = browser {
+                        debug!(?tab_id, "Releasing deferred media playback on tab");
+                        handlers::media::send_release_deferred_media_to_browser(&browser);
+                    }
+                }
             }
         }
         if needs_sync {
@@ -951,6 +971,7 @@ impl WebEngine for CefEngine {
                 state.favicon_generations.remove(&tab_id);
                 state.tab_loads.remove(&tab_id);
                 state.fullscreen_tabs.remove(&tab_id);
+                state.media_deferred_tabs.remove(&tab_id);
                 state.pending_closes.remove(&tab_id);
                 state.pending_user_closes.remove(&tab_id);
                 if let Some(cb) = state.pending_before_unload_callbacks.remove(&tab_id) {
@@ -1026,9 +1047,7 @@ impl WebEngine for CefEngine {
     ) -> Result<(), EngineError> {
         {
             let mut state = self.shared.lock().expect("cef state lock");
-            let host = state.hosts.entry(host_id).or_default();
-            host.active_tab = tab_id;
-            state.pending_ops.push(EngineOp::SyncWindows);
+            let _ = state.activate_tab_on_host(host_id, tab_id);
         }
         notify_pump_wake_host(&self.pump_wake, host_id);
         Ok(())
@@ -1135,6 +1154,7 @@ impl WebEngine for CefEngine {
             state.pending_navigations.remove(&tab_id);
             state.tab_loads.remove(&tab_id);
             state.fullscreen_tabs.remove(&tab_id);
+            state.media_deferred_tabs.remove(&tab_id);
             state.remove_tab_from_hide_queues(tab_id);
             state.pending_ops.push(EngineOp::UnloadTab { tab_id });
             state.tab_hosts.get(&tab_id).copied()
@@ -1157,6 +1177,16 @@ impl WebEngine for CefEngine {
                 && prev.active_tab == Some(tab_id)
             {
                 prev.active_tab = None;
+            }
+            if state
+                .hosts
+                .get(&target_host)
+                .is_some_and(|h| h.active_tab == Some(tab_id))
+                && state.media_deferred_tabs.remove(&tab_id)
+            {
+                state
+                    .pending_ops
+                    .push(EngineOp::ReleaseDeferredMedia { tab_id });
             }
             state.remove_tab_from_hide_queues(tab_id);
             state.pending_ops.push(EngineOp::TransferTab {
@@ -1244,6 +1274,17 @@ impl WebEngine for CefEngine {
             notify_pump_wake_ui(&self.pump_wake);
         }
         Ok(())
+    }
+
+    fn set_defer_background_tab_media(&self, enabled: bool) {
+        let released = self
+            .shared
+            .lock()
+            .expect("cef state lock")
+            .set_defer_background_tab_media_policy(enabled);
+        if released > 0 {
+            notify_pump_wake_ui(&self.pump_wake);
+        }
     }
 
     fn exit_fullscreen(&self, tab_id: TabId, will_cause_resize: bool) -> Result<(), EngineError> {
@@ -1388,6 +1429,7 @@ impl WebEngine for CefEngine {
             state.tab_loads.clear();
             state.fullscreen_tabs.clear();
             state.muted_tabs.clear();
+            state.media_deferred_tabs.clear();
             state.pending_hide_until.clear();
             state.pending_closes.clear();
             state.pending_user_closes.clear();

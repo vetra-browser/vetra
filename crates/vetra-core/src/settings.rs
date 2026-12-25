@@ -274,6 +274,7 @@ pub struct AppSettings {
     pub auto_hide_tabs: bool,
     pub restore_previous_tabs: bool,
     pub unload_background_tabs_on_startup: bool,
+    pub defer_background_tab_media: bool,
     pub history_retention: HistoryRetention,
     pub auto_load_unloaded_tabs: bool,
     pub idle_unload_timeout: IdleUnloadTimeout,
@@ -306,6 +307,7 @@ impl Default for AppSettings {
             auto_hide_tabs: false,
             restore_previous_tabs: true,
             unload_background_tabs_on_startup: false,
+            defer_background_tab_media: true,
             history_retention: HistoryRetention::default(),
             auto_load_unloaded_tabs: true,
             idle_unload_timeout: IdleUnloadTimeout::default(),
@@ -391,6 +393,10 @@ impl AppSettings {
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.unload_background_tabs_on_startup = parsed;
+                } else if key == "defer_background_tab_media"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.defer_background_tab_media = parsed;
                 } else if key == "history_retention"
                     && let Some(parsed) = HistoryRetention::parse_config_key(value)
                 {
@@ -552,13 +558,14 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
-            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
+            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
             self.language.code(),
             self.animations,
             self.system_window_frame,
             self.auto_hide_tabs,
             self.restore_previous_tabs,
             self.unload_background_tabs_on_startup,
+            self.defer_background_tab_media,
             self.history_retention.config_key(),
             self.auto_load_unloaded_tabs,
             self.idle_unload_timeout.config_key(),
@@ -696,6 +703,7 @@ mod tests {
         assert!(!settings.auto_hide_tabs);
         assert!(settings.restore_previous_tabs);
         assert!(!settings.unload_background_tabs_on_startup);
+        assert!(settings.defer_background_tab_media);
         assert!(settings.auto_load_unloaded_tabs);
         assert_eq!(settings.tab_min_width, TabMinWidth::Px(80));
         assert_eq!(settings.tab_max_width_px, 240);
@@ -713,6 +721,21 @@ mod tests {
         };
         let serialized = custom.serialize();
         assert!(serialized.contains("unload_background_tabs_on_startup = true\n"));
+        assert_eq!(AppSettings::parse(&serialized), custom);
+    }
+
+    #[test]
+    fn round_trips_defer_background_tab_media_and_defaults_true_on_legacy_files() {
+        let legacy = "language = ru\nrestore_previous_tabs = true\n";
+        let parsed_legacy = AppSettings::parse(legacy);
+        assert!(parsed_legacy.defer_background_tab_media);
+
+        let custom = AppSettings {
+            defer_background_tab_media: false,
+            ..Default::default()
+        };
+        let serialized = custom.serialize();
+        assert!(serialized.contains("defer_background_tab_media = false\n"));
         assert_eq!(AppSettings::parse(&serialized), custom);
     }
 
@@ -786,6 +809,7 @@ mod tests {
             auto_hide_tabs: true,
             restore_previous_tabs: true,
             unload_background_tabs_on_startup: true,
+            defer_background_tab_media: true,
             history_retention: HistoryRetention::Month1,
             auto_load_unloaded_tabs: true,
             idle_unload_timeout: super::IdleUnloadTimeout::Hour1,
@@ -821,6 +845,7 @@ mod tests {
             auto_hide_tabs: false,
             restore_previous_tabs: false,
             unload_background_tabs_on_startup: false,
+            defer_background_tab_media: false,
             history_retention: HistoryRetention::Never,
             auto_load_unloaded_tabs: false,
             idle_unload_timeout: super::IdleUnloadTimeout::Never,

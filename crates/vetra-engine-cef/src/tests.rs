@@ -1155,3 +1155,96 @@ fn classifies_link_gestures_across_open_url_and_popup_handlers_including_shift_c
     assert_eq!(gesture, None);
     assert!(popup_spec.is_some());
 }
+
+#[test]
+fn defers_background_tab_media_until_first_activated_or_policy_disabled() {
+    use vetra_engine::EngineHostId;
+
+    let shared = test_shared_state(&[]);
+    let host = EngineHostId(0);
+    let fg = TabId(1);
+    let bg_restored = TabId(2);
+    let bg_middle = TabId(3);
+    let bg_disabled = TabId(4);
+
+    // 1. Startup batch: `ensure_tab_loaded` runs for both `fg` and `bg_restored`, followed
+    //    immediately by `activate_tab_on_host(Some(fg))` before `CefEngine::tick()` creates browsers.
+    assert!(queue_ensure_tab_loaded(&shared, fg, "https://fg.example"));
+    assert!(queue_ensure_tab_loaded(
+        &shared,
+        bg_restored,
+        "https://video.example/restored"
+    ));
+    {
+        let mut st = shared.lock().unwrap();
+        assert!(st.media_deferred_tabs.contains(&fg));
+        assert!(st.media_deferred_tabs.contains(&bg_restored));
+        assert!(st.activate_tab_on_host(host, Some(fg)));
+        assert!(
+            !st.media_deferred_tabs.contains(&fg),
+            "foreground tab must be cleared before browser creation"
+        );
+        assert!(
+            st.media_deferred_tabs.contains(&bg_restored),
+            "restored background tab must remain media-deferred"
+        );
+        st.pending_ops.clear();
+    }
+
+    // 2. Opening a new background tab while `fg` stays active marks `bg_middle` deferred.
+    assert!(queue_ensure_tab_loaded(
+        &shared,
+        bg_middle,
+        "https://video.example/middle"
+    ));
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .media_deferred_tabs
+            .contains(&bg_middle)
+    );
+
+    // 3. Switching to `bg_restored` for the first time releases it once; switching back to `fg`
+    //    must NOT re-defer `bg_restored` so already-opened tabs keep playing in the background.
+    {
+        let mut st = shared.lock().unwrap();
+        st.pending_ops.clear();
+        assert!(st.activate_tab_on_host(host, Some(bg_restored)));
+        assert!(!st.media_deferred_tabs.contains(&bg_restored));
+        assert!(
+            st.pending_ops
+                .iter()
+                .any(|op| matches!(op, EngineOp::ReleaseDeferredMedia { tab_id } if *tab_id == bg_restored)),
+            "expected ReleaseDeferredMedia queued for bg_restored"
+        );
+
+        st.pending_ops.clear();
+        assert!(!st.activate_tab_on_host(host, Some(fg)));
+        assert!(!st.media_deferred_tabs.contains(&bg_restored));
+    }
+
+    // 4. Turning `defer_background_tab_media = false` immediately drains and releases any
+    //    still-waiting background tabs (`bg_middle`), and new background tabs open undeferred.
+    {
+        let mut st = shared.lock().unwrap();
+        st.pending_ops.clear();
+        assert_eq!(st.set_defer_background_tab_media_policy(false), 1);
+        assert!(st.media_deferred_tabs.is_empty());
+        assert!(st.pending_ops.iter().any(
+            |op| matches!(op, EngineOp::ReleaseDeferredMedia { tab_id } if *tab_id == bg_middle)
+        ));
+    }
+    assert!(queue_ensure_tab_loaded(
+        &shared,
+        bg_disabled,
+        "https://video.example/disabled"
+    ));
+    assert!(
+        !shared
+            .lock()
+            .unwrap()
+            .media_deferred_tabs
+            .contains(&bg_disabled)
+    );
+}

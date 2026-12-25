@@ -1321,6 +1321,7 @@ impl VetraWindow {
         let initial_shortcuts =
             collect_intercepted_shortcuts(&settings.shortcuts, script_engine.as_ref());
         let _ = engine_rc.set_intercepted_shortcuts(&initial_shortcuts);
+        engine_rc.set_defer_background_tab_media(settings.defer_background_tab_media);
 
         let theme_dirty = Arc::new(AtomicBool::new(false));
         let script_dirty = Arc::new(AtomicBool::new(false));

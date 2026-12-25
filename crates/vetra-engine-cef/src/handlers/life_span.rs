@@ -99,7 +99,7 @@ wrap_life_span_handler! {
             window_info: Option<&mut WindowInfo>,
             client: Option<&mut Option<Client>>,
             _settings: Option<&mut BrowserSettings>,
-            _extra_info: Option<&mut Option<DictionaryValue>>,
+            extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             let url = target_url.map(|u| u.to_string()).unwrap_or_default();
@@ -148,6 +148,10 @@ wrap_life_span_handler! {
                     let popup_tab_id = state.alloc_popup_tab_id();
                     state.tab_hosts.insert(popup_tab_id, host_id);
                     state.pending_creates.insert(popup_tab_id);
+                    let defer_media = popup_window.is_none() && state.defer_background_tab_media;
+                    if defer_media {
+                        state.media_deferred_tabs.insert(popup_tab_id);
+                    }
                     let display_url = if url.trim().is_empty() {
                         "about:blank".to_string()
                     } else {
@@ -164,14 +168,17 @@ wrap_life_span_handler! {
                             popup_window,
                         },
                     );
-                    Some((popup_tab_id, parent_cef, viewport))
+                    Some((popup_tab_id, parent_cef, viewport, defer_media))
                 } else {
                     None
                 }
             };
-            let Some((popup_tab_id, parent_cef, viewport)) = setup else {
+            let Some((popup_tab_id, parent_cef, viewport, defer_media)) = setup else {
                 return 1;
             };
+            if let Some(extra_slot) = extra_info {
+                *extra_slot = super::media::build_browser_extra_info(defer_media);
+            }
             let init_rect = match popup_window {
                 Some(spec) => Rect {
                     x: 0,
@@ -223,6 +230,11 @@ wrap_life_span_handler! {
                         tab_id: self.tab_id,
                         muted: true,
                     });
+                }
+                if !state.media_deferred_tabs.contains(&self.tab_id) {
+                    state
+                        .pending_ops
+                        .push(EngineOp::ReleaseDeferredMedia { tab_id: self.tab_id });
                 }
                 if let Some(url) = deferred_url {
                     state.pending_ops.push(EngineOp::Navigate {
