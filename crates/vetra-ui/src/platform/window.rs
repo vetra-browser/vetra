@@ -673,6 +673,261 @@ pub(crate) fn is_hwnd_minimized(hwnd_raw: usize) -> bool {
     query_hwnd_minimized_state(hwnd_raw).is_some()
 }
 
+pub(crate) fn get_window_outer_rect_px(hwnd_raw: usize) -> Option<(i32, i32, i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
+
+        if hwnd_raw == 0 {
+            return None;
+        }
+        let hwnd = hwnd_raw as HWND;
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            if IsWindow(hwnd) == 0 || GetWindowRect(hwnd, &mut wr) == 0 {
+                return None;
+            }
+        }
+        Some((wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+        None
+    }
+}
+
+/// Returns `(client_origin_x - outer_left, client_origin_y - outer_top)` in physical screen
+/// pixels so detached-window positioning stays pixel-exact across frameless and native-frame modes.
+pub(crate) fn get_window_client_origin_offset_px(hwnd_raw: usize) -> (i32, i32) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
+
+        if hwnd_raw == 0 {
+            return (0, 0);
+        }
+        let hwnd = hwnd_raw as HWND;
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe {
+            if IsWindow(hwnd) == 0
+                || GetWindowRect(hwnd, &mut wr) == 0
+                || ClientToScreen(hwnd, &mut pt) == 0
+            {
+                return (0, 0);
+            }
+        }
+        (pt.x - wr.left, pt.y - wr.top)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+        (0, 0)
+    }
+}
+
+/// Moves a top-level browser `HWND` without resizing or changing Z-order/activation so DWM
+/// composites the drag smoothly at full refresh rate with zero layout or CEF reflow.
+/// Must only be called outside GPUI's `App` / `Window` borrow.
+pub(crate) fn move_window_pos_no_resize(hwnd_raw: usize, x: i32, y: i32) {
+    #[cfg(target_os = "windows")]
+    if hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        };
+
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                let _ = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (hwnd_raw, x, y);
+}
+
+/// If `hwnd_raw` is currently maximized, restores it to `(x, y, width_px, height_px)` so dragging
+/// a single-tab maximized window smoothly un-maximizes it under the cursor.
+/// Must only be called outside GPUI's `App` / `Window` borrow.
+pub(crate) fn restore_maximized_window_for_drag(
+    hwnd_raw: usize,
+    x: i32,
+    y: i32,
+    width_px: i32,
+    height_px: i32,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindow, IsZoomed, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+        };
+
+        if hwnd_raw == 0 {
+            return false;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 || IsZoomed(hwnd) == 0 {
+                return false;
+            }
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                width_px.max(320),
+                height_px.max(240),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            true
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, x, y, width_px, height_px);
+        false
+    }
+}
+
+/// Walks top-level visible non-cloaked windows in Z-order (skipping `exclude_hwnd`, i.e. the
+/// window currently being dragged) and returns the first window under `(sx, sy)` if and only if
+/// it belongs to `candidates`. This prevents docking a tab into a Vetra window hidden behind
+/// another application.
+pub(crate) fn find_visible_dock_target_hwnd(
+    sx: i32,
+    sy: i32,
+    exclude_hwnd: usize,
+    candidates: &[usize],
+) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GW_HWNDNEXT, GWL_EXSTYLE, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+            IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        };
+
+        unsafe {
+            let mut cur = GetTopWindow(std::ptr::null_mut());
+            while !cur.is_null() {
+                let raw = cur as usize;
+                if raw != exclude_hwnd && IsWindowVisible(cur) != 0 && IsIconic(cur) == 0 {
+                    let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
+                    let is_passthrough = (ex & WS_EX_TRANSPARENT) != 0;
+                    let is_tool = (ex & WS_EX_TOOLWINDOW) != 0;
+                    if !is_passthrough && (!is_tool || candidates.contains(&raw)) {
+                        let mut cloaked: u32 = 0;
+                        let _ = DwmGetWindowAttribute(
+                            cur,
+                            DWMWA_CLOAKED as u32,
+                            (&mut cloaked as *mut u32).cast(),
+                            std::mem::size_of::<u32>() as u32,
+                        );
+                        if cloaked == 0 {
+                            let mut wr = RECT {
+                                left: 0,
+                                top: 0,
+                                right: 0,
+                                bottom: 0,
+                            };
+                            if GetWindowRect(cur, &mut wr) != 0
+                                && wr.right > wr.left
+                                && wr.bottom > wr.top
+                                && sx >= wr.left
+                                && sx < wr.right
+                                && sy >= wr.top
+                                && sy < wr.bottom
+                            {
+                                return candidates.contains(&raw).then_some(raw);
+                            }
+                        }
+                    }
+                }
+                cur = GetWindow(cur, GW_HWNDNEXT);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (sx, sy, exclude_hwnd);
+        None
+    }
+}
+
+/// Raises `target_hwnd_raw` in OS Z-order immediately beneath `below_hwnd_raw` without activating
+/// it, uncovering a background Vetra window above other applications while keeping the currently
+/// dragged window on top.
+pub(crate) fn raise_window_below(target_hwnd_raw: usize, below_hwnd_raw: usize) -> bool {
+    if target_hwnd_raw == 0 || below_hwnd_raw == 0 || target_hwnd_raw == below_hwnd_raw {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsIconic, IsWindow, IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SetWindowPos,
+        };
+
+        let target = target_hwnd_raw as HWND;
+        let below = below_hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(target) == 0
+                || IsWindow(below) == 0
+                || IsWindowVisible(target) == 0
+                || IsIconic(target) != 0
+            {
+                return false;
+            }
+            SetWindowPos(
+                target,
+                below,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            ) != 0
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (target_hwnd_raw, below_hwnd_raw);
+        false
+    }
+}
+
 pub(crate) fn activate_browser_window(hwnd_raw: usize) {
     #[cfg(target_os = "windows")]
     if hwnd_raw != 0 {

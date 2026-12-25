@@ -1525,7 +1525,7 @@ impl Render for VetraWindow {
                     );
                 }
             }
-            if self.tab_drag.is_some_and(|d| d.dragging) {
+            if self.tab_drag.is_some_and(|d| d.dragging) || self.detached_tab_drag.is_some() {
                 chrome = chrome.child(
                     div()
                         .id("chrome-tab-drag-shield")

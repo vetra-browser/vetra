@@ -3613,12 +3613,16 @@ fn tab_drag_helpers_clamp_reorder_predict_and_autoscroll() {
     let mut clamp_drag = TabDragState {
         tab_id: t1,
         start_x: 50.0,
+        start_y: 20.0,
         grab_offset_x: 40.0,
+        grab_offset_y: 12.0,
         current_x: -50.0,
         turn_anchor_left: 10.0,
         move_dir: 0,
         dragging: true,
         dirty: false,
+        origin_host_id: None,
+        origin_tab_index: 0,
     };
     assert!(
         (compute_tab_drag_visual_dx(clamp_drag, 10.0, 100.0, vp_left, vp_right) - 0.0).abs() < 1e-4
@@ -3646,12 +3650,16 @@ fn tab_drag_helpers_clamp_reorder_predict_and_autoscroll() {
         let mut drag = TabDragState {
             tab_id: t1,
             start_x: 10.0 + grab_offset,
+            start_y: 20.0,
             grab_offset_x: grab_offset,
+            grab_offset_y: 12.0,
             current_x: 10.0 + grab_offset,
             turn_anchor_left: 10.0,
             move_dir: 0,
             dragging: true,
             dirty: false,
+            origin_host_id: None,
+            origin_tab_index: 0,
         };
 
         // 1. Move right to 34% overlap onto t2 (t2=[116, 216], 35% threshold=151 -> left=50): no swap.
@@ -3722,12 +3730,16 @@ fn tab_drag_helpers_clamp_reorder_predict_and_autoscroll() {
         let mut drag = TabDragState {
             tab_id: t1,
             start_x: 50.0,
+            start_y: 20.0,
             grab_offset_x: 40.0,
+            grab_offset_y: 12.0,
             current_x: 92.0, // visual_left = 52 (36% into t2)
             turn_anchor_left: 10.0,
             move_dir: 0,
             dragging: true,
             dirty: false,
+            origin_host_id: None,
+            origin_tab_index: 0,
         };
         assert_eq!(
             step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
@@ -3761,6 +3773,164 @@ fn tab_drag_helpers_clamp_reorder_predict_and_autoscroll() {
             vp_left,
             vp_right
         ) > 0.0
+    );
+}
+
+#[test]
+fn tab_drag_detach_dock_helpers_hysteresis_and_insert_index() {
+    use super::{
+        TAB_DETACH_THRESHOLD_DOWN_PX, TAB_DETACH_THRESHOLD_UP_PX, compute_detached_tab_grab_x,
+        compute_tab_dock_insert_index, exceeds_tab_drag_threshold, is_point_in_tab_strip_dock_zone,
+        should_detach_tab_from_strip,
+    };
+    use vetra_core::TabId;
+
+    // Threshold triggers on pure vertical pull too (not only horizontal).
+    assert!(!exceeds_tab_drag_threshold(100.0, 20.0, 102.0, 22.0));
+    assert!(exceeds_tab_drag_threshold(100.0, 20.0, 100.0, 25.0));
+    assert!(exceeds_tab_drag_threshold(100.0, 20.0, 105.0, 20.0));
+
+    // Detach threshold & dock-zone hysteresis (no bounce-back immediately after detaching).
+    let (bar_left, bar_top, bar_right, bar_bottom) = (10.0, 4.0, 800.0, 38.0);
+    assert!(!should_detach_tab_from_strip(20.0, bar_top, bar_bottom));
+    assert!(!should_detach_tab_from_strip(
+        bar_bottom + TAB_DETACH_THRESHOLD_DOWN_PX - 1.0,
+        bar_top,
+        bar_bottom
+    ));
+    let just_detached_down = bar_bottom + TAB_DETACH_THRESHOLD_DOWN_PX + 1.0;
+    assert!(should_detach_tab_from_strip(
+        just_detached_down,
+        bar_top,
+        bar_bottom
+    ));
+    assert!(
+        !is_point_in_tab_strip_dock_zone(
+            200.0,
+            just_detached_down,
+            bar_left,
+            bar_top,
+            bar_right,
+            bar_bottom
+        ),
+        "just-detached cursor below strip must not immediately re-enter dock zone"
+    );
+
+    let just_detached_up = bar_top - TAB_DETACH_THRESHOLD_UP_PX - 1.0;
+    assert!(should_detach_tab_from_strip(
+        just_detached_up,
+        bar_top,
+        bar_bottom
+    ));
+    assert!(
+        !is_point_in_tab_strip_dock_zone(
+            200.0,
+            just_detached_up,
+            bar_left,
+            bar_top,
+            bar_right,
+            bar_bottom
+        ),
+        "just-detached cursor above strip must not immediately re-enter dock zone"
+    );
+
+    // Dock zone accepts cursor inside the strip and within comfortable magnetic margin.
+    assert!(is_point_in_tab_strip_dock_zone(
+        200.0, 20.0, bar_left, bar_top, bar_right, bar_bottom
+    ));
+    assert!(is_point_in_tab_strip_dock_zone(
+        200.0,
+        bar_bottom + 10.0,
+        bar_left,
+        bar_top,
+        bar_right,
+        bar_bottom
+    ));
+    assert!(!is_point_in_tab_strip_dock_zone(
+        bar_right + 40.0,
+        20.0,
+        bar_left,
+        bar_top,
+        bar_right,
+        bar_bottom
+    ));
+
+    // Dock insert index by tab midpoints.
+    let bounds = vec![
+        (TabId(1), 10.0, 100.0),  // mid = 60
+        (TabId(2), 116.0, 100.0), // mid = 166
+        (TabId(3), 222.0, 100.0), // mid = 272
+    ];
+    assert_eq!(compute_tab_dock_insert_index(20.0, &[]), 0);
+    assert_eq!(compute_tab_dock_insert_index(50.0, &bounds), 0);
+    assert_eq!(compute_tab_dock_insert_index(70.0, &bounds), 1);
+    assert_eq!(compute_tab_dock_insert_index(170.0, &bounds), 2);
+    assert_eq!(compute_tab_dock_insert_index(300.0, &bounds), 3);
+
+    // Proportional grab offset when tearing a squeezed tab into a full-width detached tab.
+    let grab_mid = compute_detached_tab_grab_x(30.0, 60.0, 220.0);
+    assert!((grab_mid - 110.0).abs() < 1e-3);
+    let grab_left_clamped = compute_detached_tab_grab_x(0.0, 60.0, 220.0);
+    assert!((12.0..40.0).contains(&grab_left_clamped));
+    let grab_right_clamped = compute_detached_tab_grab_x(60.0, 60.0, 220.0);
+    assert!(grab_right_clamped <= 208.0 && grab_right_clamped > 180.0);
+}
+
+#[test]
+fn detached_drag_hover_raise_dwell_and_reset() {
+    use super::{DetachedDragHoverRaise, TAB_DRAG_HOVER_RAISE_DELAY};
+
+    let mut state = DetachedDragHoverRaise::default();
+    let t0 = Instant::now();
+
+    // Hovering over nothing never triggers.
+    assert_eq!(state.update(None, t0), None);
+    assert!(!state.is_pending());
+
+    // Entering target window A starts dwell timer without raising immediately.
+    assert_eq!(state.update(Some(101), t0), None);
+    assert!(state.is_pending());
+    assert_eq!(state.target_hwnd(), Some(101));
+
+    // Still inside dwell window: no raise yet.
+    assert_eq!(
+        state.update(Some(101), t0 + Duration::from_millis(200)),
+        None
+    );
+    assert!(state.is_pending());
+
+    // Once dwell threshold is reached, raises exactly once.
+    assert_eq!(
+        state.update(Some(101), t0 + TAB_DRAG_HOVER_RAISE_DELAY),
+        Some(101)
+    );
+    assert!(!state.is_pending());
+
+    // Continuing to hover over the same window does not re-raise.
+    assert_eq!(
+        state.update(
+            Some(101),
+            t0 + TAB_DRAG_HOVER_RAISE_DELAY + Duration::from_millis(500)
+        ),
+        None
+    );
+
+    // Leaving before dwell completes cancels raise cleanly.
+    let t1 = t0 + Duration::from_secs(2);
+    assert_eq!(state.update(Some(202), t1), None);
+    assert_eq!(state.update(None, t1 + Duration::from_millis(150)), None);
+    assert!(!state.is_pending());
+    assert_eq!(
+        state.update(Some(202), t1 + TAB_DRAG_HOVER_RAISE_DELAY),
+        None,
+        "re-entering after leaving must restart the dwell timer"
+    );
+    assert_eq!(
+        state.update(
+            Some(202),
+            t1 + TAB_DRAG_HOVER_RAISE_DELAY + TAB_DRAG_HOVER_RAISE_DELAY
+        ),
+        Some(202)
     );
 }
 

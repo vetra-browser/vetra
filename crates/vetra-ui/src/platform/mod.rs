@@ -10,7 +10,7 @@ pub(crate) use file_dialog::{SavePageDialogStrings, show_save_page_dialog_blocki
 
 pub(crate) use input::{
     ClientCursorPoll, any_mouse_button_down, capture_cursor_screen_pos, client_point_to_screen_px,
-    is_point_inside_hwnd_rect, left_mouse_button_down, middle_mouse_button_down,
+    escape_key_down, is_point_inside_hwnd_rect, left_mouse_button_down, middle_mouse_button_down,
     poll_client_cursor_logical, screen_point_to_client_logical,
 };
 #[cfg(all(test, target_os = "windows"))]
@@ -39,8 +39,10 @@ pub(crate) use window::{
     apply_anonymous_window_privacy, apply_background_test_window_fullscreen,
     apply_hidden_test_window_bounds, apply_window_z_order, bring_restarted_window_to_front,
     ensure_initial_window_maximized, ensure_initial_window_minimized,
-    finalize_win32_fullscreen_transition, flush_window_paint_now, is_hwnd_minimized,
-    query_hwnd_minimized_state, raw_window_hwnd_usize, request_system_window_move,
+    finalize_win32_fullscreen_transition, find_visible_dock_target_hwnd, flush_window_paint_now,
+    get_window_client_origin_offset_px, get_window_outer_rect_px, is_hwnd_minimized,
+    move_window_pos_no_resize, query_hwnd_minimized_state, raise_window_below,
+    raw_window_hwnd_usize, request_system_window_move, restore_maximized_window_for_drag,
     set_window_enabled, show_window_in_background_test_mode, sort_hwnds_by_z_order,
     spawn_detached_restart, update_non_minimized_windows, window_controls_rect_contains_point,
 };

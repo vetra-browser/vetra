@@ -214,6 +214,7 @@ pub(super) struct BrowserWindowEntry {
     pub(super) hwnd_raw: usize,
     pub(super) snapshot: SavedWindowSession,
     pub(super) closed_via_last_tab: bool,
+    pub(super) closed_via_tab_transfer: bool,
     pub(super) is_popup: bool,
     pub(super) is_anonymous: bool,
 }
@@ -551,6 +552,7 @@ pub(super) fn open_browser_window(
                     hwnd_raw,
                     snapshot,
                     closed_via_last_tab: false,
+                    closed_via_tab_transfer: false,
                     is_popup: is_popup_window,
                     is_anonymous,
                 });
@@ -730,7 +732,11 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                         inner.windows.iter().filter(|w| w.is_anonymous).count();
                     if remaining_anonymous == 0 {
                         inner.anonymous_recently_closed.clear();
-                    } else if !exiting_all && !entry.is_popup && !entry.closed_via_last_tab {
+                    } else if !exiting_all
+                        && !entry.is_popup
+                        && !entry.closed_via_last_tab
+                        && !entry.closed_via_tab_transfer
+                    {
                         inner
                             .anonymous_recently_closed
                             .push_window(entry.snapshot.clone());
@@ -776,12 +782,14 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                             }
                             SavedSession::from_windows(vec![snap])
                         } else {
-                            let closed_snap = if inner.persist_tab_history {
-                                entry.snapshot.clone()
-                            } else {
-                                entry.snapshot.clone().without_tab_history()
-                            };
-                            inner.recently_closed.push_window(closed_snap);
+                            if !entry.closed_via_tab_transfer {
+                                let closed_snap = if inner.persist_tab_history {
+                                    entry.snapshot.clone()
+                                } else {
+                                    entry.snapshot.clone().without_tab_history()
+                                };
+                                inner.recently_closed.push_window(closed_snap);
+                            }
                             inner.aggregate_session()
                         };
                         inner.save_session_now(to_save);

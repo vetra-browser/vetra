@@ -1189,12 +1189,21 @@ impl VetraWindow {
         tab_id: TabId,
         cx: &mut Context<Self>,
     ) -> Option<(Tab, Option<Arc<RenderImage>>, bool)> {
+        self.detach_tab_for_transfer_with_options(tab_id, true, cx)
+    }
+
+    pub(super) fn detach_tab_for_transfer_with_options(
+        &mut self,
+        tab_id: TabId,
+        fade_out_ghost: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<(Tab, Option<Arc<RenderImage>>, bool)> {
         let idx = self.state.tabs.iter().position(|t| t.id == tab_id)?;
         let will_remain_open = self.state.tabs.len() > 1;
         let old_strip = (self.settings.animations && will_remain_open)
             .then(|| self.compute_settled_tab_strip_slots())
             .flatten();
-        if let Some(ref old) = old_strip {
+        if fade_out_ghost && let Some(ref old) = old_strip {
             self.queue_tab_crossfade_out(tab_id, old.is_scrollable, Instant::now());
         } else {
             self.tab_item_fade_in.remove(&tab_id);
@@ -1310,7 +1319,7 @@ impl VetraWindow {
 
         if source_empty {
             self.confirmed_single_window_close = true;
-            self.close_current_window(true, cx);
+            self.close_window_after_tab_transfer(cx);
         }
     }
 
@@ -1538,6 +1547,28 @@ impl VetraWindow {
             if outcome.needs_notify {
                 cx.notify();
             }
+        }
+    }
+
+    pub(super) fn close_window_after_tab_transfer(&self, cx: &mut Context<Self>) {
+        let handle = {
+            let mut hub = self.window_hub.borrow_mut();
+            hub.windows
+                .iter_mut()
+                .find(|entry| entry.host_id == self.host_id)
+                .map(|entry| {
+                    entry.closed_via_last_tab = true;
+                    entry.closed_via_tab_transfer = true;
+                    entry.handle
+                })
+        };
+        if let Some(handle) = handle {
+            cx.spawn(async move |_, cx| {
+                let _ = handle.update(cx, |_, win, _| {
+                    remove_gpui_window_cleanly(win);
+                });
+            })
+            .detach();
         }
     }
 

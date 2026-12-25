@@ -505,7 +505,12 @@ impl VetraWindow {
                 }
                 this.activate_tab(tab_id, cx);
                 if !this.customize_toolbar_active && this.settings.tab_drag_reorder {
-                    this.begin_tab_drag(tab_id, f32::from(event.position.x), cx);
+                    this.begin_tab_drag(
+                        tab_id,
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        cx,
+                    );
                 }
                 cx.stop_propagation();
             });

@@ -8,6 +8,7 @@ mod page_menu;
 mod render_chrome;
 mod render_viewport;
 mod settings;
+mod tab_drag;
 mod tabs;
 #[cfg(test)]
 mod tests;
@@ -17,6 +18,7 @@ use drag::CustomizeParentGeometryKey;
 use hub::*;
 pub use hub::{AppConfig, run_app};
 use page_menu::PageContextMenuState;
+use tab_drag::DetachedTabDragState;
 use tabs::should_reload_button_click_ignore_cache;
 
 use crate::platform::*;
@@ -943,6 +945,8 @@ struct VetraWindow {
     tab_strip_viewport_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     tab_drag: Option<TabDragState>,
     tab_drag_generation: u64,
+    detached_tab_drag: Option<DetachedTabDragState>,
+    detached_tab_drag_generation: u64,
     tab_slide_offsets: HashMap<TabId, ToolbarSlideOffset>,
     tab_strip_extra_width: ToolbarSlideOffset,
     tab_slide_last_step: Option<Instant>,
@@ -1495,6 +1499,8 @@ impl VetraWindow {
             tab_strip_viewport_bounds: Rc::new(RefCell::new(None)),
             tab_drag: None,
             tab_drag_generation: 0,
+            detached_tab_drag: None,
+            detached_tab_drag_generation: 0,
             tab_slide_offsets: HashMap::new(),
             tab_strip_extra_width: ToolbarSlideOffset::default(),
             tab_slide_last_step: None,

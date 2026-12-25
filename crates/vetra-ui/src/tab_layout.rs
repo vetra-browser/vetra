@@ -1,7 +1,7 @@
 use gpui::{Animation, AnimationExt, Hsla, RenderImage, div, img, prelude::*, px};
 use std::cell::Cell;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::debug;
 use vetra_core::{
     BrowserCommand, BrowserEvent, BrowserState, ScriptEngine, StyleSheet, TabId, TabLifecycle,
@@ -17,6 +17,12 @@ use crate::{
 };
 
 pub(crate) const TAB_DRAG_THRESHOLD_PX: f32 = 4.0;
+pub(crate) const TAB_DETACH_THRESHOLD_DOWN_PX: f32 = 34.0;
+pub(crate) const TAB_DETACH_THRESHOLD_UP_PX: f32 = 28.0;
+pub(crate) const TAB_DRAG_HOVER_RAISE_DELAY: Duration = Duration::from_millis(350);
+const TAB_DOCK_ZONE_MARGIN_TOP_PX: f32 = 10.0;
+const TAB_DOCK_ZONE_MARGIN_BOTTOM_PX: f32 = 14.0;
+const TAB_DOCK_ZONE_MARGIN_X_PX: f32 = 10.0;
 const TAB_DRAG_SWAP_OVERLAP_FRAC: f32 = 0.35;
 const TAB_DRAG_DIRECTION_REVERSE_PX: f32 = 6.0;
 #[cfg(test)]
@@ -30,18 +36,116 @@ pub(crate) struct TabDragState {
     pub(crate) tab_id: TabId,
     /// Window-logical X where the left mouse button was pressed down.
     pub(crate) start_x: f32,
+    /// Window-logical Y where the left mouse button was pressed down.
+    pub(crate) start_y: f32,
     /// Cursor distance from the tab's visual left edge when drag was armed.
     pub(crate) grab_offset_x: f32,
+    /// Cursor distance from the tab's visual top edge when drag was armed.
+    pub(crate) grab_offset_y: f32,
     /// Current pointer X in window-logical coordinates.
     pub(crate) current_x: f32,
     /// Furthest visual left X reached in the active `move_dir` (turning-point anchor).
     pub(crate) turn_anchor_left: f32,
     /// Active drag movement direction: `+1` right, `-1` left, `0` not yet established.
     pub(crate) move_dir: i8,
-    /// True once pointer moved at least `TAB_DRAG_THRESHOLD_PX` horizontally.
+    /// True once pointer moved at least `TAB_DRAG_THRESHOLD_PX`.
     pub(crate) dragging: bool,
     /// True if tab order changed at least once during this drag.
     pub(crate) dirty: bool,
+    /// Original host window when this drag started (for `Escape` rollback across windows).
+    pub(crate) origin_host_id: Option<u64>,
+    /// Original tab index inside `origin_host_id` (or current window) when drag started.
+    pub(crate) origin_tab_index: usize,
+}
+
+pub(crate) fn exceeds_tab_drag_threshold(
+    start_x: f32,
+    start_y: f32,
+    cur_x: f32,
+    cur_y: f32,
+) -> bool {
+    let dx = cur_x - start_x;
+    let dy = cur_y - start_y;
+    (dx * dx + dy * dy).sqrt() >= TAB_DRAG_THRESHOLD_PX
+}
+
+pub(crate) fn should_detach_tab_from_strip(cur_y: f32, strip_top: f32, strip_bottom: f32) -> bool {
+    cur_y > strip_bottom + TAB_DETACH_THRESHOLD_DOWN_PX
+        || cur_y < strip_top - TAB_DETACH_THRESHOLD_UP_PX
+}
+
+pub(crate) fn is_point_in_tab_strip_dock_zone(
+    cur_x: f32,
+    cur_y: f32,
+    bar_left: f32,
+    bar_top: f32,
+    bar_right: f32,
+    bar_bottom: f32,
+) -> bool {
+    cur_x >= bar_left - TAB_DOCK_ZONE_MARGIN_X_PX
+        && cur_x <= bar_right + TAB_DOCK_ZONE_MARGIN_X_PX
+        && cur_y >= bar_top - TAB_DOCK_ZONE_MARGIN_TOP_PX
+        && cur_y <= bar_bottom + TAB_DOCK_ZONE_MARGIN_BOTTOM_PX
+}
+
+pub(crate) fn compute_tab_dock_insert_index(
+    cursor_x: f32,
+    tab_bounds: &[(TabId, f32, f32)],
+) -> usize {
+    for (idx, &(_, left, width)) in tab_bounds.iter().enumerate() {
+        if cursor_x < left + width * 0.5 {
+            return idx;
+        }
+    }
+    tab_bounds.len()
+}
+
+pub(crate) fn compute_detached_tab_grab_x(
+    grab_offset_x: f32,
+    source_tab_width: f32,
+    target_tab_width: f32,
+) -> f32 {
+    let target_w = target_tab_width.max(24.0);
+    let frac = (grab_offset_x / source_tab_width.max(1.0)).clamp(0.12, 0.88);
+    let edge = 12.0_f32.min(target_w * 0.25);
+    (frac * target_w).clamp(edge, (target_w - edge).max(edge))
+}
+
+/// Tracks hover dwell over a compatible background Vetra window during a detached-tab drag so
+/// holding over any visible part of that window (even outside its tab strip) raises it directly
+/// beneath the dragged window without stealing focus mid-drag.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DetachedDragHoverRaise {
+    target_hwnd: Option<usize>,
+    entered_at: Option<Instant>,
+    raised: bool,
+}
+
+impl DetachedDragHoverRaise {
+    pub(crate) fn is_pending(&self) -> bool {
+        self.target_hwnd.is_some() && !self.raised
+    }
+
+    pub(crate) fn target_hwnd(&self) -> Option<usize> {
+        self.target_hwnd
+    }
+
+    pub(crate) fn update(&mut self, hovered_hwnd: Option<usize>, now: Instant) -> Option<usize> {
+        if hovered_hwnd != self.target_hwnd {
+            self.target_hwnd = hovered_hwnd;
+            self.entered_at = hovered_hwnd.map(|_| now);
+            self.raised = false;
+            return None;
+        }
+        if let (Some(hwnd), Some(entered_at)) = (self.target_hwnd, self.entered_at)
+            && !self.raised
+            && now.saturating_duration_since(entered_at) >= TAB_DRAG_HOVER_RAISE_DELAY
+        {
+            self.raised = true;
+            return Some(hwnd);
+        }
+        None
+    }
 }
 
 pub(crate) fn compute_tab_drag_visual_left(
