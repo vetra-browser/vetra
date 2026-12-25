@@ -136,7 +136,7 @@ impl VetraWindow {
         }
 
         if let Some(page) = active_internal {
-            let palette = UiPalette::from_stylesheet(&self.stylesheet);
+            let palette = self.ui_palette();
             let page_overlay = div().absolute().inset_0().on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -171,6 +171,8 @@ impl VetraWindow {
                     let data = NewTabPageData {
                         palette,
                         app_name: APP_NAME.to_string(),
+                        is_anonymous: self.is_anonymous,
+                        language: self.settings.language,
                     };
                     container.child(page_overlay.child(render_new_tab_page(data)))
                 }
@@ -1001,7 +1003,7 @@ impl VetraWindow {
                 }
             };
         } else if let Some(unloaded_tab) = active_unloaded_web {
-            let palette = UiPalette::from_stylesheet(&self.stylesheet);
+            let palette = self.ui_palette();
             let target_id = unloaded_tab.id;
             let page_overlay = div().absolute().inset_0().on_mouse_down(
                 gpui::MouseButton::Left,
@@ -1072,7 +1074,7 @@ impl Render for VetraWindow {
         self.window_scale_bits
             .store(window.scale_factor().to_bits(), Ordering::Relaxed);
 
-        let root_style = self.stylesheet.resolve(Some("root"), &[]);
+        let root_style = self.resolve_chrome_style(Some("root"), &[]);
         let mut root = apply_style(div(), &root_style)
             .size_full()
             .track_focus(&self.focus_handle)
@@ -1212,7 +1214,7 @@ impl Render for VetraWindow {
         }
 
         if !visual_fullscreen {
-            let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
+            let chrome_style = self.resolve_chrome_style(Some("chrome"), &[]);
             let tab_bar_visible = !self.is_popup_window && self.state.is_panel_visible("tab-bar");
 
             // Respect user-chosen panel order (settings.tab_bar_above_url_bar) with CSS fallback.
@@ -1442,8 +1444,8 @@ impl Render for VetraWindow {
                 } else {
                     0.5
                 };
-                let tab_bar_style = self.stylesheet.resolve(Some("tab-bar"), &[]);
-                let url_bar_style = self.stylesheet.resolve(Some("url-bar"), &[]);
+                let tab_bar_style = self.resolve_chrome_style(Some("tab-bar"), &[]);
+                let url_bar_style = self.resolve_chrome_style(Some("url-bar"), &[]);
                 let (tab_pt, tab_pb) = resolve_tab_bar_vertical_padding(
                     tab_bar_style.padding,
                     url_bar_style.padding,
@@ -1486,7 +1488,7 @@ impl Render for VetraWindow {
                 update_window_controls_hit_rect(false, 0.0, 0.0, false);
             }
             if !self.toolbar_fade_ghosts.is_empty() {
-                let ghost_color = UiPalette::from_stylesheet(&self.stylesheet).text_strong;
+                let ghost_color = self.ui_palette().text_strong;
                 let menu_icon_cfg = MenuButtonIconConfig::from_settings(&self.settings);
                 for ghost in &self.toolbar_fade_ghosts {
                     let opacity = ghost.opacity(now, reduce_motion);

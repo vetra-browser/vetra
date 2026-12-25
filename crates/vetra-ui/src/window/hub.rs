@@ -197,6 +197,10 @@ impl RecentlyClosedStack {
         self.entries.is_empty()
     }
 
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
@@ -211,6 +215,7 @@ pub(super) struct BrowserWindowEntry {
     pub(super) snapshot: SavedWindowSession,
     pub(super) closed_via_last_tab: bool,
     pub(super) is_popup: bool,
+    pub(super) is_anonymous: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +244,7 @@ pub(super) struct WindowHub {
     pub(super) persist_tab_history: bool,
     pub(super) last_saved_session: SavedSession,
     pub(super) recently_closed: RecentlyClosedStack,
+    pub(super) anonymous_recently_closed: RecentlyClosedStack,
 }
 
 impl WindowHub {
@@ -276,8 +282,11 @@ impl WindowHub {
 
     pub(super) fn aggregate_session(&self) -> SavedSession {
         let persist = self.persist_tab_history;
-        let regular_windows: Vec<&BrowserWindowEntry> =
-            self.windows.iter().filter(|w| !w.is_popup).collect();
+        let regular_windows: Vec<&BrowserWindowEntry> = self
+            .windows
+            .iter()
+            .filter(|w| !w.is_popup && !w.is_anonymous)
+            .collect();
         let multi = regular_windows.len() > 1;
         let rank_by_hwnd: HashMap<usize, usize> = if multi {
             let hwnds: Vec<usize> = regular_windows.iter().map(|w| w.hwnd_raw).collect();
@@ -435,6 +444,7 @@ pub(super) fn open_browser_window(
     focus_after_restart: bool,
     focus_address_bar: bool,
     is_popup_window: bool,
+    is_anonymous: bool,
     cx: &mut App,
 ) -> gpui::Task<Option<usize>> {
     let (
@@ -446,12 +456,21 @@ pub(super) fn open_browser_window(
         tab_id_allocator,
         cfg,
         system_window_frame,
+        initial_title,
     ) = {
         let mut inner = hub.borrow_mut();
         let host_id = inner.alloc_host_id();
+        inner
+            .shared_engine
+            .set_host_anonymous(host_id, is_anonymous);
         let engine_for_window: Rc<dyn WebEngine> =
             Rc::new(HostEngine::new(inner.shared_engine.clone(), host_id));
         let initial_settings = AppSettings::load_from_file(&inner.config.settings_path);
+        let initial_title = if is_anonymous {
+            format_anonymous_window_title(initial_settings.language)
+        } else {
+            APP_NAME.to_string()
+        };
         let cfg = AppConfig {
             theme_path: inner.config.theme_path.clone(),
             script_path: inner.config.script_path.clone(),
@@ -469,6 +488,7 @@ pub(super) fn open_browser_window(
             inner.tab_id_allocator.clone(),
             cfg,
             initial_settings.system_window_frame,
+            initial_title,
         )
     };
 
@@ -479,14 +499,14 @@ pub(super) fn open_browser_window(
     let hub_for_register = hub.clone();
     let initial_snapshot = restored_window.clone().unwrap_or_default();
 
-    info!(?host_id, "Opening GPUI window");
+    info!(?host_id, is_anonymous, "Opening GPUI window");
     let open_task = cx.open_window(
         browser_window_options(
             resolved_initial_window,
             system_window_frame,
             background_test,
             focus_window,
-            APP_NAME,
+            initial_title,
         ),
         move |window, cx| {
             cx.new(|cx| {
@@ -497,6 +517,7 @@ pub(super) fn open_browser_window(
                     restored_window,
                     adopted_tab,
                     is_popup_window,
+                    is_anonymous,
                     engine_for_window,
                     restart_for_window,
                     unsaved_fav_for_window,
@@ -531,7 +552,11 @@ pub(super) fn open_browser_window(
                     snapshot,
                     closed_via_last_tab: false,
                     is_popup: is_popup_window,
+                    is_anonymous,
                 });
+            }
+            if is_anonymous && hwnd_raw != 0 {
+                apply_anonymous_window_privacy(hwnd_raw);
             }
             if background_test {
                 if persist_window_test {
@@ -682,6 +707,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             persist_tab_history,
             last_saved_session: existing_session.clone(),
             recently_closed: RecentlyClosedStack::default(),
+            anonymous_recently_closed: RecentlyClosedStack::default(),
         }));
 
         let hub_for_close = hub.clone();
@@ -699,8 +725,22 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                 };
                 let entry = inner.windows.remove(pos);
                 let exiting_all = inner.exiting_all;
-                if !exiting_all && !entry.is_popup {
-                    let remaining_regular = inner.windows.iter().filter(|w| !w.is_popup).count();
+                if entry.is_anonymous {
+                    let remaining_anonymous =
+                        inner.windows.iter().filter(|w| w.is_anonymous).count();
+                    if remaining_anonymous == 0 {
+                        inner.anonymous_recently_closed.clear();
+                    } else if !exiting_all && !entry.is_popup && !entry.closed_via_last_tab {
+                        inner
+                            .anonymous_recently_closed
+                            .push_window(entry.snapshot.clone());
+                    }
+                } else if !exiting_all && !entry.is_popup {
+                    let remaining_regular = inner
+                        .windows
+                        .iter()
+                        .filter(|w| !w.is_popup && !w.is_anonymous)
+                        .count();
                     if remaining_regular == 0 && entry.closed_via_last_tab {
                         let empty_session = SavedSession::from_windows(vec![SavedWindowSession {
                             tabs: Vec::new(),
@@ -987,6 +1027,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                 focus_after_restart && windows_to_launch.is_empty(),
                 false,
                 false,
+                false,
                 cx,
             );
             if windows_to_launch.is_empty() {
@@ -1018,6 +1059,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                                 persist_window_test,
                                 is_top,
                                 is_top,
+                                false,
                                 false,
                                 false,
                                 false,

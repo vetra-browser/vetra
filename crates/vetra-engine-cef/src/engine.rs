@@ -17,11 +17,12 @@ use crate::win32::{
 use cef::args::Args;
 use cef::{
     Browser, BrowserSettings, CefString, ImplBrowser, ImplBrowserHost, ImplFrame,
-    ImplJsdialogCallback, Rect, RuntimeStyle, Settings, WindowInfo, api_hash,
-    browser_host_create_browser, do_message_loop_work, initialize, shutdown,
+    ImplJsdialogCallback, Rect, RequestContext, RequestContextSettings, RuntimeStyle, Settings,
+    WindowInfo, api_hash, browser_host_create_browser, do_message_loop_work, initialize,
+    request_context_create_context, shutdown,
 };
 use raw_window_handle::RawWindowHandle;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,6 +37,7 @@ pub struct CefEngine {
     initialized: AtomicBool,
     host_handle: Cell<Option<RawWindowHandle>>,
     pump_wake: PumpWakeSlot,
+    anonymous_request_context: RefCell<Option<RequestContext>>,
     shared: Arc<Mutex<SharedState>>,
 }
 
@@ -114,6 +116,7 @@ impl CefEngine {
             initialized: AtomicBool::new(true),
             host_handle: Cell::new(None),
             pump_wake,
+            anonymous_request_context: RefCell::new(None),
             #[allow(clippy::arc_with_non_send_sync)]
             shared: Arc::new(Mutex::new(SharedState::new())),
         })
@@ -307,7 +310,7 @@ impl CefEngine {
     }
 
     fn create_browser_now(&self, host_id: EngineHostId, tab_id: TabId, initial_url: &str) {
-        let (viewport, is_active) = {
+        let (viewport, is_active, is_anonymous) = {
             let state = self.shared.lock().expect("cef state lock");
             if state.browsers.contains_key(&tab_id) || !state.pending_creates.contains(&tab_id) {
                 return;
@@ -315,7 +318,11 @@ impl CefEngine {
             let Some(host) = state.hosts.get(&host_id) else {
                 return;
             };
-            (host.viewport, host.active_tab == Some(tab_id))
+            (
+                host.viewport,
+                host.active_tab == Some(tab_id),
+                host.is_anonymous,
+            )
         };
 
         let Ok(parent) = self.parent_cef_handle_for(host_id) else {
@@ -353,6 +360,21 @@ impl CefEngine {
         let mut client = handlers::new_client(tab_id, self.shared.clone(), self.pump_wake.clone());
         let url = CefString::from(initial_url);
         let browser_settings = BrowserSettings::default();
+        let mut request_ctx = if is_anonymous {
+            let mut slot = self.anonymous_request_context.borrow_mut();
+            if slot.is_none() {
+                let settings = RequestContextSettings::default();
+                *slot = request_context_create_context(Some(&settings), None);
+                if slot.is_some() {
+                    debug!("Created shared in-memory CEF RequestContext for anonymous windows");
+                } else {
+                    warn!("request_context_create_context returned None for anonymous window");
+                }
+            }
+            slot.clone()
+        } else {
+            None
+        };
 
         let created = browser_host_create_browser(
             Some(&window_info),
@@ -360,7 +382,7 @@ impl CefEngine {
             Some(&url),
             Some(&browser_settings),
             None,
-            None,
+            request_ctx.as_mut(),
         );
         if created == 0 {
             warn!(?tab_id, "browser_host_create_browser returned 0");
@@ -903,10 +925,18 @@ impl WebEngine for CefEngine {
         Ok(())
     }
 
+    fn set_host_anonymous(&self, host_id: EngineHostId, anonymous: bool) {
+        let mut state = self.shared.lock().expect("cef state lock");
+        state.hosts.entry(host_id).or_default().is_anonymous = anonymous;
+    }
+
     fn detach_host(&self, host_id: EngineHostId) -> Result<(), EngineError> {
-        let (browsers, stale_cbs): (Vec<Browser>, Vec<_>) = {
+        let (browsers, stale_cbs, drop_anonymous_ctx): (Vec<Browser>, Vec<_>, bool) = {
             let mut state = self.shared.lock().expect("cef state lock");
-            state.hosts.remove(&host_id);
+            let removed_was_anonymous =
+                state.hosts.remove(&host_id).is_some_and(|h| h.is_anonymous);
+            let drop_anonymous_ctx =
+                removed_was_anonymous && !state.hosts.values().any(|h| h.is_anonymous);
             let tab_ids: Vec<TabId> = state
                 .tab_hosts
                 .iter()
@@ -944,7 +974,7 @@ impl WebEngine for CefEngine {
                     }
                 }
             }
-            (closing, cbs)
+            (closing, cbs, drop_anonymous_ctx)
         };
         for cb in stale_cbs {
             cb.cont(1, None);
@@ -958,6 +988,13 @@ impl WebEngine for CefEngine {
             if let Some(host) = browser.host() {
                 host.close_browser(1);
             }
+        }
+        if drop_anonymous_ctx && let Some(ctx) = self.anonymous_request_context.borrow_mut().take()
+        {
+            drop(ctx);
+            debug!(
+                "Dropped shared in-memory CEF RequestContext after closing last anonymous window"
+            );
         }
         Ok(())
     }
@@ -1393,6 +1430,7 @@ impl WebEngine for CefEngine {
             let mut state = self.shared.lock().expect("cef state lock");
             state.browsers.clear();
         }
+        drop(self.anonymous_request_context.borrow_mut().take());
         shutdown();
         info!("CEF engine shutdown complete");
     }

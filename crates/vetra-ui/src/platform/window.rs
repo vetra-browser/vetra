@@ -1354,6 +1354,312 @@ pub(crate) fn ensure_window_controls_diag_hook(hwnd_raw: usize) {
     }
 }
 
+#[cfg(target_os = "windows")]
+const ANON_PRIVACY_ORIG_WNDPROC_PROP: &[u16] = &[
+    b'V' as u16,
+    b'e' as u16,
+    b't' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'A' as u16,
+    b'n' as u16,
+    b'o' as u16,
+    b'n' as u16,
+    b'O' as u16,
+    b'r' as u16,
+    b'i' as u16,
+    b'g' as u16,
+    b'W' as u16,
+    b'n' as u16,
+    b'd' as u16,
+    b'P' as u16,
+    b'r' as u16,
+    b'o' as u16,
+    b'c' as u16,
+    0,
+];
+
+#[cfg(target_os = "windows")]
+unsafe fn create_anonymous_preview_dib(
+    width: i32,
+    height: i32,
+) -> windows_sys::Win32::Graphics::Gdi::HBITMAP {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS,
+    };
+
+    let w = width.clamp(1, 1920);
+    let h = height.clamp(1, 1080);
+    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; // top-down DIB
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let hbitmap = unsafe {
+        CreateDIBSection(
+            std::ptr::null_mut(),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if hbitmap.is_null() || bits_ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+
+    let len = (w as usize) * (h as usize) * 4;
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), len) };
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let min_dim = (w.min(h) as f32).max(16.0);
+    let badge_r = (min_dim * 0.22).clamp(10.0, 56.0);
+    let glass_r = badge_r * 0.28;
+    let glass_dx = badge_r * 0.36;
+    let glass_y = cy + badge_r * 0.16;
+    let brim_y = cy - badge_r * 0.18;
+    let brim_half_w = badge_r * 0.68;
+    let crown_half_w = badge_r * 0.42;
+    let crown_top = cy - badge_r * 0.62;
+    let stroke = (min_dim * 0.022).clamp(1.2, 3.2);
+
+    for y in 0..h {
+        let ty = if h > 1 {
+            y as f32 / (h - 1) as f32
+        } else {
+            0.0
+        };
+        // Deep plum vertical gradient (#251a38 -> #171320)
+        let bg_r = (37.0 + (23.0 - 37.0) * ty) as u8;
+        let bg_g = (26.0 + (19.0 - 26.0) * ty) as u8;
+        let bg_b = (56.0 + (32.0 - 56.0) * ty) as u8;
+
+        for x in 0..w {
+            let mut r = bg_r;
+            let mut g = bg_g;
+            let mut b = bg_b;
+
+            // Subtle 1px outer frame (#433261)
+            if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+                r = 0x43;
+                g = 0x32;
+                b = 0x61;
+            } else {
+                let fx = x as f32 + 0.5;
+                let fy = y as f32 + 0.5;
+                let dx_c = fx - cx;
+                let dy_c = fy - cy;
+                let dist_c = (dx_c * dx_c + dy_c * dy_c).sqrt();
+
+                // Soft circular badge behind the emblem
+                if dist_c <= badge_r {
+                    r = 0x2e;
+                    g = 0x22;
+                    b = 0x46;
+                    if (badge_r - dist_c) <= 1.2 {
+                        r = 0x52;
+                        g = 0x3c;
+                        b = 0x77;
+                    }
+                }
+
+                // Minimalist hat-and-glasses emblem in lavender (#a78bfa)
+                let left_d = ((fx - (cx - glass_dx)).powi(2) + (fy - glass_y).powi(2)).sqrt();
+                let right_d = ((fx - (cx + glass_dx)).powi(2) + (fy - glass_y).powi(2)).sqrt();
+                let on_glasses = (left_d - glass_r).abs() <= stroke
+                    || (right_d - glass_r).abs() <= stroke
+                    || ((fy - glass_y).abs() <= stroke * 0.85
+                        && dx_c.abs() <= (glass_dx - glass_r * 0.7));
+                let on_brim = (fy - brim_y).abs() <= stroke && dx_c.abs() <= brim_half_w;
+                let on_crown = fy >= crown_top
+                    && fy <= brim_y
+                    && (dx_c.abs() <= crown_half_w
+                        && ((fy - crown_top) <= stroke || (crown_half_w - dx_c.abs()) <= stroke));
+
+                if on_glasses || on_brim || on_crown {
+                    r = 0xa7;
+                    g = 0x8b;
+                    b = 0xfa;
+                }
+            }
+
+            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            pixels[idx] = b;
+            pixels[idx + 1] = g;
+            pixels[idx + 2] = r;
+            pixels[idx + 3] = 0xff;
+        }
+    }
+
+    hbitmap
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn anonymous_privacy_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetIconicLivePreviewBitmap, DwmSetIconicThumbnail};
+    use windows_sys::Win32::Graphics::Gdi::DeleteObject;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GetClientRect, GetPropW, RemovePropW, WM_NCDESTROY,
+    };
+
+    const WM_DWMSENDICONICTHUMBNAIL: u32 = 0x0323;
+    const WM_DWMSENDICONICLIVEPREVIEWBITMAP: u32 = 0x0326;
+
+    if msg == WM_DWMSENDICONICTHUMBNAIL {
+        let max_w = (((lparam as usize) >> 16) & 0xffff) as i32;
+        let max_h = ((lparam as usize) & 0xffff) as i32;
+        if max_w > 0 && max_h > 0 {
+            let mut client = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let (cw, ch) = if unsafe { GetClientRect(hwnd, &mut client) } != 0
+                && client.right > client.left
+                && client.bottom > client.top
+            {
+                (client.right - client.left, client.bottom - client.top)
+            } else {
+                (max_w, max_h)
+            };
+            let scale = (max_w as f32 / cw as f32)
+                .min(max_h as f32 / ch as f32)
+                .min(1.0);
+            let thumb_w = ((cw as f32 * scale).round() as i32).clamp(1, max_w);
+            let thumb_h = ((ch as f32 * scale).round() as i32).clamp(1, max_h);
+            let hbm = unsafe { create_anonymous_preview_dib(thumb_w, thumb_h) };
+            if !hbm.is_null() {
+                let _ = unsafe { DwmSetIconicThumbnail(hwnd, hbm, 0) };
+                let _ = unsafe { DeleteObject(hbm) };
+            }
+        }
+        return 0;
+    }
+
+    if msg == WM_DWMSENDICONICLIVEPREVIEWBITMAP {
+        let mut client = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let (cw, ch) = if unsafe { GetClientRect(hwnd, &mut client) } != 0
+            && client.right > client.left
+            && client.bottom > client.top
+        {
+            (client.right - client.left, client.bottom - client.top)
+        } else {
+            (640, 400)
+        };
+        let hbm = unsafe { create_anonymous_preview_dib(cw, ch) };
+        if !hbm.is_null() {
+            let _ = unsafe { DwmSetIconicLivePreviewBitmap(hwnd, hbm, std::ptr::null(), 0) };
+            let _ = unsafe { DeleteObject(hbm) };
+        }
+        return 0;
+    }
+
+    let orig = unsafe { GetPropW(hwnd, ANON_PRIVACY_ORIG_WNDPROC_PROP.as_ptr()) } as usize;
+    if msg == WM_NCDESTROY {
+        let _ = unsafe { RemovePropW(hwnd, ANON_PRIVACY_ORIG_WNDPROC_PROP.as_ptr()) };
+    }
+    if orig != 0 {
+        let prev: unsafe extern "system" fn(
+            windows_sys::Win32::Foundation::HWND,
+            u32,
+            windows_sys::Win32::Foundation::WPARAM,
+            windows_sys::Win32::Foundation::LPARAM,
+        ) -> windows_sys::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
+        unsafe { CallWindowProcW(Some(prev), hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
+/// Applies OS-level privacy protections to an anonymous browser window:
+/// - Excludes the window from screen capture / recording (`WDA_EXCLUDEFROMCAPTURE`, falling back
+///   to `WDA_MONITOR` on older Windows 10 builds).
+/// - Replaces live Alt+Tab, Win+Tab, and taskbar hover thumbnails with a static dark-plum
+///   anonymous placeholder (`DWMWA_FORCE_ICONIC_REPRESENTATION` + `DWMWA_HAS_ICONIC_BITMAP`).
+pub(crate) fn apply_anonymous_window_privacy(hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HANDLE, HWND};
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWA_FORCE_ICONIC_REPRESENTATION, DWMWA_HAS_ICONIC_BITMAP, DwmInvalidateIconicBitmaps,
+            DwmSetWindowAttribute,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWLP_WNDPROC, GetWindowLongPtrW, IsWindow, SetPropW, SetWindowDisplayAffinity,
+            SetWindowLongPtrW, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_MONITOR);
+            }
+
+            let hook_fn: unsafe extern "system" fn(
+                HWND,
+                u32,
+                windows_sys::Win32::Foundation::WPARAM,
+                windows_sys::Win32::Foundation::LPARAM,
+            )
+                -> windows_sys::Win32::Foundation::LRESULT = anonymous_privacy_wndproc;
+            let hook_addr = hook_fn as usize as isize;
+            let cur_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+            if cur_proc != 0
+                && cur_proc != hook_addr
+                && SetPropW(
+                    hwnd,
+                    ANON_PRIVACY_ORIG_WNDPROC_PROP.as_ptr(),
+                    cur_proc as HANDLE,
+                ) != 0
+            {
+                let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook_addr);
+            }
+
+            let enabled: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_FORCE_ICONIC_REPRESENTATION as u32,
+                (&enabled as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_HAS_ICONIC_BITMAP as u32,
+                (&enabled as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmInvalidateIconicBitmaps(hwnd);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
 pub(crate) fn bring_restarted_window_to_front(hwnd_raw: usize) {
     #[cfg(target_os = "windows")]
     if hwnd_raw != 0 {

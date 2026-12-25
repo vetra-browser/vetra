@@ -92,3 +92,58 @@
 #address-input:hover {
     border: 1px solid #4c5a82;
 }
+
+/* Anonymous window theme */
+#root.anonymous {
+    background: #171320;
+    color: #ede8f7;
+}
+
+#chrome.anonymous {
+    background: linear-gradient(180deg, #251a38 0%, #1c152b 100%);
+    border-bottom: 1px solid #3d2c59;
+}
+
+.tab.anonymous {
+    background: #2a203e;
+    color: #c8bedb;
+    border: 1px solid #3c2e57;
+}
+
+.tab.anonymous:hover {
+    background: #36294f;
+    color: #f3ecff;
+}
+
+.tab.unloaded.anonymous {
+    background: #20182f;
+    color: #7c6f96;
+    border: 1px solid #2f2445;
+}
+
+.nav-btn.anonymous {
+    background: #2a203e;
+    color: #d7ceea;
+    border: 1px solid #3e3059;
+}
+
+.nav-btn.anonymous:hover {
+    background: #3a2c56;
+    color: #ffffff;
+}
+
+.active.anonymous {
+    background: linear-gradient(135deg, #5b3a8c 0%, #42286b 100%);
+    color: #ffffff;
+    border: 1px solid #885ec9;
+}
+
+#address-input.anonymous {
+    background: #151020;
+    color: #f4efff;
+    border: 1px solid #433261;
+}
+
+#address-input.anonymous:hover {
+    border: 1px solid #6e52a0;
+}

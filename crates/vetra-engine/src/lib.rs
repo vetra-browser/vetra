@@ -375,6 +375,12 @@ pub trait WebEngine {
         Ok(())
     }
 
+    /// Marks `host_id` as an anonymous window backed by a shared in-memory request context
+    /// that is discarded once the last anonymous host detaches.
+    fn set_host_anonymous(&self, host_id: EngineHostId, anonymous: bool) {
+        let _ = (host_id, anonymous);
+    }
+
     /// Ensures a live web view exists for `tab_id` and navigates it if newly created.
     fn ensure_tab_loaded(&self, tab_id: TabId, initial_url: &str) -> Result<(), EngineError>;
 
@@ -556,6 +562,10 @@ impl HostEngine {
     pub fn host_id(&self) -> EngineHostId {
         self.host_id
     }
+
+    pub fn set_anonymous(&self, anonymous: bool) {
+        self.inner.set_host_anonymous(self.host_id, anonymous);
+    }
 }
 
 impl WebEngine for HostEngine {
@@ -674,6 +684,7 @@ struct StubState {
     viewport: ViewportRect,
     live_tabs: HashMap<TabId, String>,
     muted_tabs: HashSet<TabId>,
+    anonymous_hosts: HashSet<EngineHostId>,
     active: Option<TabId>,
     events: Vec<EngineEvent>,
 }
@@ -689,6 +700,10 @@ impl StubEngine {
     pub fn is_tab_audio_muted(&self, tab_id: TabId) -> bool {
         self.state.borrow().muted_tabs.contains(&tab_id)
     }
+
+    pub fn is_host_anonymous(&self, host_id: EngineHostId) -> bool {
+        self.state.borrow().anonymous_hosts.contains(&host_id)
+    }
 }
 
 impl WebEngine for StubEngine {
@@ -703,6 +718,20 @@ impl WebEngine for StubEngine {
     ) -> Result<(), EngineError> {
         self.state.borrow_mut().viewport = viewport;
         Ok(())
+    }
+
+    fn detach_host(&self, host_id: EngineHostId) -> Result<(), EngineError> {
+        self.state.borrow_mut().anonymous_hosts.remove(&host_id);
+        Ok(())
+    }
+
+    fn set_host_anonymous(&self, host_id: EngineHostId, anonymous: bool) {
+        let mut st = self.state.borrow_mut();
+        if anonymous {
+            st.anonymous_hosts.insert(host_id);
+        } else {
+            st.anonymous_hosts.remove(&host_id);
+        }
     }
 
     fn ensure_tab_loaded(&self, tab_id: TabId, initial_url: &str) -> Result<(), EngineError> {
@@ -795,6 +824,7 @@ impl WebEngine for StubEngine {
         let mut st = self.state.borrow_mut();
         st.live_tabs.clear();
         st.muted_tabs.clear();
+        st.anonymous_hosts.clear();
     }
 }
 

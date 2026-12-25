@@ -401,7 +401,7 @@ fn tabs_and_new_tab_button_share_compact_outer_height() {
     let sheet = parse_stylesheet(include_str!("../../../../assets/default_theme.css"))
         .expect("parse default_theme.css");
     let tab = sheet.resolve(None, &["tab"]);
-    let new_tab_btn = resolve_new_tab_btn_style(&sheet).base;
+    let new_tab_btn = resolve_new_tab_btn_style(&sheet, false).base;
 
     let tab_pad = tab.padding.expect("tab padding");
     let tab_border = tab.border.expect("tab border").width;
@@ -427,7 +427,7 @@ fn tabs_and_new_tab_button_share_compact_outer_height() {
     )
     .expect("parse legacy css");
     let legacy_tab = legacy_sheet.resolve(None, &["tab"]);
-    let legacy_btn = resolve_new_tab_btn_style(&legacy_sheet).base;
+    let legacy_btn = resolve_new_tab_btn_style(&legacy_sheet, false).base;
     let legacy_tab_pad = legacy_tab.padding.unwrap();
     let legacy_btn_pad = legacy_btn.padding.unwrap();
     assert_eq!(
@@ -454,10 +454,17 @@ fn tab_leading_visual_and_classes_reflect_loading_favicon_unload_and_internal_st
         TabLeadingVisual::LoadingSpinner
     );
     assert_eq!(
-        tab_css_classes(&web_tab, true),
+        tab_css_classes(&web_tab, true, false),
         vec!["tab", "active", "loading"]
     );
-    assert_eq!(tab_css_classes(&web_tab, false), vec!["tab", "loading"]);
+    assert_eq!(
+        tab_css_classes(&web_tab, true, true),
+        vec!["tab", "anonymous", "active", "loading"]
+    );
+    assert_eq!(
+        tab_css_classes(&web_tab, false, false),
+        vec!["tab", "loading"]
+    );
 
     // Once loading finishes, cached site favicon or fallback globe takes over.
     web_tab.is_loading = false;
@@ -469,24 +476,33 @@ fn tab_leading_visual_and_classes_reflect_loading_favicon_unload_and_internal_st
         resolve_tab_leading_visual(&web_tab, false),
         TabLeadingVisual::FallbackGlobe
     );
-    assert_eq!(tab_css_classes(&web_tab, true), vec!["tab", "active"]);
+    assert_eq!(
+        tab_css_classes(&web_tab, true, false),
+        vec!["tab", "active"]
+    );
 
     // Audible tabs add `.audible`; muted tabs keep `.muted` while media is still playing
     // even if the in-page player's own volume drops to 0 (`!is_audible`), and clear on pause.
     web_tab.is_playing_media = true;
     web_tab.is_audible = false;
-    assert_eq!(tab_css_classes(&web_tab, false), vec!["tab"]);
+    assert_eq!(tab_css_classes(&web_tab, false, false), vec!["tab"]);
     web_tab.is_audible = true;
-    assert_eq!(tab_css_classes(&web_tab, false), vec!["tab", "audible"]);
+    assert_eq!(
+        tab_css_classes(&web_tab, false, false),
+        vec!["tab", "audible"]
+    );
     web_tab.is_audio_muted = true;
     assert_eq!(
-        tab_css_classes(&web_tab, false),
+        tab_css_classes(&web_tab, false, false),
         vec!["tab", "audible", "muted"]
     );
     web_tab.is_audible = false;
-    assert_eq!(tab_css_classes(&web_tab, false), vec!["tab", "muted"]);
+    assert_eq!(
+        tab_css_classes(&web_tab, false, false),
+        vec!["tab", "muted"]
+    );
     web_tab.is_playing_media = false;
-    assert_eq!(tab_css_classes(&web_tab, false), vec!["tab"]);
+    assert_eq!(tab_css_classes(&web_tab, false, false), vec!["tab"]);
 
     // Unloaded tabs never show a spinner or `.loading`, even if `is_loading` was stale.
     web_tab.lifecycle = TabLifecycle::Unloaded;
@@ -499,7 +515,10 @@ fn tab_leading_visual_and_classes_reflect_loading_favicon_unload_and_internal_st
         resolve_tab_leading_visual(&web_tab, false),
         TabLeadingVisual::FallbackGlobe
     );
-    assert_eq!(tab_css_classes(&web_tab, false), vec!["tab", "unloaded"]);
+    assert_eq!(
+        tab_css_classes(&web_tab, false, false),
+        vec!["tab", "unloaded"]
+    );
 
     // Internal vetra:// pages always display their dedicated page icon without `.loading`.
     let mut settings_tab = Tab::new(TabId(2), "vetra://settings");
@@ -509,7 +528,10 @@ fn tab_leading_visual_and_classes_reflect_loading_favicon_unload_and_internal_st
         resolve_tab_leading_visual(&settings_tab, false),
         TabLeadingVisual::Internal(IconGlyph::Settings)
     );
-    assert_eq!(tab_css_classes(&settings_tab, true), vec!["tab", "active"]);
+    assert_eq!(
+        tab_css_classes(&settings_tab, true, false),
+        vec!["tab", "active"]
+    );
 
     let mut credits_tab = Tab::new(TabId(3), "vetra://credits");
     credits_tab.lifecycle = TabLifecycle::Active;
@@ -518,7 +540,10 @@ fn tab_leading_visual_and_classes_reflect_loading_favicon_unload_and_internal_st
         resolve_tab_leading_visual(&credits_tab, false),
         TabLeadingVisual::Internal(IconGlyph::FileText)
     );
-    assert_eq!(tab_css_classes(&credits_tab, true), vec!["tab", "active"]);
+    assert_eq!(
+        tab_css_classes(&credits_tab, true, false),
+        vec!["tab", "active"]
+    );
 }
 
 #[test]
@@ -1556,7 +1581,7 @@ fn theme_min_tab_width_and_compact_chrome_adapt_to_custom_css_padding_borders_an
         ".tab { padding: 7px 14px; border-radius: 9px; }",
     )
     .expect("layered custom tab padding");
-    let aligned_plus = super::resolve_new_tab_btn_style(&custom_tab_pad).base;
+    let aligned_plus = super::resolve_new_tab_btn_style(&custom_tab_pad, false).base;
     assert_eq!(aligned_plus.padding, Some(vetra_core::Edges::uniform(7.0)));
     assert_eq!(aligned_plus.border_radius, Some(9.0));
 
@@ -2448,7 +2473,7 @@ fn unloaded_tabs_use_unloaded_css_class_have_no_snowflake_glyph_and_hydrate_cach
     );
 
     assert_eq!(
-        tab_css_classes(&state.tabs[0], false),
+        tab_css_classes(&state.tabs[0], false, false),
         vec!["tab", "unloaded"]
     );
     assert_eq!(
@@ -2472,9 +2497,9 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
     let mut state = BrowserState::default();
     let t1 = state.open_tab("https://one.test", true);
 
-    // Silent tab: mute item hidden, height fits 14 items (including Move) + 4 dividers.
-    assert_eq!(tab_context_menu_height(false), menu_popup_height(14, 4));
-    assert_eq!(tab_context_menu_height(true), menu_popup_height(15, 4));
+    // Silent tab: mute item hidden, height fits 15 items (including Move and New anonymous window) + 4 dividers.
+    assert_eq!(tab_context_menu_height(false), menu_popup_height(15, 4));
+    assert_eq!(tab_context_menu_height(true), menu_popup_height(16, 4));
 
     let single_flags = resolve_tab_context_menu_flags(&state, t1).expect("flags for t1");
     assert_eq!(
@@ -4628,4 +4653,68 @@ fn spawn_child_tab_for_link_loads_background_web_tabs_immediately_in_click_order
         tab_id: bg2,
         url: "https://forum.example/post-2".to_string(),
     }));
+}
+
+#[test]
+fn anonymous_theme_palette_title_and_recently_closed_isolation_work() {
+    use super::{RecentlyClosedStack, format_anonymous_window_title};
+    use crate::widgets::UiPalette;
+    use vetra_core::{ClosedTab, Language, StyleSheet};
+    use vetra_engine::{EngineHostId, WebEngine};
+
+    let sheet = StyleSheet::default_theme();
+    let regular_root = sheet.resolve(Some("root"), &[]);
+    let anon_root = sheet.resolve(Some("root"), &["anonymous"]);
+    assert_ne!(
+        regular_root.background, anon_root.background,
+        "anonymous window #root must have a distinct background color"
+    );
+
+    let regular_active = sheet.resolve(None, &["tab", "active"]);
+    let anon_active = sheet.resolve(None, &["tab", "active", "anonymous"]);
+    assert_ne!(
+        regular_active.background, anon_active.background,
+        "anonymous active tab must use the distinct anonymous accent"
+    );
+
+    let regular_palette = UiPalette::from_stylesheet_for_mode(&sheet, false);
+    let anon_palette = UiPalette::from_stylesheet_for_mode(&sheet, true);
+    assert_ne!(regular_palette.window_bg, anon_palette.window_bg);
+    assert_ne!(regular_palette.accent_bg, anon_palette.accent_bg);
+
+    assert_eq!(
+        format_anonymous_window_title(Language::English),
+        "Anonymous window • Vetra"
+    );
+    assert_eq!(
+        format_anonymous_window_title(Language::Russian),
+        "Анонимное окно • Vetra"
+    );
+
+    let mut stack = RecentlyClosedStack::default();
+    assert!(stack.is_empty());
+    stack.push_tab(ClosedTab {
+        url: "https://secret.example".to_string(),
+        title: "Secret".to_string(),
+        index: 0,
+        parent: None,
+        favicon_png: None,
+        nav_entries: Vec::new(),
+        nav_index: 0,
+        is_audio_muted: false,
+    });
+    assert!(!stack.is_empty());
+    stack.clear();
+    assert!(stack.is_empty());
+    assert!(stack.pop().is_none());
+
+    let stub = vetra_engine::StubEngine::default();
+    let h1 = EngineHostId(10);
+    let h2 = EngineHostId(11);
+    stub.set_host_anonymous(h1, true);
+    stub.set_host_anonymous(h2, false);
+    assert!(stub.is_host_anonymous(h1));
+    assert!(!stub.is_host_anonymous(h2));
+    let _ = stub.detach_host(h1);
+    assert!(!stub.is_host_anonymous(h1));
 }

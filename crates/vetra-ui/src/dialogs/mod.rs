@@ -42,8 +42,8 @@ mod tests {
     use crate::widgets::menu_popup_height;
 
     #[test]
-    fn main_menu_popup_height_accounts_for_eight_items_and_three_dividers() {
-        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(8, 3));
+    fn main_menu_popup_height_accounts_for_nine_items_and_three_dividers() {
+        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(9, 3));
     }
 
     #[test]

@@ -307,10 +307,23 @@ fn stylesheet_has_base_id_rule(stylesheet: &StyleSheet, id: &str) -> bool {
     })
 }
 
-fn resolve_new_tab_btn_style(stylesheet: &StyleSheet) -> ResolvedInteractiveStyle {
-    let mut resolved = resolve_interactive_style(stylesheet, Some("new-tab-btn"), &["nav-btn"]);
+fn resolve_new_tab_btn_style(
+    stylesheet: &StyleSheet,
+    is_anonymous: bool,
+) -> ResolvedInteractiveStyle {
+    let classes: &[&str] = if is_anonymous {
+        &["nav-btn", "anonymous"]
+    } else {
+        &["nav-btn"]
+    };
+    let mut resolved = resolve_interactive_style(stylesheet, Some("new-tab-btn"), classes);
     if !stylesheet_has_base_id_rule(stylesheet, "new-tab-btn") {
-        let tab_base = stylesheet.resolve(None, &["tab"]);
+        let tab_classes: &[&str] = if is_anonymous {
+            &["tab", "anonymous"]
+        } else {
+            &["tab"]
+        };
+        let tab_base = stylesheet.resolve(None, tab_classes);
         if let Some(tab_pad) = tab_base.padding {
             resolved.base.padding = Some(vetra_core::style::Edges {
                 top: tab_pad.top,
@@ -384,8 +397,15 @@ fn active_tab_shows_stop_button(tab: Option<&vetra_core::Tab>) -> bool {
     tab.is_some_and(|t| !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded && t.is_loading)
 }
 
-fn tab_css_classes(tab: &vetra_core::Tab, is_active: bool) -> Vec<&'static str> {
+fn tab_css_classes(
+    tab: &vetra_core::Tab,
+    is_active: bool,
+    is_anonymous: bool,
+) -> Vec<&'static str> {
     let mut classes = vec!["tab"];
+    if is_anonymous {
+        classes.push("anonymous");
+    }
     if is_active {
         classes.push("active");
     }
@@ -832,6 +852,10 @@ fn format_window_title(active_tab_title: Option<&str>) -> String {
     }
 }
 
+fn format_anonymous_window_title(language: Language) -> String {
+    format!("{} • {APP_NAME}", language.strings().anonymous_window_title)
+}
+
 #[derive(Clone)]
 pub(super) struct TabVisualSnapshot {
     pub(super) id: TabId,
@@ -1055,6 +1079,7 @@ struct VetraWindow {
     last_periodic_session_stage_at: Option<Instant>,
     window_hub: Rc<RefCell<WindowHub>>,
     host_id: EngineHostId,
+    is_anonymous: bool,
     awake_clock: AwakeClock,
     last_sweep_awake: Duration,
     last_window_title: String,
@@ -1087,6 +1112,40 @@ pub(super) fn idle_unload_sweep_interval() -> Duration {
 }
 
 impl VetraWindow {
+    pub(super) fn ui_palette(&self) -> UiPalette {
+        UiPalette::from_stylesheet_for_mode(&self.stylesheet, self.is_anonymous)
+    }
+
+    pub(super) fn resolve_chrome_style(
+        &self,
+        id: Option<&str>,
+        classes: &[&str],
+    ) -> vetra_core::style::StyleDeclaration {
+        if self.is_anonymous {
+            let mut ext = Vec::with_capacity(classes.len() + 1);
+            ext.extend_from_slice(classes);
+            ext.push("anonymous");
+            self.stylesheet.resolve(id, &ext)
+        } else {
+            self.stylesheet.resolve(id, classes)
+        }
+    }
+
+    pub(super) fn resolve_chrome_interactive(
+        &self,
+        id: Option<&str>,
+        classes: &[&str],
+    ) -> ResolvedInteractiveStyle {
+        if self.is_anonymous {
+            let mut ext = Vec::with_capacity(classes.len() + 1);
+            ext.extend_from_slice(classes);
+            ext.push("anonymous");
+            resolve_interactive_style(&self.stylesheet, id, &ext)
+        } else {
+            resolve_interactive_style(&self.stylesheet, id, classes)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         window_hub: Rc<RefCell<WindowHub>>,
@@ -1095,6 +1154,7 @@ impl VetraWindow {
         restored_window: Option<SavedWindowSession>,
         adopted_tab: Option<Tab>,
         is_popup_window: bool,
+        is_anonymous: bool,
         engine_rc: Rc<dyn WebEngine>,
         restart_requested: Arc<AtomicBool>,
         unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
@@ -1138,8 +1198,53 @@ impl VetraWindow {
             let needs_transfer = !tab.is_internal() && tab.lifecycle != TabLifecycle::Unloaded;
             state.tabs.push(tab);
             state.active_tab = Some(adopted_id);
-            let cache = FaviconCache::load_from_file(&favicons_path);
+            let cache = if is_anonymous {
+                FaviconCache::default()
+            } else {
+                FaviconCache::load_from_file(&favicons_path)
+            };
             (cache, needs_transfer.then_some(adopted_id))
+        } else if is_anonymous {
+            let mut cache = FaviconCache::default();
+            if let Some(restored) = restored_window.as_ref()
+                && !restored.tabs.is_empty()
+            {
+                let mut active_id = None;
+                for (idx, saved) in restored.tabs.iter().enumerate() {
+                    let is_active = idx == restored.active_index;
+                    let id = state.open_tab(saved.url.clone(), is_active);
+                    if let Some(tab) = state.tab_mut(id) {
+                        if !saved.title.trim().is_empty() {
+                            tab.title = saved.title.clone();
+                        }
+                        tab.restore_nav_history(
+                            saved.history.clone(),
+                            saved.history_index,
+                            settings.language,
+                        );
+                        if !is_active && !tab.is_internal() {
+                            tab.lifecycle = TabLifecycle::Unloaded;
+                        }
+                    }
+                    if is_active {
+                        active_id = Some(id);
+                    }
+                }
+                if let Some(id) = active_id {
+                    state.active_tab = Some(id);
+                }
+            } else {
+                let urls = if config.initial_urls.is_empty() {
+                    vec![InternalPage::NewTab.url().to_string()]
+                } else {
+                    config.initial_urls.clone()
+                };
+                for (idx, url) in urls.into_iter().enumerate() {
+                    state.open_tab(url, idx == 0);
+                }
+            }
+            let _ = &mut cache;
+            (cache, None)
         } else {
             let cache = populate_initial_tabs_from_window(
                 &mut state,
@@ -1171,7 +1276,7 @@ impl VetraWindow {
             initial_tracked_window_placement.clone(),
             &settings,
         )]);
-        let session_dirty_since = if initial_session != existing_disk_session {
+        let session_dirty_since = if !is_anonymous && initial_session != existing_disk_session {
             Some(Instant::now())
         } else {
             None
@@ -1290,7 +1395,10 @@ impl VetraWindow {
                     let (regular_open_count, exiting_all) = {
                         let hub = this.window_hub.borrow();
                         (
-                            hub.windows.iter().filter(|w| !w.is_popup).count(),
+                            hub.windows
+                                .iter()
+                                .filter(|w| !w.is_popup && !w.is_anonymous)
+                                .count(),
                             hub.exiting_all,
                         )
                     };
@@ -1298,7 +1406,8 @@ impl VetraWindow {
                         this.close_close_confirm_dialog(cx);
                         this.prepare_for_window_close(window, cx);
                         true
-                    } else if !this.is_popup_window && regular_open_count > 1 {
+                    } else if !this.is_popup_window && !this.is_anonymous && regular_open_count > 1
+                    {
                         this.open_close_confirm_dialog(window, cx);
                         false
                     } else if this.has_live_attached_web_tabs() {
@@ -1314,8 +1423,11 @@ impl VetraWindow {
                 .unwrap_or(true)
         });
 
-        let initial_window_title =
-            format_window_title(state.active_tab().map(|t| t.title.as_str()));
+        let initial_window_title = if is_anonymous {
+            format_anonymous_window_title(settings.language)
+        } else {
+            format_window_title(state.active_tab().map(|t| t.title.as_str()))
+        };
         window.set_window_title(&initial_window_title);
 
         let host_attached = Rc::new(RefCell::new(false));
@@ -1516,6 +1628,7 @@ impl VetraWindow {
             last_periodic_session_stage_at: Some(initial_now),
             window_hub,
             host_id,
+            is_anonymous,
             awake_clock: AwakeClock::new(initial_now),
             last_sweep_awake: Duration::ZERO,
             last_window_title: initial_window_title,

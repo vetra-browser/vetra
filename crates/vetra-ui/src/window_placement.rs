@@ -571,7 +571,7 @@ pub(crate) fn browser_window_options(
     system_window_frame: bool,
     background_test: bool,
     focus_window: bool,
-    title: &'static str,
+    title: impl Into<SharedString>,
 ) -> WindowOptions {
     let initial_window_bounds = resolved_initial_window.window_bounds;
     let open_maximized = matches!(initial_window_bounds, WindowBounds::Maximized(_));
@@ -585,7 +585,7 @@ pub(crate) fn browser_window_options(
         window_bounds: Some(initial_window_bounds),
         display_id: resolved_initial_window.display_id,
         titlebar: Some(TitlebarOptions {
-            title: Some(SharedString::from(title)),
+            title: Some(title.into()),
             appears_transparent: !system_window_frame,
             ..Default::default()
         }),

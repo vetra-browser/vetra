@@ -73,12 +73,68 @@ impl UiPalette {
         }
     }
 
+    pub fn anonymous_dark() -> Self {
+        Self {
+            window_bg: rgba(0x171320ff).into(),
+            popup_bg: rgba(0x211932ff).into(),
+            popup_border: rgba(0x413060ff).into(),
+            popup_item_hover_bg: rgba(0x34264dff).into(),
+            card_bg: rgba(0x251c37ff).into(),
+            card_hover_bg: rgba(0x312448ff).into(),
+            card_border: rgba(0x3c2c58ff).into(),
+            card_hover_border: rgba(0x523c77ff).into(),
+            control_bg: rgba(0x2b2040ff).into(),
+            control_hover_bg: rgba(0x3b2c57ff).into(),
+            control_border: rgba(0x463566ff).into(),
+            accent_bg: rgba(0x7c4dffff).into(),
+            accent_hover_bg: rgba(0x6938e8ff).into(),
+            accent_border: rgba(0xa78bfaff).into(),
+            danger_bg: rgba(0x7f1d1dff).into(),
+            danger_hover_bg: rgba(0x991b1bff).into(),
+            danger_border: rgba(0xdc2626ff).into(),
+            danger_text: rgba(0xfca5a5ff).into(),
+            divider: rgba(0x3a2b54ff).into(),
+            text_strong: rgba(0xffffffff).into(),
+            text_primary: rgba(0xede8f7ff).into(),
+            text_secondary: rgba(0xb4a7ccff).into(),
+            text_muted: rgba(0x9c8eb7ff).into(),
+            text_subtle: rgba(0x82739eff).into(),
+            link: rgba(0xc084fcff).into(),
+            link_hover: rgba(0xd8b4feff).into(),
+        }
+    }
+
     /// Adapts widget tokens to solid colors defined in the user's `theme.css`,
     /// falling back to `UiPalette::dark()` defaults for unspecified or gradient tokens.
     pub fn from_stylesheet(sheet: &StyleSheet) -> Self {
-        let mut p = Self::dark();
+        Self::from_stylesheet_for_mode(sheet, false)
+    }
 
-        let root = sheet.resolve(Some("root"), &[]);
+    /// Same as `from_stylesheet`, resolving `.anonymous` overrides when `is_anonymous` is true.
+    pub fn from_stylesheet_for_mode(sheet: &StyleSheet, is_anonymous: bool) -> Self {
+        let mut p = if is_anonymous {
+            Self::anonymous_dark()
+        } else {
+            Self::dark()
+        };
+        let base_cls: &[&str] = if is_anonymous { &["anonymous"] } else { &[] };
+        let tab_cls: &[&str] = if is_anonymous {
+            &["tab", "anonymous"]
+        } else {
+            &["tab"]
+        };
+        let nav_cls: &[&str] = if is_anonymous {
+            &["nav-btn", "anonymous"]
+        } else {
+            &["nav-btn"]
+        };
+        let active_tab_cls: &[&str] = if is_anonymous {
+            &["tab", "active", "anonymous"]
+        } else {
+            &["tab", "active"]
+        };
+
+        let root = sheet.resolve(Some("root"), base_cls);
         if let Some(Background::Solid(bg)) = root.background {
             p.window_bg = to_hsla(bg);
         }
@@ -86,7 +142,7 @@ impl UiPalette {
             p.text_primary = to_hsla(fg);
         }
 
-        let chrome = sheet.resolve(Some("chrome"), &[]);
+        let chrome = sheet.resolve(Some("chrome"), base_cls);
         if let Some(Background::Solid(bg)) = chrome.background {
             p.popup_bg = to_hsla(bg);
         }
@@ -95,7 +151,7 @@ impl UiPalette {
             p.divider = to_hsla(border.color);
         }
 
-        let tab = sheet.resolve(None, &["tab"]);
+        let tab = sheet.resolve(None, tab_cls);
         if let Some(Background::Solid(bg)) = tab.background {
             p.card_bg = to_hsla(bg);
         }
@@ -103,7 +159,7 @@ impl UiPalette {
             p.card_border = to_hsla(border.color);
         }
 
-        let tab_hover = sheet.resolve_hover(None, &["tab"]);
+        let tab_hover = sheet.resolve_hover(None, tab_cls);
         if let Some(Background::Solid(bg)) = tab_hover.background {
             p.card_hover_bg = to_hsla(bg);
             p.popup_item_hover_bg = to_hsla(bg);
@@ -112,7 +168,7 @@ impl UiPalette {
             p.card_hover_border = to_hsla(border_color);
         }
 
-        let nav_btn = sheet.resolve(None, &["nav-btn"]);
+        let nav_btn = sheet.resolve(None, nav_cls);
         if let Some(Background::Solid(bg)) = nav_btn.background {
             p.control_bg = to_hsla(bg);
         }
@@ -120,12 +176,12 @@ impl UiPalette {
             p.control_border = to_hsla(border.color);
         }
 
-        let nav_hover = sheet.resolve_hover(None, &["nav-btn"]);
+        let nav_hover = sheet.resolve_hover(None, nav_cls);
         if let Some(Background::Solid(bg)) = nav_hover.background {
             p.control_hover_bg = to_hsla(bg);
         }
 
-        let active_tab = sheet.resolve(None, &["tab", "active"]);
+        let active_tab = sheet.resolve(None, active_tab_cls);
         if let Some(Background::Solid(bg)) = active_tab.background {
             p.accent_bg = to_hsla(bg);
             p.accent_hover_bg = to_hsla(bg);

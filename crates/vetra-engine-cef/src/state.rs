@@ -185,6 +185,7 @@ pub(crate) struct HostState {
     pub(crate) last_synced_viewport: ViewportRect,
     pub(crate) pending_hide_until: HashMap<TabId, std::time::Instant>,
     pub(crate) events: Vec<EngineEvent>,
+    pub(crate) is_anonymous: bool,
 }
 
 pub(crate) struct SharedState {

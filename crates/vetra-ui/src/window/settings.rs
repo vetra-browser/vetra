@@ -510,6 +510,22 @@ impl VetraWindow {
         );
     }
 
+    pub(super) fn open_new_anonymous_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_new_regular_window(
+            None,
+            vec![InternalPage::NewTab.url().to_string()],
+            true,
+            true,
+            true,
+            Some(window),
+            cx,
+        );
+    }
+
     pub(super) fn open_new_window_with_urls(
         &mut self,
         initial_urls: Vec<String>,
@@ -523,17 +539,20 @@ impl VetraWindow {
             initial_urls,
             focus_window,
             focus_address_bar,
+            false,
             window,
             cx,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_new_regular_window(
         &mut self,
         adopted_tab: Option<Tab>,
         initial_urls: Vec<String>,
         focus_window: bool,
         focus_address_bar: bool,
+        is_anonymous: bool,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
@@ -574,6 +593,7 @@ impl VetraWindow {
             false,
             focus_address_bar,
             false,
+            is_anonymous,
             cx,
         )
         .detach();

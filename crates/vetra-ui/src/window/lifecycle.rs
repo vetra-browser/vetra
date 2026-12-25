@@ -174,9 +174,7 @@ impl VetraWindow {
         let (apply_tx, apply_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
-        let theme_bg: gpui::Rgba = UiPalette::from_stylesheet(&self.stylesheet)
-            .window_bg
-            .into();
+        let theme_bg: gpui::Rgba = self.ui_palette().window_bg.into();
         let scrim_color_rgb = (
             (theme_bg.r.clamp(0.0, 1.0) * 255.0).round() as u8,
             (theme_bg.g.clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -378,7 +376,11 @@ impl VetraWindow {
     }
 
     pub(super) fn sync_window_title(&mut self, window: &mut Window) {
-        let desired = format_window_title(self.state.active_tab().map(|t| t.title.as_str()));
+        let desired = if self.is_anonymous {
+            format_anonymous_window_title(self.settings.language)
+        } else {
+            format_window_title(self.state.active_tab().map(|t| t.title.as_str()))
+        };
         if self.last_window_title != desired {
             window.set_window_title(&desired);
             self.last_window_title = desired;
@@ -875,6 +877,7 @@ impl VetraWindow {
                             resolve_initial_window_for_app(placement.as_ref(), cx)
                         };
                         let hub = self.window_hub.clone();
+                        let is_anonymous = self.is_anonymous;
                         open_browser_window(
                             hub,
                             None,
@@ -888,6 +891,7 @@ impl VetraWindow {
                             false,
                             false,
                             true,
+                            is_anonymous,
                             cx,
                         )
                         .detach();
@@ -918,6 +922,7 @@ impl VetraWindow {
                                 Vec::new(),
                                 true,
                                 false,
+                                self.is_anonymous,
                                 Some(window),
                                 cx,
                             );
@@ -925,13 +930,14 @@ impl VetraWindow {
                             let eff_activate =
                                 effective_disposition == OpenTabDisposition::ForegroundTab;
                             if self.is_popup_window {
+                                let is_anonymous = self.is_anonymous;
                                 let regular_target = self
                                     .window_hub
                                     .borrow()
                                     .windows
                                     .iter()
                                     .rev()
-                                    .find(|w| !w.is_popup)
+                                    .find(|w| !w.is_popup && w.is_anonymous == is_anonymous)
                                     .map(|w| (w.host_id, w.handle, w.hwnd_raw));
                                 if let Some((target_host, target_handle, target_hwnd)) =
                                     regular_target
@@ -967,6 +973,7 @@ impl VetraWindow {
                                         Vec::new(),
                                         eff_activate,
                                         false,
+                                        self.is_anonymous,
                                         Some(window),
                                         cx,
                                     );
@@ -1170,6 +1177,11 @@ impl VetraWindow {
         }
         self.last_periodic_session_stage_at = Some(now);
         let mine = self.current_window_session();
+        if self.is_anonymous {
+            let mut hub = self.window_hub.borrow_mut();
+            hub.update_window_snapshot(self.host_id, mine);
+            return;
+        }
         let current = {
             let mut hub = self.window_hub.borrow_mut();
             if hub.exiting_all {
@@ -1215,7 +1227,7 @@ impl VetraWindow {
     }
 
     fn flush_due_session_persistence(&mut self, now: Instant, force: bool) {
-        if self.is_popup_window {
+        if self.is_popup_window || self.is_anonymous {
             return;
         }
         let exiting_all = self.window_hub.borrow().exiting_all;
@@ -1234,6 +1246,9 @@ impl VetraWindow {
     }
 
     pub(super) fn stage_unsaved_favicons_snapshot(&mut self, now: Instant) {
+        if self.is_anonymous {
+            return;
+        }
         self.favicons_dirty_since.get_or_insert(now);
         if let Ok(mut guard) = self.unsaved_favicons.lock() {
             *guard = Some(self.favicon_cache.clone());
@@ -1241,6 +1256,9 @@ impl VetraWindow {
     }
 
     pub(super) fn sync_favicons_persistence(&mut self, now: Instant, force: bool) {
+        if self.is_anonymous {
+            return;
+        }
         if let Some(since) = self.favicons_dirty_since
             && (force || now.saturating_duration_since(since) >= SESSION_SAVE_DEBOUNCE)
         {
@@ -1309,7 +1327,8 @@ impl VetraWindow {
         url: &str,
         now_instant: Instant,
     ) {
-        if self.settings.history_retention == HistoryRetention::Never
+        if self.is_anonymous
+            || self.settings.history_retention == HistoryRetention::Never
             || !is_recordable_history_url(url)
         {
             return;
@@ -1369,6 +1388,9 @@ impl VetraWindow {
         title: &str,
         now_instant: Instant,
     ) {
+        if self.is_anonymous {
+            return;
+        }
         let Some(&(_, entry_id, _)) = self.tab_active_visit.get(&tab_id) else {
             return;
         };

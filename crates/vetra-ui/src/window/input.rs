@@ -2,7 +2,7 @@ use super::*;
 
 impl VetraWindow {
     pub(super) fn sync_dialog_palettes(&self, cx: &mut Context<Self>) {
-        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let palette = self.ui_palette();
         if let Some(menu) = self.menu_window {
             let _ = menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
@@ -28,6 +28,11 @@ impl VetraWindow {
             .settings
             .shortcuts
             .primary_display(ShortcutAction::NewWindow)
+            .map(SharedString::from);
+        let new_anonymous_window_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::NewAnonymousWindow)
             .map(SharedString::from);
         let history_hint = self
             .settings
@@ -57,6 +62,7 @@ impl VetraWindow {
         if let Some(menu) = self.menu_window {
             let _ = menu.update(cx, |view, _win, cx| {
                 view.set_new_window_hint(new_window_hint, cx);
+                view.set_new_anonymous_window_hint(new_anonymous_window_hint, cx);
                 view.set_close_window_hint(close_window_hint, cx);
                 view.set_history_hint(history_hint, cx);
                 view.set_settings_hint(settings_hint, cx);
@@ -196,7 +202,7 @@ impl VetraWindow {
         });
 
         self.fullscreen_toast_opening = true;
-        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let palette = self.ui_palette();
         let open_task = cx.open_window(
             popup_overlay_window_options(popup_bounds, "vetra-fs-toast", false, display_id),
             move |win, cx| {
@@ -476,6 +482,9 @@ impl VetraWindow {
             }
             ShortcutAction::NewWindow => {
                 self.open_new_window(window, cx);
+            }
+            ShortcutAction::NewAnonymousWindow => {
+                self.open_new_anonymous_window(window, cx);
             }
             ShortcutAction::CloseWindow => {
                 self.request_close_window(cx);

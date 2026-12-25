@@ -11,13 +11,14 @@ use crate::widgets::{
     menu_popup_height_with_two_line, sync_window_hover_state,
 };
 
-pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(8, 3);
+pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(9, 3);
 
 #[allow(clippy::too_many_arguments)]
 pub fn measure_main_menu_width(
     language: Language,
     customizing_toolbar: bool,
     new_window_hint: Option<&str>,
+    new_anonymous_window_hint: Option<&str>,
     close_window_hint: Option<&str>,
     history_hint: Option<&str>,
     settings_hint: Option<&str>,
@@ -33,6 +34,7 @@ pub fn measure_main_menu_width(
     };
     let rows = [
         (strings.menu_new_window, new_window_hint),
+        (strings.menu_new_anonymous_window, new_anonymous_window_hint),
         (customize_label, None),
         (strings.menu_history, history_hint),
         (strings.menu_settings, settings_hint),
@@ -87,9 +89,9 @@ pub const TAB_CONTEXT_MENU_WIDTH: f32 = 308.0;
 
 pub const fn tab_context_menu_height(show_mute_tab: bool) -> f32 {
     if show_mute_tab {
-        menu_popup_height(15, 4)
+        menu_popup_height(16, 4)
     } else {
-        menu_popup_height(14, 4)
+        menu_popup_height(15, 4)
     }
 }
 
@@ -129,6 +131,10 @@ pub fn measure_tab_context_menu_width(
         (strings.tab_menu_new_tab_left, None),
         (strings.tab_menu_new_tab_right, None),
         (strings.menu_new_window, hints.new_window.as_deref()),
+        (
+            strings.menu_new_anonymous_window,
+            hints.new_anonymous_window.as_deref(),
+        ),
         (strings.tab_menu_close, hints.close_tab.as_deref()),
         (strings.tab_menu_close_others, hints.close_others.as_deref()),
         (strings.tab_menu_close_right, hints.close_right.as_deref()),
@@ -185,6 +191,7 @@ pub struct MenuPopupView {
     palette: UiPalette,
     language: Language,
     new_window_hint: Option<SharedString>,
+    new_anonymous_window_hint: Option<SharedString>,
     close_window_hint: Option<SharedString>,
     history_hint: Option<SharedString>,
     settings_hint: Option<SharedString>,
@@ -192,6 +199,7 @@ pub struct MenuPopupView {
     exit_hint: Option<SharedString>,
     customizing_toolbar: bool,
     on_new_window: Rc<dyn Fn(&mut App)>,
+    on_new_anonymous_window: Rc<dyn Fn(&mut App)>,
     on_close_window: Rc<dyn Fn(&mut App)>,
     on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
     on_open_history: Rc<dyn Fn(&mut App)>,
@@ -207,6 +215,7 @@ impl MenuPopupView {
         palette: UiPalette,
         language: Language,
         new_window_hint: Option<SharedString>,
+        new_anonymous_window_hint: Option<SharedString>,
         close_window_hint: Option<SharedString>,
         history_hint: Option<SharedString>,
         settings_hint: Option<SharedString>,
@@ -214,6 +223,7 @@ impl MenuPopupView {
         exit_hint: Option<SharedString>,
         customizing_toolbar: bool,
         on_new_window: Rc<dyn Fn(&mut App)>,
+        on_new_anonymous_window: Rc<dyn Fn(&mut App)>,
         on_close_window: Rc<dyn Fn(&mut App)>,
         on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
         on_open_history: Rc<dyn Fn(&mut App)>,
@@ -231,6 +241,7 @@ impl MenuPopupView {
             palette,
             language,
             new_window_hint,
+            new_anonymous_window_hint,
             close_window_hint,
             history_hint,
             settings_hint,
@@ -238,6 +249,7 @@ impl MenuPopupView {
             exit_hint,
             customizing_toolbar,
             on_new_window,
+            on_new_anonymous_window,
             on_close_window,
             on_toggle_customize_toolbar,
             on_open_history,
@@ -260,6 +272,15 @@ impl MenuPopupView {
 
     pub fn set_new_window_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
         self.new_window_hint = hint;
+        cx.notify();
+    }
+
+    pub fn set_new_anonymous_window_hint(
+        &mut self,
+        hint: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_anonymous_window_hint = hint;
         cx.notify();
     }
 
@@ -300,6 +321,7 @@ impl Render for MenuPopupView {
         let p = self.palette;
         let strings = self.language.strings();
         let on_new_window = self.on_new_window.clone();
+        let on_new_anonymous_window = self.on_new_anonymous_window.clone();
         let on_close_window = self.on_close_window.clone();
         let on_customize = self.on_toggle_customize_toolbar.clone();
         let on_history = self.on_open_history.clone();
@@ -320,6 +342,18 @@ impl Render for MenuPopupView {
             }));
         if let Some(ref hint) = self.new_window_hint {
             new_window_item = new_window_item.hint(hint.clone());
+        }
+        let mut new_anonymous_window_item = MenuItem::new(
+            "menu-new-anonymous-window",
+            strings.menu_new_anonymous_window,
+        )
+        .palette(p)
+        .on_click(cx.listener(move |_this, _, window, cx| {
+            window.remove_window();
+            on_new_anonymous_window(cx);
+        }));
+        if let Some(ref hint) = self.new_anonymous_window_hint {
+            new_anonymous_window_item = new_anonymous_window_item.hint(hint.clone());
         }
         let mut history_item = MenuItem::new("menu-history", strings.menu_history)
             .palette(p)
@@ -373,6 +407,7 @@ impl Render for MenuPopupView {
         PopupShell::new(self.focus_handle.clone())
             .palette(p)
             .item(new_window_item)
+            .item(new_anonymous_window_item)
             .divider()
             .item(
                 MenuItem::new("menu-customize-toolbar", customize_label)
@@ -417,6 +452,7 @@ pub enum TabContextAction {
     NewTabLeft,
     NewTabRight,
     NewWindow,
+    NewAnonymousWindow,
     CloseTab,
     CloseOtherTabs,
     CloseTabsToRight,
@@ -723,6 +759,7 @@ pub struct TabContextMenuHints {
     pub unload_tab: Option<SharedString>,
     pub unload_others: Option<SharedString>,
     pub new_window: Option<SharedString>,
+    pub new_anonymous_window: Option<SharedString>,
     pub close_tab: Option<SharedString>,
     pub close_others: Option<SharedString>,
     pub close_right: Option<SharedString>,
@@ -748,6 +785,9 @@ pub fn resolve_tab_context_menu_hints(shortcuts: &ShortcutBindings) -> TabContex
             .map(SharedString::from),
         new_window: shortcuts
             .primary_display(ShortcutAction::NewWindow)
+            .map(SharedString::from),
+        new_anonymous_window: shortcuts
+            .primary_display(ShortcutAction::NewAnonymousWindow)
             .map(SharedString::from),
         close_tab: shortcuts
             .primary_display(ShortcutAction::CloseTab)
@@ -968,6 +1008,13 @@ impl Render for TabContextMenuView {
                 hints.new_window,
                 true,
                 TabContextAction::NewWindow,
+            ))
+            .item(make_item(
+                "tab-ctx-new-anonymous-window",
+                strings.menu_new_anonymous_window,
+                hints.new_anonymous_window,
+                true,
+                TabContextAction::NewAnonymousWindow,
             ))
             .divider()
             .item(make_item(

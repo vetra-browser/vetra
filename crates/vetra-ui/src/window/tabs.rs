@@ -117,7 +117,7 @@ impl VetraWindow {
             .find(|(_, t)| t.id == id)?;
         let is_active = self.state.active_tab == Some(id);
         let is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
-        let classes = tab_css_classes(tab, is_active);
+        let classes = tab_css_classes(tab, is_active, self.is_anonymous);
         let leading = resolve_tab_leading_visual(tab, self.tab_favicons.contains_key(&id));
         let favicon = self.tab_favicons.get(&id).cloned();
         let favicon_opacity = self.tab_favicon_opacity.borrow().get(&id).map_or(
@@ -203,7 +203,7 @@ impl VetraWindow {
         let bar_style = self.stylesheet.resolve(Some("tab-bar"), &[]);
         let gap_px = bar_style.gap.unwrap_or(6.0);
 
-        let new_tab_style = resolve_new_tab_btn_style(&self.stylesheet);
+        let new_tab_style = resolve_new_tab_btn_style(&self.stylesheet, self.is_anonymous);
         let new_tab_margin_x = new_tab_style
             .base
             .margin
@@ -520,18 +520,27 @@ impl VetraWindow {
         let url = normalize_url(&raw_url);
         match disposition {
             OpenTabDisposition::NewWindow => {
-                self.open_new_window_with_urls(vec![url], true, false, window, cx);
+                self.open_new_regular_window(
+                    None,
+                    vec![url],
+                    true,
+                    false,
+                    self.is_anonymous,
+                    window,
+                    cx,
+                );
             }
             OpenTabDisposition::BackgroundTab | OpenTabDisposition::ForegroundTab => {
                 let activate = disposition == OpenTabDisposition::ForegroundTab;
                 if self.is_popup_window {
+                    let is_anonymous = self.is_anonymous;
                     let regular_target = self
                         .window_hub
                         .borrow()
                         .windows
                         .iter()
                         .rev()
-                        .find(|w| !w.is_popup)
+                        .find(|w| !w.is_popup && w.is_anonymous == is_anonymous)
                         .map(|w| (w.handle, w.hwnd_raw));
                     if let Some((target_handle, target_hwnd)) = regular_target {
                         cx.spawn(async move |_this, cx| {
@@ -545,7 +554,15 @@ impl VetraWindow {
                         })
                         .detach();
                     } else {
-                        self.open_new_window_with_urls(vec![url], activate, false, window, cx);
+                        self.open_new_regular_window(
+                            None,
+                            vec![url],
+                            activate,
+                            false,
+                            self.is_anonymous,
+                            window,
+                            cx,
+                        );
                     }
                 } else {
                     self.open_child_tab_with_url(source_tab_id, url, activate, cx);
@@ -585,13 +602,25 @@ impl VetraWindow {
             return;
         }
         let mut hub = self.window_hub.borrow_mut();
+        let stack = if self.is_anonymous {
+            &mut hub.anonymous_recently_closed
+        } else {
+            &mut hub.recently_closed
+        };
         for closed in self.state.closed_tabs.drain(..) {
-            hub.recently_closed.push_tab(closed);
+            stack.push_tab(closed);
         }
     }
 
     pub(super) fn reopen_closed_tab_ui(&mut self, cx: &mut Context<Self>) {
-        let entry = self.window_hub.borrow_mut().recently_closed.pop();
+        let entry = {
+            let mut hub = self.window_hub.borrow_mut();
+            if self.is_anonymous {
+                hub.anonymous_recently_closed.pop()
+            } else {
+                hub.recently_closed.pop()
+            }
+        };
         let Some(entry) = entry else {
             return;
         };
@@ -647,6 +676,7 @@ impl VetraWindow {
                     resolve_initial_window_for_app(snapshot.window.as_ref(), cx)
                 };
                 let hub = self.window_hub.clone();
+                let is_anonymous = self.is_anonymous;
                 open_browser_window(
                     hub,
                     Some(snapshot),
@@ -660,6 +690,7 @@ impl VetraWindow {
                     false,
                     false,
                     false,
+                    is_anonymous,
                     cx,
                 )
                 .detach();
@@ -1287,6 +1318,7 @@ impl VetraWindow {
             resolve_initial_window_for_app(cascaded.as_ref(), cx)
         };
         let hub = self.window_hub.clone();
+        let is_anonymous = self.is_anonymous;
         open_browser_window(
             hub,
             None,
@@ -1300,6 +1332,7 @@ impl VetraWindow {
             false,
             false,
             false,
+            is_anonymous,
             cx,
         )
         .detach();
@@ -1374,6 +1407,11 @@ impl VetraWindow {
             TabContextAction::NewWindow => {
                 if let Some(win) = main_window {
                     self.open_new_window(win, cx);
+                }
+            }
+            TabContextAction::NewAnonymousWindow => {
+                if let Some(win) = main_window {
+                    self.open_new_anonymous_window(win, cx);
                 }
             }
             TabContextAction::CloseTab => {

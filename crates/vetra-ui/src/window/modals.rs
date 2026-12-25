@@ -221,7 +221,7 @@ impl VetraWindow {
         let is_fullscreen = self.is_fullscreen() || window.is_fullscreen();
 
         self.close_confirm_opening = true;
-        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let palette = self.ui_palette();
         let bg_test = is_background_test_mode();
         let open_task = cx.open_window(
             popup_overlay_window_options(popup_bounds, "vetra-dialog", !bg_test, None),

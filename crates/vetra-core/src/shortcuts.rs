@@ -247,6 +247,7 @@ pub enum ShortcutAction {
     OpenHistory,
     OpenSettings,
     NewWindow,
+    NewAnonymousWindow,
     CloseWindow,
     RestartApp,
     ExitApp,
@@ -298,6 +299,7 @@ impl ShortcutAction {
         Self::OpenHistory,
         Self::OpenSettings,
         Self::NewWindow,
+        Self::NewAnonymousWindow,
         Self::CloseWindow,
         Self::RestartApp,
         Self::ExitApp,
@@ -325,6 +327,7 @@ impl ShortcutAction {
             | Self::OpenHistory
             | Self::OpenSettings
             | Self::NewWindow
+            | Self::NewAnonymousWindow
             | Self::CloseWindow
             | Self::RestartApp
             | Self::ExitApp => ShortcutGroup::NavigationAndWindow,
@@ -356,6 +359,7 @@ impl ShortcutAction {
             Self::OpenHistory => "open_history",
             Self::OpenSettings => "open_settings",
             Self::NewWindow => "new_window",
+            Self::NewAnonymousWindow => "new_anonymous_window",
             Self::CloseWindow => "close_window",
             Self::RestartApp => "restart_app",
             Self::ExitApp => "exit_app",
@@ -401,6 +405,7 @@ impl ShortcutAction {
             Self::OpenHistory => &["ctrl+h"],
             Self::OpenSettings => &["ctrl+,"],
             Self::NewWindow => &["ctrl+n"],
+            Self::NewAnonymousWindow => &["ctrl+shift+n"],
             Self::CloseWindow => &["ctrl+shift+w"],
             Self::RestartApp => &[],
             Self::ExitApp => &["ctrl+shift+q"],
@@ -443,6 +448,7 @@ impl ShortcutAction {
             Self::OpenHistory => s.shortcut_open_history,
             Self::OpenSettings => s.shortcut_open_settings,
             Self::NewWindow => s.shortcut_new_window,
+            Self::NewAnonymousWindow => s.shortcut_new_anonymous_window,
             Self::CloseWindow => s.shortcut_close_window,
             Self::RestartApp => s.shortcut_restart_app,
             Self::ExitApp => s.shortcut_exit_app,

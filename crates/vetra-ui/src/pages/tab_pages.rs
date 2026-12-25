@@ -170,30 +170,83 @@ pub fn render_unloaded_tab_page(
 pub struct NewTabPageData {
     pub palette: UiPalette,
     pub app_name: String,
+    pub is_anonymous: bool,
+    pub language: Language,
 }
 
 pub fn render_new_tab_page(data: NewTabPageData) -> impl IntoElement {
-    let NewTabPageData { palette, app_name } = data;
+    let NewTabPageData {
+        palette,
+        app_name,
+        is_anonymous,
+        language,
+    } = data;
 
-    let center_content = div()
-        .pb(px(48.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(14.0))
-        .when_some(about_header_app_icon(), |row, icon| row.child(icon))
-        .child(
-            div()
-                .text_size(px(30.0))
-                .line_height(px(38.0))
-                .text_color(palette.text_strong)
-                .child(app_name),
-        )
-        .with_animation(
-            "page-enter-newtab",
-            Animation::new(PAGE_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
-            |el, t| el.opacity(t).mt(px(10.0 * (1.0 - t))),
-        );
+    let center_content = if is_anonymous {
+        let s = language.strings();
+        div()
+            .pb(px(48.0))
+            .max_w(px(520.0))
+            .px(px(24.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .w(px(64.0))
+                    .h(px(64.0))
+                    .rounded(px(16.0))
+                    .bg(palette.card_bg)
+                    .border_1()
+                    .border_color(palette.card_border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(palette.accent_border)
+                    .child(VectorIcon::new(IconGlyph::HatGlasses).size(34.0)),
+            )
+            .child(
+                div()
+                    .text_size(px(28.0))
+                    .line_height(px(36.0))
+                    .text_color(palette.text_strong)
+                    .child(s.anonymous_window_title),
+            )
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .line_height(px(22.0))
+                    .text_color(palette.text_muted)
+                    .text_center()
+                    .child(s.anonymous_new_tab_subtitle),
+            )
+            .with_animation(
+                "page-enter-newtab-anonymous",
+                Animation::new(PAGE_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
+                |el, t| el.opacity(t).mt(px(10.0 * (1.0 - t))),
+            )
+    } else {
+        div()
+            .pb(px(48.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(14.0))
+            .when_some(about_header_app_icon(), |row, icon| row.child(icon))
+            .child(
+                div()
+                    .text_size(px(30.0))
+                    .line_height(px(38.0))
+                    .text_color(palette.text_strong)
+                    .child(app_name),
+            )
+            .with_animation(
+                "page-enter-newtab",
+                Animation::new(PAGE_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
+                |el, t| el.opacity(t).mt(px(10.0 * (1.0 - t))),
+            )
+    };
 
     div()
         .relative()

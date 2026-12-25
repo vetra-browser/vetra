@@ -633,6 +633,16 @@ fn new_tab_page_renders_cleanly() {
     let _el = render_new_tab_page(NewTabPageData {
         palette: UiPalette::dark(),
         app_name: "Vetra".to_string(),
+        is_anonymous: false,
+        language: Language::English,
+    })
+    .into_any_element();
+
+    let _anon = render_new_tab_page(NewTabPageData {
+        palette: UiPalette::anonymous_dark(),
+        app_name: "Vetra".to_string(),
+        is_anonymous: true,
+        language: Language::Russian,
     })
     .into_any_element();
 }

@@ -454,7 +454,7 @@ impl VetraWindow {
         self.nav_history_menu_closed_at = None;
         self.nav_history_menu_context = Some((target_tab_id, direction));
         cx.notify();
-        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let palette = self.ui_palette();
         let bg_test = is_background_test_mode();
         let open_task = cx.open_window(
             popup_overlay_window_options(popup_bounds, "vetra-nav-history-menu", false, None),
@@ -598,7 +598,9 @@ impl VetraWindow {
             .borrow()
             .windows
             .iter()
-            .filter(|e| e.host_id != self.host_id)
+            .filter(|e| {
+                e.host_id != self.host_id && !e.is_popup && e.is_anonymous == self.is_anonymous
+            })
             .map(|e| (e.host_id, e.handle, e.snapshot.clone()))
             .collect();
 
@@ -877,7 +879,7 @@ impl VetraWindow {
             .detach();
         });
 
-        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let palette = self.ui_palette();
         let bg_test = is_background_test_mode();
         self.tab_submenu_opening = true;
         if let Some(parent) = self.tab_context_menu_window {
@@ -979,8 +981,14 @@ impl VetraWindow {
         };
         {
             let hub = self.window_hub.borrow();
-            flags.can_reopen_closed = !hub.recently_closed.is_empty();
-            flags.has_other_windows = hub.windows.iter().any(|e| e.host_id != self.host_id);
+            flags.can_reopen_closed = if self.is_anonymous {
+                !hub.anonymous_recently_closed.is_empty()
+            } else {
+                !hub.recently_closed.is_empty()
+            };
+            flags.has_other_windows = hub.windows.iter().any(|e| {
+                e.host_id != self.host_id && !e.is_popup && e.is_anonymous == self.is_anonymous
+            });
         }
         if matches!(self.shortcut_edit, ShortcutEditState::Recording { .. }) {
             self.shortcut_edit = ShortcutEditState::Idle;
@@ -1091,7 +1099,7 @@ impl VetraWindow {
         self.tab_context_menu_area_px =
             Some((area_left_px, area_top_px, area_right_px, area_bottom_px));
         cx.notify();
-        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let palette = self.ui_palette();
         let bg_test = is_background_test_mode();
         let cursor_screen_px = capture_cursor_screen_pos();
         let open_task = cx.open_window(
@@ -1236,6 +1244,11 @@ impl VetraWindow {
             .shortcuts
             .primary_display(ShortcutAction::NewWindow)
             .map(SharedString::from);
+        let new_anonymous_window_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::NewAnonymousWindow)
+            .map(SharedString::from);
         let close_window_hint = self
             .settings
             .shortcuts
@@ -1266,6 +1279,7 @@ impl VetraWindow {
             language,
             customizing_toolbar,
             new_window_hint.as_deref(),
+            new_anonymous_window_hint.as_deref(),
             close_window_hint.as_deref(),
             history_hint.as_deref(),
             settings_hint.as_deref(),
@@ -1383,6 +1397,20 @@ impl VetraWindow {
             })
             .detach();
         });
+        let main_handle_for_new_anon = main_window_handle;
+        let on_new_anonymous_window = Rc::new(move |app: &mut App| {
+            let Some(main_handle) = main_handle_for_new_anon else {
+                return;
+            };
+            app.spawn(async move |cx| {
+                let _ = main_handle.update(cx, |this, main_win, cx| {
+                    this.popup_dismiss_watcher_gen = this.popup_dismiss_watcher_gen.wrapping_add(1);
+                    this.menu_window = None;
+                    this.open_new_anonymous_window(main_win, cx);
+                });
+            })
+            .detach();
+        });
         let main_handle_for_close_window = main_window_handle;
         let on_close_window = Rc::new(move |app: &mut App| {
             let Some(main_handle) = main_handle_for_close_window else {
@@ -1428,7 +1456,7 @@ impl VetraWindow {
 
         self.menu_popup_opening = true;
         cx.notify();
-        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let palette = self.ui_palette();
         let bg_test = is_background_test_mode();
         let open_task = cx.open_window(
             popup_overlay_window_options(popup_bounds, "vetra-menu", false, None),
@@ -1438,6 +1466,7 @@ impl VetraWindow {
                         palette,
                         language,
                         new_window_hint,
+                        new_anonymous_window_hint,
                         close_window_hint,
                         history_hint,
                         settings_hint,
@@ -1445,6 +1474,7 @@ impl VetraWindow {
                         exit_hint,
                         customizing_toolbar,
                         on_new_window,
+                        on_new_anonymous_window,
                         on_close_window,
                         on_toggle_customize,
                         on_open_history,

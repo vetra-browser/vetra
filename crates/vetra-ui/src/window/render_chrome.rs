@@ -12,9 +12,9 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let bar_style = self.stylesheet.resolve(Some("tab-bar"), &[]);
-        let chrome_style = self.stylesheet.resolve(Some("chrome"), &[]);
-        let root_style = self.stylesheet.resolve(Some("root"), &[]);
+        let bar_style = self.resolve_chrome_style(Some("tab-bar"), &[]);
+        let chrome_style = self.resolve_chrome_style(Some("chrome"), &[]);
+        let root_style = self.resolve_chrome_style(Some("root"), &[]);
         let gap_px = bar_style.gap.unwrap_or(6.0);
         let reserve_window_controls = controls_side.is_some();
         let controls_reserve_px = if reserve_window_controls {
@@ -52,7 +52,7 @@ impl VetraWindow {
         .absolute()
         .inset_0();
 
-        let new_tab_style = resolve_new_tab_btn_style(&self.stylesheet);
+        let new_tab_style = resolve_new_tab_btn_style(&self.stylesheet, self.is_anonymous);
         let new_tab_margin_x = new_tab_style
             .base
             .margin
@@ -321,8 +321,8 @@ impl VetraWindow {
         for (idx, tab) in self.state.tabs.iter().enumerate() {
             let is_active = self.state.active_tab == Some(tab.id);
             let is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
-            let inactive_classes = tab_css_classes(tab, false);
-            let active_classes = tab_css_classes(tab, true);
+            let inactive_classes = tab_css_classes(tab, false, self.is_anonymous);
+            let active_classes = tab_css_classes(tab, true, self.is_anonymous);
 
             let inactive_style =
                 resolve_interactive_style(&self.stylesheet, None, &inactive_classes);
@@ -1039,11 +1039,11 @@ impl VetraWindow {
     ) -> gpui::Stateful<gpui::Div> {
         let is_tab_bar = panel == ChromePanel::TabBar;
         let selector = if is_tab_bar { "tab-bar" } else { "url-bar" };
-        let bar_style = self.stylesheet.resolve(Some(selector), &[]);
+        let bar_style = self.resolve_chrome_style(Some(selector), &[]);
         let panel_items = self.panel_items(panel);
-        let nav_btn_style = resolve_interactive_style(&self.stylesheet, None, &["nav-btn"]);
+        let nav_btn_style = self.resolve_chrome_interactive(None, &["nav-btn"]);
         let (btn_hover_spring, btn_active_spring) = resolve_css_motion_springs(&nav_btn_style.base);
-        let input_style = resolve_interactive_style(&self.stylesheet, Some("address-input"), &[]);
+        let input_style = self.resolve_chrome_interactive(Some("address-input"), &[]);
         let (input_hover_spring, input_active_spring) =
             resolve_css_motion_springs(&input_style.base);
 
@@ -1094,10 +1094,9 @@ impl VetraWindow {
         };
         let strings = self.settings.language.strings();
         let menu_open = !customizing && self.is_menu_popup_open(cx);
-        let menu_inactive_style =
-            resolve_interactive_style(&self.stylesheet, Some("nav-menu"), &["nav-btn"]);
+        let menu_inactive_style = self.resolve_chrome_interactive(Some("nav-menu"), &["nav-btn"]);
         let menu_active_style =
-            resolve_interactive_style(&self.stylesheet, Some("nav-menu"), &["nav-btn", "active"]);
+            self.resolve_chrome_interactive(Some("nav-menu"), &["nav-btn", "active"]);
 
         let mut bar_items: Vec<AnyElement> = Vec::with_capacity(panel_items.len());
         let mut any_visible_before = false;
@@ -1962,6 +1961,8 @@ impl VetraWindow {
                             cx.notify();
                         });
 
+                    let is_anonymous_window = self.is_anonymous;
+                    let anon_icon_color = self.ui_palette().accent_border;
                     let input_border_insets = style_border_widths(&st.base);
                     let input_radius = st.base.border_radius.unwrap_or(7.0);
                     let addr_box = div().flex_1().min_w_0().pl(px(leading_gap)).child(
@@ -2013,7 +2014,35 @@ impl VetraWindow {
                             }
                             box_el
                                 .child(bounds_probe)
-                                .child(div().w_full().overflow_hidden().child(text_canvas))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .when(is_anonymous_window, |row| {
+                                            row.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .cursor_default()
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_color(anon_icon_color)
+                                                    .child(
+                                                        VectorIcon::new(IconGlyph::HatGlasses)
+                                                            .size(14.0),
+                                                    ),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .child(text_canvas),
+                                        ),
+                                )
                                 .when(customizing, |el| {
                                     el.child(customize_outline_overlay(
                                         input_border_insets,
@@ -2136,7 +2165,7 @@ impl VetraWindow {
             .gap(px(0.0))
             .items_center()
             .when(is_tab_bar, |el| {
-                let url_bar_style = self.stylesheet.resolve(Some("url-bar"), &[]);
+                let url_bar_style = self.resolve_chrome_style(Some("url-bar"), &[]);
                 let (tab_pt, tab_pb) = resolve_tab_bar_vertical_padding(
                     bar_style.padding,
                     url_bar_style.padding,
@@ -2294,7 +2323,7 @@ impl VetraWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let palette = self.ui_palette();
         let is_light = palette.window_bg.l > 0.5;
         let icon_rest = if is_light {
             rgba(0x1f2328e0).into()

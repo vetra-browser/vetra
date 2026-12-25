@@ -1085,7 +1085,7 @@ impl VetraWindow {
         self.drag_ghost_item = Some(item);
         self.drag_ghost_last_screen_pos = Some((screen_x_px, screen_y_px, scale_factor));
         let owner_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
-        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let palette = self.ui_palette();
         let language = self.settings.language;
         let bg_test = is_background_test_mode();
 
@@ -1168,7 +1168,7 @@ impl VetraWindow {
                                     let active_menu_icon =
                                         MenuButtonIconConfig::from_settings(&view.settings);
                                     ghost.set_state(
-                                        UiPalette::from_stylesheet(&view.stylesheet),
+                                        view.ui_palette(),
                                         view.settings.language,
                                         active_item,
                                         active_menu_icon,
@@ -1402,7 +1402,7 @@ impl VetraWindow {
         let popup_x = parent_bounds.origin.x + px(local_x);
         let popup_y = parent_bounds.origin.y + px(local_y);
         let popup_bounds = bounds(point(popup_x, popup_y), size(px(bar_width), px(bar_height)));
-        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let palette = self.ui_palette();
         let language = self.settings.language;
         let is_default_order = is_toolbar_layout_default(&self.settings);
 
@@ -1677,7 +1677,7 @@ impl VetraWindow {
 
         self.toolbar_context_menu_opening = true;
         cx.notify();
-        let palette = UiPalette::from_stylesheet(&self.stylesheet);
+        let palette = self.ui_palette();
         let language = self.settings.language;
         let bg_test = is_background_test_mode();
 

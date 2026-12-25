@@ -1481,3 +1481,194 @@ setInterval(() => {{
     );
     assert_no_fatal_logs("cross-window tab move smoke test", &stdout, &stderr);
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn anonymous_window_opens_via_shortcut_applies_os_privacy_and_skips_session_persistence_in_cef() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetPropW, GetWindowDisplayAffinity, IsWindow, PostMessageW, WDA_EXCLUDEFROMCAPTURE,
+        WDA_MONITOR, WM_CLOSE,
+    };
+
+    let _live_guard = lock_live_smoke();
+
+    let mut server = LocalHttpServer::start(move |path| {
+        match path {
+        "/regular" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            b"<!doctype html><html><head><title>Regular Tab Page</title></head><body>regular</body></html>".to_vec(),
+        ),
+        _ => (
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"not found".to_vec(),
+        ),
+    }
+    });
+
+    let work_dir = SmokeWorkDir::new("anonymous-window");
+    let regular_url = server.url("/regular");
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nauto_hide_tabs = false\nrestore_previous_tabs = true\nshortcut.new_anonymous_window = f8\n",
+    );
+
+    let mut session = VetraSession::spawn(&work_dir, "cef");
+    let pid = session.pid();
+    let mut regular_hwnd = std::ptr::null_mut();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        assert!(session.is_running(), "vetra exited early");
+        if session.stdout().contains("GPUI window opened") {
+            let candidate = find_live_gpui_window_hwnd(pid);
+            if !candidate.is_null() {
+                regular_hwnd = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        !regular_hwnd.is_null(),
+        "expected regular GPUI window\nSTDOUT:\n{}\nSTDERR:\n{}",
+        session.stdout(),
+        session.stderr()
+    );
+
+    work_dir.write_profile(
+        "init.js",
+        format!(
+            r#"
+vetra.tabs.navigate("{regular_url}");
+vetra.log("smoke-anon-regular-ready");
+"#
+        ),
+    );
+    let mut loaded_regular = false;
+    let load_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < load_deadline {
+        assert!(
+            session.is_running(),
+            "vetra exited early while loading /regular"
+        );
+        if session.stdout().contains("smoke-anon-regular-ready")
+            && !find_cef_widget_child_hwnd(regular_hwnd).is_null()
+            && read_window_title(regular_hwnd) == "Regular Tab Page • Vetra"
+        {
+            loaded_regular = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        loaded_regular,
+        "expected regular GPUI window with loaded /regular page (title={:?})\nSTDOUT:\n{}\nSTDERR:\n{}",
+        read_window_title(regular_hwnd),
+        session.stdout(),
+        session.stderr()
+    );
+
+    // Trigger NewAnonymousWindow (F8) from inside the live CEF child HWND.
+    const VK_F8: usize = 0x77;
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        crate::common::focus_and_press_cef_key(pid, VK_F8, 0x0042_0001),
+        "expected live CEF child HWND to accept F8"
+    );
+    let mut last_attempt = Instant::now();
+    let mut anon_hwnd = std::ptr::null_mut();
+    let anon_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < anon_deadline {
+        assert!(
+            session.is_running(),
+            "vetra exited early while opening anonymous window"
+        );
+        let candidate = find_secondary_gpui_window_hwnd(pid, regular_hwnd);
+        if !candidate.is_null() {
+            anon_hwnd = candidate;
+            break;
+        }
+        if last_attempt.elapsed() >= Duration::from_millis(750) {
+            let _ = crate::common::focus_and_press_cef_key(pid, VK_F8, 0x0042_0001);
+            last_attempt = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        !anon_hwnd.is_null(),
+        "expected anonymous secondary GPUI window to open via shortcut\nSTDOUT:\n{}\nSTDERR:\n{}",
+        session.stdout(),
+        session.stderr()
+    );
+
+    // Wait briefly for `apply_anonymous_window_privacy` after window registration.
+    let mut affinity: u32 = 0;
+    let mut has_iconic_hook = false;
+    let mut anon_title = String::new();
+    let prop_name: Vec<u16> = "VetraAnonOrigWndProc\0".encode_utf16().collect();
+    let priv_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < priv_deadline {
+        anon_title = read_window_title(anon_hwnd);
+        let mut cur_aff: u32 = 0;
+        let ok = unsafe { GetWindowDisplayAffinity(anon_hwnd, &mut cur_aff) };
+        if ok != 0 {
+            affinity = cur_aff;
+        }
+        has_iconic_hook = !unsafe { GetPropW(anon_hwnd, prop_name.as_ptr()) }.is_null();
+        if anon_title == "Anonymous window • Vetra"
+            && (affinity == WDA_EXCLUDEFROMCAPTURE || affinity == WDA_MONITOR)
+            && has_iconic_hook
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert_eq!(
+        anon_title, "Anonymous window • Vetra",
+        "anonymous window must always display its fixed anonymous title"
+    );
+    assert!(
+        affinity == WDA_EXCLUDEFROMCAPTURE || affinity == WDA_MONITOR,
+        "expected WDA_EXCLUDEFROMCAPTURE or WDA_MONITOR on anonymous window, got 0x{affinity:x}"
+    );
+    assert!(
+        has_iconic_hook,
+        "expected DWM iconic thumbnail privacy subclass to be installed on anonymous window"
+    );
+
+    // Close the anonymous window directly — it must close without a multi-window confirm dialog
+    // and without writing itself to session.cfg.
+    unsafe {
+        let _ = PostMessageW(anon_hwnd, WM_CLOSE, 0, 0);
+    }
+    let close_anon_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < close_anon_deadline && unsafe { IsWindow(anon_hwnd) } != 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        unsafe { IsWindow(anon_hwnd) },
+        0,
+        "anonymous window should close cleanly on WM_CLOSE"
+    );
+
+    // Close the regular window cleanly and verify session.cfg contains only the regular window.
+    let clean_close = session.close_gracefully(regular_hwnd, Duration::from_secs(8));
+    server.stop();
+    let (stdout, stderr) = session.finish_and_read_logs();
+    let saved_session =
+        vetra_core::SavedSession::load_from_file(&work_dir.profile_dir().join("session.cfg"))
+            .expect("expected valid session.cfg");
+
+    assert!(
+        clean_close,
+        "expected clean close of regular window after closing anonymous window\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_eq!(
+        saved_session.all_windows().len(),
+        1,
+        "anonymous window must never be persisted to session.cfg"
+    );
+    assert_no_fatal_logs("anonymous window smoke test", &stdout, &stderr);
+}
