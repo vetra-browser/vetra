@@ -759,7 +759,7 @@ fn beforeunload_two_dirty_tabs_both_prompt_on_window_close_with_cef() {
         find_live_gpui_window_hwnd, post_left_click,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        PostMessageW, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+        IsWindowVisible, PostMessageW, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
     };
 
     let _live_guard = lock_live_smoke();
@@ -858,15 +858,25 @@ window.addEventListener('beforeunload', (e) => {
 
     let saw_first = wait_for_prompts(&mut session, 1, 6);
     if saw_first {
-        std::thread::sleep(Duration::from_millis(160));
-        if let Some(modal_hwnd) = find_all_gpui_window_hwnds(pid)
-            .into_iter()
-            .find(|h| *h != main_gpui_hwnd)
-        {
-            crate::common::pump_window_paint(modal_hwnd);
+        let mut ready_modal = std::ptr::null_mut();
+        let modal_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < modal_deadline && session.is_running() {
+            if let Some(candidate) = find_all_gpui_window_hwnds(pid)
+                .into_iter()
+                .find(|h| *h != main_gpui_hwnd && unsafe { IsWindowVisible(*h) } != 0)
+            {
+                ready_modal = candidate;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        if !ready_modal.is_null() {
+            crate::common::pump_window_paint(ready_modal);
+            std::thread::sleep(Duration::from_millis(60));
+            crate::common::pump_window_paint(ready_modal);
             unsafe {
-                let _ = PostMessageW(modal_hwnd, WM_KEYDOWN, VK_RETURN, 0x001C_0001);
-                let _ = PostMessageW(modal_hwnd, WM_KEYUP, VK_RETURN, 0xC01C_0001u32 as isize);
+                let _ = PostMessageW(ready_modal, WM_KEYDOWN, VK_RETURN, 0x001C_0001);
+                let _ = PostMessageW(ready_modal, WM_KEYUP, VK_RETURN, 0xC01C_0001u32 as isize);
             }
         }
     }

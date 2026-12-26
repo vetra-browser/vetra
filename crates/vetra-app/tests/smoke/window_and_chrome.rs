@@ -624,7 +624,9 @@ document.addEventListener('fullscreenchange', () => {
             if enter_count >= 2 && cw == monitor_w && ch == monitor_h && !candidate_toast.is_null()
             {
                 let (_, th) = client_dims(candidate_toast);
-                if (36..=120).contains(&th) {
+                let ex_style = unsafe { GetWindowLongPtrW(candidate_toast, GWL_EXSTYLE) };
+                let has_noact = (ex_style & (WS_EX_NOACTIVATE as isize)) != 0;
+                if has_noact && (36..=120).contains(&th) {
                     esc_toast_hwnd = candidate_toast;
                     entered_for_esc = true;
                     break;
@@ -650,6 +652,14 @@ document.addEventListener('fullscreenchange', () => {
                 }
                 post_left_click(esc_toast_hwnd, bg_x, bg_y);
                 std::thread::sleep(Duration::from_millis(60));
+                unsafe {
+                    let _ = windows_sys::Win32::Graphics::Gdi::InvalidateRect(
+                        esc_toast_hwnd,
+                        std::ptr::null(),
+                        0,
+                    );
+                    let _ = SendMessageW(esc_toast_hwnd, WM_PAINT, 0, 0);
+                }
             }
 
             const VK_ESCAPE: usize = 0x1B;
@@ -711,7 +721,9 @@ document.addEventListener('fullscreenchange', () => {
             if enter_count >= 3 && cw == monitor_w && ch == monitor_h && !candidate_toast.is_null()
             {
                 let (_, th) = client_dims(candidate_toast);
-                if (36..=120).contains(&th) {
+                let ex_style = unsafe { GetWindowLongPtrW(candidate_toast, GWL_EXSTYLE) };
+                let has_noact = (ex_style & (WS_EX_NOACTIVATE as isize)) != 0;
+                if has_noact && (36..=120).contains(&th) {
                     link_toast_hwnd = candidate_toast;
                     break;
                 }

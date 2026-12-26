@@ -451,6 +451,14 @@ const fn is_modifier_vk(vk: u16) -> bool {
 }
 
 #[cfg(target_os = "windows")]
+fn is_background_test_mode() -> bool {
+    static BG_TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BG_TEST.get_or_init(|| {
+        std::env::var_os("VETRA_TEST_BACKGROUND").is_some_and(|v| v == "1" || v == "true")
+    })
+}
+
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn mouse_gesture_getmsg_proc(
     code: i32,
     wparam: WPARAM,
@@ -460,10 +468,11 @@ unsafe extern "system" fn mouse_gesture_getmsg_proc(
         let msg = unsafe { &*(lparam as *const MSG) };
         if msg.message == WM_LBUTTONUP || msg.message == WM_MBUTTONUP {
             let is_middle = msg.message == WM_MBUTTONUP;
+            let bg_test = is_background_test_mode();
             let ctrl = (msg.wParam & MK_CONTROL_FLAG) != 0
-                || unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
-            let shift =
-                (msg.wParam & MK_SHIFT_FLAG) != 0 || unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+                || (!bg_test && unsafe { GetKeyState(VK_CONTROL as i32) } < 0);
+            let shift = (msg.wParam & MK_SHIFT_FLAG) != 0
+                || (!bg_test && unsafe { GetKeyState(VK_SHIFT as i32) } < 0);
             LAST_MOUSE_CLICK.with(|slot| {
                 slot.set(Some((
                     msg.hwnd as usize,
