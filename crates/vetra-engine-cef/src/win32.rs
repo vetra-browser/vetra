@@ -1,4 +1,5 @@
-use crate::state::SharedState;
+use crate::app::{PumpWakeSlot, notify_pump_wake_ui};
+use crate::state::{SharedState, host_should_hold_win32_focus};
 use cef::{Browser, WindowInfo};
 use std::sync::{Mutex, Weak};
 use vetra_engine::ViewportRect;
@@ -13,19 +14,38 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
-    VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
+    EnableWindow, GetActiveWindow, GetFocus, GetKeyState, SetActiveWindow, SetFocus, VK_CONTROL,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DestroyWindow, GWL_STYLE, GetClassNameW, GetWindowLongPtrW,
-    GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_TOP, IsChild, IsWindow, MSG, PM_REMOVE,
-    PostMessageW, SW_HIDE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
-    SWP_NOZORDER, SetParent, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    UnhookWindowsHookEx, WH_GETMESSAGE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_NULL, WM_RBUTTONDOWN, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_VISIBLE,
+    CallNextHookEx, DestroyWindow, GWL_STYLE, GetClassNameW, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_TOP, IsChild, IsWindow,
+    MSG, PM_REMOVE, PostMessageW, SW_HIDE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOCOPYBITS, SWP_NOZORDER, SetParent, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, UnhookWindowsHookEx, WH_GETMESSAGE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_NULL, WM_RBUTTONDOWN, WM_SYSCHAR, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_VISIBLE,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HostFocusSnapshot {
+    pub(crate) host_hwnd: usize,
+    pub(crate) host_claims_focus: bool,
+    pub(crate) active_browser_hwnd: Option<usize>,
+}
+
+pub(crate) fn browser_child_hwnd_usize(browser: &Browser) -> Option<usize> {
+    #[cfg(target_os = "windows")]
+    {
+        browser_child_hwnd(browser).map(|h| h as usize)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = browser;
+        None
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RecordedMouseGesture {
@@ -69,6 +89,11 @@ pub(crate) fn configure_child_window_style(window_info: &mut WindowInfo, is_acti
         window_info.style &= !WS_CLIPSIBLINGS;
         if !is_active {
             window_info.style &= !WS_VISIBLE;
+            // Mark hidden background child browsers `WS_DISABLED` so Chromium's async widget
+            // creation (`SetFocus` on `Chrome_WidgetWin_0` / `Chrome_RenderWidgetHostHWND`) is a
+            // Win32 no-op and can neither steal keyboard focus from the active chrome input nor
+            // activate an inactive parent window and yank it above the foreground window.
+            window_info.style |= WS_DISABLED;
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -154,6 +179,23 @@ pub(crate) fn evacuate_focus_from_inactive_browser(
     }
 }
 
+pub(crate) fn is_raw_parent_window_active(
+    parent: Option<raw_window_handle::RawWindowHandle>,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(raw_window_handle::RawWindowHandle::Win32(h)) = parent else {
+            return false;
+        };
+        let hwnd = h.hwnd.get() as HWND;
+        !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 && GetActiveWindow() == hwnd }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        parent.is_some()
+    }
+}
+
 pub(crate) fn focus_parent_window(parent: cef::sys::cef_window_handle_t) {
     #[cfg(target_os = "windows")]
     {
@@ -184,6 +226,7 @@ pub(crate) fn show_browser_window_top(browser: &Browser, rect: ViewportRect) {
             flags |= SWP_FRAMECHANGED;
         }
         unsafe {
+            let _ = EnableWindow(hwnd, 1);
             SetWindowPos(
                 hwnd,
                 HWND_TOP,
@@ -263,10 +306,21 @@ pub(crate) fn hide_hwnd(raw: usize) {
             return;
         }
         unsafe {
+            // Hiding a child HWND that currently owns Win32 keyboard focus resets the thread's
+            // `GetFocus()` to `NULL`, black-holing subsequent keystrokes until a mouse click.
+            // Evacuate focus back to the active top-level GPUI window before `SW_HIDE`.
+            let focused = GetFocus();
+            if !focused.is_null() && (focused == hwnd || IsChild(hwnd, focused) != 0) {
+                let active = GetActiveWindow();
+                if is_top_level_gpui_window(active) {
+                    SetFocus(active);
+                }
+            }
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
             if (style & (WS_VISIBLE as isize)) != 0 {
                 ShowWindow(hwnd, SW_HIDE);
             }
+            let _ = EnableWindow(hwnd, 0);
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -347,11 +401,113 @@ pub(crate) fn destroy_child_hwnds(hwnds: Vec<usize>) {
         if !hwnd.is_null() {
             unsafe {
                 if IsWindow(hwnd) != 0 {
+                    let focused = GetFocus();
+                    if !focused.is_null() && (focused == hwnd || IsChild(hwnd, focused) != 0) {
+                        let active = GetActiveWindow();
+                        if is_top_level_gpui_window(active) {
+                            SetFocus(active);
+                        }
+                    }
                     ShowWindow(hwnd, SW_HIDE);
                     DestroyWindow(hwnd);
                 }
             }
         }
+    }
+}
+
+pub(crate) fn current_active_registered_host_hwnd(hosts: &[HostFocusSnapshot]) -> Option<usize> {
+    #[cfg(target_os = "windows")]
+    {
+        let active = unsafe { GetActiveWindow() } as usize;
+        (active != 0 && hosts.iter().any(|h| h.host_hwnd == active)).then_some(active)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hosts;
+        None
+    }
+}
+
+pub(crate) fn reconcile_win32_host_focus(
+    pre_active_host: Option<usize>,
+    hosts: &[HostFocusSnapshot],
+) {
+    #[cfg(target_os = "windows")]
+    {
+        if hosts.is_empty() || is_background_test_mode() {
+            return;
+        }
+        unsafe {
+            if let Some(prev_raw) = pre_active_host {
+                let prev_hwnd = prev_raw as HWND;
+                let cur_active = GetActiveWindow() as usize;
+                if cur_active != prev_raw && IsWindow(prev_hwnd) != 0 {
+                    let switched_to_other_host = cur_active != 0
+                        && hosts.iter().any(|h| h.host_hwnd == cur_active)
+                        && !had_recent_child_pointer_down_in_host(cur_active);
+                    let lost_active_while_app_foreground = if cur_active == 0 {
+                        let fg = GetForegroundWindow();
+                        let mut fg_pid = 0u32;
+                        if !fg.is_null() {
+                            let _ = GetWindowThreadProcessId(fg, &mut fg_pid);
+                        }
+                        !fg.is_null() && fg_pid == std::process::id()
+                    } else {
+                        false
+                    };
+                    if switched_to_other_host || lost_active_while_app_foreground {
+                        tracing::debug!(
+                            prev_host_hwnd = prev_raw,
+                            cur_active_hwnd = cur_active,
+                            "Restoring active GPUI host window after unauthorized CEF activation"
+                        );
+                        SetActiveWindow(prev_hwnd);
+                    }
+                }
+            }
+
+            let cur_active = GetActiveWindow() as usize;
+            let Some(host) = hosts
+                .iter()
+                .find(|h| h.host_hwnd != 0 && h.host_hwnd == cur_active)
+            else {
+                return;
+            };
+            let host_hwnd = host.host_hwnd as HWND;
+            if IsWindow(host_hwnd) == 0 {
+                return;
+            }
+            let focused = GetFocus();
+            if host.host_claims_focus {
+                if focused != host_hwnd {
+                    tracing::debug!(
+                        host_hwnd = host.host_hwnd,
+                        prev_focus = focused as usize,
+                        "Reclaimed Win32 keyboard focus for GPUI host window"
+                    );
+                    SetFocus(host_hwnd);
+                }
+            } else if let Some(act_cef_raw) = host.active_browser_hwnd {
+                let act_cef = act_cef_raw as HWND;
+                if !focused.is_null()
+                    && focused != host_hwnd
+                    && focused != act_cef
+                    && IsChild(host_hwnd, focused) != 0
+                    && (IsWindow(act_cef) == 0 || IsChild(act_cef, focused) == 0)
+                {
+                    if IsWindow(act_cef) != 0 && is_hwnd_self_visible(act_cef_raw) {
+                        SetFocus(act_cef);
+                    } else {
+                        SetFocus(host_hwnd);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (pre_active_host, hosts);
     }
 }
 
@@ -361,6 +517,8 @@ const MK_SHIFT_FLAG: usize = 0x0004;
 const MK_CONTROL_FLAG: usize = 0x0008;
 #[cfg(target_os = "windows")]
 const RECENT_MOUSE_CLICK_MAX_AGE: Duration = Duration::from_secs(2);
+#[cfg(target_os = "windows")]
+const RECENT_CHILD_POINTER_DOWN_MAX_AGE: Duration = Duration::from_millis(350);
 
 #[cfg(target_os = "windows")]
 type DeferredKeyMsg = (usize, u32, WPARAM, LPARAM);
@@ -369,7 +527,9 @@ type DeferredKeyMsg = (usize, u32, WPARAM, LPARAM);
 thread_local! {
     static MOUSE_GESTURE_HOOK: Cell<isize> = const { Cell::new(0) };
     static LAST_MOUSE_CLICK: Cell<Option<(usize, RecordedMouseGesture, Instant)>> = const { Cell::new(None) };
+    static LAST_CHILD_POINTER_DOWN: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
     static CONTEXT_MENU_SHARED_STATE: RefCell<Option<Weak<Mutex<SharedState>>>> = const { RefCell::new(None) };
+    static CONTEXT_MENU_PUMP_WAKE: RefCell<Option<PumpWakeSlot>> = const { RefCell::new(None) };
     static IN_CEF_MESSAGE_LOOP_WORK: Cell<bool> = const { Cell::new(false) };
     static DEFERRED_GPUI_KEY_MSGS: RefCell<Vec<DeferredKeyMsg>> = const { RefCell::new(Vec::new()) };
 }
@@ -459,6 +619,85 @@ fn is_background_test_mode() -> bool {
 }
 
 #[cfg(target_os = "windows")]
+fn raw_handle_hwnd(handle: Option<raw_window_handle::RawWindowHandle>) -> Option<HWND> {
+    let raw_window_handle::RawWindowHandle::Win32(h) = handle? else {
+        return None;
+    };
+    let hwnd = h.hwnd.get() as HWND;
+    (!hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 }).then_some(hwnd)
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_claiming_gpui_host_for_child(child_hwnd: HWND) -> Option<HWND> {
+    if child_hwnd.is_null() {
+        return None;
+    }
+    let shared =
+        CONTEXT_MENU_SHARED_STATE.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade))?;
+    let state = shared.try_lock().ok()?;
+    for host in state.hosts.values() {
+        if host_should_hold_win32_focus(host.active_tab, host.chrome_claims_focus)
+            && let Some(host_hwnd) = raw_handle_hwnd(host.handle)
+            && unsafe { IsChild(host_hwnd, child_hwnd) != 0 }
+        {
+            return Some(host_hwnd);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn had_recent_child_pointer_down_in_host(host_raw: usize) -> bool {
+    if host_raw == 0 {
+        return false;
+    }
+    let host_hwnd = host_raw as HWND;
+    LAST_CHILD_POINTER_DOWN.with(|slot| {
+        let Some((click_raw, at)) = slot.get() else {
+            return false;
+        };
+        if at.elapsed() > RECENT_CHILD_POINTER_DOWN_MAX_AGE {
+            return false;
+        }
+        let click_hwnd = click_raw as HWND;
+        click_hwnd == host_hwnd || unsafe { IsChild(host_hwnd, click_hwnd) != 0 }
+    })
+}
+
+pub(crate) fn take_recent_child_pointer_down_for_browser(browser: Option<&Browser>) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(browser) = browser else {
+            return false;
+        };
+        let Some(cef_hwnd) = browser_child_hwnd(browser) else {
+            return false;
+        };
+        LAST_CHILD_POINTER_DOWN.with(|slot| {
+            let Some((click_raw, at)) = slot.get() else {
+                return false;
+            };
+            if at.elapsed() > RECENT_CHILD_POINTER_DOWN_MAX_AGE {
+                slot.set(None);
+                return false;
+            }
+            let click_hwnd = click_raw as HWND;
+            if click_hwnd == cef_hwnd || unsafe { IsChild(cef_hwnd, click_hwnd) != 0 } {
+                slot.set(None);
+                true
+            } else {
+                false
+            }
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = browser;
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn mouse_gesture_getmsg_proc(
     code: i32,
     wparam: WPARAM,
@@ -484,23 +723,56 @@ unsafe extern "system" fn mouse_gesture_getmsg_proc(
                     Instant::now(),
                 )));
             });
-        } else if msg.message == WM_RBUTTONDOWN && !msg.hwnd.is_null() {
+        } else if matches!(
+            msg.message,
+            WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN
+        ) && !msg.hwnd.is_null()
+        {
             let style = unsafe { GetWindowLongPtrW(msg.hwnd, GWL_STYLE) };
             if (style & (WS_CHILD as isize)) != 0 {
+                LAST_CHILD_POINTER_DOWN
+                    .with(|slot| slot.set(Some((msg.hwnd as usize, Instant::now()))));
                 let shared = CONTEXT_MENU_SHARED_STATE
                     .with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade));
                 if let Some(shared) = shared {
+                    let mut notify_focus = false;
                     let stale = shared.try_lock().ok().map(|mut state| {
-                        state
-                            .active_context_menus
-                            .drain()
-                            .map(|(_, m)| m)
-                            .collect::<Vec<_>>()
+                        let menus = if msg.message == WM_RBUTTONDOWN {
+                            state
+                                .active_context_menus
+                                .drain()
+                                .map(|(_, m)| m)
+                                .collect::<Vec<_>>()
+                        } else {
+                            Vec::new()
+                        };
+                        for host in state.hosts.values_mut() {
+                            if let Some(act_tab) = host.active_tab
+                                && host.chrome_claims_focus
+                                && let Some(host_hwnd) = raw_handle_hwnd(host.handle)
+                                && unsafe { IsChild(host_hwnd, msg.hwnd) != 0 }
+                            {
+                                host.chrome_claims_focus = false;
+                                host.events.push(vetra_engine::EngineEvent::WebViewFocused {
+                                    tab_id: act_tab,
+                                });
+                                notify_focus = true;
+                                break;
+                            }
+                        }
+                        menus
                     });
                     if let Some(menus) = stale {
                         for menu in menus {
                             menu.callback.cancel();
                         }
+                    }
+                    if notify_focus {
+                        CONTEXT_MENU_PUMP_WAKE.with(|slot| {
+                            if let Some(ref wake) = *slot.borrow() {
+                                notify_pump_wake_ui(wake);
+                            }
+                        });
                     }
                 }
             }
@@ -514,10 +786,28 @@ unsafe extern "system" fn mouse_gesture_getmsg_proc(
                     LAST_MOUSE_CLICK.with(|slot| slot.set(None));
                 }
             }
-            if IN_CEF_MESSAGE_LOOP_WORK.with(Cell::get) && is_top_level_gpui_window(msg.hwnd) {
+            let mut target_hwnd = msg.hwnd;
+            if !target_hwnd.is_null() && !is_top_level_gpui_window(target_hwnd) {
+                let style = unsafe { GetWindowLongPtrW(target_hwnd, GWL_STYLE) };
+                if (style & (WS_CHILD as isize)) != 0
+                    && let Some(host_hwnd) = resolve_claiming_gpui_host_for_child(target_hwnd)
+                {
+                    let msg_mut = unsafe { &mut *(lparam as *mut MSG) };
+                    msg_mut.hwnd = host_hwnd;
+                    target_hwnd = host_hwnd;
+                    if !IN_CEF_MESSAGE_LOOP_WORK.with(Cell::get) {
+                        unsafe {
+                            if GetActiveWindow() == host_hwnd && GetFocus() != host_hwnd {
+                                SetFocus(host_hwnd);
+                            }
+                        }
+                    }
+                }
+            }
+            if IN_CEF_MESSAGE_LOOP_WORK.with(Cell::get) && is_top_level_gpui_window(target_hwnd) {
                 DEFERRED_GPUI_KEY_MSGS.with(|slot| {
                     slot.borrow_mut().push((
-                        msg.hwnd as usize,
+                        target_hwnd as usize,
                         msg.message,
                         msg.wParam,
                         msg.lParam,
@@ -534,11 +824,15 @@ unsafe extern "system" fn mouse_gesture_getmsg_proc(
 pub(crate) fn ensure_mouse_gesture_hook(
     anchor: cef::sys::cef_window_handle_t,
     shared: Weak<Mutex<SharedState>>,
+    pump_wake: PumpWakeSlot,
 ) {
     #[cfg(target_os = "windows")]
     {
         CONTEXT_MENU_SHARED_STATE.with(|slot| {
             *slot.borrow_mut() = Some(shared);
+        });
+        CONTEXT_MENU_PUMP_WAKE.with(|slot| {
+            *slot.borrow_mut() = Some(pump_wake);
         });
         let hwnd = anchor.0 as HWND;
         if hwnd.is_null() || MOUSE_GESTURE_HOOK.with(Cell::get) != 0 {
@@ -561,7 +855,7 @@ pub(crate) fn ensure_mouse_gesture_hook(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (anchor, shared);
+        let _ = (anchor, shared, pump_wake);
     }
 }
 
@@ -570,7 +864,11 @@ pub(crate) fn uninstall_mouse_gesture_hook() {
     {
         let raw = MOUSE_GESTURE_HOOK.with(|slot| slot.replace(0));
         LAST_MOUSE_CLICK.with(|slot| slot.set(None));
+        LAST_CHILD_POINTER_DOWN.with(|slot| slot.set(None));
         CONTEXT_MENU_SHARED_STATE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        CONTEXT_MENU_PUMP_WAKE.with(|slot| {
             *slot.borrow_mut() = None;
         });
         IN_CEF_MESSAGE_LOOP_WORK.with(|flag| flag.set(false));
@@ -609,5 +907,37 @@ pub(crate) fn take_recent_mouse_gesture_for_browser(
     {
         let _ = browser;
         None
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::configure_child_window_style;
+    use cef::WindowInfo;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WS_CLIPSIBLINGS, WS_DISABLED, WS_VISIBLE};
+
+    #[test]
+    fn configure_child_window_style_disables_inactive_tabs() {
+        let mut bg = WindowInfo {
+            style: WS_VISIBLE | WS_CLIPSIBLINGS,
+            ..Default::default()
+        };
+        configure_child_window_style(&mut bg, false);
+        assert_eq!(bg.style & WS_VISIBLE, 0);
+        assert_eq!(bg.style & WS_CLIPSIBLINGS, 0);
+        assert_ne!(
+            bg.style & WS_DISABLED,
+            0,
+            "background CEF child HWND must start WS_DISABLED so Chromium SetFocus cannot activate its parent window"
+        );
+
+        let mut fg = WindowInfo {
+            style: WS_VISIBLE | WS_CLIPSIBLINGS,
+            ..Default::default()
+        };
+        configure_child_window_style(&mut fg, true);
+        assert_ne!(fg.style & WS_VISIBLE, 0);
+        assert_eq!(fg.style & WS_CLIPSIBLINGS, 0);
+        assert_eq!(fg.style & WS_DISABLED, 0);
     }
 }

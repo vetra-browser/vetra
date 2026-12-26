@@ -5,14 +5,17 @@ use crate::app::{
 use crate::handlers;
 use crate::handlers::navigation::{new_visitor, split_navigation_history};
 use crate::state::{
-    EngineOp, SharedState, TAB_SWITCH_HIDE_GRACE, plan_window_visibility_sync,
-    queue_ensure_tab_loaded_for, queue_stop_load, should_defer_unload_close,
+    EngineOp, SharedState, TAB_SWITCH_HIDE_GRACE, host_should_hold_win32_focus,
+    plan_window_visibility_sync, queue_ensure_tab_loaded_for, queue_stop_load,
+    should_defer_unload_close,
 };
 use crate::win32::{
-    configure_child_window_style, evacuate_focus_from_hwnd, evacuate_focus_from_inactive_browser,
-    focus_parent_window, hide_browser_window, hide_hwnd, is_browser_window_self_visible,
-    is_hwnd_self_visible, keep_browser_window_underneath, keep_hwnd_underneath,
-    reparent_browser_window, show_browser_window_top,
+    HostFocusSnapshot, browser_child_hwnd_usize, configure_child_window_style,
+    current_active_registered_host_hwnd, evacuate_focus_from_hwnd,
+    evacuate_focus_from_inactive_browser, focus_parent_window, hide_browser_window, hide_hwnd,
+    is_browser_window_self_visible, is_hwnd_self_visible, keep_browser_window_underneath,
+    keep_hwnd_underneath, reconcile_win32_host_focus, reparent_browser_window,
+    show_browser_window_top,
 };
 use cef::args::Args;
 use cef::{
@@ -169,6 +172,34 @@ impl CefEngine {
             })
     }
 
+    fn collect_host_focus_snapshots(&self) -> Vec<HostFocusSnapshot> {
+        let state = self.shared.lock().expect("cef state lock");
+        state
+            .hosts
+            .values()
+            .filter_map(|host| {
+                let handle = host.handle?;
+                let parent_cef = Self::raw_handle_to_cef(handle).ok()?;
+                let host_hwnd = parent_cef.0 as usize;
+                if host_hwnd == 0 {
+                    return None;
+                }
+                let active_browser_hwnd = host
+                    .active_tab
+                    .and_then(|id| state.browsers.get(&id))
+                    .and_then(browser_child_hwnd_usize);
+                Some(HostFocusSnapshot {
+                    host_hwnd,
+                    host_claims_focus: host_should_hold_win32_focus(
+                        host.active_tab,
+                        host.chrome_claims_focus,
+                    ),
+                    active_browser_hwnd,
+                })
+            })
+            .collect()
+    }
+
     fn sync_windows_now(&self) {
         let host_ids: Vec<EngineHostId> = {
             let state = self.shared.lock().expect("cef state lock");
@@ -213,7 +244,11 @@ impl CefEngine {
         if let Some(handle) = host_handle
             && let Ok(parent_cef) = Self::raw_handle_to_cef(handle)
         {
-            crate::win32::ensure_mouse_gesture_hook(parent_cef, Arc::downgrade(&self.shared));
+            crate::win32::ensure_mouse_gesture_hook(
+                parent_cef,
+                Arc::downgrade(&self.shared),
+                self.pump_wake.clone(),
+            );
         }
         tracing::debug!(
             ?host_id,
@@ -1391,6 +1426,28 @@ impl WebEngine for CefEngine {
         Ok(())
     }
 
+    fn set_host_keyboard_focus_claimed(&self, claimed: bool) {
+        self.set_host_keyboard_focus_claimed_for(EngineHostId(0), claimed);
+    }
+
+    fn set_host_keyboard_focus_claimed_for(&self, host_id: EngineHostId, claimed: bool) {
+        let newly_claimed = {
+            let mut state = self.shared.lock().expect("cef state lock");
+            let host = state.hosts.entry(host_id).or_default();
+            let was_claimed = host.chrome_claims_focus;
+            host.chrome_claims_focus = claimed;
+            if claimed && !was_claimed {
+                state.pending_ops.push(EngineOp::FocusHost { host_id });
+                true
+            } else {
+                false
+            }
+        };
+        if newly_claimed {
+            notify_pump_wake_host(&self.pump_wake, host_id);
+        }
+    }
+
     fn set_tab_audio_muted(&self, tab_id: TabId, muted: bool) -> Result<(), EngineError> {
         let host_id = {
             let mut state = self.shared.lock().expect("cef state lock");
@@ -1584,6 +1641,8 @@ impl WebEngine for CefEngine {
         for sig in &wake_sigs {
             sig.begin_tick();
         }
+        let pre_focus_hosts = self.collect_host_focus_snapshots();
+        let pre_active_host = current_active_registered_host_hwnd(&pre_focus_hosts);
         self.flush_pending_ops();
         if self.has_expired_pending_hides(std::time::Instant::now()) {
             self.sync_windows_now();
@@ -1608,12 +1667,14 @@ impl WebEngine for CefEngine {
                     break;
                 }
             }
+            self.flush_pending_ops();
+            if self.has_expired_pending_hides(std::time::Instant::now()) {
+                self.sync_windows_now();
+            }
+            self.flush_pending_destroys();
+            let post_focus_hosts = self.collect_host_focus_snapshots();
+            reconcile_win32_host_focus(pre_active_host, &post_focus_hosts);
         }
-        self.flush_pending_ops();
-        if self.has_expired_pending_hides(std::time::Instant::now()) {
-            self.sync_windows_now();
-        }
-        self.flush_pending_destroys();
         for sig in &wake_sigs {
             sig.end_tick();
         }

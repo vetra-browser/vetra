@@ -403,6 +403,21 @@ impl VetraWindow {
         let _ = self.engine.set_intercepted_shortcuts(&shortcuts);
     }
 
+    pub(super) fn chrome_claims_keyboard_focus(&self) -> bool {
+        self.address.focused
+            || self.settings_search.focused
+            || self.history_search.focused
+            || self.search_engine_editor.has_focus()
+            || self.shortcut_edit != ShortcutEditState::Idle
+            || self.customize_toolbar_active
+            || self.active_web_tab_id().is_none()
+    }
+
+    pub(super) fn sync_engine_keyboard_focus_claim(&self) {
+        self.engine
+            .set_host_keyboard_focus_claimed(self.chrome_claims_keyboard_focus());
+    }
+
     pub(super) fn focus_address_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_fullscreen() {
             for (tab_id, will_resize) in self.fullscreen.exit_all_for_ui_reveal() {
@@ -415,6 +430,7 @@ impl VetraWindow {
         self.search_engine_editor.blur_all();
         self.address.focus_select_all(Instant::now());
         self.focus_handle.focus(window, cx);
+        self.sync_engine_keyboard_focus_claim();
         let _ = self.engine.focus_host();
         if self.address.input.text().trim().is_empty() {
             self.close_address_suggestions(true, cx);
@@ -552,6 +568,7 @@ impl VetraWindow {
                         self.history_search.focus_select_all(now);
                     }
                     self.focus_handle.focus(window, cx);
+                    self.sync_engine_keyboard_focus_claim();
                     let _ = self.engine.focus_host();
                     debug!(
                         ?page,

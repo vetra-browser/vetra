@@ -210,10 +210,18 @@ pub(crate) fn should_defer_unload_close(
         && matches!(active_tab, Some(act) if act != tab_id && active_tab_has_browser)
 }
 
+pub(crate) const fn host_should_hold_win32_focus(
+    active_tab: Option<TabId>,
+    chrome_claims_focus: bool,
+) -> bool {
+    chrome_claims_focus || active_tab.is_none()
+}
+
 #[derive(Default)]
 pub(crate) struct HostState {
     pub(crate) handle: Option<RawWindowHandle>,
     pub(crate) active_tab: Option<TabId>,
+    pub(crate) chrome_claims_focus: bool,
     pub(crate) viewport: ViewportRect,
     pub(crate) last_synced_viewport: ViewportRect,
     pub(crate) pending_hide_until: HashMap<TabId, std::time::Instant>,

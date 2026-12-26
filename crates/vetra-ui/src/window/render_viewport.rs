@@ -31,6 +31,7 @@ impl VetraWindow {
             .as_ref()
             .filter(|t| !t.is_internal() && t.lifecycle == TabLifecycle::Unloaded)
             .cloned();
+        let initial_chrome_claims_focus = self.chrome_claims_keyboard_focus();
         let backend_name = self.engine.backend_name();
         let is_fullscreen = self.visual_fullscreen();
         let web_fullscreen_backdrop = is_fullscreen
@@ -74,6 +75,9 @@ impl VetraWindow {
                                 Ok(()) => {
                                     *attached = true;
                                     *last_viewport.borrow_mut() = rect;
+                                    engine_rc.set_host_keyboard_focus_claimed(
+                                        initial_chrome_claims_focus,
+                                    );
                                     if let Some(adopted_id) = pending_adopt_transfer_tab.take() {
                                         debug!(
                                             ?adopted_id,
@@ -1223,6 +1227,7 @@ impl Render for VetraWindow {
         if !self.address.focused && self.is_address_suggestions_open(cx) {
             self.close_address_suggestions(false, cx);
         }
+        self.sync_engine_keyboard_focus_claim();
         self.sync_window_title(window);
         if self.window_hwnd.load(Ordering::Relaxed) == 0 {
             let hwnd = raw_window_hwnd_usize(window);

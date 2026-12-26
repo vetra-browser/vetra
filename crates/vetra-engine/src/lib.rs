@@ -329,6 +329,9 @@ pub enum EngineEvent {
     HotkeyIntercepted {
         shortcut: String,
     },
+    WebViewFocused {
+        tab_id: TabId,
+    },
     ContextMenuRequested {
         tab_id: TabId,
         request: PageContextMenuRequest,
@@ -538,6 +541,19 @@ pub trait WebEngine {
     fn focus_host_for(&self, host_id: EngineHostId) -> Result<(), EngineError> {
         let _ = host_id;
         self.focus_host()
+    }
+
+    /// Updates whether the host UI chrome (such as a focused address bar or internal `vetra://`
+    /// page) currently claims keyboard focus, preventing background or loading web views from
+    /// stealing native focus until the user explicitly clicks inside an active web view.
+    fn set_host_keyboard_focus_claimed(&self, claimed: bool) {
+        let _ = claimed;
+    }
+
+    /// Host-scoped variant of [`WebEngine::set_host_keyboard_focus_claimed`].
+    fn set_host_keyboard_focus_claimed_for(&self, host_id: EngineHostId, claimed: bool) {
+        let _ = host_id;
+        self.set_host_keyboard_focus_claimed(claimed);
     }
 
     /// Mutes or unmutes audio output for `tab_id` without pausing media playback.
@@ -758,6 +774,11 @@ impl WebEngine for HostEngine {
 
     fn focus_host(&self) -> Result<(), EngineError> {
         self.inner.focus_host_for(self.host_id)
+    }
+
+    fn set_host_keyboard_focus_claimed(&self, claimed: bool) {
+        self.inner
+            .set_host_keyboard_focus_claimed_for(self.host_id, claimed);
     }
 
     fn set_tab_audio_muted(&self, tab_id: TabId, muted: bool) -> Result<(), EngineError> {

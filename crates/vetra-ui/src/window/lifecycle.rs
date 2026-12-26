@@ -936,6 +936,7 @@ impl VetraWindow {
                             false,
                             true,
                             is_anonymous,
+                            false,
                             cx,
                         )
                         .detach();
@@ -1090,6 +1091,40 @@ impl VetraWindow {
                         needs_redraw = true;
                     } else if self.handle_browser_shortcut(&shortcut, window, cx) {
                         needs_redraw = true;
+                    }
+                }
+                EngineEvent::WebViewFocused { tab_id } => {
+                    if self.active_web_tab_id() == Some(tab_id) {
+                        let mut changed = false;
+                        if self.address.focused {
+                            self.address.blur();
+                            self.close_address_suggestions(true, cx);
+                            changed = true;
+                        }
+                        if self.settings_search.focused {
+                            self.settings_search.blur();
+                            changed = true;
+                        }
+                        if self.history_search.focused {
+                            self.history_search.blur();
+                            changed = true;
+                        }
+                        if self.search_engine_editor.blur_all() {
+                            changed = true;
+                        }
+                        if self.select_state.dismiss() {
+                            changed = true;
+                        }
+                        if self.is_any_popup_menu_open(cx) {
+                            self.close_all_popup_menus(cx);
+                            changed = true;
+                        }
+                        self.sync_engine_keyboard_focus_claim();
+                        if changed {
+                            needs_redraw = true;
+                        }
+                    } else {
+                        self.sync_engine_keyboard_focus_claim();
                     }
                 }
                 EngineEvent::ContextMenuRequested { tab_id, request } => {

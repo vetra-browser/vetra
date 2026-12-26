@@ -1411,6 +1411,10 @@ impl VetraWindow {
 
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                if this.address.focused {
+                    this.focus_handle.focus(window, cx);
+                    let _ = this.engine.focus_host();
+                }
                 this.stage_unsaved_session_snapshot(Instant::now());
             } else {
                 let mut changed = this.select_state.dismiss();

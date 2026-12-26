@@ -1555,3 +1555,306 @@ churn();
         &stderr,
     );
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn restores_multi_window_newtab_address_focus_while_sibling_web_tabs_load() {
+    let _live_guard = lock_live_smoke();
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
+
+    let bg_hits = Arc::new(AtomicUsize::new(0));
+    let bg_hits_for_srv = bg_hits.clone();
+    let typed_hits = Arc::new(AtomicUsize::new(0));
+    let typed_hits_for_srv = typed_hits.clone();
+
+    let mut server = LocalHttpServer::start(move |path| {
+        if path.starts_with("/typed?q=") {
+            typed_hits_for_srv.fetch_add(1, Ordering::AcqRel);
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head><title>Typed From NewTab</title></head><body><script>window.addEventListener('mousedown',()=>{document.title='WebClicked';});</script>ok</body></html>"
+                    .to_vec(),
+            )
+        } else if path.starts_with("/bg") {
+            bg_hits_for_srv.fetch_add(1, Ordering::AcqRel);
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head><title>Bg Web Tab</title></head><body><input id='q' autofocus><script>setTimeout(()=>document.getElementById('q').focus(),15);</script></body></html>"
+                    .to_vec(),
+            )
+        } else {
+            ("404 Not Found", "text/plain", b"not found".to_vec())
+        }
+    });
+
+    let work_dir = SmokeWorkDir::new("multi-win-newtab-focus");
+    let mut cfg = vetra_core::AppSettings {
+        restore_previous_tabs: true,
+        unload_background_tabs_on_startup: false,
+        ..Default::default()
+    };
+    let custom_id = cfg
+        .search_engines
+        .add_custom(
+            &vetra_core::SearchEngineDraft {
+                name: "Local Typed".to_string(),
+                keyword: "lt".to_string(),
+                url_template: format!("{}=%s", server.url("/typed?q")),
+            },
+            vetra_core::Language::English,
+        )
+        .expect("add custom search engine");
+    assert!(cfg.search_engines.set_default(&custom_id));
+    work_dir.write_profile("settings.cfg", cfg.serialize());
+
+    // Window 1 (`window_z_order = 1`, background window) loads two live `<input autofocus>` web tabs;
+    // Window 2 (`window_z_order = 0`, top window) loads a background `<input autofocus>` web tab
+    // alongside an active `vetra://newtab`.
+    let bg1 = server.url("/bg?1");
+    let bg2 = server.url("/bg?2");
+    let bg3 = server.url("/bg?3");
+    work_dir.write_profile(
+        "session.cfg",
+        format!(
+            "[window]\nwindow_x = 328\nwindow_y = 339\nwindow_width = 960\nwindow_height = 640\nwindow_maximized = false\nwindow_z_order = 1\nactive_index = 0\ntab = 0\t{bg1}\tBg 1\ntab = 0\t{bg2}\tBg 2\n\n[window]\nwindow_x = 281\nwindow_y = 98\nwindow_width = 960\nwindow_height = 640\nwindow_maximized = false\nwindow_z_order = 0\nactive_index = 1\ntab = 0\t{bg3}\tBg 3\ntab = 0\tvetra://newtab\tNew Tab\n"
+        ),
+    );
+
+    let mut session = VetraSession::spawn(&work_dir, "cef");
+    let pid = session.pid();
+
+    let mut newtab_hwnd = std::ptr::null_mut();
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < ready_deadline {
+        assert!(
+            session.is_running(),
+            "vetra exited prematurely during multi-window startup"
+        );
+        for cand in find_all_gpui_window_hwnds(pid) {
+            if read_window_title(cand) == "New Tab • Vetra" {
+                newtab_hwnd = cand;
+            }
+        }
+        if !newtab_hwnd.is_null() && bg_hits.load(Ordering::Acquire) >= 3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        !newtab_hwnd.is_null() && bg_hits.load(Ordering::Acquire) >= 3,
+        "expected both restored windows and all 3 live web tabs to load (newtab_hwnd={newtab_hwnd:?}, bg_hits={})\nLOG:\n{}",
+        bg_hits.load(Ordering::Acquire),
+        work_dir.read_profile("vetra.log")
+    );
+
+    // Give CEF navigation commits and delayed JS `.focus()` a settle beat, locate the hidden
+    // background CEF child HWND inside `newtab_hwnd`, and post `'7'` + `Enter` directly to that
+    // CEF child HWND (modeling Win32 delivering keystrokes when Chromium's child widget grabbed
+    // thread `GetFocus()` while `vetra://newtab`'s address bar cursor is blinking).
+    std::thread::sleep(Duration::from_millis(180));
+    pump_window_paint(newtab_hwnd);
+
+    fn find_any_cef_child_hwnd(
+        parent_hwnd: windows_sys::Win32::Foundation::HWND,
+    ) -> windows_sys::Win32::Foundation::HWND {
+        use crate::common::is_chrome_widget_win_class;
+        use windows_sys::Win32::Foundation::{HWND, LPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW};
+        use windows_sys::core::BOOL;
+
+        struct ChildSearch {
+            render_hwnd: HWND,
+            widget_hwnd: HWND,
+        }
+
+        unsafe extern "system" fn enum_any_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = unsafe { &mut *(lparam as *mut ChildSearch) };
+            let mut buf = [0u16; 64];
+            let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+            if len > 0 {
+                let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+                if class_name == "Chrome_RenderWidgetHostHWND" {
+                    ctx.render_hwnd = hwnd;
+                    return 0;
+                }
+                if is_chrome_widget_win_class(&class_name) && ctx.widget_hwnd.is_null() {
+                    ctx.widget_hwnd = hwnd;
+                }
+            }
+            1
+        }
+
+        let mut ctx = ChildSearch {
+            render_hwnd: std::ptr::null_mut(),
+            widget_hwnd: std::ptr::null_mut(),
+        };
+        unsafe {
+            let _ = EnumChildWindows(
+                parent_hwnd,
+                Some(enum_any_child),
+                &mut ctx as *mut ChildSearch as isize,
+            );
+        }
+        if !ctx.render_hwnd.is_null() {
+            ctx.render_hwnd
+        } else {
+            ctx.widget_hwnd
+        }
+    }
+
+    let mut hidden_cef_child = std::ptr::null_mut();
+    let child_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < child_deadline {
+        hidden_cef_child = find_any_cef_child_hwnd(newtab_hwnd);
+        if !hidden_cef_child.is_null() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    fn has_disabled_ancestor_within(
+        mut hwnd: windows_sys::Win32::Foundation::HWND,
+        stop_root: windows_sys::Win32::Foundation::HWND,
+    ) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetParent;
+        while !hwnd.is_null() && hwnd != stop_root {
+            if unsafe { IsWindowEnabled(hwnd) } == 0 {
+                return true;
+            }
+            hwnd = unsafe { GetParent(hwnd) };
+        }
+        false
+    }
+
+    assert!(
+        !hidden_cef_child.is_null(),
+        "expected hidden background CEF child HWND inside newtab_hwnd"
+    );
+    assert!(
+        has_disabled_ancestor_within(hidden_cef_child, newtab_hwnd),
+        "hidden background CEF child HWND (or its CefBrowserWindow host) must be disabled (WS_DISABLED) so Chromium SetFocus cannot activate an inactive parent window"
+    );
+
+    const VK_7: usize = 0x37;
+    const VK_RETURN: usize = 0x0D;
+    unsafe {
+        let _ = PostMessageW(hidden_cef_child, WM_KEYDOWN, VK_7, 0x0008_0001);
+        let _ = PostMessageW(hidden_cef_child, WM_KEYUP, VK_7, 0xC008_0001u32 as isize);
+        let _ = PostMessageW(hidden_cef_child, WM_KEYDOWN, VK_RETURN, 0x001C_0001);
+        let _ = PostMessageW(
+            hidden_cef_child,
+            WM_KEYUP,
+            VK_RETURN,
+            0xC01C_0001u32 as isize,
+        );
+    }
+
+    let mut typed_without_click = false;
+    let type_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < type_deadline {
+        pump_window_paint(newtab_hwnd);
+        if typed_hits.load(Ordering::Acquire) >= 1
+            && read_window_title(newtab_hwnd) == "Typed From NewTab • Vetra"
+        {
+            typed_without_click = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    // Verify reverse handoff too: press `F6` (`FocusAddressBar`) so GPUI chrome claims focus
+    // (`chrome_claims_focus = true`), confirm a stray key sent to `live_cef` goes to the address
+    // bar instead of the web `<input>`, then click inside `live_cef` and confirm `WebViewFocused`
+    // releases focus back to the web `<input>`.
+    let mut web_input_after_click = false;
+    if typed_without_click {
+        let mut live_cef = std::ptr::null_mut();
+        let live_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < live_deadline {
+            live_cef = find_cef_widget_child_hwnd(newtab_hwnd);
+            if !live_cef.is_null() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            !live_cef.is_null(),
+            "expected visible live CEF child HWND after navigating from New Tab"
+        );
+        assert!(
+            !has_disabled_ancestor_within(live_cef, newtab_hwnd),
+            "visible active CEF child HWND and its CefBrowserWindow host must be enabled after showing"
+        );
+
+        const VK_F6: usize = 0x75;
+        const VK_9: usize = 0x39;
+        unsafe {
+            let _ = PostMessageW(newtab_hwnd, WM_KEYDOWN, VK_F6, 0x0040_0001);
+            let _ = PostMessageW(newtab_hwnd, WM_KEYUP, VK_F6, 0xC040_0001u32 as isize);
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        pump_window_paint(newtab_hwnd);
+
+        // While address bar is focused via F6, a key targeting `live_cef` must go to the address
+        // bar (`Typed From NewTab` title unchanged) instead of firing DOM `keydown` on the page.
+        unsafe {
+            let _ = PostMessageW(live_cef, WM_KEYDOWN, VK_9, 0x000A_0001);
+            let _ = PostMessageW(live_cef, WM_KEYUP, VK_9, 0xC00A_0001u32 as isize);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        pump_window_paint(newtab_hwnd);
+        assert_eq!(read_window_title(newtab_hwnd), "Typed From NewTab • Vetra");
+
+        // Clicking inside `live_cef` delivers `mousedown` to the page AND emits `WebViewFocused`,
+        // blurring the address bar so subsequent keys on `live_cef` or `newtab_hwnd` are no longer
+        // captured as `field="address"` text input.
+        post_left_click(live_cef, 40, 24);
+        let click_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < click_deadline {
+            pump_window_paint(newtab_hwnd);
+            if read_window_title(newtab_hwnd) == "WebClicked • Vetra" {
+                web_input_after_click = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        const VK_A: usize = 0x41;
+        unsafe {
+            let _ = PostMessageW(live_cef, WM_KEYDOWN, VK_A, 0x001E_0001);
+            let _ = PostMessageW(live_cef, WM_KEYUP, VK_A, 0xC01E_0001u32 as isize);
+            let _ = PostMessageW(newtab_hwnd, WM_KEYDOWN, VK_A, 0x001E_0001);
+            let _ = PostMessageW(newtab_hwnd, WM_KEYUP, VK_A, 0xC01E_0001u32 as isize);
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        pump_window_paint(newtab_hwnd);
+    }
+
+    server.stop();
+    let plain_log = work_dir.read_profile("vetra.log");
+    let (stdout, stderr) = session.finish_and_read_logs();
+
+    assert!(
+        typed_without_click,
+        "expected typing directly into top restored New Tab window (without clicking address bar) to submit search while sibling CEF tabs loaded (typed_hits={})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+        typed_hits.load(Ordering::Acquire),
+    );
+    assert!(
+        web_input_after_click,
+        "expected clicking inside active web page to reach page and blur address bar\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        plain_log.contains("field=\"address\" key=9")
+            && !plain_log.contains("field=\"address\" key=a"),
+        "expected key=9 while F6-focused to enter address bar and key=a after clicking webview NOT to enter blurred address bar\nLOG:\n{plain_log}\nSTDERR:\n{stderr}"
+    );
+    assert_no_fatal_logs(
+        "multi-window newtab address focus smoke test",
+        &stdout,
+        &stderr,
+    );
+}
