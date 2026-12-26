@@ -41,6 +41,7 @@ pub enum SettingsSection {
     #[default]
     General,
     Search,
+    AddressBar,
     TabsAndPanels,
     Shortcuts,
 }
@@ -49,6 +50,7 @@ impl SettingsSection {
     pub const ALL: &'static [Self] = &[
         Self::General,
         Self::Search,
+        Self::AddressBar,
         Self::TabsAndPanels,
         Self::Shortcuts,
     ];
@@ -57,8 +59,9 @@ impl SettingsSection {
         match self {
             Self::General => 0,
             Self::Search => 1,
-            Self::TabsAndPanels => 2,
-            Self::Shortcuts => 3,
+            Self::AddressBar => 2,
+            Self::TabsAndPanels => 3,
+            Self::Shortcuts => 4,
         }
     }
 
@@ -66,6 +69,7 @@ impl SettingsSection {
         match self {
             Self::General => "general",
             Self::Search => "search",
+            Self::AddressBar => "address-bar",
             Self::TabsAndPanels => "tabs",
             Self::Shortcuts => "shortcuts",
         }
@@ -75,6 +79,7 @@ impl SettingsSection {
         match self {
             Self::General => IconGlyph::SlidersHorizontal,
             Self::Search => IconGlyph::Search,
+            Self::AddressBar => IconGlyph::Globe,
             Self::TabsAndPanels => IconGlyph::PanelTop,
             Self::Shortcuts => IconGlyph::Keyboard,
         }
@@ -85,6 +90,7 @@ impl SettingsSection {
         match self {
             Self::General => s.settings_section_general,
             Self::Search => s.settings_section_search,
+            Self::AddressBar => s.settings_section_address_bar,
             Self::TabsAndPanels => s.settings_section_tabs,
             Self::Shortcuts => s.settings_section_shortcuts,
         }
@@ -267,6 +273,8 @@ pub struct SettingsPageData {
     pub search_engine_list_smooth_scroll: SmoothScrollHandle,
     pub search_engine_items: Vec<SearchEngineItemView>,
     pub search_engine_editor: SearchEngineEditorView,
+    pub address_bar_history_suggestions: bool,
+    pub address_bar_inline_autocomplete: bool,
     pub animations: bool,
     pub system_window_frame: bool,
     pub restore_previous_tabs: bool,
@@ -316,6 +324,8 @@ pub struct SettingsPageActions {
     pub on_delete_search_engine: ClickHandler,
     pub on_cancel_search_engine_edit: ClickHandler,
     pub on_save_search_engine_edit: ClickHandler,
+    pub on_toggle_address_bar_history_suggestions: ClickHandler,
+    pub on_toggle_address_bar_inline_autocomplete: ClickHandler,
     pub on_toggle_animations: ClickHandler,
     pub on_toggle_system_window_frame: ClickHandler,
     pub on_toggle_restore_tabs: ClickHandler,
@@ -810,6 +820,8 @@ pub fn render_settings_page(
         search_engine_list_smooth_scroll,
         search_engine_items,
         search_engine_editor,
+        address_bar_history_suggestions,
+        address_bar_inline_autocomplete,
         animations,
         system_window_frame,
         restore_previous_tabs,
@@ -858,6 +870,8 @@ pub fn render_settings_page(
         on_delete_search_engine,
         on_cancel_search_engine_edit,
         on_save_search_engine_edit,
+        on_toggle_address_bar_history_suggestions,
+        on_toggle_address_bar_inline_autocomplete,
         on_toggle_animations,
         on_toggle_system_window_frame,
         on_toggle_restore_tabs,
@@ -1075,6 +1089,9 @@ pub fn render_settings_page(
                 } else {
                     Vec::new()
                 },
+                address_bar_history_suggestions: active_section == SettingsSection::AddressBar,
+                address_bar_inline_autocomplete: active_section == SettingsSection::AddressBar
+                    && address_bar_history_suggestions,
                 tabs_auto_hide: active_section == SettingsSection::TabsAndPanels,
                 tabs_min_width: active_section == SettingsSection::TabsAndPanels,
                 tabs_max_width: active_section == SettingsSection::TabsAndPanels,
@@ -1109,6 +1126,10 @@ pub fn render_settings_page(
         };
         let has_general = matches.has_general();
         let has_search = matches.has_search();
+        let has_address_bar = matches.has_address_bar();
+        let show_address_bar_history_suggestions_row = matches.address_bar_history_suggestions
+            || (is_searching && matches.address_bar_inline_autocomplete);
+        let show_address_bar_inline_autocomplete_row = matches.address_bar_inline_autocomplete;
         let matched_search_engine_ids = matches.search_engine_ids.clone();
         let has_tabs = matches.has_tabs();
         let has_tabs_appearance = matches.has_tabs_appearance();
@@ -1556,6 +1577,74 @@ pub fn render_settings_page(
                             .child(Divider::dialog().palette(palette)),
                     )
                     .child(div().w_full().pb(px(16.0)).child(search_engine_list))
+            })
+            .fast(true);
+
+        let address_bar_section =
+            AnimatedCollapse::new("search-section-address-bar", has_address_bar, move || {
+                div()
+                    .w_full()
+                    .pb(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .pb(px(16.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(16.0))
+                            .child(
+                                div()
+                                    .text_size(px(26.0))
+                                    .line_height(px(34.0))
+                                    .text_color(palette.text_strong)
+                                    .child(s.settings_section_address_bar),
+                            )
+                            .child(Divider::dialog().palette(palette)),
+                    )
+                    .child(
+                        AnimatedCollapse::new(
+                            "search-row-address-bar-history-suggestions",
+                            show_address_bar_history_suggestions_row,
+                            move || {
+                                div().w_full().pb(px(16.0)).child(
+                                    SettingToggleRow::new(
+                                        "setting-address-bar-history-suggestions",
+                                        s.settings_address_bar_history_suggestions_title,
+                                        address_bar_history_suggestions,
+                                    )
+                                    .description(
+                                        s.settings_address_bar_history_suggestions_description,
+                                    )
+                                    .palette(palette)
+                                    .on_click(on_toggle_address_bar_history_suggestions),
+                                )
+                            },
+                        )
+                        .fast(true),
+                    )
+                    .child(
+                        AnimatedCollapse::new(
+                            "search-row-address-bar-inline-autocomplete",
+                            show_address_bar_inline_autocomplete_row,
+                            move || {
+                                div().w_full().pl(px(20.0)).pb(px(16.0)).child(
+                                    SettingToggleRow::new(
+                                        "setting-address-bar-inline-autocomplete",
+                                        s.settings_address_bar_inline_autocomplete_title,
+                                        address_bar_inline_autocomplete,
+                                    )
+                                    .description(
+                                        s.settings_address_bar_inline_autocomplete_description,
+                                    )
+                                    .disabled(!address_bar_history_suggestions)
+                                    .palette(palette)
+                                    .on_click(on_toggle_address_bar_inline_autocomplete),
+                                )
+                            },
+                        )
+                        .fast(true),
+                    )
             })
             .fast(true);
 
@@ -2373,6 +2462,7 @@ pub fn render_settings_page(
             .child(empty_state)
             .child(general_section)
             .child(search_section)
+            .child(address_bar_section)
             .child(tabs_section)
             .child(shortcuts_section)
     };

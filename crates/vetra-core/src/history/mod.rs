@@ -1,8 +1,13 @@
 mod calendar;
+mod suggestions;
 
 pub use calendar::{
     CivilDate, CivilDateTime, DAY_MS, HOUR_MS, civil_datetime_from_unix_ms, civil_from_days,
     days_from_civil, format_history_day_heading, format_wall_time, local_day_start_unix_ms,
+};
+pub use suggestions::{
+    DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT, HistorySuggestion, InlineAutocomplete,
+    compute_inline_autocomplete, format_suggestion_display_url,
 };
 
 use crate::i18n::Language;
@@ -161,6 +166,8 @@ pub struct BrowsingHistory {
     next_id: u64,
     /// Ordered newest-first (`entries[0]` is the latest visit).
     entries: Vec<HistoryEntry>,
+    /// Canonical URL keys hidden from address-bar autocomplete without deleting history entries.
+    suppressed_autocomplete_urls: HashSet<String>,
 }
 
 impl Default for BrowsingHistory {
@@ -174,7 +181,25 @@ impl BrowsingHistory {
         Self {
             next_id: 1,
             entries: Vec::new(),
+            suppressed_autocomplete_urls: HashSet::new(),
         }
+    }
+
+    pub fn suppressed_autocomplete_urls(&self) -> &HashSet<String> {
+        &self.suppressed_autocomplete_urls
+    }
+
+    pub fn suppress_autocomplete_url(&mut self, url: &str) -> bool {
+        let key = suggestions::canonical_dedup_key(url);
+        if key.is_empty() {
+            return false;
+        }
+        self.suppressed_autocomplete_urls.insert(key)
+    }
+
+    pub fn is_autocomplete_suppressed(&self, url: &str) -> bool {
+        let key = suggestions::canonical_dedup_key(url);
+        !key.is_empty() && self.suppressed_autocomplete_urls.contains(&key)
     }
 
     pub fn entries(&self) -> &[HistoryEntry] {
@@ -363,6 +388,7 @@ impl BrowsingHistory {
         if range == HistoryClearRange::AllTime {
             let removed = self.entries.len();
             self.entries.clear();
+            self.suppressed_autocomplete_urls.clear();
             return removed;
         }
         let before = self.entries.len();
@@ -391,6 +417,7 @@ impl BrowsingHistory {
         if cutoff == i64::MAX {
             let removed = self.entries.len();
             self.entries.clear();
+            self.suppressed_autocomplete_urls.clear();
             return removed;
         }
         let before = self.entries.len();
@@ -441,11 +468,24 @@ impl BrowsingHistory {
                 entry.id.0, entry.visited_at_ms
             ));
         }
+        if !self.suppressed_autocomplete_urls.is_empty() {
+            let mut sorted: Vec<&str> = self
+                .suppressed_autocomplete_urls
+                .iter()
+                .map(String::as_str)
+                .collect();
+            sorted.sort_unstable();
+            for url_key in sorted {
+                let escaped = escape_field(url_key);
+                out.push_str(&format!("hide_autocomplete = {escaped}\n"));
+            }
+        }
         out
     }
 
     pub fn parse(content: &str) -> Self {
         let mut entries = Vec::new();
+        let mut suppressed_autocomplete_urls = HashSet::new();
         let mut max_id = 0u64;
         for raw_line in content.lines() {
             let trimmed = raw_line.trim_start();
@@ -455,10 +495,18 @@ impl BrowsingHistory {
             let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
                 continue;
             };
-            if raw_key.trim() != "visit" {
-                continue;
-            }
             let rest = raw_val.strip_prefix(' ').unwrap_or(raw_val);
+            match raw_key.trim() {
+                "hide_autocomplete" => {
+                    let key = suggestions::canonical_dedup_key(&unescape_field(rest));
+                    if !key.is_empty() {
+                        suppressed_autocomplete_urls.insert(key);
+                    }
+                    continue;
+                }
+                "visit" => {}
+                _ => continue,
+            }
             let mut parts = rest.splitn(4, '\t');
             let (Some(id_raw), Some(ts_raw), Some(url_raw), Some(title_raw)) =
                 (parts.next(), parts.next(), parts.next(), parts.next())
@@ -491,6 +539,7 @@ impl BrowsingHistory {
         let mut history = Self {
             next_id: max_id.saturating_add(1).max(1),
             entries,
+            suppressed_autocomplete_urls,
         };
         history.sort_newest_first();
         history

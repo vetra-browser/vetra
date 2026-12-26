@@ -67,6 +67,7 @@ impl VetraWindow {
             || self.is_page_submenu_open(cx)
             || self.is_nav_history_menu_open(cx)
             || self.is_toolbar_context_menu_open(cx)
+            || self.is_address_suggestions_open(cx)
     }
 
     pub(super) fn close_menu_popup(&mut self, cx: &mut Context<Self>) {
@@ -185,6 +186,7 @@ impl VetraWindow {
         self.close_page_context_menu(true, cx);
         self.close_nav_history_menu(cx);
         self.close_toolbar_context_menu(cx);
+        self.close_address_suggestions(true, cx);
     }
 
     pub(super) fn dismiss_all_popup_menus_from_outside_click(&mut self, cx: &mut Context<Self>) {
@@ -243,7 +245,9 @@ impl VetraWindow {
                             let inside_any = view
                                 .active_popup_hwnds
                                 .iter()
-                                .any(|&h| h != 0 && is_point_inside_hwnd_rect(h, cx_px, cy_px));
+                                .any(|&h| h != 0 && is_point_inside_hwnd_rect(h, cx_px, cy_px))
+                                || (view.is_address_suggestions_open(cx)
+                                    && view.is_screen_point_inside_address_bar(cx_px, cy_px));
                             if !inside_any {
                                 view.dismiss_all_popup_menus_from_outside_click(cx);
                                 return false;

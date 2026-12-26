@@ -467,6 +467,35 @@ impl VetraWindow {
         cx.notify();
     }
 
+    pub(super) fn set_address_bar_history_suggestions(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.address_bar_history_suggestions == enabled {
+            return;
+        }
+        self.settings.address_bar_history_suggestions = enabled;
+        if !enabled {
+            self.close_address_suggestions(false, cx);
+        }
+        self.persist_and_sync_settings(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_address_bar_inline_autocomplete(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.address_bar_inline_autocomplete == enabled {
+            return;
+        }
+        self.settings.address_bar_inline_autocomplete = enabled;
+        self.persist_and_sync_settings(cx);
+        cx.notify();
+    }
+
     pub(super) fn set_animations(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.settings.animations == enabled {
             return;
@@ -503,6 +532,7 @@ impl VetraWindow {
     }
 
     pub(super) fn prepare_for_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_address_suggestions(true, cx);
         if self.settings_slider_dragging {
             self.settings_slider_dragging = false;
             self.flush_settings_now();

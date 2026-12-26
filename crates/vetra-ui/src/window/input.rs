@@ -30,6 +30,7 @@ impl VetraWindow {
         if let Some(toast) = self.fullscreen_toast_window {
             let _ = toast.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
+        self.sync_address_suggestions_palette(palette, cx);
     }
 
     pub(super) fn sync_dialog_shortcut_hints(&mut self, cx: &mut Context<Self>) {
@@ -117,6 +118,7 @@ impl VetraWindow {
                 self.fullscreen_toast_width_px = w;
             }
         }
+        self.sync_address_suggestions_shortcut_hint(cx);
     }
 
     pub(super) fn persist_and_sync_shortcuts(&mut self, cx: &mut Context<Self>) {
@@ -414,6 +416,11 @@ impl VetraWindow {
         self.address.focus_select_all(Instant::now());
         self.focus_handle.focus(window, cx);
         let _ = self.engine.focus_host();
+        if self.address.input.text().trim().is_empty() {
+            self.close_address_suggestions(true, cx);
+        } else {
+            self.refresh_address_suggestions(true, window, cx);
+        }
     }
 
     pub(super) fn dispatch_shortcut(&mut self, shortcut: &str) -> bool {
@@ -523,6 +530,11 @@ impl VetraWindow {
             }
             ShortcutAction::FocusAddressBar => {
                 self.focus_address_bar(window, cx);
+            }
+            ShortcutAction::DeleteAddressSuggestion => {
+                if self.address.focused {
+                    self.suppress_selected_address_suggestion(cx);
+                }
             }
             ShortcutAction::FindInPage => {
                 if let Some(page) = self.state.active_tab().and_then(|t| t.internal_page())
@@ -735,6 +747,10 @@ impl VetraWindow {
 
         let key_canonical = map_key_to_us_qwerty(&ks.key).unwrap_or_else(|| ks.key.to_lowercase());
 
+        if key_canonical == "escape" && self.address.focused && self.escape_address_suggestions(cx)
+        {
+            return;
+        }
         if key_canonical == "escape" && self.is_any_popup_menu_open(cx) {
             self.close_all_popup_menus(cx);
             cx.notify();
@@ -751,6 +767,26 @@ impl VetraWindow {
 
         // Address bar editing takes priority for text/selection/clipboard shortcuts.
         if self.address.focused {
+            if let Some(shortcut) = format_shortcut(ctrl, shift, alt, &key_canonical)
+                && self.settings.shortcuts.action_for_shortcut(&shortcut)
+                    == Some(ShortcutAction::DeleteAddressSuggestion)
+                && self.suppress_selected_address_suggestion(cx)
+            {
+                return;
+            }
+            if !ctrl && !alt && !shift {
+                let step = match key_canonical.as_str() {
+                    "down" => Some(1),
+                    "up" => Some(-1),
+                    _ => None,
+                };
+                if let Some(delta) = step
+                    && self.step_address_suggestion_selection(delta, cx)
+                {
+                    return;
+                }
+            }
+
             let outcome = self.address.handle_key_down(event, &key_canonical, cx);
             debug!(
                 field = "address",
@@ -764,11 +800,13 @@ impl VetraWindow {
             );
             match outcome {
                 TextInputKeyOutcome::Submitted => {
-                    let target = self.address.input.text().to_string();
+                    let target = self.resolve_address_bar_submit_target();
+                    self.close_address_suggestions(true, cx);
                     self.navigate_active(&target, cx);
                     return;
                 }
                 TextInputKeyOutcome::Escaped => {
+                    self.close_address_suggestions(true, cx);
                     self.address.blur();
                     if let Some(tab) = self.state.active_tab() {
                         self.address.input.set_text(address_bar_text_for_tab(tab));
@@ -776,7 +814,15 @@ impl VetraWindow {
                     cx.notify();
                     return;
                 }
-                TextInputKeyOutcome::Handled | TextInputKeyOutcome::TextChanged => {
+                TextInputKeyOutcome::TextChanged => {
+                    let suppress_inline = matches!(key_canonical.as_str(), "backspace" | "delete")
+                        || (ctrl && key_canonical == "x");
+                    self.refresh_address_suggestions(suppress_inline, window, cx);
+                    cx.notify();
+                    return;
+                }
+                TextInputKeyOutcome::Handled => {
+                    self.address_suggestions.inline_target_url = None;
                     cx.notify();
                     return;
                 }

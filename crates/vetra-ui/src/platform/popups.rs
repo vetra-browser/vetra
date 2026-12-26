@@ -609,6 +609,55 @@ pub(crate) fn resize_popup_hwnd(
     let _ = (hwnd_raw, width_logical, height_logical, scale_factor);
 }
 
+/// Synchronizes a popup `HWND`'s screen position and/or device-pixel dimensions in a single
+/// `SetWindowPos` call without activating or changing Z-order. Must only be called outside
+/// GPUI's `App` / `Window` borrow.
+pub(crate) fn sync_popup_hwnd_rect(
+    hwnd_raw: usize,
+    x_px: i32,
+    y_px: i32,
+    width_px: i32,
+    height_px: i32,
+    move_pos: bool,
+    resize: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        };
+
+        if hwnd_raw == 0 || (!move_pos && !resize) {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 || is_hwnd_quiesced_for_removal(hwnd) {
+                return;
+            }
+            let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+            if !move_pos {
+                flags |= SWP_NOMOVE;
+            }
+            if !resize {
+                flags |= SWP_NOSIZE;
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x_px,
+                y_px,
+                width_px.max(1),
+                height_px.max(1),
+                flags,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (hwnd_raw, x_px, y_px, width_px, height_px, move_pos, resize);
+}
+
 #[cfg(target_os = "windows")]
 const NOACTIVATE_ORIG_WNDPROC_PROP: &[u16] = &[
     b'V' as u16,

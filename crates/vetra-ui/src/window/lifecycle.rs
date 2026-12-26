@@ -330,6 +330,7 @@ impl VetraWindow {
             self.chrome_reveal_started_at = None;
             self.select_state.dismiss();
             self.address.blur();
+            self.close_address_suggestions(true, cx);
             if let Some(existing) = self.menu_window.take() {
                 let _ = existing.update(cx, |_, win, _| {
                     remove_gpui_window_cleanly(win);

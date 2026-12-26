@@ -98,11 +98,22 @@ fn compose_canonical_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> 
     parts.join("+")
 }
 
+fn is_valid_browser_shortcut_chord(
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    canonical_key: &str,
+) -> bool {
+    ctrl || alt
+        || is_function_key(canonical_key)
+        || (shift && matches!(canonical_key, "delete" | "backspace" | "insert"))
+}
+
 /// Formats a keyboard event into a canonical lowercased shortcut (e.g. `"ctrl+shift+b"`, `"f9"`).
 /// Returns `None` for unmodified non-function keys so ordinary typing is never treated as a hotkey.
 pub fn format_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<String> {
     let canonical_key = map_key_to_us_qwerty(key)?;
-    if !ctrl && !alt && !is_function_key(&canonical_key) {
+    if !is_valid_browser_shortcut_chord(ctrl, shift, alt, &canonical_key) {
         return None;
     }
     Some(compose_canonical_shortcut(ctrl, shift, alt, &canonical_key))
@@ -174,10 +185,11 @@ pub fn normalize_shortcut(raw: &str) -> Option<String> {
 }
 
 /// Parses a shortcut intended as a browser-level hotkey, rejecting unmodified typing keys
-/// (such as bare `"t"` or `"Shift+T"`) while allowing `Ctrl`/`Alt` chords and `F1`–`F24`.
+/// (such as bare `"t"` or `"Shift+T"`) while allowing `Ctrl`/`Alt` chords, `F1`–`F24`,
+/// and `Shift+Delete` / `Shift+Backspace` / `Shift+Insert`.
 pub fn parse_browser_shortcut(raw: &str) -> Option<String> {
     let (ctrl, shift, alt, canonical_key) = parse_shortcut_parts(raw)?;
-    if !ctrl && !alt && !is_function_key(&canonical_key) {
+    if !is_valid_browser_shortcut_chord(ctrl, shift, alt, &canonical_key) {
         return None;
     }
     Some(compose_canonical_shortcut(ctrl, shift, alt, &canonical_key))
@@ -250,6 +262,7 @@ pub enum ShortcutAction {
     GoBack,
     GoForward,
     FocusAddressBar,
+    DeleteAddressSuggestion,
     FindInPage,
     ToggleFullscreen,
     OpenHistory,
@@ -312,6 +325,7 @@ impl ShortcutAction {
         Self::ReloadTab,
         Self::ReloadTabIgnoreCache,
         Self::FocusAddressBar,
+        Self::DeleteAddressSuggestion,
         Self::FindInPage,
         Self::ToggleFullscreen,
         Self::OpenHistory,
@@ -349,6 +363,7 @@ impl ShortcutAction {
             | Self::ReloadTab
             | Self::ReloadTabIgnoreCache
             | Self::FocusAddressBar
+            | Self::DeleteAddressSuggestion
             | Self::FindInPage
             | Self::ToggleFullscreen
             | Self::OpenHistory
@@ -389,6 +404,7 @@ impl ShortcutAction {
             Self::GoBack => "go_back",
             Self::GoForward => "go_forward",
             Self::FocusAddressBar => "focus_address_bar",
+            Self::DeleteAddressSuggestion => "delete_address_suggestion",
             Self::FindInPage => "find_in_page",
             Self::ToggleFullscreen => "toggle_fullscreen",
             Self::OpenHistory => "open_history",
@@ -439,6 +455,7 @@ impl ShortcutAction {
             Self::GoBack => &["alt+left"],
             Self::GoForward => &["alt+right"],
             Self::FocusAddressBar => &["ctrl+l", "alt+d", "f6"],
+            Self::DeleteAddressSuggestion => &["shift+delete"],
             Self::FindInPage => &["ctrl+f"],
             Self::ToggleFullscreen => &["f11"],
             Self::OpenHistory => &["ctrl+h"],
@@ -473,7 +490,7 @@ impl ShortcutAction {
     }
 
     pub const fn intercept_in_web_pages(self) -> bool {
-        !matches!(self, Self::FindInPage)
+        !matches!(self, Self::FindInPage | Self::DeleteAddressSuggestion)
     }
 
     pub const fn title(self, language: Language) -> &'static str {
@@ -496,6 +513,7 @@ impl ShortcutAction {
             Self::GoBack => s.shortcut_go_back,
             Self::GoForward => s.shortcut_go_forward,
             Self::FocusAddressBar => s.shortcut_focus_address_bar,
+            Self::DeleteAddressSuggestion => s.shortcut_delete_address_suggestion,
             Self::FindInPage => s.shortcut_find_in_page,
             Self::ToggleFullscreen => s.shortcut_toggle_fullscreen,
             Self::OpenHistory => s.shortcut_open_history,

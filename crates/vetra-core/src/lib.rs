@@ -18,9 +18,11 @@ pub mod url;
 
 pub use favicons::FaviconCache;
 pub use history::{
-    BrowsingHistory, CivilDate, CivilDateTime, DAY_MS, HOUR_MS, HistoryClearRange, HistoryDayGroup,
-    HistoryEntry, HistoryEntryId, HistoryRetention, civil_datetime_from_unix_ms, civil_from_days,
-    days_from_civil, format_history_day_heading, format_wall_time, is_recordable_history_url,
+    BrowsingHistory, CivilDate, CivilDateTime, DAY_MS, DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT,
+    HOUR_MS, HistoryClearRange, HistoryDayGroup, HistoryEntry, HistoryEntryId, HistoryRetention,
+    HistorySuggestion, InlineAutocomplete, civil_datetime_from_unix_ms, civil_from_days,
+    compute_inline_autocomplete, days_from_civil, format_history_day_heading,
+    format_suggestion_display_url, format_wall_time, is_recordable_history_url,
     local_day_start_unix_ms,
 };
 pub use i18n::{Language, UiStrings};

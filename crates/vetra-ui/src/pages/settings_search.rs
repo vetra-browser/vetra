@@ -84,6 +84,8 @@ pub(crate) struct SettingsSearchMatches {
     pub general_history_retention: bool,
     pub general_file: bool,
     pub search_engine_ids: Vec<String>,
+    pub address_bar_history_suggestions: bool,
+    pub address_bar_inline_autocomplete: bool,
     pub tabs_auto_hide: bool,
     pub tabs_min_width: bool,
     pub tabs_max_width: bool,
@@ -118,6 +120,10 @@ impl SettingsSearchMatches {
 
     pub fn has_search(&self) -> bool {
         !self.search_engine_ids.is_empty()
+    }
+
+    pub fn has_address_bar(&self) -> bool {
+        self.address_bar_history_suggestions || self.address_bar_inline_autocomplete
     }
 
     pub fn has_tabs_appearance(&self) -> bool {
@@ -160,7 +166,11 @@ impl SettingsSearchMatches {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.has_general() && !self.has_search() && !self.has_tabs() && !self.has_shortcuts()
+        !self.has_general()
+            && !self.has_search()
+            && !self.has_address_bar()
+            && !self.has_tabs()
+            && !self.has_shortcuts()
     }
 }
 
@@ -212,6 +222,7 @@ pub(crate) fn collect_settings_search_matches_with_links_and_engines(
 ) -> SettingsSearchMatches {
     let s = language.strings();
     let general_title = s.settings_section_general;
+    let address_bar_title = s.settings_section_address_bar;
     let tabs_title = s.settings_section_tabs;
     let shortcuts_title = s.settings_section_shortcuts;
 
@@ -352,6 +363,36 @@ pub(crate) fn collect_settings_search_matches_with_links_and_engines(
                 matched
             }
         },
+        address_bar_history_suggestions: settings_search_matches(
+            query,
+            &[
+                address_bar_title,
+                s.settings_address_bar_history_suggestions_title,
+                s.settings_address_bar_history_suggestions_description,
+                "autocomplete",
+                "suggestions",
+                "dropdown",
+                "url",
+                "history",
+                "автодополнение",
+                "подсказки",
+                "выпадающий список",
+                "история",
+            ],
+        ),
+        address_bar_inline_autocomplete: settings_search_matches(
+            query,
+            &[
+                address_bar_title,
+                s.settings_address_bar_inline_autocomplete_title,
+                s.settings_address_bar_inline_autocomplete_description,
+                "inline",
+                "autocomplete",
+                "autofill",
+                "автоподстановка",
+                "автодополнение",
+            ],
+        ),
         tabs_auto_hide: settings_search_matches(
             query,
             &[

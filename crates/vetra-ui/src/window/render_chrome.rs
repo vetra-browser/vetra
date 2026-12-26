@@ -1964,12 +1964,17 @@ impl VetraWindow {
                             this.history_search.blur();
                             this.focus_handle.focus(window, cx);
                             let _ = this.engine.focus_host();
+                            let was_focused = this.address.focused;
+                            this.address_suggestions.inline_target_url = None;
                             this.address.handle_mouse_down(
                                 f32::from(event.position.x),
                                 event.click_count,
                                 event.modifiers.shift,
                                 Instant::now(),
                             );
+                            if !was_focused && !this.address.input.text().trim().is_empty() {
+                                this.refresh_address_suggestions(true, window, cx);
+                            }
                             cx.notify();
                         });
 

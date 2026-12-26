@@ -61,6 +61,7 @@ impl VetraWindow {
             self.customize_toolbar_started_at = Some(Instant::now());
             self.bump_animation_pacing();
             self.address.blur();
+            self.close_address_suggestions(true, cx);
             self.nav_press_state = None;
             *self.nav_hold_task.borrow_mut() = None;
             let _ = self.engine.focus_host();

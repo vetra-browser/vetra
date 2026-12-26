@@ -1,8 +1,15 @@
+mod address_suggestions;
 mod customize;
 mod menus;
 mod modal;
 mod page_menu;
 mod toast;
+
+pub use address_suggestions::{
+    ADDRESS_SUGGESTIONS_GAP_BELOW_BAR_PX, ADDRESS_SUGGESTIONS_MIN_WIDTH_PX,
+    ADDRESS_SUGGESTIONS_SLIDE_OFFSET_PX, AddressSuggestionRow, AddressSuggestionsPopupView,
+    address_suggestions_popup_height,
+};
 
 pub use customize::{
     CUSTOMIZE_TOOLBAR_PALETTE_WIDTH, CustomizeToolbarBarView, MenuButtonIconConfig,
@@ -50,6 +57,13 @@ mod tests {
     #[test]
     fn main_menu_popup_height_accounts_for_nine_items_and_three_dividers() {
         assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(9, 3));
+    }
+
+    #[test]
+    fn address_suggestions_popup_height_scales_with_row_count() {
+        assert_eq!(super::address_suggestions_popup_height(0), 0.0);
+        assert_eq!(super::address_suggestions_popup_height(1), 46.0);
+        assert_eq!(super::address_suggestions_popup_height(3), 118.0);
     }
 
     #[test]

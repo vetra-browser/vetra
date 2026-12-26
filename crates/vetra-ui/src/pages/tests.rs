@@ -37,7 +37,7 @@ fn about_page_header_includes_app_icon_matched_to_heading_block() {
                 version: "0.1.0".to_string(),
                 author_label: APP_AUTHOR_LABEL.to_string(),
                 engine_display: "CEF 158.0.7+g8900448 (Chromium 158.0.8127.108)".to_string(),
-                profile_dir: "D:\\Projects\\Vetra\\profile".to_string(),
+                profile_dir: "C:\\Vetra\\profile".to_string(),
             },
             AboutPageActions {
                 on_open_author_url: Box::new(|_, _, _| {}),
@@ -61,7 +61,7 @@ fn about_page_rows_include_version_author_engine_license_profile_and_move_cef_so
         version: "0.1.0".to_string(),
         author_label: APP_AUTHOR_LABEL.to_string(),
         engine_display: "CEF 158.0.7+g8900448 (Chromium 158.0.8127.108)".to_string(),
-        profile_dir: "D:\\Projects\\Vetra\\profile".to_string(),
+        profile_dir: "C:\\Vetra\\profile".to_string(),
     };
     let ru_rows = about_page_row_specs(&ru_data);
     assert_eq!(
@@ -84,12 +84,12 @@ fn about_page_rows_include_version_author_engine_license_profile_and_move_cef_so
             },
             AboutRowSpec {
                 label: "Лицензия:",
-                value: "MIT OR Apache-2.0".to_string(),
+                value: "GPL-3.0".to_string(),
                 action: AboutRowAction::None,
             },
             AboutRowSpec {
                 label: "Профиль:",
-                value: "D:\\Projects\\Vetra\\profile".to_string(),
+                value: "C:\\Vetra\\profile".to_string(),
                 action: AboutRowAction::ProfileDir,
             },
         ]
@@ -282,6 +282,8 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                             keyword: crate::pages::SearchEngineFieldView::empty(Instant::now()),
                             url: crate::pages::SearchEngineFieldView::empty(Instant::now()),
                         },
+                        address_bar_history_suggestions: true,
+                        address_bar_inline_autocomplete: false,
                         animations: true,
                         system_window_frame: false,
                         restore_previous_tabs: true,
@@ -331,6 +333,8 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         on_delete_search_engine: Box::new(|_, _, _| {}),
                         on_cancel_search_engine_edit: Box::new(|_, _, _| {}),
                         on_save_search_engine_edit: Box::new(|_, _, _| {}),
+                        on_toggle_address_bar_history_suggestions: Box::new(|_, _, _| {}),
+                        on_toggle_address_bar_inline_autocomplete: Box::new(|_, _, _| {}),
                         on_toggle_animations: Box::new(|_, _, _| {}),
                         on_toggle_system_window_frame: Box::new(|_, _, _| {}),
                         on_toggle_restore_tabs: Box::new(|_, _, _| {}),
@@ -839,4 +843,36 @@ fn settings_and_search_engine_card_geometry_keeps_compact_column_and_full_width_
         editor_inner_w >= 640.0 && name_input_w >= 420.0,
         "expected roomy full-width URL ({editor_inner_w}) and Name ({name_input_w}) fields"
     );
+}
+
+#[test]
+fn settings_search_finds_address_bar_section_and_autocomplete_toggles() {
+    let shortcuts = ShortcutBindings::default();
+    let ru_dropdown = collect_settings_search_matches(
+        "подсказки из истории",
+        Language::Russian,
+        "settings.cfg",
+        &shortcuts,
+    );
+    assert!(ru_dropdown.has_address_bar());
+    assert!(ru_dropdown.address_bar_history_suggestions);
+
+    let ru_inline = collect_settings_search_matches(
+        "автоподстановка",
+        Language::Russian,
+        "settings.cfg",
+        &shortcuts,
+    );
+    assert!(ru_inline.has_address_bar());
+    assert!(ru_inline.address_bar_inline_autocomplete);
+
+    let en_section = collect_settings_search_matches(
+        "Address bar",
+        Language::English,
+        "settings.cfg",
+        &shortcuts,
+    );
+    assert!(en_section.has_address_bar());
+    assert!(en_section.address_bar_history_suggestions);
+    assert!(en_section.address_bar_inline_autocomplete);
 }

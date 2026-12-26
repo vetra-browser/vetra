@@ -1,3 +1,4 @@
+mod address_suggestions;
 mod drag;
 mod hub;
 mod input;
@@ -14,6 +15,7 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 
+use address_suggestions::AddressSuggestionsState;
 #[cfg(test)]
 use drag::CustomizeParentGeometryKey;
 use hub::*;
@@ -1073,6 +1075,7 @@ struct VetraWindow {
     tab_submenu_hwnd: usize,
     tab_submenu_timer_gen: u64,
     page_context_menu: PageContextMenuState,
+    address_suggestions: AddressSuggestionsState,
     pending_adopt_transfer_tab: Rc<Cell<Option<TabId>>>,
     is_popup_window: bool,
     nav_back_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -1430,6 +1433,9 @@ impl VetraWindow {
             let win_phys = window_physical_size(window);
             let hwnd_raw = this.window_hwnd.load(Ordering::Relaxed);
             let next_bounds_state = (win_phys, is_hwnd_minimized(hwnd_raw), window.is_maximized());
+            if this.is_address_suggestions_open(cx) {
+                this.close_address_suggestions(true, cx);
+            }
             if this.last_observed_bounds_state != next_bounds_state {
                 this.last_observed_bounds_state = next_bounds_state;
                 if !next_bounds_state.1 {
@@ -1637,6 +1643,7 @@ impl VetraWindow {
             tab_submenu_hwnd: 0,
             tab_submenu_timer_gen: 0,
             page_context_menu: PageContextMenuState::default(),
+            address_suggestions: AddressSuggestionsState::default(),
             pending_adopt_transfer_tab: Rc::new(Cell::new(pending_adopt_transfer_tab_id)),
             is_popup_window,
             nav_back_btn_bounds: Rc::new(RefCell::new(None)),

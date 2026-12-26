@@ -62,6 +62,17 @@ impl TextInputState {
         self.anchor = len;
     }
 
+    pub fn set_text_with_selection(
+        &mut self,
+        text: impl Into<String>,
+        anchor: usize,
+        cursor: usize,
+    ) {
+        self.text = sanitize_single_line(&text.into());
+        self.anchor = self.clamp_to_char_boundary(anchor);
+        self.cursor = self.clamp_to_char_boundary(cursor);
+    }
+
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.cursor = self.text.len();

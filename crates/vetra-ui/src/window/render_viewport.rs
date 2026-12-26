@@ -471,6 +471,12 @@ impl VetraWindow {
                             .clone(),
                         search_engine_items,
                         search_engine_editor,
+                        address_bar_history_suggestions: self
+                            .settings
+                            .address_bar_history_suggestions,
+                        address_bar_inline_autocomplete: self
+                            .settings
+                            .address_bar_inline_autocomplete,
                         animations: self.settings.animations,
                         system_window_frame: self.settings.system_window_frame,
                         restore_previous_tabs: self.settings.restore_previous_tabs,
@@ -717,6 +723,22 @@ impl VetraWindow {
                             this.focus_handle.focus(window, cx);
                             let _ = this.save_search_engine_edit(cx);
                         })),
+                        on_toggle_address_bar_history_suggestions: Box::new(cx.listener(
+                            |this, _, _, cx| {
+                                this.set_address_bar_history_suggestions(
+                                    !this.settings.address_bar_history_suggestions,
+                                    cx,
+                                );
+                            },
+                        )),
+                        on_toggle_address_bar_inline_autocomplete: Box::new(cx.listener(
+                            |this, _, _, cx| {
+                                this.set_address_bar_inline_autocomplete(
+                                    !this.settings.address_bar_inline_autocomplete,
+                                    cx,
+                                );
+                            },
+                        )),
                         on_toggle_animations: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_animations(!this.settings.animations, cx);
                         })),
@@ -1198,6 +1220,9 @@ impl Render for VetraWindow {
         }
         self.reconcile_content_fullscreen_with_active_tab();
         self.sync_window_fullscreen(window, cx);
+        if !self.address.focused && self.is_address_suggestions_open(cx) {
+            self.close_address_suggestions(false, cx);
+        }
         self.sync_window_title(window);
         if self.window_hwnd.load(Ordering::Relaxed) == 0 {
             let hwnd = raw_window_hwnd_usize(window);

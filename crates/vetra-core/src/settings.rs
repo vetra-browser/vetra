@@ -272,6 +272,8 @@ impl MenuButtonIcon {
 pub struct AppSettings {
     pub language: Language,
     pub search_engines: SearchEngineCatalog,
+    pub address_bar_history_suggestions: bool,
+    pub address_bar_inline_autocomplete: bool,
     pub animations: bool,
     pub system_window_frame: bool,
     pub auto_hide_tabs: bool,
@@ -306,6 +308,8 @@ impl Default for AppSettings {
         Self {
             language: Language::default(),
             search_engines: SearchEngineCatalog::default(),
+            address_bar_history_suggestions: true,
+            address_bar_inline_autocomplete: true,
             animations: true,
             system_window_frame: false,
             auto_hide_tabs: false,
@@ -387,6 +391,14 @@ impl AppSettings {
                     if let Some(entry) = SearchEngineCatalog::parse_item_line(value) {
                         explicit_search_items.push(entry);
                     }
+                } else if key == "address_bar_history_suggestions"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.address_bar_history_suggestions = parsed;
+                } else if key == "address_bar_inline_autocomplete"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.address_bar_inline_autocomplete = parsed;
                 } else if key == "animations"
                     && let Ok(parsed) = parse_bool(value)
                 {
@@ -582,9 +594,11 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
-            "language = {}\nsearch_engine = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
+            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
             self.language.code(),
             self.search_engines.default_id(),
+            self.address_bar_history_suggestions,
+            self.address_bar_inline_autocomplete,
             self.animations,
             self.system_window_frame,
             self.auto_hide_tabs,
@@ -729,6 +743,8 @@ mod tests {
     fn defaults_to_english_animations_enabled_auto_hide_disabled_and_restore_tabs_enabled() {
         let settings = AppSettings::default();
         assert_eq!(settings.language, Language::English);
+        assert!(settings.address_bar_history_suggestions);
+        assert!(settings.address_bar_inline_autocomplete);
         assert!(settings.animations);
         assert!(!settings.system_window_frame);
         assert!(!settings.auto_hide_tabs);
@@ -890,6 +906,8 @@ mod tests {
             search_engines: super::SearchEngineCatalog::with_builtin_default(
                 super::SearchEngine::Google,
             ),
+            address_bar_history_suggestions: true,
+            address_bar_inline_autocomplete: true,
             animations: true,
             system_window_frame: true,
             auto_hide_tabs: true,
@@ -919,6 +937,8 @@ mod tests {
             shortcuts: super::ShortcutBindings::default(),
         };
         let en_text = en_enabled.serialize();
+        assert!(en_text.contains("address_bar_history_suggestions = true\n"));
+        assert!(en_text.contains("address_bar_inline_autocomplete = true\n"));
         assert!(en_text.contains("tab_min_width = auto\n"));
         assert!(en_text.contains("hide_back_when_empty = true\n"));
         assert!(en_text.contains("hide_forward_when_empty = false\n"));
@@ -929,6 +949,8 @@ mod tests {
             search_engines: super::SearchEngineCatalog::with_builtin_default(
                 super::SearchEngine::Yandex,
             ),
+            address_bar_history_suggestions: false,
+            address_bar_inline_autocomplete: false,
             animations: false,
             system_window_frame: false,
             auto_hide_tabs: false,
@@ -1073,12 +1095,12 @@ mod tests {
             resolve_profile_dir_from_env(
                 ProfileHostOs::Windows,
                 None,
-                Some(OsStr::new("C:\\Users\\alexw\\AppData\\Local")),
+                Some(OsStr::new("C:\\Users\\user\\AppData\\Local")),
                 None,
-                Some(OsStr::new("C:\\Users\\alexw")),
+                Some(OsStr::new("C:\\Users\\user")),
                 cwd,
             ),
-            PathBuf::from("C:\\Users\\alexw\\AppData\\Local")
+            PathBuf::from("C:\\Users\\user\\AppData\\Local")
                 .join("Vetra")
                 .join("profile")
         );
@@ -1089,10 +1111,10 @@ mod tests {
                 Some(OsStr::new("   ")),
                 None,
                 None,
-                Some(OsStr::new("C:\\Users\\alexw")),
+                Some(OsStr::new("C:\\Users\\user")),
                 cwd,
             ),
-            PathBuf::from("C:\\Users\\alexw")
+            PathBuf::from("C:\\Users\\user")
                 .join("AppData")
                 .join("Local")
                 .join("Vetra")
@@ -1105,10 +1127,10 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(OsStr::new("/Users/alex")),
+                Some(OsStr::new("/Users/user")),
                 cwd,
             ),
-            PathBuf::from("/Users/alex")
+            PathBuf::from("/Users/user")
                 .join("Library")
                 .join("Application Support")
                 .join("Vetra")
@@ -1120,11 +1142,11 @@ mod tests {
                 ProfileHostOs::LinuxOrOther,
                 None,
                 None,
-                Some(OsStr::new("/home/alex/.xdg-data")),
-                Some(OsStr::new("/home/alex")),
+                Some(OsStr::new("/home/user/.xdg-data")),
+                Some(OsStr::new("/home/user")),
                 cwd,
             ),
-            PathBuf::from("/home/alex/.xdg-data")
+            PathBuf::from("/home/user/.xdg-data")
                 .join("vetra")
                 .join("profile")
         );
@@ -1135,10 +1157,10 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(OsStr::new("/home/alex")),
+                Some(OsStr::new("/home/user")),
                 cwd,
             ),
-            PathBuf::from("/home/alex")
+            PathBuf::from("/home/user")
                 .join(".local")
                 .join("share")
                 .join("vetra")
@@ -1149,9 +1171,9 @@ mod tests {
             resolve_profile_dir_from_env(
                 ProfileHostOs::Windows,
                 Some(OsStr::new("D:\\portable\\my-profile")),
-                Some(OsStr::new("C:\\Users\\alexw\\AppData\\Local")),
+                Some(OsStr::new("C:\\Users\\user\\AppData\\Local")),
                 None,
-                Some(OsStr::new("C:\\Users\\alexw")),
+                Some(OsStr::new("C:\\Users\\user")),
                 cwd,
             ),
             PathBuf::from("D:\\portable\\my-profile")
@@ -1385,6 +1407,7 @@ mod tests {
                 ShortcutAction::ReloadTab,
                 ShortcutAction::ReloadTabIgnoreCache,
                 ShortcutAction::FocusAddressBar,
+                ShortcutAction::DeleteAddressSuggestion,
                 ShortcutAction::FindInPage,
                 ShortcutAction::ToggleFullscreen,
                 ShortcutAction::OpenHistory,

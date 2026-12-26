@@ -891,6 +891,7 @@ impl VetraWindow {
             if let Some(tab) = self.state.active_tab() {
                 self.address.input.set_text(address_bar_text_for_tab(tab));
                 self.address.blur();
+                self.close_address_suggestions(true, cx);
             }
             self.sync_active_tab_with_engine();
             if let Some(active_id) = self.state.active_tab
@@ -1752,6 +1753,7 @@ impl VetraWindow {
         };
         self.address.input.set_text(display_text);
         self.address.blur();
+        self.close_address_suggestions(true, cx);
         if let Some(active_id) = self.state.active_tab {
             self.navigate_tab_normalized(active_id, url, Some(cx));
         }
