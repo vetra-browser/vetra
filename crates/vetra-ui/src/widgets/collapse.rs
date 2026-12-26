@@ -137,6 +137,8 @@ pub struct AnimatedCollapse {
     open: bool,
     top_gap_px: f32,
     fast: bool,
+    animate_on_mount: bool,
+    on_settled_closed: Option<Box<dyn FnOnce()>>,
     builder: Option<Box<dyn FnOnce() -> AnyElement>>,
 }
 
@@ -151,6 +153,8 @@ impl AnimatedCollapse {
             open,
             top_gap_px: 0.0,
             fast: false,
+            animate_on_mount: false,
+            on_settled_closed: None,
             builder: Some(Box::new(move || builder().into_any_element())),
         }
     }
@@ -163,6 +167,18 @@ impl AnimatedCollapse {
     /// Uses a crisp ~135ms critically damped spring with no slow ramp lag (ideal for live search filtering).
     pub fn fast(mut self, fast: bool) -> Self {
         self.fast = fast;
+        self
+    }
+
+    /// Starts collapsed on first mount and expands smoothly when `open == true`.
+    pub fn animate_on_mount(mut self, animate: bool) -> Self {
+        self.animate_on_mount = animate;
+        self
+    }
+
+    /// Invoked once when the collapse animation finishes settling at `0px`.
+    pub fn on_settled_closed(mut self, callback: impl FnOnce() + 'static) -> Self {
+        self.on_settled_closed = Some(Box::new(callback));
         self
     }
 }
@@ -190,16 +206,18 @@ impl Element for AnimatedCollapse {
         let open = self.open;
         let top_gap_px = self.top_gap_px;
         let fast = self.fast;
+        let animate_on_mount = self.animate_on_mount;
 
         window.with_element_state(
             global_id.expect("AnimatedCollapse has ElementId"),
             |state: Option<(CollapseMotionState, Rc<Cell<Option<f32>>>)>, window| {
                 let now = Instant::now();
                 let (mut motion, cell) = state.unwrap_or_else(|| {
+                    let initial_open = if animate_on_mount { false } else { open };
                     let m = if fast {
-                        CollapseMotionState::new_fast(open, now)
+                        CollapseMotionState::new_fast(initial_open, now)
                     } else {
-                        CollapseMotionState::new(open, now)
+                        CollapseMotionState::new(initial_open, now)
                     };
                     (m, Rc::new(Cell::new(None)))
                 });
@@ -209,6 +227,9 @@ impl Element for AnimatedCollapse {
                 }
 
                 if !frame.should_render {
+                    if let Some(cb) = self.on_settled_closed.take() {
+                        cb();
+                    }
                     let style = Style {
                         size: Size {
                             width: relative(1.0).into(),
