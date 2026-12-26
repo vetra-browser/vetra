@@ -26,11 +26,13 @@
 7. **Context-Menu URL Guards & Download Filename Sanitization (`crates/vetra-core/src/{page_menu,url}.rs`, `crates/vetra-engine-cef/src/handlers/download.rs`)**:
    - `is_safe_openable_link_url` and `is_safe_openable_media_url` restrict context-menu tab/window opens to `http(s)://` (plus `data:image|video|audio/` for media previews), `view-source:` is excluded from `is_recordable_history_url`, and anonymous windows omit `Open in new window` so anonymous links cannot accidentally leak into regular profile windows.
    - `VetraDownloadHandler` sanitizes suggested download filenames via `sanitize_download_filename` (stripping path traversal, control characters, invalid Windows path characters, and reserved device stems `CON`/`PRN`/`AUX`/`NUL`/`COM1`..`9`/`LPT1`..`9`), prompts via the OS Save As dialog by default (`show_dialog = 1`), and persists zero download history to disk.
+8. **Site Permissions (`crates/vetra-core/src/permissions.rs`, `crates/vetra-engine-cef/src/handlers/permission.rs`, `crates/vetra-ui/src/{dialogs/permission_prompt.rs, window/permissions.rs, pages/settings_sites.rs}`)**:
+   - `VetraPermissionHandler` handles both `on_show_permission_prompt` (geolocation, notifications, clipboard, camera/mic, MIDI, sensors, etc.) and `on_request_media_access_permission` (`getUserMedia` / `getDisplayMedia`), always invoking `PermissionPromptCallback::cont` / `MediaAccessCallback::{cont,cancel}` outside `SharedState` locks and cancelling pending callbacks on tab unload, host detach, and `shutdown()`.
+   - Regular windows persist default policies and per-origin overrides to `profile/permissions.cfg` (with `0600` Unix permissions via `write_atomic`) and sync changes into Chromium's global `RequestContext::set_content_setting`; anonymous windows keep permissions strictly RAM-only in `WindowHub::anonymous_site_permissions` (never reading `permissions.cfg` and clearing when the last anonymous window closes). `SitePermission::ScreenCapture` never persists a permanent `Allow`.
 
 ## Future Security Requirements (When Implementing Upcoming Features)
 
-1. **Site Permissions & Download Warnings**:
-   - Implement explicit CEF `PermissionHandler` / `MediaAccessHandler` UI prompts with per-origin allow/deny/revoke state for camera, microphone, geolocation, notifications, clipboard, and screen capture.
+1. **Download Warnings**:
    - Add download-progress UI and explicit user warnings for executable download file types (`.exe`, `.msi`, `.bat`, `.ps1`, `.cmd`, `.scr`).
 2. **Container Isolation**:
    - Support persistent per-container CEF `RequestContext` partitions (separate cookie/storage jars per user-defined container) beyond the single ephemeral anonymous session.
