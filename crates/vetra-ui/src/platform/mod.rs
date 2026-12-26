@@ -44,8 +44,9 @@ pub(crate) use window::{
     get_window_client_origin_offset_px, get_window_outer_rect_px, is_hwnd_minimized,
     move_window_pos_no_resize, query_hwnd_minimized_state, raise_window_below,
     raw_window_hwnd_usize, request_system_window_move, restore_maximized_window_for_drag,
-    set_window_enabled, show_window_in_background_test_mode, sort_hwnds_by_z_order,
-    spawn_detached_restart, update_non_minimized_windows, window_controls_rect_contains_point,
+    set_window_cloaked, set_window_enabled, show_initial_window_at_z_order,
+    show_window_in_background_test_mode, sort_hwnds_by_z_order, spawn_detached_restart,
+    update_non_minimized_windows, window_controls_rect_contains_point,
 };
 #[cfg(target_os = "windows")]
 pub(crate) use window::{

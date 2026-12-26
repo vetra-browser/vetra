@@ -571,6 +571,7 @@ pub(crate) fn browser_window_options(
     system_window_frame: bool,
     background_test: bool,
     focus_window: bool,
+    defer_show: bool,
     title: impl Into<SharedString>,
 ) -> WindowOptions {
     let initial_window_bounds = resolved_initial_window.window_bounds;
@@ -578,9 +579,11 @@ pub(crate) fn browser_window_options(
     let open_minimized = resolved_initial_window.minimized;
     // On Windows, `gpui_platform_windows 0.3` shows `WindowBounds::Maximized` windows at their
     // un-maximized `rcNormalPosition` first and then calls asynchronous `ShowWindowAsync(SW_MAXIMIZE)`.
-    // Defer `show` on Windows for maximized/minimized windows so `SetWindowPlacement` applies the
-    // exact target state synchronously without an intermediate windowed frame or async focus race.
+    // Defer `show` on Windows for maximized/minimized windows (and during multi-window startup when
+    // `defer_show` is set) so `SetWindowPlacement` / `SetWindowPos` applies the exact target state
+    // and Z-order synchronously without intermediate frames or windows jumping over one another.
     let defer_win32_placement = cfg!(target_os = "windows") && (open_minimized || open_maximized);
+    let hide_initially = background_test || open_minimized || defer_show || defer_win32_placement;
     WindowOptions {
         window_bounds: Some(initial_window_bounds),
         display_id: resolved_initial_window.display_id,
@@ -594,8 +597,8 @@ pub(crate) fn browser_window_options(
         } else {
             WindowDecorations::Client
         }),
-        focus: !background_test && focus_window && !open_minimized,
-        show: !background_test && !open_minimized && !defer_win32_placement,
+        focus: !background_test && focus_window && !open_minimized && !defer_show,
+        show: !hide_initially,
         inactive_frame_interval: None,
         app_id: Some("vetra".to_string()),
         ..Default::default()

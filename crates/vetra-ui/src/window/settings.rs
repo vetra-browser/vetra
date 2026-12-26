@@ -649,6 +649,7 @@ impl VetraWindow {
             focus_address_bar,
             false,
             is_anonymous,
+            false,
             cx,
         )
         .detach();

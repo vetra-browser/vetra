@@ -4580,6 +4580,33 @@ fn startup_window_order_selects_top_non_minimized_window_and_preserves_tiebreak_
 }
 
 #[test]
+fn startup_insert_after_places_each_window_directly_at_its_target_z_slot() {
+    use super::hub::plan_startup_insert_after;
+
+    // First window shown always goes to HWND_TOP (`None`).
+    assert_eq!(plan_startup_insert_after(&[], (0, 0)), None);
+
+    // Win0 (z=0, hwnd=10) is already shown; Win1 (z=2, hwnd=20) inserts beneath Win0.
+    let shown = vec![((0, 0), 10)];
+    assert_eq!(plan_startup_insert_after(&shown, (2, 1)), Some(10));
+
+    // Win2 (z=1, hwnd=30) inserts between Win0 (z=0) and Win1 (z=2), directly beneath Win0.
+    let shown2 = vec![((0, 0), 10), ((2, 1), 20)];
+    assert_eq!(plan_startup_insert_after(&shown2, (1, 2)), Some(10));
+
+    // A window with a higher rank (smaller z) than all shown windows goes to HWND_TOP (`None`).
+    let shown_lower = vec![((1, 0), 10), ((2, 1), 20)];
+    assert_eq!(plan_startup_insert_after(&shown_lower, (0, 2)), None);
+
+    // Win3 (z=3) inserts beneath the lowest higher-Z shown window (z=2, hwnd=20).
+    assert_eq!(plan_startup_insert_after(&shown_lower, (3, 2)), Some(20));
+
+    // Tie-break by launch order when z ranks match.
+    let shown_tie = vec![((0, 0), 10), ((0, 1), 20)];
+    assert_eq!(plan_startup_insert_after(&shown_tie, (0, 2)), Some(20));
+}
+
+#[test]
 fn browser_and_popup_window_options_disable_inactive_frame_throttle() {
     use super::{
         APP_NAME, ResolvedInitialWindow, browser_window_options, popup_overlay_window_options,
@@ -4605,6 +4632,7 @@ fn browser_and_popup_window_options_disable_inactive_frame_throttle() {
         false,
         false,
         true,
+        false,
         APP_NAME,
     );
     assert_eq!(browser_opts.inactive_frame_interval, None);
@@ -4622,6 +4650,21 @@ fn browser_and_popup_window_options_disable_inactive_frame_throttle() {
     );
     assert!(browser_opts.focus);
     assert!(browser_opts.show);
+
+    let deferred_opts = browser_window_options(
+        ResolvedInitialWindow {
+            window_bounds: WindowBounds::Windowed(sample_rect),
+            display_id: None,
+            minimized: false,
+        },
+        false,
+        false,
+        true,
+        true,
+        APP_NAME,
+    );
+    assert!(!deferred_opts.focus);
+    assert!(!deferred_opts.show);
 
     let popup_opts = popup_overlay_window_options(
         bounds(point(px(40.0), px(60.0)), size(px(240.0), px(180.0))),

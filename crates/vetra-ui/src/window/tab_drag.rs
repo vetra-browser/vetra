@@ -585,6 +585,7 @@ impl VetraWindow {
             false,
             false,
             is_anonymous,
+            false,
             cx,
         );
 

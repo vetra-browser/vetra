@@ -431,6 +431,17 @@ pub(super) fn plan_startup_window_order(
     (ordered.first().copied(), ordered)
 }
 
+pub(super) fn plan_startup_insert_after(
+    shown_non_minimized: &[((usize, usize), usize)],
+    target_key: (usize, usize),
+) -> Option<usize> {
+    shown_non_minimized
+        .iter()
+        .filter(|&&(key, hwnd)| key < target_key && hwnd != 0)
+        .max_by_key(|&&(key, _)| key)
+        .map(|&(_, hwnd)| hwnd)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open_browser_window(
     hub: Rc<RefCell<WindowHub>>,
@@ -446,6 +457,7 @@ pub(super) fn open_browser_window(
     focus_address_bar: bool,
     is_popup_window: bool,
     is_anonymous: bool,
+    defer_show: bool,
     cx: &mut App,
 ) -> gpui::Task<Option<usize>> {
     let (
@@ -507,6 +519,7 @@ pub(super) fn open_browser_window(
             system_window_frame,
             background_test,
             focus_window,
+            defer_show,
             initial_title,
         ),
         move |window, cx| {
@@ -587,6 +600,13 @@ pub(super) fn open_browser_window(
                     view.refresh_tracked_window_placement(window, cx);
                     view.stage_unsaved_session_snapshot(Instant::now());
                 });
+            } else if defer_show {
+                let _ = handle.update(cx, |view, window, cx| {
+                    view.stage_unsaved_session_snapshot(Instant::now());
+                    view.pending_paint_flush.store(true, Ordering::Release);
+                    window.refresh();
+                    cx.notify();
+                });
             } else if open_maximized {
                 ensure_initial_window_maximized(hwnd_raw, initial_window_bounds, scale_factor);
                 let _ = handle.update(cx, |view, window, cx| {
@@ -610,14 +630,26 @@ pub(super) fn open_browser_window(
                     cx.notify();
                 });
             }
-            if !background_test && !open_minimized && paint_immediately {
+            if !defer_show && !background_test && !open_minimized && paint_immediately {
                 flush_window_paint_now(hwnd_raw);
             }
-            if !background_test && focus_after_restart && !open_minimized {
-                let _ = handle.update(cx, |_, _, cx| {
-                    cx.activate(true);
+            if !defer_show && !background_test && !open_minimized {
+                if focus_after_restart {
+                    let _ = handle.update(cx, |_, _, cx| {
+                        cx.activate(true);
+                    });
+                    bring_restarted_window_to_front(hwnd_raw);
+                } else if focus_window {
+                    activate_browser_window(hwnd_raw);
+                }
+            }
+            if !defer_show && !background_test && !open_minimized && focus_window {
+                let _ = handle.update(cx, |view, window, cx| {
+                    view.focus_handle.focus(window, cx);
+                    if view.address.focused {
+                        let _ = view.engine.focus_host();
+                    }
                 });
-                bring_restarted_window_to_front(hwnd_raw);
             }
             tracing::debug!(
                 ?host_id,
@@ -1035,15 +1067,17 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             .collect();
         let (top_launch_idx, _) = plan_startup_window_order(&order_inputs);
         let any_non_minimized = top_launch_idx.is_some();
-        let total_launch_count = windows_to_launch.len();
 
         if let Some((first_win, first_urls, first_bounds)) = windows_to_launch.pop_front() {
+            let is_multi_window = !windows_to_launch.is_empty();
             let first_minimized = first_bounds.minimized;
+            let first_maximized = matches!(first_bounds.window_bounds, WindowBounds::Maximized(_));
             let first_z_order = first_win
                 .as_ref()
                 .and_then(|w| w.window.as_ref())
                 .and_then(|p| p.z_order);
             let first_is_top = top_launch_idx == Some(0);
+            let first_defer_show = is_multi_window && !background_test && !first_minimized;
             let first_task = open_browser_window(
                 hub.clone(),
                 first_win,
@@ -1053,31 +1087,55 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                 background_test,
                 persist_window_test,
                 first_is_top,
-                first_is_top || total_launch_count == 1,
-                focus_after_restart && windows_to_launch.is_empty(),
+                first_is_top || !is_multi_window,
+                focus_after_restart && !is_multi_window,
                 false,
                 false,
                 false,
+                first_defer_show,
                 cx,
             );
-            if windows_to_launch.is_empty() {
+            if !is_multi_window {
                 first_task.detach();
             } else {
                 cx.spawn(async move |cx| {
+                    struct PendingStartupWindow {
+                        order_idx: usize,
+                        saved_z: Option<usize>,
+                        hwnd: usize,
+                        resolved: ResolvedInitialWindow,
+                        is_maximized: bool,
+                        is_top: bool,
+                        defer_show: bool,
+                    }
+
+                    let mut pending_windows: Vec<PendingStartupWindow> = Vec::new();
                     let first_hwnd = first_task.await;
-                    let mut restack_entries: Vec<(usize, usize, usize)> = Vec::new();
                     if !first_minimized && let Some(hwnd) = first_hwnd {
-                        restack_entries.push((first_z_order.unwrap_or(usize::MAX), 0, hwnd));
+                        pending_windows.push(PendingStartupWindow {
+                            order_idx: 0,
+                            saved_z: first_z_order,
+                            hwnd,
+                            resolved: first_bounds,
+                            is_maximized: first_maximized,
+                            is_top: first_is_top,
+                            defer_show: first_defer_show,
+                        });
                     }
                     for (order_idx, (restored_win, urls, resolved_initial_window)) in
                         (1usize..).zip(windows_to_launch)
                     {
                         let is_minimized = resolved_initial_window.minimized;
+                        let is_maximized = matches!(
+                            resolved_initial_window.window_bounds,
+                            WindowBounds::Maximized(_)
+                        );
                         let saved_z = restored_win
                             .as_ref()
                             .and_then(|w| w.window.as_ref())
                             .and_then(|p| p.z_order);
                         let is_top = top_launch_idx == Some(order_idx);
+                        let defer_show = !background_test && !is_minimized;
                         let next_task = cx.update(|app| {
                             open_browser_window(
                                 hub.clone(),
@@ -1093,41 +1151,107 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                                 false,
                                 false,
                                 false,
+                                defer_show,
                                 app,
                             )
                         });
                         let next_hwnd = next_task.await;
                         if !is_minimized && let Some(hwnd) = next_hwnd {
-                            restack_entries.push((saved_z.unwrap_or(usize::MAX), order_idx, hwnd));
+                            pending_windows.push(PendingStartupWindow {
+                                order_idx,
+                                saved_z,
+                                hwnd,
+                                resolved: resolved_initial_window,
+                                is_maximized,
+                                is_top,
+                                defer_show,
+                            });
                         }
                     }
-                    if !background_test && !restack_entries.is_empty() {
+                    if !pending_windows.is_empty() {
+                        // Snapshot `(hwnd, handle)` while releasing `hub.borrow()` immediately
+                        // before any `handle.update(...)` or synchronous Win32 window message.
+                        let handle_lookup: HashMap<usize, WindowHandle<VetraWindow>> = {
+                            let guard = hub.borrow();
+                            guard
+                                .windows
+                                .iter()
+                                .map(|entry| (entry.hwnd_raw, entry.handle))
+                                .collect()
+                        };
+
+                        let mut cloaked_hwnds: Vec<usize> = Vec::new();
+                        let mut shown_non_minimized: Vec<((usize, usize), usize)> =
+                            Vec::with_capacity(pending_windows.len());
+                        let mut restack_entries: Vec<(usize, usize, usize)> =
+                            Vec::with_capacity(pending_windows.len());
+                        for item in &pending_windows {
+                            let target_key = (item.saved_z.unwrap_or(usize::MAX), item.order_idx);
+                            if !background_test && item.defer_show {
+                                if !item.is_top {
+                                    set_window_cloaked(item.hwnd, true);
+                                    cloaked_hwnds.push(item.hwnd);
+                                }
+                                let insert_after =
+                                    plan_startup_insert_after(&shown_non_minimized, target_key);
+                                let scale_factor = handle_lookup
+                                    .get(&item.hwnd)
+                                    .and_then(|h| h.update(cx, |_, win, _| win.scale_factor()).ok())
+                                    .unwrap_or(1.0);
+                                show_initial_window_at_z_order(
+                                    item.hwnd,
+                                    item.resolved.window_bounds,
+                                    scale_factor,
+                                    item.is_maximized,
+                                    insert_after,
+                                    item.is_top && !focus_after_restart,
+                                );
+                                shown_non_minimized.push((target_key, item.hwnd));
+                            }
+                            restack_entries.push((target_key.0, item.order_idx, item.hwnd));
+                        }
+
                         restack_entries.sort_by_key(|&(z, idx, _)| (z, idx));
                         let ordered_hwnds: Vec<usize> =
                             restack_entries.into_iter().map(|(_, _, h)| h).collect();
-                        if focus_after_restart {
-                            cx.update(|app| app.activate(true));
+                        if !background_test {
+                            if focus_after_restart {
+                                cx.update(|app| app.activate(true));
+                            }
+                            apply_window_z_order(&ordered_hwnds, focus_after_restart);
                         }
-                        apply_window_z_order(&ordered_hwnds, focus_after_restart);
-                        let handles_to_refresh: Vec<WindowHandle<VetraWindow>> = hub
-                            .borrow()
-                            .windows
-                            .iter()
-                            .filter(|entry| {
-                                !entry.snapshot.window.as_ref().is_some_and(|w| w.minimized)
-                            })
-                            .map(|entry| entry.handle)
-                            .collect();
-                        for h in handles_to_refresh {
-                            let _ = h.update(cx, |view, win, cx| {
-                                view.pending_paint_flush.store(true, Ordering::Release);
-                                view.stage_unsaved_session_snapshot(Instant::now());
-                                win.refresh();
-                                cx.notify();
-                            });
-                        }
+
+                        let top_hwnd = ordered_hwnds.first().copied();
                         for &hwnd_raw in &ordered_hwnds {
-                            flush_window_paint_now(hwnd_raw);
+                            if let Some(&handle) = handle_lookup.get(&hwnd_raw) {
+                                let is_top_window = top_hwnd == Some(hwnd_raw);
+                                let _ = handle.update(cx, |view, win, cx| {
+                                    view.refresh_tracked_window_placement(win, cx);
+                                    view.pending_paint_flush.store(true, Ordering::Release);
+                                    view.stage_unsaved_session_snapshot(Instant::now());
+                                    if is_top_window {
+                                        view.focus_handle.focus(win, cx);
+                                        if view.address.focused {
+                                            let _ = view.engine.focus_host();
+                                        }
+                                    }
+                                    win.refresh();
+                                    cx.notify();
+                                });
+                            }
+                        }
+                        if !background_test {
+                            if let Some(top) = top_hwnd {
+                                flush_window_paint_now(top);
+                            }
+                            for hwnd_raw in cloaked_hwnds {
+                                set_window_cloaked(hwnd_raw, false);
+                            }
+                            for &hwnd_raw in &ordered_hwnds {
+                                if Some(hwnd_raw) != top_hwnd {
+                                    flush_window_paint_now(hwnd_raw);
+                                }
+                            }
                         }
                     }
                 })
