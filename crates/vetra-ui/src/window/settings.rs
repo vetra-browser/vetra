@@ -21,6 +21,7 @@ impl VetraWindow {
                 || self.about_smooth_scroll.borrow().active
                 || self.credits_smooth_scroll.borrow().active
                 || self.closing_tab_submenu_window.is_some()
+                || self.closing_confirm_window.is_some()
                 || self.page_context_menu.closing_window.is_some()
                 || self.page_context_menu.closing_submenu_window.is_some())
     }

@@ -87,13 +87,12 @@ fn configure_popup_hwnd_common(
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DwmSetWindowAttribute,
     };
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, HWND_BOTTOM, HWND_NOTOPMOST,
         HWND_TOP, HWND_TOPMOST, IsWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WS_BORDER,
-        WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_BORDER, WS_CAPTION, WS_EX_APPWINDOW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
 
     if hwnd_raw == 0 {
@@ -240,6 +239,10 @@ fn configure_popup_hwnd_common(
                 );
             }
             PopupHwndKind::OwnedModalDialog { .. } => {
+                // Keep the owned modal hidden while stripping `WS_OVERLAPPED` frame bits and
+                // resizing from `CW_USEDEFAULT` to exact dialog pixel dimensions so GPUI's
+                // `WM_SIZE` swapchain resize completes invisibly before `show_and_focus_owned_modal_dialog_hwnd`
+                // reveals Frame 0.
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_TOP,
@@ -247,10 +250,8 @@ fn configure_popup_hwnd_common(
                     target_y_px,
                     w_px,
                     h_px,
-                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
-                let _ = SetForegroundWindow(hwnd);
-                let _ = SetFocus(hwnd);
             }
             PopupHwndKind::DragGhost { owner_hwnd_raw } => {
                 let pos_x = target_x_px - w_px / 2;
@@ -386,6 +387,64 @@ pub(crate) fn configure_owned_modal_dialog_hwnd(
         scale_factor,
         background_test,
     );
+}
+
+/// Reveals an already-configured owned modal `WS_POPUP` in place and transfers Win32 keyboard
+/// focus directly without invoking GPUI's `Window::activate_window()` (which triggers a deferred
+/// `SetWindowPlacement` to `WS_OVERLAPPED` work-area bounds and causes a 1-frame position jump).
+pub(crate) fn show_and_focus_owned_modal_dialog_hwnd(hwnd_raw: usize, background_test: bool) {
+    #[cfg(target_os = "windows")]
+    if !background_test && hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HWND_TOP, IsWindow, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+            SetWindowPos,
+        };
+
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = UpdateWindow(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(hwnd);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (hwnd_raw, background_test);
+}
+
+pub(crate) fn focus_owned_modal_dialog_hwnd(hwnd_raw: usize, background_test: bool) {
+    #[cfg(target_os = "windows")]
+    if !background_test && hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HWND_TOP, IsWindow, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos,
+        };
+
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(hwnd);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (hwnd_raw, background_test);
 }
 
 /// Configures a click-through `WS_POPUP` drag ghost owned by `owner_hwnd_raw` and centered

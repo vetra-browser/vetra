@@ -18,10 +18,10 @@ pub(crate) use popups::ensure_noactivate_popup_hwnd;
 pub(crate) use popups::{
     align_popup_hwnd_origin_for_anchor, align_popup_hwnd_origin_for_cursor,
     configure_drag_ghost_hwnd, configure_frameless_popup_menu_hwnd,
-    configure_owned_floating_panel_hwnd, configure_owned_modal_dialog_hwnd, hide_drag_ghost_hwnd,
-    make_popup_hwnd_clickthrough, move_drag_ghost_hwnd, quiesce_removed_gpui_hwnd,
-    remove_gpui_window_cleanly, resize_popup_hwnd, sync_fullscreen_toast_hwnd,
-    was_menu_recently_closed,
+    configure_owned_floating_panel_hwnd, configure_owned_modal_dialog_hwnd,
+    focus_owned_modal_dialog_hwnd, hide_drag_ghost_hwnd, make_popup_hwnd_clickthrough,
+    move_drag_ghost_hwnd, quiesce_removed_gpui_hwnd, remove_gpui_window_cleanly, resize_popup_hwnd,
+    show_and_focus_owned_modal_dialog_hwnd, sync_fullscreen_toast_hwnd, was_menu_recently_closed,
 };
 pub(crate) use scrim::{
     CUSTOMIZE_SCRIM_ALPHA, DimmingScrimInput, MODAL_SCRIM_ALPHA, ModalScrimGeometry,

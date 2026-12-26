@@ -5103,3 +5103,85 @@ fn reload_button_ctrl_click_and_context_menu_layout_support_ignore_cache() {
         vec![(TabId(1), false), (TabId(1), true)]
     );
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn owned_modal_dialog_configures_frameless_size_and_position_while_hidden_before_show() {
+    use crate::platform::configure_owned_modal_dialog_hwnd;
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CW_USEDEFAULT, CreateWindowExW, DestroyWindow, GWL_STYLE, GetWindowLongPtrW, GetWindowRect,
+        IsWindowVisible, WS_BORDER, WS_CAPTION, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
+    };
+
+    let class_wide: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let title_wide: Vec<u16> = "vetra-modal-test\0".encode_utf16().collect();
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let owner = CreateWindowExW(
+            0,
+            class_wide.as_ptr(),
+            title_wide.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+        let modal = CreateWindowExW(
+            0,
+            class_wide.as_ptr(),
+            title_wide.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+        assert!(!owner.is_null() && !modal.is_null());
+
+        configure_owned_modal_dialog_hwnd(
+            modal as usize,
+            owner as usize,
+            -28_000,
+            -27_500,
+            420.0,
+            172.0,
+            1.25,
+            false,
+        );
+
+        assert_eq!(
+            IsWindowVisible(modal),
+            0,
+            "configure_owned_modal_dialog_hwnd must keep modal hidden until attach_host_overlay finishes"
+        );
+        let style = GetWindowLongPtrW(modal, GWL_STYLE) as u32;
+        assert_ne!(style & WS_POPUP, 0);
+        assert_eq!(style & (WS_CAPTION | WS_THICKFRAME | WS_BORDER), 0);
+
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        assert_ne!(GetWindowRect(modal, &mut rc), 0);
+        assert_eq!(rc.left, -28_000);
+        assert_eq!(rc.top, -27_500);
+        assert_eq!(rc.right - rc.left, 525);
+        assert_eq!(rc.bottom - rc.top, 215);
+
+        let _ = DestroyWindow(modal);
+        let _ = DestroyWindow(owner);
+    }
+}

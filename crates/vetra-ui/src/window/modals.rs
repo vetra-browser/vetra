@@ -5,6 +5,7 @@ impl VetraWindow {
         &mut self,
     ) -> (Option<WindowHandle<CloseConfirmDialogView>>, usize) {
         let win = self.closing_confirm_window.take();
+        self.closing_confirm_hwnd = 0;
         let scrim = self
             .closing_confirm_scrim_cell
             .take()
@@ -61,7 +62,7 @@ impl VetraWindow {
 
     pub(super) fn dismiss_modal_confirm_dialog(&mut self, cx: &mut Context<Self>) {
         self.close_confirm_opening = false;
-        self.close_confirm_hwnd = 0;
+        let closing_hwnd = std::mem::replace(&mut self.close_confirm_hwnd, 0);
         let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
         let scrim_hwnd = std::mem::replace(&mut self.close_confirm_scrim_hwnd, 0);
         let Some(modal_handle) = self.close_confirm_window.take() else {
@@ -128,6 +129,7 @@ impl VetraWindow {
                     if matches {
                         this.closing_confirm_scrim_cell = None;
                         this.closing_confirm_window = None;
+                        this.closing_confirm_hwnd = 0;
                     }
                 });
             })
@@ -135,7 +137,9 @@ impl VetraWindow {
         });
 
         self.closing_confirm_window = Some(modal_handle);
+        self.closing_confirm_hwnd = closing_hwnd;
         self.closing_confirm_scrim_cell = Some(scrim_cell.clone());
+        self.bump_animation_pacing();
 
         cx.spawn(async move |this, cx| {
             if prev_closing_scrim != 0 {
@@ -167,6 +171,7 @@ impl VetraWindow {
                     if matches {
                         view.closing_confirm_scrim_cell = None;
                         view.closing_confirm_window = None;
+                        view.closing_confirm_hwnd = 0;
                     }
                 });
             }
@@ -184,16 +189,19 @@ impl VetraWindow {
             return;
         }
         if let Some(existing) = self.close_confirm_window {
+            let existing_hwnd = self.close_confirm_hwnd;
+            let bg_test = is_background_test_mode();
             let alive = existing
                 .update(cx, |view, win, cx| {
-                    win.activate_window();
                     view.focus_dialog(win, cx);
                 })
                 .is_ok();
             if alive {
+                focus_owned_modal_dialog_hwnd(existing_hwnd, bg_test);
                 return;
             }
             self.close_confirm_window = None;
+            self.close_confirm_hwnd = 0;
         }
         self.close_all_popup_menus(cx);
         self.select_state.dismiss();
@@ -203,6 +211,7 @@ impl VetraWindow {
 
         let parent_bounds = window.bounds();
         let parent_vp = window.viewport_size();
+        let parent_display_id = window.display(cx).map(|d| d.id());
         let parent_hwnd_raw = raw_window_hwnd_usize(window);
         let parent_scale = window.scale_factor();
         let parent_w = f32::from(parent_vp.width);
@@ -211,11 +220,26 @@ impl VetraWindow {
         let dlg_h = CLOSE_CONFIRM_DIALOG_HEIGHT;
         let local_x = ((parent_w - dlg_w) * 0.5).max(0.0);
         let local_y = ((parent_h - dlg_h) * 0.5).max(0.0);
-        let popup_x = f32::from(parent_bounds.origin.x) + local_x;
-        let popup_y = f32::from(parent_bounds.origin.y) + local_y;
-        let popup_bounds = bounds(point(px(popup_x), px(popup_y)), size(px(dlg_w), px(dlg_h)));
         let anchor_screen_px =
             client_point_to_screen_px(parent_hwnd_raw, local_x, local_y, parent_scale);
+        let y_slide_logical = ModalOverlayDriver::initial_y_offset_px(reduce_motion);
+        let safe_scale = if parent_scale.is_finite() && parent_scale > 0.01 {
+            parent_scale
+        } else {
+            1.0
+        };
+        let (popup_x, popup_y) = if let Some((ax_px, ay_px)) = anchor_screen_px {
+            (
+                (ax_px as f32) / safe_scale,
+                (ay_px as f32) / safe_scale + y_slide_logical,
+            )
+        } else {
+            (
+                f32::from(parent_bounds.origin.x) + local_x,
+                f32::from(parent_bounds.origin.y) + local_y + y_slide_logical,
+            )
+        };
+        let popup_bounds = bounds(point(px(popup_x), px(popup_y)), size(px(dlg_w), px(dlg_h)));
         let client_origin_px = client_point_to_screen_px(parent_hwnd_raw, 0.0, 0.0, parent_scale);
         let client_w_px = (parent_w * parent_scale).round().max(1.0) as i32;
         let client_h_px = (parent_h * parent_scale).round().max(1.0) as i32;
@@ -223,10 +247,15 @@ impl VetraWindow {
         let is_fullscreen = self.is_fullscreen() || window.is_fullscreen();
 
         self.close_confirm_opening = true;
+        self.bump_animation_pacing();
         let palette = self.ui_palette();
         let bg_test = is_background_test_mode();
+        // Always pass `focus: false` for `show: false` `WindowKind::PopUp` modals and never call
+        // `Window::activate_window()`: `gpui_platform_windows 0.3` stores `WS_OVERLAPPED` work-area
+        // bounds in `initial_placement` when `show: false` and applies `SetWindowPlacement` inside
+        // `activate()`, yanking the modal out of its centered `WS_POPUP` screen coordinates.
         let open_task = cx.open_window(
-            popup_overlay_window_options(popup_bounds, "vetra-dialog", !bg_test, None),
+            popup_overlay_window_options(popup_bounds, "vetra-dialog", false, parent_display_id),
             move |win, cx| cx.new(|cx| CloseConfirmDialogView::new(palette, spec, win, cx)),
         );
 
@@ -264,10 +293,11 @@ impl VetraWindow {
                     initial_scrim_factor,
                     bg_test,
                 );
-                let (target_x_px, target_y_px) = anchor_screen_px
-                    .unwrap_or(((popup_x * sf).round() as i32, (popup_y * sf).round() as i32));
-                let initial_y_px = target_y_px
-                    + (ModalOverlayDriver::initial_y_offset_px(reduce_motion) * sf).round() as i32;
+                let (target_x_px, target_y_px) = anchor_screen_px.unwrap_or((
+                    (popup_x * sf).round() as i32,
+                    ((popup_y - y_slide_logical) * sf).round() as i32,
+                ));
+                let initial_y_px = target_y_px + (y_slide_logical * sf).round() as i32;
                 configure_owned_modal_dialog_hwnd(
                     popup_hwnd,
                     parent_hwnd_raw,
@@ -278,9 +308,6 @@ impl VetraWindow {
                     sf,
                     bg_test,
                 );
-                if !bg_test {
-                    set_window_enabled(parent_hwnd_raw, false);
-                }
                 let _ = handle.update(cx, |view, win, cx| {
                     view.attach_host_overlay(
                         popup_hwnd,
@@ -291,19 +318,21 @@ impl VetraWindow {
                         bg_test,
                         cx,
                     );
-                    if !bg_test {
-                        win.activate_window();
-                    }
                     view.focus_dialog(win, cx);
                     win.refresh();
                     cx.notify();
                 });
+                show_and_focus_owned_modal_dialog_hwnd(popup_hwnd, bg_test);
+                if !bg_test {
+                    set_window_enabled(parent_hwnd_raw, false);
+                }
                 let attached = this
                     .update(cx, |view, _| {
                         view.close_confirm_opening = false;
                         view.close_confirm_hwnd = popup_hwnd;
                         view.close_confirm_scrim_hwnd = scrim_hwnd;
                         view.close_confirm_window = Some(handle);
+                        view.bump_animation_pacing();
                     })
                     .is_ok();
                 if !attached {

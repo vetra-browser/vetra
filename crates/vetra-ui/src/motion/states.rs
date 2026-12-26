@@ -150,21 +150,21 @@ impl ModalMotionState {
         !self.target_open
     }
 
-    /// Re-anchors the entrance timestamp right when the hidden `WindowKind::PopUp` is revealed on
-    /// screen so swapchain/window setup time does not eat the initial frames of the entrance curve.
+    /// Re-anchors the entrance timestamp and resets any hidden pre-show spring steps right when
+    /// the `WindowKind::PopUp` is revealed on screen so swapchain/window setup time neither eats
+    /// initial entrance frames nor starts mid-curve.
     pub fn restart_entrance(&mut self, now: Instant, reduce_motion: bool) {
         if !self.target_open {
             return;
         }
+        let initial = if reduce_motion { 1.0 } else { 0.0 };
+        self.spring = SpringState {
+            position: initial,
+            velocity: 0.0,
+        };
+        self.settled = reduce_motion;
+        self.was_animating = false;
         self.updated_at = now;
-        if reduce_motion {
-            self.spring = SpringState {
-                position: 1.0,
-                velocity: 0.0,
-            };
-            self.settled = true;
-            self.was_animating = false;
-        }
     }
 
     /// Transitions the modal toward its closed state (`0.0`). Returns `true` on the first close

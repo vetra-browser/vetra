@@ -899,6 +899,9 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                                     if view.close_confirm_hwnd != 0 {
                                         popups.push(view.close_confirm_hwnd);
                                     }
+                                    if view.closing_confirm_hwnd != 0 {
+                                        popups.push(view.closing_confirm_hwnd);
+                                    }
                                     if view.page_context_menu.closing_hwnd != 0 {
                                         popups.push(view.page_context_menu.closing_hwnd);
                                     }

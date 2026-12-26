@@ -392,6 +392,9 @@ impl ModalConfirmDialogView {
 
 impl Render for ModalConfirmDialogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.overlay.can_accept_input() && !self.focus_handle.is_focused(window) {
+            self.focus_handle.focus(window, cx);
+        }
         let frame = self.overlay.step_in_render(window, cx);
         let closing = !self.overlay.can_accept_input();
         let p = self.palette;

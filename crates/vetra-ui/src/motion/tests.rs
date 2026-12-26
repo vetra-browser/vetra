@@ -1089,3 +1089,25 @@ fn modal_motion_state_reverses_smoothly_when_closed_mid_entrance_and_honors_redu
     assert_eq!(fc.y_offset_px, MODAL_SLIDE_OFFSET_PX);
     assert!(!fc.animating && fc.should_close);
 }
+
+#[test]
+fn modal_motion_restart_entrance_resets_hidden_pre_show_frames() {
+    let t0 = Instant::now();
+    let mut modal = ModalMotionState::new(t0, false);
+
+    // Simulate hidden `WindowKind::PopUp` draw/resize frames before `attach_host` reveals the HWND.
+    let pre = modal.step(t0 + Duration::from_millis(24), false);
+    assert!(pre.phase > 0.1, "expected pre-show step to advance spring");
+
+    // Re-anchoring entrance when the modal actually attaches and shows must start cleanly from
+    // `phase == 0.0` and `y_offset_px == MODAL_SLIDE_OFFSET_PX` rather than jumping mid-curve.
+    let t_show = t0 + Duration::from_millis(40);
+    modal.restart_entrance(t_show, false);
+    let f_first = modal.step(t_show, false);
+    assert!(
+        f_first.phase.abs() < 1e-4
+            && (f_first.y_offset_px - MODAL_SLIDE_OFFSET_PX).abs() < 1e-3
+            && f_first.animating,
+        "restart_entrance must reset pre-show spring progress to Frame 0, got {f_first:?}"
+    );
+}
