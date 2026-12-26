@@ -63,7 +63,7 @@ pub(super) fn about_page_row_specs(data: &AboutPageData) -> Vec<AboutRowSpec> {
         },
         AboutRowSpec {
             label: s.about_license_label,
-            value: "MIT OR Apache-2.0".to_string(),
+            value: "GPL-3.0".to_string(),
             action: AboutRowAction::None,
         },
         AboutRowSpec {

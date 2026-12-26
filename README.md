@@ -81,3 +81,9 @@ On first launch, Vetra seeds a per-user profile directory (`%LOCALAPPDATA%\Vetra
 Vetra writes logs to `vetra.log` inside the active profile directory (reset on each launch) and standard output. By default, Vetra logs at `info` while keeping third-party dependencies capped at `warn`.
 
 Set `VETRA_LOG` to `trace`, `debug`, `info`, `warn`, `error`, or `off` (case-insensitive) to adjust verbosity without raw filter syntax. When `VETRA_LOG` is unset, standard `RUST_LOG` directives remain supported as a low-level fallback.
+
+## License & Contributing
+
+Vetra is licensed under the **GNU General Public License v3.0** (`GPL-3.0-only`) — see [LICENSE](LICENSE).
+
+Pull requests are not accepted at this time; feel free to open an issue to report bugs or suggest ideas.
