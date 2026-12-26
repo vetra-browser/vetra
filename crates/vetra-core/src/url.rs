@@ -201,6 +201,18 @@ impl SearchEngine {
         }
     }
 
+    pub const fn default_suggest_url_template(self) -> &'static str {
+        match self {
+            Self::Google => "https://suggestqueries.google.com/complete/search?client=firefox&q=%s",
+            Self::DuckDuckGo => "https://duckduckgo.com/ac/?q=%s&type=list",
+            Self::Bing => "https://api.bing.com/osjson.aspx?query=%s",
+            Self::Yandex => "https://suggest.yandex.ru/suggest-ff.cgi?part=%s",
+            Self::Brave => "https://search.brave.com/api/suggest?q=%s",
+            Self::Startpage => "https://www.startpage.com/osuggestions?q=%s",
+            Self::Ecosia => "https://ac.ecosia.org/autocomplete?q=%s&type=list",
+        }
+    }
+
     pub fn search_url(self, raw_query: &str) -> String {
         let encoded = encode_search_query(raw_query);
         match self {

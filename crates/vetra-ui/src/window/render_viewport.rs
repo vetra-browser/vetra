@@ -481,6 +481,12 @@ impl VetraWindow {
                         address_bar_inline_autocomplete: self
                             .settings
                             .address_bar_inline_autocomplete,
+                        address_bar_search_suggestions: self
+                            .settings
+                            .address_bar_search_suggestions,
+                        address_bar_search_suggestions_in_anonymous: self
+                            .settings
+                            .address_bar_search_suggestions_in_anonymous,
                         animations: self.settings.animations,
                         system_window_frame: self.settings.system_window_frame,
                         restore_previous_tabs: self.settings.restore_previous_tabs,
@@ -739,6 +745,22 @@ impl VetraWindow {
                             |this, _, _, cx| {
                                 this.set_address_bar_inline_autocomplete(
                                     !this.settings.address_bar_inline_autocomplete,
+                                    cx,
+                                );
+                            },
+                        )),
+                        on_toggle_address_bar_search_suggestions: Box::new(cx.listener(
+                            |this, _, _, cx| {
+                                this.set_address_bar_search_suggestions(
+                                    !this.settings.address_bar_search_suggestions,
+                                    cx,
+                                );
+                            },
+                        )),
+                        on_toggle_address_bar_search_suggestions_anonymous: Box::new(cx.listener(
+                            |this, _, _, cx| {
+                                this.set_address_bar_search_suggestions_in_anonymous(
+                                    !this.settings.address_bar_search_suggestions_in_anonymous,
                                     cx,
                                 );
                             },

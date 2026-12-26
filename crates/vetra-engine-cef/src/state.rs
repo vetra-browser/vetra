@@ -98,6 +98,15 @@ pub(crate) enum EngineOp {
         cache_url: String,
         candidate_urls: Vec<String>,
     },
+    FetchSearchSuggestions {
+        host_id: EngineHostId,
+        request_id: u64,
+        is_anonymous: bool,
+        url: String,
+    },
+    CancelSearchSuggestions {
+        host_id: EngineHostId,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -269,6 +278,7 @@ pub(crate) struct SharedState {
     pub(crate) pending_cancel_context_menus: Vec<ActiveCefContextMenu>,
     pub(crate) pending_approve_before_unload: Vec<JsdialogCallback>,
     pub(crate) completed_favicon_request_ids: Vec<u64>,
+    pub(crate) completed_suggest_request_hosts: Vec<(EngineHostId, u64)>,
     pub(crate) pending_drop_anonymous_ctx: bool,
     #[cfg(target_os = "windows")]
     pub(crate) pending_destroy_hwnds: Vec<usize>,
@@ -318,6 +328,7 @@ impl SharedState {
             pending_cancel_context_menus: Vec::new(),
             pending_approve_before_unload: Vec::new(),
             completed_favicon_request_ids: Vec::new(),
+            completed_suggest_request_hosts: Vec::new(),
             pending_drop_anonymous_ctx: false,
             #[cfg(target_os = "windows")]
             pending_destroy_hwnds: Vec::new(),

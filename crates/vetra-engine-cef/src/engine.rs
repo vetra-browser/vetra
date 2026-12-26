@@ -44,6 +44,7 @@ pub struct CefEngine {
     pump_wake: PumpWakeSlot,
     anonymous_request_context: RefCell<Option<RequestContext>>,
     active_favicon_requests: RefCell<HashMap<u64, (bool, Urlrequest)>>,
+    active_suggest_requests: RefCell<HashMap<EngineHostId, (u64, bool, Urlrequest)>>,
     next_favicon_request_id: Cell<u64>,
     shared: Arc<Mutex<SharedState>>,
 }
@@ -125,6 +126,7 @@ impl CefEngine {
             pump_wake,
             anonymous_request_context: RefCell::new(None),
             active_favicon_requests: RefCell::new(HashMap::new()),
+            active_suggest_requests: RefCell::new(HashMap::new()),
             next_favicon_request_id: Cell::new(0),
             #[allow(clippy::arc_with_non_send_sync)]
             shared: Arc::new(Mutex::new(SharedState::new())),
@@ -967,6 +969,69 @@ impl CefEngine {
                     }
                     self.next_favicon_request_id.set(next_id);
                 }
+                EngineOp::FetchSearchSuggestions {
+                    host_id,
+                    request_id,
+                    is_anonymous,
+                    url,
+                } => {
+                    if is_anonymous {
+                        let mut anon_slot = self.anonymous_request_context.borrow_mut();
+                        if anon_slot.is_none() {
+                            let settings = RequestContextSettings::default();
+                            *anon_slot = request_context_create_context(Some(&settings), None);
+                        }
+                        if let Some(ref mut ctx) = *anon_slot {
+                            let mut active = self.active_suggest_requests.borrow_mut();
+                            handlers::search_suggest::start_search_suggestions_request(
+                                &mut active,
+                                &self.shared,
+                                &self.pump_wake,
+                                handlers::search_suggest::SearchSuggestionsRequestSpec {
+                                    host_id,
+                                    request_id,
+                                    is_anonymous: true,
+                                    url,
+                                },
+                                Some(ctx),
+                            );
+                        } else if handlers::search_suggest::complete_search_suggestions_request(
+                            &self.shared,
+                            host_id,
+                            request_id,
+                            true,
+                            false,
+                            0,
+                            Vec::new(),
+                        ) {
+                            notify_pump_wake_host(&self.pump_wake, host_id);
+                        }
+                    } else {
+                        let mut active = self.active_suggest_requests.borrow_mut();
+                        handlers::search_suggest::start_search_suggestions_request(
+                            &mut active,
+                            &self.shared,
+                            &self.pump_wake,
+                            handlers::search_suggest::SearchSuggestionsRequestSpec {
+                                host_id,
+                                request_id,
+                                is_anonymous: false,
+                                url,
+                            },
+                            None,
+                        );
+                    }
+                }
+                EngineOp::CancelSearchSuggestions { host_id } => {
+                    let old_req = self
+                        .active_suggest_requests
+                        .borrow_mut()
+                        .remove(&host_id)
+                        .map(|(_, _, req)| req);
+                    if let Some(req) = old_req {
+                        req.cancel();
+                    }
+                }
             }
         }
         if needs_sync {
@@ -1031,6 +1096,7 @@ impl CefEngine {
             stale_cbs,
             stale_ctx_menus,
             completed_fav_ids,
+            completed_suggest_hosts,
             drop_anonymous_ctx,
             shutting_down,
             hwnds,
@@ -1047,6 +1113,7 @@ impl CefEngine {
                 std::mem::take(&mut state.pending_approve_before_unload),
                 std::mem::take(&mut state.pending_cancel_context_menus),
                 std::mem::take(&mut state.completed_favicon_request_ids),
+                std::mem::take(&mut state.completed_suggest_request_hosts),
                 drop_anon,
                 state.shutting_down,
                 hwnds,
@@ -1058,8 +1125,19 @@ impl CefEngine {
                 active.remove(&req_id);
             }
         }
+        if !completed_suggest_hosts.is_empty() {
+            let mut active = self.active_suggest_requests.borrow_mut();
+            for (host_id, req_id) in completed_suggest_hosts {
+                if active
+                    .get(&host_id)
+                    .is_some_and(|(active_id, _, _)| *active_id == req_id)
+                {
+                    active.remove(&host_id);
+                }
+            }
+        }
         if drop_anonymous_ctx {
-            let anon_reqs: Vec<Urlrequest> = {
+            let mut anon_reqs: Vec<Urlrequest> = {
                 let mut active = self.active_favicon_requests.borrow_mut();
                 let ids: Vec<u64> = active
                     .iter()
@@ -1069,6 +1147,18 @@ impl CefEngine {
                     .filter_map(|id| active.remove(&id).map(|(_, r)| r))
                     .collect()
             };
+            {
+                let mut active = self.active_suggest_requests.borrow_mut();
+                let hosts: Vec<EngineHostId> = active
+                    .iter()
+                    .filter_map(|(&hid, (_, is_anon, _))| (*is_anon).then_some(hid))
+                    .collect();
+                for hid in hosts {
+                    if let Some((_, _, r)) = active.remove(&hid) {
+                        anon_reqs.push(r);
+                    }
+                }
+            }
             for req in anon_reqs {
                 req.cancel();
             }
@@ -1586,6 +1676,49 @@ impl WebEngine for CefEngine {
         Ok(())
     }
 
+    fn fetch_search_suggestions_for(
+        &self,
+        host_id: EngineHostId,
+        request_id: u64,
+        url: &str,
+    ) -> Result<(), EngineError> {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return Ok(());
+            }
+            let is_anonymous = state
+                .hosts
+                .get(&host_id)
+                .is_some_and(|host| host.is_anonymous);
+            state.pending_ops.push(EngineOp::FetchSearchSuggestions {
+                host_id,
+                request_id,
+                is_anonymous,
+                url: trimmed.to_string(),
+            });
+        }
+        notify_pump_wake_host(&self.pump_wake, host_id);
+        Ok(())
+    }
+
+    fn cancel_search_suggestions_for(&self, host_id: EngineHostId) {
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return;
+            }
+            state
+                .pending_ops
+                .push(EngineOp::CancelSearchSuggestions { host_id });
+        }
+        notify_pump_wake_host(&self.pump_wake, host_id);
+    }
+
     fn set_intercepted_shortcuts(&self, shortcuts: &[String]) -> Result<(), EngineError> {
         let normalized: HashSet<String> = shortcuts
             .iter()
@@ -1727,6 +1860,7 @@ impl WebEngine for CefEngine {
             state.pending_user_closes.clear();
             state.last_context_link_text.clear();
             state.completed_favicon_request_ids.clear();
+            state.completed_suggest_request_hosts.clear();
             state.pending_drop_anonymous_ctx = false;
             let regs = state
                 .pending_devtools_registrations
@@ -1763,6 +1897,15 @@ impl WebEngine for CefEngine {
             .map(|(_, (_, req))| req)
             .collect();
         for req in in_flight_fav_reqs {
+            req.cancel();
+        }
+        let in_flight_suggest_reqs: Vec<Urlrequest> = self
+            .active_suggest_requests
+            .borrow_mut()
+            .drain()
+            .map(|(_, (_, _, req))| req)
+            .collect();
+        for req in in_flight_suggest_reqs {
             req.cancel();
         }
         for menu in stale_ctx_menus {

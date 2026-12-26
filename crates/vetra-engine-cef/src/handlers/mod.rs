@@ -10,6 +10,7 @@ pub(crate) mod load;
 pub(crate) mod media;
 pub(crate) mod navigation;
 pub(crate) mod request;
+pub(crate) mod search_suggest;
 
 use crate::app::{PumpWakeSlot, notify_pump_wake_ui};
 use crate::state::{SharedState, is_current_tab_browser};

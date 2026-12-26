@@ -749,11 +749,19 @@ impl VetraWindow {
                             self.stage_unsaved_favicons_snapshot(now);
                         }
                         debug!(cache_url = %cache_url, "Cached standalone site favicon");
+                        if self.is_address_suggestions_open(cx)
+                            && !self.address_suggestions.search_items.is_empty()
+                        {
+                            self.update_open_address_suggestions_popup_in_place(cx);
+                        }
                         needs_redraw = true;
                     } else {
                         self.failed_standalone_favicons
                             .insert(cache_url, now + STANDALONE_FAVICON_RETRY_COOLDOWN);
                     }
+                }
+                EngineEvent::SearchSuggestionsFetched { request_id, body } => {
+                    self.handle_search_suggestions_fetched(request_id, body, window, cx);
                 }
                 EngineEvent::FullscreenChanged { tab_id, fullscreen } => {
                     let active_web = self.active_web_tab_id();

@@ -1469,6 +1469,7 @@ mod tests {
                 name: "YouTube".to_string(),
                 keyword: "yt".to_string(),
                 url_template: "https://www.youtube.com/results?search_query=%s".to_string(),
+                suggest_url_template: None,
             },
             ..Default::default()
         };

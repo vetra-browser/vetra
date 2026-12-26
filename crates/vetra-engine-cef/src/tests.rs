@@ -245,6 +245,70 @@ fn standalone_favicon_fetch_validates_image_magic_retries_fallbacks_and_isolates
 }
 
 #[test]
+fn search_suggestions_fetch_delivers_only_to_matching_host_and_respects_anonymous_flag() {
+    use crate::handlers::search_suggest::complete_search_suggestions_request;
+    use vetra_engine::EngineHostId;
+
+    let shared = test_shared_state(&[]);
+    let reg_host = EngineHostId(10);
+    let anon_host = EngineHostId(11);
+    {
+        let mut st = shared.lock().unwrap();
+        st.hosts.entry(reg_host).or_default().is_anonymous = false;
+        st.hosts.entry(anon_host).or_default().is_anonymous = true;
+    }
+
+    let payload = br#"["rust",["rust lang","rust book"]]"#.to_vec();
+    assert!(complete_search_suggestions_request(
+        &shared,
+        reg_host,
+        42,
+        false,
+        true,
+        200,
+        payload.clone(),
+    ));
+    // Mismatched anonymity is dropped cleanly.
+    assert!(!complete_search_suggestions_request(
+        &shared,
+        anon_host,
+        43,
+        false,
+        true,
+        200,
+        payload.clone(),
+    ));
+    // Non-2xx status delivers `body: None` to the target host.
+    assert!(complete_search_suggestions_request(
+        &shared,
+        anon_host,
+        44,
+        true,
+        true,
+        503,
+        b"unavailable".to_vec(),
+    ));
+
+    {
+        let mut st = shared.lock().unwrap();
+        assert_eq!(
+            std::mem::take(&mut st.hosts.get_mut(&reg_host).unwrap().events),
+            vec![EngineEvent::SearchSuggestionsFetched {
+                request_id: 42,
+                body: Some(payload),
+            }]
+        );
+        assert_eq!(
+            std::mem::take(&mut st.hosts.get_mut(&anon_host).unwrap().events),
+            vec![EngineEvent::SearchSuggestionsFetched {
+                request_id: 44,
+                body: None,
+            }]
+        );
+    }
+}
+
+#[test]
 fn queues_initial_loading_state_on_new_tab_and_drops_stale_loading_callbacks_after_unload() {
     let shared = test_shared_state(&[]);
     let tab = TabId(11);

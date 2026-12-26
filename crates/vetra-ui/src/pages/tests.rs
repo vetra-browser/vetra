@@ -284,6 +284,8 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         },
                         address_bar_history_suggestions: true,
                         address_bar_inline_autocomplete: false,
+                        address_bar_search_suggestions: true,
+                        address_bar_search_suggestions_in_anonymous: false,
                         animations: true,
                         system_window_frame: false,
                         restore_previous_tabs: true,
@@ -335,6 +337,8 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         on_save_search_engine_edit: Box::new(|_, _, _| {}),
                         on_toggle_address_bar_history_suggestions: Box::new(|_, _, _| {}),
                         on_toggle_address_bar_inline_autocomplete: Box::new(|_, _, _| {}),
+                        on_toggle_address_bar_search_suggestions: Box::new(|_, _, _| {}),
+                        on_toggle_address_bar_search_suggestions_anonymous: Box::new(|_, _, _| {}),
                         on_toggle_animations: Box::new(|_, _, _| {}),
                         on_toggle_system_window_frame: Box::new(|_, _, _| {}),
                         on_toggle_restore_tabs: Box::new(|_, _, _| {}),
@@ -865,6 +869,24 @@ fn settings_search_finds_address_bar_section_and_autocomplete_toggles() {
     );
     assert!(ru_inline.has_address_bar());
     assert!(ru_inline.address_bar_inline_autocomplete);
+
+    let ru_search_suggestions = collect_settings_search_matches(
+        "поисковые подсказки",
+        Language::Russian,
+        "settings.cfg",
+        &shortcuts,
+    );
+    assert!(ru_search_suggestions.has_address_bar());
+    assert!(ru_search_suggestions.address_bar_search_suggestions);
+
+    let ru_anon_suggestions = collect_settings_search_matches(
+        "анонимный подсказки",
+        Language::Russian,
+        "settings.cfg",
+        &shortcuts,
+    );
+    assert!(ru_anon_suggestions.has_address_bar());
+    assert!(ru_anon_suggestions.address_bar_search_suggestions_anonymous);
 
     let en_section = collect_settings_search_matches(
         "Address bar",

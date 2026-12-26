@@ -274,6 +274,8 @@ pub struct AppSettings {
     pub search_engines: SearchEngineCatalog,
     pub address_bar_history_suggestions: bool,
     pub address_bar_inline_autocomplete: bool,
+    pub address_bar_search_suggestions: bool,
+    pub address_bar_search_suggestions_in_anonymous: bool,
     pub animations: bool,
     pub system_window_frame: bool,
     pub auto_hide_tabs: bool,
@@ -310,6 +312,8 @@ impl Default for AppSettings {
             search_engines: SearchEngineCatalog::default(),
             address_bar_history_suggestions: true,
             address_bar_inline_autocomplete: true,
+            address_bar_search_suggestions: true,
+            address_bar_search_suggestions_in_anonymous: false,
             animations: true,
             system_window_frame: false,
             auto_hide_tabs: false,
@@ -399,6 +403,14 @@ impl AppSettings {
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.address_bar_inline_autocomplete = parsed;
+                } else if key == "address_bar_search_suggestions"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.address_bar_search_suggestions = parsed;
+                } else if key == "address_bar_search_suggestions_in_anonymous"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.address_bar_search_suggestions_in_anonymous = parsed;
                 } else if key == "animations"
                     && let Ok(parsed) = parse_bool(value)
                 {
@@ -594,11 +606,13 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
-            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
+            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
             self.language.code(),
             self.search_engines.default_id(),
             self.address_bar_history_suggestions,
             self.address_bar_inline_autocomplete,
+            self.address_bar_search_suggestions,
+            self.address_bar_search_suggestions_in_anonymous,
             self.animations,
             self.system_window_frame,
             self.auto_hide_tabs,
@@ -745,6 +759,8 @@ mod tests {
         assert_eq!(settings.language, Language::English);
         assert!(settings.address_bar_history_suggestions);
         assert!(settings.address_bar_inline_autocomplete);
+        assert!(settings.address_bar_search_suggestions);
+        assert!(!settings.address_bar_search_suggestions_in_anonymous);
         assert!(settings.animations);
         assert!(!settings.system_window_frame);
         assert!(!settings.auto_hide_tabs);
@@ -908,6 +924,8 @@ mod tests {
             ),
             address_bar_history_suggestions: true,
             address_bar_inline_autocomplete: true,
+            address_bar_search_suggestions: true,
+            address_bar_search_suggestions_in_anonymous: true,
             animations: true,
             system_window_frame: true,
             auto_hide_tabs: true,
@@ -939,6 +957,8 @@ mod tests {
         let en_text = en_enabled.serialize();
         assert!(en_text.contains("address_bar_history_suggestions = true\n"));
         assert!(en_text.contains("address_bar_inline_autocomplete = true\n"));
+        assert!(en_text.contains("address_bar_search_suggestions = true\n"));
+        assert!(en_text.contains("address_bar_search_suggestions_in_anonymous = true\n"));
         assert!(en_text.contains("tab_min_width = auto\n"));
         assert!(en_text.contains("hide_back_when_empty = true\n"));
         assert!(en_text.contains("hide_forward_when_empty = false\n"));
@@ -951,6 +971,8 @@ mod tests {
             ),
             address_bar_history_suggestions: false,
             address_bar_inline_autocomplete: false,
+            address_bar_search_suggestions: false,
+            address_bar_search_suggestions_in_anonymous: false,
             animations: false,
             system_window_frame: false,
             auto_hide_tabs: false,

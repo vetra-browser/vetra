@@ -86,6 +86,8 @@ pub(crate) struct SettingsSearchMatches {
     pub search_engine_ids: Vec<String>,
     pub address_bar_history_suggestions: bool,
     pub address_bar_inline_autocomplete: bool,
+    pub address_bar_search_suggestions: bool,
+    pub address_bar_search_suggestions_anonymous: bool,
     pub tabs_auto_hide: bool,
     pub tabs_min_width: bool,
     pub tabs_max_width: bool,
@@ -123,7 +125,10 @@ impl SettingsSearchMatches {
     }
 
     pub fn has_address_bar(&self) -> bool {
-        self.address_bar_history_suggestions || self.address_bar_inline_autocomplete
+        self.address_bar_history_suggestions
+            || self.address_bar_inline_autocomplete
+            || self.address_bar_search_suggestions
+            || self.address_bar_search_suggestions_anonymous
     }
 
     pub fn has_tabs_appearance(&self) -> bool {
@@ -391,6 +396,43 @@ pub(crate) fn collect_settings_search_matches_with_links_and_engines(
                 "autofill",
                 "автоподстановка",
                 "автодополнение",
+            ],
+        ),
+        address_bar_search_suggestions: settings_search_matches(
+            query,
+            &[
+                address_bar_title,
+                s.settings_address_bar_search_suggestions_title,
+                s.settings_address_bar_search_suggestions_description,
+                "search",
+                "suggestions",
+                "autocomplete",
+                "dropdown",
+                "поиск",
+                "поисковые",
+                "подсказки",
+                "автодополнение",
+                "выпадающий список",
+            ],
+        ),
+        address_bar_search_suggestions_anonymous: settings_search_matches(
+            query,
+            &[
+                address_bar_title,
+                s.settings_address_bar_search_suggestions_anonymous_title,
+                s.settings_address_bar_search_suggestions_anonymous_description,
+                "search",
+                "suggestions",
+                "autocomplete",
+                "anonymous",
+                "private",
+                "incognito",
+                "поиск",
+                "подсказки",
+                "автодополнение",
+                "анонимный",
+                "инкогнито",
+                "приватный",
             ],
         ),
         tabs_auto_hide: settings_search_matches(

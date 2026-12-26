@@ -290,6 +290,10 @@ pub enum EngineEvent {
         cache_url: String,
         image_bytes: Option<Vec<u8>>,
     },
+    SearchSuggestionsFetched {
+        request_id: u64,
+        body: Option<Vec<u8>>,
+    },
     FullscreenChanged {
         tab_id: TabId,
         fullscreen: bool,
@@ -625,6 +629,34 @@ pub trait WebEngine {
         self.fetch_standalone_favicon_for(EngineHostId(0), cache_url, candidate_urls)
     }
 
+    /// Asynchronously fetches search engine autocomplete suggestions for `host_id`,
+    /// cancelling any previous in-flight suggestion request for that host and emitting
+    /// [`EngineEvent::SearchSuggestionsFetched`] keyed by `request_id`.
+    fn fetch_search_suggestions_for(
+        &self,
+        host_id: EngineHostId,
+        request_id: u64,
+        url: &str,
+    ) -> Result<(), EngineError> {
+        let _ = (host_id, request_id, url);
+        Ok(())
+    }
+
+    /// Convenience wrapper on [`HostEngine`] forwarding the host's own [`EngineHostId`].
+    fn fetch_search_suggestions(&self, request_id: u64, url: &str) -> Result<(), EngineError> {
+        self.fetch_search_suggestions_for(EngineHostId(0), request_id, url)
+    }
+
+    /// Cancels any in-flight search suggestion request for `host_id`.
+    fn cancel_search_suggestions_for(&self, host_id: EngineHostId) {
+        let _ = host_id;
+    }
+
+    /// Convenience wrapper on [`HostEngine`] forwarding the host's own [`EngineHostId`].
+    fn cancel_search_suggestions(&self) {
+        self.cancel_search_suggestions_for(EngineHostId(0));
+    }
+
     /// Updates the set of browser-level shortcuts (canonical lowercased form, e.g. `"ctrl+b"`)
     /// that the engine must intercept before the web page and report via `HotkeyIntercepted`.
     fn set_intercepted_shortcuts(&self, shortcuts: &[String]) -> Result<(), EngineError> {
@@ -833,6 +865,29 @@ impl WebEngine for HostEngine {
     ) -> Result<(), EngineError> {
         self.inner
             .fetch_standalone_favicon_for(self.host_id, cache_url, candidate_urls)
+    }
+
+    fn fetch_search_suggestions_for(
+        &self,
+        host_id: EngineHostId,
+        request_id: u64,
+        url: &str,
+    ) -> Result<(), EngineError> {
+        self.inner
+            .fetch_search_suggestions_for(host_id, request_id, url)
+    }
+
+    fn fetch_search_suggestions(&self, request_id: u64, url: &str) -> Result<(), EngineError> {
+        self.inner
+            .fetch_search_suggestions_for(self.host_id, request_id, url)
+    }
+
+    fn cancel_search_suggestions_for(&self, host_id: EngineHostId) {
+        self.inner.cancel_search_suggestions_for(host_id);
+    }
+
+    fn cancel_search_suggestions(&self) {
+        self.inner.cancel_search_suggestions_for(self.host_id);
     }
 
     fn set_intercepted_shortcuts(&self, shortcuts: &[String]) -> Result<(), EngineError> {

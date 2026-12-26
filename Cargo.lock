@@ -5525,6 +5525,7 @@ dependencies = [
  "idna",
  "rquickjs",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

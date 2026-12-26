@@ -547,7 +547,7 @@ impl VetraWindow {
         cx.notify();
     }
 
-    fn resolve_favicon_for_entry(
+    pub(super) fn resolve_favicon_for_entry(
         &mut self,
         entry: &SearchEngineEntry,
         should_fetch_missing: bool,

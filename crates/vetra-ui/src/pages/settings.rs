@@ -275,6 +275,8 @@ pub struct SettingsPageData {
     pub search_engine_editor: SearchEngineEditorView,
     pub address_bar_history_suggestions: bool,
     pub address_bar_inline_autocomplete: bool,
+    pub address_bar_search_suggestions: bool,
+    pub address_bar_search_suggestions_in_anonymous: bool,
     pub animations: bool,
     pub system_window_frame: bool,
     pub restore_previous_tabs: bool,
@@ -326,6 +328,8 @@ pub struct SettingsPageActions {
     pub on_save_search_engine_edit: ClickHandler,
     pub on_toggle_address_bar_history_suggestions: ClickHandler,
     pub on_toggle_address_bar_inline_autocomplete: ClickHandler,
+    pub on_toggle_address_bar_search_suggestions: ClickHandler,
+    pub on_toggle_address_bar_search_suggestions_anonymous: ClickHandler,
     pub on_toggle_animations: ClickHandler,
     pub on_toggle_system_window_frame: ClickHandler,
     pub on_toggle_restore_tabs: ClickHandler,
@@ -822,6 +826,8 @@ pub fn render_settings_page(
         search_engine_editor,
         address_bar_history_suggestions,
         address_bar_inline_autocomplete,
+        address_bar_search_suggestions,
+        address_bar_search_suggestions_in_anonymous,
         animations,
         system_window_frame,
         restore_previous_tabs,
@@ -872,6 +878,8 @@ pub fn render_settings_page(
         on_save_search_engine_edit,
         on_toggle_address_bar_history_suggestions,
         on_toggle_address_bar_inline_autocomplete,
+        on_toggle_address_bar_search_suggestions,
+        on_toggle_address_bar_search_suggestions_anonymous,
         on_toggle_animations,
         on_toggle_system_window_frame,
         on_toggle_restore_tabs,
@@ -1092,6 +1100,10 @@ pub fn render_settings_page(
                 address_bar_history_suggestions: active_section == SettingsSection::AddressBar,
                 address_bar_inline_autocomplete: active_section == SettingsSection::AddressBar
                     && address_bar_history_suggestions,
+                address_bar_search_suggestions: active_section == SettingsSection::AddressBar,
+                address_bar_search_suggestions_anonymous: active_section
+                    == SettingsSection::AddressBar
+                    && address_bar_search_suggestions,
                 tabs_auto_hide: active_section == SettingsSection::TabsAndPanels,
                 tabs_min_width: active_section == SettingsSection::TabsAndPanels,
                 tabs_max_width: active_section == SettingsSection::TabsAndPanels,
@@ -1130,6 +1142,10 @@ pub fn render_settings_page(
         let show_address_bar_history_suggestions_row = matches.address_bar_history_suggestions
             || (is_searching && matches.address_bar_inline_autocomplete);
         let show_address_bar_inline_autocomplete_row = matches.address_bar_inline_autocomplete;
+        let show_address_bar_search_suggestions_row = matches.address_bar_search_suggestions
+            || (is_searching && matches.address_bar_search_suggestions_anonymous);
+        let show_address_bar_search_suggestions_anonymous_row =
+            matches.address_bar_search_suggestions_anonymous;
         let matched_search_engine_ids = matches.search_engine_ids.clone();
         let has_tabs = matches.has_tabs();
         let has_tabs_appearance = matches.has_tabs_appearance();
@@ -1640,6 +1656,49 @@ pub fn render_settings_page(
                                     .disabled(!address_bar_history_suggestions)
                                     .palette(palette)
                                     .on_click(on_toggle_address_bar_inline_autocomplete),
+                                )
+                            },
+                        )
+                        .fast(true),
+                    )
+                    .child(
+                        AnimatedCollapse::new(
+                            "search-row-address-bar-search-suggestions",
+                            show_address_bar_search_suggestions_row,
+                            move || {
+                                div().w_full().pb(px(16.0)).child(
+                                    SettingToggleRow::new(
+                                        "setting-address-bar-search-suggestions",
+                                        s.settings_address_bar_search_suggestions_title,
+                                        address_bar_search_suggestions,
+                                    )
+                                    .description(
+                                        s.settings_address_bar_search_suggestions_description,
+                                    )
+                                    .palette(palette)
+                                    .on_click(on_toggle_address_bar_search_suggestions),
+                                )
+                            },
+                        )
+                        .fast(true),
+                    )
+                    .child(
+                        AnimatedCollapse::new(
+                            "search-row-address-bar-search-suggestions-anonymous",
+                            show_address_bar_search_suggestions_anonymous_row,
+                            move || {
+                                div().w_full().pl(px(20.0)).pb(px(16.0)).child(
+                                    SettingToggleRow::new(
+                                        "setting-address-bar-search-suggestions-anonymous",
+                                        s.settings_address_bar_search_suggestions_anonymous_title,
+                                        address_bar_search_suggestions_in_anonymous,
+                                    )
+                                    .description(
+                                        s.settings_address_bar_search_suggestions_anonymous_description,
+                                    )
+                                    .disabled(!address_bar_search_suggestions)
+                                    .palette(palette)
+                                    .on_click(on_toggle_address_bar_search_suggestions_anonymous),
                                 )
                             },
                         )

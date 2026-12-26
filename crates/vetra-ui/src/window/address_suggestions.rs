@@ -4,9 +4,17 @@ use crate::dialogs::{
     ADDRESS_SUGGESTIONS_SLIDE_OFFSET_PX, AddressSuggestionRow, AddressSuggestionsPopupView,
     address_suggestions_popup_height,
 };
+use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 use vetra_core::{
-    DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT, HistorySuggestion, compute_inline_autocomplete,
+    AddressBarSuggestion, DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT, HistorySuggestion,
+    SearchSuggestionItem, SearchSuggestionRequest, build_search_suggestion_items,
+    compute_inline_autocomplete, merge_address_bar_suggestions, parse_search_suggestions_response,
+    resolve_search_suggestion_request,
 };
+
+const SEARCH_SUGGESTIONS_DEBOUNCE: Duration = Duration::from_millis(110);
+const MAX_SEARCH_SUGGESTIONS_CACHE_ENTRIES: usize = 64;
 
 #[derive(Default)]
 pub(super) struct AddressSuggestionsState {
@@ -14,7 +22,14 @@ pub(super) struct AddressSuggestionsState {
     pub(super) window: Option<WindowHandle<AddressSuggestionsPopupView>>,
     pub(super) closing_window: Option<WindowHandle<AddressSuggestionsPopupView>>,
     pub(super) hwnd: usize,
-    pub(super) items: Vec<HistorySuggestion>,
+    pub(super) items: Vec<AddressBarSuggestion>,
+    pub(super) history_items: Vec<HistorySuggestion>,
+    pub(super) search_items: Vec<SearchSuggestionItem>,
+    pub(super) active_search_request: Option<SearchSuggestionRequest>,
+    pub(super) search_request_gen: u64,
+    pub(super) in_flight_request_id: Option<u64>,
+    pub(super) search_cache: HashMap<(String, String), Vec<String>>,
+    pub(super) search_cache_order: VecDeque<(String, String)>,
     pub(super) selected_index: Option<usize>,
     pub(super) user_typed: String,
     pub(super) inline_target_url: Option<String>,
@@ -23,6 +38,19 @@ pub(super) struct AddressSuggestionsState {
 }
 
 impl VetraWindow {
+    pub(super) fn search_suggestions_enabled_for_window(&self) -> bool {
+        self.settings.address_bar_search_suggestions
+            && (!self.is_anonymous || self.settings.address_bar_search_suggestions_in_anonymous)
+    }
+
+    pub(super) fn cancel_pending_search_suggestions(&mut self) {
+        self.address_suggestions.search_request_gen =
+            self.address_suggestions.search_request_gen.wrapping_add(1);
+        self.address_suggestions.in_flight_request_id = None;
+        self.address_suggestions.active_search_request = None;
+        self.address_suggestions.search_items.clear();
+        self.engine.cancel_search_suggestions();
+    }
     pub(super) fn is_address_suggestions_open(&self, cx: &App) -> bool {
         Self::is_popup_window_open(
             self.address_suggestions.opening,
@@ -88,11 +116,17 @@ impl VetraWindow {
     }
 
     pub(super) fn close_address_suggestions(&mut self, immediate: bool, cx: &mut Context<Self>) {
+        self.cancel_pending_search_suggestions();
+        self.address_suggestions.history_items.clear();
+        self.address_suggestions.user_typed.clear();
+        self.close_address_suggestions_popup_only(immediate, cx);
+    }
+
+    fn close_address_suggestions_popup_only(&mut self, immediate: bool, cx: &mut Context<Self>) {
         self.address_suggestions.open_gen = self.address_suggestions.open_gen.wrapping_add(1);
         self.address_suggestions.opening = false;
         self.address_suggestions.items.clear();
         self.address_suggestions.selected_index = None;
-        self.address_suggestions.user_typed.clear();
         self.address_suggestions.inline_target_url = None;
         self.address_suggestions.last_popup_width = None;
 
@@ -152,7 +186,9 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.address.focused || !self.settings.address_bar_history_suggestions {
+        let history_enabled = self.settings.address_bar_history_suggestions;
+        let search_enabled = self.search_suggestions_enabled_for_window();
+        if !self.address.focused || (!history_enabled && !search_enabled) {
             self.close_address_suggestions(false, cx);
             return;
         }
@@ -163,7 +199,7 @@ impl VetraWindow {
             return;
         }
 
-        let suggestions = {
+        let history_suggestions = if history_enabled {
             let store = self
                 .shared_history
                 .lock()
@@ -171,22 +207,106 @@ impl VetraWindow {
             store
                 .history
                 .suggest_for_address_bar(&typed, DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT)
+        } else {
+            Vec::new()
         };
 
-        if suggestions.is_empty() {
-            self.close_address_suggestions(false, cx);
-            return;
+        if search_enabled {
+            if let Some(req) = resolve_search_suggestion_request(
+                &typed,
+                &self.settings.search_engines,
+                self.settings.language,
+            ) {
+                let cache_key = (req.engine_id.clone(), req.query.to_lowercase());
+                let cached = (!self.is_anonymous)
+                    .then(|| {
+                        self.address_suggestions
+                            .search_cache
+                            .get(&cache_key)
+                            .cloned()
+                    })
+                    .flatten();
+                if let Some(cached_queries) = cached {
+                    self.address_suggestions.search_request_gen =
+                        self.address_suggestions.search_request_gen.wrapping_add(1);
+                    self.address_suggestions.in_flight_request_id = None;
+                    self.engine.cancel_search_suggestions();
+                    self.address_suggestions.search_items = build_search_suggestion_items(
+                        &req,
+                        &cached_queries,
+                        &self.settings.search_engines,
+                    );
+                    self.address_suggestions.active_search_request = Some(req);
+                } else {
+                    let same_request = self
+                        .address_suggestions
+                        .active_search_request
+                        .as_ref()
+                        .is_some_and(|prev| prev.suggest_url == req.suggest_url);
+                    if !same_request {
+                        let same_engine = self
+                            .address_suggestions
+                            .active_search_request
+                            .as_ref()
+                            .is_some_and(|prev| prev.engine_id == req.engine_id);
+                        self.engine.cancel_search_suggestions();
+                        self.address_suggestions.search_request_gen =
+                            self.address_suggestions.search_request_gen.wrapping_add(1);
+                        let req_gen = self.address_suggestions.search_request_gen;
+                        self.address_suggestions.in_flight_request_id = None;
+                        if !same_engine {
+                            self.address_suggestions.search_items.clear();
+                        }
+                        let suggest_url = req.suggest_url.clone();
+                        self.address_suggestions.active_search_request = Some(req);
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(SEARCH_SUGGESTIONS_DEBOUNCE)
+                                .await;
+                            let _ = this.update(cx, |view, _| {
+                                if view.address.focused
+                                    && view.address_suggestions.search_request_gen == req_gen
+                                    && view.search_suggestions_enabled_for_window()
+                                {
+                                    view.address_suggestions.in_flight_request_id = Some(req_gen);
+                                    let _ =
+                                        view.engine.fetch_search_suggestions(req_gen, &suggest_url);
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
+            } else {
+                self.cancel_pending_search_suggestions();
+            }
+        } else {
+            self.cancel_pending_search_suggestions();
         }
 
         self.address_suggestions.user_typed = typed.clone();
+        self.address_suggestions.history_items = history_suggestions;
         self.address_suggestions.selected_index = None;
         self.address_suggestions.inline_target_url = None;
 
-        if self.settings.address_bar_inline_autocomplete
+        let merged = merge_address_bar_suggestions(
+            &self.address_suggestions.history_items,
+            &self.address_suggestions.search_items,
+            DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT,
+        );
+
+        if merged.is_empty() {
+            self.close_address_suggestions_popup_only(false, cx);
+            return;
+        }
+
+        if history_enabled
+            && self.settings.address_bar_inline_autocomplete
             && !suppress_inline
             && !self.address.input.has_selection()
             && self.address.input.cursor() == typed.len()
-            && let Some(inline) = compute_inline_autocomplete(&typed, &suggestions)
+            && let Some(inline) =
+                compute_inline_autocomplete(&typed, &self.address_suggestions.history_items)
         {
             let completed_len = inline.completed_text.len();
             self.address.input.set_text_with_selection(
@@ -194,11 +314,98 @@ impl VetraWindow {
                 inline.suffix_start,
                 completed_len,
             );
-            self.address_suggestions.inline_target_url = Some(inline.target_url);
-            self.address_suggestions.selected_index = Some(inline.suggestion_index);
+            self.address_suggestions.inline_target_url = Some(inline.target_url.clone());
+            self.address_suggestions.selected_index = merged
+                .iter()
+                .position(|item| item.is_history() && item.target_url() == inline.target_url);
         }
 
-        self.address_suggestions.items = suggestions;
+        self.address_suggestions.items = merged;
+        if let Some(handle) = self.address_suggestions.window {
+            let _ = handle.update(cx, |view, _, cx| {
+                view.suppress_hover_until_pointer_move(cx);
+            });
+        }
+        self.open_or_update_address_suggestions_popup(window, cx);
+    }
+
+    pub(super) fn handle_search_suggestions_fetched(
+        &mut self,
+        request_id: u64,
+        body: Option<Vec<u8>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.address_suggestions.in_flight_request_id != Some(request_id) {
+            return;
+        }
+        self.address_suggestions.in_flight_request_id = None;
+        if !self.address.focused
+            || !self.search_suggestions_enabled_for_window()
+            || self.address_suggestions.search_request_gen != request_id
+        {
+            return;
+        }
+        let Some(req) = self.address_suggestions.active_search_request.clone() else {
+            return;
+        };
+
+        let parsed = body
+            .as_deref()
+            .map(|bytes| {
+                parse_search_suggestions_response(bytes, DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT)
+            })
+            .unwrap_or_default();
+
+        if !self.is_anonymous && !parsed.is_empty() {
+            let cache_key = (req.engine_id.clone(), req.query.to_lowercase());
+            if !self
+                .address_suggestions
+                .search_cache
+                .contains_key(&cache_key)
+            {
+                while self.address_suggestions.search_cache.len()
+                    >= MAX_SEARCH_SUGGESTIONS_CACHE_ENTRIES
+                {
+                    if let Some(evicted) = self.address_suggestions.search_cache_order.pop_front() {
+                        self.address_suggestions.search_cache.remove(&evicted);
+                    } else {
+                        break;
+                    }
+                }
+                self.address_suggestions
+                    .search_cache_order
+                    .push_back(cache_key.clone());
+            }
+            self.address_suggestions
+                .search_cache
+                .insert(cache_key, parsed.clone());
+        }
+
+        let selected_target = self
+            .address_suggestions
+            .selected_index
+            .and_then(|idx| self.address_suggestions.items.get(idx))
+            .map(|item| item.target_url().to_string());
+
+        self.address_suggestions.search_items =
+            build_search_suggestion_items(&req, &parsed, &self.settings.search_engines);
+
+        let merged = merge_address_bar_suggestions(
+            &self.address_suggestions.history_items,
+            &self.address_suggestions.search_items,
+            DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT,
+        );
+
+        if merged.is_empty() {
+            self.close_address_suggestions_popup_only(false, cx);
+            return;
+        }
+
+        self.address_suggestions.selected_index = selected_target
+            .as_deref()
+            .and_then(|target| merged.iter().position(|item| item.target_url() == target));
+        self.address_suggestions.items = merged;
         self.open_or_update_address_suggestions_popup(window, cx);
     }
 
@@ -208,10 +415,10 @@ impl VetraWindow {
         }
 
         let target_url = if let Some(idx) = self.address_suggestions.selected_index {
-            self.address_suggestions
-                .items
-                .get(idx)
-                .map(|item| item.url.clone())
+            match self.address_suggestions.items.get(idx) {
+                Some(AddressBarSuggestion::History(item)) => Some(item.url.clone()),
+                _ => None,
+            }
         } else {
             self.address_suggestions.inline_target_url.clone()
         };
@@ -235,13 +442,13 @@ impl VetraWindow {
             .address_suggestions
             .items
             .iter()
-            .position(|item| item.url == url);
+            .position(|item| item.is_history() && item.target_url() == url);
         let was_inline_target = self.address_suggestions.inline_target_url.as_deref() == Some(url);
         let prev_selected = self.address_suggestions.selected_index;
         let user_typed = self.address_suggestions.user_typed.clone();
 
         let now_inst = Instant::now();
-        let remaining = {
+        let remaining_history = {
             let mut guard = self
                 .shared_history
                 .lock()
@@ -253,10 +460,21 @@ impl VetraWindow {
                 }
                 self.observed_history_revision = guard.revision;
             }
-            guard
-                .history
-                .suggest_for_address_bar(&user_typed, DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT)
+            if self.settings.address_bar_history_suggestions {
+                guard
+                    .history
+                    .suggest_for_address_bar(&user_typed, DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT)
+            } else {
+                Vec::new()
+            }
         };
+
+        self.address_suggestions.history_items = remaining_history;
+        let remaining = merge_address_bar_suggestions(
+            &self.address_suggestions.history_items,
+            &self.address_suggestions.search_items,
+            DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT,
+        );
 
         if remaining.is_empty() {
             self.close_address_suggestions(false, cx);
@@ -272,7 +490,10 @@ impl VetraWindow {
             self.address_suggestions.inline_target_url = None;
             self.address.input.set_text(user_typed.clone());
             if self.settings.address_bar_inline_autocomplete
-                && let Some(inline) = compute_inline_autocomplete(&user_typed, &remaining)
+                && let Some(inline) = compute_inline_autocomplete(
+                    &user_typed,
+                    &self.address_suggestions.history_items,
+                )
             {
                 let completed_len = inline.completed_text.len();
                 self.address.input.set_text_with_selection(
@@ -280,8 +501,10 @@ impl VetraWindow {
                     inline.suffix_start,
                     completed_len,
                 );
-                self.address_suggestions.inline_target_url = Some(inline.target_url);
-                self.address_suggestions.selected_index = Some(inline.suggestion_index);
+                self.address_suggestions.inline_target_url = Some(inline.target_url.clone());
+                self.address_suggestions.selected_index = remaining
+                    .iter()
+                    .position(|item| item.is_history() && item.target_url() == inline.target_url);
             } else {
                 self.address_suggestions.selected_index = None;
             }
@@ -295,7 +518,9 @@ impl VetraWindow {
             if deleted_index == Some(sel) {
                 self.address_suggestions.inline_target_url = None;
                 if let Some(idx) = next_sel {
-                    self.address.input.set_text(remaining[idx].url.clone());
+                    self.address
+                        .input
+                        .set_text(remaining[idx].address_bar_text().to_string());
                 } else {
                     self.address.input.set_text(user_typed);
                 }
@@ -309,7 +534,10 @@ impl VetraWindow {
         true
     }
 
-    fn update_open_address_suggestions_popup_in_place(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn update_open_address_suggestions_popup_in_place(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
         let Some(handle) = self.address_suggestions.window else {
             return;
         };
@@ -354,8 +582,10 @@ impl VetraWindow {
         self.address_suggestions.inline_target_url = None;
         match next {
             Some(idx) => {
-                let url = self.address_suggestions.items[idx].url.clone();
-                self.address.input.set_text(url);
+                let text = self.address_suggestions.items[idx]
+                    .address_bar_text()
+                    .to_string();
+                self.address.input.set_text(text);
             }
             None => {
                 let original = self.address_suggestions.user_typed.clone();
@@ -396,26 +626,46 @@ impl VetraWindow {
         if let Some(idx) = self.address_suggestions.selected_index
             && let Some(item) = self.address_suggestions.items.get(idx)
         {
-            return item.url.clone();
+            return item.target_url().to_string();
         }
         self.address.input.text().to_string()
     }
 
-    fn build_address_suggestion_rows(&self, cx: &App) -> Vec<AddressSuggestionRow> {
+    fn build_address_suggestion_rows(&mut self, cx: &App) -> Vec<AddressSuggestionRow> {
+        let search_favicon = self
+            .address_suggestions
+            .active_search_request
+            .as_ref()
+            .and_then(|req| self.settings.search_engines.get(&req.engine_id).cloned())
+            .and_then(|entry| {
+                self.resolve_favicon_for_entry(&entry, !self.is_anonymous, true, Instant::now(), cx)
+                    .0
+            });
+
         self.address_suggestions
             .items
             .iter()
-            .map(|item| {
-                let favicon = self
-                    .favicon_cache
-                    .get(&item.url)
-                    .and_then(|bytes| decode_favicon_render_image(&bytes, cx));
-                AddressSuggestionRow {
-                    url: item.url.clone(),
-                    title: item.title.clone(),
-                    display_url: item.display_url.clone(),
-                    favicon,
+            .map(|item| match item {
+                AddressBarSuggestion::History(h) => {
+                    let favicon = self
+                        .favicon_cache
+                        .get(&h.url)
+                        .and_then(|bytes| decode_favicon_render_image(&bytes, cx));
+                    AddressSuggestionRow {
+                        url: h.url.clone(),
+                        title: h.title.clone(),
+                        display_url: h.display_url.clone(),
+                        favicon,
+                        is_search: false,
+                    }
                 }
+                AddressBarSuggestion::Search(s) => AddressSuggestionRow {
+                    url: s.target_url.clone(),
+                    title: s.query.clone(),
+                    display_url: String::new(),
+                    favicon: search_favicon.clone(),
+                    is_search: true,
+                },
             })
             .collect()
     }

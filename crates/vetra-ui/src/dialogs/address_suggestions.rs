@@ -1,6 +1,6 @@
 use gpui::{
-    App, Context, IntoElement, MouseButton, Render, RenderImage, SharedString, SpringState, Window,
-    div, img, prelude::*, px,
+    App, Context, IntoElement, MouseButton, MouseMoveEvent, Pixels, Point, Render, RenderImage,
+    SharedString, SpringState, Window, div, img, prelude::*, px,
 };
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -13,7 +13,9 @@ use crate::motion::{
     spring_for_duration_ms,
 };
 use crate::platform::sync_popup_hwnd_rect;
-use crate::widgets::{IconGlyph, UiPalette, VectorIcon, sync_window_hover_state};
+use crate::widgets::{
+    IconGlyph, OFF_WINDOW_CURSOR_COORD, UiPalette, VectorIcon, sync_window_hover_state,
+};
 
 pub const ADDRESS_SUGGESTION_ROW_HEIGHT_PX: f32 = 34.0;
 pub const ADDRESS_SUGGESTION_ROW_GAP_PX: f32 = 2.0;
@@ -27,6 +29,7 @@ const ROW_SLOT_HEIGHT_PX: f32 = ADDRESS_SUGGESTION_ROW_HEIGHT_PX + ADDRESS_SUGGE
 const LIST_ROW_SPRING_MS: u32 = 135;
 const PIXEL_SETTLE_POS_EPSILON: f32 = 0.35;
 const PIXEL_SETTLE_VEL_EPSILON: f32 = 4.0;
+const POINTER_UNSUPPRESS_THRESHOLD_PX: f32 = 1.5;
 
 pub fn address_suggestions_popup_height(item_count: usize) -> f32 {
     if item_count == 0 {
@@ -49,6 +52,7 @@ pub struct AddressSuggestionRow {
     pub title: String,
     pub display_url: String,
     pub favicon: Option<Arc<RenderImage>>,
+    pub is_search: bool,
 }
 
 pub type AddressSuggestionSelectHandler = Rc<dyn Fn(String, bool, &mut App)>;
@@ -103,6 +107,9 @@ pub struct AddressSuggestionsPopupView {
     target_y_px: i32,
     scale_factor: f32,
     last_synced_rect_px: Option<(i32, i32, i32, i32)>,
+    hover_suppressed: bool,
+    last_pointer_pos: Option<Point<Pixels>>,
+    suppressed_pointer_pos: Option<Point<Pixels>>,
     on_select: AddressSuggestionSelectHandler,
     on_delete: AddressSuggestionDeleteHandler,
 }
@@ -160,6 +167,9 @@ impl AddressSuggestionsPopupView {
             target_y_px: 0,
             scale_factor: 1.0,
             last_synced_rect_px: None,
+            hover_suppressed: true,
+            last_pointer_pos: None,
+            suppressed_pointer_pos: None,
             on_select,
             on_delete,
         }
@@ -387,9 +397,49 @@ impl AddressSuggestionsPopupView {
     }
 
     pub fn set_selected_index(&mut self, selected_index: Option<usize>, cx: &mut Context<Self>) {
-        if self.selected_index != selected_index {
+        let suppressed_changed = self.suppress_hover_state();
+        if self.selected_index != selected_index || suppressed_changed {
             self.selected_index = selected_index;
             cx.notify();
+        }
+    }
+
+    pub fn suppress_hover_until_pointer_move(&mut self, cx: &mut Context<Self>) {
+        if self.suppress_hover_state() {
+            cx.notify();
+        }
+    }
+
+    fn suppress_hover_state(&mut self) -> bool {
+        let was_suppressed = self.hover_suppressed;
+        self.hover_suppressed = true;
+        self.suppressed_pointer_pos = self.last_pointer_pos;
+        !was_suppressed
+    }
+
+    fn handle_pointer_move(&mut self, position: Point<Pixels>) -> bool {
+        let off_threshold = OFF_WINDOW_CURSOR_COORD * 0.5;
+        if f32::from(position.x) <= off_threshold || f32::from(position.y) <= off_threshold {
+            self.last_pointer_pos = None;
+            return false;
+        }
+        self.last_pointer_pos = Some(position);
+        if !self.hover_suppressed {
+            return false;
+        }
+        let moved_enough = match self.suppressed_pointer_pos {
+            Some(anchor) => {
+                (f32::from(position.x - anchor.x)).abs() > POINTER_UNSUPPRESS_THRESHOLD_PX
+                    || (f32::from(position.y - anchor.y)).abs() > POINTER_UNSUPPRESS_THRESHOLD_PX
+            }
+            None => true,
+        };
+        if moved_enough {
+            self.hover_suppressed = false;
+            self.suppressed_pointer_pos = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -560,7 +610,8 @@ impl AddressSuggestionsPopupView {
         } else {
             item.display_url.clone()
         });
-        let url_text = has_distinct_title.then(|| SharedString::from(item.display_url.clone()));
+        let url_text = (has_distinct_title && !item.display_url.is_empty())
+            .then(|| SharedString::from(item.display_url.clone()));
 
         let leading = if let Some(image) = item.favicon.clone() {
             div()
@@ -571,6 +622,16 @@ impl AddressSuggestionsPopupView {
                 .items_center()
                 .justify_center()
                 .child(img(image).w(px(15.0)).h(px(15.0)).rounded(px(2.0)))
+        } else if item.is_search {
+            div()
+                .w(px(16.0))
+                .h(px(16.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(icon_color)
+                .child(VectorIcon::new(IconGlyph::Search).size(14.0))
         } else {
             div()
                 .w(px(16.0))
@@ -669,6 +730,18 @@ impl AddressSuggestionsPopupView {
 impl Render for AddressSuggestionsPopupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_window_hover_state(window, cx);
+        if self.hover_suppressed
+            && self.suppressed_pointer_pos.is_none()
+            && window.is_window_hovered()
+        {
+            let pos = window.mouse_position();
+            let off_threshold = OFF_WINDOW_CURSOR_COORD * 0.5;
+            if f32::from(pos.x) > off_threshold && f32::from(pos.y) > off_threshold {
+                self.last_pointer_pos = Some(pos);
+                self.suppressed_pointer_pos = Some(pos);
+            }
+        }
+        let hover_suppressed = self.hover_suppressed;
         let opacity = self.step_motion(window, cx);
         let palette = self.palette;
         let selected_index = self.selected_index;
@@ -702,7 +775,7 @@ impl Render for AddressSuggestionsPopupView {
 
             let row = InteractiveMotion::new(("address-suggestion-row", slot_id), move |frame| {
                 let active_mix = frame.active;
-                let hover_mix = frame.hover;
+                let hover_mix = if hover_suppressed { 0.0 } else { frame.hover };
                 let selected_bg = palette.accent_bg.opacity(0.22);
                 let base_bg = lerp_optional_hsla(None, Some(selected_bg), active_mix);
                 let hover_bg = if active_mix > 0.5 {
@@ -738,7 +811,7 @@ impl Render for AddressSuggestionsPopupView {
                     .child(text_row);
 
                 let actions_opacity = active_mix.max(hover_mix);
-                if is_selected || actions_opacity > 0.02 {
+                if !item.is_search && (is_selected || actions_opacity > 0.02) {
                     let mut trailing = div()
                         .flex_shrink_0()
                         .flex()
@@ -860,6 +933,11 @@ impl Render for AddressSuggestionsPopupView {
             .px(px(ADDRESS_SUGGESTIONS_PADDING_PX))
             .overflow_hidden()
             .opacity(opacity)
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                if this.handle_pointer_move(event.position) {
+                    cx.notify();
+                }
+            }))
             .child(rows_col)
             .into_any_element()
     }
@@ -877,6 +955,7 @@ mod tests {
             title: url.to_string(),
             display_url: url.to_string(),
             favicon: None,
+            is_search: false,
         }
     }
 
@@ -1017,5 +1096,32 @@ mod tests {
         assert!(saw_intermediate);
         assert!(view.collapsing_rows.is_empty());
         assert!((view.current_popup_height_logical() - end_h).abs() < 0.01);
+    }
+
+    #[test]
+    fn hover_suppression_clears_on_real_pointer_movement_and_reengages_on_keyboard_navigation() {
+        let mut view = test_view(&["https://a.test", "https://b.test"], true);
+        assert!(view.hover_suppressed);
+
+        // Moving into the popup from outside unsuppresses hover immediately.
+        assert!(view.handle_pointer_move(gpui::point(px(40.0), px(20.0))));
+        assert!(!view.hover_suppressed);
+
+        // Keyboard navigation suppresses hover while anchoring the stationary cursor position.
+        assert!(view.suppress_hover_state());
+        assert!(view.hover_suppressed);
+
+        // Sub-threshold jitter or off-window reset does not restore hover.
+        assert!(!view.handle_pointer_move(gpui::point(px(40.5), px(20.5))));
+        assert!(view.hover_suppressed);
+        assert!(!view.handle_pointer_move(gpui::point(
+            px(OFF_WINDOW_CURSOR_COORD),
+            px(OFF_WINDOW_CURSOR_COORD),
+        )));
+        assert!(view.hover_suppressed);
+
+        // Real pointer movement restores hover.
+        assert!(view.handle_pointer_move(gpui::point(px(48.0), px(20.0))));
+        assert!(!view.hover_suppressed);
     }
 }

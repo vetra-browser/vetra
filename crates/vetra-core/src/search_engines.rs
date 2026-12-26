@@ -10,6 +10,8 @@ pub struct SearchEngineEntry {
     pub name: String,
     pub keyword: String,
     pub url_template: String,
+    #[serde(default)]
+    pub suggest_url_template: Option<String>,
 }
 
 impl Default for SearchEngineEntry {
@@ -207,6 +209,7 @@ impl SearchEngineEntry {
             name: engine.display_name(Language::English).to_string(),
             keyword: engine.default_keyword().to_string(),
             url_template: engine.default_url_template().to_string(),
+            suggest_url_template: Some(engine.default_suggest_url_template().to_string()),
         }
     }
 
@@ -230,6 +233,7 @@ impl SearchEngineEntry {
             && name_matches
             && self.keyword == builtin.default_keyword()
             && self.url_template == builtin.default_url_template()
+            && self.suggest_url_template.as_deref() == Some(builtin.default_suggest_url_template())
     }
 
     pub fn display_name(&self, language: Language) -> &str {
@@ -303,45 +307,58 @@ impl SearchEngineEntry {
     }
 
     pub fn search_url(&self, raw_query: &str) -> String {
-        let has_lower = self.url_template.contains("%s");
-        let has_upper = self.url_template.contains("%S");
-        if !has_lower && !has_upper {
-            let encoded = encode_search_query(raw_query);
-            return format!("{}{encoded}", self.url_template);
-        }
-        let encoded_std = has_lower.then(|| encode_search_query(raw_query));
-        let encoded_raw = has_upper.then(|| encode_raw_path_query(raw_query));
+        substitute_query_template(&self.url_template, raw_query)
+    }
 
-        let mut out = String::with_capacity(self.url_template.len() + raw_query.len() + 16);
-        let bytes = self.url_template.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'%' && i + 1 < bytes.len() {
-                if bytes[i + 1] == b's'
-                    && let Some(ref rep) = encoded_std
-                {
-                    out.push_str(rep);
-                    i += 2;
-                    continue;
-                } else if bytes[i + 1] == b'S'
-                    && let Some(ref rep) = encoded_raw
-                {
-                    out.push_str(rep);
-                    i += 2;
-                    continue;
-                }
-            }
-            let ch = self.url_template[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-        out
+    pub fn suggest_url(&self, raw_query: &str) -> Option<String> {
+        let template = self
+            .suggest_url_template
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some(substitute_query_template(template, raw_query))
     }
 
     pub fn selection_search_url(&self, selection_text: &str) -> Option<String> {
         let capped: String = selection_text.trim().chars().take(1024).collect();
         (!capped.is_empty()).then(|| self.search_url(&capped))
     }
+}
+
+fn substitute_query_template(template: &str, raw_query: &str) -> String {
+    let has_lower = template.contains("%s");
+    let has_upper = template.contains("%S");
+    if !has_lower && !has_upper {
+        let encoded = encode_search_query(raw_query);
+        return format!("{template}{encoded}");
+    }
+    let encoded_std = has_lower.then(|| encode_search_query(raw_query));
+    let encoded_raw = has_upper.then(|| encode_raw_path_query(raw_query));
+
+    let mut out = String::with_capacity(template.len() + raw_query.len() + 16);
+    let bytes = template.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b's'
+                && let Some(ref rep) = encoded_std
+            {
+                out.push_str(rep);
+                i += 2;
+                continue;
+            } else if bytes[i + 1] == b'S'
+                && let Some(ref rep) = encoded_raw
+            {
+                out.push_str(rep);
+                i += 2;
+                continue;
+            }
+        }
+        let ch = template[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 impl SearchEngineCatalog {
@@ -509,6 +526,7 @@ impl SearchEngineCatalog {
             name: validated.name,
             keyword: validated.keyword,
             url_template: validated.url_template,
+            suggest_url_template: None,
         });
         Ok(id)
     }
@@ -598,18 +616,33 @@ impl SearchEngineCatalog {
     }
 
     pub fn serialize_item_line(entry: &SearchEngineEntry) -> String {
-        format!(
-            "{} | {} | {} | {}",
-            escape_pipe_field(&entry.id),
-            escape_pipe_field(&entry.name),
-            escape_pipe_field(&entry.keyword),
-            escape_pipe_field(&entry.url_template),
-        )
+        let default_suggest = entry
+            .builtin_kind()
+            .map(SearchEngine::default_suggest_url_template);
+        let include_suggest = entry.suggest_url_template.as_deref() != default_suggest;
+        if include_suggest {
+            format!(
+                "{} | {} | {} | {} | {}",
+                escape_pipe_field(&entry.id),
+                escape_pipe_field(&entry.name),
+                escape_pipe_field(&entry.keyword),
+                escape_pipe_field(&entry.url_template),
+                escape_pipe_field(entry.suggest_url_template.as_deref().unwrap_or("")),
+            )
+        } else {
+            format!(
+                "{} | {} | {} | {}",
+                escape_pipe_field(&entry.id),
+                escape_pipe_field(&entry.name),
+                escape_pipe_field(&entry.keyword),
+                escape_pipe_field(&entry.url_template),
+            )
+        }
     }
 
     pub fn parse_item_line(raw: &str) -> Option<SearchEngineEntry> {
         let parts = split_and_unescape_pipe_fields(raw);
-        if parts.len() != 4 {
+        if parts.len() != 4 && parts.len() != 5 {
             return None;
         }
         let id = parts[0].trim();
@@ -619,6 +652,19 @@ impl SearchEngineCatalog {
         if id.is_empty() || name.is_empty() {
             return None;
         }
+        let suggest_url_template = if parts.len() == 5 {
+            let raw_suggest = parts[4].trim();
+            if raw_suggest.is_empty() {
+                None
+            } else {
+                normalize_draft_url_template(raw_suggest).ok()
+            }
+        } else {
+            SearchEngine::ALL
+                .into_iter()
+                .find(|b| b.config_key() == id)
+                .map(|b| b.default_suggest_url_template().to_string())
+        };
         Some(SearchEngineEntry {
             id: id.to_string(),
             name: name.to_string(),
@@ -628,6 +674,7 @@ impl SearchEngineCatalog {
                 keyword.to_string()
             },
             url_template,
+            suggest_url_template,
         })
     }
 }
@@ -707,6 +754,7 @@ mod tests {
             name: "YouTube".to_string(),
             keyword: "yt".to_string(),
             url_template: "https://www.youtube.com/results?search_query=%s".to_string(),
+            suggest_url_template: None,
         };
         assert_eq!(
             yt.search_url("rust & gpui 100%"),
@@ -727,6 +775,7 @@ mod tests {
             name: "Wayback".to_string(),
             keyword: "wb".to_string(),
             url_template: "https://web.archive.org/web/*/%S".to_string(),
+            suggest_url_template: None,
         };
         assert_eq!(
             archive.search_url("https://example.com/a b"),
@@ -924,6 +973,7 @@ mod tests {
             name: r"Docs | Rust \ Std".to_string(),
             keyword: "rs".to_string(),
             url_template: "https://doc.rust-lang.org/std/?search=%s&f=a|b".to_string(),
+            suggest_url_template: Some("https://doc.rust-lang.org/suggest?q=%s&f=a|b".to_string()),
         };
         let line = SearchEngineCatalog::serialize_item_line(&entry);
         let parsed = SearchEngineCatalog::parse_item_line(&line).expect("parse escaped line");

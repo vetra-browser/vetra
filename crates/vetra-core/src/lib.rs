@@ -7,6 +7,7 @@ pub mod page_menu;
 pub mod paths;
 pub mod script;
 pub mod search_engines;
+pub mod search_suggestions;
 pub mod session;
 pub mod settings;
 pub mod shortcuts;
@@ -44,6 +45,11 @@ pub use script::{
 pub use search_engines::{
     SearchEngineCatalog, SearchEngineDraft, SearchEngineEntry, SearchEngineValidationError,
     normalize_url_with_search_engines,
+};
+pub use search_suggestions::{
+    AddressBarSuggestion, MAX_SEARCH_SUGGESTION_QUERY_CHARS, SearchSuggestionItem,
+    SearchSuggestionRequest, build_search_suggestion_items, merge_address_bar_suggestions,
+    parse_search_suggestions_response, resolve_search_suggestion_request,
 };
 pub use session::{SavedSession, SavedTab, SavedWindowPlacement, SavedWindowSession};
 pub use settings::{
