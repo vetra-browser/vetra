@@ -27,27 +27,6 @@ pub(super) struct PageContextMenuState {
     pub(super) open_gen: u64,
 }
 
-fn encode_search_query(raw: &str) -> String {
-    let trimmed: String = raw.trim().chars().take(1024).collect();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(trimmed.len() + 16);
-    for &byte in trimmed.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            b' ' => out.push('+'),
-            other => {
-                use std::fmt::Write;
-                let _ = write!(out, "%{other:02X}");
-            }
-        }
-    }
-    out
-}
-
 impl VetraWindow {
     pub(super) fn is_page_context_menu_open(&self, cx: &App) -> bool {
         Self::is_popup_window_open(
@@ -495,6 +474,7 @@ impl VetraWindow {
                 can_go_forward: t.can_go_forward,
                 is_anonymous: self.is_anonymous,
                 tab_url: t.url.clone(),
+                search_engine: self.settings.search_engines.default_engine().clone(),
             })
         else {
             self.engine.dismiss_context_menu(tab_id, request.menu_id);
@@ -945,11 +925,15 @@ impl VetraWindow {
                 }
             }
             PageMenuAction::SearchSelectionInNewTab => {
-                let query = encode_search_query(&req.selection_text);
-                if !query.is_empty() {
+                if let Some(search_url) = self
+                    .settings
+                    .search_engines
+                    .default_engine()
+                    .selection_search_url(&req.selection_text)
+                {
                     self.open_url_from_link(
                         Some(tab_id),
-                        format!("https://duckduckgo.com/?q={query}"),
+                        search_url,
                         OpenTabDisposition::ForegroundTab,
                         main_window,
                         cx,

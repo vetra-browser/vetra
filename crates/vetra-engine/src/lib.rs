@@ -286,6 +286,10 @@ pub enum EngineEvent {
         tab_id: TabId,
         png_bytes: Option<Vec<u8>>,
     },
+    StandaloneFaviconFetched {
+        cache_url: String,
+        image_bytes: Option<Vec<u8>>,
+    },
     FullscreenChanged {
         tab_id: TabId,
         fullscreen: bool,
@@ -583,6 +587,28 @@ pub trait WebEngine {
         Ok(())
     }
 
+    /// Asynchronously downloads a standalone site favicon (trying `candidate_urls` in order)
+    /// without opening a tab, respecting `host_id`'s regular vs. anonymous request context,
+    /// and emits [`EngineEvent::StandaloneFaviconFetched`] keyed by `cache_url`.
+    fn fetch_standalone_favicon_for(
+        &self,
+        host_id: EngineHostId,
+        cache_url: &str,
+        candidate_urls: &[&str],
+    ) -> Result<(), EngineError> {
+        let _ = (host_id, cache_url, candidate_urls);
+        Ok(())
+    }
+
+    /// Convenience wrapper on [`HostEngine`] forwarding the host's own [`EngineHostId`].
+    fn fetch_standalone_favicon(
+        &self,
+        cache_url: &str,
+        candidate_urls: &[&str],
+    ) -> Result<(), EngineError> {
+        self.fetch_standalone_favicon_for(EngineHostId(0), cache_url, candidate_urls)
+    }
+
     /// Updates the set of browser-level shortcuts (canonical lowercased form, e.g. `"ctrl+b"`)
     /// that the engine must intercept before the web page and report via `HotkeyIntercepted`.
     fn set_intercepted_shortcuts(&self, shortcuts: &[String]) -> Result<(), EngineError> {
@@ -767,6 +793,25 @@ impl WebEngine for HostEngine {
         format: PageSaveFormat,
     ) -> Result<(), EngineError> {
         self.inner.save_page(tab_id, path, format)
+    }
+
+    fn fetch_standalone_favicon_for(
+        &self,
+        host_id: EngineHostId,
+        cache_url: &str,
+        candidate_urls: &[&str],
+    ) -> Result<(), EngineError> {
+        self.inner
+            .fetch_standalone_favicon_for(host_id, cache_url, candidate_urls)
+    }
+
+    fn fetch_standalone_favicon(
+        &self,
+        cache_url: &str,
+        candidate_urls: &[&str],
+    ) -> Result<(), EngineError> {
+        self.inner
+            .fetch_standalone_favicon_for(self.host_id, cache_url, candidate_urls)
     }
 
     fn set_intercepted_shortcuts(&self, shortcuts: &[String]) -> Result<(), EngineError> {

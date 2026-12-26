@@ -3040,6 +3040,38 @@ fn switching_settings_section_resets_scroll_and_cancels_open_dropdown_or_shortcu
 }
 
 #[test]
+fn detects_multi_format_favicon_bytes_and_rejects_html_payloads() {
+    use super::detect_favicon_image_format;
+    use gpui::ImageFormat;
+
+    assert_eq!(
+        detect_favicon_image_format(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+        Some(ImageFormat::Png)
+    );
+    assert_eq!(
+        detect_favicon_image_format(b"\x00\x00\x01\x00\x02\x00\x10\x10"),
+        Some(ImageFormat::Ico)
+    );
+    assert_eq!(
+        detect_favicon_image_format(b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+        Some(ImageFormat::Webp)
+    );
+    assert_eq!(
+        detect_favicon_image_format(b"\xef\xbb\xbf <?xml version=\"1.0\"?>\n<svg></svg>"),
+        Some(ImageFormat::Svg)
+    );
+    assert_eq!(
+        detect_favicon_image_format(b"\xff\xd8\xff\xe0\x00\x10JFIF"),
+        Some(ImageFormat::Jpeg)
+    );
+    assert_eq!(detect_favicon_image_format(b""), None);
+    assert_eq!(
+        detect_favicon_image_format(b"<!DOCTYPE html><html><body>Not found</body></html>"),
+        None
+    );
+}
+
+#[test]
 fn clamp_submenu_origin_opens_right_flips_left_and_clamps_bottom() {
     use crate::dialogs::clamp_submenu_origin;
 

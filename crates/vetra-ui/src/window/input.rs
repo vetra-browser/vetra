@@ -291,7 +291,10 @@ impl VetraWindow {
                 }
                 BrowserCommand::OpenTab { url } => {
                     self.select_state.dismiss();
-                    let id = self.state.open_tab(normalize_url(&url), false);
+                    let id = self.state.open_tab(
+                        normalize_url_with_search_engines(&url, &self.settings.search_engines),
+                        false,
+                    );
                     if self.settings.animations {
                         self.opening_tabs.insert(id, None);
                     }
@@ -353,7 +356,8 @@ impl VetraWindow {
                     }
                 }
                 BrowserCommand::Navigate { url } => {
-                    let normalized = normalize_url(&url);
+                    let normalized =
+                        normalize_url_with_search_engines(&url, &self.settings.search_engines);
                     if let Some(active_id) = self.state.active_tab {
                         self.navigate_tab_normalized(active_id, normalized, None);
                     }
@@ -406,6 +410,7 @@ impl VetraWindow {
         }
         self.shortcut_edit = ShortcutEditState::Idle;
         self.select_state.dismiss();
+        self.search_engine_editor.blur_all();
         self.address.focus_select_all(Instant::now());
         self.focus_handle.focus(window, cx);
         let _ = self.engine.focus_host();
@@ -681,6 +686,11 @@ impl VetraWindow {
     pub(super) fn reset_settings_scroll(&self) {
         self.settings_smooth_scroll.borrow_mut().sync_direct(0.0);
         self.settings_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.search_engine_list_smooth_scroll
+            .borrow_mut()
+            .sync_direct(0.0);
+        self.search_engine_list_scroll
+            .set_offset(point(px(0.0), px(0.0)));
     }
 
     pub(super) fn reset_history_scroll(&self) {
@@ -815,6 +825,44 @@ impl VetraWindow {
                     return;
                 }
                 TextInputKeyOutcome::Submitted | TextInputKeyOutcome::Ignored => {}
+            }
+        }
+
+        if let Some(focused_se_field) = self.search_engine_editor.focused_field() {
+            if !ctrl && !alt && key_canonical == "tab" {
+                self.search_engine_editor
+                    .cycle_tab_focus(shift, Instant::now());
+                cx.notify();
+                return;
+            }
+            let outcome = self
+                .search_engine_editor
+                .controller_mut(focused_se_field)
+                .handle_key_down(event, &key_canonical, cx);
+            match outcome {
+                TextInputKeyOutcome::Submitted => {
+                    let _ = self.save_search_engine_edit(cx);
+                    return;
+                }
+                TextInputKeyOutcome::Escaped => {
+                    if self.search_engine_editor.is_adding || self.search_engine_editor.is_dirty() {
+                        self.cancel_search_engine_edit(cx);
+                    } else {
+                        self.search_engine_editor.blur_all();
+                        cx.notify();
+                    }
+                    return;
+                }
+                TextInputKeyOutcome::TextChanged => {
+                    self.search_engine_editor.submit_attempted = false;
+                    cx.notify();
+                    return;
+                }
+                TextInputKeyOutcome::Handled => {
+                    cx.notify();
+                    return;
+                }
+                TextInputKeyOutcome::Ignored => {}
             }
         }
 
@@ -1006,6 +1054,7 @@ impl VetraWindow {
         let drag_now = Instant::now();
         if self.address.handle_drag_move(drag_x, drag_now)
             || self.settings_search.handle_drag_move(drag_x, drag_now)
+            || self.search_engine_editor.handle_drag_move(drag_x, drag_now)
             || self.history_search.handle_drag_move(drag_x, drag_now)
         {
             cx.notify();

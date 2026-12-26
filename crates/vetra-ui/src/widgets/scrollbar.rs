@@ -1160,14 +1160,16 @@ impl Element for VerticalScrollbarTrack {
 
         let reduce_motion = cx.reduce_motion();
 
-        // Smooth mouse-wheel & precision trackpad listener (registered after `scroll_div`, so in
-        // Bubble phase it intercepts wheel notches before GPUI's instantaneous step handler).
+        // Smooth mouse-wheel & precision trackpad listener. Running in `Capture` phase intercepts
+        // wheel notches before GPUI's instantaneous `Bubble`-phase `div` jump AND lets nested
+        // scrollable lists (painted inside an outer scrollable page before the outer scrollbar)
+        // capture wheel input first while `.occlude()` overlays still block hitboxes below.
         let vp_scroll = viewport_hitbox.clone();
         let flags_scroll = layout_state.flags.clone();
         let handle_scroll = self.scroll_handle.clone();
         let smooth_scroll = layout_state.smooth_scroll.clone();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble && vp_scroll.should_handle_scroll(window) {
+            if phase == DispatchPhase::Capture && vp_scroll.should_handle_scroll(window) {
                 let actual_top = (-f32::from(handle_scroll.offset().y)).clamp(0.0, max_scroll_px);
                 match event.delta {
                     ScrollDelta::Lines(lines) if lines.y.abs() > f32::EPSILON => {

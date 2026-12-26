@@ -1,59 +1,71 @@
 use gpui::{
-    Animation, AnimationExt, App, IntoElement, MouseDownEvent, ScrollHandle, ShapedLine,
-    SharedString, Window, div, prelude::*, px,
+    Animation, AnimationExt, App, IntoElement, MouseDownEvent, RenderImage, ScrollHandle,
+    ShapedLine, SharedString, Window, div, prelude::*, px,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 use vetra_core::{
     HistoryRetention, IdleUnloadTimeout, Language, LinkClickBindings, LinkClickGesture,
-    LinkOpenAction, ShortcutAction, ShortcutBindings, ShortcutGroup, TAB_MAX_WIDTH_LOWER_PX,
+    LinkOpenAction, SearchEngineCatalog, SearchEngineDraft, SearchEngineValidationError,
+    ShortcutAction, ShortcutBindings, ShortcutGroup, TAB_MAX_WIDTH_LOWER_PX,
     TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabAudioIconPosition,
     TabMinWidth, format_shortcut_display,
 };
 
 use super::{
     HistoryRetentionSelectHandler, SelectDismissHandler, SettingsSearchMatches,
-    collect_settings_search_matches_with_links, history_retention_label,
+    collect_settings_search_matches_with_links_and_engines, history_retention_label,
     normalize_settings_search_text,
 };
 use crate::motion::{PAGE_ENTER_DURATION, lerp_hsla, m3_emphasized_decelerate};
 use crate::widgets::{
     AnimatedCollapse, AnimatedHorizontalReveal, Button, ButtonSize, CaptionText, ClickHandler,
     DisclosureCard, Divider, FLUENT_SCROLLBAR_THICKNESS_PX, IconButton, IconGlyph,
-    SELECT_DEFAULT_WIDTH_PX, SearchInput, SectionHeader, Select, SelectOption, SettingRow,
-    SettingToggleRow, ShortcutActionRow, ShortcutAppendChipSpec, ShortcutBindingChipSpec,
-    ShortcutConflictBanner, ShortcutDropdownSpec, ShortcutEmptyChipSpec, SidebarNavItem, Slider,
-    SliderChangeHandler, SmoothScrollHandle, TextInputMouseDownHandler, TextLink, UiPalette,
-    VectorIcon, VerticalScrollbar, build_anchored_select_menu,
+    SELECT_DEFAULT_WIDTH_PX, SearchEngineEditorSpec, SearchEngineFieldBinding,
+    SearchEngineListCard, SearchEngineListRowSpec, SearchInput, SectionHeader, Select,
+    SelectOption, SettingRow, SettingToggleRow, ShortcutActionRow, ShortcutAppendChipSpec,
+    ShortcutBindingChipSpec, ShortcutConflictBanner, ShortcutDropdownSpec, ShortcutEmptyChipSpec,
+    SidebarNavItem, Slider, SliderChangeHandler, SmoothScrollHandle, TextInputMouseDownHandler,
+    TextLink, UiPalette, VectorIcon, VerticalScrollbar, build_anchored_select_menu,
 };
 
 pub const SETTINGS_SIDEBAR_WIDTH_PX: f32 = 236.0;
+pub const SETTINGS_CONTENT_MAX_WIDTH_PX: f32 = 760.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
     #[default]
     General,
+    Search,
     TabsAndPanels,
     Shortcuts,
 }
 
 impl SettingsSection {
-    pub const ALL: &'static [Self] = &[Self::General, Self::TabsAndPanels, Self::Shortcuts];
+    pub const ALL: &'static [Self] = &[
+        Self::General,
+        Self::Search,
+        Self::TabsAndPanels,
+        Self::Shortcuts,
+    ];
 
     pub const fn index(self) -> usize {
         match self {
             Self::General => 0,
-            Self::TabsAndPanels => 1,
-            Self::Shortcuts => 2,
+            Self::Search => 1,
+            Self::TabsAndPanels => 2,
+            Self::Shortcuts => 3,
         }
     }
 
     pub const fn id_suffix(self) -> &'static str {
         match self {
             Self::General => "general",
+            Self::Search => "search",
             Self::TabsAndPanels => "tabs",
             Self::Shortcuts => "shortcuts",
         }
@@ -62,6 +74,7 @@ impl SettingsSection {
     pub const fn icon(self) -> IconGlyph {
         match self {
             Self::General => IconGlyph::SlidersHorizontal,
+            Self::Search => IconGlyph::Search,
             Self::TabsAndPanels => IconGlyph::PanelTop,
             Self::Shortcuts => IconGlyph::Keyboard,
         }
@@ -71,14 +84,27 @@ impl SettingsSection {
         let s = language.strings();
         match self {
             Self::General => s.settings_section_general,
+            Self::Search => s.settings_section_search,
             Self::TabsAndPanels => s.settings_section_tabs,
             Self::Shortcuts => s.settings_section_shortcuts,
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchEngineEditorField {
+    Name,
+    Keyword,
+    Url,
+}
+
 pub type SelectSettingsSectionHandler = Rc<dyn Fn(&SettingsSection, &mut Window, &mut App)>;
 pub type LanguageSelectHandler = Rc<dyn Fn(&Language, &mut Window, &mut App)>;
+pub type SearchEngineIdHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+pub type SearchEngineFieldMouseDownHandler =
+    Rc<dyn Fn(&(SearchEngineEditorField, MouseDownEvent), &mut Window, &mut App)>;
+pub type SearchEngineFieldClearHandler =
+    Rc<dyn Fn(&SearchEngineEditorField, &mut Window, &mut App)>;
 pub type IdleUnloadTimeoutSelectHandler = Rc<dyn Fn(&IdleUnloadTimeout, &mut Window, &mut App)>;
 pub type TabAudioIconPositionSelectHandler =
     Rc<dyn Fn(&TabAudioIconPosition, &mut Window, &mut App)>;
@@ -175,6 +201,56 @@ pub enum LinkClickEditState {
     },
 }
 
+#[derive(Clone)]
+pub struct SearchEngineFieldView {
+    pub value: String,
+    pub focused: bool,
+    pub cursor: usize,
+    pub selection: Range<usize>,
+    pub caret_active_at: Instant,
+    pub text_line: Rc<RefCell<Option<ShapedLine>>>,
+    pub text_origin_x: Rc<RefCell<f32>>,
+}
+
+impl SearchEngineFieldView {
+    #[cfg(test)]
+    pub fn empty(now: Instant) -> Self {
+        Self {
+            value: String::new(),
+            focused: false,
+            cursor: 0,
+            selection: 0..0,
+            caret_active_at: now,
+            text_line: Rc::new(RefCell::new(None)),
+            text_origin_x: Rc::new(RefCell::new(0.0)),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SearchEngineItemView {
+    pub id: String,
+    pub title: String,
+    pub keyword: String,
+    pub favicon: Option<Arc<RenderImage>>,
+    pub favicon_opacity: f32,
+    pub transition_phase: Option<f32>,
+    pub is_closing_ghost: bool,
+}
+
+#[derive(Clone)]
+pub struct SearchEngineEditorView {
+    pub inspected_id: String,
+    pub is_adding: bool,
+    pub is_dirty: bool,
+    pub submit_attempted: bool,
+    pub preview_favicon: Option<Arc<RenderImage>>,
+    pub preview_favicon_opacity: f32,
+    pub name: SearchEngineFieldView,
+    pub keyword: SearchEngineFieldView,
+    pub url: SearchEngineFieldView,
+}
+
 pub struct SettingsPageData {
     pub palette: UiPalette,
     pub language: Language,
@@ -186,6 +262,11 @@ pub struct SettingsPageData {
     pub history_retention_select_open: bool,
     pub idle_unload_select_open: bool,
     pub tab_audio_icon_select_open: bool,
+    pub search_engines: SearchEngineCatalog,
+    pub search_engine_list_scroll: ScrollHandle,
+    pub search_engine_list_smooth_scroll: SmoothScrollHandle,
+    pub search_engine_items: Vec<SearchEngineItemView>,
+    pub search_engine_editor: SearchEngineEditorView,
     pub animations: bool,
     pub system_window_frame: bool,
     pub restore_previous_tabs: bool,
@@ -226,6 +307,15 @@ pub struct SettingsPageActions {
     pub on_toggle_language_select: ClickHandler,
     pub on_dismiss_language_select: SelectDismissHandler,
     pub on_select_language: LanguageSelectHandler,
+    pub on_inspect_search_engine: SearchEngineIdHandler,
+    pub on_set_default_search_engine: SearchEngineIdHandler,
+    pub on_start_add_search_engine: ClickHandler,
+    pub on_restore_default_search_engines: ClickHandler,
+    pub on_search_engine_field_mouse_down: SearchEngineFieldMouseDownHandler,
+    pub on_clear_search_engine_field: SearchEngineFieldClearHandler,
+    pub on_delete_search_engine: ClickHandler,
+    pub on_cancel_search_engine_edit: ClickHandler,
+    pub on_save_search_engine_edit: ClickHandler,
     pub on_toggle_animations: ClickHandler,
     pub on_toggle_system_window_frame: ClickHandler,
     pub on_toggle_restore_tabs: ClickHandler,
@@ -715,6 +805,11 @@ pub fn render_settings_page(
         history_retention_select_open,
         idle_unload_select_open,
         tab_audio_icon_select_open,
+        search_engines,
+        search_engine_list_scroll,
+        search_engine_list_smooth_scroll,
+        search_engine_items,
+        search_engine_editor,
         animations,
         system_window_frame,
         restore_previous_tabs,
@@ -754,6 +849,15 @@ pub fn render_settings_page(
         on_toggle_language_select,
         on_dismiss_language_select,
         on_select_language,
+        on_inspect_search_engine,
+        on_set_default_search_engine,
+        on_start_add_search_engine,
+        on_restore_default_search_engines,
+        on_search_engine_field_mouse_down,
+        on_clear_search_engine_field,
+        on_delete_search_engine,
+        on_cancel_search_engine_edit,
+        on_save_search_engine_edit,
         on_toggle_animations,
         on_toggle_system_window_frame,
         on_toggle_restore_tabs,
@@ -947,12 +1051,13 @@ pub fn render_settings_page(
 
     let section_body = {
         let matches = if is_searching {
-            collect_settings_search_matches_with_links(
+            collect_settings_search_matches_with_links_and_engines(
                 &search_query,
                 language,
                 &settings_path,
                 &shortcuts,
                 &link_clicks,
+                &search_engines,
             )
         } else {
             SettingsSearchMatches {
@@ -961,6 +1066,15 @@ pub fn render_settings_page(
                 general_system_frame: active_section == SettingsSection::General,
                 general_history_retention: active_section == SettingsSection::General,
                 general_file: active_section == SettingsSection::General,
+                search_engine_ids: if active_section == SettingsSection::Search {
+                    search_engines
+                        .entries()
+                        .iter()
+                        .map(|e| e.id.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 tabs_auto_hide: active_section == SettingsSection::TabsAndPanels,
                 tabs_min_width: active_section == SettingsSection::TabsAndPanels,
                 tabs_max_width: active_section == SettingsSection::TabsAndPanels,
@@ -994,6 +1108,8 @@ pub fn render_settings_page(
             }
         };
         let has_general = matches.has_general();
+        let has_search = matches.has_search();
+        let matched_search_engine_ids = matches.search_engine_ids.clone();
         let has_tabs = matches.has_tabs();
         let has_tabs_appearance = matches.has_tabs_appearance();
         let has_tabs_behavior = matches.has_tabs_behavior();
@@ -1168,6 +1284,278 @@ pub fn render_settings_page(
                         )
                         .fast(true),
                     )
+            })
+            .fast(true);
+
+        let default_engine_id = search_engines.default_id().to_string();
+        let editor = search_engine_editor;
+        let editing_id_opt = (!editor.is_adding).then_some(editor.inspected_id.as_str());
+        let draft = SearchEngineDraft {
+            name: editor.name.value.clone(),
+            keyword: editor.keyword.value.clone(),
+            url_template: editor.url.value.clone(),
+        };
+        let validation = search_engines.validate_draft(editing_id_opt, &draft, language);
+        let can_save_engine = (editor.is_adding || editor.is_dirty) && validation.is_ok();
+        let can_cancel_engine = editor.is_adding || editor.is_dirty;
+        let can_delete_engine = !editor.is_adding && search_engines.can_remove();
+        let can_restore_engines = search_engines.has_modified_or_missing_builtins();
+
+        let (helper_text, helper_is_error, name_invalid, keyword_invalid, url_invalid) =
+            match validation {
+                Ok(_) => (
+                    SharedString::from(s.settings_search_engine_url_hint),
+                    false,
+                    false,
+                    false,
+                    false,
+                ),
+                Err(SearchEngineValidationError::EmptyName) => {
+                    if !editor.is_adding || editor.submit_attempted {
+                        (
+                            SharedString::from(s.settings_search_engine_err_empty_name),
+                            true,
+                            !editor.name.focused || editor.submit_attempted,
+                            false,
+                            false,
+                        )
+                    } else {
+                        (
+                            SharedString::from(s.settings_search_engine_url_hint),
+                            false,
+                            false,
+                            false,
+                            false,
+                        )
+                    }
+                }
+                Err(SearchEngineValidationError::KeywordContainsWhitespace) => (
+                    SharedString::from(s.settings_search_engine_err_keyword_spaces),
+                    true,
+                    false,
+                    true,
+                    false,
+                ),
+                Err(SearchEngineValidationError::DuplicateKeyword {
+                    keyword,
+                    conflicting_name,
+                }) => (
+                    SharedString::from(
+                        language
+                            .format_search_engine_duplicate_keyword(&keyword, &conflicting_name),
+                    ),
+                    true,
+                    false,
+                    true,
+                    false,
+                ),
+                Err(SearchEngineValidationError::EmptyUrl) => {
+                    if !editor.is_adding || editor.submit_attempted {
+                        (
+                            SharedString::from(s.settings_search_engine_err_empty_url),
+                            true,
+                            false,
+                            false,
+                            !editor.url.focused || editor.submit_attempted,
+                        )
+                    } else {
+                        (
+                            SharedString::from(s.settings_search_engine_url_hint),
+                            false,
+                            false,
+                            false,
+                            false,
+                        )
+                    }
+                }
+                Err(SearchEngineValidationError::InvalidUrlScheme) => (
+                    SharedString::from(s.settings_search_engine_err_invalid_url),
+                    true,
+                    false,
+                    false,
+                    !editor.url.focused || editor.submit_attempted,
+                ),
+                Err(SearchEngineValidationError::MissingQueryPlaceholder) => (
+                    SharedString::from(s.settings_search_engine_err_missing_placeholder),
+                    true,
+                    false,
+                    false,
+                    !editor.url.focused || editor.submit_attempted,
+                ),
+            };
+
+        let editor_header_title: SharedString = if editor.is_adding {
+            let trimmed_name = editor.name.value.trim();
+            if trimmed_name.is_empty() {
+                SharedString::from(s.settings_search_engine_new_title)
+            } else {
+                SharedString::from(trimmed_name.to_string())
+            }
+        } else {
+            SharedString::from(
+                search_engines
+                    .get(&editor.inspected_id)
+                    .map(|e| e.display_name(language).to_string())
+                    .unwrap_or_else(|| s.settings_search_engine_title.to_string()),
+            )
+        };
+        let inspected_is_default = !editor.is_adding && editor.inspected_id == default_engine_id;
+        let inspected_id_for_default = editor.inspected_id.clone();
+        let on_set_default_from_editor = on_set_default_search_engine.clone();
+
+        let make_field_binding = |field_kind: SearchEngineEditorField,
+                                  view: SearchEngineFieldView,
+                                  placeholder: &'static str,
+                                  invalid: bool| {
+            let down_cb = on_search_engine_field_mouse_down.clone();
+            let clear_cb = on_clear_search_engine_field.clone();
+            SearchEngineFieldBinding {
+                value: SharedString::from(view.value),
+                placeholder: SharedString::from(placeholder),
+                focused: view.focused,
+                invalid,
+                cursor: view.cursor,
+                selection: view.selection,
+                caret_active_at: view.caret_active_at,
+                text_line: view.text_line,
+                text_origin_x: view.text_origin_x,
+                on_mouse_down: Box::new(move |ev, window, cx| {
+                    down_cb(&(field_kind, ev.clone()), window, cx)
+                }),
+                on_clear: Some(Box::new(move |_, window, cx| {
+                    clear_cb(&field_kind, window, cx)
+                })),
+            }
+        };
+
+        let editor_spec = SearchEngineEditorSpec {
+            is_adding: editor.is_adding,
+            header_title: editor_header_title,
+            preview_favicon: editor.preview_favicon,
+            preview_favicon_opacity: editor.preview_favicon_opacity,
+            is_default: inspected_is_default,
+            default_badge_label: SharedString::from(s.settings_search_engine_default_badge),
+            set_default_label: SharedString::from(s.settings_search_engine_set_default),
+            name_label: SharedString::from(s.settings_search_engine_name_label),
+            name_field: make_field_binding(
+                SearchEngineEditorField::Name,
+                editor.name,
+                s.settings_search_engine_name_placeholder,
+                name_invalid,
+            ),
+            keyword_label: SharedString::from(s.settings_search_engine_keyword_label),
+            keyword_field: make_field_binding(
+                SearchEngineEditorField::Keyword,
+                editor.keyword,
+                s.settings_search_engine_keyword_placeholder,
+                keyword_invalid,
+            ),
+            url_label: SharedString::from(s.settings_search_engine_url_label),
+            url_field: make_field_binding(
+                SearchEngineEditorField::Url,
+                editor.url,
+                s.settings_search_engine_url_placeholder,
+                url_invalid,
+            ),
+            helper_text,
+            helper_is_error,
+            delete_label: SharedString::from(s.settings_search_engine_delete),
+            can_delete: can_delete_engine,
+            cancel_label: SharedString::from(s.settings_search_engine_cancel),
+            can_cancel: can_cancel_engine,
+            save_label: SharedString::from(if editor.is_adding {
+                s.settings_search_engine_add
+            } else {
+                s.settings_search_engine_save
+            }),
+            can_save: can_save_engine,
+            on_set_default: Box::new(move |_, window, cx| {
+                on_set_default_from_editor(&inspected_id_for_default, window, cx)
+            }),
+            on_delete: on_delete_search_engine,
+            on_cancel: on_cancel_search_engine_edit,
+            on_save: on_save_search_engine_edit,
+        };
+
+        let mut search_engine_list = SearchEngineListCard::new(
+            "setting-search-engine",
+            s.settings_search_engine_title,
+            s.settings_search_engine_restore_defaults,
+            can_restore_engines,
+            s.settings_search_engine_add,
+            editor.is_adding,
+            search_engine_list_scroll,
+            search_engine_list_smooth_scroll,
+            editor_spec,
+        )
+        .description(s.settings_search_engine_description)
+        .on_restore_defaults(on_restore_default_search_engines)
+        .on_start_add(on_start_add_search_engine)
+        .overlay_scrollbars(overlay_scrollbars)
+        .palette(palette);
+
+        for item in search_engine_items {
+            let entry_id = item.id;
+            let row_visible = !has_search
+                || item.is_closing_ghost
+                || matched_search_engine_ids.contains(&entry_id);
+            let is_inspected =
+                !editor.is_adding && !item.is_closing_ghost && entry_id == editor.inspected_id;
+            let is_default_row = !item.is_closing_ghost && entry_id == default_engine_id;
+            let (on_inspect_cb, on_default_cb): (Option<ClickHandler>, Option<ClickHandler>) =
+                if item.is_closing_ghost {
+                    (None, None)
+                } else {
+                    let inspect_rc = on_inspect_search_engine.clone();
+                    let inspect_id = entry_id.clone();
+                    let def_rc = on_set_default_search_engine.clone();
+                    let def_id = entry_id.clone();
+                    (
+                        Some(Box::new(move |_, window, cx| {
+                            inspect_rc(&inspect_id, window, cx)
+                        })),
+                        Some(Box::new(move |_, window, cx| def_rc(&def_id, window, cx))),
+                    )
+                };
+
+            search_engine_list = search_engine_list.row(SearchEngineListRowSpec {
+                id: SharedString::from(entry_id),
+                title: SharedString::from(item.title),
+                keyword: SharedString::from(item.keyword),
+                favicon: item.favicon,
+                favicon_opacity: item.favicon_opacity,
+                inspected: is_inspected,
+                is_default: is_default_row,
+                visible: row_visible,
+                transition_phase: item.transition_phase,
+                on_inspect: on_inspect_cb,
+                on_set_default: on_default_cb,
+            });
+        }
+
+        let search_section =
+            AnimatedCollapse::new("search-section-search", has_search, move || {
+                div()
+                    .w_full()
+                    .pb(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .pb(px(16.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(16.0))
+                            .child(
+                                div()
+                                    .text_size(px(26.0))
+                                    .line_height(px(34.0))
+                                    .text_color(palette.text_strong)
+                                    .child(s.settings_section_search),
+                            )
+                            .child(Divider::dialog().palette(palette)),
+                    )
+                    .child(div().w_full().pb(px(16.0)).child(search_engine_list))
             })
             .fast(true);
 
@@ -1984,6 +2372,7 @@ pub fn render_settings_page(
             .flex_col()
             .child(empty_state)
             .child(general_section)
+            .child(search_section)
             .child(tabs_section)
             .child(shortcuts_section)
     };
@@ -2010,7 +2399,7 @@ pub fn render_settings_page(
             scroll_col.child(
                 div()
                     .w_full()
-                    .max_w(px(760.0))
+                    .max_w(px(SETTINGS_CONTENT_MAX_WIDTH_PX))
                     .flex_shrink_0()
                     .px(px(36.0))
                     .py(px(32.0))

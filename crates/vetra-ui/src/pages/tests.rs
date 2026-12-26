@@ -255,6 +255,33 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         history_retention_select_open: false,
                         idle_unload_select_open: false,
                         tab_audio_icon_select_open: false,
+                        search_engines: vetra_core::SearchEngineCatalog::default(),
+                        search_engine_list_scroll: ScrollHandle::new(),
+                        search_engine_list_smooth_scroll: new_smooth_scroll_handle(),
+                        search_engine_items: vetra_core::SearchEngineCatalog::default()
+                            .entries()
+                            .iter()
+                            .map(|entry| crate::pages::SearchEngineItemView {
+                                id: entry.id.clone(),
+                                title: entry.display_name(*lang).to_string(),
+                                keyword: entry.keyword.clone(),
+                                favicon: None,
+                                favicon_opacity: 1.0,
+                                transition_phase: None,
+                                is_closing_ghost: false,
+                            })
+                            .collect(),
+                        search_engine_editor: crate::pages::SearchEngineEditorView {
+                            inspected_id: "google".to_string(),
+                            is_adding: idx % 2 == 1,
+                            is_dirty: false,
+                            submit_attempted: false,
+                            preview_favicon: None,
+                            preview_favicon_opacity: 1.0,
+                            name: crate::pages::SearchEngineFieldView::empty(Instant::now()),
+                            keyword: crate::pages::SearchEngineFieldView::empty(Instant::now()),
+                            url: crate::pages::SearchEngineFieldView::empty(Instant::now()),
+                        },
                         animations: true,
                         system_window_frame: false,
                         restore_previous_tabs: true,
@@ -295,6 +322,15 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         on_toggle_language_select: Box::new(|_, _, _| {}),
                         on_dismiss_language_select: Box::new(|_, _, _| {}),
                         on_select_language: Rc::new(|_, _, _| {}),
+                        on_inspect_search_engine: Rc::new(|_, _, _| {}),
+                        on_set_default_search_engine: Rc::new(|_, _, _| {}),
+                        on_start_add_search_engine: Box::new(|_, _, _| {}),
+                        on_restore_default_search_engines: Box::new(|_, _, _| {}),
+                        on_search_engine_field_mouse_down: Rc::new(|_, _, _| {}),
+                        on_clear_search_engine_field: Rc::new(|_, _, _| {}),
+                        on_delete_search_engine: Box::new(|_, _, _| {}),
+                        on_cancel_search_engine_edit: Box::new(|_, _, _| {}),
+                        on_save_search_engine_edit: Box::new(|_, _, _| {}),
                         on_toggle_animations: Box::new(|_, _, _| {}),
                         on_toggle_system_window_frame: Box::new(|_, _, _| {}),
                         on_toggle_restore_tabs: Box::new(|_, _, _| {}),
@@ -498,6 +534,25 @@ fn settings_search_normalizes_case_yo_and_matches_across_titles_and_shortcuts() 
             .shortcut_actions
             .contains(&ShortcutAction::MuteTab)
     );
+
+    let search_ddg_en =
+        collect_settings_search_matches("duckduckgo", Language::English, "settings.cfg", &bindings);
+    assert!(search_ddg_en.has_search());
+    assert_eq!(search_ddg_en.search_engine_ids, vec!["duckduckgo"]);
+
+    let search_alias_ru =
+        collect_settings_search_matches("поисковик", Language::Russian, "settings.cfg", &bindings);
+    assert!(search_alias_ru.has_search());
+    assert_eq!(search_alias_ru.search_engine_ids.len(), 7);
+
+    let search_yandex_ru =
+        collect_settings_search_matches("яндекс", Language::Russian, "settings.cfg", &bindings);
+    assert!(search_yandex_ru.has_search());
+    assert_eq!(search_yandex_ru.search_engine_ids, vec!["yandex"]);
+
+    let search_domain_ru =
+        collect_settings_search_matches("ya.ru", Language::Russian, "settings.cfg", &bindings);
+    assert_eq!(search_domain_ru.search_engine_ids, vec!["yandex"]);
 }
 
 #[test]
@@ -747,5 +802,41 @@ fn settings_search_matches_action_oriented_mouse_link_rows_and_assigned_gestures
     assert_eq!(
         shift_en.mouse_link_actions,
         vec![LinkOpenAction::ForegroundTab]
+    );
+}
+
+#[test]
+fn settings_and_search_engine_card_geometry_keeps_compact_column_and_full_width_stacked_editor() {
+    use super::SETTINGS_CONTENT_MAX_WIDTH_PX;
+    use crate::widgets::{
+        SEARCH_ENGINE_KEYWORD_INPUT_WIDTH_PX, SEARCH_ENGINE_LIST_PADDING_PX,
+        SEARCH_ENGINE_LIST_VIEWPORT_HEIGHT_PX, SEARCH_ENGINE_ROW_GAP_PX,
+        SEARCH_ENGINE_ROW_HEIGHT_PX,
+    };
+    use vetra_core::SearchEngineCatalog;
+
+    // Keep Settings at the compact 760px reading width so labels and right-aligned controls stay
+    // close together, while giving both the search-engine list and the stacked editor below the
+    // full 688px card width.
+    let settings_max_w = std::hint::black_box(SETTINGS_CONTENT_MAX_WIDTH_PX);
+    let keyword_w = std::hint::black_box(SEARCH_ENGINE_KEYWORD_INPUT_WIDTH_PX);
+    let viewport_h = std::hint::black_box(SEARCH_ENGINE_LIST_VIEWPORT_HEIGHT_PX);
+    assert_eq!(settings_max_w, 760.0);
+    assert!((170.0..=220.0).contains(&keyword_w));
+
+    let builtin_count = SearchEngineCatalog::default().entries().len() as f32;
+    let row_slot = SEARCH_ENGINE_ROW_HEIGHT_PX + SEARCH_ENGINE_ROW_GAP_PX;
+    let builtin_list_h = 2.0 * SEARCH_ENGINE_LIST_PADDING_PX + builtin_count * row_slot;
+    assert!(
+        (250.0..=295.0).contains(&viewport_h) && builtin_list_h > viewport_h + 10.0,
+        "stacked list viewport ({viewport_h}) should cap height at ~5.5 rows so the editor form below stays above the fold"
+    );
+
+    let card_inner_w = settings_max_w - 72.0 - 2.0;
+    let editor_inner_w = card_inner_w - 32.0;
+    let name_input_w = editor_inner_w - 16.0 - keyword_w;
+    assert!(
+        editor_inner_w >= 640.0 && name_input_w >= 420.0,
+        "expected roomy full-width URL ({editor_inner_w}) and Name ({name_input_w}) fields"
     );
 }

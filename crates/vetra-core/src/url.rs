@@ -58,11 +58,194 @@ impl InternalPage {
 pub fn strip_view_source_prefix(url: &str) -> Option<&str> {
     let trimmed = url.trim();
     const PREFIX: &str = "view-source:";
-    (trimmed.len() >= PREFIX.len() && trimmed[..PREFIX.len()].eq_ignore_ascii_case(PREFIX))
-        .then(|| &trimmed[PREFIX.len()..])
+    trimmed
+        .get(..PREFIX.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+        .map(|_| &trimmed[PREFIX.len()..])
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SearchEngine {
+    #[default]
+    Google,
+    DuckDuckGo,
+    Bing,
+    Yandex,
+    Brave,
+    Startpage,
+    Ecosia,
+}
+
+impl SearchEngine {
+    pub const ALL: [Self; 7] = [
+        Self::Google,
+        Self::DuckDuckGo,
+        Self::Bing,
+        Self::Yandex,
+        Self::Brave,
+        Self::Startpage,
+        Self::Ecosia,
+    ];
+
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::Google => "google",
+            Self::DuckDuckGo => "duckduckgo",
+            Self::Bing => "bing",
+            Self::Yandex => "yandex",
+            Self::Brave => "brave",
+            Self::Startpage => "startpage",
+            Self::Ecosia => "ecosia",
+        }
+    }
+
+    pub fn parse_config_key(raw: &str) -> Option<Self> {
+        let normalized = raw.trim().trim_matches(['"', '\'']).to_lowercase();
+        match normalized.as_str() {
+            "google" => Some(Self::Google),
+            "duckduckgo" | "ddg" | "duck-duck-go" | "duck_duck_go" => Some(Self::DuckDuckGo),
+            "bing" => Some(Self::Bing),
+            "yandex" | "ya" | "яндекс" => Some(Self::Yandex),
+            "brave" | "brave_search" | "brave-search" | "bravesearch" => Some(Self::Brave),
+            "startpage" | "start-page" | "start_page" => Some(Self::Startpage),
+            "ecosia" => Some(Self::Ecosia),
+            _ => None,
+        }
+    }
+
+    pub const fn display_name(self, language: Language) -> &'static str {
+        match self {
+            Self::Google => "Google",
+            Self::DuckDuckGo => "DuckDuckGo",
+            Self::Bing => "Bing",
+            Self::Yandex => match language {
+                Language::English => "Yandex",
+                Language::Russian => "Яндекс",
+            },
+            Self::Brave => "Brave Search",
+            Self::Startpage => "Startpage",
+            Self::Ecosia => "Ecosia",
+        }
+    }
+
+    pub const fn locative_name_ru(self) -> &'static str {
+        match self {
+            Self::Yandex => "Яндексе",
+            _ => self.display_name(Language::Russian),
+        }
+    }
+
+    pub const fn host_label(self) -> &'static str {
+        match self {
+            Self::Google => "google.com",
+            Self::DuckDuckGo => "duckduckgo.com",
+            Self::Bing => "bing.com",
+            Self::Yandex => "ya.ru",
+            Self::Brave => "search.brave.com",
+            Self::Startpage => "startpage.com",
+            Self::Ecosia => "ecosia.org",
+        }
+    }
+
+    pub const fn origin_url(self) -> &'static str {
+        match self {
+            Self::Google => "https://www.google.com/",
+            Self::DuckDuckGo => "https://duckduckgo.com/",
+            Self::Bing => "https://www.bing.com/",
+            Self::Yandex => "https://ya.ru/",
+            Self::Brave => "https://search.brave.com/",
+            Self::Startpage => "https://www.startpage.com/",
+            Self::Ecosia => "https://www.ecosia.org/",
+        }
+    }
+
+    pub const fn favicon_candidate_urls(self) -> &'static [&'static str] {
+        match self {
+            Self::Google => &[
+                "https://www.gstatic.com/images/branding/searchlogo/ico/favicon.ico",
+                "https://www.google.com/favicon.ico",
+            ],
+            Self::DuckDuckGo => &["https://duckduckgo.com/favicon.ico"],
+            Self::Bing => &[
+                "https://www.bing.com/sa/simg/favicon-trans-bg-blue-mg-png.png",
+                "https://www.bing.com/favicon.ico",
+            ],
+            Self::Yandex => &["https://ya.ru/favicon.ico"],
+            Self::Brave => &["https://brave.com/static-assets/images/brave-favicon.png"],
+            Self::Startpage => &["https://www.startpage.com/favicon.ico"],
+            Self::Ecosia => &["https://www.ecosia.org/favicon.ico"],
+        }
+    }
+
+    pub const fn default_keyword(self) -> &'static str {
+        match self {
+            Self::Google => "g",
+            Self::DuckDuckGo => "d",
+            Self::Bing => "b",
+            Self::Yandex => "ya",
+            Self::Brave => "br",
+            Self::Startpage => "s",
+            Self::Ecosia => "e",
+        }
+    }
+
+    pub const fn default_url_template(self) -> &'static str {
+        match self {
+            Self::Google => "https://www.google.com/search?q=%s",
+            Self::DuckDuckGo => "https://duckduckgo.com/?q=%s",
+            Self::Bing => "https://www.bing.com/search?q=%s",
+            Self::Yandex => "https://ya.ru/search/?text=%s",
+            Self::Brave => "https://search.brave.com/search?q=%s",
+            Self::Startpage => "https://www.startpage.com/sp/search?query=%s",
+            Self::Ecosia => "https://www.ecosia.org/search?q=%s",
+        }
+    }
+
+    pub fn search_url(self, raw_query: &str) -> String {
+        let encoded = encode_search_query(raw_query);
+        match self {
+            Self::Google => format!("https://www.google.com/search?q={encoded}"),
+            Self::DuckDuckGo => format!("https://duckduckgo.com/?q={encoded}"),
+            Self::Bing => format!("https://www.bing.com/search?q={encoded}"),
+            Self::Yandex => format!("https://ya.ru/search/?text={encoded}"),
+            Self::Brave => format!("https://search.brave.com/search?q={encoded}"),
+            Self::Startpage => format!("https://www.startpage.com/sp/search?query={encoded}"),
+            Self::Ecosia => format!("https://www.ecosia.org/search?q={encoded}"),
+        }
+    }
+
+    pub fn selection_search_url(self, selection_text: &str) -> Option<String> {
+        let capped: String = selection_text.trim().chars().take(1024).collect();
+        (!capped.is_empty()).then(|| self.search_url(&capped))
+    }
+}
+
+pub fn encode_search_query(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 16);
+    for &byte in trimmed.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+    out
 }
 
 pub fn normalize_url(input: &str) -> String {
+    normalize_url_with_search_engine(input, SearchEngine::default())
+}
+
+pub fn normalize_url_with_search_engine(input: &str, search_engine: SearchEngine) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return "about:blank".to_string();
@@ -94,8 +277,7 @@ pub fn normalize_url(input: &str) -> String {
     if !trimmed.contains(' ') && trimmed.contains('.') {
         return format!("https://{trimmed}");
     }
-    let encoded = trimmed.replace(' ', "+");
-    format!("https://duckduckgo.com/?q={encoded}")
+    search_engine.search_url(trimmed)
 }
 
 /// Extracts a normalized `scheme://authority` key for `http://` and `https://` URLs so
@@ -321,7 +503,35 @@ mod tests {
         );
         assert_eq!(
             normalize_url("rust gpui browser"),
+            "https://www.google.com/search?q=rust+gpui+browser"
+        );
+        assert_eq!(
+            normalize_url_with_search_engine("rust gpui browser", SearchEngine::DuckDuckGo),
             "https://duckduckgo.com/?q=rust+gpui+browser"
+        );
+        assert_eq!(
+            normalize_url_with_search_engine("c++ & c# 100%", SearchEngine::Google),
+            "https://www.google.com/search?q=c%2B%2B+%26+c%23+100%25"
+        );
+        assert_eq!(
+            normalize_url_with_search_engine("привет мир", SearchEngine::Yandex),
+            "https://ya.ru/search/?text=%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82+%D0%BC%D0%B8%D1%80"
+        );
+        assert_eq!(
+            normalize_url_with_search_engine("rust", SearchEngine::Bing),
+            "https://www.bing.com/search?q=rust"
+        );
+        assert_eq!(
+            normalize_url_with_search_engine("rust", SearchEngine::Brave),
+            "https://search.brave.com/search?q=rust"
+        );
+        assert_eq!(
+            normalize_url_with_search_engine("rust", SearchEngine::Startpage),
+            "https://www.startpage.com/sp/search?query=rust"
+        );
+        assert_eq!(
+            normalize_url_with_search_engine("rust", SearchEngine::Ecosia),
+            "https://www.ecosia.org/search?q=rust"
         );
         assert_eq!(
             normalize_url("view-source:https://example.com/page"),
@@ -388,6 +598,74 @@ mod tests {
         assert_eq!(
             sanitize_address_bar_paste("https://example.com/?q=javascript:1"),
             "https://example.com/?q=javascript:1"
+        );
+    }
+
+    #[test]
+    fn parses_search_engine_keys_and_formats_selection_urls() {
+        assert_eq!(SearchEngine::default(), SearchEngine::Google);
+        for engine in SearchEngine::ALL {
+            assert_eq!(
+                SearchEngine::parse_config_key(engine.config_key()),
+                Some(engine)
+            );
+        }
+        assert_eq!(
+            SearchEngine::parse_config_key("DDG"),
+            Some(SearchEngine::DuckDuckGo)
+        );
+        assert_eq!(
+            SearchEngine::parse_config_key("Яндекс"),
+            Some(SearchEngine::Yandex)
+        );
+        assert_eq!(
+            SearchEngine::parse_config_key("brave-search"),
+            Some(SearchEngine::Brave)
+        );
+        assert_eq!(SearchEngine::parse_config_key("unknown"), None);
+
+        assert_eq!(
+            SearchEngine::Yandex.display_name(Language::English),
+            "Yandex"
+        );
+        assert_eq!(
+            SearchEngine::Yandex.display_name(Language::Russian),
+            "Яндекс"
+        );
+        assert_eq!(SearchEngine::Google.selection_search_url("   "), None);
+        let long_sel = "a".repeat(1200);
+        let capped = SearchEngine::Google
+            .selection_search_url(&long_sel)
+            .expect("selection url");
+        assert_eq!(
+            capped,
+            format!("https://www.google.com/search?q={}", "a".repeat(1024))
+        );
+
+        for engine in SearchEngine::ALL {
+            assert!(!engine.host_label().is_empty());
+            assert!(engine.origin_url().starts_with("https://"));
+            assert!(url_origin_key(engine.origin_url()).is_some());
+            let candidates = engine.favicon_candidate_urls();
+            assert!(!candidates.is_empty());
+            for &url in candidates {
+                assert!(url.starts_with("https://"));
+            }
+        }
+        assert_eq!(SearchEngine::Google.host_label(), "google.com");
+        assert_eq!(SearchEngine::Yandex.host_label(), "ya.ru");
+        assert_eq!(SearchEngine::Brave.host_label(), "search.brave.com");
+        assert_eq!(
+            Language::English
+                .strings()
+                .settings_search_engine_default_badge,
+            "Default"
+        );
+        assert_eq!(
+            Language::Russian
+                .strings()
+                .settings_search_engine_default_badge,
+            "По умолчанию"
         );
     }
 }

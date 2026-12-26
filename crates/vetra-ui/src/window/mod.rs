@@ -7,6 +7,7 @@ mod modals;
 mod page_menu;
 mod render_chrome;
 mod render_viewport;
+mod search_engines;
 mod settings;
 mod tab_drag;
 mod tabs;
@@ -18,6 +19,7 @@ use drag::CustomizeParentGeometryKey;
 use hub::*;
 pub use hub::{AppConfig, run_app};
 use page_menu::PageContextMenuState;
+use search_engines::SearchEngineEditorState;
 use tab_drag::DetachedTabDragState;
 use tabs::should_reload_button_click_ignore_cache;
 
@@ -46,7 +48,6 @@ use std::time::{Duration, Instant};
 use tracing::{debug, error, info, trace, warn};
 #[cfg(test)]
 use vetra_core::TextInputState;
-use vetra_core::normalize_url;
 use vetra_core::{
     AppSettings, AwakeClock, BrowserCommand, BrowserEvent, BrowserState, BrowsingHistory,
     ClosedTab, FaviconCache, HistoryClearRange, HistoryEntryId, HistoryRetention,
@@ -55,7 +56,7 @@ use vetra_core::{
     Tab, TabAudioIconPosition, TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle,
     TabUrlNavPlan, ToolbarItem, UnloadPolicy, WindowControlsSide, civil_datetime_from_unix_ms,
     days_from_civil, format_shortcut, format_wall_time, is_recordable_history_url,
-    map_key_to_us_qwerty, parse_stylesheet,
+    map_key_to_us_qwerty, normalize_url, normalize_url_with_search_engines, parse_stylesheet,
 };
 use vetra_engine::{
     EngineEvent, EngineHostId, HostEngine, NavigationHistoryEntry, OpenTabDisposition,
@@ -96,11 +97,12 @@ use crate::motion::{
 use crate::pages::{
     APP_AUTHOR_LABEL, APP_AUTHOR_URL, AboutPageActions, AboutPageData, CreditsPageActions,
     CreditsPageData, HistoryDayGroupView, HistoryEntryRowView, HistoryPageActions, HistoryPageData,
-    LinkClickEditState, NewTabPageData, PendingLinkClickOp, PendingShortcutOp, SettingsPageActions,
-    SettingsPageData, SettingsSection, ShortcutEditState, UnloadedTabPageData,
-    apply_history_day_group_toggle, apply_history_item_toggle, history_clear_range_label,
-    render_about_page, render_credits_page, render_history_page, render_new_tab_page,
-    render_settings_page, render_unloaded_tab_page, resolve_group_check_state,
+    LinkClickEditState, NewTabPageData, PendingLinkClickOp, PendingShortcutOp,
+    SearchEngineItemView, SettingsPageActions, SettingsPageData, SettingsSection,
+    ShortcutEditState, UnloadedTabPageData, apply_history_day_group_toggle,
+    apply_history_item_toggle, history_clear_range_label, render_about_page, render_credits_page,
+    render_history_page, render_new_tab_page, render_settings_page, render_unloaded_tab_page,
+    resolve_group_check_state,
 };
 use crate::style_bridge::{
     ResolvedInteractiveStyle, apply_animated_interactive_style, apply_style,
@@ -346,11 +348,58 @@ fn resolve_new_tab_btn_style(
     resolved
 }
 
-fn decode_favicon_render_image(png_bytes: &[u8], cx: &App) -> Option<Arc<RenderImage>> {
-    if png_bytes.is_empty() {
+pub(super) const STANDALONE_FAVICON_FADE_DURATION: Duration = Duration::from_millis(160);
+pub(super) const STANDALONE_FAVICON_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+
+pub(super) fn detect_favicon_image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.is_empty() {
         return None;
     }
-    let image = GpuiImage::from_bytes(ImageFormat::Png, png_bytes.to_vec());
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(ImageFormat::Png);
+    }
+    if bytes.starts_with(b"\x00\x00\x01\x00") {
+        return Some(ImageFormat::Ico);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(ImageFormat::Webp);
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Some(ImageFormat::Jpeg);
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(ImageFormat::Gif);
+    }
+    if bytes.starts_with(b"BM") {
+        return Some(ImageFormat::Bmp);
+    }
+    let mut trimmed = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    while let Some((&first, rest)) = trimmed.split_first() {
+        if first.is_ascii_whitespace() {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
+    if trimmed.starts_with(b"<") {
+        let head_len = trimmed.len().min(512);
+        let lower: Vec<u8> = trimmed[..head_len]
+            .iter()
+            .map(u8::to_ascii_lowercase)
+            .collect();
+        if !lower.starts_with(b"<!doctype html")
+            && !lower.starts_with(b"<html")
+            && lower.windows(4).any(|w| w == b"<svg")
+        {
+            return Some(ImageFormat::Svg);
+        }
+    }
+    None
+}
+
+fn decode_favicon_render_image(favicon_bytes: &[u8], cx: &App) -> Option<Arc<RenderImage>> {
+    let format = detect_favicon_image_format(favicon_bytes)?;
+    let image = GpuiImage::from_bytes(format, favicon_bytes.to_vec());
     let render_image = image.to_image_data(cx.svg_renderer()).ok()?;
     (render_image.frame_count() > 0).then_some(render_image)
 }
@@ -985,6 +1034,9 @@ struct VetraWindow {
     pending_close_window: bool,
     settings_scroll: ScrollHandle,
     settings_smooth_scroll: SmoothScrollHandle,
+    search_engine_list_scroll: ScrollHandle,
+    search_engine_list_smooth_scroll: SmoothScrollHandle,
+    search_engine_editor: SearchEngineEditorState,
     about_scroll: ScrollHandle,
     about_smooth_scroll: SmoothScrollHandle,
     credits_scroll: ScrollHandle,
@@ -1074,6 +1126,10 @@ struct VetraWindow {
     chrome_reveal_started_at: Option<Instant>,
     tab_favicons: HashMap<TabId, Arc<RenderImage>>,
     tab_favicon_opacity: RefCell<HashMap<TabId, TabFaviconOpacityState>>,
+    site_favicons: HashMap<String, Arc<RenderImage>>,
+    site_favicon_fade_in: HashMap<String, Instant>,
+    in_flight_standalone_favicons: HashSet<String>,
+    failed_standalone_favicons: HashMap<String, Instant>,
     tab_audio_reveal: RefCell<HashMap<TabId, CollapseMotionState>>,
     favicon_cache: FaviconCache,
     favicons_path: PathBuf,
@@ -1462,6 +1518,8 @@ impl VetraWindow {
         let initial_now = Instant::now();
         let initial_tab_bar_visible = state.is_panel_visible("tab-bar");
         let initial_active_tab = state.active_tab;
+        let initial_search_engine_editor =
+            SearchEngineEditorState::new(&settings.search_engines, settings.language, initial_now);
 
         Self {
             state,
@@ -1540,6 +1598,9 @@ impl VetraWindow {
             pending_close_window: false,
             settings_scroll: ScrollHandle::new(),
             settings_smooth_scroll: new_smooth_scroll_handle(),
+            search_engine_list_scroll: ScrollHandle::new(),
+            search_engine_list_smooth_scroll: new_smooth_scroll_handle(),
+            search_engine_editor: initial_search_engine_editor,
             about_scroll: ScrollHandle::new(),
             about_smooth_scroll: new_smooth_scroll_handle(),
             credits_scroll: ScrollHandle::new(),
@@ -1629,6 +1690,10 @@ impl VetraWindow {
             chrome_reveal_started_at: None,
             tab_favicons: initial_tab_favicons,
             tab_favicon_opacity: RefCell::new(initial_favicon_opacity),
+            site_favicons: HashMap::new(),
+            site_favicon_fade_in: HashMap::new(),
+            in_flight_standalone_favicons: HashSet::new(),
+            failed_standalone_favicons: HashMap::new(),
             tab_audio_reveal: RefCell::new(HashMap::new()),
             favicon_cache,
             favicons_path,

@@ -1,11 +1,13 @@
 use crate::history::HistoryRetention;
 use crate::i18n::Language;
+use crate::search_engines::{SearchEngineCatalog, SearchEngineEntry};
 use crate::shortcuts::{
     ShortcutAction, ShortcutBindings, format_shortcut_display, parse_browser_shortcut,
     split_shortcut_list,
 };
 use crate::storage::write_atomic;
 use crate::tabs::IdleUnloadTimeout;
+use crate::url::SearchEngine;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -269,6 +271,7 @@ impl MenuButtonIcon {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub language: Language,
+    pub search_engines: SearchEngineCatalog,
     pub animations: bool,
     pub system_window_frame: bool,
     pub auto_hide_tabs: bool,
@@ -302,6 +305,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             language: Language::default(),
+            search_engines: SearchEngineCatalog::default(),
             animations: true,
             system_window_frame: false,
             auto_hide_tabs: false,
@@ -359,6 +363,8 @@ impl AppSettings {
             Option<crate::LinkOpenAction>,
         )> = Vec::new();
         let mut explicit_shortcuts: Vec<(ShortcutAction, Vec<String>)> = Vec::new();
+        let mut raw_default_search_engine: Option<String> = None;
+        let mut explicit_search_items: Vec<SearchEngineEntry> = Vec::new();
         let mut saw_tab_bar_items = false;
         let mut saw_url_bar_items = false;
         for raw_line in content.lines() {
@@ -372,6 +378,14 @@ impl AppSettings {
                 if key == "language" {
                     if let Some(lang) = Language::parse(value) {
                         settings.language = lang;
+                    }
+                } else if key == "search_engine" {
+                    if !value.is_empty() {
+                        raw_default_search_engine = Some(value.to_string());
+                    }
+                } else if key == "search_engine.item" {
+                    if let Some(entry) = SearchEngineCatalog::parse_item_line(value) {
+                        explicit_search_items.push(entry);
                     }
                 } else if key == "animations"
                     && let Ok(parsed) = parse_bool(value)
@@ -549,6 +563,16 @@ impl AppSettings {
         if !explicit_shortcuts.is_empty() {
             settings.shortcuts = ShortcutBindings::from_explicit_overrides(&explicit_shortcuts);
         }
+        if !explicit_search_items.is_empty() {
+            settings.search_engines = SearchEngineCatalog::from_serialized_items(
+                explicit_search_items,
+                raw_default_search_engine.as_deref(),
+            );
+        } else if let Some(ref raw_key) = raw_default_search_engine
+            && let Some(preset) = SearchEngine::parse_config_key(raw_key)
+        {
+            settings.search_engines = SearchEngineCatalog::with_builtin_default(preset);
+        }
         settings
     }
 
@@ -558,8 +582,9 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
-            "language = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
+            "language = {}\nsearch_engine = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
             self.language.code(),
+            self.search_engines.default_id(),
             self.animations,
             self.system_window_frame,
             self.auto_hide_tabs,
@@ -586,6 +611,12 @@ impl AppSettings {
             self.menu_button_logo_color,
             self.menu_button_logo_chevron,
         );
+        for entry in self.search_engines.entries() {
+            out.push_str(&format!(
+                "search_engine.item = {}\n",
+                SearchEngineCatalog::serialize_item_line(entry)
+            ));
+        }
         for &action in crate::LinkOpenAction::ALL {
             let list = self.link_clicks.gestures_for(action);
             if list.is_empty() {
@@ -710,6 +741,58 @@ mod tests {
     }
 
     #[test]
+    fn round_trips_search_engine_and_defaults_to_google_on_legacy_files() {
+        let default_settings = AppSettings::default();
+        assert_eq!(default_settings.search_engines.default_id(), "google");
+        assert_eq!(default_settings.search_engines.entries().len(), 7);
+
+        let legacy = "language = ru\nanimations = true\n";
+        let parsed_legacy = AppSettings::parse(legacy);
+        assert_eq!(parsed_legacy.search_engines.default_id(), "google");
+        assert_eq!(parsed_legacy.search_engines.entries().len(), 7);
+
+        let legacy_ddg = "language = en\nsearch_engine = duckduckgo\n";
+        let parsed_ddg = AppSettings::parse(legacy_ddg);
+        assert_eq!(parsed_ddg.search_engines.default_id(), "duckduckgo");
+        assert_eq!(parsed_ddg.search_engines.entries().len(), 7);
+
+        for engine in super::SearchEngine::ALL {
+            let custom = AppSettings {
+                search_engines: super::SearchEngineCatalog::with_builtin_default(engine),
+                ..Default::default()
+            };
+            let serialized = custom.serialize();
+            assert!(
+                serialized.contains(&format!("search_engine = {}\n", engine.config_key())),
+                "missing search_engine key in:\n{serialized}"
+            );
+            assert_eq!(AppSettings::parse(&serialized), custom);
+        }
+
+        // Custom added + edited + deleted engines round-trip losslessly (including `|` in names/URLs).
+        let mut catalog = super::SearchEngineCatalog::default();
+        catalog.remove_entry("bing");
+        let custom_id = catalog
+            .add_custom(
+                &crate::SearchEngineDraft {
+                    name: "YouTube | Video".to_string(),
+                    keyword: "yt".to_string(),
+                    url_template: "https://www.youtube.com/results?search_query=%s&sp=a|b"
+                        .to_string(),
+                },
+                Language::Russian,
+            )
+            .expect("add custom engine");
+        assert!(catalog.set_default(&custom_id));
+        let with_custom = AppSettings {
+            search_engines: catalog,
+            ..Default::default()
+        };
+        let serialized_custom = with_custom.serialize();
+        assert_eq!(AppSettings::parse(&serialized_custom), with_custom);
+    }
+
+    #[test]
     fn round_trips_unload_background_tabs_on_startup_and_defaults_false_on_legacy_files() {
         let legacy = "language = ru\nrestore_previous_tabs = true\n";
         let parsed_legacy = AppSettings::parse(legacy);
@@ -804,6 +887,9 @@ mod tests {
     fn round_trips_settings_text() {
         let en_enabled = AppSettings {
             language: Language::English,
+            search_engines: super::SearchEngineCatalog::with_builtin_default(
+                super::SearchEngine::Google,
+            ),
             animations: true,
             system_window_frame: true,
             auto_hide_tabs: true,
@@ -840,6 +926,9 @@ mod tests {
 
         let ru_disabled = AppSettings {
             language: Language::Russian,
+            search_engines: super::SearchEngineCatalog::with_builtin_default(
+                super::SearchEngine::Yandex,
+            ),
             animations: false,
             system_window_frame: false,
             auto_hide_tabs: false,

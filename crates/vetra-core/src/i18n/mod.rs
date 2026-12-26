@@ -44,6 +44,30 @@ pub struct UiStrings {
     pub settings_defer_bg_tab_media_description: &'static str,
     pub settings_history_retention_title: &'static str,
     pub settings_history_retention_description: &'static str,
+    pub settings_section_search: &'static str,
+    pub settings_search_engine_title: &'static str,
+    pub settings_search_engine_description: &'static str,
+    pub settings_search_engine_default_badge: &'static str,
+    pub settings_search_engine_set_default: &'static str,
+    pub settings_search_engine_add: &'static str,
+    pub settings_search_engine_new_title: &'static str,
+    pub settings_search_engine_restore_defaults: &'static str,
+    pub settings_search_engine_name_label: &'static str,
+    pub settings_search_engine_name_placeholder: &'static str,
+    pub settings_search_engine_keyword_label: &'static str,
+    pub settings_search_engine_keyword_placeholder: &'static str,
+    pub settings_search_engine_url_label: &'static str,
+    pub settings_search_engine_url_placeholder: &'static str,
+    pub settings_search_engine_url_hint: &'static str,
+    pub settings_search_engine_save: &'static str,
+    pub settings_search_engine_cancel: &'static str,
+    pub settings_search_engine_delete: &'static str,
+    pub settings_search_engine_delete_confirm_title: &'static str,
+    pub settings_search_engine_err_empty_name: &'static str,
+    pub settings_search_engine_err_empty_url: &'static str,
+    pub settings_search_engine_err_invalid_url: &'static str,
+    pub settings_search_engine_err_missing_placeholder: &'static str,
+    pub settings_search_engine_err_keyword_spaces: &'static str,
     pub history_retention_never: &'static str,
     pub history_retention_1d: &'static str,
     pub history_retention_3d: &'static str,
@@ -324,6 +348,17 @@ pub struct UiStrings {
     pub page_menu_view_frame_source: &'static str,
 }
 
+fn truncate_confirm_label(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
 impl Language {
     pub const ALL: &'static [Self] = &[Self::English, Self::Russian];
 
@@ -458,10 +493,76 @@ impl Language {
         }
     }
 
-    pub fn format_page_menu_search_web(self, snippet: &str) -> String {
+    pub fn format_page_menu_search_web(self, engine: crate::SearchEngine, snippet: &str) -> String {
         match self {
-            Self::English => format!("Search web for \"{snippet}\""),
-            Self::Russian => format!("Найти «{snippet}» в новой вкладке"),
+            Self::English => {
+                format!(
+                    "Search {} for \"{snippet}\"",
+                    engine.display_name(Self::English)
+                )
+            }
+            Self::Russian => format!("Найти «{snippet}» в {}", engine.locative_name_ru()),
+        }
+    }
+
+    pub fn format_page_menu_search_web_entry(
+        self,
+        entry: &crate::SearchEngineEntry,
+        snippet: &str,
+    ) -> String {
+        match self {
+            Self::English => format!("Search {} for \"{snippet}\"", entry.display_name(self)),
+            Self::Russian => {
+                let display = entry.display_name(self);
+                let locative = if display == "Яндекс" {
+                    "Яндексе"
+                } else {
+                    display
+                };
+                format!("Найти «{snippet}» в {locative}")
+            }
+        }
+    }
+
+    pub fn format_search_engine_duplicate_keyword(
+        self,
+        keyword: &str,
+        conflicting_name: &str,
+    ) -> String {
+        match self {
+            Self::English => {
+                format!("Keyword \"{keyword}\" is already used by {conflicting_name}")
+            }
+            Self::Russian => {
+                format!("Короткое слово «{keyword}» уже занято ({conflicting_name})")
+            }
+        }
+    }
+
+    pub fn format_search_engine_delete_confirm_message(
+        self,
+        engine_name: &str,
+        fallback_default_name: Option<&str>,
+    ) -> String {
+        const MAX_NAME_CHARS: usize = 36;
+        let name = truncate_confirm_label(engine_name, MAX_NAME_CHARS);
+        match (self, fallback_default_name) {
+            (Self::English, None) => {
+                format!("\"{name}\" will be removed from your search engines.")
+            }
+            (Self::English, Some(next_default)) => {
+                let next = truncate_confirm_label(next_default, MAX_NAME_CHARS);
+                format!(
+                    "\"{name}\" will be removed, and \"{next}\" will become your default search engine."
+                )
+            }
+            (Self::Russian, None) => {
+                format!("Поисковик «{name}» будет удалён из списка.")
+            }
+            (Self::Russian, Some(next_default)) => {
+                let next = truncate_confirm_label(next_default, MAX_NAME_CHARS);
+                format!("Поисковик «{name}» будет удалён, а по умолчанию станет «{next}».")
+            }
         }
     }
 
@@ -832,6 +933,30 @@ mod tests {
             s.unloaded_tab_load_button,
             s.settings_history_retention_title,
             s.settings_history_retention_description,
+            s.settings_section_search,
+            s.settings_search_engine_title,
+            s.settings_search_engine_description,
+            s.settings_search_engine_default_badge,
+            s.settings_search_engine_set_default,
+            s.settings_search_engine_add,
+            s.settings_search_engine_new_title,
+            s.settings_search_engine_restore_defaults,
+            s.settings_search_engine_name_label,
+            s.settings_search_engine_name_placeholder,
+            s.settings_search_engine_keyword_label,
+            s.settings_search_engine_keyword_placeholder,
+            s.settings_search_engine_url_label,
+            s.settings_search_engine_url_placeholder,
+            s.settings_search_engine_url_hint,
+            s.settings_search_engine_save,
+            s.settings_search_engine_cancel,
+            s.settings_search_engine_delete,
+            s.settings_search_engine_delete_confirm_title,
+            s.settings_search_engine_err_empty_name,
+            s.settings_search_engine_err_empty_url,
+            s.settings_search_engine_err_invalid_url,
+            s.settings_search_engine_err_missing_placeholder,
+            s.settings_search_engine_err_keyword_spaces,
             s.history_retention_never,
             s.history_retention_1d,
             s.history_retention_3d,
@@ -1046,6 +1171,46 @@ mod tests {
         assert_eq!(
             ru.settings_unload_bg_tabs_on_startup_description,
             "Сразу загружаются только активные вкладки, а остальные восстанавливаются выгруженными"
+        );
+    }
+
+    #[test]
+    fn search_engine_delete_confirmation_formats_regular_default_and_long_names() {
+        assert_eq!(
+            Language::English
+                .strings()
+                .settings_search_engine_delete_confirm_title,
+            "Delete search engine?"
+        );
+        assert_eq!(
+            Language::Russian
+                .strings()
+                .settings_search_engine_delete_confirm_title,
+            "Удалить поисковик?"
+        );
+        assert_eq!(
+            Language::English.format_search_engine_delete_confirm_message("Bing", None),
+            "\"Bing\" will be removed from your search engines."
+        );
+        assert_eq!(
+            Language::Russian.format_search_engine_delete_confirm_message("Bing", None),
+            "Поисковик «Bing» будет удалён из списка."
+        );
+        assert_eq!(
+            Language::English
+                .format_search_engine_delete_confirm_message("Google", Some("DuckDuckGo")),
+            "\"Google\" will be removed, and \"DuckDuckGo\" will become your default search engine."
+        );
+        assert_eq!(
+            Language::Russian.format_search_engine_delete_confirm_message("Яндекс", Some("Google")),
+            "Поисковик «Яндекс» будет удалён, а по умолчанию станет «Google»."
+        );
+
+        let very_long = "А".repeat(60);
+        let msg = Language::Russian.format_search_engine_delete_confirm_message(&very_long, None);
+        assert!(
+            msg.contains('…') && msg.chars().count() < 80,
+            "overlong custom names must truncate cleanly so modal description fits DialogShell: {msg}"
         );
     }
 }

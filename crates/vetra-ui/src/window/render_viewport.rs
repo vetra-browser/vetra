@@ -1,7 +1,7 @@
 use super::*;
 
 impl VetraWindow {
-    pub(super) fn render_viewport_slot(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_viewport_slot(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let engine_rc = self.engine.clone();
         let host_attached = self.host_attached.clone();
         let host_id = self.host_id;
@@ -154,6 +154,9 @@ impl VetraWindow {
                     if this.history_search.focused {
                         this.history_search.blur();
                         debug!(target_page = ?page, "Blurred history search via internal page overlay click");
+                        changed = true;
+                    }
+                    if this.search_engine_editor.blur_all() {
                         changed = true;
                     }
                     if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. }) {
@@ -439,6 +442,11 @@ impl VetraWindow {
                         .unwrap_or_else(|_| self.config.settings_path.clone())
                         .display()
                         .to_string();
+                    let should_fetch_search_favicons = self.settings_section
+                        == SettingsSection::Search
+                        || !self.settings_search.input.text().trim().is_empty();
+                    let (search_engine_items, search_engine_editor) = self
+                        .collect_search_engine_items_and_editor(should_fetch_search_favicons, cx);
                     let page_data = SettingsPageData {
                         palette,
                         language: self.settings.language,
@@ -456,6 +464,13 @@ impl VetraWindow {
                         tab_audio_icon_select_open: self
                             .select_state
                             .is_open("setting-tab-audio-icon-select"),
+                        search_engines: self.settings.search_engines.clone(),
+                        search_engine_list_scroll: self.search_engine_list_scroll.clone(),
+                        search_engine_list_smooth_scroll: self
+                            .search_engine_list_smooth_scroll
+                            .clone(),
+                        search_engine_items,
+                        search_engine_editor,
                         animations: self.settings.animations,
                         system_window_frame: self.settings.system_window_frame,
                         restore_previous_tabs: self.settings.restore_previous_tabs,
@@ -494,6 +509,7 @@ impl VetraWindow {
                         on_select_section: Rc::new(cx.listener(|this, &section, window, cx| {
                             this.address.blur();
                             this.settings_search.blur();
+                            this.search_engine_editor.blur_all();
                             let had_search = !this.settings_search.input.is_empty();
                             if had_search {
                                 this.settings_search.input.set_text("");
@@ -507,6 +523,20 @@ impl VetraWindow {
                                 &this.settings_scroll,
                                 &this.settings_smooth_scroll,
                             );
+                            if switched {
+                                this.search_engine_editor.cancel_or_revert(
+                                    &this.settings.search_engines,
+                                    this.settings.language,
+                                );
+                                this.search_engine_list_smooth_scroll
+                                    .borrow_mut()
+                                    .sync_direct(0.0);
+                                this.search_engine_list_scroll
+                                    .set_offset(point(px(0.0), px(0.0)));
+                                if section == SettingsSection::Search {
+                                    this.failed_standalone_favicons.clear();
+                                }
+                            }
                             if switched
                                 || matches!(
                                     this.link_click_edit,
@@ -523,6 +553,7 @@ impl VetraWindow {
                         on_search_mouse_down: Box::new(cx.listener(
                             |this, event: &gpui::MouseDownEvent, window, cx| {
                                 this.address.blur();
+                                this.search_engine_editor.blur_all();
                                 this.select_state.dismiss();
                                 if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. })
                                 {
@@ -555,6 +586,7 @@ impl VetraWindow {
                             },
                         )),
                         on_clear_search: Box::new(cx.listener(|this, _, window, cx| {
+                            this.search_engine_editor.blur_all();
                             this.settings_search.input.set_text("");
                             this.settings_search.focused = true;
                             this.settings_search.dragging = false;
@@ -589,6 +621,101 @@ impl VetraWindow {
                             this.select_state.dismiss();
                             this.set_language(lang, window, cx);
                             cx.notify();
+                        })),
+                        on_inspect_search_engine: Rc::new(cx.listener(
+                            |this, id: &str, window, cx| {
+                                this.address.blur();
+                                this.settings_search.blur();
+                                this.shortcut_edit = ShortcutEditState::Idle;
+                                this.link_click_edit = LinkClickEditState::Idle;
+                                this.select_state.dismiss();
+                                this.focus_handle.focus(window, cx);
+                                this.inspect_search_engine(id, cx);
+                            },
+                        )),
+                        on_set_default_search_engine: Rc::new(cx.listener(
+                            |this, id: &str, window, cx| {
+                                this.address.blur();
+                                this.settings_search.blur();
+                                this.shortcut_edit = ShortcutEditState::Idle;
+                                this.link_click_edit = LinkClickEditState::Idle;
+                                this.select_state.dismiss();
+                                this.focus_handle.focus(window, cx);
+                                this.set_default_search_engine_by_id(id, cx);
+                            },
+                        )),
+                        on_start_add_search_engine: Box::new(cx.listener(|this, _, window, cx| {
+                            this.start_add_search_engine(window, cx);
+                        })),
+                        on_restore_default_search_engines: Box::new(cx.listener(
+                            |this, _, window, cx| {
+                                this.address.blur();
+                                this.settings_search.blur();
+                                this.shortcut_edit = ShortcutEditState::Idle;
+                                this.link_click_edit = LinkClickEditState::Idle;
+                                this.select_state.dismiss();
+                                this.focus_handle.focus(window, cx);
+                                this.restore_default_search_engines(cx);
+                            },
+                        )),
+                        on_search_engine_field_mouse_down: Rc::new(cx.listener(
+                            |this,
+                             (field, event): &(
+                                crate::pages::SearchEngineEditorField,
+                                gpui::MouseDownEvent,
+                            ),
+                             window,
+                             cx| {
+                                this.address.blur();
+                                this.settings_search.blur();
+                                this.select_state.dismiss();
+                                this.shortcut_edit = ShortcutEditState::Idle;
+                                this.link_click_edit = LinkClickEditState::Idle;
+                                this.focus_handle.focus(window, cx);
+                                let _ = this.engine.focus_host();
+                                this.search_engine_editor.handle_field_mouse_down(
+                                    *field,
+                                    f32::from(event.position.x),
+                                    event.click_count,
+                                    event.modifiers.shift,
+                                    Instant::now(),
+                                );
+                                cx.stop_propagation();
+                                cx.notify();
+                            },
+                        )),
+                        on_clear_search_engine_field: Rc::new(cx.listener(
+                            |this, field: &crate::pages::SearchEngineEditorField, window, cx| {
+                                this.address.blur();
+                                this.settings_search.blur();
+                                this.select_state.dismiss();
+                                this.search_engine_editor
+                                    .clear_field(*field, Instant::now());
+                                this.search_engine_editor.submit_attempted = false;
+                                this.focus_handle.focus(window, cx);
+                                let _ = this.engine.focus_host();
+                                cx.notify();
+                            },
+                        )),
+                        on_delete_search_engine: Box::new(cx.listener(|this, _, window, cx| {
+                            this.address.blur();
+                            this.settings_search.blur();
+                            this.search_engine_editor.blur_all();
+                            this.select_state.dismiss();
+                            this.shortcut_edit = ShortcutEditState::Idle;
+                            this.link_click_edit = LinkClickEditState::Idle;
+                            this.focus_handle.focus(window, cx);
+                            this.request_delete_inspected_search_engine(window, cx);
+                        })),
+                        on_cancel_search_engine_edit: Box::new(cx.listener(
+                            |this, _, window, cx| {
+                                this.focus_handle.focus(window, cx);
+                                this.cancel_search_engine_edit(cx);
+                            },
+                        )),
+                        on_save_search_engine_edit: Box::new(cx.listener(|this, _, window, cx| {
+                            this.focus_handle.focus(window, cx);
+                            let _ = this.save_search_engine_edit(cx);
                         })),
                         on_toggle_animations: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_animations(!this.settings.animations, cx);

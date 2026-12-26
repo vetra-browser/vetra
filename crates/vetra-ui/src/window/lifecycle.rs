@@ -686,8 +686,10 @@ impl VetraWindow {
                                         tab_url = Some(tab.url.clone());
                                         is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
                                     }
-                                    let had_favicon =
-                                        self.tab_favicons.insert(tab_id, render_img).is_some();
+                                    let had_favicon = self
+                                        .tab_favicons
+                                        .insert(tab_id, render_img.clone())
+                                        .is_some();
                                     if !had_favicon {
                                         self.tab_favicon_opacity.borrow_mut().insert(
                                             tab_id,
@@ -697,6 +699,12 @@ impl VetraWindow {
                                                 cx.reduce_motion(),
                                             ),
                                         );
+                                    }
+                                    if let Some(ref url) = tab_url
+                                        && let Some(tab_origin) = vetra_core::url_origin_key(url)
+                                    {
+                                        self.site_favicons
+                                            .insert(format!("{tab_origin}/"), render_img.clone());
                                     }
                                     if let Some(url) = tab_url
                                         && self.favicon_cache.insert(&url, arc_bytes)
@@ -717,6 +725,33 @@ impl VetraWindow {
                                 }
                             }
                         }
+                    }
+                }
+                EngineEvent::StandaloneFaviconFetched {
+                    cache_url,
+                    image_bytes,
+                } => {
+                    self.in_flight_standalone_favicons.remove(&cache_url);
+                    let now = Instant::now();
+                    if let Some(bytes) = image_bytes
+                        && let Some(render_img) = decode_favicon_render_image(&bytes, cx)
+                    {
+                        self.failed_standalone_favicons.remove(&cache_url);
+                        let is_new = !self.site_favicons.contains_key(&cache_url);
+                        self.site_favicons.insert(cache_url.clone(), render_img);
+                        if is_new && !cx.reduce_motion() {
+                            self.site_favicon_fade_in.insert(cache_url.clone(), now);
+                            self.bump_animation_pacing();
+                        }
+                        let arc_bytes: Arc<[u8]> = Arc::from(bytes);
+                        if self.favicon_cache.insert(&cache_url, arc_bytes) {
+                            self.stage_unsaved_favicons_snapshot(now);
+                        }
+                        debug!(cache_url = %cache_url, "Cached standalone site favicon");
+                        needs_redraw = true;
+                    } else {
+                        self.failed_standalone_favicons
+                            .insert(cache_url, now + STANDALONE_FAVICON_RETRY_COOLDOWN);
                     }
                 }
                 EngineEvent::FullscreenChanged { tab_id, fullscreen } => {

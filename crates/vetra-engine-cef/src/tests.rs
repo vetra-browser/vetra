@@ -169,6 +169,82 @@ fn normalizes_favicon_candidates_and_rejects_stale_or_unloaded_favicon_downloads
 }
 
 #[test]
+fn standalone_favicon_fetch_validates_image_magic_retries_fallbacks_and_isolates_anonymous_mode() {
+    use crate::handlers::favicon_fetch::{
+        StandaloneFaviconAttemptOutcome, complete_standalone_favicon_attempt,
+        looks_like_supported_favicon_bytes,
+    };
+    use vetra_engine::EngineHostId;
+
+    assert!(looks_like_supported_favicon_bytes(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+    ));
+    assert!(looks_like_supported_favicon_bytes(
+        b"\x00\x00\x01\x00\x01\x00\x20\x20"
+    ));
+    assert!(looks_like_supported_favicon_bytes(
+        b"RIFF\x24\x00\x00\x00WEBPVP8 "
+    ));
+    assert!(looks_like_supported_favicon_bytes(
+        b"  <?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
+    ));
+    assert!(!looks_like_supported_favicon_bytes(b""));
+    assert!(!looks_like_supported_favicon_bytes(
+        b"<!DOCTYPE html><html><body>404</body></html>"
+    ));
+
+    let shared = test_shared_state(&[]);
+    let reg_host = EngineHostId(1);
+    let anon_host = EngineHostId(2);
+    {
+        let mut st = shared.lock().unwrap();
+        st.hosts.entry(reg_host).or_default().is_anonymous = false;
+        st.hosts.entry(anon_host).or_default().is_anonymous = true;
+    }
+
+    // HTML body with HTTP 200 falls back to the next candidate URL instead of polluting cache.
+    let retry = complete_standalone_favicon_attempt(
+        &shared,
+        false,
+        "https://www.google.com/",
+        true,
+        200,
+        b"<html>not an icon</html>".to_vec(),
+        vec!["https://www.google.com/favicon.ico".to_string()],
+    );
+    assert_eq!(
+        retry,
+        StandaloneFaviconAttemptOutcome::RetryNext(vec![
+            "https://www.google.com/favicon.ico".to_string()
+        ])
+    );
+
+    // Valid ICO bytes deliver StandaloneFaviconFetched only to non-anonymous hosts.
+    let ico_bytes = b"\x00\x00\x01\x00\x01\x00\x20\x20\x00\x00\x01\x00\x20\x00".to_vec();
+    let delivered = complete_standalone_favicon_attempt(
+        &shared,
+        false,
+        "https://www.google.com/",
+        true,
+        200,
+        ico_bytes.clone(),
+        Vec::new(),
+    );
+    assert_eq!(delivered, StandaloneFaviconAttemptOutcome::Delivered);
+    {
+        let mut st = shared.lock().unwrap();
+        assert_eq!(
+            std::mem::take(&mut st.hosts.get_mut(&reg_host).unwrap().events),
+            vec![EngineEvent::StandaloneFaviconFetched {
+                cache_url: "https://www.google.com/".to_string(),
+                image_bytes: Some(ico_bytes),
+            }]
+        );
+        assert!(st.hosts.get(&anon_host).unwrap().events.is_empty());
+    }
+}
+
+#[test]
 fn queues_initial_loading_state_on_new_tab_and_drops_stale_loading_callbacks_after_unload() {
     let shared = test_shared_state(&[]);
     let tab = TabId(11);

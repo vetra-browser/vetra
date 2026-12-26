@@ -117,6 +117,7 @@ pub struct PageContextTabSnapshot {
     pub can_go_forward: bool,
     pub is_anonymous: bool,
     pub tab_url: String,
+    pub search_engine: crate::SearchEngineEntry,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -781,7 +782,7 @@ pub fn build_page_context_menu(
             let snippet = truncate_menu_quote(&req.selection_text, 28);
             entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
                 "page-ctx-selection-search",
-                language.format_page_menu_search_web(&snippet),
+                language.format_page_menu_search_web_entry(&tab.search_engine, &snippet),
                 None,
                 true,
                 PageMenuAction::SearchSelectionInNewTab,
@@ -910,7 +911,7 @@ pub fn build_page_context_menu(
         let snippet = truncate_menu_quote(&req.selection_text, 28);
         entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
             "page-ctx-selection-search",
-            language.format_page_menu_search_web(&snippet),
+            language.format_page_menu_search_web_entry(&tab.search_engine, &snippet),
             None,
             true,
             PageMenuAction::SearchSelectionInNewTab,
@@ -1241,6 +1242,7 @@ mod tests {
             can_go_forward: false,
             is_anonymous: false,
             tab_url: "https://example.com/docs".to_string(),
+            ..Default::default()
         };
         let hints = PageMenuShortcutHints::default();
 
@@ -1441,6 +1443,43 @@ mod tests {
         assert!(actions.contains(&PageMenuAction::CopyLinkToText));
         assert!(actions.contains(&PageMenuAction::OpenSelectionUrlInNewTab));
         assert!(actions.contains(&PageMenuAction::SearchSelectionInNewTab));
+        let search_row =
+            find_row(&entries, "page-ctx-selection-search").expect("selection search row");
+        assert_eq!(
+            search_row.label,
+            "Search Google for \"https://rust-lang.org\""
+        );
+
+        let yandex_tab = PageContextTabSnapshot {
+            search_engine: crate::SearchEngineEntry::from_builtin(crate::SearchEngine::Yandex),
+            ..Default::default()
+        };
+        let ru_entries =
+            build_page_context_menu(&req, &yandex_tab, Language::Russian, &Default::default());
+        let ru_search_row =
+            find_row(&ru_entries, "page-ctx-selection-search").expect("ru selection search row");
+        assert_eq!(
+            ru_search_row.label,
+            "Найти «https://rust-lang.org» в Яндексе"
+        );
+
+        let custom_tab = PageContextTabSnapshot {
+            search_engine: crate::SearchEngineEntry {
+                id: "custom-1".to_string(),
+                name: "YouTube".to_string(),
+                keyword: "yt".to_string(),
+                url_template: "https://www.youtube.com/results?search_query=%s".to_string(),
+            },
+            ..Default::default()
+        };
+        let custom_entries =
+            build_page_context_menu(&req, &custom_tab, Language::Russian, &Default::default());
+        let custom_search_row = find_row(&custom_entries, "page-ctx-selection-search")
+            .expect("custom selection search row");
+        assert_eq!(
+            custom_search_row.label,
+            "Найти «https://rust-lang.org» в YouTube"
+        );
 
         // Image actions:
         assert!(actions.contains(&PageMenuAction::OpenImageInNewTab));
@@ -1487,6 +1526,7 @@ mod tests {
             can_go_forward: true,
             is_anonymous: false,
             tab_url: "https://example.com/gallery".to_string(),
+            ..Default::default()
         };
         let hints = PageMenuShortcutHints::default();
 
@@ -1650,6 +1690,7 @@ mod tests {
             can_go_forward: true,
             is_anonymous: false,
             tab_url: "https://example.com/gallery".to_string(),
+            ..Default::default()
         };
         let hints = PageMenuShortcutHints::default();
 

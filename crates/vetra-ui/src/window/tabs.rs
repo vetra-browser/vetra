@@ -461,7 +461,7 @@ impl VetraWindow {
         if raw_url.trim().is_empty() {
             return None;
         }
-        let url = normalize_url(&raw_url);
+        let url = normalize_url_with_search_engines(&raw_url, &self.settings.search_engines);
         let id = spawn_child_tab_in_state(
             &mut self.state,
             self.engine.as_ref(),
@@ -522,7 +522,7 @@ impl VetraWindow {
         if raw_url.trim().is_empty() {
             return;
         }
-        let url = normalize_url(&raw_url);
+        let url = normalize_url_with_search_engines(&raw_url, &self.settings.search_engines);
         match disposition {
             OpenTabDisposition::NewWindow => {
                 self.open_new_regular_window(
@@ -1744,7 +1744,7 @@ impl VetraWindow {
         if raw_input.trim().is_empty() {
             return;
         }
-        let url = normalize_url(raw_input);
+        let url = normalize_url_with_search_engines(raw_input, &self.settings.search_engines);
         let display_text = if InternalPage::parse(&url) == Some(InternalPage::NewTab) {
             String::new()
         } else {

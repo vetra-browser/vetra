@@ -1653,3 +1653,348 @@ vetra.log("smoke-anon-regular-ready");
     );
     assert_no_fatal_logs("anonymous window smoke test", &stdout, &stderr);
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn search_settings_fetches_standalone_favicons_and_switches_search_engine_in_cef() {
+    let _live_guard = lock_live_smoke();
+
+    let fav_hits = Arc::new(AtomicUsize::new(0));
+    let fav_hits_srv = fav_hits.clone();
+    let custom_fav_hits = Arc::new(AtomicUsize::new(0));
+    let custom_fav_hits_srv = custom_fav_hits.clone();
+    let custom_search_hits = Arc::new(AtomicUsize::new(0));
+    let custom_search_hits_srv = custom_search_hits.clone();
+
+    let mut server = LocalHttpServer::start(move |path| {
+        if path.starts_with("/favicons/") {
+            if path == "/favicons/custom-1.ico" {
+                custom_fav_hits_srv.fetch_add(1, Ordering::AcqRel);
+            } else {
+                fav_hits_srv.fetch_add(1, Ordering::AcqRel);
+            }
+            if path == "/favicons/brave.ico" {
+                return (
+                    "404 Not Found",
+                    "text/html; charset=utf-8",
+                    b"<!DOCTYPE html><html><body>404 Not Found</body></html>".to_vec(),
+                );
+            }
+            return (
+                "200 OK",
+                "image/svg+xml",
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#2563eb"/></svg>"##.to_vec(),
+            );
+        }
+        if path.starts_with("/custom-search?q=") {
+            if path == "/custom-search?q=hello+world" {
+                custom_search_hits_srv.fetch_add(1, Ordering::AcqRel);
+            }
+            return (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!DOCTYPE html><html><head><title>Custom Search Hit</title></head><body>ok</body></html>"
+                    .to_vec(),
+            );
+        }
+        (
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            b"not found".to_vec(),
+        )
+    });
+
+    let work_dir = SmokeWorkDir::new("search-settings-favicons");
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nanimations = false\nauto_hide_tabs = false\n",
+    );
+    let fav_base = server.url("/favicons");
+
+    let mut session = VetraSession::spawn_with(
+        &work_dir,
+        "cef",
+        "1",
+        &[],
+        &[
+            ("VETRA_LOG", "debug"),
+            ("VETRA_TEST_SEARCH_FAVICON_BASE_URL", fav_base.as_str()),
+        ],
+    );
+
+    let mut hwnd = std::ptr::null_mut();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        assert!(session.is_running(), "vetra exited early on startup");
+        if session.stdout().contains("GPUI window opened") {
+            let candidate = find_live_gpui_window_hwnd(session.pid());
+            if !candidate.is_null() {
+                hwnd = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(!hwnd.is_null(), "expected GPUI HWND");
+
+    work_dir.write_profile(
+        "init.js",
+        "vetra.tabs.open(\"vetra://settings\");\nvetra.log(\"smoke-settings-ready\");\n",
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut opened_settings = false;
+    while Instant::now() < deadline {
+        pump_window_paint(hwnd);
+        if session.stdout().contains("smoke-settings-ready")
+            && read_window_title(hwnd) == "Settings • Vetra"
+        {
+            opened_settings = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(opened_settings, "expected vetra://settings tab to open");
+
+    let (cw, _ch) = client_dims(hwnd);
+    let wr = crate::common::window_rect(hwnd);
+    let scale = ((wr.right - wr.left) as f32 / 1280.0).clamp(0.75, 3.0);
+    let logical_cw = cw as f32 / scale;
+    let col_left = 236.0 + ((logical_cw - 236.0 - 15.0) - 760.0).max(0.0) * 0.5;
+    let card_left = col_left + 36.0;
+    let card_right = card_left + 688.0;
+
+    // Click "Search" (`SettingsSection::Search`, second item in the left sidebar).
+    let sidebar_x = (118.0_f32 * scale).round() as i32;
+    let search_nav_y = (266.0_f32 * scale).round() as i32;
+    pump_window_paint(hwnd);
+    post_left_click(hwnd, sidebar_x, search_nav_y);
+
+    let mut fetched_favicons = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        pump_window_paint(hwnd);
+        if fav_hits.load(Ordering::Acquire) >= 7
+            && session.stdout().contains("Cached standalone site favicon")
+        {
+            fetched_favicons = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(
+        fetched_favicons,
+        "expected standalone CEF favicon fetches for all 7 search engines (hits={})\nSTDOUT:\n{}",
+        fav_hits.load(Ordering::Acquire),
+        session.stdout()
+    );
+
+    // 1. Click row 1 (`DuckDuckGo`) in the top full-width list of `SearchEngineListCard` to
+    //    inspect it in the bottom editor pane, then click "Set as default" in the editor header.
+    let list_row_x = ((card_left + 200.0) * scale).round() as i32;
+    let ddg_row_y = (340.0_f32 * scale).round() as i32;
+    pump_window_paint(hwnd);
+    post_left_click(hwnd, list_row_x, ddg_row_y);
+    std::thread::sleep(Duration::from_millis(80));
+    pump_window_paint(hwnd);
+
+    let set_default_btn_x = ((card_right - 65.0) * scale).round() as i32;
+    let set_default_btn_y = (567.0_f32 * scale).round() as i32;
+    post_left_click(hwnd, set_default_btn_x, set_default_btn_y);
+
+    let mut switched_to_ddg = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        pump_window_paint(hwnd);
+        if work_dir
+            .read_profile("settings.cfg")
+            .contains("search_engine = duckduckgo")
+        {
+            switched_to_ddg = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    // 1b. Click "Delete" on the inspected DuckDuckGo entry -> must open a confirmation dialog
+    //     instead of deleting immediately; cancelling keeps DuckDuckGo, and confirming deletes
+    //     DuckDuckGo and moves default back to Google.
+    let delete_btn_x = ((card_left + 54.0) * scale).round() as i32;
+    let delete_btn_y = (788.0_f32 * scale).round() as i32;
+    let modal_cancel_x = (290.0_f32 * scale).round() as i32;
+    let modal_confirm_x = (368.0_f32 * scale).round() as i32;
+    let modal_footer_y = (138.0_f32 * scale).round() as i32;
+
+    let wait_for_delete_modal = |main_hwnd| {
+        let dl = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < dl {
+            pump_window_paint(main_hwnd);
+            if let Some(m) = crate::common::find_all_gpui_window_hwnds(session.pid())
+                .into_iter()
+                .find(|h| *h != main_hwnd)
+            {
+                return Some(m);
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        None
+    };
+
+    pump_window_paint(hwnd);
+    post_left_click(hwnd, delete_btn_x, delete_btn_y);
+    let cancel_modal_hwnd = wait_for_delete_modal(hwnd);
+    let kept_before_confirm = work_dir
+        .read_profile("settings.cfg")
+        .contains("search_engine = duckduckgo");
+
+    let mut cancelled_delete_cleanly = false;
+    if let Some(m_hwnd) = cancel_modal_hwnd {
+        std::thread::sleep(Duration::from_millis(120));
+        pump_window_paint(m_hwnd);
+        post_left_click(m_hwnd, modal_cancel_x, modal_footer_y);
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl {
+            pump_window_paint(hwnd);
+            if crate::common::find_all_gpui_window_hwnds(session.pid()).len() == 1 {
+                cancelled_delete_cleanly = work_dir
+                    .read_profile("settings.cfg")
+                    .contains("search_engine = duckduckgo");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    let mut confirmed_delete_cleanly = false;
+    if cancelled_delete_cleanly {
+        pump_window_paint(hwnd);
+        post_left_click(hwnd, delete_btn_x, delete_btn_y);
+        if let Some(m_hwnd) = wait_for_delete_modal(hwnd) {
+            std::thread::sleep(Duration::from_millis(120));
+            pump_window_paint(m_hwnd);
+            post_left_click(m_hwnd, modal_confirm_x, modal_footer_y);
+            let dl = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < dl {
+                pump_window_paint(hwnd);
+                let raw_cfg = work_dir.read_profile("settings.cfg");
+                if crate::common::find_all_gpui_window_hwnds(session.pid()).len() == 1
+                    && raw_cfg.contains("search_engine = google")
+                    && !raw_cfg.contains("search_engine.item = duckduckgo |")
+                {
+                    confirmed_delete_cleanly = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+    }
+
+    // 2. Hot-reload a custom search engine (`custom-1`, keyword `loc`, `%s` template) into
+    //    `settings.cfg`, verify standalone favicon fetch fires for the custom origin, and verify
+    //    keyword search (`loc hello world`) navigates to the substituted `%s` URL in live CEF.
+    let mut cfg = vetra_core::AppSettings::parse(&work_dir.read_profile("settings.cfg"));
+    let custom_url_template = format!("{}=%s", server.url("/custom-search?q"));
+    let custom_origin = format!(
+        "{}/",
+        vetra_core::url_origin_key(&custom_url_template).unwrap()
+    );
+    cfg.search_engines
+        .add_custom(
+            &vetra_core::SearchEngineDraft {
+                name: "Local Search".to_string(),
+                keyword: "loc".to_string(),
+                url_template: custom_url_template,
+            },
+            vetra_core::Language::English,
+        )
+        .expect("add custom search engine");
+    work_dir.write_profile("settings.cfg", cfg.serialize());
+
+    let mut fetched_custom_favicon = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        pump_window_paint(hwnd);
+        if custom_fav_hits.load(Ordering::Acquire) >= 1 {
+            fetched_custom_favicon = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    work_dir.write_profile(
+        "init.js",
+        "vetra.tabs.open(\"loc hello world\");\nvetra.log(\"smoke-custom-kw-opened\");\n",
+    );
+    let mut custom_kw_navigated = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        pump_window_paint(hwnd);
+        if custom_search_hits.load(Ordering::Acquire) >= 1
+            && read_window_title(hwnd) == "Custom Search Hit • Vetra"
+        {
+            custom_kw_navigated = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    work_dir.write_profile("init.js", "// clean exit\n");
+
+    let clean_close = session.close_gracefully(hwnd, Duration::from_secs(6));
+    server.stop();
+    let (stdout, stderr) = session.finish_and_read_logs();
+
+    assert!(
+        switched_to_ddg,
+        "expected inspecting DuckDuckGo and clicking Set as default in Search settings editor to persist search_engine = duckduckgo\nsettings.cfg:\n{}\nSTDOUT:\n{stdout}",
+        work_dir.read_profile("settings.cfg")
+    );
+    assert!(
+        cancel_modal_hwnd.is_some() && kept_before_confirm,
+        "expected clicking Delete on a search engine to open a confirmation modal before removing it (modal={:?}, kept_before_confirm={kept_before_confirm})\nsettings.cfg:\n{}\nSTDOUT:\n{stdout}",
+        cancel_modal_hwnd,
+        work_dir.read_profile("settings.cfg")
+    );
+    assert!(
+        cancelled_delete_cleanly,
+        "expected clicking Cancel on the delete confirmation modal to dismiss the dialog and keep DuckDuckGo intact\nsettings.cfg:\n{}\nSTDOUT:\n{stdout}",
+        work_dir.read_profile("settings.cfg")
+    );
+    assert!(
+        confirmed_delete_cleanly,
+        "expected confirming Delete on the modal to remove DuckDuckGo and fall back default to Google\nsettings.cfg:\n{}\nSTDOUT:\n{stdout}",
+        work_dir.read_profile("settings.cfg")
+    );
+    assert!(
+        fetched_custom_favicon,
+        "expected standalone CEF favicon fetch for custom added search engine (custom_fav_hits={})\nSTDOUT:\n{stdout}",
+        custom_fav_hits.load(Ordering::Acquire)
+    );
+    assert!(
+        custom_kw_navigated,
+        "expected keyword search `loc hello world` to expand %s and load custom search engine in CEF (hits={}, title={:?})\nSTDOUT:\n{stdout}",
+        custom_search_hits.load(Ordering::Acquire),
+        "Custom Search Hit • Vetra"
+    );
+    assert!(
+        clean_close,
+        "expected clean close after standalone CEF favicon fetches\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+
+    let fav_cache =
+        vetra_core::FaviconCache::load_from_file(&work_dir.profile_dir().join("favicons.cache"));
+    assert!(
+        fav_cache.get("https://www.google.com/").is_some()
+            && fav_cache.get("https://duckduckgo.com/").is_some()
+            && fav_cache.get(&custom_origin).is_some(),
+        "expected valid built-in and custom standalone favicons to persist in favicons.cache"
+    );
+    assert!(
+        fav_cache.get("https://search.brave.com/").is_none(),
+        "expected 404 HTML favicon response to be rejected without polluting favicons.cache"
+    );
+    assert_no_fatal_logs(
+        "search settings standalone favicon smoke test",
+        &stdout,
+        &stderr,
+    );
+}

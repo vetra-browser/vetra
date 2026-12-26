@@ -1,6 +1,7 @@
 use vetra_core::{
     HistoryRetention, IdleUnloadTimeout, Language, LinkClickGesture, LinkOpenAction,
-    ShortcutAction, ShortcutBindings, TabAudioIconPosition, format_shortcut_display,
+    SearchEngineCatalog, ShortcutAction, ShortcutBindings, TabAudioIconPosition,
+    format_shortcut_display,
 };
 
 use super::{
@@ -76,12 +77,13 @@ const fn link_click_search_aliases(gesture: LinkClickGesture) -> &'static [&'sta
     }
 }
 
-pub(super) struct SettingsSearchMatches {
+pub(crate) struct SettingsSearchMatches {
     pub general_language: bool,
     pub general_animations: bool,
     pub general_system_frame: bool,
     pub general_history_retention: bool,
     pub general_file: bool,
+    pub search_engine_ids: Vec<String>,
     pub tabs_auto_hide: bool,
     pub tabs_min_width: bool,
     pub tabs_max_width: bool,
@@ -112,6 +114,10 @@ impl SettingsSearchMatches {
             || self.general_system_frame
             || self.general_history_retention
             || self.general_file
+    }
+
+    pub fn has_search(&self) -> bool {
+        !self.search_engine_ids.is_empty()
     }
 
     pub fn has_tabs_appearance(&self) -> bool {
@@ -154,7 +160,7 @@ impl SettingsSearchMatches {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.has_general() && !self.has_tabs() && !self.has_shortcuts()
+        !self.has_general() && !self.has_search() && !self.has_tabs() && !self.has_shortcuts()
     }
 }
 
@@ -166,21 +172,43 @@ pub(super) fn collect_settings_search_matches(
     shortcuts: &ShortcutBindings,
 ) -> SettingsSearchMatches {
     let default_links = vetra_core::LinkClickBindings::default();
-    collect_settings_search_matches_with_links(
+    let default_engines = SearchEngineCatalog::default();
+    collect_settings_search_matches_with_links_and_engines(
         query,
         language,
         settings_path,
         shortcuts,
         &default_links,
+        &default_engines,
     )
 }
 
+#[cfg(test)]
 pub(super) fn collect_settings_search_matches_with_links(
     query: &str,
     language: Language,
     settings_path: &str,
     shortcuts: &ShortcutBindings,
     link_clicks: &vetra_core::LinkClickBindings,
+) -> SettingsSearchMatches {
+    let default_engines = SearchEngineCatalog::default();
+    collect_settings_search_matches_with_links_and_engines(
+        query,
+        language,
+        settings_path,
+        shortcuts,
+        link_clicks,
+        &default_engines,
+    )
+}
+
+pub(crate) fn collect_settings_search_matches_with_links_and_engines(
+    query: &str,
+    language: Language,
+    settings_path: &str,
+    shortcuts: &ShortcutBindings,
+    link_clicks: &vetra_core::LinkClickBindings,
+    search_engines: &SearchEngineCatalog,
 ) -> SettingsSearchMatches {
     let s = language.strings();
     let general_title = s.settings_section_general;
@@ -266,6 +294,64 @@ pub(super) fn collect_settings_search_matches_with_links(
             query,
             &[general_title, s.settings_file_label, settings_path],
         ),
+        search_engine_ids: {
+            let generic_search_match = settings_search_matches(
+                query,
+                &[
+                    s.settings_section_search,
+                    s.settings_search_engine_title,
+                    s.settings_search_engine_description,
+                    s.settings_search_engine_default_badge,
+                    s.settings_search_engine_set_default,
+                    s.settings_search_engine_add,
+                    s.settings_search_engine_restore_defaults,
+                    s.settings_search_engine_keyword_label,
+                    s.settings_search_engine_url_label,
+                    "search engine",
+                    "default search",
+                    "keyword",
+                    "%s",
+                    "поисковик",
+                    "поисковая система",
+                    "короткое слово",
+                ],
+            );
+            if generic_search_match {
+                search_engines
+                    .entries()
+                    .iter()
+                    .map(|e| e.id.clone())
+                    .collect()
+            } else {
+                let mut matched = Vec::new();
+                for entry in search_engines.entries() {
+                    let host = entry.host_label();
+                    let disp_cur = entry.display_name(language);
+                    let disp_en = entry.display_name(Language::English);
+                    let mut fields: Vec<&str> = vec![
+                        s.settings_section_search,
+                        s.settings_search_engine_title,
+                        disp_cur,
+                        disp_en,
+                        entry.name.as_str(),
+                        entry.id.as_str(),
+                        entry.keyword.as_str(),
+                        host.as_str(),
+                        entry.url_template.as_str(),
+                    ];
+                    if entry.id == "duckduckgo" {
+                        fields.push("ddg");
+                    } else if entry.id == "yandex" {
+                        fields.push("ya");
+                        fields.push("яндекс");
+                    }
+                    if settings_search_matches(query, &fields) {
+                        matched.push(entry.id.clone());
+                    }
+                }
+                matched
+            }
+        },
         tabs_auto_hide: settings_search_matches(
             query,
             &[

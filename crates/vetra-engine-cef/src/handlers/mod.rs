@@ -1,6 +1,7 @@
 pub(crate) mod context_menu;
 pub(crate) mod display;
 pub(crate) mod download;
+pub(crate) mod favicon_fetch;
 pub(crate) mod js_dialog;
 pub(crate) mod keyboard;
 pub(crate) mod life_span;

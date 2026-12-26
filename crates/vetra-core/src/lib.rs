@@ -6,6 +6,7 @@ pub mod logging;
 pub mod page_menu;
 pub mod paths;
 pub mod script;
+pub mod search_engines;
 pub mod session;
 pub mod settings;
 pub mod shortcuts;
@@ -38,6 +39,10 @@ pub use script::{
     BrowserCommand, BrowserEvent, DEFAULT_INIT_JS, ScriptEngine, ScriptError, ScriptLogLevel,
     ensure_user_script_file, migrate_or_seed_user_script_js,
 };
+pub use search_engines::{
+    SearchEngineCatalog, SearchEngineDraft, SearchEngineEntry, SearchEngineValidationError,
+    normalize_url_with_search_engines,
+};
 pub use session::{SavedSession, SavedTab, SavedWindowPlacement, SavedWindowSession};
 pub use settings::{
     AppSettings, DEFAULT_TAB_MAX_WIDTH_PX, DEFAULT_TAB_MIN_WIDTH_PX, MenuButtonIcon,
@@ -62,6 +67,7 @@ pub use tabs::{
 };
 pub use text_input::TextInputState;
 pub use url::{
-    InternalPage, format_url_for_display, normalize_favicon_url_key, normalize_url,
+    InternalPage, SearchEngine, encode_search_query, format_url_for_display,
+    normalize_favicon_url_key, normalize_url, normalize_url_with_search_engine,
     sanitize_address_bar_paste, strip_view_source_prefix, url_origin_key,
 };

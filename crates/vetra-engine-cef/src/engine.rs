@@ -17,9 +17,10 @@ use crate::win32::{
 use cef::args::Args;
 use cef::{
     Browser, BrowserSettings, CefString, ImplBrowser, ImplBrowserHost, ImplFrame,
-    ImplJsdialogCallback, ImplRunContextMenuCallback, Rect, RequestContext, RequestContextSettings,
-    RuntimeStyle, Settings, WindowInfo, api_hash, browser_host_create_browser,
-    do_message_loop_work, initialize, request_context_create_context, shutdown,
+    ImplJsdialogCallback, ImplRunContextMenuCallback, ImplUrlrequest, Rect, RequestContext,
+    RequestContextSettings, RuntimeStyle, Settings, Urlrequest, WindowInfo, api_hash,
+    browser_host_create_browser, do_message_loop_work, initialize, request_context_create_context,
+    shutdown,
 };
 use raw_window_handle::RawWindowHandle;
 use std::cell::{Cell, RefCell};
@@ -39,6 +40,8 @@ pub struct CefEngine {
     host_handle: Cell<Option<RawWindowHandle>>,
     pump_wake: PumpWakeSlot,
     anonymous_request_context: RefCell<Option<RequestContext>>,
+    active_favicon_requests: RefCell<HashMap<u64, (bool, Urlrequest)>>,
+    next_favicon_request_id: Cell<u64>,
     shared: Arc<Mutex<SharedState>>,
 }
 
@@ -118,6 +121,8 @@ impl CefEngine {
             host_handle: Cell::new(None),
             pump_wake,
             anonymous_request_context: RefCell::new(None),
+            active_favicon_requests: RefCell::new(HashMap::new()),
+            next_favicon_request_id: Cell::new(0),
             #[allow(clippy::arc_with_non_send_sync)]
             shared: Arc::new(Mutex::new(SharedState::new())),
         })
@@ -872,6 +877,61 @@ impl CefEngine {
                 } => {
                     crate::page_ops::save_page_now(&self.shared, tab_id, path, format);
                 }
+                EngineOp::FetchStandaloneFavicon {
+                    is_anonymous,
+                    cache_url,
+                    candidate_urls,
+                } => {
+                    let mut next_id = self.next_favicon_request_id.get();
+                    if is_anonymous {
+                        let mut anon_slot = self.anonymous_request_context.borrow_mut();
+                        if anon_slot.is_none() {
+                            let settings = RequestContextSettings::default();
+                            *anon_slot = request_context_create_context(Some(&settings), None);
+                        }
+                        if let Some(ref mut ctx) = *anon_slot {
+                            let mut active = self.active_favicon_requests.borrow_mut();
+                            handlers::favicon_fetch::start_standalone_favicon_request(
+                                &mut active,
+                                &mut next_id,
+                                &self.shared,
+                                &self.pump_wake,
+                                handlers::favicon_fetch::StandaloneFaviconRequestSpec {
+                                    is_anonymous: true,
+                                    cache_url,
+                                    candidate_urls,
+                                },
+                                Some(ctx),
+                            );
+                        } else {
+                            let _ = handlers::favicon_fetch::complete_standalone_favicon_attempt(
+                                &self.shared,
+                                true,
+                                &cache_url,
+                                false,
+                                0,
+                                Vec::new(),
+                                Vec::new(),
+                            );
+                            notify_pump_wake_ui(&self.pump_wake);
+                        }
+                    } else {
+                        let mut active = self.active_favicon_requests.borrow_mut();
+                        handlers::favicon_fetch::start_standalone_favicon_request(
+                            &mut active,
+                            &mut next_id,
+                            &self.shared,
+                            &self.pump_wake,
+                            handlers::favicon_fetch::StandaloneFaviconRequestSpec {
+                                is_anonymous: false,
+                                cache_url,
+                                candidate_urls,
+                            },
+                            None,
+                        );
+                    }
+                    self.next_favicon_request_id.set(next_id);
+                }
             }
         }
         if needs_sync {
@@ -935,6 +995,7 @@ impl CefEngine {
             closing_browsers,
             stale_cbs,
             stale_ctx_menus,
+            completed_fav_ids,
             drop_anonymous_ctx,
             shutting_down,
             hwnds,
@@ -950,11 +1011,33 @@ impl CefEngine {
                 std::mem::take(&mut state.pending_detached_browsers),
                 std::mem::take(&mut state.pending_approve_before_unload),
                 std::mem::take(&mut state.pending_cancel_context_menus),
+                std::mem::take(&mut state.completed_favicon_request_ids),
                 drop_anon,
                 state.shutting_down,
                 hwnds,
             )
         };
+        if !completed_fav_ids.is_empty() {
+            let mut active = self.active_favicon_requests.borrow_mut();
+            for req_id in completed_fav_ids {
+                active.remove(&req_id);
+            }
+        }
+        if drop_anonymous_ctx {
+            let anon_reqs: Vec<Urlrequest> = {
+                let mut active = self.active_favicon_requests.borrow_mut();
+                let ids: Vec<u64> = active
+                    .iter()
+                    .filter_map(|(&id, (is_anon, _))| (*is_anon).then_some(id))
+                    .collect();
+                ids.into_iter()
+                    .filter_map(|id| active.remove(&id).map(|(_, r)| r))
+                    .collect()
+            };
+            for req in anon_reqs {
+                req.cancel();
+            }
+        }
         for menu in stale_ctx_menus {
             menu.callback.cancel();
         }
@@ -1413,6 +1496,39 @@ impl WebEngine for CefEngine {
         Ok(())
     }
 
+    fn fetch_standalone_favicon_for(
+        &self,
+        host_id: EngineHostId,
+        cache_url: &str,
+        candidate_urls: &[&str],
+    ) -> Result<(), EngineError> {
+        let urls: Vec<String> = candidate_urls
+            .iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if urls.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return Ok(());
+            }
+            let is_anonymous = state
+                .hosts
+                .get(&host_id)
+                .is_some_and(|host| host.is_anonymous);
+            state.pending_ops.push(EngineOp::FetchStandaloneFavicon {
+                is_anonymous,
+                cache_url: cache_url.to_string(),
+                candidate_urls: urls,
+            });
+        }
+        notify_pump_wake_host(&self.pump_wake, host_id);
+        Ok(())
+    }
+
     fn set_intercepted_shortcuts(&self, shortcuts: &[String]) -> Result<(), EngineError> {
         let normalized: HashSet<String> = shortcuts
             .iter()
@@ -1549,6 +1665,7 @@ impl WebEngine for CefEngine {
             state.pending_closes.clear();
             state.pending_user_closes.clear();
             state.last_context_link_text.clear();
+            state.completed_favicon_request_ids.clear();
             state.pending_drop_anonymous_ctx = false;
             let regs = state
                 .pending_devtools_registrations
@@ -1578,6 +1695,15 @@ impl WebEngine for CefEngine {
             (all_browsers, cbs, ctx_menus, regs)
         };
         drop(stale_regs);
+        let in_flight_fav_reqs: Vec<Urlrequest> = self
+            .active_favicon_requests
+            .borrow_mut()
+            .drain()
+            .map(|(_, (_, req))| req)
+            .collect();
+        for req in in_flight_fav_reqs {
+            req.cancel();
+        }
         for menu in stale_ctx_menus {
             menu.callback.cancel();
         }

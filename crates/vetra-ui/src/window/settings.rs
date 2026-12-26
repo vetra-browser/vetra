@@ -17,6 +17,9 @@ impl VetraWindow {
                 || !self.tab_scroll_buttons.borrow().is_settled()
                 || self.tab_bar_smooth_scroll.borrow().active
                 || self.settings_smooth_scroll.borrow().active
+                || self.search_engine_list_smooth_scroll.borrow().active
+                || self.search_engine_editor.is_animating(Instant::now())
+                || !self.site_favicon_fade_in.is_empty()
                 || self.history_smooth_scroll.borrow().active
                 || self.about_smooth_scroll.borrow().active
                 || self.credits_smooth_scroll.borrow().active
@@ -335,12 +338,16 @@ impl VetraWindow {
                 self.toolbar_fade_ghosts.clear();
                 self.toolbar_item_fade_in.clear();
                 self.chrome_reveal_started_at = None;
+                self.search_engine_editor.clear_animations();
                 self.tab_scroll_buttons
                     .borrow_mut()
                     .snap_to_targets(Instant::now());
             }
             cx.set_reduce_motion(should_reduce_motion(&self.settings));
         }
+
+        self.search_engine_editor
+            .reconcile_with_catalog(&self.settings.search_engines, self.settings.language);
 
         if lang_changed {
             let language = self.settings.language;

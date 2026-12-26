@@ -18,6 +18,7 @@ mod links;
 mod menus;
 mod palette;
 mod scrollbar;
+mod search_engine_list;
 mod shortcut_editor;
 mod slider;
 
@@ -37,6 +38,7 @@ pub use links::*;
 pub use menus::*;
 pub use palette::*;
 pub use scrollbar::*;
+pub use search_engine_list::*;
 pub use shortcut_editor::*;
 pub use slider::*;
 
