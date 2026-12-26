@@ -1,6 +1,6 @@
 use crate::i18n::Language;
 use crate::url::{
-    InternalPage, SearchEngine, encode_search_query, strip_view_source_prefix, url_origin_key,
+    SearchEngine, encode_search_query, url_origin_key,
 };
 use serde::{Deserialize, Serialize};
 
@@ -681,32 +681,8 @@ impl SearchEngineCatalog {
 
 pub fn normalize_url_with_search_engines(input: &str, catalog: &SearchEngineCatalog) -> String {
     let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return "about:blank".to_string();
-    }
-    if let Some(page) = InternalPage::parse(trimmed) {
-        return page.url().to_string();
-    }
-    if let Some(raw_inner) = strip_view_source_prefix(trimmed) {
-        let inner = raw_inner.trim();
-        if inner.is_empty() {
-            return "view-source:".to_string();
-        }
-        let inner_lower = inner.to_ascii_lowercase();
-        if inner.contains("://")
-            || inner_lower.starts_with("about:")
-            || inner_lower.starts_with("data:")
-        {
-            return format!("view-source:{inner}");
-        }
-        if !inner.contains(' ') && inner.contains('.') {
-            return format!("view-source:https://{inner}");
-        }
-        return format!("view-source:{inner}");
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if trimmed.contains("://") || lower.starts_with("about:") || lower.starts_with("data:") {
-        return trimmed.to_string();
+    if let Some(target) = crate::url::normalize_navigation_target(trimmed) {
+        return target;
     }
 
     // Address-bar keyword search (`<keyword> <query>`, e.g. `yt rust` or `w Node.js`).
@@ -720,9 +696,6 @@ pub fn normalize_url_with_search_engines(input: &str, catalog: &SearchEngineCata
         }
     }
 
-    if !trimmed.contains(' ') && trimmed.contains('.') {
-        return format!("https://{trimmed}");
-    }
     catalog.default_engine().search_url(trimmed)
 }
 
@@ -822,6 +795,26 @@ mod tests {
         assert_eq!(
             normalize_url_with_search_engines("rust-lang.org", &catalog),
             "https://rust-lang.org"
+        );
+        assert_eq!(
+            normalize_url_with_search_engines("localhost:9876", &catalog),
+            "http://localhost:9876"
+        );
+        assert_eq!(
+            normalize_url_with_search_engines("localhost", &catalog),
+            "http://localhost"
+        );
+        assert_eq!(
+            normalize_url_with_search_engines("127.0.0.1:9876/health", &catalog),
+            "http://127.0.0.1:9876/health"
+        );
+        assert_eq!(
+            normalize_url_with_search_engines("[::1]:9876", &catalog),
+            "http://[::1]:9876"
+        );
+        assert_eq!(
+            normalize_url_with_search_engines("devbox:3000", &catalog),
+            "http://devbox:3000"
         );
         assert_eq!(
             normalize_url_with_search_engines("vetra://settings", &catalog),

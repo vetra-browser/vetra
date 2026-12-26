@@ -253,43 +253,90 @@ pub fn encode_search_query(raw: &str) -> String {
     out
 }
 
-pub fn normalize_url(input: &str) -> String {
-    normalize_url_with_search_engine(input, SearchEngine::default())
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
-pub fn normalize_url_with_search_engine(input: &str, search_engine: SearchEngine) -> String {
-    let trimmed = input.trim();
+/// Returns the default scheme (`"http://"` or `"https://"`) when a trimmed,
+/// whitespace-free address-bar token looks like a bare host, IP, or `host:port`
+/// without an explicit scheme.
+pub(crate) fn default_scheme_for_bare_host(trimmed: &str) -> Option<&'static str> {
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    let authority_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    let authority = &trimmed[..authority_end];
+    if authority.is_empty() {
+        return None;
+    }
+    if authority.starts_with('[') && authority.contains(']') {
+        return Some("http://");
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if let Some((host, port)) = host_port.split_once(':')
+        && !host.is_empty()
+        && !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        return if is_loopback_host(host) || !host.contains('.') {
+            Some("http://")
+        } else {
+            Some("https://")
+        };
+    }
+    if is_loopback_host(host_port) {
+        return Some("http://");
+    }
+    if trimmed.contains('.') {
+        return Some("https://");
+    }
+    None
+}
+
+pub(crate) fn normalize_navigation_target(trimmed: &str) -> Option<String> {
     if trimmed.is_empty() {
-        return "about:blank".to_string();
+        return Some("about:blank".to_string());
     }
     if let Some(page) = InternalPage::parse(trimmed) {
-        return page.url().to_string();
+        return Some(page.url().to_string());
     }
     if let Some(raw_inner) = strip_view_source_prefix(trimmed) {
         let inner = raw_inner.trim();
         if inner.is_empty() {
-            return "view-source:".to_string();
+            return Some("view-source:".to_string());
         }
         let inner_lower = inner.to_ascii_lowercase();
         if inner.contains("://")
             || inner_lower.starts_with("about:")
             || inner_lower.starts_with("data:")
         {
-            return format!("view-source:{inner}");
+            return Some(format!("view-source:{inner}"));
         }
-        if !inner.contains(' ') && inner.contains('.') {
-            return format!("view-source:https://{inner}");
+        if let Some(scheme) = default_scheme_for_bare_host(inner) {
+            return Some(format!("view-source:{scheme}{inner}"));
         }
-        return format!("view-source:{inner}");
+        return Some(format!("view-source:{inner}"));
     }
     let lower = trimmed.to_ascii_lowercase();
     if trimmed.contains("://") || lower.starts_with("about:") || lower.starts_with("data:") {
-        return trimmed.to_string();
+        return Some(trimmed.to_string());
     }
-    if !trimmed.contains(' ') && trimmed.contains('.') {
-        return format!("https://{trimmed}");
+    if let Some(scheme) = default_scheme_for_bare_host(trimmed) {
+        return Some(format!("{scheme}{trimmed}"));
     }
-    search_engine.search_url(trimmed)
+    None
+}
+
+pub fn normalize_url(input: &str) -> String {
+    normalize_url_with_search_engine(input, SearchEngine::default())
+}
+
+pub fn normalize_url_with_search_engine(input: &str, search_engine: SearchEngine) -> String {
+    let trimmed = input.trim();
+    normalize_navigation_target(trimmed).unwrap_or_else(|| search_engine.search_url(trimmed))
 }
 
 /// Extracts a normalized `scheme://authority` key for `http://` and `https://` URLs so
@@ -512,6 +559,24 @@ mod tests {
         assert_eq!(
             normalize_url("http://localhost:8080"),
             "http://localhost:8080"
+        );
+        assert_eq!(normalize_url("localhost"), "http://localhost");
+        assert_eq!(normalize_url("localhost:9876"), "http://localhost:9876");
+        assert_eq!(
+            normalize_url("LOCALHOST:3000/api?x=1"),
+            "http://LOCALHOST:3000/api?x=1"
+        );
+        assert_eq!(normalize_url("localhost/status"), "http://localhost/status");
+        assert_eq!(normalize_url("127.0.0.1:9876"), "http://127.0.0.1:9876");
+        assert_eq!(normalize_url("[::1]:9876"), "http://[::1]:9876");
+        assert_eq!(normalize_url("devbox:3000"), "http://devbox:3000");
+        assert_eq!(
+            normalize_url("view-source:localhost:9876"),
+            "view-source:http://localhost:9876"
+        );
+        assert_eq!(
+            normalize_url("foo:bar"),
+            "https://www.google.com/search?q=foo%3Abar"
         );
         assert_eq!(
             normalize_url("rust gpui browser"),
