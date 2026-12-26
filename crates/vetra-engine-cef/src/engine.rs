@@ -20,10 +20,10 @@ use crate::win32::{
 use cef::args::Args;
 use cef::{
     Browser, BrowserSettings, CefString, ImplBrowser, ImplBrowserHost, ImplFrame,
-    ImplJsdialogCallback, ImplRunContextMenuCallback, ImplUrlrequest, Rect, RequestContext,
-    RequestContextSettings, RuntimeStyle, Settings, Urlrequest, WindowInfo, api_hash,
-    browser_host_create_browser, do_message_loop_work, initialize, request_context_create_context,
-    shutdown,
+    ImplJsdialogCallback, ImplRequestContext, ImplRunContextMenuCallback, ImplUrlrequest, Rect,
+    RequestContext, RequestContextSettings, RuntimeStyle, Settings, Urlrequest, WindowInfo,
+    api_hash, browser_host_create_browser, do_message_loop_work, initialize,
+    request_context_create_context, request_context_get_global_context, shutdown,
 };
 use raw_window_handle::RawWindowHandle;
 use std::cell::{Cell, RefCell};
@@ -32,10 +32,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, info, warn};
-use vetra_core::{PageSaveFormat, TabId};
+use vetra_core::{PageSaveFormat, PermissionDecision, SitePermission, SitePermissions, TabId};
 use vetra_engine::{
-    EngineBuildInfo, EngineContextCommand, EngineError, EngineEvent, EngineHostId, PumpWakeSignal,
-    ViewportRect, WebEngine,
+    EngineBuildInfo, EngineContextCommand, EngineError, EngineEvent, EngineHostId,
+    PermissionPromptResponse, PumpWakeSignal, ViewportRect, WebEngine,
 };
 
 pub struct CefEngine {
@@ -450,11 +450,12 @@ impl CefEngine {
     }
 
     fn unload_tab_now(&self, tab_id: TabId) -> bool {
-        let (candidate, recreating, stale_cb, stale_ctx_menu, stale_regs) = {
+        let (candidate, recreating, stale_cb, stale_perms, stale_ctx_menu, stale_regs) = {
             let mut state = self.shared.lock().expect("cef state lock");
             state.pending_unloads.remove(&tab_id);
             state.pending_user_closes.remove(&tab_id);
             let stale_cb = state.pending_before_unload_callbacks.remove(&tab_id);
+            let stale_perms = state.take_tab_permission_prompts(tab_id);
             let stale_ctx_menu = state.active_context_menus.remove(&tab_id);
             state.last_context_link_text.remove(&tab_id);
             let stale_regs = state.take_tab_devtools_registrations(tab_id);
@@ -473,11 +474,15 @@ impl CefEngine {
                 state.browsers.get(&tab_id).cloned(),
                 recreating,
                 stale_cb,
+                stale_perms,
                 stale_ctx_menu,
                 stale_regs,
             )
         };
         drop(stale_regs);
+        for perm in stale_perms {
+            handlers::permission::dismiss_pending_permission_callback(perm);
+        }
         if let Some(menu) = stale_ctx_menu {
             menu.callback.cancel();
         }
@@ -1032,6 +1037,80 @@ impl CefEngine {
                         req.cancel();
                     }
                 }
+                EngineOp::RespondPermissionPrompt {
+                    tab_id,
+                    request_id,
+                    response,
+                } => {
+                    let pending = {
+                        let mut state = self.shared.lock().expect("cef state lock");
+                        state
+                            .pending_permission_prompts
+                            .iter()
+                            .position(|p| p.tab_id == tab_id && p.request_id == request_id)
+                            .map(|idx| state.pending_permission_prompts.remove(idx))
+                    };
+                    if let Some(pending) = pending {
+                        debug!(
+                            ?tab_id,
+                            request_id,
+                            ?response,
+                            "Resolving CEF permission prompt callback"
+                        );
+                        handlers::permission::resolve_pending_permission_callback(
+                            pending, response,
+                        );
+                    }
+                }
+                EngineOp::SyncSitePermission {
+                    anonymous,
+                    origin,
+                    permission,
+                    decision,
+                } => {
+                    self.apply_content_setting_now(
+                        anonymous,
+                        origin.as_deref(),
+                        permission,
+                        decision,
+                    );
+                }
+                EngineOp::SyncAllSitePermissions {
+                    anonymous,
+                    permissions,
+                } => {
+                    if !anonymous {
+                        // Keep Chromium's silent built-in popup blocker open so non-gesture
+                        // `window.open()` reaches `LifeSpanHandler::on_before_popup`, where Vetra
+                        // enforces `SitePermission::Popups` and reports blocked popups to the UI.
+                        if let Some(ctx) = request_context_get_global_context() {
+                            ctx.set_content_setting(
+                                None,
+                                None,
+                                cef::ContentSettingTypes::POPUPS,
+                                cef::ContentSettingValues::ALLOW,
+                            );
+                        }
+                        for (&perm, &policy) in &permissions.defaults {
+                            let val = if policy.to_decision() == perm.factory_default() {
+                                None
+                            } else {
+                                Some(policy.to_decision())
+                            };
+                            self.apply_content_setting_now(false, None, perm, val);
+                        }
+                    }
+                    for (origin, perms) in &permissions.sites {
+                        for (&perm, &decision) in perms {
+                            self.apply_content_setting_now(
+                                anonymous,
+                                Some(origin.as_str()),
+                                perm,
+                                Some(decision),
+                            );
+                        }
+                    }
+                }
             }
         }
         if needs_sync {
@@ -1090,10 +1169,54 @@ impl CefEngine {
         );
     }
 
+    fn apply_content_setting_now(
+        &self,
+        anonymous: bool,
+        origin: Option<&str>,
+        permission: SitePermission,
+        decision: Option<PermissionDecision>,
+    ) {
+        if permission == SitePermission::Popups {
+            // Popup policy is enforced authoritatively in `VetraLifeSpanHandler::on_before_popup`
+            // using `SharedState::{site_permissions, anonymous_site_permissions}` so blocked
+            // popups can be surfaced in the address bar and opened manually.
+            return;
+        }
+        let Some(content_type) =
+            handlers::permission::site_permission_to_content_setting_type(permission)
+        else {
+            return;
+        };
+        if anonymous && origin.is_none() {
+            // CEF docs: setting global defaults (NULL URLs) is unsupported on incognito contexts.
+            return;
+        }
+        let value = handlers::permission::decision_to_content_setting_value(decision);
+        let origin_cef = origin.map(CefString::from);
+        if anonymous {
+            if let Some(ref ctx) = *self.anonymous_request_context.borrow() {
+                ctx.set_content_setting(
+                    origin_cef.as_ref(),
+                    origin_cef.as_ref(),
+                    content_type,
+                    value,
+                );
+            }
+        } else if let Some(ctx) = request_context_get_global_context() {
+            ctx.set_content_setting(
+                origin_cef.as_ref(),
+                origin_cef.as_ref(),
+                content_type,
+                value,
+            );
+        }
+    }
+
     fn flush_pending_destroys(&self) {
         let (
             closing_browsers,
             stale_cbs,
+            stale_perms,
             stale_ctx_menus,
             completed_fav_ids,
             completed_suggest_hosts,
@@ -1111,6 +1234,7 @@ impl CefEngine {
             (
                 std::mem::take(&mut state.pending_detached_browsers),
                 std::mem::take(&mut state.pending_approve_before_unload),
+                std::mem::take(&mut state.pending_dismiss_permission_prompts),
                 std::mem::take(&mut state.pending_cancel_context_menus),
                 std::mem::take(&mut state.completed_favicon_request_ids),
                 std::mem::take(&mut state.completed_suggest_request_hosts),
@@ -1162,6 +1286,9 @@ impl CefEngine {
             for req in anon_reqs {
                 req.cancel();
             }
+        }
+        for perm in stale_perms {
+            handlers::permission::dismiss_pending_permission_callback(perm);
         }
         for menu in stale_ctx_menus {
             menu.callback.cancel();
@@ -1488,6 +1615,88 @@ impl WebEngine for CefEngine {
             notify_pump_wake_ui(&self.pump_wake);
         }
         Ok(())
+    }
+
+    fn respond_permission_prompt(
+        &self,
+        tab_id: TabId,
+        request_id: u64,
+        response: PermissionPromptResponse,
+    ) -> Result<(), EngineError> {
+        let host_id = {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.pending_ops.push(EngineOp::RespondPermissionPrompt {
+                tab_id,
+                request_id,
+                response,
+            });
+            state.tab_hosts.get(&tab_id).copied()
+        };
+        if let Some(hid) = host_id {
+            notify_pump_wake_host(&self.pump_wake, hid);
+        } else {
+            notify_pump_wake_ui(&self.pump_wake);
+        }
+        Ok(())
+    }
+
+    fn sync_site_permission(
+        &self,
+        anonymous: bool,
+        origin: Option<&str>,
+        permission: SitePermission,
+        decision: Option<PermissionDecision>,
+    ) {
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            let store = if anonymous {
+                &mut state.anonymous_site_permissions
+            } else {
+                &mut state.site_permissions
+            };
+            match (origin, decision) {
+                (Some(orig), dec) => {
+                    store.set_site_override(orig, permission, dec);
+                }
+                (None, Some(dec)) => {
+                    store.set_default_policy(
+                        permission,
+                        vetra_core::DefaultPermissionPolicy::from_decision(dec),
+                    );
+                }
+                (None, None) => {
+                    store.set_default_policy(
+                        permission,
+                        vetra_core::DefaultPermissionPolicy::from_decision(
+                            permission.factory_default(),
+                        ),
+                    );
+                }
+            }
+            state.pending_ops.push(EngineOp::SyncSitePermission {
+                anonymous,
+                origin: origin.map(str::to_string),
+                permission,
+                decision,
+            });
+        }
+        notify_pump_wake_ui(&self.pump_wake);
+    }
+
+    fn sync_all_site_permissions(&self, anonymous: bool, permissions: &SitePermissions) {
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            if anonymous {
+                state.anonymous_site_permissions = permissions.clone();
+            } else {
+                state.site_permissions = permissions.clone();
+            }
+            state.pending_ops.push(EngineOp::SyncAllSitePermissions {
+                anonymous,
+                permissions: permissions.clone(),
+            });
+        }
+        notify_pump_wake_ui(&self.pump_wake);
     }
 
     fn cancel_close_tab(&self, tab_id: TabId) {
@@ -1837,8 +2046,9 @@ impl WebEngine for CefEngine {
         self.pump_wake.lock().expect("pump wake slot lock").clear();
         crate::win32::uninstall_mouse_gesture_hook();
         info!("Shutting down CEF engine");
-        let (browsers, stale_cbs, stale_ctx_menus, stale_regs): (
+        let (browsers, stale_cbs, stale_perms, stale_ctx_menus, stale_regs): (
             Vec<Browser>,
+            Vec<_>,
             Vec<_>,
             Vec<_>,
             Vec<_>,
@@ -1878,6 +2088,8 @@ impl WebEngine for CefEngine {
                     .collect();
                 state.pending_destroy_hwnds.extend(approved);
             }
+            let mut perms = std::mem::take(&mut state.pending_dismiss_permission_prompts);
+            perms.append(&mut state.pending_permission_prompts);
             let mut cbs = std::mem::take(&mut state.pending_approve_before_unload);
             cbs.extend(
                 state
@@ -1887,7 +2099,7 @@ impl WebEngine for CefEngine {
             );
             let mut all_browsers = std::mem::take(&mut state.pending_detached_browsers);
             all_browsers.extend(state.browsers.values().cloned());
-            (all_browsers, cbs, ctx_menus, regs)
+            (all_browsers, cbs, perms, ctx_menus, regs)
         };
         drop(stale_regs);
         let in_flight_fav_reqs: Vec<Urlrequest> = self
@@ -1907,6 +2119,9 @@ impl WebEngine for CefEngine {
             .collect();
         for req in in_flight_suggest_reqs {
             req.cancel();
+        }
+        for perm in stale_perms {
+            handlers::permission::dismiss_pending_permission_callback(perm);
         }
         for menu in stale_ctx_menus {
             menu.callback.cancel();

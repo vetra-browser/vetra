@@ -5,6 +5,7 @@ pub mod link_clicks;
 pub mod logging;
 pub mod page_menu;
 pub mod paths;
+pub mod permissions;
 pub mod script;
 pub mod search_engines;
 pub mod search_suggestions;
@@ -38,6 +39,11 @@ pub use page_menu::{
     suggest_page_save_filename, truncate_menu_quote,
 };
 pub use paths::{ProfileHostOs, default_profile_dir, resolve_profile_dir_from_env};
+pub use permissions::{
+    DefaultPermissionPolicy, PermissionDecision, SitePermission, SitePermissionGroup,
+    SitePermissions, format_permission_list, format_permission_origin_for_display,
+    normalize_permission_origin, parse_user_site_origin,
+};
 pub use script::{
     BrowserCommand, BrowserEvent, DEFAULT_INIT_JS, ScriptEngine, ScriptError, ScriptLogLevel,
     ensure_user_script_file, migrate_or_seed_user_script_js,

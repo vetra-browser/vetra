@@ -7,11 +7,11 @@ use crate::win32::{
 use cef::rc::Rc;
 use cef::{
     Browser, BrowserSettings, CefString, Client, DictionaryValue, Frame, ImplBrowser,
-    ImplBrowserHost, ImplLifeSpanHandler, LifeSpanHandler, PopupFeatures, Rect, RuntimeStyle,
-    WindowInfo, WindowOpenDisposition, WrapLifeSpanHandler, wrap_life_span_handler,
+    ImplBrowserHost, ImplFrame, ImplLifeSpanHandler, LifeSpanHandler, PopupFeatures, Rect,
+    RuntimeStyle, WindowInfo, WindowOpenDisposition, WrapLifeSpanHandler, wrap_life_span_handler,
 };
 use std::sync::{Arc, Mutex};
-use vetra_core::{LinkClickGesture, TabId};
+use vetra_core::{LinkClickGesture, TabId, normalize_permission_origin};
 use vetra_engine::{EngineEvent, PopupWindowSpec};
 
 pub(crate) fn is_allowed_popup_url(raw: &str) -> bool {
@@ -89,7 +89,7 @@ wrap_life_span_handler! {
         fn on_before_popup(
             &self,
             browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             _popup_id: ::std::os::raw::c_int,
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
@@ -103,13 +103,6 @@ wrap_life_span_handler! {
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             let url = target_url.map(|u| u.to_string()).unwrap_or_default();
-            if user_gesture == 0 {
-                tracing::debug!(
-                    tab_id = ?self.tab_id,
-                    "Blocked popup without user gesture"
-                );
-                return 1;
-            }
             if !is_allowed_popup_url(&url) {
                 tracing::debug!(
                     tab_id = ?self.tab_id,
@@ -117,10 +110,64 @@ wrap_life_span_handler! {
                 );
                 return 1;
             }
+            let mut browser = browser;
+            if user_gesture == 0 {
+                let source_url = frame
+                    .as_deref()
+                    .map(|f| CefString::from(&f.url()).to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        browser
+                            .as_deref()
+                            .and_then(|b| b.main_frame())
+                            .map(|f| CefString::from(&f.url()).to_string())
+                    })
+                    .unwrap_or_default();
+                let source_origin = normalize_permission_origin(&source_url);
+                let (_, _, blocked_popup_window) =
+                    classify_popup_request_with_gesture(target_disposition, popup_features, None);
+                let allowed = {
+                    let mut state = self.shared.lock().expect("cef state lock");
+                    if state.shutting_down
+                        || !is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut())
+                    {
+                        return 1;
+                    }
+                    let allow = state
+                        .should_allow_non_gesture_popup(self.tab_id, source_origin.as_deref());
+                    if !allow {
+                        let display_url = if url.trim().is_empty() {
+                            "about:blank".to_string()
+                        } else {
+                            url.clone()
+                        };
+                        tracing::debug!(
+                            tab_id = ?self.tab_id,
+                            source_origin = ?source_origin,
+                            target_url = %display_url,
+                            popup_window = ?blocked_popup_window,
+                            "Blocked popup without user gesture"
+                        );
+                        state.push_event_for_tab(
+                            self.tab_id,
+                            EngineEvent::PopupBlocked {
+                                tab_id: self.tab_id,
+                                source_origin: source_origin.unwrap_or_default(),
+                                target_url: display_url,
+                                popup_window: blocked_popup_window,
+                            },
+                        );
+                    }
+                    allow
+                };
+                if !allowed {
+                    notify_pump_wake_ui(&self.pump_wake);
+                    return 1;
+                }
+            }
             let (Some(window_info), Some(client_slot)) = (window_info, client) else {
                 return 1;
             };
-            let mut browser = browser;
             let is_valid_tab = {
                 let state = self.shared.lock().expect("cef state lock");
                 !state.shutting_down

@@ -1979,7 +1979,27 @@ impl VetraWindow {
                         });
 
                     let is_anonymous_window = self.is_anonymous;
-                    let anon_icon_color = self.ui_palette().accent_border;
+                    let palette = self.ui_palette();
+                    let anon_icon_color = palette.accent_border;
+                    let blocked_popups_count = if customizing {
+                        0
+                    } else {
+                        self.active_tab_blocked_popups_count()
+                    };
+                    let blocked_popups_open = self.is_blocked_popups_open(cx);
+                    let blocked_badge_text = if blocked_popups_count > 1 {
+                        SharedString::from(format!(
+                            "{} ({})",
+                            strings.popup_blocked_badge, blocked_popups_count
+                        ))
+                    } else {
+                        SharedString::from(strings.popup_blocked_badge)
+                    };
+                    let on_blocked_popups_down =
+                        cx.listener(|this, _event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_blocked_popups_popup(window, cx);
+                        });
                     let input_border_insets = style_border_widths(&st.base);
                     let input_radius = st.base.border_radius.unwrap_or(7.0);
                     let addr_box = div().flex_1().min_w_0().pl(px(leading_gap)).child(
@@ -2058,7 +2078,45 @@ impl VetraWindow {
                                                 .min_w_0()
                                                 .overflow_hidden()
                                                 .child(text_canvas),
-                                        ),
+                                        )
+                                        .when(blocked_popups_count > 0, |row| {
+                                            let badge_bg = if blocked_popups_open {
+                                                palette.popup_item_hover_bg
+                                            } else {
+                                                palette.control_bg
+                                            };
+                                            row.child(
+                                                div()
+                                                    .id("address-blocked-popups-btn")
+                                                    .flex_shrink_0()
+                                                    .h(px(22.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(badge_bg)
+                                                    .hover(|s| s.bg(palette.popup_item_hover_bg))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .on_mouse_down(
+                                                        gpui::MouseButton::Left,
+                                                        on_blocked_popups_down,
+                                                    )
+                                                    .child(
+                                                        VectorIcon::new(IconGlyph::PopupBlocked)
+                                                            .size(13.0)
+                                                            .color(palette.accent_border),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(palette.text_secondary)
+                                                            .whitespace_nowrap()
+                                                            .child(blocked_badge_text),
+                                                    ),
+                                            )
+                                        }),
                                 )
                                 .when(customizing, |el| {
                                     el.child(customize_outline_overlay(

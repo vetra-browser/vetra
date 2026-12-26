@@ -494,10 +494,14 @@ impl VetraWindow {
             match ev {
                 EngineEvent::UrlChanged { tab_id, url } => {
                     let mut origin_changed = false;
+                    let mut document_changed = false;
                     let updated = if let Some(tab) = self.state.tab_mut(tab_id)
                         && !tab.is_internal()
                         && !tab.should_ignore_placeholder_url(&url)
                     {
+                        let prev_doc = tab.url.split('#').next().unwrap_or("");
+                        let next_doc = url.split('#').next().unwrap_or("");
+                        document_changed = prev_doc != next_doc;
                         origin_changed = tab.set_url(url.clone());
                         true
                     } else {
@@ -505,6 +509,9 @@ impl VetraWindow {
                     };
                     if origin_changed {
                         self.refresh_tab_cached_favicon(tab_id, Some(cx));
+                    }
+                    if document_changed {
+                        self.clear_blocked_popups_for_tab(tab_id, cx);
                     }
                     if updated {
                         self.record_or_redirect_tab_visit(tab_id, &url, Instant::now());
@@ -888,66 +895,7 @@ impl VetraWindow {
                         let mut tab = Tab::new_localized(tab_id, url, self.settings.language);
                         tab.parent = Some(source_tab_id);
                         tab.lifecycle = TabLifecycle::Active;
-                        let popup_w = spec.width.unwrap_or(800).clamp(240, 3840) as f32;
-                        let popup_h = (spec.height.unwrap_or(600).clamp(180, 2160) as f32) + 46.0;
-                        let background_test = is_background_test_mode();
-                        let persist_window_test = is_persist_window_test_mode();
-                        let resolved_initial_window = if background_test && !persist_window_test {
-                            ResolvedInitialWindow {
-                                window_bounds: WindowBounds::Windowed(bounds(
-                                    point(px(-10_000.0), px(-10_000.0)),
-                                    size(px(popup_w), px(popup_h)),
-                                )),
-                                display_id: None,
-                                minimized: false,
-                            }
-                        } else {
-                            let base_x = self
-                                .tracked_window_placement
-                                .as_ref()
-                                .map(|p| p.x + 32.0)
-                                .unwrap_or(160.0);
-                            let base_y = self
-                                .tracked_window_placement
-                                .as_ref()
-                                .map(|p| p.y + 32.0)
-                                .unwrap_or(120.0);
-                            let display_uuid = self
-                                .tracked_window_placement
-                                .as_ref()
-                                .and_then(|p| p.display_uuid.clone());
-                            let x = spec.x.map(|v| v as f32).unwrap_or(base_x);
-                            let y = spec.y.map(|v| v as f32).unwrap_or(base_y);
-                            let placement = SavedWindowPlacement::new(
-                                x,
-                                y,
-                                popup_w,
-                                popup_h,
-                                false,
-                                display_uuid,
-                            );
-                            resolve_initial_window_for_app(placement.as_ref(), cx)
-                        };
-                        let hub = self.window_hub.clone();
-                        let is_anonymous = self.is_anonymous;
-                        open_browser_window(
-                            hub,
-                            None,
-                            Some(tab),
-                            Vec::new(),
-                            resolved_initial_window,
-                            background_test,
-                            persist_window_test,
-                            !background_test,
-                            !background_test,
-                            false,
-                            false,
-                            true,
-                            is_anonymous,
-                            false,
-                            cx,
-                        )
-                        .detach();
+                        self.open_popup_browser_window(spec, Some(tab), Vec::new(), cx);
                     } else {
                         let resolved_disposition = match gesture {
                             Some(g) => self
@@ -1154,6 +1102,23 @@ impl VetraWindow {
                         &bgra_bytes,
                         cx,
                     );
+                }
+                EngineEvent::PermissionPromptRequested { tab_id, request } => {
+                    self.handle_permission_prompt_requested(tab_id, request, window, cx);
+                    needs_redraw = true;
+                }
+                EngineEvent::PermissionPromptDismissed { tab_id, request_id } => {
+                    self.handle_permission_prompt_dismissed(tab_id, request_id, window, cx);
+                    needs_redraw = true;
+                }
+                EngineEvent::PopupBlocked {
+                    tab_id,
+                    source_origin,
+                    target_url,
+                    popup_window,
+                } => {
+                    self.handle_popup_blocked(tab_id, source_origin, target_url, popup_window, cx);
+                    needs_redraw = true;
                 }
             }
         }

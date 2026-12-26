@@ -3,23 +3,27 @@ use gpui::{
     ShapedLine, SharedString, Window, div, prelude::*, px,
 };
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 use vetra_core::{
     HistoryRetention, IdleUnloadTimeout, Language, LinkClickBindings, LinkClickGesture,
-    LinkOpenAction, SearchEngineCatalog, SearchEngineDraft, SearchEngineValidationError,
-    ShortcutAction, ShortcutBindings, ShortcutGroup, TAB_MAX_WIDTH_LOWER_PX,
-    TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabAudioIconPosition,
-    TabMinWidth, format_shortcut_display,
+    LinkOpenAction, PermissionDecision, SearchEngineCatalog, SearchEngineDraft,
+    SearchEngineValidationError, ShortcutAction, ShortcutBindings, ShortcutGroup, SitePermission,
+    SitePermissionGroup, SitePermissions, TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX,
+    TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabAudioIconPosition, TabMinWidth,
+    format_shortcut_display,
 };
 
 use super::{
-    HistoryRetentionSelectHandler, SelectDismissHandler, SettingsSearchMatches,
-    collect_settings_search_matches_with_links_and_engines, history_retention_label,
-    normalize_settings_search_text,
+    ClearAllSitePermissionsHandler, DismissSiteSelectHandler, HistoryRetentionSelectHandler,
+    RemoveSitePermissionsHandler, ResetDefaultPermissionsHandler, SelectDismissHandler,
+    SetDefaultPermissionHandler, SetSitePermissionHandler, SettingsSearchMatches, SiteAddInputView,
+    SitesSettingsSectionActions, SitesSettingsSectionData, ToggleDefaultGroupExpandedHandler,
+    ToggleSiteExpandedHandler, ToggleSiteSelectHandler, collect_settings_search_matches_full,
+    history_retention_label, normalize_settings_search_text, render_sites_settings_section,
 };
 use crate::motion::{PAGE_ENTER_DURATION, lerp_hsla, m3_emphasized_decelerate};
 use crate::widgets::{
@@ -27,10 +31,11 @@ use crate::widgets::{
     DisclosureCard, Divider, FLUENT_SCROLLBAR_THICKNESS_PX, IconButton, IconGlyph,
     SELECT_DEFAULT_WIDTH_PX, SearchEngineEditorSpec, SearchEngineFieldBinding,
     SearchEngineListCard, SearchEngineListRowSpec, SearchInput, SectionHeader, Select,
-    SelectOption, SettingRow, SettingToggleRow, ShortcutActionRow, ShortcutAppendChipSpec,
-    ShortcutBindingChipSpec, ShortcutConflictBanner, ShortcutDropdownSpec, ShortcutEmptyChipSpec,
-    SidebarNavItem, Slider, SliderChangeHandler, SmoothScrollHandle, TextInputMouseDownHandler,
-    TextLink, UiPalette, VectorIcon, VerticalScrollbar, build_anchored_select_menu,
+    SelectOption, SelectState, SettingRow, SettingToggleRow, ShortcutActionRow,
+    ShortcutAppendChipSpec, ShortcutBindingChipSpec, ShortcutConflictBanner, ShortcutDropdownSpec,
+    ShortcutEmptyChipSpec, SidebarNavItem, Slider, SliderChangeHandler, SmoothScrollHandle,
+    TextInputMouseDownHandler, TextLink, UiPalette, VectorIcon, VerticalScrollbar,
+    build_anchored_select_menu,
 };
 
 pub const SETTINGS_SIDEBAR_WIDTH_PX: f32 = 236.0;
@@ -43,6 +48,7 @@ pub enum SettingsSection {
     Search,
     AddressBar,
     TabsAndPanels,
+    Sites,
     Shortcuts,
 }
 
@@ -52,6 +58,7 @@ impl SettingsSection {
         Self::Search,
         Self::AddressBar,
         Self::TabsAndPanels,
+        Self::Sites,
         Self::Shortcuts,
     ];
 
@@ -61,7 +68,8 @@ impl SettingsSection {
             Self::Search => 1,
             Self::AddressBar => 2,
             Self::TabsAndPanels => 3,
-            Self::Shortcuts => 4,
+            Self::Sites => 4,
+            Self::Shortcuts => 5,
         }
     }
 
@@ -71,6 +79,7 @@ impl SettingsSection {
             Self::Search => "search",
             Self::AddressBar => "address-bar",
             Self::TabsAndPanels => "tabs",
+            Self::Sites => "sites",
             Self::Shortcuts => "shortcuts",
         }
     }
@@ -81,6 +90,7 @@ impl SettingsSection {
             Self::Search => IconGlyph::Search,
             Self::AddressBar => IconGlyph::Globe,
             Self::TabsAndPanels => IconGlyph::PanelTop,
+            Self::Sites => IconGlyph::Shield,
             Self::Shortcuts => IconGlyph::Keyboard,
         }
     }
@@ -92,6 +102,7 @@ impl SettingsSection {
             Self::Search => s.settings_section_search,
             Self::AddressBar => s.settings_section_address_bar,
             Self::TabsAndPanels => s.settings_section_tabs,
+            Self::Sites => s.settings_section_sites,
             Self::Shortcuts => s.settings_section_shortcuts,
         }
     }
@@ -308,6 +319,20 @@ pub struct SettingsPageData {
     pub search_caret_active_at: Instant,
     pub search_text_line: Rc<RefCell<Option<ShapedLine>>>,
     pub search_text_origin_x: Rc<RefCell<f32>>,
+    pub is_anonymous: bool,
+    pub site_permissions: SitePermissions,
+    pub site_favicons: HashMap<String, Arc<RenderImage>>,
+    pub site_add_input: SiteAddInputView,
+    pub added_empty_sites: Vec<String>,
+    pub expanded_site_origins: HashSet<String>,
+    pub expanded_default_groups: HashSet<SitePermissionGroup>,
+    pub entering_site_origins: HashSet<String>,
+    pub closing_sites: HashMap<String, super::ClosingSiteCardSnapshot>,
+    pub settled_closed_sites: Rc<RefCell<Vec<String>>>,
+    pub entering_site_perms: HashSet<(String, SitePermission)>,
+    pub closing_site_perms: HashMap<(String, SitePermission), PermissionDecision>,
+    pub settled_closed_site_perms: Rc<RefCell<Vec<(String, SitePermission)>>>,
+    pub select_state: SelectState,
 }
 
 pub struct SettingsPageActions {
@@ -368,6 +393,19 @@ pub struct SettingsPageActions {
     pub on_toggle_numbered_shortcuts: ClickHandler,
     pub on_restart_app: ClickHandler,
     pub on_open_settings_file: ClickHandler,
+    pub on_toggle_site_select: ToggleSiteSelectHandler,
+    pub on_dismiss_site_select: DismissSiteSelectHandler,
+    pub on_set_site_permission: SetSitePermissionHandler,
+    pub on_remove_site_permissions: RemoveSitePermissionsHandler,
+    pub on_request_clear_all_site_permissions: ClearAllSitePermissionsHandler,
+    pub on_set_default_permission: SetDefaultPermissionHandler,
+    pub on_reset_default_permissions: ResetDefaultPermissionsHandler,
+    pub on_toggle_add_site_form: ClickHandler,
+    pub on_add_site_mouse_down: TextInputMouseDownHandler,
+    pub on_clear_add_site: ClickHandler,
+    pub on_submit_add_site: ClickHandler,
+    pub on_toggle_site_expanded: ToggleSiteExpandedHandler,
+    pub on_toggle_default_group_expanded: ToggleDefaultGroupExpandedHandler,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -859,6 +897,20 @@ pub fn render_settings_page(
         search_caret_active_at,
         search_text_line,
         search_text_origin_x,
+        is_anonymous,
+        site_permissions,
+        site_favicons,
+        site_add_input,
+        added_empty_sites,
+        expanded_site_origins,
+        expanded_default_groups,
+        entering_site_origins,
+        closing_sites,
+        settled_closed_sites,
+        entering_site_perms,
+        closing_site_perms,
+        settled_closed_site_perms,
+        select_state,
     } = data;
     let SettingsPageActions {
         on_select_section,
@@ -918,6 +970,19 @@ pub fn render_settings_page(
         on_toggle_numbered_shortcuts,
         on_restart_app,
         on_open_settings_file,
+        on_toggle_site_select,
+        on_dismiss_site_select,
+        on_set_site_permission,
+        on_remove_site_permissions,
+        on_request_clear_all_site_permissions,
+        on_set_default_permission,
+        on_reset_default_permissions,
+        on_toggle_add_site_form,
+        on_add_site_mouse_down,
+        on_clear_add_site,
+        on_submit_add_site,
+        on_toggle_site_expanded,
+        on_toggle_default_group_expanded,
     } = actions;
     let s = language.strings();
 
@@ -1073,13 +1138,14 @@ pub fn render_settings_page(
 
     let section_body = {
         let matches = if is_searching {
-            collect_settings_search_matches_with_links_and_engines(
+            collect_settings_search_matches_full(
                 &search_query,
                 language,
                 &settings_path,
                 &shortcuts,
                 &link_clicks,
                 &search_engines,
+                &site_permissions,
             )
         } else {
             SettingsSearchMatches {
@@ -1134,6 +1200,17 @@ pub fn render_settings_page(
                 mouse_tab_bar_wheel: active_section == SettingsSection::Shortcuts,
                 builtin_key_escape: active_section == SettingsSection::Shortcuts,
                 builtin_key_scroll: active_section == SettingsSection::Shortcuts,
+                sites_show_overrides: active_section == SettingsSection::Sites,
+                sites_matched_origins: if active_section == SettingsSection::Sites {
+                    site_permissions.sites.keys().cloned().collect()
+                } else {
+                    Vec::new()
+                },
+                sites_matched_defaults: if active_section == SettingsSection::Sites {
+                    SitePermission::ALL.to_vec()
+                } else {
+                    Vec::new()
+                },
             }
         };
         let has_general = matches.has_general();
@@ -1963,7 +2040,8 @@ pub fn render_settings_page(
         })
         .fast(true);
 
-        let matched_set: HashSet<ShortcutAction> = matches.shortcut_actions.into_iter().collect();
+        let matched_set: HashSet<ShortcutAction> =
+            matches.shortcut_actions.clone().into_iter().collect();
         let all_shortcuts_default = shortcuts.is_all_default() && link_clicks.is_all_default();
         let shortcuts_section =
             AnimatedCollapse::new("search-section-shortcuts", has_shortcuts, move || {
@@ -2514,6 +2592,48 @@ pub fn render_settings_page(
         })
         .fast(true);
 
+        let has_sites = matches.has_sites();
+        let sites_section = render_sites_settings_section(
+            SitesSettingsSectionData {
+                palette,
+                language,
+                is_anonymous,
+                is_searching,
+                site_permissions,
+                site_favicons,
+                select_state,
+                add_site: site_add_input,
+                added_empty_sites,
+                expanded_site_origins,
+                expanded_default_groups,
+                entering_site_origins,
+                closing_sites,
+                settled_closed_sites,
+                entering_site_perms,
+                closing_site_perms,
+                settled_closed_site_perms,
+                visible: has_sites,
+                show_sites_group: matches.sites_show_overrides,
+                matched_site_origins: matches.sites_matched_origins.clone(),
+                matched_default_permissions: matches.sites_matched_defaults.clone(),
+            },
+            SitesSettingsSectionActions {
+                on_toggle_select: on_toggle_site_select,
+                on_dismiss_select: on_dismiss_site_select,
+                on_set_site_permission,
+                on_remove_site_permissions,
+                on_request_clear_all_site_permissions,
+                on_set_default_permission,
+                on_reset_default_permissions,
+                on_toggle_add_site_form,
+                on_add_site_mouse_down,
+                on_clear_add_site,
+                on_submit_add_site,
+                on_toggle_site_expanded,
+                on_toggle_default_group_expanded,
+            },
+        );
+
         div()
             .w_full()
             .flex()
@@ -2523,6 +2643,7 @@ pub fn render_settings_page(
             .child(search_section)
             .child(address_bar_section)
             .child(tabs_section)
+            .child(sites_section)
             .child(shortcuts_section)
     };
 

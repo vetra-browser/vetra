@@ -68,6 +68,7 @@ impl VetraWindow {
             || self.is_nav_history_menu_open(cx)
             || self.is_toolbar_context_menu_open(cx)
             || self.is_address_suggestions_open(cx)
+            || self.is_blocked_popups_open(cx)
     }
 
     pub(super) fn close_menu_popup(&mut self, cx: &mut Context<Self>) {
@@ -187,6 +188,7 @@ impl VetraWindow {
         self.close_nav_history_menu(cx);
         self.close_toolbar_context_menu(cx);
         self.close_address_suggestions(true, cx);
+        self.close_blocked_popups_popup(true, cx);
     }
 
     pub(super) fn dismiss_all_popup_menus_from_outside_click(&mut self, cx: &mut Context<Self>) {
@@ -198,6 +200,9 @@ impl VetraWindow {
             && self.is_nav_history_menu_open(cx)
         {
             self.nav_history_menu_closed_at = Some((dir, now));
+        }
+        if self.is_blocked_popups_open(cx) {
+            self.blocked_popups.closed_at = Some(now);
         }
         self.close_all_popup_menus(cx);
         cx.notify();

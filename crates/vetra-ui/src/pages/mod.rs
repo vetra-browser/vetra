@@ -3,6 +3,7 @@ mod credits;
 mod history;
 mod settings;
 mod settings_search;
+mod settings_sites;
 mod tab_pages;
 
 #[cfg(test)]
@@ -25,6 +26,7 @@ pub use credits::*;
 pub use history::*;
 pub use settings::*;
 pub use settings_search::*;
+pub use settings_sites::*;
 pub use tab_pages::*;
 
 pub type SelectDismissHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;

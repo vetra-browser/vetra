@@ -6,6 +6,7 @@ mod lifecycle;
 mod menus;
 mod modals;
 mod page_menu;
+mod permissions;
 mod render_chrome;
 mod render_viewport;
 mod search_engines;
@@ -21,6 +22,7 @@ use drag::CustomizeParentGeometryKey;
 use hub::*;
 pub use hub::{AppConfig, run_app};
 use page_menu::PageContextMenuState;
+use permissions::{BlockedPopupsUiState, PermissionPromptUiState, SitesSettingsUiState};
 use search_engines::SearchEngineEditorState;
 use tab_drag::DetachedTabDragState;
 use tabs::should_reload_button_click_ignore_cache;
@@ -54,11 +56,12 @@ use vetra_core::{
     AppSettings, AwakeClock, BrowserCommand, BrowserEvent, BrowserState, BrowsingHistory,
     ClosedTab, FaviconCache, HistoryClearRange, HistoryEntryId, HistoryRetention,
     IdleUnloadTimeout, InternalPage, Language, MAX_CLOSED_TABS, SavedSession, SavedWindowPlacement,
-    SavedWindowSession, ScriptEngine, ScriptLogLevel, ShortcutAction, ShortcutBindings, StyleSheet,
-    Tab, TabAudioIconPosition, TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle,
-    TabUrlNavPlan, ToolbarItem, UnloadPolicy, WindowControlsSide, civil_datetime_from_unix_ms,
-    days_from_civil, format_shortcut, format_wall_time, is_recordable_history_url,
-    map_key_to_us_qwerty, normalize_url, normalize_url_with_search_engines, parse_stylesheet,
+    SavedWindowSession, ScriptEngine, ScriptLogLevel, ShortcutAction, ShortcutBindings,
+    SitePermissions, StyleSheet, Tab, TabAudioIconPosition, TabHistoryDeltaPlan, TabHistoryItem,
+    TabId, TabLifecycle, TabUrlNavPlan, ToolbarItem, UnloadPolicy, WindowControlsSide,
+    civil_datetime_from_unix_ms, days_from_civil, format_shortcut, format_wall_time,
+    is_recordable_history_url, map_key_to_us_qwerty, normalize_url,
+    normalize_url_with_search_engines, parse_stylesheet,
 };
 use vetra_engine::{
     EngineEvent, EngineHostId, HostEngine, NavigationHistoryEntry, OpenTabDisposition,
@@ -534,6 +537,10 @@ fn favicons_cache_path(session_path: &Path) -> PathBuf {
 
 fn history_file_path(session_path: &Path) -> PathBuf {
     session_path.with_file_name("history.cfg")
+}
+
+fn permissions_file_path(session_path: &Path) -> PathBuf {
+    session_path.with_file_name("permissions.cfg")
 }
 
 fn hydrate_tabs_from_favicon_cache(state: &mut BrowserState, cache: &FaviconCache) {
@@ -1076,6 +1083,9 @@ struct VetraWindow {
     tab_submenu_timer_gen: u64,
     page_context_menu: PageContextMenuState,
     address_suggestions: AddressSuggestionsState,
+    permission_prompt: PermissionPromptUiState,
+    blocked_popups: BlockedPopupsUiState,
+    sites_settings_ui: SitesSettingsUiState,
     pending_adopt_transfer_tab: Rc<Cell<Option<TabId>>>,
     is_popup_window: bool,
     nav_back_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -1440,6 +1450,12 @@ impl VetraWindow {
             if this.is_address_suggestions_open(cx) {
                 this.close_address_suggestions(true, cx);
             }
+            if this.is_permission_prompt_open(cx) {
+                this.close_permission_prompt_popup(true, cx);
+            }
+            if this.is_blocked_popups_open(cx) {
+                this.close_blocked_popups_popup(true, cx);
+            }
             if this.last_observed_bounds_state != next_bounds_state {
                 this.last_observed_bounds_state = next_bounds_state;
                 if !next_bounds_state.1 {
@@ -1648,6 +1664,9 @@ impl VetraWindow {
             tab_submenu_timer_gen: 0,
             page_context_menu: PageContextMenuState::default(),
             address_suggestions: AddressSuggestionsState::default(),
+            permission_prompt: PermissionPromptUiState::default(),
+            blocked_popups: BlockedPopupsUiState::default(),
+            sites_settings_ui: SitesSettingsUiState::new(initial_now),
             pending_adopt_transfer_tab: Rc::new(Cell::new(pending_adopt_transfer_tab_id)),
             is_popup_window,
             nav_back_btn_bounds: Rc::new(RefCell::new(None)),

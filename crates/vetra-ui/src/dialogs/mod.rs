@@ -1,14 +1,20 @@
 mod address_suggestions;
+mod blocked_popups;
 mod customize;
 mod menus;
 mod modal;
 mod page_menu;
+mod permission_prompt;
 mod toast;
 
 pub use address_suggestions::{
     ADDRESS_SUGGESTIONS_GAP_BELOW_BAR_PX, ADDRESS_SUGGESTIONS_MIN_WIDTH_PX,
     ADDRESS_SUGGESTIONS_SLIDE_OFFSET_PX, AddressSuggestionRow, AddressSuggestionsPopupView,
     address_suggestions_popup_height,
+};
+pub use blocked_popups::{
+    BLOCKED_POPUPS_GAP_BELOW_BAR_PX, BLOCKED_POPUPS_SLIDE_OFFSET_PX, BLOCKED_POPUPS_WIDTH_PX,
+    BlockedPopupsPopupView, blocked_popups_popup_height,
 };
 
 pub use customize::{
@@ -42,6 +48,11 @@ pub use page_menu::{
     PageContextMenuView, PageSubmenuEvent, measure_page_context_menu_width,
     page_context_menu_submenu_row_top_y, resolve_page_context_menu_box_size,
     resolve_page_menu_shortcut_hints,
+};
+pub use permission_prompt::{
+    PERMISSION_PROMPT_GAP_BELOW_BAR_PX, PERMISSION_PROMPT_SLIDE_OFFSET_PX,
+    PERMISSION_PROMPT_WIDTH_PX, PermissionPromptPopupView, permission_icon_glyph,
+    permission_prompt_height,
 };
 pub use toast::{
     FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, fullscreen_toast_copy,

@@ -30,6 +30,9 @@ impl VetraWindow {
         if let Some(toast) = self.fullscreen_toast_window {
             let _ = toast.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
+        if let Some(bp) = self.blocked_popups.window {
+            let _ = bp.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
         self.sync_address_suggestions_palette(palette, cx);
     }
 
@@ -408,6 +411,7 @@ impl VetraWindow {
             || self.settings_search.focused
             || self.history_search.focused
             || self.search_engine_editor.has_focus()
+            || self.sites_settings_ui.add_site_input.focused
             || self.shortcut_edit != ShortcutEditState::Idle
             || self.customize_toolbar_active
             || self.active_web_tab_id().is_none()
@@ -428,6 +432,7 @@ impl VetraWindow {
         self.shortcut_edit = ShortcutEditState::Idle;
         self.select_state.dismiss();
         self.search_engine_editor.blur_all();
+        self.sites_settings_ui.blur();
         self.address.focus_select_all(Instant::now());
         self.focus_handle.focus(window, cx);
         self.sync_engine_keyboard_focus_claim();
@@ -891,6 +896,37 @@ impl VetraWindow {
             }
         }
 
+        if self.sites_settings_ui.add_site_input.focused {
+            let outcome =
+                self.sites_settings_ui
+                    .add_site_input
+                    .handle_key_down(event, &key_canonical, cx);
+            match outcome {
+                TextInputKeyOutcome::Submitted => {
+                    self.submit_add_site(cx);
+                    return;
+                }
+                TextInputKeyOutcome::Escaped => {
+                    self.sites_settings_ui.add_site_open = false;
+                    self.sites_settings_ui.add_site_invalid = false;
+                    self.sites_settings_ui.add_site_input.input.set_text("");
+                    self.sites_settings_ui.add_site_input.blur();
+                    cx.notify();
+                    return;
+                }
+                TextInputKeyOutcome::TextChanged => {
+                    self.sites_settings_ui.add_site_invalid = false;
+                    cx.notify();
+                    return;
+                }
+                TextInputKeyOutcome::Handled => {
+                    cx.notify();
+                    return;
+                }
+                TextInputKeyOutcome::Ignored => {}
+            }
+        }
+
         if let Some(focused_se_field) = self.search_engine_editor.focused_field() {
             if !ctrl && !alt && key_canonical == "tab" {
                 self.search_engine_editor
@@ -1118,6 +1154,10 @@ impl VetraWindow {
         if self.address.handle_drag_move(drag_x, drag_now)
             || self.settings_search.handle_drag_move(drag_x, drag_now)
             || self.search_engine_editor.handle_drag_move(drag_x, drag_now)
+            || self
+                .sites_settings_ui
+                .add_site_input
+                .handle_drag_move(drag_x, drag_now)
             || self.history_search.handle_drag_move(drag_x, drag_now)
         {
             cx.notify();

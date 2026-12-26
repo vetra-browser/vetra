@@ -571,6 +571,8 @@ impl VetraWindow {
 
     pub(super) fn prepare_for_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_address_suggestions(true, cx);
+        self.close_permission_prompt_popup(true, cx);
+        self.close_blocked_popups_popup(true, cx);
         if self.settings_slider_dragging {
             self.settings_slider_dragging = false;
             self.flush_settings_now();

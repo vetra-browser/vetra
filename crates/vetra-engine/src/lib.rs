@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::task::Waker;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use vetra_core::{LinkClickGesture, LinkOpenAction, PageContextMenuRequest, PageSaveFormat, TabId};
+use vetra_core::{
+    LinkClickGesture, LinkOpenAction, PageContextMenuRequest, PageSaveFormat, PermissionDecision,
+    SitePermission, SitePermissions, TabId,
+};
 
 const MIN_ENGINE_REWAKE_FLOOR: Duration = Duration::from_millis(1);
 
@@ -258,6 +261,21 @@ impl OpenTabDisposition {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionPromptRequest {
+    pub request_id: u64,
+    pub origin: String,
+    pub permissions: Vec<SitePermission>,
+    pub is_media_access: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionPromptResponse {
+    Allow,
+    Deny,
+    Dismiss,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
     UrlChanged {
         tab_id: TabId,
@@ -324,6 +342,12 @@ pub enum EngineEvent {
         gesture: Option<LinkClickGesture>,
         popup_window: Option<PopupWindowSpec>,
     },
+    PopupBlocked {
+        tab_id: TabId,
+        source_origin: String,
+        target_url: String,
+        popup_window: Option<PopupWindowSpec>,
+    },
     OpenUrlFromTab {
         source_tab_id: TabId,
         url: String,
@@ -346,6 +370,14 @@ pub enum EngineEvent {
         width: u32,
         height: u32,
         bgra_bytes: Vec<u8>,
+    },
+    PermissionPromptRequested {
+        tab_id: TabId,
+        request: PermissionPromptRequest,
+    },
+    PermissionPromptDismissed {
+        tab_id: TabId,
+        request_id: u64,
     },
 }
 
@@ -595,6 +627,35 @@ pub trait WebEngine {
         let _ = (tab_id, menu_id);
     }
 
+    /// Responds to a pending `PermissionPromptRequested` event (`Allow`, `Deny`, or `Dismiss`).
+    fn respond_permission_prompt(
+        &self,
+        tab_id: TabId,
+        request_id: u64,
+        response: PermissionPromptResponse,
+    ) -> Result<(), EngineError> {
+        let _ = (tab_id, request_id, response);
+        Ok(())
+    }
+
+    /// Syncs a single per-origin permission rule (or global default when `origin` is `None`)
+    /// into the engine's underlying content settings store for regular or anonymous contexts.
+    /// Passing `None` resets the rule back to the inherited/factory default.
+    fn sync_site_permission(
+        &self,
+        anonymous: bool,
+        origin: Option<&str>,
+        permission: SitePermission,
+        decision: Option<PermissionDecision>,
+    ) {
+        let _ = (anonymous, origin, permission, decision);
+    }
+
+    /// Syncs all saved defaults and per-site rules from `permissions` into the engine.
+    fn sync_all_site_permissions(&self, anonymous: bool, permissions: &SitePermissions) {
+        let _ = (anonymous, permissions);
+    }
+
     /// Saves the current document of `tab_id` to `path` in the requested `format`
     /// (`.mhtml` single-file snapshot, `.html` document source, or `.pdf`).
     fn save_page(
@@ -837,6 +898,31 @@ impl WebEngine for HostEngine {
 
     fn dismiss_context_menu(&self, tab_id: TabId, menu_id: u64) {
         self.inner.dismiss_context_menu(tab_id, menu_id);
+    }
+
+    fn respond_permission_prompt(
+        &self,
+        tab_id: TabId,
+        request_id: u64,
+        response: PermissionPromptResponse,
+    ) -> Result<(), EngineError> {
+        self.inner
+            .respond_permission_prompt(tab_id, request_id, response)
+    }
+
+    fn sync_site_permission(
+        &self,
+        anonymous: bool,
+        origin: Option<&str>,
+        permission: SitePermission,
+        decision: Option<PermissionDecision>,
+    ) {
+        self.inner
+            .sync_site_permission(anonymous, origin, permission, decision);
+    }
+
+    fn sync_all_site_permissions(&self, anonymous: bool, permissions: &SitePermissions) {
+        self.inner.sync_all_site_permissions(anonymous, permissions);
     }
 
     fn save_page(

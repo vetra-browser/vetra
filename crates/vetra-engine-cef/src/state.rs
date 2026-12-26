@@ -1,11 +1,33 @@
-use cef::{Browser, ImplBrowser, JsdialogCallback, Registration, RunContextMenuCallback};
+use cef::{
+    Browser, ImplBrowser, JsdialogCallback, MediaAccessCallback, PermissionPromptCallback,
+    Registration, RunContextMenuCallback,
+};
 use raw_window_handle::RawWindowHandle;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use vetra_core::{PageSaveFormat, TabId};
-use vetra_engine::{EngineContextCommand, EngineEvent, EngineHostId, ViewportRect};
+use vetra_core::{PageSaveFormat, PermissionDecision, SitePermission, SitePermissions, TabId};
+use vetra_engine::{
+    EngineContextCommand, EngineEvent, EngineHostId, PermissionPromptResponse, ViewportRect,
+};
+
+pub(crate) enum PendingPermissionCallback {
+    Prompt {
+        cef_prompt_id: u64,
+        callback: PermissionPromptCallback,
+    },
+    Media {
+        requested_mask: u32,
+        callback: MediaAccessCallback,
+    },
+}
+
+pub(crate) struct PendingPermissionPrompt {
+    pub(crate) tab_id: TabId,
+    pub(crate) request_id: u64,
+    pub(crate) callback: PendingPermissionCallback,
+}
 
 pub(crate) struct ActiveCefContextMenu {
     pub(crate) menu_id: u64,
@@ -106,6 +128,21 @@ pub(crate) enum EngineOp {
     },
     CancelSearchSuggestions {
         host_id: EngineHostId,
+    },
+    RespondPermissionPrompt {
+        tab_id: TabId,
+        request_id: u64,
+        response: PermissionPromptResponse,
+    },
+    SyncSitePermission {
+        anonymous: bool,
+        origin: Option<String>,
+        permission: SitePermission,
+        decision: Option<PermissionDecision>,
+    },
+    SyncAllSitePermissions {
+        anonymous: bool,
+        permissions: SitePermissions,
     },
 }
 
@@ -267,6 +304,10 @@ pub(crate) struct SharedState {
     pub(crate) pending_closes: HashSet<TabId>,
     pub(crate) pending_user_closes: HashSet<TabId>,
     pub(crate) pending_before_unload_callbacks: HashMap<TabId, JsdialogCallback>,
+    pub(crate) pending_permission_prompts: Vec<PendingPermissionPrompt>,
+    pub(crate) next_permission_request_id: u64,
+    pub(crate) site_permissions: SitePermissions,
+    pub(crate) anonymous_site_permissions: SitePermissions,
     pub(crate) active_context_menus: HashMap<TabId, ActiveCefContextMenu>,
     pub(crate) last_context_link_text: HashMap<TabId, String>,
     pub(crate) next_context_menu_id: u64,
@@ -277,6 +318,7 @@ pub(crate) struct SharedState {
     pub(crate) pending_detached_browsers: Vec<Browser>,
     pub(crate) pending_cancel_context_menus: Vec<ActiveCefContextMenu>,
     pub(crate) pending_approve_before_unload: Vec<JsdialogCallback>,
+    pub(crate) pending_dismiss_permission_prompts: Vec<PendingPermissionPrompt>,
     pub(crate) completed_favicon_request_ids: Vec<u64>,
     pub(crate) completed_suggest_request_hosts: Vec<(EngineHostId, u64)>,
     pub(crate) pending_drop_anonymous_ctx: bool,
@@ -317,6 +359,10 @@ impl SharedState {
             pending_closes: HashSet::new(),
             pending_user_closes: HashSet::new(),
             pending_before_unload_callbacks: HashMap::new(),
+            pending_permission_prompts: Vec::new(),
+            next_permission_request_id: 1,
+            site_permissions: SitePermissions::default(),
+            anonymous_site_permissions: SitePermissions::default(),
             active_context_menus: HashMap::new(),
             last_context_link_text: HashMap::new(),
             next_context_menu_id: 1,
@@ -327,6 +373,7 @@ impl SharedState {
             pending_detached_browsers: Vec::new(),
             pending_cancel_context_menus: Vec::new(),
             pending_approve_before_unload: Vec::new(),
+            pending_dismiss_permission_prompts: Vec::new(),
             completed_favicon_request_ids: Vec::new(),
             completed_suggest_request_hosts: Vec::new(),
             pending_drop_anonymous_ctx: false,
@@ -344,6 +391,7 @@ impl SharedState {
         let removed_was_anonymous = self.hosts.remove(&host_id).is_some_and(|h| h.is_anonymous);
         if removed_was_anonymous && !self.hosts.values().any(|h| h.is_anonymous) {
             self.pending_drop_anonymous_ctx = true;
+            self.anonymous_site_permissions = SitePermissions::default();
         }
         let tab_ids: Vec<TabId> = self
             .tab_hosts
@@ -370,6 +418,7 @@ impl SharedState {
             if let Some(cb) = self.pending_before_unload_callbacks.remove(&tab_id) {
                 self.pending_approve_before_unload.push(cb);
             }
+            self.drain_tab_permission_prompts_into_pending_dismiss(tab_id);
             self.remove_tab_from_hide_queues(tab_id);
             if let Some(browser) = self.browsers.remove(&tab_id) {
                 self.pending_detached_browsers.push(browser);
@@ -407,6 +456,33 @@ impl SharedState {
         id
     }
 
+    pub(crate) fn alloc_permission_request_id(&mut self) -> u64 {
+        let id = self.next_permission_request_id;
+        self.next_permission_request_id = self.next_permission_request_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub(crate) fn take_tab_permission_prompts(
+        &mut self,
+        tab_id: TabId,
+    ) -> Vec<PendingPermissionPrompt> {
+        let mut taken = Vec::new();
+        let mut i = 0;
+        while i < self.pending_permission_prompts.len() {
+            if self.pending_permission_prompts[i].tab_id == tab_id {
+                taken.push(self.pending_permission_prompts.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        taken
+    }
+
+    pub(crate) fn drain_tab_permission_prompts_into_pending_dismiss(&mut self, tab_id: TabId) {
+        let taken = self.take_tab_permission_prompts(tab_id);
+        self.pending_dismiss_permission_prompts.extend(taken);
+    }
+
     pub(crate) fn alloc_devtools_message_id(&mut self) -> i32 {
         let id = self.next_devtools_msg_id;
         self.next_devtools_msg_id = if self.next_devtools_msg_id >= i32::MAX - 1 {
@@ -431,6 +507,47 @@ impl SharedState {
             }
         }
         regs
+    }
+
+    pub(crate) fn is_tab_anonymous(&self, tab_id: TabId) -> bool {
+        self.tab_hosts
+            .get(&tab_id)
+            .and_then(|hid| self.hosts.get(hid))
+            .is_some_and(|h| h.is_anonymous)
+    }
+
+    pub(crate) fn should_allow_non_gesture_popup(
+        &self,
+        tab_id: TabId,
+        source_origin: Option<&str>,
+    ) -> bool {
+        let is_anon = self.is_tab_anonymous(tab_id);
+        let decision = if is_anon {
+            if let Some(orig) = source_origin {
+                if let Some(site_dec) = self
+                    .anonymous_site_permissions
+                    .site_override(orig, SitePermission::Popups)
+                {
+                    site_dec
+                } else {
+                    self.site_permissions
+                        .default_policy(SitePermission::Popups)
+                        .to_decision()
+                }
+            } else {
+                self.site_permissions
+                    .default_policy(SitePermission::Popups)
+                    .to_decision()
+            }
+        } else if let Some(orig) = source_origin {
+            self.site_permissions
+                .effective_decision(orig, SitePermission::Popups)
+        } else {
+            self.site_permissions
+                .default_policy(SitePermission::Popups)
+                .to_decision()
+        };
+        decision == PermissionDecision::Allow
     }
 
     pub(crate) fn push_event_for_tab(&mut self, tab_id: TabId, event: EngineEvent) {
@@ -839,5 +956,54 @@ mod detach_tests {
             assert_eq!(state.pending_destroy_hwnds, vec![0x1111, 0x2222]);
             assert!(state.pending_approved_close_hwnds.is_empty());
         }
+    }
+
+    #[test]
+    fn non_gesture_popup_policy_honors_defaults_site_overrides_and_anonymous_isolation() {
+        let mut state = SharedState::new();
+        let normal_host = EngineHostId(1);
+        let anon_host = EngineHostId(2);
+        state.hosts.insert(
+            normal_host,
+            HostState {
+                is_anonymous: false,
+                ..Default::default()
+            },
+        );
+        state.hosts.insert(
+            anon_host,
+            HostState {
+                is_anonymous: true,
+                ..Default::default()
+            },
+        );
+        state.tab_hosts.insert(TabId(1), normal_host);
+        state.tab_hosts.insert(TabId(2), anon_host);
+
+        let origin = "https://example.com";
+        assert!(!state.should_allow_non_gesture_popup(TabId(1), Some(origin)));
+        assert!(!state.should_allow_non_gesture_popup(TabId(2), Some(origin)));
+
+        // Allowing popups for example.com in normal profile allows normal tab, not anonymous tab.
+        state.site_permissions.set_site_override(
+            origin,
+            SitePermission::Popups,
+            Some(PermissionDecision::Allow),
+        );
+        assert!(state.should_allow_non_gesture_popup(TabId(1), Some(origin)));
+        assert!(!state.should_allow_non_gesture_popup(TabId(2), Some(origin)));
+
+        // Allowing in anonymous store allows anonymous tab without touching other origins.
+        state.anonymous_site_permissions.set_site_override(
+            origin,
+            SitePermission::Popups,
+            Some(PermissionDecision::Allow),
+        );
+        assert!(state.should_allow_non_gesture_popup(TabId(2), Some(origin)));
+        assert!(!state.should_allow_non_gesture_popup(TabId(2), Some("https://other.example")));
+
+        // Detaching the last anonymous host wipes anonymous permissions.
+        let _ = state.detach_host_state(anon_host);
+        assert!(state.anonymous_site_permissions.sites.is_empty());
     }
 }

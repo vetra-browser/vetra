@@ -246,6 +246,9 @@ pub(super) struct WindowHub {
     pub(super) last_saved_session: SavedSession,
     pub(super) recently_closed: RecentlyClosedStack,
     pub(super) anonymous_recently_closed: RecentlyClosedStack,
+    pub(super) permissions_path: PathBuf,
+    pub(super) site_permissions: SitePermissions,
+    pub(super) anonymous_site_permissions: SitePermissions,
 }
 
 impl WindowHub {
@@ -716,6 +719,9 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         let pump_wake = PumpWakeSignal::new();
         let tab_id_allocator = Arc::new(AtomicU64::new(1));
         engine_for_app.set_tab_id_allocator(tab_id_allocator.clone());
+        let permissions_path = permissions_file_path(&config.session_path);
+        let initial_site_permissions = SitePermissions::load_from_file(&permissions_path);
+        engine_for_app.sync_all_site_permissions(false, &initial_site_permissions);
         let hub = Rc::new(RefCell::new(WindowHub {
             shared_engine: engine_for_app.clone(),
             restart_requested: restart_for_app.clone(),
@@ -742,6 +748,9 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             last_saved_session: existing_session.clone(),
             recently_closed: RecentlyClosedStack::default(),
             anonymous_recently_closed: RecentlyClosedStack::default(),
+            permissions_path,
+            site_permissions: initial_site_permissions,
+            anonymous_site_permissions: SitePermissions::default(),
         }));
 
         let hub_for_close = hub.clone();
@@ -764,6 +773,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                         inner.windows.iter().filter(|w| w.is_anonymous).count();
                     if remaining_anonymous == 0 {
                         inner.anonymous_recently_closed.clear();
+                        inner.anonymous_site_permissions = SitePermissions::default();
                     } else if !exiting_all
                         && !entry.is_popup
                         && !entry.closed_via_last_tab

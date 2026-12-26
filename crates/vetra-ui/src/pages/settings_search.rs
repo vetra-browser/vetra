@@ -1,7 +1,7 @@
 use vetra_core::{
     HistoryRetention, IdleUnloadTimeout, Language, LinkClickGesture, LinkOpenAction,
-    SearchEngineCatalog, ShortcutAction, ShortcutBindings, TabAudioIconPosition,
-    format_shortcut_display,
+    SearchEngineCatalog, ShortcutAction, ShortcutBindings, SitePermission, SitePermissions,
+    TabAudioIconPosition, format_permission_origin_for_display, format_shortcut_display,
 };
 
 use super::{
@@ -109,6 +109,9 @@ pub(crate) struct SettingsSearchMatches {
     pub mouse_tab_bar_wheel: bool,
     pub builtin_key_escape: bool,
     pub builtin_key_scroll: bool,
+    pub sites_show_overrides: bool,
+    pub sites_matched_origins: Vec<String>,
+    pub sites_matched_defaults: Vec<SitePermission>,
 }
 
 impl SettingsSearchMatches {
@@ -170,12 +173,19 @@ impl SettingsSearchMatches {
         !self.shortcut_actions.is_empty() || self.has_mouse() || self.has_builtin_keys()
     }
 
+    pub fn has_sites(&self) -> bool {
+        self.sites_show_overrides
+            || !self.sites_matched_origins.is_empty()
+            || !self.sites_matched_defaults.is_empty()
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.has_general()
             && !self.has_search()
             && !self.has_address_bar()
             && !self.has_tabs()
             && !self.has_shortcuts()
+            && !self.has_sites()
     }
 }
 
@@ -225,7 +235,119 @@ pub(crate) fn collect_settings_search_matches_with_links_and_engines(
     link_clicks: &vetra_core::LinkClickBindings,
     search_engines: &SearchEngineCatalog,
 ) -> SettingsSearchMatches {
+    let default_perms = SitePermissions::default();
+    collect_settings_search_matches_full(
+        query,
+        language,
+        settings_path,
+        shortcuts,
+        link_clicks,
+        search_engines,
+        &default_perms,
+    )
+}
+
+const fn site_permission_search_aliases(perm: SitePermission) -> &'static [&'static str] {
+    match perm {
+        SitePermission::Geolocation => &["location", "gps", "geo", "местоположение", "гео"],
+        SitePermission::Camera => &["webcam", "video", "вебкамера", "видео"],
+        SitePermission::Microphone => &["mic", "audio", "микрофон", "голос"],
+        SitePermission::Notifications => &["push", "alerts", "пуши", "оповещения"],
+        SitePermission::Clipboard => &["copy", "paste", "буфер", "копирование"],
+        SitePermission::ScreenCapture => &["screen", "share", "экран", "демонстрация"],
+        SitePermission::Bluetooth => &["bt", "блютуз"],
+        SitePermission::Usb => &["usb", "юсб"],
+        SitePermission::Serial => &["com", "uart", "serial", "порт"],
+        SitePermission::Hid => &["gamepad", "hid", "геймпад", "джойстик"],
+        SitePermission::Midi => &["midi", "миди"],
+        SitePermission::FileSystemAccess => &["files", "disk", "файлы"],
+        SitePermission::Sound => &["audio", "mute", "звук"],
+        SitePermission::Autoplay => &["video", "media", "автозапуск", "автовоспроизведение"],
+        SitePermission::Popups => &["popup", "redirect", "попап", "всплывающие"],
+        SitePermission::AutomaticDownloads => &["downloads", "загрузки", "скачивание"],
+        SitePermission::AutoPictureInPicture => &["pip", "картинка в картинке"],
+        SitePermission::AutomaticFullscreen => &["fullscreen", "полный экран"],
+        SitePermission::WindowManagement => &["windows", "monitors", "окна", "мониторы"],
+        SitePermission::ProtectedMedia => &["drm", "widevine", "защищенный"],
+        SitePermission::Cookies => &["cookie", "куки"],
+        SitePermission::StorageAccess => &["third-party", "embed", "сторонние"],
+        SitePermission::InsecureContent => &["http", "mixed", "незащищенный"],
+        SitePermission::LocalNetwork => &["lan", "private network", "локальная сеть"],
+        SitePermission::LoopbackNetwork => &["localhost", "127.0.0.1", "устройство"],
+        SitePermission::BackgroundSync => &["sync", "фоновая"],
+        SitePermission::PaymentHandler => &["pay", "оплата", "платежи"],
+        SitePermission::ThirdPartySignIn => &["fedcm", "oauth", "логин", "вход"],
+        SitePermission::AutoVerify => &["captcha", "антибот", "проверка"],
+        SitePermission::Images => &["img", "pictures", "картинки", "изображения"],
+        SitePermission::JavaScript => &["js", "scripts", "скрипты"],
+        SitePermission::JavaScriptOptimizer => &["jit", "v8", "js", "оптимизатор"],
+        SitePermission::LocalFonts => &["fonts", "шрифты"],
+        SitePermission::Sensors => &["gyroscope", "accelerometer", "датчики"],
+        SitePermission::IdleDetection => &["idle", "активность"],
+        SitePermission::PointerLock => &["mouse", "cursor", "мышь", "курсор"],
+        SitePermission::KeyboardLock => &["keyboard", "клавиатура"],
+        SitePermission::CapturedSurfaceControl => &["tabs", "вкладки"],
+        SitePermission::VrSession => &["vr", "виртуальная"],
+        SitePermission::ArSession => &["ar", "дополненная"],
+    }
+}
+
+pub(crate) fn collect_settings_search_matches_full(
+    query: &str,
+    language: Language,
+    settings_path: &str,
+    shortcuts: &ShortcutBindings,
+    link_clicks: &vetra_core::LinkClickBindings,
+    search_engines: &SearchEngineCatalog,
+    site_permissions: &SitePermissions,
+) -> SettingsSearchMatches {
     let s = language.strings();
+    let sites_title = s.settings_section_sites;
+    let sites_matched_origins: Vec<String> = site_permissions
+        .sites
+        .iter()
+        .filter(|(origin, perms)| {
+            let display = format_permission_origin_for_display(origin);
+            let perm_labels: Vec<&str> = perms.keys().map(|p| p.label(language)).collect();
+            let perm_joined = perm_labels.join(" ");
+            settings_search_matches(
+                query,
+                &[
+                    sites_title,
+                    s.sites_permissions_heading,
+                    origin.as_str(),
+                    display.as_str(),
+                    perm_joined.as_str(),
+                ],
+            )
+        })
+        .map(|(origin, _)| origin.clone())
+        .collect();
+    let sites_matched_defaults: Vec<SitePermission> = SitePermission::ALL
+        .iter()
+        .copied()
+        .filter(|&perm| {
+            let mut fields = vec![
+                sites_title,
+                s.sites_default_permissions_heading,
+                s.sites_default_permissions_hint,
+                perm.group().title(language),
+                perm.label(language),
+                perm.config_key(),
+            ];
+            fields.extend_from_slice(site_permission_search_aliases(perm));
+            settings_search_matches(query, &fields)
+        })
+        .collect();
+    let sites_show_overrides = !sites_matched_origins.is_empty()
+        || settings_search_matches(
+            query,
+            &[
+                sites_title,
+                s.sites_permissions_heading,
+                s.sites_permissions_empty,
+            ],
+        );
     let general_title = s.settings_section_general;
     let address_bar_title = s.settings_section_address_bar;
     let tabs_title = s.settings_section_tabs;
@@ -615,5 +737,8 @@ pub(crate) fn collect_settings_search_matches_with_links_and_engines(
                 s.builtin_key_scroll_badge,
             ],
         ),
+        sites_show_overrides,
+        sites_matched_origins,
+        sites_matched_defaults,
     }
 }

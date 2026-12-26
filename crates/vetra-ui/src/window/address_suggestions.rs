@@ -105,7 +105,7 @@ impl VetraWindow {
             && screen_y <= top_px + height_px
     }
 
-    fn address_bar_bounds_logical(&self) -> Option<Bounds<Pixels>> {
+    pub(super) fn address_bar_bounds_logical(&self) -> Option<Bounds<Pixels>> {
         let key = ToolbarItemKey {
             item: ToolbarItem::AddressBar,
             occurrence: 0,

@@ -9,6 +9,7 @@ pub(crate) mod life_span;
 pub(crate) mod load;
 pub(crate) mod media;
 pub(crate) mod navigation;
+pub(crate) mod permission;
 pub(crate) mod request;
 pub(crate) mod search_suggest;
 
@@ -18,8 +19,8 @@ use cef::rc::Rc;
 use cef::{
     Browser, CefString, Client, ContextMenuHandler, DisplayHandler, DownloadHandler, FocusHandler,
     Frame, ImplClient, ImplFrame, ImplListValue, ImplProcessMessage, JsdialogHandler,
-    KeyboardHandler, LifeSpanHandler, LoadHandler, ProcessId, ProcessMessage, RequestHandler,
-    WrapClient, wrap_client,
+    KeyboardHandler, LifeSpanHandler, LoadHandler, PermissionHandler, ProcessId, ProcessMessage,
+    RequestHandler, WrapClient, wrap_client,
 };
 use std::sync::{Arc, Mutex};
 use vetra_core::TabId;
@@ -35,6 +36,7 @@ struct ClientHandlers {
     js_dialog: JsdialogHandler,
     context_menu: ContextMenuHandler,
     download: DownloadHandler,
+    permission: PermissionHandler,
 }
 
 wrap_client! {
@@ -80,6 +82,10 @@ wrap_client! {
 
         fn download_handler(&self) -> Option<DownloadHandler> {
             Some(self.handlers.download.clone())
+        }
+
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(self.handlers.permission.clone())
         }
 
         fn on_process_message_received(
@@ -185,6 +191,7 @@ pub(crate) fn new_client(
         js_dialog: js_dialog::new(tab_id, shared.clone(), pump_wake.clone()),
         context_menu: context_menu::new(tab_id, shared.clone(), pump_wake.clone()),
         download: download::new(tab_id, shared.clone()),
+        permission: permission::new(tab_id, shared.clone(), pump_wake.clone()),
     };
     VetraClient::new(tab_id, shared, pump_wake, handlers)
 }

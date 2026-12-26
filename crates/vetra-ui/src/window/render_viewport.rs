@@ -451,6 +451,23 @@ impl VetraWindow {
                         || !self.settings_search.input.text().trim().is_empty();
                     let (search_engine_items, search_engine_editor) = self
                         .collect_search_engine_items_and_editor(should_fetch_search_favicons, cx);
+                    let site_permissions = self.current_site_permissions();
+                    let is_sites_visible = self.settings_section == SettingsSection::Sites
+                        || !self.settings_search.input.text().trim().is_empty();
+                    self.sites_settings_ui
+                        .reconcile_sites_for_render(&site_permissions, is_sites_visible);
+                    let site_favicons: HashMap<String, Arc<RenderImage>> = site_permissions
+                        .sites
+                        .keys()
+                        .chain(self.sites_settings_ui.added_empty_sites.iter())
+                        .chain(self.sites_settings_ui.closing_sites.keys())
+                        .filter_map(|origin| {
+                            self.favicon_cache
+                                .get(origin)
+                                .and_then(|bytes| decode_favicon_render_image(&bytes, cx))
+                                .map(|img| (origin.clone(), img))
+                        })
+                        .collect();
                     let page_data = SettingsPageData {
                         palette,
                         language: self.settings.language,
@@ -520,12 +537,52 @@ impl VetraWindow {
                         search_caret_active_at: self.settings_search.caret_active_at,
                         search_text_line: self.settings_search.shaped_line.clone(),
                         search_text_origin_x: self.settings_search.text_origin_x.clone(),
+                        is_anonymous: self.is_anonymous,
+                        site_permissions,
+                        site_favicons,
+                        site_add_input: crate::pages::SiteAddInputView {
+                            open: self.sites_settings_ui.add_site_open,
+                            value: self
+                                .sites_settings_ui
+                                .add_site_input
+                                .input
+                                .text()
+                                .to_string(),
+                            invalid: self.sites_settings_ui.add_site_invalid,
+                            focused: self.sites_settings_ui.add_site_input.focused,
+                            cursor: self.sites_settings_ui.add_site_input.input.cursor(),
+                            selection: self.sites_settings_ui.add_site_input.input.selected_range(),
+                            caret_active_at: self.sites_settings_ui.add_site_input.caret_active_at,
+                            text_line: self.sites_settings_ui.add_site_input.shaped_line.clone(),
+                            text_origin_x: self
+                                .sites_settings_ui
+                                .add_site_input
+                                .text_origin_x
+                                .clone(),
+                        },
+                        added_empty_sites: self.sites_settings_ui.added_empty_sites.clone(),
+                        expanded_site_origins: self.sites_settings_ui.expanded_site_origins.clone(),
+                        expanded_default_groups: self
+                            .sites_settings_ui
+                            .expanded_default_groups
+                            .clone(),
+                        entering_site_origins: self.sites_settings_ui.entering_site_origins.clone(),
+                        closing_sites: self.sites_settings_ui.closing_sites.clone(),
+                        settled_closed_sites: self.sites_settings_ui.settled_closed_sites.clone(),
+                        entering_site_perms: self.sites_settings_ui.entering_site_perms.clone(),
+                        closing_site_perms: self.sites_settings_ui.closing_site_perms.clone(),
+                        settled_closed_site_perms: self
+                            .sites_settings_ui
+                            .settled_closed_site_perms
+                            .clone(),
+                        select_state: self.select_state.clone(),
                     };
                     let page_actions = SettingsPageActions {
                         on_select_section: Rc::new(cx.listener(|this, &section, window, cx| {
                             this.address.blur();
                             this.settings_search.blur();
                             this.search_engine_editor.blur_all();
+                            this.sites_settings_ui.blur();
                             let had_search = !this.settings_search.input.is_empty();
                             if had_search {
                                 this.settings_search.input.set_text("");
@@ -570,6 +627,7 @@ impl VetraWindow {
                             |this, event: &gpui::MouseDownEvent, window, cx| {
                                 this.address.blur();
                                 this.search_engine_editor.blur_all();
+                                this.sites_settings_ui.blur();
                                 this.select_state.dismiss();
                                 if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. })
                                 {
@@ -717,6 +775,7 @@ impl VetraWindow {
                             this.address.blur();
                             this.settings_search.blur();
                             this.search_engine_editor.blur_all();
+                            this.sites_settings_ui.blur();
                             this.select_state.dismiss();
                             this.shortcut_edit = ShortcutEditState::Idle;
                             this.link_click_edit = LinkClickEditState::Idle;
@@ -1074,6 +1133,113 @@ impl VetraWindow {
                         on_open_settings_file: Box::new(cx.listener(|this, _, _, cx| {
                             this.reveal_settings_file(cx);
                         })),
+                        on_toggle_site_select: Rc::new(cx.listener(
+                            |this, select_id: &SharedString, window, cx| {
+                                this.address.blur();
+                                this.settings_search.blur();
+                                this.focus_handle.focus(window, cx);
+                                this.select_state.toggle(select_id.clone());
+                                cx.notify();
+                            },
+                        )),
+                        on_dismiss_site_select: Rc::new(cx.listener(|this, _, _, cx| {
+                            if this.select_state.dismiss() {
+                                cx.notify();
+                            }
+                        })),
+                        on_set_site_permission: Rc::new(cx.listener(
+                            |this,
+                             (origin, perm, decision): &(
+                                String,
+                                vetra_core::SitePermission,
+                                Option<vetra_core::PermissionDecision>,
+                            ),
+                             _,
+                             cx| {
+                                this.select_state.dismiss();
+                                this.set_site_permission_from_settings(
+                                    origin.clone(),
+                                    *perm,
+                                    *decision,
+                                    cx,
+                                );
+                            },
+                        )),
+                        on_remove_site_permissions: Rc::new(cx.listener(
+                            |this, origin: &String, _, cx| {
+                                this.select_state.dismiss();
+                                this.remove_site_permissions_from_settings(origin.clone(), cx);
+                            },
+                        )),
+                        on_request_clear_all_site_permissions: Rc::new(cx.listener(
+                            |this, _, window, cx| {
+                                this.select_state.dismiss();
+                                let strings = this.settings.language.strings();
+                                this.open_single_danger_confirm_dialog(
+                                    "clear-site-permissions-confirm",
+                                    strings.sites_permissions_clear_confirm_title,
+                                    strings.sites_permissions_clear_confirm_message,
+                                    "clear-site-permissions-cancel",
+                                    "clear-site-permissions-ok",
+                                    strings.sites_permissions_clear_all,
+                                    |this, cx| {
+                                        this.clear_all_site_permissions_from_settings(cx);
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                        on_set_default_permission: Rc::new(cx.listener(
+                            |this, (perm, policy), _, cx| {
+                                this.select_state.dismiss();
+                                this.set_default_permission_policy_from_settings(
+                                    *perm, *policy, cx,
+                                );
+                            },
+                        )),
+                        on_reset_default_permissions: Rc::new(cx.listener(|this, _, _, cx| {
+                            this.select_state.dismiss();
+                            this.reset_default_permissions_from_settings(cx);
+                        })),
+                        on_toggle_add_site_form: Box::new(cx.listener(|this, _, window, cx| {
+                            this.toggle_add_site_form(window, cx);
+                        })),
+                        on_add_site_mouse_down: Box::new(cx.listener(
+                            |this, event: &gpui::MouseDownEvent, window, cx| {
+                                this.address.blur();
+                                this.settings_search.blur();
+                                this.search_engine_editor.blur_all();
+                                this.select_state.dismiss();
+                                this.focus_handle.focus(window, cx);
+                                let _ = this.engine.focus_host();
+                                this.sites_settings_ui.add_site_input.handle_mouse_down(
+                                    f32::from(event.position.x),
+                                    event.click_count,
+                                    event.modifiers.shift,
+                                    Instant::now(),
+                                );
+                                cx.notify();
+                            },
+                        )),
+                        on_clear_add_site: Box::new(cx.listener(|this, _, _, cx| {
+                            this.sites_settings_ui.add_site_input.input.set_text("");
+                            this.sites_settings_ui.add_site_invalid = false;
+                            cx.notify();
+                        })),
+                        on_submit_add_site: Box::new(cx.listener(|this, _, _, cx| {
+                            this.submit_add_site(cx);
+                        })),
+                        on_toggle_site_expanded: Rc::new(cx.listener(
+                            |this, origin: &String, _, cx| {
+                                this.toggle_site_expanded(origin.clone(), cx);
+                            },
+                        )),
+                        on_toggle_default_group_expanded: Rc::new(cx.listener(
+                            |this, group: &vetra_core::SitePermissionGroup, _, cx| {
+                                this.toggle_default_group_expanded(*group, cx);
+                            },
+                        )),
                     };
                     container
                         .child(page_overlay.child(render_settings_page(page_data, page_actions)))
@@ -1246,6 +1412,7 @@ impl Render for VetraWindow {
         }
         self.reconcile_content_fullscreen_with_active_tab();
         self.sync_window_fullscreen(window, cx);
+        self.sync_permission_prompt_for_active_tab(window, cx);
         if !self.address.focused && self.is_address_suggestions_open(cx) {
             self.close_address_suggestions(false, cx);
         }
