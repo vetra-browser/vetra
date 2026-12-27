@@ -7,7 +7,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use vetra_core::{PageSaveFormat, PermissionDecision, SitePermission, SitePermissions, TabId};
+use vetra_core::{
+    JsDialogKind, JsDialogResponse, PageSaveFormat, PermissionDecision, SitePermission,
+    SitePermissions, TabId,
+};
 use vetra_engine::{
     EngineContextCommand, EngineEvent, EngineHostId, PermissionPromptResponse, ViewportRect,
 };
@@ -27,6 +30,12 @@ pub(crate) struct PendingPermissionPrompt {
     pub(crate) tab_id: TabId,
     pub(crate) request_id: u64,
     pub(crate) callback: PendingPermissionCallback,
+}
+
+pub(crate) struct PendingCefJsDialog {
+    pub(crate) request_id: u64,
+    pub(crate) kind: JsDialogKind,
+    pub(crate) callback: JsdialogCallback,
 }
 
 pub(crate) struct ActiveCefContextMenu {
@@ -90,6 +99,11 @@ pub(crate) enum EngineOp {
     RespondBeforeUnload {
         tab_id: TabId,
         proceed: bool,
+    },
+    RespondJsDialog {
+        tab_id: TabId,
+        request_id: u64,
+        response: JsDialogResponse,
     },
     CancelCloseTab {
         tab_id: TabId,
@@ -304,6 +318,10 @@ pub(crate) struct SharedState {
     pub(crate) pending_closes: HashSet<TabId>,
     pub(crate) pending_user_closes: HashSet<TabId>,
     pub(crate) pending_before_unload_callbacks: HashMap<TabId, JsdialogCallback>,
+    pub(crate) pending_js_dialogs: HashMap<TabId, PendingCefJsDialog>,
+    pub(crate) next_js_dialog_request_id: u64,
+    pub(crate) js_dialog_counts: HashMap<TabId, u32>,
+    pub(crate) suppressed_js_dialog_tabs: HashSet<TabId>,
     pub(crate) pending_permission_prompts: Vec<PendingPermissionPrompt>,
     pub(crate) next_permission_request_id: u64,
     pub(crate) site_permissions: SitePermissions,
@@ -318,6 +336,7 @@ pub(crate) struct SharedState {
     pub(crate) pending_detached_browsers: Vec<Browser>,
     pub(crate) pending_cancel_context_menus: Vec<ActiveCefContextMenu>,
     pub(crate) pending_approve_before_unload: Vec<JsdialogCallback>,
+    pub(crate) pending_cancel_js_dialogs: Vec<PendingCefJsDialog>,
     pub(crate) pending_dismiss_permission_prompts: Vec<PendingPermissionPrompt>,
     pub(crate) completed_favicon_request_ids: Vec<u64>,
     pub(crate) completed_suggest_request_hosts: Vec<(EngineHostId, u64)>,
@@ -359,6 +378,10 @@ impl SharedState {
             pending_closes: HashSet::new(),
             pending_user_closes: HashSet::new(),
             pending_before_unload_callbacks: HashMap::new(),
+            pending_js_dialogs: HashMap::new(),
+            next_js_dialog_request_id: 1,
+            js_dialog_counts: HashMap::new(),
+            suppressed_js_dialog_tabs: HashSet::new(),
             pending_permission_prompts: Vec::new(),
             next_permission_request_id: 1,
             site_permissions: SitePermissions::default(),
@@ -373,6 +396,7 @@ impl SharedState {
             pending_detached_browsers: Vec::new(),
             pending_cancel_context_menus: Vec::new(),
             pending_approve_before_unload: Vec::new(),
+            pending_cancel_js_dialogs: Vec::new(),
             pending_dismiss_permission_prompts: Vec::new(),
             completed_favicon_request_ids: Vec::new(),
             completed_suggest_request_hosts: Vec::new(),
@@ -410,6 +434,8 @@ impl SharedState {
             self.media_deferred_tabs.remove(&tab_id);
             self.pending_closes.remove(&tab_id);
             self.pending_user_closes.remove(&tab_id);
+            self.js_dialog_counts.remove(&tab_id);
+            self.suppressed_js_dialog_tabs.remove(&tab_id);
             self.last_context_link_text.remove(&tab_id);
             regs.extend(self.take_tab_devtools_registrations(tab_id));
             if let Some(menu) = self.active_context_menus.remove(&tab_id) {
@@ -417,6 +443,9 @@ impl SharedState {
             }
             if let Some(cb) = self.pending_before_unload_callbacks.remove(&tab_id) {
                 self.pending_approve_before_unload.push(cb);
+            }
+            if let Some(dlg) = self.pending_js_dialogs.remove(&tab_id) {
+                self.pending_cancel_js_dialogs.push(dlg);
             }
             self.drain_tab_permission_prompts_into_pending_dismiss(tab_id);
             self.remove_tab_from_hide_queues(tab_id);
@@ -797,6 +826,8 @@ pub(crate) fn record_frame_load_start(
         tracker.can_go_forward = forward;
     }
     state.playing_media_frames.remove(&tab_id);
+    state.js_dialog_counts.remove(&tab_id);
+    state.suppressed_js_dialog_tabs.remove(&tab_id);
     let _ = state.sync_tab_media_playing(tab_id);
     emit_tab_load_if_changed(&mut state, tab_id)
 }

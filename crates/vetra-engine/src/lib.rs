@@ -8,8 +8,8 @@ use std::task::Waker;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use vetra_core::{
-    LinkClickGesture, LinkOpenAction, PageContextMenuRequest, PageSaveFormat, PermissionDecision,
-    SitePermission, SitePermissions, TabId,
+    JsDialogRequest, JsDialogResponse, LinkClickGesture, LinkOpenAction, PageContextMenuRequest,
+    PageSaveFormat, PermissionDecision, SitePermission, SitePermissions, TabId,
 };
 
 const MIN_ENGINE_REWAKE_FLOOR: Duration = Duration::from_millis(1);
@@ -379,6 +379,14 @@ pub enum EngineEvent {
         tab_id: TabId,
         request_id: u64,
     },
+    JsDialogRequested {
+        tab_id: TabId,
+        request: JsDialogRequest,
+    },
+    JsDialogDismissed {
+        tab_id: TabId,
+        request_id: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -559,6 +567,17 @@ pub trait WebEngine {
     /// `false` to stay on the page).
     fn respond_before_unload(&self, tab_id: TabId, proceed: bool) -> Result<(), EngineError> {
         let _ = (tab_id, proceed);
+        Ok(())
+    }
+
+    /// Responds to a pending `JsDialogRequested` prompt (`alert`, `confirm`, or `prompt`).
+    fn respond_js_dialog(
+        &self,
+        tab_id: TabId,
+        request_id: u64,
+        response: JsDialogResponse,
+    ) -> Result<(), EngineError> {
+        let _ = (tab_id, request_id, response);
         Ok(())
     }
 
@@ -861,6 +880,15 @@ impl WebEngine for HostEngine {
         self.inner.respond_before_unload(tab_id, proceed)
     }
 
+    fn respond_js_dialog(
+        &self,
+        tab_id: TabId,
+        request_id: u64,
+        response: JsDialogResponse,
+    ) -> Result<(), EngineError> {
+        self.inner.respond_js_dialog(tab_id, request_id, response)
+    }
+
     fn cancel_close_tab(&self, tab_id: TabId) {
         self.inner.cancel_close_tab(tab_id);
     }
@@ -1006,6 +1034,7 @@ struct StubState {
     active: Option<TabId>,
     events: Vec<EngineEvent>,
     reloads: Vec<(TabId, bool)>,
+    js_dialog_responses: Vec<(TabId, u64, JsDialogResponse)>,
 }
 
 impl Default for StubState {
@@ -1019,6 +1048,7 @@ impl Default for StubState {
             active: None,
             events: Vec::new(),
             reloads: Vec::new(),
+            js_dialog_responses: Vec::new(),
         }
     }
 }
@@ -1045,6 +1075,10 @@ impl StubEngine {
 
     pub fn take_reloads(&self) -> Vec<(TabId, bool)> {
         std::mem::take(&mut self.state.borrow_mut().reloads)
+    }
+
+    pub fn take_js_dialog_responses(&self) -> Vec<(TabId, u64, JsDialogResponse)> {
+        std::mem::take(&mut self.state.borrow_mut().js_dialog_responses)
     }
 }
 
@@ -1152,6 +1186,19 @@ impl WebEngine for StubEngine {
         Ok(())
     }
 
+    fn respond_js_dialog(
+        &self,
+        tab_id: TabId,
+        request_id: u64,
+        response: JsDialogResponse,
+    ) -> Result<(), EngineError> {
+        self.state
+            .borrow_mut()
+            .js_dialog_responses
+            .push((tab_id, request_id, response));
+        Ok(())
+    }
+
     fn set_tab_audio_muted(&self, tab_id: TabId, muted: bool) -> Result<(), EngineError> {
         let mut st = self.state.borrow_mut();
         if muted {
@@ -1178,6 +1225,7 @@ impl WebEngine for StubEngine {
         st.muted_tabs.clear();
         st.anonymous_hosts.clear();
         st.reloads.clear();
+        st.js_dialog_responses.clear();
     }
 }
 

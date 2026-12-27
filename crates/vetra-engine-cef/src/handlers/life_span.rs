@@ -370,7 +370,7 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
-            let (stale_cb, approved_user_close) = {
+            let (stale_cb, stale_js_dlg, approved_user_close) = {
                 let mut state = self.shared.lock().expect("cef state lock");
                 state.live_cef_browser_count = state.live_cef_browser_count.saturating_sub(1);
                 let matches_current = match (state.browsers.get(&self.tab_id), browser) {
@@ -383,6 +383,7 @@ wrap_life_span_handler! {
                 }
                 state.browsers.remove(&self.tab_id);
                 let cb = state.pending_before_unload_callbacks.remove(&self.tab_id);
+                let js_dlg = state.pending_js_dialogs.remove(&self.tab_id);
                 let was_user_close = state.pending_user_closes.remove(&self.tab_id);
                 if was_user_close && !state.shutting_down {
                     state.push_event_for_tab(
@@ -398,6 +399,8 @@ wrap_life_span_handler! {
                     state.favicon_generations.remove(&self.tab_id);
                     state.tab_loads.remove(&self.tab_id);
                     state.fullscreen_tabs.remove(&self.tab_id);
+                    state.js_dialog_counts.remove(&self.tab_id);
+                    state.suppressed_js_dialog_tabs.remove(&self.tab_id);
                     state.clear_tab_media_state(self.tab_id);
                     state.remove_tab_from_hide_queues(self.tab_id);
                     state.pending_closes.remove(&self.tab_id);
@@ -409,9 +412,10 @@ wrap_life_span_handler! {
                         state.tab_hosts.remove(&self.tab_id);
                     }
                 }
-                (cb, was_user_close && !state.shutting_down)
+                (cb, js_dlg, was_user_close && !state.shutting_down)
             };
             drop(stale_cb);
+            drop(stale_js_dlg);
             if approved_user_close {
                 notify_pump_wake_ui(&self.pump_wake);
             }

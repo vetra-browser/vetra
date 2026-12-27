@@ -32,7 +32,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, info, warn};
-use vetra_core::{PageSaveFormat, PermissionDecision, SitePermission, SitePermissions, TabId};
+use vetra_core::{
+    JsDialogResponse, PageSaveFormat, PermissionDecision, SitePermission, SitePermissions, TabId,
+};
 use vetra_engine::{
     EngineBuildInfo, EngineContextCommand, EngineError, EngineEvent, EngineHostId,
     PermissionPromptResponse, PumpWakeSignal, ViewportRect, WebEngine,
@@ -450,11 +452,20 @@ impl CefEngine {
     }
 
     fn unload_tab_now(&self, tab_id: TabId) -> bool {
-        let (candidate, recreating, stale_cb, stale_perms, stale_ctx_menu, stale_regs) = {
+        let (
+            candidate,
+            recreating,
+            stale_cb,
+            stale_js_dlg,
+            stale_perms,
+            stale_ctx_menu,
+            stale_regs,
+        ) = {
             let mut state = self.shared.lock().expect("cef state lock");
             state.pending_unloads.remove(&tab_id);
             state.pending_user_closes.remove(&tab_id);
             let stale_cb = state.pending_before_unload_callbacks.remove(&tab_id);
+            let stale_js_dlg = state.pending_js_dialogs.remove(&tab_id);
             let stale_perms = state.take_tab_permission_prompts(tab_id);
             let stale_ctx_menu = state.active_context_menus.remove(&tab_id);
             state.last_context_link_text.remove(&tab_id);
@@ -468,12 +479,15 @@ impl CefEngine {
                 state.tab_loads.remove(&tab_id);
                 state.fullscreen_tabs.remove(&tab_id);
                 state.media_deferred_tabs.remove(&tab_id);
+                state.js_dialog_counts.remove(&tab_id);
+                state.suppressed_js_dialog_tabs.remove(&tab_id);
                 state.clear_tab_media_state(tab_id);
             }
             (
                 state.browsers.get(&tab_id).cloned(),
                 recreating,
                 stale_cb,
+                stale_js_dlg,
                 stale_perms,
                 stale_ctx_menu,
                 stale_regs,
@@ -485,6 +499,9 @@ impl CefEngine {
         }
         if let Some(menu) = stale_ctx_menu {
             menu.callback.cancel();
+        }
+        if let Some(dlg) = stale_js_dlg {
+            dlg.callback.cont(0, None);
         }
         if let Some(cb) = stale_cb {
             cb.cont(1, None);
@@ -589,15 +606,46 @@ impl CefEngine {
         false
     }
 
+    fn cancel_pending_js_dialog_for_tab(&self, tab_id: TabId) {
+        let removed = {
+            let mut state = self.shared.lock().expect("cef state lock");
+            let dlg = state.pending_js_dialogs.remove(&tab_id);
+            if let Some(ref pending) = dlg {
+                state.push_event_for_tab(
+                    tab_id,
+                    EngineEvent::JsDialogDismissed {
+                        tab_id,
+                        request_id: pending.request_id,
+                    },
+                );
+            }
+            dlg
+        };
+        if let Some(dlg) = removed {
+            dlg.callback.cont(0, None);
+            notify_pump_wake_ui(&self.pump_wake);
+        }
+    }
+
     fn try_close_tab_now(&self, tab_id: TabId) {
-        let (browser, emit_immediate, already_closing) = {
+        let (browser, emit_immediate, already_closing, stale_js_dlg) = {
             let mut state = self.shared.lock().expect("cef state lock");
             if state.shutting_down {
                 return;
             }
             if let Some(browser) = state.browsers.get(&tab_id).cloned() {
                 let inserted = state.pending_user_closes.insert(tab_id);
-                (Some(browser), false, !inserted)
+                let js_dlg = state.pending_js_dialogs.remove(&tab_id);
+                if let Some(ref pending) = js_dlg {
+                    state.push_event_for_tab(
+                        tab_id,
+                        EngineEvent::JsDialogDismissed {
+                            tab_id,
+                            request_id: pending.request_id,
+                        },
+                    );
+                }
+                (Some(browser), false, !inserted, js_dlg)
             } else {
                 state.pending_creates.remove(&tab_id);
                 state.pending_navigations.remove(&tab_id);
@@ -605,13 +653,22 @@ impl CefEngine {
                 state.tab_loads.remove(&tab_id);
                 state.fullscreen_tabs.remove(&tab_id);
                 state.media_deferred_tabs.remove(&tab_id);
+                state.js_dialog_counts.remove(&tab_id);
+                state.suppressed_js_dialog_tabs.remove(&tab_id);
                 state.clear_tab_media_state(tab_id);
                 state.remove_tab_from_hide_queues(tab_id);
                 state.pending_user_closes.remove(&tab_id);
+                let js_dlg = state.pending_js_dialogs.remove(&tab_id);
                 state.push_event_for_tab(tab_id, EngineEvent::TabCloseApproved { tab_id });
-                (None, true, false)
+                (None, true, false, js_dlg)
             }
         };
+        if let Some(dlg) = stale_js_dlg {
+            // `pending_user_closes` is already recorded above, so any immediate `while (true) alert()`
+            // re-entry on V8 wakeup will be synchronously suppressed inside `on_jsdialog`.
+            dlg.callback.cont(0, None);
+            notify_pump_wake_ui(&self.pump_wake);
+        }
         if emit_immediate {
             notify_pump_wake_ui(&self.pump_wake);
             return;
@@ -625,6 +682,34 @@ impl CefEngine {
         {
             debug!(?tab_id, "Requesting CEF try_close_browser");
             let _ = host.try_close_browser();
+        }
+    }
+
+    fn respond_js_dialog_now(&self, tab_id: TabId, request_id: u64, response: JsDialogResponse) {
+        let pending = {
+            let mut state = self.shared.lock().expect("cef state lock");
+            if response.suppress_additional {
+                state.suppressed_js_dialog_tabs.insert(tab_id);
+            }
+            if state
+                .pending_js_dialogs
+                .get(&tab_id)
+                .is_some_and(|p| p.request_id == request_id)
+            {
+                state.pending_js_dialogs.remove(&tab_id)
+            } else {
+                None
+            }
+        };
+        if let Some(pending) = pending {
+            debug!(
+                ?tab_id,
+                request_id,
+                confirmed = response.confirmed,
+                suppress = response.suppress_additional,
+                "Responding to CEF JS dialog"
+            );
+            handlers::js_dialog::resolve_pending_js_dialog_callback(pending, &response);
         }
     }
 
@@ -702,6 +787,7 @@ impl CefEngine {
                     }
                 }
                 EngineOp::Navigate { tab_id, url } => {
+                    self.cancel_pending_js_dialog_for_tab(tab_id);
                     let browser = {
                         let mut state = self.shared.lock().expect("cef state lock");
                         if let Some(b) = state.browsers.get(&tab_id).cloned() {
@@ -721,6 +807,7 @@ impl CefEngine {
                     }
                 }
                 EngineOp::GoBack { tab_id } => {
+                    self.cancel_pending_js_dialog_for_tab(tab_id);
                     let browser = self
                         .shared
                         .lock()
@@ -733,6 +820,7 @@ impl CefEngine {
                     }
                 }
                 EngineOp::GoForward { tab_id } => {
+                    self.cancel_pending_js_dialog_for_tab(tab_id);
                     let browser = self
                         .shared
                         .lock()
@@ -745,6 +833,7 @@ impl CefEngine {
                     }
                 }
                 EngineOp::Reload { tab_id } => {
+                    self.cancel_pending_js_dialog_for_tab(tab_id);
                     let browser = self
                         .shared
                         .lock()
@@ -757,6 +846,7 @@ impl CefEngine {
                     }
                 }
                 EngineOp::ReloadIgnoreCache { tab_id } => {
+                    self.cancel_pending_js_dialog_for_tab(tab_id);
                     let browser = {
                         let mut state = self.shared.lock().expect("cef state lock");
                         let live = state.browsers.get(&tab_id).cloned();
@@ -823,6 +913,9 @@ impl CefEngine {
                     notify_pump_wake_ui(&self.pump_wake);
                 }
                 EngineOp::GoToHistoryDelta { tab_id, delta } => {
+                    if delta != 0 {
+                        self.cancel_pending_js_dialog_for_tab(tab_id);
+                    }
                     let browser = self
                         .shared
                         .lock()
@@ -1062,6 +1155,13 @@ impl CefEngine {
                         );
                     }
                 }
+                EngineOp::RespondJsDialog {
+                    tab_id,
+                    request_id,
+                    response,
+                } => {
+                    self.respond_js_dialog_now(tab_id, request_id, response);
+                }
                 EngineOp::SyncSitePermission {
                     anonymous,
                     origin,
@@ -1216,6 +1316,7 @@ impl CefEngine {
         let (
             closing_browsers,
             stale_cbs,
+            stale_js_dlgs,
             stale_perms,
             stale_ctx_menus,
             completed_fav_ids,
@@ -1234,6 +1335,7 @@ impl CefEngine {
             (
                 std::mem::take(&mut state.pending_detached_browsers),
                 std::mem::take(&mut state.pending_approve_before_unload),
+                std::mem::take(&mut state.pending_cancel_js_dialogs),
                 std::mem::take(&mut state.pending_dismiss_permission_prompts),
                 std::mem::take(&mut state.pending_cancel_context_menus),
                 std::mem::take(&mut state.completed_favicon_request_ids),
@@ -1292,6 +1394,9 @@ impl CefEngine {
         }
         for menu in stale_ctx_menus {
             menu.callback.cancel();
+        }
+        for dlg in stale_js_dlgs {
+            dlg.callback.cont(0, None);
         }
         for cb in stale_cbs {
             cb.cont(1, None);
@@ -1829,6 +1934,29 @@ impl WebEngine for CefEngine {
         }
     }
 
+    fn respond_js_dialog(
+        &self,
+        tab_id: TabId,
+        request_id: u64,
+        response: JsDialogResponse,
+    ) -> Result<(), EngineError> {
+        let host_id = {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.pending_ops.push(EngineOp::RespondJsDialog {
+                tab_id,
+                request_id,
+                response,
+            });
+            state.tab_hosts.get(&tab_id).copied()
+        };
+        if let Some(hid) = host_id {
+            notify_pump_wake_host(&self.pump_wake, hid);
+        } else {
+            notify_pump_wake_ui(&self.pump_wake);
+        }
+        Ok(())
+    }
+
     fn save_page(
         &self,
         tab_id: TabId,
@@ -2046,8 +2174,9 @@ impl WebEngine for CefEngine {
         self.pump_wake.lock().expect("pump wake slot lock").clear();
         crate::win32::uninstall_mouse_gesture_hook();
         info!("Shutting down CEF engine");
-        let (browsers, stale_cbs, stale_perms, stale_ctx_menus, stale_regs): (
+        let (browsers, stale_cbs, stale_js_dlgs, stale_perms, stale_ctx_menus, stale_regs): (
             Vec<Browser>,
+            Vec<_>,
             Vec<_>,
             Vec<_>,
             Vec<_>,
@@ -2065,6 +2194,8 @@ impl WebEngine for CefEngine {
             state.fullscreen_tabs.clear();
             state.muted_tabs.clear();
             state.media_deferred_tabs.clear();
+            state.js_dialog_counts.clear();
+            state.suppressed_js_dialog_tabs.clear();
             state.pending_hide_until.clear();
             state.pending_closes.clear();
             state.pending_user_closes.clear();
@@ -2097,9 +2228,11 @@ impl WebEngine for CefEngine {
                     .drain()
                     .map(|(_, cb)| cb),
             );
+            let mut js_dlgs = std::mem::take(&mut state.pending_cancel_js_dialogs);
+            js_dlgs.extend(state.pending_js_dialogs.drain().map(|(_, d)| d));
             let mut all_browsers = std::mem::take(&mut state.pending_detached_browsers);
             all_browsers.extend(state.browsers.values().cloned());
-            (all_browsers, cbs, perms, ctx_menus, regs)
+            (all_browsers, cbs, js_dlgs, perms, ctx_menus, regs)
         };
         drop(stale_regs);
         let in_flight_fav_reqs: Vec<Urlrequest> = self
@@ -2125,6 +2258,9 @@ impl WebEngine for CefEngine {
         }
         for menu in stale_ctx_menus {
             menu.callback.cancel();
+        }
+        for dlg in stale_js_dlgs {
+            dlg.callback.cont(0, None);
         }
         for cb in stale_cbs {
             cb.cont(1, None);

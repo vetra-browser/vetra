@@ -43,6 +43,7 @@ wrap_focus_handler! {
             let (is_valid_active_tab, mut host_claims_focus, parent_handle, notify_webview_focus) = {
                 let mut state = self.shared.lock().expect("cef state lock");
                 if state.shutting_down
+                    || state.pending_js_dialogs.contains_key(&self.tab_id)
                     || !is_current_tab_browser(&state, self.tab_id, browser)
                 {
                     return 1;
