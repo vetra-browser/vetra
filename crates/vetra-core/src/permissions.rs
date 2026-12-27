@@ -1,8 +1,9 @@
 use crate::i18n::Language;
 use crate::storage::{escape_field, unescape_field, write_atomic};
 use crate::url::format_url_for_display;
+use crate::zoom::{DEFAULT_PAGE_ZOOM_PERCENT, clamp_page_zoom_percent};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Logical UI groups for organizing site permissions in `vetra://settings`.
@@ -629,15 +630,101 @@ pub fn format_permission_list(permissions: &[SitePermission], language: Language
     }
 }
 
-/// Persistent (or RAM-only anonymous) store of default permission policies and per-origin
-/// Allow/Ask/Block overrides.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_page_zoom_percent() -> u16 {
+    DEFAULT_PAGE_ZOOM_PERCENT
+}
+
+/// Persistent (or RAM-only anonymous) store of default permission policies, default page zoom,
+/// and per-origin Allow/Ask/Block & zoom overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SitePermissions {
     pub defaults: BTreeMap<SitePermission, DefaultPermissionPolicy>,
     pub sites: BTreeMap<String, BTreeMap<SitePermission, PermissionDecision>>,
+    #[serde(default = "default_page_zoom_percent")]
+    pub default_zoom_percent: u16,
+    #[serde(default)]
+    pub site_zoom: BTreeMap<String, u16>,
+}
+
+impl Default for SitePermissions {
+    fn default() -> Self {
+        Self {
+            defaults: BTreeMap::new(),
+            sites: BTreeMap::new(),
+            default_zoom_percent: DEFAULT_PAGE_ZOOM_PERCENT,
+            site_zoom: BTreeMap::new(),
+        }
+    }
 }
 
 impl SitePermissions {
+    pub fn default_zoom(&self) -> u16 {
+        clamp_page_zoom_percent(self.default_zoom_percent)
+    }
+
+    pub fn set_default_zoom(&mut self, percent: u16) -> bool {
+        let clamped = clamp_page_zoom_percent(percent);
+        let prev = self.default_zoom();
+        self.default_zoom_percent = clamped;
+        prev != clamped
+    }
+
+    pub fn reset_default_zoom(&mut self) -> bool {
+        self.set_default_zoom(DEFAULT_PAGE_ZOOM_PERCENT)
+    }
+
+    pub fn site_zoom_override(&self, origin: &str) -> Option<u16> {
+        let key = normalize_permission_origin(origin)?;
+        self.site_zoom
+            .get(&key)
+            .copied()
+            .map(clamp_page_zoom_percent)
+    }
+
+    pub fn effective_zoom_percent(&self, origin: Option<&str>) -> u16 {
+        origin
+            .and_then(|o| self.site_zoom_override(o))
+            .unwrap_or_else(|| self.default_zoom())
+    }
+
+    pub fn set_site_zoom_override(&mut self, origin: &str, zoom: Option<u16>) -> bool {
+        let Some(key) = normalize_permission_origin(origin) else {
+            return false;
+        };
+        match zoom {
+            None => self.site_zoom.remove(&key).is_some(),
+            Some(pct) => {
+                let clamped = clamp_page_zoom_percent(pct);
+                self.site_zoom.insert(key, clamped) != Some(clamped)
+            }
+        }
+    }
+
+    pub fn apply_interactive_site_zoom(&mut self, origin: &str, target_percent: u16) -> bool {
+        let clamped = clamp_page_zoom_percent(target_percent);
+        if clamped == self.default_zoom() {
+            self.set_site_zoom_override(origin, None)
+        } else {
+            self.set_site_zoom_override(origin, Some(clamped))
+        }
+    }
+
+    pub fn clear_site_zoom(&mut self, origin: &str) -> bool {
+        self.set_site_zoom_override(origin, None)
+    }
+
+    pub fn has_any_site_rules(&self) -> bool {
+        !self.sites.is_empty() || !self.site_zoom.is_empty()
+    }
+
+    pub fn all_site_origins(&self) -> BTreeSet<String> {
+        let mut out: BTreeSet<String> = self.sites.keys().cloned().collect();
+        for origin in self.site_zoom.keys() {
+            out.insert(origin.clone());
+        }
+        out
+    }
+
     pub fn default_policy(&self, permission: SitePermission) -> DefaultPermissionPolicy {
         self.defaults
             .get(&permission)
@@ -646,7 +733,7 @@ impl SitePermissions {
     }
 
     pub fn has_custom_defaults(&self) -> bool {
-        !self.defaults.is_empty()
+        !self.defaults.is_empty() || self.default_zoom() != DEFAULT_PAGE_ZOOM_PERCENT
     }
 
     pub fn custom_defaults_count_in_group(&self, group: SitePermissionGroup) -> usize {
@@ -677,10 +764,12 @@ impl SitePermissions {
         true
     }
 
-    /// Resets all customized global defaults back to factory values and returns the reset keys.
+    /// Resets all customized global defaults (permissions and default page zoom) back to factory values
+    /// and returns the reset permission keys.
     pub fn reset_defaults(&mut self) -> Vec<SitePermission> {
         let reset: Vec<SitePermission> = self.defaults.keys().copied().collect();
         self.defaults.clear();
+        self.default_zoom_percent = DEFAULT_PAGE_ZOOM_PERCENT;
         reset
     }
 
@@ -781,16 +870,21 @@ impl SitePermissions {
 
     pub fn remove_site(&mut self, origin: &str) -> bool {
         let Some(key) = normalize_permission_origin(origin) else {
-            return self.sites.remove(origin).is_some();
+            let removed_perms = self.sites.remove(origin).is_some();
+            let removed_zoom = self.site_zoom.remove(origin).is_some();
+            return removed_perms || removed_zoom;
         };
-        self.sites.remove(&key).is_some()
+        let removed_perms = self.sites.remove(&key).is_some();
+        let removed_zoom = self.site_zoom.remove(&key).is_some();
+        removed_perms || removed_zoom
     }
 
     pub fn clear_sites(&mut self) -> bool {
-        if self.sites.is_empty() {
+        if self.sites.is_empty() && self.site_zoom.is_empty() {
             return false;
         }
         self.sites.clear();
+        self.site_zoom.clear();
         true
     }
 
@@ -844,6 +938,22 @@ impl SitePermissions {
                 ) {
                     out.set_site_permission(&origin, perm, decision);
                 }
+            } else if let Some(rest) = line.strip_prefix("default_zoom\t") {
+                if let Ok(pct) = rest.trim().parse::<u16>() {
+                    out.set_default_zoom(pct);
+                }
+            } else if let Some(rest) = line.strip_prefix("site_zoom\t") {
+                let mut parts = rest.splitn(2, '\t');
+                let Some(origin_raw) = parts.next() else {
+                    continue;
+                };
+                let Some(pct_raw) = parts.next() else {
+                    continue;
+                };
+                if let Ok(pct) = pct_raw.trim().parse::<u16>() {
+                    let origin = unescape_field(origin_raw);
+                    out.set_site_zoom_override(&origin, Some(pct));
+                }
             }
         }
         out
@@ -851,6 +961,10 @@ impl SitePermissions {
 
     pub fn serialize(&self) -> String {
         let mut out = String::from("# Vetra site permissions\n");
+        let default_zoom = self.default_zoom();
+        if default_zoom != DEFAULT_PAGE_ZOOM_PERCENT {
+            out.push_str(&format!("default_zoom\t{default_zoom}\n"));
+        }
         for (&perm, &policy) in &self.defaults {
             if policy.to_decision() != perm.factory_default() {
                 out.push_str(&format!(
@@ -870,6 +984,13 @@ impl SitePermissions {
                     decision.config_key()
                 ));
             }
+        }
+        for (origin, &pct) in &self.site_zoom {
+            out.push_str(&format!(
+                "site_zoom\t{}\t{}\n",
+                escape_field(origin),
+                clamp_page_zoom_percent(pct)
+            ));
         }
         out
     }
@@ -1008,5 +1129,56 @@ mod tests {
             format_permission_origin_for_display("http://localhost:8080"),
             "http://localhost:8080"
         );
+    }
+
+    #[test]
+    fn site_zoom_and_default_zoom_roundtrip_and_ctrl_zero_removes_custom_override() {
+        let mut store = SitePermissions::default();
+        assert_eq!(store.default_zoom(), 100);
+        assert_eq!(
+            store.effective_zoom_percent(Some("https://example.com")),
+            100
+        );
+
+        assert!(store.set_default_zoom(125));
+        assert!(store.has_custom_defaults());
+        assert_eq!(
+            store.effective_zoom_percent(Some("https://example.com")),
+            125
+        );
+
+        // Interactive zoom to 150% creates a custom per-site override.
+        assert!(store.apply_interactive_site_zoom("https://example.com/docs", 150));
+        assert_eq!(store.site_zoom_override("https://example.com"), Some(150));
+        assert_eq!(
+            store.effective_zoom_percent(Some("https://example.com")),
+            150
+        );
+
+        // Stepping back to the active default (125%) automatically drops the redundant site override.
+        assert!(store.apply_interactive_site_zoom("https://example.com", 125));
+        assert_eq!(store.site_zoom_override("https://example.com"), None);
+
+        // Explicit 100% override while default is 125% is preserved until Ctrl+0 (`clear_site_zoom`).
+        assert!(store.set_site_zoom_override("https://example.com", Some(100)));
+        assert_eq!(
+            store.effective_zoom_percent(Some("https://example.com")),
+            100
+        );
+
+        let serialized = store.serialize();
+        let parsed = SitePermissions::parse(&serialized);
+        assert_eq!(parsed.default_zoom(), 125);
+        assert_eq!(parsed.site_zoom_override("https://example.com"), Some(100));
+
+        // Ctrl+0 removes the custom assignment from Sites and restores default zoom (125%).
+        let mut parsed = parsed;
+        assert!(parsed.clear_site_zoom("https://example.com"));
+        assert_eq!(parsed.site_zoom_override("https://example.com"), None);
+        assert_eq!(
+            parsed.effective_zoom_percent(Some("https://example.com")),
+            125
+        );
+        assert!(!parsed.has_any_site_rules());
     }
 }

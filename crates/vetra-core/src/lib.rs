@@ -18,6 +18,7 @@ pub mod style;
 pub mod tabs;
 pub mod text_input;
 pub mod url;
+pub mod zoom;
 
 pub use favicons::FaviconCache;
 pub use history::{
@@ -93,4 +94,10 @@ pub use url::{
     InternalPage, SearchEngine, SettingsSection, encode_search_query, format_url_for_display,
     normalize_favicon_url_key, normalize_url, normalize_url_with_search_engine,
     sanitize_address_bar_paste, strip_view_source_prefix, url_origin_key,
+};
+pub use zoom::{
+    DEFAULT_PAGE_ZOOM_PERCENT, MAX_PAGE_ZOOM_PERCENT, MIN_PAGE_ZOOM_PERCENT, PAGE_ZOOM_PRESETS,
+    can_step_page_zoom_in, can_step_page_zoom_out, cef_level_to_zoom_percent,
+    clamp_page_zoom_percent, format_zoom_percent, resolve_zoom_origin, step_page_zoom_in,
+    step_page_zoom_out, zoom_percent_to_cef_level,
 };
