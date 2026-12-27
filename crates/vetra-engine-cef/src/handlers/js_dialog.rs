@@ -82,10 +82,16 @@ wrap_jsdialog_handler! {
 
             let (should_suppress, stale_prev) = {
                 let mut state = self.shared.lock().expect("cef state lock");
+                #[cfg(target_os = "windows")]
+                let approved_close_pending =
+                    state.pending_approved_close_hwnds.contains_key(&self.tab_id);
+                #[cfg(not(target_os = "windows"))]
+                let approved_close_pending = false;
                 let blocked = state.shutting_down
                     || state.pending_closes.contains(&self.tab_id)
                     || state.pending_unloads.contains(&self.tab_id)
                     || state.pending_user_closes.contains(&self.tab_id)
+                    || approved_close_pending
                     || state.suppressed_js_dialog_tabs.contains(&self.tab_id)
                     || !is_current_tab_browser(&state, self.tab_id, browser);
                 if blocked {
