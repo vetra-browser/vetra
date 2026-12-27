@@ -335,6 +335,11 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         settled_closed_site_perms: std::rc::Rc::new(std::cell::RefCell::new(
                             Vec::new(),
                         )),
+                        entering_site_zoom: std::collections::HashSet::new(),
+                        closing_site_zoom: std::collections::HashMap::new(),
+                        settled_closed_site_zoom: std::rc::Rc::new(std::cell::RefCell::new(
+                            Vec::new(),
+                        )),
                         select_state: crate::widgets::SelectState::new(),
                     },
                     SettingsPageActions {
@@ -401,9 +406,11 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         on_toggle_site_select: Rc::new(|_, _, _| {}),
                         on_dismiss_site_select: Rc::new(|_, _, _| {}),
                         on_set_site_permission: Rc::new(|_, _, _| {}),
+                        on_set_site_zoom: Rc::new(|_, _, _| {}),
                         on_remove_site_permissions: Rc::new(|_, _, _| {}),
                         on_request_clear_all_site_permissions: Rc::new(|_, _, _| {}),
                         on_set_default_permission: Rc::new(|_, _, _| {}),
+                        on_set_default_zoom: Rc::new(|_, _, _| {}),
                         on_reset_default_permissions: Rc::new(|_, _, _| {}),
                         on_toggle_add_site_form: Box::new(|_, _, _| {}),
                         on_add_site_mouse_down: Box::new(|_, _, _| {}),
@@ -768,7 +775,8 @@ fn new_tab_page_renders_cleanly() {
 }
 
 #[test]
-fn shortcuts_settings_places_numbered_tabs_disclosure_inside_tabs_before_navigation() {
+fn shortcuts_settings_places_numbered_tabs_disclosure_inside_tabs_before_pages_navigation_and_window()
+ {
     assert_eq!(
         SHORTCUT_SETTINGS_BLOCKS,
         &[
@@ -777,10 +785,68 @@ fn shortcuts_settings_places_numbered_tabs_disclosure_inside_tabs_before_navigat
                 collapsible_group: Some(ShortcutGroup::NumberedTabs),
             },
             ShortcutSettingsBlockSpec::Flat {
-                group: ShortcutGroup::NavigationAndWindow,
+                group: ShortcutGroup::Pages,
+            },
+            ShortcutSettingsBlockSpec::Flat {
+                group: ShortcutGroup::Navigation,
+            },
+            ShortcutSettingsBlockSpec::Flat {
+                group: ShortcutGroup::Window,
             },
         ]
     );
+}
+
+#[test]
+fn settings_search_matches_pages_navigation_window_groups_and_mouse_wheel_zoom() {
+    let shortcuts = ShortcutBindings::default();
+
+    let pages_ru = collect_settings_search_matches(
+        "Страницы масштаб",
+        Language::Russian,
+        "settings.cfg",
+        &shortcuts,
+    );
+    assert!(pages_ru.shortcut_actions.contains(&ShortcutAction::ZoomIn));
+
+    let nav_en = collect_settings_search_matches(
+        "Navigation Back",
+        Language::English,
+        "settings.cfg",
+        &shortcuts,
+    );
+    assert!(nav_en.shortcut_actions.contains(&ShortcutAction::GoBack));
+    assert!(!nav_en.shortcut_actions.contains(&ShortcutAction::NewWindow));
+
+    let win_ru = collect_settings_search_matches(
+        "Окно полноэкранный",
+        Language::Russian,
+        "settings.cfg",
+        &shortcuts,
+    );
+    assert!(
+        win_ru
+            .shortcut_actions
+            .contains(&ShortcutAction::ToggleFullscreen)
+    );
+
+    let wheel_ru = collect_settings_search_matches(
+        "колесо мыши масштаб",
+        Language::Russian,
+        "settings.cfg",
+        &shortcuts,
+    );
+    assert!(wheel_ru.has_mouse());
+    assert!(wheel_ru.mouse_page_zoom_wheel);
+
+    let wheel_en = collect_settings_search_matches(
+        "Ctrl + Mouse wheel",
+        Language::English,
+        "settings.cfg",
+        &shortcuts,
+    );
+    assert!(wheel_en.has_mouse());
+    assert!(wheel_en.mouse_page_zoom_wheel);
 }
 
 #[test]

@@ -26,6 +26,8 @@ impl VetraWindow {
                 || self.closing_tab_submenu_window.is_some()
                 || self.closing_confirm_window.is_some()
                 || self.js_dialogs.closing_window.is_some()
+                || self.blocked_popups.closing_window.is_some()
+                || self.page_zoom.closing_window.is_some()
                 || self.page_context_menu.closing_window.is_some()
                 || self.page_context_menu.closing_submenu_window.is_some())
     }
@@ -364,6 +366,9 @@ impl VetraWindow {
             if let Some(js_dlg) = self.js_dialogs.window {
                 let _ = js_dlg.update(cx, |view, _win, cx| view.set_language(language, cx));
             }
+            if let Some(pz) = self.page_zoom.window {
+                let _ = pz.update(cx, |view, _win, cx| view.set_language(language, cx));
+            }
             if let Some(nav_menu) = self.nav_history_menu_window {
                 let _ = nav_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
             }
@@ -451,6 +456,9 @@ impl VetraWindow {
         }
         if let Some(tab_menu) = self.tab_context_menu_window {
             let _ = tab_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(pz) = self.page_zoom.window {
+            let _ = pz.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
         if let Some(nav_menu) = self.nav_history_menu_window {
             let _ = nav_menu.update(cx, |view, _win, cx| view.set_language(language, cx));

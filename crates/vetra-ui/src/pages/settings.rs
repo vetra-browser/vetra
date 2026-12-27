@@ -20,10 +20,11 @@ use vetra_core::{
 use super::{
     ClearAllSitePermissionsHandler, DismissSiteSelectHandler, HistoryRetentionSelectHandler,
     RemoveSitePermissionsHandler, ResetDefaultPermissionsHandler, SelectDismissHandler,
-    SetDefaultPermissionHandler, SetSitePermissionHandler, SettingsSearchMatches, SiteAddInputView,
-    SitesSettingsSectionActions, SitesSettingsSectionData, ToggleDefaultGroupExpandedHandler,
-    ToggleSiteExpandedHandler, ToggleSiteSelectHandler, collect_settings_search_matches_full,
-    history_retention_label, normalize_settings_search_text, render_sites_settings_section,
+    SetDefaultPermissionHandler, SetDefaultZoomHandler, SetSitePermissionHandler,
+    SetSiteZoomHandler, SettingsSearchMatches, SiteAddInputView, SitesSettingsSectionActions,
+    SitesSettingsSectionData, ToggleDefaultGroupExpandedHandler, ToggleSiteExpandedHandler,
+    ToggleSiteSelectHandler, collect_settings_search_matches_full, history_retention_label,
+    normalize_settings_search_text, render_sites_settings_section,
 };
 use crate::motion::{PAGE_ENTER_DURATION, lerp_hsla, m3_emphasized_decelerate};
 use crate::widgets::{
@@ -293,6 +294,9 @@ pub struct SettingsPageData {
     pub entering_site_perms: HashSet<(String, SitePermission)>,
     pub closing_site_perms: HashMap<(String, SitePermission), PermissionDecision>,
     pub settled_closed_site_perms: Rc<RefCell<Vec<(String, SitePermission)>>>,
+    pub entering_site_zoom: HashSet<String>,
+    pub closing_site_zoom: HashMap<String, u16>,
+    pub settled_closed_site_zoom: Rc<RefCell<Vec<String>>>,
     pub select_state: SelectState,
 }
 
@@ -360,9 +364,11 @@ pub struct SettingsPageActions {
     pub on_toggle_site_select: ToggleSiteSelectHandler,
     pub on_dismiss_site_select: DismissSiteSelectHandler,
     pub on_set_site_permission: SetSitePermissionHandler,
+    pub on_set_site_zoom: SetSiteZoomHandler,
     pub on_remove_site_permissions: RemoveSitePermissionsHandler,
     pub on_request_clear_all_site_permissions: ClearAllSitePermissionsHandler,
     pub on_set_default_permission: SetDefaultPermissionHandler,
+    pub on_set_default_zoom: SetDefaultZoomHandler,
     pub on_reset_default_permissions: ResetDefaultPermissionsHandler,
     pub on_toggle_add_site_form: ClickHandler,
     pub on_add_site_mouse_down: TextInputMouseDownHandler,
@@ -791,7 +797,13 @@ pub(crate) const SHORTCUT_SETTINGS_BLOCKS: &[ShortcutSettingsBlockSpec] = &[
         collapsible_group: Some(ShortcutGroup::NumberedTabs),
     },
     ShortcutSettingsBlockSpec::Flat {
-        group: ShortcutGroup::NavigationAndWindow,
+        group: ShortcutGroup::Pages,
+    },
+    ShortcutSettingsBlockSpec::Flat {
+        group: ShortcutGroup::Navigation,
+    },
+    ShortcutSettingsBlockSpec::Flat {
+        group: ShortcutGroup::Window,
     },
 ];
 
@@ -802,7 +814,9 @@ pub(super) fn shortcut_group_title(
     match group {
         ShortcutGroup::Tabs => s.settings_shortcuts_group_tabs,
         ShortcutGroup::NumberedTabs => s.settings_shortcuts_group_numbered_tabs,
-        ShortcutGroup::NavigationAndWindow => s.settings_shortcuts_group_navigation,
+        ShortcutGroup::Pages => s.settings_shortcuts_group_pages,
+        ShortcutGroup::Navigation => s.settings_shortcuts_group_navigation,
+        ShortcutGroup::Window => s.settings_shortcuts_group_window,
     }
 }
 
@@ -876,6 +890,9 @@ pub fn render_settings_page(
         entering_site_perms,
         closing_site_perms,
         settled_closed_site_perms,
+        entering_site_zoom,
+        closing_site_zoom,
+        settled_closed_site_zoom,
         select_state,
     } = data;
     let SettingsPageActions {
@@ -942,9 +959,11 @@ pub fn render_settings_page(
         on_toggle_site_select,
         on_dismiss_site_select,
         on_set_site_permission,
+        on_set_site_zoom,
         on_remove_site_permissions,
         on_request_clear_all_site_permissions,
         on_set_default_permission,
+        on_set_default_zoom,
         on_reset_default_permissions,
         on_toggle_add_site_form,
         on_add_site_mouse_down,
@@ -1191,12 +1210,14 @@ pub fn render_settings_page(
                 mouse_nav_history: active_section == SettingsSection::Shortcuts,
                 mouse_bar_double_click: active_section == SettingsSection::Shortcuts,
                 mouse_bar_drag_move: active_section == SettingsSection::Shortcuts,
+                mouse_page_zoom_wheel: active_section == SettingsSection::Shortcuts,
                 mouse_tab_bar_wheel: active_section == SettingsSection::Shortcuts,
                 builtin_key_escape: active_section == SettingsSection::Shortcuts,
                 builtin_key_scroll: active_section == SettingsSection::Shortcuts,
                 sites_show_overrides: active_section == SettingsSection::Sites,
+                sites_show_default_zoom: active_section == SettingsSection::Sites,
                 sites_matched_origins: if active_section == SettingsSection::Sites {
-                    site_permissions.sites.keys().cloned().collect()
+                    site_permissions.all_site_origins().into_iter().collect()
                 } else {
                     Vec::new()
                 },
@@ -1239,6 +1260,7 @@ pub fn render_settings_page(
         let mouse_nav_history_match = matches.mouse_nav_history;
         let mouse_bar_double_click_match = matches.mouse_bar_double_click;
         let mouse_bar_drag_move_match = matches.mouse_bar_drag_move;
+        let mouse_page_zoom_wheel_match = matches.mouse_page_zoom_wheel;
         let mouse_tab_bar_wheel_match = matches.mouse_tab_bar_wheel;
         let builtin_key_escape_match = matches.builtin_key_escape;
         let builtin_key_scroll_match = matches.builtin_key_scroll;
@@ -2485,6 +2507,23 @@ pub fn render_settings_page(
                             )
                             .child(
                                 AnimatedCollapse::new(
+                                    "search-mouse-row-page-zoom-wheel",
+                                    mouse_page_zoom_wheel_match,
+                                    move || {
+                                        div().w_full().pb(px(10.0)).child(
+                                            SettingRow::new(
+                                                "gesture-page-zoom-wheel",
+                                                s.gesture_page_zoom_wheel_title,
+                                                badge(s.gesture_page_zoom_wheel_badge),
+                                            )
+                                            .palette(palette),
+                                        )
+                                    },
+                                )
+                                .fast(true),
+                            )
+                            .child(
+                                AnimatedCollapse::new(
                                     "search-mouse-row-tab-bar-wheel",
                                     mouse_tab_bar_wheel_match,
                                     move || {
@@ -2624,8 +2663,12 @@ pub fn render_settings_page(
                 entering_site_perms,
                 closing_site_perms,
                 settled_closed_site_perms,
+                entering_site_zoom,
+                closing_site_zoom,
+                settled_closed_site_zoom,
                 visible: has_sites,
                 show_sites_group: matches.sites_show_overrides,
+                show_default_zoom: matches.sites_show_default_zoom,
                 matched_site_origins: matches.sites_matched_origins.clone(),
                 matched_default_permissions: matches.sites_matched_defaults.clone(),
             },
@@ -2633,9 +2676,11 @@ pub fn render_settings_page(
                 on_toggle_select: on_toggle_site_select,
                 on_dismiss_select: on_dismiss_site_select,
                 on_set_site_permission,
+                on_set_site_zoom,
                 on_remove_site_permissions,
                 on_request_clear_all_site_permissions,
                 on_set_default_permission,
+                on_set_default_zoom,
                 on_reset_default_permissions,
                 on_toggle_add_site_form,
                 on_add_site_mouse_down,

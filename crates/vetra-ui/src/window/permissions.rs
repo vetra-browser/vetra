@@ -32,6 +32,8 @@ pub(super) struct BlockedPopupsUiState {
     pub(super) hwnd: usize,
     pub(super) closing_hwnd: usize,
     pub(super) closed_at: Option<Instant>,
+    pub(super) badge_snapshot: Rc<RefCell<Option<SharedString>>>,
+    pub(super) badge_width_spring: Rc<RefCell<InlineWidthSpringState>>,
 }
 
 pub(super) fn record_blocked_popup_entry(
@@ -65,7 +67,11 @@ pub(super) fn is_openable_blocked_popup_url(raw: &str) -> bool {
     }
 }
 
-type ObservedSiteEntry = (BTreeMap<SitePermission, PermissionDecision>, bool);
+type ObservedSiteEntry = (
+    BTreeMap<SitePermission, PermissionDecision>,
+    Option<u16>,
+    bool,
+);
 
 pub(super) struct SitesSettingsUiState {
     pub(super) add_site_open: bool,
@@ -81,6 +87,9 @@ pub(super) struct SitesSettingsUiState {
     pub(super) entering_site_perms: HashSet<(String, SitePermission)>,
     pub(super) closing_site_perms: HashMap<(String, SitePermission), PermissionDecision>,
     pub(super) settled_closed_site_perms: Rc<RefCell<Vec<(String, SitePermission)>>>,
+    pub(super) entering_site_zoom: HashSet<String>,
+    pub(super) closing_site_zoom: HashMap<String, u16>,
+    pub(super) settled_closed_site_zoom: Rc<RefCell<Vec<String>>>,
 }
 
 impl SitesSettingsUiState {
@@ -99,6 +108,9 @@ impl SitesSettingsUiState {
             entering_site_perms: HashSet::new(),
             closing_site_perms: HashMap::new(),
             settled_closed_site_perms: Rc::new(RefCell::new(Vec::new())),
+            entering_site_zoom: HashSet::new(),
+            closing_site_zoom: HashMap::new(),
+            settled_closed_site_zoom: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -114,6 +126,9 @@ impl SitesSettingsUiState {
         self.entering_site_perms.clear();
         self.closing_site_perms.clear();
         self.settled_closed_site_perms.borrow_mut().clear();
+        self.entering_site_zoom.clear();
+        self.closing_site_zoom.clear();
+        self.settled_closed_site_zoom.borrow_mut().clear();
     }
 
     pub(super) fn reconcile_sites_for_render(
@@ -138,30 +153,44 @@ impl SitesSettingsUiState {
                 self.closing_site_perms.remove(&key);
             }
         }
+        {
+            let mut settled_zoom = self.settled_closed_site_zoom.borrow_mut();
+            for origin in settled_zoom.drain(..) {
+                self.closing_site_zoom.remove(&origin);
+            }
+        }
 
         let mut current: BTreeMap<String, ObservedSiteEntry> = BTreeMap::new();
-        for (origin, overrides) in &store.sites {
+        for origin in store.all_site_origins() {
+            let overrides = store.sites.get(&origin).cloned().unwrap_or_default();
+            let zoom_override = store.site_zoom_override(&origin);
             current.insert(
                 origin.clone(),
                 (
-                    overrides.clone(),
-                    self.expanded_site_origins.contains(origin),
+                    overrides,
+                    zoom_override,
+                    self.expanded_site_origins.contains(&origin),
                 ),
             );
         }
         for origin in &self.added_empty_sites {
-            current
-                .entry(origin.clone())
-                .or_insert_with(|| (BTreeMap::new(), self.expanded_site_origins.contains(origin)));
+            current.entry(origin.clone()).or_insert_with(|| {
+                (
+                    BTreeMap::new(),
+                    None,
+                    self.expanded_site_origins.contains(origin),
+                )
+            });
         }
 
         self.entering_site_origins.clear();
         self.entering_site_perms.clear();
+        self.entering_site_zoom.clear();
 
         if let Some(prev) = &self.last_observed_sites {
-            for (origin, (cur_overrides, _)) in &current {
+            for (origin, (cur_overrides, cur_zoom, _)) in &current {
                 self.closing_sites.remove(origin);
-                if let Some((prev_overrides, _)) = prev.get(origin) {
+                if let Some((prev_overrides, prev_zoom, _)) = prev.get(origin) {
                     for &perm in cur_overrides.keys() {
                         self.closing_site_perms.remove(&(origin.clone(), perm));
                         if !prev_overrides.contains_key(&perm) {
@@ -174,17 +203,32 @@ impl SitesSettingsUiState {
                                 .insert((origin.clone(), perm), prev_decision);
                         }
                     }
+                    match (cur_zoom, prev_zoom) {
+                        (Some(_), None) => {
+                            self.closing_site_zoom.remove(origin);
+                            self.entering_site_zoom.insert(origin.clone());
+                        }
+                        (Some(_), Some(_)) => {
+                            self.closing_site_zoom.remove(origin);
+                        }
+                        (None, Some(pz)) => {
+                            self.closing_site_zoom.insert(origin.clone(), *pz);
+                        }
+                        (None, None) => {}
+                    }
                 } else {
                     self.entering_site_origins.insert(origin.clone());
                 }
             }
-            for (origin, (prev_overrides, prev_expanded)) in prev {
+            for (origin, (prev_overrides, prev_zoom, prev_expanded)) in prev {
                 if !current.contains_key(origin) {
                     self.closing_site_perms.retain(|(o, _), _| o != origin);
+                    self.closing_site_zoom.remove(origin);
                     self.closing_sites.insert(
                         origin.clone(),
                         crate::pages::ClosingSiteCardSnapshot {
                             overrides: prev_overrides.clone(),
+                            zoom_override: *prev_zoom,
                             expanded: *prev_expanded,
                         },
                     );
@@ -297,6 +341,7 @@ impl VetraWindow {
         if should_close_blocked {
             self.close_blocked_popups_popup(true, cx);
         }
+        self.sync_open_zoom_controls(cx);
 
         if self.is_fullscreen() || self.customize_toolbar_active {
             if self.permission_prompt.displayed.is_some() || self.permission_prompt.opening {
@@ -738,7 +783,7 @@ impl VetraWindow {
             self.sites_settings_ui.expanded_site_origins.remove(&origin);
             self.sites_settings_ui.added_empty_sites.len() != before
         };
-        let removed_perms: Vec<SitePermission> = {
+        let (removed_perms, had_zoom): (Vec<SitePermission>, bool) = {
             let mut hub = self.window_hub.borrow_mut();
             let store = if self.is_anonymous {
                 &mut hub.anonymous_site_permissions
@@ -750,13 +795,19 @@ impl VetraWindow {
                 .get(&origin)
                 .map(|m| m.keys().copied().collect())
                 .unwrap_or_default();
+            let had_zoom = store.site_zoom.contains_key(&origin);
             store.remove_site(&origin);
-            perms
+            (perms, had_zoom)
         };
-        if !removed_perms.is_empty() {
+        if !removed_perms.is_empty() || had_zoom {
             for perm in removed_perms {
                 self.engine
                     .sync_site_permission(self.is_anonymous, Some(&origin), perm, None);
+            }
+            if had_zoom {
+                let snapshot = self.current_site_permissions();
+                self.sync_live_tabs_zoom_with_engine(&snapshot);
+                self.sync_open_zoom_controls(cx);
             }
             self.persist_and_broadcast_site_permissions(cx);
             cx.notify();
@@ -769,7 +820,7 @@ impl VetraWindow {
         let had_empty = !self.sites_settings_ui.added_empty_sites.is_empty();
         self.sites_settings_ui.added_empty_sites.clear();
         self.sites_settings_ui.expanded_site_origins.clear();
-        let removed: Vec<(String, Vec<SitePermission>)> = {
+        let (removed, had_zoom): (Vec<(String, Vec<SitePermission>)>, bool) = {
             let mut hub = self.window_hub.borrow_mut();
             let store = if self.is_anonymous {
                 &mut hub.anonymous_site_permissions
@@ -781,15 +832,21 @@ impl VetraWindow {
                 .iter()
                 .map(|(origin, perms)| (origin.clone(), perms.keys().copied().collect()))
                 .collect();
+            let had_zoom = !store.site_zoom.is_empty();
             store.clear_sites();
-            pairs
+            (pairs, had_zoom)
         };
-        if !removed.is_empty() {
+        if !removed.is_empty() || had_zoom {
             for (origin, perms) in removed {
                 for perm in perms {
                     self.engine
                         .sync_site_permission(self.is_anonymous, Some(&origin), perm, None);
                 }
+            }
+            if had_zoom {
+                let snapshot = self.current_site_permissions();
+                self.sync_live_tabs_zoom_with_engine(&snapshot);
+                self.sync_open_zoom_controls(cx);
             }
             self.persist_and_broadcast_site_permissions(cx);
             cx.notify();
@@ -827,19 +884,25 @@ impl VetraWindow {
     }
 
     pub(super) fn reset_default_permissions_from_settings(&mut self, cx: &mut Context<Self>) {
-        let reset = {
+        let (reset, had_custom_zoom) = {
             let mut hub = self.window_hub.borrow_mut();
             let store = if self.is_anonymous {
                 &mut hub.anonymous_site_permissions
             } else {
                 &mut hub.site_permissions
             };
-            store.reset_defaults()
+            let had_custom_zoom = store.default_zoom() != vetra_core::DEFAULT_PAGE_ZOOM_PERCENT;
+            (store.reset_defaults(), had_custom_zoom)
         };
-        if !reset.is_empty() {
+        if !reset.is_empty() || had_custom_zoom {
             for perm in reset {
                 self.engine
                     .sync_site_permission(self.is_anonymous, None, perm, None);
+            }
+            if had_custom_zoom {
+                let snapshot = self.current_site_permissions();
+                self.sync_live_tabs_zoom_with_engine(&snapshot);
+                self.sync_open_zoom_controls(cx);
             }
             self.persist_and_broadcast_site_permissions(cx);
             cx.notify();
@@ -890,7 +953,7 @@ impl VetraWindow {
             } else {
                 &hub.site_permissions
             };
-            store.sites.contains_key(&origin)
+            store.sites.contains_key(&origin) || store.site_zoom.contains_key(&origin)
         };
         if !already_saved && !self.sites_settings_ui.added_empty_sites.contains(&origin) {
             self.sites_settings_ui
@@ -1280,9 +1343,6 @@ impl VetraWindow {
         self.bump_animation_pacing();
         self.blocked_popups.closing_window = Some(existing);
         self.blocked_popups.closing_hwnd = old_hwnd;
-        if old_hwnd != 0 && !self.active_popup_hwnds.contains(&old_hwnd) {
-            self.active_popup_hwnds.push(old_hwnd);
-        }
         let weak_self = cx.entity().downgrade();
         let on_done = Rc::new(move |app: &mut App| {
             let weak = weak_self.clone();
@@ -1419,7 +1479,7 @@ impl VetraWindow {
         cx.notify();
     }
 
-    fn persist_and_broadcast_site_permissions(&self, cx: &mut Context<Self>) {
+    pub(super) fn persist_and_broadcast_site_permissions(&self, cx: &mut Context<Self>) {
         let (path, snapshot, siblings, pump_wake) = {
             let hub = self.window_hub.borrow();
             let path = if self.is_anonymous {
@@ -1453,6 +1513,7 @@ impl VetraWindow {
             cx.spawn(async move |_, cx| {
                 for handle in siblings {
                     let _ = handle.update(cx, |view, _, cx| {
+                        view.sync_open_zoom_controls(cx);
                         if !is_hwnd_minimized(view.window_hwnd.load(Ordering::Relaxed)) {
                             view.pending_paint_flush.store(true, Ordering::Release);
                         }
@@ -1633,5 +1694,63 @@ mod blocked_popups_tests {
             .push(("https://a.example".to_string(), SitePermission::Camera));
         ui.reconcile_sites_for_render(&store, true);
         assert!(ui.closing_site_perms.is_empty());
+    }
+
+    #[test]
+    fn sites_list_reconciler_animates_site_zoom_rows_and_zoom_only_cards() {
+        let now = Instant::now();
+        let mut ui = SitesSettingsUiState::new(now);
+        let mut store = SitePermissions::default();
+        store.set_site_permission(
+            "https://mixed.example",
+            SitePermission::Geolocation,
+            PermissionDecision::Allow,
+        );
+        ui.reconcile_sites_for_render(&store, true);
+        assert!(ui.entering_site_zoom.is_empty());
+        assert!(ui.closing_site_zoom.is_empty());
+
+        // Adding custom zoom on an existing site animates the zoom row in.
+        store.set_site_zoom_override("https://mixed.example", Some(125));
+        ui.reconcile_sites_for_render(&store, true);
+        assert!(ui.entering_site_zoom.contains("https://mixed.example"));
+
+        // Next frame clears entering flag.
+        ui.reconcile_sites_for_render(&store, true);
+        assert!(ui.entering_site_zoom.is_empty());
+
+        // Resetting zoom on a site that still has permission rules animates the zoom row closed.
+        store.clear_site_zoom("https://mixed.example");
+        ui.reconcile_sites_for_render(&store, true);
+        assert_eq!(
+            ui.closing_site_zoom.get("https://mixed.example"),
+            Some(&125)
+        );
+        assert!(!ui.closing_sites.contains_key("https://mixed.example"));
+
+        ui.settled_closed_site_zoom
+            .borrow_mut()
+            .push("https://mixed.example".to_string());
+        ui.reconcile_sites_for_render(&store, true);
+        assert!(ui.closing_site_zoom.is_empty());
+
+        // A site that ONLY has custom zoom enters as a new card and collapses cleanly on Ctrl+0 reset.
+        store.set_site_zoom_override("https://zoom-only.example", Some(150));
+        ui.reconcile_sites_for_render(&store, true);
+        assert!(
+            ui.entering_site_origins
+                .contains("https://zoom-only.example")
+        );
+
+        ui.reconcile_sites_for_render(&store, true);
+        assert!(ui.entering_site_origins.is_empty());
+
+        store.clear_site_zoom("https://zoom-only.example");
+        ui.reconcile_sites_for_render(&store, true);
+        let snap = ui
+            .closing_sites
+            .get("https://zoom-only.example")
+            .expect("zoom-only site cleared via reset should animate card collapse");
+        assert_eq!(snap.zoom_override, Some(150));
     }
 }

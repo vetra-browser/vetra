@@ -1419,7 +1419,7 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_actions_group_cleanly_into_tabs_navigation_and_numbered_tabs() {
+    fn shortcut_actions_group_cleanly_into_tabs_pages_navigation_and_window() {
         use crate::i18n::Language;
         use crate::shortcuts::{ShortcutAction, ShortcutGroup};
 
@@ -1453,24 +1453,49 @@ mod tests {
             ]
         );
 
+        let pages: Vec<ShortcutAction> = ShortcutAction::ALL
+            .iter()
+            .copied()
+            .filter(|a| a.group() == ShortcutGroup::Pages)
+            .collect();
+        assert_eq!(
+            pages,
+            vec![
+                ShortcutAction::ReloadTab,
+                ShortcutAction::ReloadTabIgnoreCache,
+                ShortcutAction::FindInPage,
+                ShortcutAction::ZoomIn,
+                ShortcutAction::ZoomOut,
+                ShortcutAction::ResetZoom,
+            ]
+        );
+
         let nav: Vec<ShortcutAction> = ShortcutAction::ALL
             .iter()
             .copied()
-            .filter(|a| a.group() == ShortcutGroup::NavigationAndWindow)
+            .filter(|a| a.group() == ShortcutGroup::Navigation)
             .collect();
         assert_eq!(
             nav,
             vec![
                 ShortcutAction::GoBack,
                 ShortcutAction::GoForward,
-                ShortcutAction::ReloadTab,
-                ShortcutAction::ReloadTabIgnoreCache,
                 ShortcutAction::FocusAddressBar,
                 ShortcutAction::DeleteAddressSuggestion,
-                ShortcutAction::FindInPage,
-                ShortcutAction::ToggleFullscreen,
                 ShortcutAction::OpenHistory,
                 ShortcutAction::OpenSettings,
+            ]
+        );
+
+        let win: Vec<ShortcutAction> = ShortcutAction::ALL
+            .iter()
+            .copied()
+            .filter(|a| a.group() == ShortcutGroup::Window)
+            .collect();
+        assert_eq!(
+            win,
+            vec![
+                ShortcutAction::ToggleFullscreen,
                 ShortcutAction::NewWindow,
                 ShortcutAction::NewAnonymousWindow,
                 ShortcutAction::CloseWindow,
@@ -1488,7 +1513,7 @@ mod tests {
         assert_eq!(numbered[0], ShortcutAction::SelectTab1);
         assert_eq!(numbered[8], ShortcutAction::SelectLastTab);
 
-        // All tab actions (`Tabs` + `NumberedTabs`) precede `NavigationAndWindow` in `ShortcutAction::ALL`.
+        // Each group forms one contiguous run in `ShortcutAction::ALL`.
         let group_runs: Vec<ShortcutGroup> =
             ShortcutAction::ALL
                 .iter()
@@ -1504,30 +1529,30 @@ mod tests {
             vec![
                 ShortcutGroup::Tabs,
                 ShortcutGroup::NumberedTabs,
-                ShortcutGroup::NavigationAndWindow,
+                ShortcutGroup::Pages,
+                ShortcutGroup::Navigation,
+                ShortcutGroup::Window,
             ]
         );
 
+        let en = Language::English.strings();
+        let ru = Language::Russian.strings();
+        assert_eq!(en.settings_shortcuts_group_tabs, "Tabs");
+        assert_eq!(en.settings_shortcuts_group_pages, "Pages");
+        assert_eq!(en.settings_shortcuts_group_navigation, "Navigation");
+        assert_eq!(en.settings_shortcuts_group_window, "Window");
+        assert_eq!(en.gesture_page_zoom_wheel_title, "Zoom page");
+        assert_eq!(en.gesture_page_zoom_wheel_badge, "Ctrl + Mouse wheel");
+
+        assert_eq!(ru.settings_shortcuts_group_tabs, "Вкладки");
+        assert_eq!(ru.settings_shortcuts_group_pages, "Страницы");
+        assert_eq!(ru.settings_shortcuts_group_navigation, "Навигация");
+        assert_eq!(ru.settings_shortcuts_group_window, "Окно");
         assert_eq!(
-            Language::English.strings().settings_shortcuts_group_tabs,
-            "Tabs"
+            ru.gesture_page_zoom_wheel_title,
+            "Изменить масштаб страницы"
         );
-        assert_eq!(
-            Language::English
-                .strings()
-                .settings_shortcuts_group_navigation,
-            "Navigation and window"
-        );
-        assert_eq!(
-            Language::Russian.strings().settings_shortcuts_group_tabs,
-            "Вкладки"
-        );
-        assert_eq!(
-            Language::Russian
-                .strings()
-                .settings_shortcuts_group_navigation,
-            "Навигация и окно"
-        );
+        assert_eq!(ru.gesture_page_zoom_wheel_badge, "Ctrl + колесо мыши");
     }
 
     #[test]

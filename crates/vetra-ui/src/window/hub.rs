@@ -776,6 +776,9 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                     if remaining_anonymous == 0 {
                         inner.anonymous_recently_closed.clear();
                         inner.anonymous_site_permissions = SitePermissions::default();
+                        inner
+                            .shared_engine
+                            .sync_all_site_permissions(true, &SitePermissions::default());
                     } else if !exiting_all
                         && !entry.is_popup
                         && !entry.closed_via_last_tab

@@ -112,6 +112,10 @@ pub(crate) enum EngineOp {
         tab_id: TabId,
         muted: bool,
     },
+    ApplyTabZoom {
+        tab_id: TabId,
+        explicit_percent: Option<u16>,
+    },
     ReleaseDeferredMedia {
         tab_id: TabId,
     },

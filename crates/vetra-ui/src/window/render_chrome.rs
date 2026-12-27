@@ -1038,8 +1038,10 @@ impl VetraWindow {
         mut tab_strip_el: Option<AnyElement>,
         controls_side: Option<WindowControlsSide>,
         tab_bar_settled: bool,
+        scale_factor: f32,
         now: Instant,
         reduce_motion: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let is_tab_bar = panel == ChromePanel::TabBar;
@@ -1987,8 +1989,10 @@ impl VetraWindow {
                     } else {
                         self.active_tab_blocked_popups_count()
                     };
-                    let blocked_popups_open = self.is_blocked_popups_open(cx);
-                    let blocked_badge_text = if blocked_popups_count > 1 {
+                    let blocked_popups_open = !customizing && self.is_blocked_popups_open(cx);
+                    let show_blocked_popups_badge =
+                        !customizing && (blocked_popups_count > 0 || blocked_popups_open);
+                    let live_blocked_badge_text = if blocked_popups_count > 1 {
                         SharedString::from(format!(
                             "{} ({})",
                             strings.popup_blocked_badge, blocked_popups_count
@@ -1996,11 +2000,84 @@ impl VetraWindow {
                     } else {
                         SharedString::from(strings.popup_blocked_badge)
                     };
-                    let on_blocked_popups_down =
-                        cx.listener(|this, _event: &gpui::MouseDownEvent, window, cx| {
+                    let blocked_badge_text = resolve_frozen_badge_snapshot(
+                        &self.blocked_popups.badge_snapshot,
+                        show_blocked_popups_badge,
+                        live_blocked_badge_text,
+                    );
+                    let blocked_badge_anim_w = if show_blocked_popups_badge
+                        || self.blocked_popups.badge_snapshot.borrow().is_some()
+                    {
+                        let target_w = measure_address_inline_pill_width(
+                            &blocked_badge_text,
+                            scale_factor,
+                            window,
+                        );
+                        let (w, settled) = self
+                            .blocked_popups
+                            .badge_width_spring
+                            .borrow_mut()
+                            .step(target_w, now, reduce_motion);
+                        if !settled {
+                            window.request_animation_frame();
+                        }
+                        Some(w)
+                    } else {
+                        None
+                    };
+                    let blocked_snapshot_slot = self.blocked_popups.badge_snapshot.clone();
+                    let blocked_width_spring_slot = self.blocked_popups.badge_width_spring.clone();
+                    let on_blocked_popups_down = Rc::new(cx.listener(
+                        |this, _event: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             this.toggle_blocked_popups_popup(window, cx);
-                        });
+                        },
+                    ));
+                    let (zoom_origin, effective_zoom_pct, default_zoom_pct, has_custom_site_zoom) =
+                        self.active_tab_zoom_snapshot();
+                    let page_zoom_open = !customizing && self.is_page_zoom_popup_open(cx);
+                    let show_zoom_badge = !customizing
+                        && zoom_origin.is_some()
+                        && (effective_zoom_pct != default_zoom_pct
+                            || has_custom_site_zoom
+                            || page_zoom_open);
+                    let live_zoom_glyph =
+                        page_zoom_icon_glyph(effective_zoom_pct, default_zoom_pct);
+                    let live_zoom_text =
+                        SharedString::from(format_zoom_percent(effective_zoom_pct));
+                    let (zoom_badge_glyph, zoom_badge_text) = resolve_frozen_badge_snapshot(
+                        &self.page_zoom.badge_snapshot,
+                        show_zoom_badge,
+                        (live_zoom_glyph, live_zoom_text),
+                    );
+                    let zoom_badge_anim_w =
+                        if show_zoom_badge || self.page_zoom.badge_snapshot.borrow().is_some() {
+                            let target_w = measure_address_inline_pill_width(
+                                &zoom_badge_text,
+                                scale_factor,
+                                window,
+                            );
+                            let (w, settled) = self.page_zoom.badge_width_spring.borrow_mut().step(
+                                target_w,
+                                now,
+                                reduce_motion,
+                            );
+                            if !settled {
+                                window.request_animation_frame();
+                            }
+                            Some(w)
+                        } else {
+                            None
+                        };
+                    let zoom_snapshot_slot = self.page_zoom.badge_snapshot.clone();
+                    let zoom_width_spring_slot = self.page_zoom.badge_width_spring.clone();
+                    let zoom_btn_bounds_slot = self.page_zoom.btn_bounds.clone();
+                    let on_page_zoom_down = Rc::new(cx.listener(
+                        |this, _event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_page_zoom_popup(window, cx);
+                        },
+                    ));
                     let input_border_insets = style_border_widths(&st.base);
                     let input_radius = st.base.border_radius.unwrap_or(7.0);
                     let addr_box = div().flex_1().min_w_0().pl(px(leading_gap)).child(
@@ -2050,19 +2127,83 @@ impl VetraWindow {
                                     ));
                                 }
                             }
+                            let blocked_badge_text_inner = blocked_badge_text.clone();
+                            let blocked_snapshot_inner = blocked_snapshot_slot.clone();
+                            let blocked_width_spring_inner = blocked_width_spring_slot.clone();
+                            let on_blocked_popups_down_inner = on_blocked_popups_down.clone();
+                            let zoom_badge_text_inner = zoom_badge_text.clone();
+                            let zoom_snapshot_inner = zoom_snapshot_slot.clone();
+                            let zoom_width_spring_inner = zoom_width_spring_slot.clone();
+                            let zoom_btn_bounds_inner = zoom_btn_bounds_slot.clone();
+                            let on_page_zoom_down_inner = on_page_zoom_down.clone();
+
+                            let mut blocked_reveal = AnimatedHorizontalReveal::new(
+                                "address-blocked-popups-reveal",
+                                show_blocked_popups_badge,
+                                move || {
+                                    render_address_inline_pill(
+                                        "address-blocked-popups-btn",
+                                        IconGlyph::PopupBlocked,
+                                        blocked_badge_text_inner.clone(),
+                                        blocked_badge_anim_w,
+                                        blocked_popups_open,
+                                        palette,
+                                        on_blocked_popups_down_inner.clone(),
+                                    )
+                                },
+                            )
+                            .leading_gap_px(ADDRESS_INLINE_PILL_LEADING_GAP_PX)
+                            .on_settled_closed(move || {
+                                *blocked_snapshot_inner.borrow_mut() = None;
+                                blocked_width_spring_inner.borrow_mut().reset();
+                            });
+                            if let Some(w) = blocked_badge_anim_w {
+                                blocked_reveal = blocked_reveal
+                                    .known_width_px(ADDRESS_INLINE_PILL_LEADING_GAP_PX + w);
+                            }
+
+                            let mut zoom_reveal = AnimatedHorizontalReveal::new(
+                                "address-page-zoom-reveal",
+                                show_zoom_badge,
+                                move || {
+                                    let pill = render_address_inline_pill(
+                                        "address-page-zoom-btn",
+                                        zoom_badge_glyph,
+                                        zoom_badge_text_inner.clone(),
+                                        zoom_badge_anim_w,
+                                        page_zoom_open,
+                                        palette,
+                                        on_page_zoom_down_inner.clone(),
+                                    );
+                                    BoundsProbe::new(pill, move |b| {
+                                        *zoom_btn_bounds_inner.borrow_mut() = Some(b);
+                                    })
+                                },
+                            )
+                            .leading_gap_px(ADDRESS_INLINE_PILL_LEADING_GAP_PX)
+                            .on_settled_closed(move || {
+                                *zoom_snapshot_inner.borrow_mut() = None;
+                                zoom_width_spring_inner.borrow_mut().reset();
+                            });
+                            if let Some(w) = zoom_badge_anim_w {
+                                zoom_reveal = zoom_reveal
+                                    .known_width_px(ADDRESS_INLINE_PILL_LEADING_GAP_PX + w);
+                            }
+
                             box_el
                                 .child(bounds_probe)
                                 .child(
                                     div()
                                         .w_full()
+                                        .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(6.0))
                                         .when(is_anonymous_window, |row| {
                                             row.child(
                                                 div()
                                                     .flex_shrink_0()
+                                                    .mr(px(6.0))
                                                     .cursor_default()
                                                     .flex()
                                                     .items_center()
@@ -2080,44 +2221,8 @@ impl VetraWindow {
                                                 .overflow_hidden()
                                                 .child(text_canvas),
                                         )
-                                        .when(blocked_popups_count > 0, |row| {
-                                            let badge_bg = if blocked_popups_open {
-                                                palette.popup_item_hover_bg
-                                            } else {
-                                                palette.control_bg
-                                            };
-                                            row.child(
-                                                div()
-                                                    .id("address-blocked-popups-btn")
-                                                    .flex_shrink_0()
-                                                    .h(px(22.0))
-                                                    .px(px(7.0))
-                                                    .rounded(px(5.0))
-                                                    .bg(badge_bg)
-                                                    .hover(|s| s.bg(palette.popup_item_hover_bg))
-                                                    .cursor_pointer()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(5.0))
-                                                    .on_mouse_down(
-                                                        gpui::MouseButton::Left,
-                                                        on_blocked_popups_down,
-                                                    )
-                                                    .child(
-                                                        VectorIcon::new(IconGlyph::PopupBlocked)
-                                                            .size(13.0)
-                                                            .color(palette.accent_border),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.5))
-                                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                                            .text_color(palette.text_secondary)
-                                                            .whitespace_nowrap()
-                                                            .child(blocked_badge_text),
-                                                    ),
-                                            )
-                                        }),
+                                        .child(blocked_reveal)
+                                        .child(zoom_reveal),
                                 )
                                 .when(customizing, |el| {
                                     el.child(customize_outline_overlay(
@@ -2621,4 +2726,110 @@ impl VetraWindow {
         }
         container.into_any_element()
     }
+}
+
+pub(super) const ADDRESS_INLINE_PILL_HEIGHT_PX: f32 = NAV_CONTROL_INNER_HEIGHT_PX;
+const ADDRESS_INLINE_PILL_PAD_X_PX: f32 = 6.0;
+const ADDRESS_INLINE_PILL_ICON_PX: f32 = 12.5;
+const ADDRESS_INLINE_PILL_GAP_PX: f32 = 4.5;
+const ADDRESS_INLINE_PILL_FONT_PX: f32 = 11.5;
+const ADDRESS_INLINE_PILL_LEADING_GAP_PX: f32 = 6.0;
+
+pub(super) fn resolve_frozen_badge_snapshot<T: Clone>(
+    slot: &RefCell<Option<T>>,
+    open: bool,
+    live: T,
+) -> T {
+    if open {
+        *slot.borrow_mut() = Some(live.clone());
+        live
+    } else {
+        slot.borrow().clone().unwrap_or(live)
+    }
+}
+
+fn measure_address_inline_pill_width(
+    label: &SharedString,
+    scale_factor: f32,
+    window: &mut Window,
+) -> f32 {
+    let mut font = window.text_style().font();
+    font.weight = gpui::FontWeight::MEDIUM;
+    let run = TextRun {
+        len: label.len(),
+        font,
+        color: gpui::white(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window.text_system().shape_line(
+        label.clone(),
+        px(ADDRESS_INLINE_PILL_FONT_PX),
+        &[run],
+        None,
+    );
+    let raw_w = ADDRESS_INLINE_PILL_PAD_X_PX * 2.0
+        + ADDRESS_INLINE_PILL_ICON_PX
+        + ADDRESS_INLINE_PILL_GAP_PX
+        + f32::from(line.width);
+    let sf = scale_factor.max(1.0);
+    ((raw_w * sf).ceil() + 1.0) / sf
+}
+
+type AddressPillDownHandler = Rc<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut App)>;
+
+fn render_address_inline_pill(
+    id: &'static str,
+    icon: IconGlyph,
+    label: SharedString,
+    explicit_width_px: Option<f32>,
+    is_active: bool,
+    palette: UiPalette,
+    on_mouse_down: AddressPillDownHandler,
+) -> impl IntoElement {
+    InteractiveMotion::new(id, move |frame| {
+        let hover_bg = lerp_hsla(
+            palette.control_bg,
+            palette.popup_item_hover_bg,
+            frame.hover.max(frame.active),
+        );
+        let badge_bg = apply_press_tint(hover_bg, frame.press);
+        let down = on_mouse_down.clone();
+        let mut pill = div()
+            .id(id)
+            .flex_shrink_0()
+            .h(px(ADDRESS_INLINE_PILL_HEIGHT_PX))
+            .px(px(ADDRESS_INLINE_PILL_PAD_X_PX))
+            .rounded(px(4.5))
+            .bg(badge_bg)
+            .cursor_default()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(ADDRESS_INLINE_PILL_GAP_PX))
+            .overflow_hidden()
+            .on_mouse_down(gpui::MouseButton::Left, move |ev, win, cx| {
+                down(ev, win, cx);
+            })
+            .child(
+                VectorIcon::new(icon)
+                    .size(ADDRESS_INLINE_PILL_ICON_PX)
+                    .color(palette.accent_border),
+            )
+            .child(
+                div()
+                    .text_size(px(ADDRESS_INLINE_PILL_FONT_PX))
+                    .line_height(px(14.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(palette.text_secondary)
+                    .whitespace_nowrap()
+                    .child(label.clone()),
+            );
+        if let Some(w_px) = explicit_width_px {
+            pill = pill.w(px(w_px));
+        }
+        pill
+    })
+    .active(is_active)
 }

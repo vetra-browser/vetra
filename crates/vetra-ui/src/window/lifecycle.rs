@@ -331,6 +331,7 @@ impl VetraWindow {
             self.select_state.dismiss();
             self.address.blur();
             self.close_address_suggestions(true, cx);
+            self.close_page_zoom_popup(true, cx);
             if let Some(existing) = self.menu_window.take() {
                 let _ = existing.update(cx, |_, win, _| {
                     remove_gpui_window_cleanly(win);
@@ -509,6 +510,9 @@ impl VetraWindow {
                     };
                     if origin_changed {
                         self.refresh_tab_cached_favicon(tab_id, Some(cx));
+                        if self.state.active_tab == Some(tab_id) {
+                            self.sync_open_zoom_controls(cx);
+                        }
                     }
                     if document_changed {
                         self.clear_blocked_popups_for_tab(tab_id, cx);
@@ -646,10 +650,11 @@ impl VetraWindow {
                             if let Some((url_changed, addr_text, nav_changed)) = post_state {
                                 if url_changed {
                                     self.refresh_tab_cached_favicon(tab_id, Some(cx));
-                                    if self.state.active_tab == Some(tab_id)
-                                        && !self.address.focused
-                                    {
-                                        self.address.input.set_text(addr_text);
+                                    if self.state.active_tab == Some(tab_id) {
+                                        if !self.address.focused {
+                                            self.address.input.set_text(addr_text);
+                                        }
+                                        self.sync_open_zoom_controls(cx);
                                     }
                                 }
                                 if url_changed || nav_changed {
@@ -1126,6 +1131,13 @@ impl VetraWindow {
                     popup_window,
                 } => {
                     self.handle_popup_blocked(tab_id, source_origin, target_url, popup_window, cx);
+                    needs_redraw = true;
+                }
+                EngineEvent::ZoomChanged {
+                    tab_id,
+                    zoom_percent,
+                } => {
+                    self.handle_engine_zoom_changed(tab_id, zoom_percent, cx);
                     needs_redraw = true;
                 }
             }

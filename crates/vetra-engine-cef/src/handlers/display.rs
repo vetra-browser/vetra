@@ -184,23 +184,37 @@ wrap_display_handler! {
                 return;
             }
             if let Some(url) = url {
+                let mut browser = browser;
                 let url_str = url.to_string();
                 let (_, disp_url) = crate::handlers::navigation::inspect_visible_navigation_urls(
                     browser.as_deref(),
                 );
                 let resolved_url =
                     crate::handlers::navigation::resolve_navigation_entry_url(&url_str, &disp_url);
-                let mut state = self.shared.lock().expect("cef state lock");
-                if !is_current_tab_browser(&state, self.tab_id, browser) {
-                    return;
+                {
+                    let mut state = self.shared.lock().expect("cef state lock");
+                    if !is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut()) {
+                        return;
+                    }
+                    state.push_event_for_tab(
+                        self.tab_id,
+                        EngineEvent::UrlChanged {
+                            tab_id: self.tab_id,
+                            url: resolved_url.clone(),
+                        },
+                    );
                 }
-                state.push_event_for_tab(
-                    self.tab_id,
-                    EngineEvent::UrlChanged {
-                        tab_id: self.tab_id,
-                        url: resolved_url,
-                    },
-                );
+                if let Some(b) = browser.as_deref() {
+                    crate::engine::sync_browser_zoom_for_url(
+                        &self.shared,
+                        self.tab_id,
+                        b,
+                        Some(&resolved_url),
+                        None,
+                        true,
+                    );
+                }
+                notify_pump_wake_ui(&self.pump_wake);
             }
         }
 

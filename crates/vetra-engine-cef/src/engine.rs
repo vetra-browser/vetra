@@ -299,6 +299,7 @@ impl CefEngine {
         if let Some(top_id) = plan.show_top
             && let Some(browser) = by_id.get(&top_id)
         {
+            self.apply_tab_zoom_now(top_id, None);
             show_browser_window_top(browser, viewport);
         }
 
@@ -743,6 +744,98 @@ impl CefEngine {
         }
     }
 
+    fn apply_tab_zoom_now(&self, tab_id: TabId, explicit_percent: Option<u16>) {
+        let browser = {
+            let state = self.shared.lock().expect("cef state lock");
+            if state.shutting_down || state.pending_closes.contains(&tab_id) {
+                return;
+            }
+            state.browsers.get(&tab_id).cloned()
+        };
+        if let Some(browser) = browser {
+            sync_browser_zoom_for_url(&self.shared, tab_id, &browser, None, explicit_percent, true);
+        }
+    }
+
+    fn reconcile_all_tab_zooms_now(&self, anonymous: bool) {
+        let tab_ids: Vec<TabId> = {
+            let state = self.shared.lock().expect("cef state lock");
+            state
+                .browsers
+                .keys()
+                .copied()
+                .filter(|&tid| state.is_tab_anonymous(tid) == anonymous)
+                .collect()
+        };
+        for tab_id in tab_ids {
+            self.apply_tab_zoom_now(tab_id, None);
+        }
+    }
+
+    fn reconcile_ctrl_wheel_zoom_changes(&self) {
+        let active_tabs: Vec<(TabId, Browser, bool)> = {
+            let state = self.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return;
+            }
+            state
+                .hosts
+                .values()
+                .filter_map(|h| {
+                    let tid = h.active_tab?;
+                    let b = state.browsers.get(&tid)?.clone();
+                    Some((tid, b, h.is_anonymous))
+                })
+                .collect()
+        };
+        for (tab_id, browser, is_anon) in active_tabs {
+            let Some(host) = browser.host() else {
+                continue;
+            };
+            let (vis_url, vis_disp) =
+                crate::handlers::navigation::inspect_visible_navigation_urls(Some(&browser));
+            let live_url =
+                crate::handlers::navigation::resolve_navigation_entry_url(&vis_url, &vis_disp);
+            let Some(origin) = vetra_core::resolve_zoom_origin(&live_url) else {
+                continue;
+            };
+            let live_pct = vetra_core::cef_level_to_zoom_percent(host.zoom_level());
+            let mut emitted = false;
+            {
+                let mut state = self.shared.lock().expect("cef state lock");
+                let expected = if is_anon {
+                    state
+                        .anonymous_site_permissions
+                        .effective_zoom_percent(Some(&origin))
+                } else {
+                    state.site_permissions.effective_zoom_percent(Some(&origin))
+                };
+                if live_pct != expected {
+                    if is_anon {
+                        state
+                            .anonymous_site_permissions
+                            .apply_interactive_site_zoom(&origin, live_pct);
+                    } else {
+                        state
+                            .site_permissions
+                            .apply_interactive_site_zoom(&origin, live_pct);
+                    }
+                    state.push_event_for_tab(
+                        tab_id,
+                        EngineEvent::ZoomChanged {
+                            tab_id,
+                            zoom_percent: live_pct,
+                        },
+                    );
+                    emitted = true;
+                }
+            }
+            if emitted {
+                notify_pump_wake_ui(&self.pump_wake);
+            }
+        }
+    }
+
     fn flush_pending_ops(&self) {
         let ops = {
             let mut state = self.shared.lock().expect("cef state lock");
@@ -802,6 +895,24 @@ impl CefEngine {
                     if let Some(browser) = browser
                         && let Some(frame) = browser.main_frame()
                     {
+                        let (vis_url, vis_disp) =
+                            handlers::navigation::inspect_visible_navigation_urls(Some(&browser));
+                        let cur_url =
+                            handlers::navigation::resolve_navigation_entry_url(&vis_url, &vis_disp);
+                        if let (Some(cur_orig), Some(next_orig)) = (
+                            vetra_core::resolve_zoom_origin(&cur_url),
+                            vetra_core::resolve_zoom_origin(&url),
+                        ) && origins_share_chromium_host_zoom_bucket(&cur_orig, &next_orig)
+                        {
+                            sync_browser_zoom_for_url(
+                                &self.shared,
+                                tab_id,
+                                &browser,
+                                Some(&url),
+                                None,
+                                true,
+                            );
+                        }
                         let cef_url = CefString::from(url.as_str());
                         frame.load_url(Some(&cef_url));
                     }
@@ -974,6 +1085,12 @@ impl CefEngine {
                         debug!(?tab_id, muted, "Setting CEF browser audio muted state");
                         host.set_audio_muted(i32::from(muted));
                     }
+                }
+                EngineOp::ApplyTabZoom {
+                    tab_id,
+                    explicit_percent,
+                } => {
+                    self.apply_tab_zoom_now(tab_id, explicit_percent);
                 }
                 EngineOp::ReleaseDeferredMedia { tab_id } => {
                     let browser = {
@@ -1210,6 +1327,7 @@ impl CefEngine {
                             );
                         }
                     }
+                    self.reconcile_all_tab_zooms_now(anonymous);
                 }
             }
         }
@@ -1423,6 +1541,79 @@ impl CefEngine {
     }
 }
 
+pub(crate) fn origins_share_chromium_host_zoom_bucket(origin_a: &str, origin_b: &str) -> bool {
+    fn scheme_and_host(origin: &str) -> Option<(&str, &str)> {
+        let (scheme, rest) = origin.split_once("://")?;
+        let host = if rest.starts_with('[') {
+            let close = rest.find(']')?;
+            &rest[..=close]
+        } else {
+            rest.split(':').next().unwrap_or(rest)
+        };
+        (!scheme.is_empty() && !host.is_empty()).then_some((scheme, host))
+    }
+    match (scheme_and_host(origin_a), scheme_and_host(origin_b)) {
+        (Some((sa, ha)), Some((sb, hb))) => {
+            sa.eq_ignore_ascii_case(sb) && ha.eq_ignore_ascii_case(hb)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn sync_browser_zoom_for_url(
+    shared: &Mutex<SharedState>,
+    tab_id: TabId,
+    browser: &Browser,
+    url_hint: Option<&str>,
+    explicit_percent: Option<u16>,
+    force_apply: bool,
+) {
+    let hinted_origin = url_hint.and_then(vetra_core::resolve_zoom_origin);
+    let live_origin = hinted_origin.or_else(|| {
+        let (vis_url, vis_disp) =
+            crate::handlers::navigation::inspect_visible_navigation_urls(Some(browser));
+        let live_url =
+            crate::handlers::navigation::resolve_navigation_entry_url(&vis_url, &vis_disp);
+        vetra_core::resolve_zoom_origin(&live_url)
+    });
+    if live_origin.is_none() && explicit_percent.is_none() {
+        return;
+    }
+    let target_pct = {
+        let state = shared.lock().expect("cef state lock");
+        if state.shutting_down || state.pending_closes.contains(&tab_id) {
+            return;
+        }
+        match explicit_percent {
+            Some(pct) => vetra_core::clamp_page_zoom_percent(pct),
+            None => {
+                let is_anon = state.is_tab_anonymous(tab_id);
+                let store = if is_anon {
+                    &state.anonymous_site_permissions
+                } else {
+                    &state.site_permissions
+                };
+                store.effective_zoom_percent(live_origin.as_deref())
+            }
+        }
+    };
+    let Some(host) = browser.host() else {
+        return;
+    };
+    let target_level = vetra_core::zoom_percent_to_cef_level(target_pct);
+    let current_level = host.zoom_level();
+    if force_apply || (current_level - target_level).abs() > 1e-4 {
+        debug!(
+            ?tab_id,
+            origin = ?live_origin,
+            target_pct,
+            target_level,
+            force_apply,
+            "Applying CEF browser page zoom"
+        );
+        host.set_zoom_level(target_level);
+    }
+}
 pub const CEF_FULL_VERSION: &str = env!("VETRA_CEF_FULL_VERSION");
 pub const CEF_SOURCE_REPO: &str = env!("VETRA_CEF_SOURCE_REPO");
 
@@ -1873,6 +2064,24 @@ impl WebEngine for CefEngine {
         Ok(())
     }
 
+    fn set_tab_zoom(&self, tab_id: TabId, zoom_percent: u16) -> Result<(), EngineError> {
+        let clamped = vetra_core::clamp_page_zoom_percent(zoom_percent);
+        let host_id = {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.pending_ops.push(EngineOp::ApplyTabZoom {
+                tab_id,
+                explicit_percent: Some(clamped),
+            });
+            state.tab_hosts.get(&tab_id).copied()
+        };
+        if let Some(hid) = host_id {
+            notify_pump_wake_host(&self.pump_wake, hid);
+        } else {
+            notify_pump_wake_ui(&self.pump_wake);
+        }
+        Ok(())
+    }
+
     fn set_defer_background_tab_media(&self, enabled: bool) {
         let released = self
             .shared
@@ -2138,6 +2347,9 @@ impl WebEngine for CefEngine {
                 }
             }
             self.flush_pending_ops();
+            if crate::win32::take_recent_ctrl_wheel() {
+                self.reconcile_ctrl_wheel_zoom_changes();
+            }
             if self.has_expired_pending_hides(std::time::Instant::now()) {
                 self.sync_windows_now();
             }

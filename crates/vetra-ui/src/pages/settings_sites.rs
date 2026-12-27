@@ -9,8 +9,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 use vetra_core::{
-    DefaultPermissionPolicy, Language, PermissionDecision, SitePermission, SitePermissionGroup,
-    SitePermissions, format_permission_origin_for_display,
+    DefaultPermissionPolicy, Language, PAGE_ZOOM_PRESETS, PermissionDecision, SitePermission,
+    SitePermissionGroup, SitePermissions, format_permission_origin_for_display,
+    format_zoom_percent,
 };
 
 use crate::dialogs::permission_icon_glyph;
@@ -24,10 +25,12 @@ pub type ToggleSiteSelectHandler = Rc<dyn Fn(&SharedString, &mut Window, &mut Ap
 pub type DismissSiteSelectHandler = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
 pub type SetSitePermissionHandler =
     Rc<dyn Fn(&(String, SitePermission, Option<PermissionDecision>), &mut Window, &mut App)>;
+pub type SetSiteZoomHandler = Rc<dyn Fn(&(String, Option<u16>), &mut Window, &mut App)>;
 pub type RemoveSitePermissionsHandler = Rc<dyn Fn(&String, &mut Window, &mut App)>;
 pub type ClearAllSitePermissionsHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub type SetDefaultPermissionHandler =
     Rc<dyn Fn(&(SitePermission, DefaultPermissionPolicy), &mut Window, &mut App)>;
+pub type SetDefaultZoomHandler = Rc<dyn Fn(&u16, &mut Window, &mut App)>;
 pub type ResetDefaultPermissionsHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub type ToggleSiteExpandedHandler = Rc<dyn Fn(&String, &mut Window, &mut App)>;
 pub type ToggleDefaultGroupExpandedHandler =
@@ -66,6 +69,7 @@ impl SiteAddInputView {
 #[derive(Clone, Debug)]
 pub struct ClosingSiteCardSnapshot {
     pub overrides: BTreeMap<SitePermission, PermissionDecision>,
+    pub zoom_override: Option<u16>,
     pub expanded: bool,
 }
 
@@ -87,8 +91,12 @@ pub struct SitesSettingsSectionData {
     pub entering_site_perms: HashSet<(String, SitePermission)>,
     pub closing_site_perms: HashMap<(String, SitePermission), PermissionDecision>,
     pub settled_closed_site_perms: Rc<RefCell<Vec<(String, SitePermission)>>>,
+    pub entering_site_zoom: HashSet<String>,
+    pub closing_site_zoom: HashMap<String, u16>,
+    pub settled_closed_site_zoom: Rc<RefCell<Vec<String>>>,
     pub visible: bool,
     pub show_sites_group: bool,
+    pub show_default_zoom: bool,
     pub matched_site_origins: Vec<String>,
     pub matched_default_permissions: Vec<SitePermission>,
 }
@@ -97,9 +105,11 @@ pub struct SitesSettingsSectionActions {
     pub on_toggle_select: ToggleSiteSelectHandler,
     pub on_dismiss_select: DismissSiteSelectHandler,
     pub on_set_site_permission: SetSitePermissionHandler,
+    pub on_set_site_zoom: SetSiteZoomHandler,
     pub on_remove_site_permissions: RemoveSitePermissionsHandler,
     pub on_request_clear_all_site_permissions: ClearAllSitePermissionsHandler,
     pub on_set_default_permission: SetDefaultPermissionHandler,
+    pub on_set_default_zoom: SetDefaultZoomHandler,
     pub on_reset_default_permissions: ResetDefaultPermissionsHandler,
     pub on_toggle_add_site_form: ClickHandler,
     pub on_add_site_mouse_down: TextInputMouseDownHandler,
@@ -252,6 +262,133 @@ fn build_default_permission_select(
     select
 }
 
+fn build_site_zoom_select(
+    ctx: &SelectRenderCtx<'_>,
+    origin: &str,
+    override_zoom: Option<u16>,
+    global_default_zoom: u16,
+    on_set_site_zoom: &SetSiteZoomHandler,
+) -> Select {
+    let s = ctx.language.strings();
+    let select_id = SharedString::from(format!("site-zoom-select-{origin}"));
+    let is_open = ctx.select_state.is_open(select_id.clone());
+    let toggle_id = select_id.clone();
+    let on_toggle = ctx.on_toggle_select.clone();
+    let on_dismiss = ctx.on_dismiss_select.clone();
+
+    let mut select = Select::new(select_id.clone(), is_open)
+        .palette(ctx.palette)
+        .width(216.0)
+        .on_toggle(move |_, win, cx| on_toggle(&toggle_id, win, cx))
+        .on_dismiss(move |ev, win, cx| on_dismiss(ev, win, cx));
+
+    let default_label = format!(
+        "{} ({})",
+        s.sites_permissions_default_prefix,
+        format_zoom_percent(global_default_zoom)
+    );
+    {
+        let opt_id = SharedString::from(format!("{select_id}-default"));
+        let cb = on_set_site_zoom.clone();
+        let origin_for_cb = origin.to_string();
+        select = select.option(
+            SelectOption::new(opt_id, default_label, override_zoom.is_none()).on_click(
+                move |_, win, cx| {
+                    cb(&(origin_for_cb.clone(), None), win, cx);
+                },
+            ),
+        );
+    }
+
+    for &preset in PAGE_ZOOM_PRESETS {
+        let opt_id = SharedString::from(format!("{select_id}-{preset}"));
+        let cb = on_set_site_zoom.clone();
+        let origin_for_cb = origin.to_string();
+        select = select.option(
+            SelectOption::new(
+                opt_id,
+                format_zoom_percent(preset),
+                override_zoom == Some(preset),
+            )
+            .on_click(move |_, win, cx| {
+                cb(&(origin_for_cb.clone(), Some(preset)), win, cx);
+            }),
+        );
+    }
+
+    select
+}
+
+fn build_default_zoom_select(
+    ctx: &SelectRenderCtx<'_>,
+    current_zoom: u16,
+    on_set_default_zoom: &SetDefaultZoomHandler,
+) -> Select {
+    let select_id = SharedString::from("default-page-zoom-select");
+    let is_open = ctx.select_state.is_open(select_id.clone());
+    let toggle_id = select_id.clone();
+    let on_toggle = ctx.on_toggle_select.clone();
+    let on_dismiss = ctx.on_dismiss_select.clone();
+
+    let mut select = Select::new(select_id.clone(), is_open)
+        .palette(ctx.palette)
+        .width(188.0)
+        .on_toggle(move |_, win, cx| on_toggle(&toggle_id, win, cx))
+        .on_dismiss(move |ev, win, cx| on_dismiss(ev, win, cx));
+
+    for &preset in PAGE_ZOOM_PRESETS {
+        let opt_id = SharedString::from(format!("{select_id}-{preset}"));
+        let cb = on_set_default_zoom.clone();
+        select = select.option(
+            SelectOption::new(opt_id, format_zoom_percent(preset), current_zoom == preset)
+                .on_click(move |_, win, cx| {
+                    cb(&preset, win, cx);
+                }),
+        );
+    }
+
+    select
+}
+
+fn build_site_zoom_row(
+    language: Language,
+    palette: UiPalette,
+    select: Select,
+    font_size: f32,
+) -> impl IntoElement {
+    let s = language.strings();
+    div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(10.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    VectorIcon::new(IconGlyph::ZoomIn)
+                        .size(15.0)
+                        .color(palette.text_muted),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(font_size))
+                        .text_color(palette.text_primary)
+                        .child(s.sites_page_zoom_label),
+                ),
+        )
+        .child(div().flex_shrink_0().child(select))
+}
+
 pub(super) fn render_sites_settings_section(
     data: SitesSettingsSectionData,
     actions: SitesSettingsSectionActions,
@@ -274,8 +411,12 @@ pub(super) fn render_sites_settings_section(
         entering_site_perms,
         closing_site_perms,
         settled_closed_site_perms,
+        entering_site_zoom,
+        closing_site_zoom,
+        settled_closed_site_zoom,
         visible,
         show_sites_group,
+        show_default_zoom,
         matched_site_origins,
         matched_default_permissions,
     } = data;
@@ -283,9 +424,11 @@ pub(super) fn render_sites_settings_section(
         on_toggle_select,
         on_dismiss_select,
         on_set_site_permission,
+        on_set_site_zoom,
         on_remove_site_permissions,
         on_request_clear_all_site_permissions,
         on_set_default_permission,
+        on_set_default_zoom,
         on_reset_default_permissions,
         on_toggle_add_site_form,
         on_add_site_mouse_down,
@@ -296,11 +439,13 @@ pub(super) fn render_sites_settings_section(
     } = actions;
 
     let s = language.strings();
-    let has_defaults = !matched_default_permissions.is_empty();
-    let has_any_saved_sites = !site_permissions.sites.is_empty() || !added_empty_sites.is_empty();
+    let has_defaults = show_default_zoom || !matched_default_permissions.is_empty();
+    let has_any_saved_sites =
+        site_permissions.has_any_site_rules() || !added_empty_sites.is_empty();
     let has_custom_defaults = site_permissions.has_custom_defaults();
 
-    let mut live_origins: HashSet<String> = site_permissions.sites.keys().cloned().collect();
+    let mut live_origins: HashSet<String> =
+        site_permissions.all_site_origins().into_iter().collect();
     for origin in &added_empty_sites {
         live_origins.insert(origin.clone());
     }
@@ -363,6 +508,7 @@ pub(super) fn render_sites_settings_section(
         let on_toggle_sel_for_sites = on_toggle_select.clone();
         let on_dismiss_sel_for_sites = on_dismiss_select.clone();
         let on_set_site_for_sites = on_set_site_permission.clone();
+        let on_set_site_zoom_for_sites = on_set_site_zoom.clone();
         let on_remove_for_sites = on_remove_site_permissions.clone();
         let on_clear_all_for_sites = on_request_clear_all_site_permissions.clone();
         let on_toggle_exp_for_sites = on_toggle_site_expanded.clone();
@@ -566,6 +712,20 @@ pub(super) fn render_sites_settings_section(
                                     .cloned()
                                     .unwrap_or_default()
                             };
+                        let active_zoom_override: Option<u16> =
+                            if let Some(ref snap) = closing_snapshot {
+                                snap.zoom_override
+                            } else {
+                                site_permissions_for_sites.site_zoom_override(origin)
+                            };
+                        let zoom_entering_for_card =
+                            !is_closing && entering_site_zoom.contains(origin);
+                        let closing_zoom_for_card: Option<u16> = if is_closing {
+                            None
+                        } else {
+                            closing_site_zoom.get(origin).copied()
+                        };
+                        let settled_zoom_sink = settled_closed_site_zoom.clone();
                         let is_expanded = if let Some(ref snap) = closing_snapshot {
                             snap.expanded
                         } else {
@@ -610,6 +770,11 @@ pub(super) fn render_sites_settings_section(
                             Rc::new(|_, _, _| {})
                         } else {
                             on_set_site_for_sites.clone()
+                        };
+                        let on_set_zoom_card: SetSiteZoomHandler = if is_closing {
+                            Rc::new(|_, _, _| {})
+                        } else {
+                            on_set_site_zoom_for_sites.clone()
                         };
                         let on_remove_card: RemoveSitePermissionsHandler = if is_closing {
                             Rc::new(|_, _, _| {})
@@ -698,6 +863,74 @@ pub(super) fn render_sites_settings_section(
                                                 }),
                                             ),
                                     );
+
+                                // Active explicit page zoom override for this site (plus collapsing row)
+                                if let Some(shown_zoom) =
+                                    active_zoom_override.or(closing_zoom_for_card)
+                                {
+                                    let zoom_closing = active_zoom_override.is_none();
+                                    let zoom_entering = !zoom_closing && zoom_entering_for_card;
+                                    let global_def_zoom = site_perms_card.default_zoom();
+                                    let row_origin = origin_str.clone();
+                                    let row_select_state = select_state_card.clone();
+                                    let row_on_toggle: ToggleSiteSelectHandler = if zoom_closing {
+                                        Rc::new(|_, _, _| {})
+                                    } else {
+                                        on_toggle_sel_card.clone()
+                                    };
+                                    let row_on_dismiss: DismissSiteSelectHandler = if zoom_closing {
+                                        Rc::new(|_, _, _| {})
+                                    } else {
+                                        on_dismiss_sel_card.clone()
+                                    };
+                                    let row_on_set_zoom: SetSiteZoomHandler = if zoom_closing {
+                                        Rc::new(|_, _, _| {})
+                                    } else {
+                                        on_set_zoom_card.clone()
+                                    };
+
+                                    let mut zoom_collapse = AnimatedCollapse::new(
+                                        SharedString::from(format!(
+                                            "site-zoom-override-{origin_str}"
+                                        )),
+                                        !zoom_closing,
+                                        move || {
+                                            let sel_ctx = SelectRenderCtx {
+                                                palette,
+                                                language,
+                                                select_state: &row_select_state,
+                                                on_toggle_select: &row_on_toggle,
+                                                on_dismiss_select: &row_on_dismiss,
+                                            };
+                                            let select = build_site_zoom_select(
+                                                &sel_ctx,
+                                                &row_origin,
+                                                Some(shown_zoom),
+                                                global_def_zoom,
+                                                &row_on_set_zoom,
+                                            );
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_col()
+                                                .child(Divider::dialog().palette(palette))
+                                                .child(build_site_zoom_row(
+                                                    language, palette, select, 14.0,
+                                                ))
+                                        },
+                                    )
+                                    .animate_on_mount(zoom_entering);
+
+                                    if zoom_closing {
+                                        let sink = settled_zoom_sink.clone();
+                                        let closed_origin = origin_str.clone();
+                                        zoom_collapse = zoom_collapse.on_settled_closed(move || {
+                                            sink.borrow_mut().push(closed_origin);
+                                        });
+                                    }
+
+                                    card = card.child(zoom_collapse);
+                                }
 
                                 // Active explicit overrides for this site (plus collapsing rows)
                                 let mut all_override_perms: BTreeSet<SitePermission> =
@@ -796,6 +1029,8 @@ pub(super) fn render_sites_settings_section(
                                 let on_toggle_sel_body = on_toggle_sel_card.clone();
                                 let on_dismiss_sel_body = on_dismiss_sel_card.clone();
                                 let on_set_site_body = on_set_site_card.clone();
+                                let on_set_zoom_body = on_set_zoom_card.clone();
+                                let has_custom_zoom_for_body = active_zoom_override.is_some();
 
                                 card = card
                                     .child(Divider::dialog().palette(palette))
@@ -835,6 +1070,47 @@ pub(super) fn render_sites_settings_section(
                                         is_expanded,
                                         move || {
                                             let mut all_col = div().w_full().flex().flex_col();
+                                            {
+                                                let zoom_in_drawer = !has_custom_zoom_for_body;
+                                                let row_origin = origin_for_body.clone();
+                                                let row_select_state = select_state_body.clone();
+                                                let row_on_toggle = on_toggle_sel_body.clone();
+                                                let row_on_dismiss = on_dismiss_sel_body.clone();
+                                                let row_on_set_zoom = on_set_zoom_body.clone();
+                                                let global_def_zoom = perms_for_body.default_zoom();
+                                                all_col = all_col.child(AnimatedCollapse::new(
+                                                    SharedString::from(format!(
+                                                        "site-zoom-drawer-row-{origin_for_body}"
+                                                    )),
+                                                    zoom_in_drawer,
+                                                    move || {
+                                                        let sel_ctx = SelectRenderCtx {
+                                                            palette,
+                                                            language,
+                                                            select_state: &row_select_state,
+                                                            on_toggle_select: &row_on_toggle,
+                                                            on_dismiss_select: &row_on_dismiss,
+                                                        };
+                                                        let select = build_site_zoom_select(
+                                                            &sel_ctx,
+                                                            &row_origin,
+                                                            None,
+                                                            global_def_zoom,
+                                                            &row_on_set_zoom,
+                                                        );
+                                                        div()
+                                                            .w_full()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .child(
+                                                                Divider::dialog().palette(palette),
+                                                            )
+                                                            .child(build_site_zoom_row(
+                                                                language, palette, select, 14.0,
+                                                            ))
+                                                    },
+                                                ));
+                                            }
                                             for &group in SitePermissionGroup::ALL {
                                                 let group_all_perms: Vec<SitePermission> =
                                                     SitePermission::ALL
@@ -984,8 +1260,90 @@ pub(super) fn render_sites_settings_section(
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
                     .child(defaults_header);
+
+                // Default page zoom card
+                {
+                    let current_def_zoom = site_permissions.default_zoom();
+                    let sel_state_zoom = select_state.clone();
+                    let on_toggle_sel_zoom = on_toggle_select.clone();
+                    let on_dismiss_sel_zoom = on_dismiss_select.clone();
+                    let on_set_def_zoom = on_set_default_zoom.clone();
+                    defaults_section = defaults_section.child(
+                        AnimatedCollapse::new(
+                            "settings-sites-default-zoom-collapse",
+                            show_default_zoom,
+                            move || {
+                                let sel_ctx = SelectRenderCtx {
+                                    palette,
+                                    language,
+                                    select_state: &sel_state_zoom,
+                                    on_toggle_select: &on_toggle_sel_zoom,
+                                    on_dismiss_select: &on_dismiss_sel_zoom,
+                                };
+                                let zoom_select = build_default_zoom_select(
+                                    &sel_ctx,
+                                    current_def_zoom,
+                                    &on_set_def_zoom,
+                                );
+                                div()
+                                    .w_full()
+                                    .rounded(px(10.0))
+                                    .bg(palette.card_bg)
+                                    .border_1()
+                                    .border_color(palette.card_border)
+                                    .px(px(16.0))
+                                    .py(px(12.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(14.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_start()
+                                            .gap(px(10.0))
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                div().pt(px(3.0)).flex_shrink_0().child(
+                                                    VectorIcon::new(IconGlyph::ZoomIn)
+                                                        .size(16.0)
+                                                        .color(palette.text_muted),
+                                                ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(15.0))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(palette.text_strong)
+                                                            .child(s.sites_default_zoom_title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.5))
+                                                            .line_height(px(19.0))
+                                                            .text_color(palette.text_muted)
+                                                            .child(
+                                                                s.sites_default_zoom_description,
+                                                            ),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(div().flex_shrink_0().child(zoom_select))
+                            },
+                        )
+                        .top_gap_px(10.0)
+                        .fast(true),
+                    );
+                }
 
                 // Group 1 (Core & devices): always expanded directly in a card
                 let devices_perms: Vec<SitePermission> = matched_default_permissions
@@ -996,6 +1354,7 @@ pub(super) fn render_sites_settings_section(
                 if !devices_perms.is_empty() {
                     let mut card = div()
                         .w_full()
+                        .mt(px(10.0))
                         .rounded(px(10.0))
                         .bg(palette.card_bg)
                         .border_1()
@@ -1098,11 +1457,15 @@ pub(super) fn render_sites_settings_section(
                         list
                     });
 
-                    defaults_section = defaults_section.child(disc);
+                    defaults_section =
+                        defaults_section.child(div().w_full().mt(px(10.0)).child(disc));
                 }
 
-                defaults_section
-                    .child(CaptionText::new(s.sites_default_permissions_hint).palette(palette))
+                defaults_section.child(
+                    div().w_full().mt(px(10.0)).child(
+                        CaptionText::new(s.sites_default_permissions_hint).palette(palette),
+                    ),
+                )
             })
             .top_gap_px(defaults_top_gap)
             .fast(true),

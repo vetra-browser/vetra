@@ -33,6 +33,9 @@ impl VetraWindow {
         if let Some(bp) = self.blocked_popups.window {
             let _ = bp.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
+        if let Some(pz) = self.page_zoom.window {
+            let _ = pz.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
         if let Some(js_dlg) = self.js_dialogs.window {
             let _ = js_dlg.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
@@ -585,6 +588,15 @@ impl VetraWindow {
                         "Focused internal page search via shortcut"
                     );
                 }
+            }
+            ShortcutAction::ZoomIn => {
+                self.step_active_tab_zoom(true, cx);
+            }
+            ShortcutAction::ZoomOut => {
+                self.step_active_tab_zoom(false, cx);
+            }
+            ShortcutAction::ResetZoom => {
+                self.reset_active_tab_zoom(cx);
             }
             ShortcutAction::ToggleFullscreen => {
                 let active_web = self.active_web_tab_id();

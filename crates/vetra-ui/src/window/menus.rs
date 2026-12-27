@@ -69,6 +69,7 @@ impl VetraWindow {
             || self.is_toolbar_context_menu_open(cx)
             || self.is_address_suggestions_open(cx)
             || self.is_blocked_popups_open(cx)
+            || self.is_page_zoom_popup_open(cx)
     }
 
     pub(super) fn close_menu_popup(&mut self, cx: &mut Context<Self>) {
@@ -180,6 +181,14 @@ impl VetraWindow {
     }
 
     pub(super) fn close_all_popup_menus(&mut self, cx: &mut Context<Self>) {
+        self.close_all_popup_menus_inner(true, cx);
+    }
+
+    fn close_all_popup_menus_inner(
+        &mut self,
+        immediate_address_popups: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.popup_dismiss_watcher_gen = self.popup_dismiss_watcher_gen.wrapping_add(1);
         self.active_popup_hwnds.clear();
         self.close_menu_popup(cx);
@@ -188,7 +197,8 @@ impl VetraWindow {
         self.close_nav_history_menu(cx);
         self.close_toolbar_context_menu(cx);
         self.close_address_suggestions(true, cx);
-        self.close_blocked_popups_popup(true, cx);
+        self.close_blocked_popups_popup(immediate_address_popups, cx);
+        self.close_page_zoom_popup(immediate_address_popups, cx);
     }
 
     pub(super) fn dismiss_all_popup_menus_from_outside_click(&mut self, cx: &mut Context<Self>) {
@@ -204,7 +214,10 @@ impl VetraWindow {
         if self.is_blocked_popups_open(cx) {
             self.blocked_popups.closed_at = Some(now);
         }
-        self.close_all_popup_menus(cx);
+        if self.is_page_zoom_popup_open(cx) {
+            self.page_zoom.closed_at = Some(now);
+        }
+        self.close_all_popup_menus_inner(false, cx);
         cx.notify();
     }
 
@@ -1394,6 +1407,37 @@ impl VetraWindow {
             .detach();
         });
 
+        let weak_for_zoom_out = cx.entity().downgrade();
+        let on_zoom_out = Rc::new(move |app: &mut App| {
+            let weak = weak_for_zoom_out.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.step_active_tab_zoom(false, cx);
+                });
+            })
+            .detach();
+        });
+        let weak_for_zoom_in = cx.entity().downgrade();
+        let on_zoom_in = Rc::new(move |app: &mut App| {
+            let weak = weak_for_zoom_in.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.step_active_tab_zoom(true, cx);
+                });
+            })
+            .detach();
+        });
+        let weak_for_zoom_reset = cx.entity().downgrade();
+        let on_zoom_reset = Rc::new(move |app: &mut App| {
+            let weak = weak_for_zoom_reset.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.reset_active_tab_zoom(cx);
+                });
+            })
+            .detach();
+        });
+
         let main_window_handle = Window::window_handle(window).downcast::<VetraWindow>();
         let main_handle_for_new_win = main_window_handle;
         let on_new_window = Rc::new(move |app: &mut App| {
@@ -1466,6 +1510,7 @@ impl VetraWindow {
             .detach();
         });
 
+        let menu_zoom = self.current_menu_zoom_state();
         self.menu_popup_opening = true;
         cx.notify();
         let palette = self.ui_palette();
@@ -1477,6 +1522,7 @@ impl VetraWindow {
                     MenuPopupView::new(
                         palette,
                         language,
+                        menu_zoom,
                         new_window_hint,
                         new_anonymous_window_hint,
                         close_window_hint,
@@ -1487,6 +1533,9 @@ impl VetraWindow {
                         customizing_toolbar,
                         on_new_window,
                         on_new_anonymous_window,
+                        on_zoom_out,
+                        on_zoom_in,
+                        on_zoom_reset,
                         on_close_window,
                         on_toggle_customize,
                         on_open_history,

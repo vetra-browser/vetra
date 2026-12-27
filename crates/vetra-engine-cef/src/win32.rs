@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetActiveWindow, GetFocus, GetKeyState, SetActiveWindow, SetFocus, VK_CONTROL,
-    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
+    EnableWindow, GetActiveWindow, GetFocus, GetKeyState, GetKeyboardState, SetActiveWindow,
+    SetFocus, SetKeyboardState, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL,
+    VK_RMENU, VK_RSHIFT, VK_SHIFT,
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -24,8 +25,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MSG, PM_REMOVE, PostMessageW, SW_HIDE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOCOPYBITS, SWP_NOZORDER, SetParent, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
     ShowWindow, UnhookWindowsHookEx, WH_GETMESSAGE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_NULL, WM_RBUTTONDOWN, WM_SYSCHAR, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_VISIBLE,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_DISABLED, WS_VISIBLE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -528,6 +530,7 @@ thread_local! {
     static MOUSE_GESTURE_HOOK: Cell<isize> = const { Cell::new(0) };
     static LAST_MOUSE_CLICK: Cell<Option<(usize, RecordedMouseGesture, Instant)>> = const { Cell::new(None) };
     static LAST_CHILD_POINTER_DOWN: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
+    static RECENT_CTRL_WHEEL: Cell<bool> = const { Cell::new(false) };
     static CONTEXT_MENU_SHARED_STATE: RefCell<Option<Weak<Mutex<SharedState>>>> = const { RefCell::new(None) };
     static CONTEXT_MENU_PUMP_WAKE: RefCell<Option<PumpWakeSlot>> = const { RefCell::new(None) };
     static IN_CEF_MESSAGE_LOOP_WORK: Cell<bool> = const { Cell::new(false) };
@@ -698,6 +701,80 @@ pub(crate) fn take_recent_child_pointer_down_for_browser(browser: Option<&Browse
 }
 
 #[cfg(target_os = "windows")]
+fn sanitize_background_test_thread_modifiers(msg: &MSG) {
+    thread_local! {
+        static BG_SYNTHETIC_MODS: Cell<u8> = const { Cell::new(0) };
+    }
+
+    unsafe fn apply_thread_modifiers(shift: bool, ctrl: bool, alt: bool) {
+        let mut kb = [0u8; 256];
+        if unsafe { GetKeyboardState(kb.as_mut_ptr()) } == 0 {
+            return;
+        }
+        let s = if shift { 0x80 } else { 0 };
+        let c = if ctrl { 0x80 } else { 0 };
+        let a = if alt { 0x80 } else { 0 };
+        for vk in [VK_SHIFT as usize, VK_LSHIFT as usize, VK_RSHIFT as usize] {
+            kb[vk] = s;
+        }
+        for vk in [
+            VK_CONTROL as usize,
+            VK_LCONTROL as usize,
+            VK_RCONTROL as usize,
+        ] {
+            kb[vk] = c;
+        }
+        for vk in [VK_MENU as usize, VK_LMENU as usize, VK_RMENU as usize] {
+            kb[vk] = a;
+        }
+        unsafe {
+            let _ = SetKeyboardState(kb.as_ptr());
+        }
+    }
+
+    match msg.message {
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_RBUTTONDOWN
+        | WM_RBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL => {
+            let shift = (msg.wParam & MK_SHIFT_FLAG) != 0;
+            let ctrl = (msg.wParam & MK_CONTROL_FLAG) != 0;
+            let alt = (BG_SYNTHETIC_MODS.with(Cell::get) & 0x04) != 0;
+            unsafe {
+                apply_thread_modifiers(shift, ctrl, alt);
+            }
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let vk = msg.wParam as u16;
+            let bit = if vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT {
+                0x01
+            } else if vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL {
+                0x02
+            } else if vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU {
+                0x04
+            } else {
+                0
+            };
+            let mods = BG_SYNTHETIC_MODS.with(|cell| {
+                let mut cur = cell.get();
+                if bit != 0 {
+                    if down {
+                        cur |= bit;
+                    } else {
+                        cur &= !bit;
+                    }
+                    cell.set(cur);
+                }
+                cur
+            });
+            unsafe {
+                apply_thread_modifiers((mods & 0x01) != 0, (mods & 0x02) != 0, (mods & 0x04) != 0);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn mouse_gesture_getmsg_proc(
     code: i32,
     wparam: WPARAM,
@@ -705,6 +782,9 @@ unsafe extern "system" fn mouse_gesture_getmsg_proc(
 ) -> LRESULT {
     if code == HC_ACTION as i32 && (wparam as u32 & PM_REMOVE) != 0 && lparam != 0 {
         let msg = unsafe { &*(lparam as *const MSG) };
+        if is_background_test_mode() {
+            sanitize_background_test_thread_modifiers(msg);
+        }
         if msg.message == WM_LBUTTONUP || msg.message == WM_MBUTTONUP {
             let is_middle = msg.message == WM_MBUTTONUP;
             let bg_test = is_background_test_mode();
@@ -774,6 +854,16 @@ unsafe extern "system" fn mouse_gesture_getmsg_proc(
                             }
                         });
                     }
+                }
+            }
+        } else if msg.message == WM_MOUSEWHEEL && !msg.hwnd.is_null() {
+            let bg_test = is_background_test_mode();
+            let ctrl = (msg.wParam & MK_CONTROL_FLAG) != 0
+                || (!bg_test && unsafe { GetKeyState(VK_CONTROL as i32) } < 0);
+            if ctrl {
+                let style = unsafe { GetWindowLongPtrW(msg.hwnd, GWL_STYLE) };
+                if (style & (WS_CHILD as isize)) != 0 {
+                    RECENT_CTRL_WHEEL.with(|flag| flag.set(true));
                 }
             }
         } else if matches!(
@@ -865,6 +955,7 @@ pub(crate) fn uninstall_mouse_gesture_hook() {
         let raw = MOUSE_GESTURE_HOOK.with(|slot| slot.replace(0));
         LAST_MOUSE_CLICK.with(|slot| slot.set(None));
         LAST_CHILD_POINTER_DOWN.with(|slot| slot.set(None));
+        RECENT_CTRL_WHEEL.with(|flag| flag.set(false));
         CONTEXT_MENU_SHARED_STATE.with(|slot| {
             *slot.borrow_mut() = None;
         });
@@ -878,6 +969,17 @@ pub(crate) fn uninstall_mouse_gesture_hook() {
                 let _ = UnhookWindowsHookEx(raw as HHOOK);
             }
         }
+    }
+}
+
+pub(crate) fn take_recent_ctrl_wheel() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        RECENT_CTRL_WHEEL.with(|flag| flag.replace(false))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
     }
 }
 

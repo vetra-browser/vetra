@@ -63,16 +63,34 @@ wrap_load_handler! {
             if !valid {
                 return;
             }
+            let mut frame = frame;
             if should_release_media {
                 super::media::send_release_deferred_media_to_frame(frame.as_deref());
             }
-            let is_main = is_main_cef_frame(frame);
+            let is_main = is_main_cef_frame(frame.as_deref_mut());
+            let frame_url = if is_main {
+                frame
+                    .as_deref()
+                    .map(|f| CefString::from(&f.url()).to_string())
+            } else {
+                None
+            };
             let nav_caps = if is_main {
-                browser_nav_caps(browser)
+                browser_nav_caps(browser.as_deref_mut())
             } else {
                 None
             };
             let _ = record_frame_load_start(&self.shared, self.tab_id, is_main, nav_caps);
+            if is_main && let Some(b) = browser.as_deref() {
+                crate::engine::sync_browser_zoom_for_url(
+                    &self.shared,
+                    self.tab_id,
+                    b,
+                    frame_url.as_deref(),
+                    None,
+                    true,
+                );
+            }
         }
 
         fn on_load_end(
@@ -91,16 +109,34 @@ wrap_load_handler! {
             if !valid {
                 return;
             }
+            let mut frame = frame;
             if should_release_media {
                 super::media::send_release_deferred_media_to_frame(frame.as_deref());
             }
-            let is_main = is_main_cef_frame(frame);
+            let is_main = is_main_cef_frame(frame.as_deref_mut());
+            let frame_url = if is_main {
+                frame
+                    .as_deref()
+                    .map(|f| CefString::from(&f.url()).to_string())
+            } else {
+                None
+            };
             let nav_caps = if is_main {
-                browser_nav_caps(browser)
+                browser_nav_caps(browser.as_deref_mut())
             } else {
                 None
             };
             let _ = record_frame_load_end(&self.shared, self.tab_id, is_main, nav_caps);
+            if is_main && let Some(b) = browser.as_deref() {
+                crate::engine::sync_browser_zoom_for_url(
+                    &self.shared,
+                    self.tab_id,
+                    b,
+                    frame_url.as_deref(),
+                    None,
+                    true,
+                );
+            }
         }
 
         fn on_load_error(

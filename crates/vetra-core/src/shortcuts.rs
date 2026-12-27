@@ -109,10 +109,19 @@ fn is_valid_browser_shortcut_chord(
         || (shift && matches!(canonical_key, "delete" | "backspace" | "insert"))
 }
 
+fn normalize_shifted_oem_key(shift: bool, canonical_key: String) -> (bool, String) {
+    if shift && canonical_key == "=" {
+        (false, "+".to_string())
+    } else {
+        (shift, canonical_key)
+    }
+}
+
 /// Formats a keyboard event into a canonical lowercased shortcut (e.g. `"ctrl+shift+b"`, `"f9"`).
 /// Returns `None` for unmodified non-function keys so ordinary typing is never treated as a hotkey.
 pub fn format_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<String> {
-    let canonical_key = map_key_to_us_qwerty(key)?;
+    let raw_canonical = map_key_to_us_qwerty(key)?;
+    let (shift, canonical_key) = normalize_shifted_oem_key(shift, raw_canonical);
     if !is_valid_browser_shortcut_chord(ctrl, shift, alt, &canonical_key) {
         return None;
     }
@@ -173,7 +182,8 @@ fn parse_shortcut_parts(raw: &str) -> Option<(bool, bool, bool, String)> {
         break;
     }
 
-    let canonical_key = map_key_to_us_qwerty(rest)?;
+    let raw_canonical = map_key_to_us_qwerty(rest)?;
+    let (shift, canonical_key) = normalize_shifted_oem_key(shift, raw_canonical);
     Some((ctrl, shift, alt, canonical_key))
 }
 
@@ -240,7 +250,9 @@ pub fn format_shortcut_display(raw: &str) -> Option<String> {
 pub enum ShortcutGroup {
     Tabs,
     NumberedTabs,
-    NavigationAndWindow,
+    Pages,
+    Navigation,
+    Window,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -264,6 +276,9 @@ pub enum ShortcutAction {
     FocusAddressBar,
     DeleteAddressSuggestion,
     FindInPage,
+    ZoomIn,
+    ZoomOut,
+    ResetZoom,
     ToggleFullscreen,
     OpenHistory,
     OpenSettings,
@@ -320,16 +335,19 @@ impl ShortcutAction {
         Self::SelectTab7,
         Self::SelectTab8,
         Self::SelectLastTab,
-        Self::GoBack,
-        Self::GoForward,
         Self::ReloadTab,
         Self::ReloadTabIgnoreCache,
+        Self::FindInPage,
+        Self::ZoomIn,
+        Self::ZoomOut,
+        Self::ResetZoom,
+        Self::GoBack,
+        Self::GoForward,
         Self::FocusAddressBar,
         Self::DeleteAddressSuggestion,
-        Self::FindInPage,
-        Self::ToggleFullscreen,
         Self::OpenHistory,
         Self::OpenSettings,
+        Self::ToggleFullscreen,
         Self::NewWindow,
         Self::NewAnonymousWindow,
         Self::CloseWindow,
@@ -358,21 +376,24 @@ impl ShortcutAction {
             | Self::UnloadOtherTabs
             | Self::CloseOtherTabs
             | Self::CloseTabsToRight => ShortcutGroup::Tabs,
+            Self::ReloadTab
+            | Self::ReloadTabIgnoreCache
+            | Self::FindInPage
+            | Self::ZoomIn
+            | Self::ZoomOut
+            | Self::ResetZoom => ShortcutGroup::Pages,
             Self::GoBack
             | Self::GoForward
-            | Self::ReloadTab
-            | Self::ReloadTabIgnoreCache
             | Self::FocusAddressBar
             | Self::DeleteAddressSuggestion
-            | Self::FindInPage
-            | Self::ToggleFullscreen
             | Self::OpenHistory
-            | Self::OpenSettings
+            | Self::OpenSettings => ShortcutGroup::Navigation,
+            Self::ToggleFullscreen
             | Self::NewWindow
             | Self::NewAnonymousWindow
             | Self::CloseWindow
             | Self::RestartApp
-            | Self::ExitApp => ShortcutGroup::NavigationAndWindow,
+            | Self::ExitApp => ShortcutGroup::Window,
             Self::SelectTab1
             | Self::SelectTab2
             | Self::SelectTab3
@@ -406,6 +427,9 @@ impl ShortcutAction {
             Self::FocusAddressBar => "focus_address_bar",
             Self::DeleteAddressSuggestion => "delete_address_suggestion",
             Self::FindInPage => "find_in_page",
+            Self::ZoomIn => "zoom_in",
+            Self::ZoomOut => "zoom_out",
+            Self::ResetZoom => "reset_zoom",
             Self::ToggleFullscreen => "toggle_fullscreen",
             Self::OpenHistory => "open_history",
             Self::OpenSettings => "open_settings",
@@ -457,6 +481,9 @@ impl ShortcutAction {
             Self::FocusAddressBar => &["ctrl+l", "alt+d", "f6"],
             Self::DeleteAddressSuggestion => &["shift+delete"],
             Self::FindInPage => &["ctrl+f"],
+            Self::ZoomIn => &["ctrl++", "ctrl+="],
+            Self::ZoomOut => &["ctrl+-"],
+            Self::ResetZoom => &["ctrl+0"],
             Self::ToggleFullscreen => &["f11"],
             Self::OpenHistory => &["ctrl+h"],
             Self::OpenSettings => &["ctrl+,"],
@@ -515,6 +542,9 @@ impl ShortcutAction {
             Self::FocusAddressBar => s.shortcut_focus_address_bar,
             Self::DeleteAddressSuggestion => s.shortcut_delete_address_suggestion,
             Self::FindInPage => s.shortcut_find_in_page,
+            Self::ZoomIn => s.shortcut_zoom_in,
+            Self::ZoomOut => s.shortcut_zoom_out,
+            Self::ResetZoom => s.shortcut_reset_zoom,
             Self::ToggleFullscreen => s.shortcut_toggle_fullscreen,
             Self::OpenHistory => s.shortcut_open_history,
             Self::OpenSettings => s.shortcut_open_settings,
@@ -577,7 +607,12 @@ pub(crate) fn split_shortcut_list(raw: &str) -> Vec<&str> {
 
     for (byte_idx, ch) in trimmed.char_indices() {
         if (ch == '|' || ch == ',')
-            && matches!(last_non_ws, Some(prev) if prev != '+' && prev != '-')
+            && matches!(
+                last_non_ws,
+                Some(prev)
+                    if (prev != '+' && prev != '-')
+                        || parse_shortcut_parts(trimmed[seg_start..byte_idx].trim()).is_some()
+            )
         {
             let segment = trimmed[seg_start..byte_idx].trim();
             if !segment.is_empty() {
@@ -986,5 +1021,43 @@ mod tests {
                 .as_deref(),
             Some("Ctrl+Shift+C")
         );
+    }
+
+    #[test]
+    fn zoom_shortcuts_normalize_plus_equals_minus_zero_and_split_lists_cleanly() {
+        let defaults = ShortcutBindings::default();
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl++"),
+            Some(ShortcutAction::ZoomIn)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+="),
+            Some(ShortcutAction::ZoomIn)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+Shift+="),
+            Some(ShortcutAction::ZoomIn)
+        );
+        assert_eq!(
+            format_shortcut(true, true, false, "=").as_deref(),
+            Some("ctrl++")
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+-"),
+            Some(ShortcutAction::ZoomOut)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+0"),
+            Some(ShortcutAction::ResetZoom)
+        );
+        assert_eq!(
+            split_shortcut_list("ctrl++, ctrl+="),
+            vec!["ctrl++", "ctrl+="]
+        );
+        assert_eq!(
+            split_shortcut_list("ctrl+-, ctrl+0"),
+            vec!["ctrl+-", "ctrl+0"]
+        );
+        assert_eq!(split_shortcut_list("ctrl+,, f10"), vec!["ctrl+,", "f10"]);
     }
 }

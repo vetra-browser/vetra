@@ -5,6 +5,7 @@ mod js_dialog;
 mod menus;
 mod modal;
 mod page_menu;
+mod page_zoom;
 mod permission_prompt;
 mod toast;
 
@@ -32,7 +33,7 @@ pub use js_dialog::{
     resolve_js_dialog_metrics_for_window,
 };
 pub use menus::{
-    MENU_POPUP_HEIGHT, MenuPopupView, NavHistoryDirection, NavHistoryMenuAction,
+    MENU_POPUP_HEIGHT, MenuPopupView, MenuZoomState, NavHistoryDirection, NavHistoryMenuAction,
     NavHistoryMenuEntry, NavHistoryMenuView, SubmenuEntry, SubmenuItemSpec, SubmenuPopupView,
     TabContextAction, TabContextMenuFlags, TabContextMenuView, TabMoveWindowTarget,
     TabSubmenuEvent, ToolbarContextMenuView, ToolbarReloadActionSpec, clamp_context_menu_origin,
@@ -55,6 +56,10 @@ pub use page_menu::{
     page_context_menu_submenu_row_top_y, resolve_page_context_menu_box_size,
     resolve_page_menu_shortcut_hints,
 };
+pub use page_zoom::{
+    PAGE_ZOOM_GAP_BELOW_BAR_PX, PAGE_ZOOM_POPUP_WIDTH_PX, PAGE_ZOOM_SLIDE_OFFSET_PX,
+    PageZoomPopupView, page_zoom_icon_glyph, page_zoom_popup_height,
+};
 pub use permission_prompt::{
     PERMISSION_PROMPT_GAP_BELOW_BAR_PX, PERMISSION_PROMPT_SLIDE_OFFSET_PX,
     PERMISSION_PROMPT_WIDTH_PX, PermissionPromptPopupView, permission_icon_glyph,
@@ -72,8 +77,22 @@ mod tests {
     use crate::widgets::menu_popup_height;
 
     #[test]
-    fn main_menu_popup_height_accounts_for_nine_items_and_three_dividers() {
-        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(9, 3));
+    fn main_menu_popup_height_accounts_for_ten_items_and_four_dividers() {
+        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(10, 4));
+    }
+
+    #[test]
+    fn page_zoom_and_blocked_popups_dimensions_match_headerless_layout() {
+        assert_eq!(super::PAGE_ZOOM_POPUP_WIDTH_PX, 252.0);
+        // 2px border + 20px vertical padding + 32px controls = 54px
+        assert_eq!(super::page_zoom_popup_height(false), 54.0);
+        // + 8px gap + 16px anonymous hint = 78px
+        assert_eq!(super::page_zoom_popup_height(true), 78.0);
+
+        // 62px base (2px border + 20px padding + 12px gap + 27px footer + 1px headroom) + links_h + anon_h
+        assert_eq!(super::blocked_popups_popup_height(0, false), 82.0);
+        assert_eq!(super::blocked_popups_popup_height(1, false), 116.0);
+        assert_eq!(super::blocked_popups_popup_height(1, true), 140.0);
     }
 
     #[test]

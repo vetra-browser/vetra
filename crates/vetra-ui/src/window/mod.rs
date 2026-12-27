@@ -16,6 +16,7 @@ mod tab_drag;
 mod tabs;
 #[cfg(test)]
 mod tests;
+mod zoom;
 
 use address_suggestions::AddressSuggestionsState;
 #[cfg(test)]
@@ -28,6 +29,7 @@ use permissions::{BlockedPopupsUiState, PermissionPromptUiState, SitesSettingsUi
 use search_engines::SearchEngineEditorState;
 use tab_drag::DetachedTabDragState;
 use tabs::should_reload_button_click_ignore_cache;
+use zoom::PageZoomPopupUiState;
 
 use crate::platform::*;
 use crate::tab_layout::*;
@@ -62,8 +64,8 @@ use vetra_core::{
     ShortcutBindings, SitePermissions, StyleSheet, Tab, TabAudioIconPosition, TabHistoryDeltaPlan,
     TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan, ToolbarItem, UnloadPolicy,
     WindowControlsSide, civil_datetime_from_unix_ms, days_from_civil, format_shortcut,
-    format_wall_time, is_recordable_history_url, map_key_to_us_qwerty, normalize_url,
-    normalize_url_with_search_engines, parse_stylesheet,
+    format_wall_time, format_zoom_percent, is_recordable_history_url, map_key_to_us_qwerty,
+    normalize_url, normalize_url_with_search_engines, parse_stylesheet,
 };
 use vetra_engine::{
     EngineEvent, EngineHostId, HostEngine, NavigationHistoryEntry, OpenTabDisposition,
@@ -82,7 +84,7 @@ use crate::dialogs::{
     compute_customize_palette_height, compute_nav_history_menu_height, fullscreen_toast_copy,
     measure_fullscreen_toast_width, measure_main_menu_width, measure_nav_history_menu_width,
     measure_page_context_menu_width, measure_submenu_popup_width, measure_tab_context_menu_width,
-    measure_toolbar_context_menu_width, page_context_menu_submenu_row_top_y,
+    measure_toolbar_context_menu_width, page_context_menu_submenu_row_top_y, page_zoom_icon_glyph,
     render_menu_button_content, render_static_menu_button_content,
     resolve_page_context_menu_box_size, resolve_page_menu_shortcut_hints,
     resolve_tab_context_menu_flags, resolve_tab_context_menu_hints, resolve_tab_move_submenu_hints,
@@ -95,9 +97,9 @@ use crate::fullscreen_anim::{
 };
 use crate::motion::{
     ClosingTabGhost, CollapseMotionState, FULLSCREEN_TOAST_TOP_OFFSET_PX, ICON_SPIN_DURATION,
-    ICON_SWAP_DURATION, InteractiveMotion, TAB_UNLOADED_FAVICON_OPACITY, TabBarSlideState,
-    TabFaviconOpacityState, TabScrollButtonsState, apply_press_tint, caret_blink_alpha,
-    fullscreen_chrome_reveal_phase, is_fullscreen_toast_keep_zone,
+    ICON_SWAP_DURATION, InlineWidthSpringState, InteractiveMotion, TAB_UNLOADED_FAVICON_OPACITY,
+    TabBarSlideState, TabFaviconOpacityState, TabScrollButtonsState, apply_press_tint,
+    caret_blink_alpha, fullscreen_chrome_reveal_phase, is_fullscreen_toast_keep_zone,
     is_fullscreen_top_center_trigger, lerp_hsla, lerp_optional_hsla, m3_emphasized_decelerate,
     m3_standard, sample_icon_swap,
 };
@@ -116,11 +118,11 @@ use crate::style_bridge::{
     resolve_css_motion_springs, resolve_interactive_style,
 };
 use crate::widgets::{
-    AnimatedHorizontalReveal, ButtonVariant, IconGlyph, LinkClickDisposition, MenuItemSubtitle,
-    MenuItemSubtitleLeading, ResolvedLinkClick, SelectState, SliderChangeEvent, SmoothScrollHandle,
-    TabStripScrollOverlay, UiLabel, UiPalette, VectorIcon, keyboard_scroll_target_top,
-    new_smooth_scroll_handle, resolve_optical_baseline_delta, sync_window_hover_state,
-    system_prefers_overlay_scrollbars,
+    AnimatedHorizontalReveal, BoundsProbe, ButtonVariant, IconGlyph, LinkClickDisposition,
+    MenuItemSubtitle, MenuItemSubtitleLeading, ResolvedLinkClick, SelectState, SliderChangeEvent,
+    SmoothScrollHandle, TabStripScrollOverlay, UiLabel, UiPalette, VectorIcon,
+    keyboard_scroll_target_top, new_smooth_scroll_handle, resolve_optical_baseline_delta,
+    sync_window_hover_state, system_prefers_overlay_scrollbars,
 };
 
 const HISTORY_PAGE_INITIAL_LIMIT: usize = 200;
@@ -1093,6 +1095,7 @@ struct VetraWindow {
     permission_prompt: PermissionPromptUiState,
     js_dialogs: JsDialogUiState,
     blocked_popups: BlockedPopupsUiState,
+    page_zoom: PageZoomPopupUiState,
     sites_settings_ui: SitesSettingsUiState,
     pending_adopt_transfer_tab: Rc<Cell<Option<TabId>>>,
     is_popup_window: bool,
@@ -1464,6 +1467,9 @@ impl VetraWindow {
             if this.is_blocked_popups_open(cx) {
                 this.close_blocked_popups_popup(true, cx);
             }
+            if this.is_page_zoom_popup_open(cx) {
+                this.close_page_zoom_popup(true, cx);
+            }
             this.sync_js_dialog_for_active_tab(window, cx);
             if this.last_observed_bounds_state != next_bounds_state {
                 this.last_observed_bounds_state = next_bounds_state;
@@ -1650,6 +1656,7 @@ impl VetraWindow {
             permission_prompt: PermissionPromptUiState::default(),
             js_dialogs: JsDialogUiState::default(),
             blocked_popups: BlockedPopupsUiState::default(),
+            page_zoom: PageZoomPopupUiState::default(),
             sites_settings_ui: SitesSettingsUiState::new(initial_now),
             pending_adopt_transfer_tab: Rc::new(Cell::new(pending_adopt_transfer_tab_id)),
             is_popup_window,

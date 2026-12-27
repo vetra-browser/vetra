@@ -2,7 +2,7 @@ use vetra_core::{
     HistoryRetention, IdleUnloadTimeout, Language, LinkClickGesture, LinkOpenAction,
     PageDialogPosition, SearchEngineCatalog, ShortcutAction, ShortcutBindings, SitePermission,
     SitePermissions, TabAudioIconPosition, format_permission_origin_for_display,
-    format_shortcut_display,
+    format_shortcut_display, format_zoom_percent,
 };
 
 use super::{
@@ -108,10 +108,12 @@ pub(crate) struct SettingsSearchMatches {
     pub mouse_nav_history: bool,
     pub mouse_bar_double_click: bool,
     pub mouse_bar_drag_move: bool,
+    pub mouse_page_zoom_wheel: bool,
     pub mouse_tab_bar_wheel: bool,
     pub builtin_key_escape: bool,
     pub builtin_key_scroll: bool,
     pub sites_show_overrides: bool,
+    pub sites_show_default_zoom: bool,
     pub sites_matched_origins: Vec<String>,
     pub sites_matched_defaults: Vec<SitePermission>,
 }
@@ -165,6 +167,7 @@ impl SettingsSearchMatches {
             || self.mouse_nav_history
             || self.mouse_bar_double_click
             || self.mouse_bar_drag_move
+            || self.mouse_page_zoom_wheel
             || self.mouse_tab_bar_wheel
     }
 
@@ -178,6 +181,7 @@ impl SettingsSearchMatches {
 
     pub fn has_sites(&self) -> bool {
         self.sites_show_overrides
+            || self.sites_show_default_zoom
             || !self.sites_matched_origins.is_empty()
             || !self.sites_matched_defaults.is_empty()
     }
@@ -307,12 +311,25 @@ pub(crate) fn collect_settings_search_matches_full(
     let s = language.strings();
     let sites_title = s.settings_section_sites;
     let sites_matched_origins: Vec<String> = site_permissions
-        .sites
-        .iter()
-        .filter(|(origin, perms)| {
+        .all_site_origins()
+        .into_iter()
+        .filter(|origin| {
             let display = format_permission_origin_for_display(origin);
-            let perm_labels: Vec<&str> = perms.keys().map(|p| p.label(language)).collect();
+            let perm_labels: Vec<&str> = site_permissions
+                .sites
+                .get(origin)
+                .map(|perms| perms.keys().map(|p| p.label(language)).collect())
+                .unwrap_or_default();
             let perm_joined = perm_labels.join(" ");
+            let zoom_tokens = if let Some(z) = site_permissions.site_zoom_override(origin) {
+                format!(
+                    "{} {} zoom scale масштаб",
+                    s.sites_page_zoom_label,
+                    format_zoom_percent(z)
+                )
+            } else {
+                String::new()
+            };
             settings_search_matches(
                 query,
                 &[
@@ -321,11 +338,26 @@ pub(crate) fn collect_settings_search_matches_full(
                     origin.as_str(),
                     display.as_str(),
                     perm_joined.as_str(),
+                    zoom_tokens.as_str(),
                 ],
             )
         })
-        .map(|(origin, _)| origin.clone())
         .collect();
+    let sites_show_default_zoom = settings_search_matches(
+        query,
+        &[
+            sites_title,
+            s.sites_default_permissions_heading,
+            s.sites_default_zoom_title,
+            s.sites_default_zoom_description,
+            s.sites_page_zoom_label,
+            &format_zoom_percent(site_permissions.default_zoom()),
+            "zoom",
+            "scale",
+            "масштаб",
+            "лупа",
+        ],
+    );
     let sites_matched_defaults: Vec<SitePermission> = SitePermission::ALL
         .iter()
         .copied()
@@ -730,6 +762,21 @@ pub(crate) fn collect_settings_search_matches_full(
                 s.gesture_bar_drag_move_badge,
             ],
         ),
+        mouse_page_zoom_wheel: settings_search_matches(
+            query,
+            &[
+                shortcuts_title,
+                s.settings_shortcuts_group_mouse,
+                s.gesture_page_zoom_wheel_title,
+                s.gesture_page_zoom_wheel_badge,
+                "zoom",
+                "scale",
+                "wheel",
+                "масштаб",
+                "колесо",
+                "лупа",
+            ],
+        ),
         mouse_tab_bar_wheel: settings_search_matches(
             query,
             &[
@@ -758,6 +805,7 @@ pub(crate) fn collect_settings_search_matches_full(
             ],
         ),
         sites_show_overrides,
+        sites_show_default_zoom,
         sites_matched_origins,
         sites_matched_defaults,
     }

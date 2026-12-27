@@ -457,6 +457,7 @@ impl VetraWindow {
                     let site_favicons: HashMap<String, Arc<RenderImage>> = site_permissions
                         .sites
                         .keys()
+                        .chain(site_permissions.site_zoom.keys())
                         .chain(self.sites_settings_ui.added_empty_sites.iter())
                         .chain(self.sites_settings_ui.closing_sites.keys())
                         .filter_map(|origin| {
@@ -576,6 +577,12 @@ impl VetraWindow {
                         settled_closed_site_perms: self
                             .sites_settings_ui
                             .settled_closed_site_perms
+                            .clone(),
+                        entering_site_zoom: self.sites_settings_ui.entering_site_zoom.clone(),
+                        closing_site_zoom: self.sites_settings_ui.closing_site_zoom.clone(),
+                        settled_closed_site_zoom: self
+                            .sites_settings_ui
+                            .settled_closed_site_zoom
                             .clone(),
                         select_state: self.select_state.clone(),
                     };
@@ -1206,6 +1213,12 @@ impl VetraWindow {
                                 );
                             },
                         )),
+                        on_set_site_zoom: Rc::new(cx.listener(
+                            |this, (origin, zoom): &(String, Option<u16>), _, cx| {
+                                this.select_state.dismiss();
+                                this.set_site_zoom_from_settings(origin.clone(), *zoom, cx);
+                            },
+                        )),
                         on_remove_site_permissions: Rc::new(cx.listener(
                             |this, origin: &String, _, cx| {
                                 this.select_state.dismiss();
@@ -1239,6 +1252,10 @@ impl VetraWindow {
                                 );
                             },
                         )),
+                        on_set_default_zoom: Rc::new(cx.listener(|this, &percent: &u16, _, cx| {
+                            this.select_state.dismiss();
+                            this.set_default_zoom_from_settings(percent, cx);
+                        })),
                         on_reset_default_permissions: Rc::new(cx.listener(|this, _, _, cx| {
                             this.select_state.dismiss();
                             this.reset_default_permissions_from_settings(cx);
@@ -1696,8 +1713,10 @@ impl Render for VetraWindow {
                     tab_bar_strip,
                     tab_bar_controls_side,
                     tab_bar_settled,
+                    scale_factor,
                     now,
                     reduce_motion,
+                    window,
                     cx,
                 );
                 let panel_el: AnyElement = if tab_bar_settled {
@@ -1727,8 +1746,10 @@ impl Render for VetraWindow {
                         url_bar_strip,
                         url_bar_controls_side,
                         tab_bar_settled,
+                        scale_factor,
                         now,
                         reduce_motion,
+                        window,
                         cx,
                     )
                     .into_any_element(),

@@ -1,17 +1,43 @@
-use gpui::{App, Context, FocusHandle, IntoElement, Render, RenderImage, SharedString, Window};
+use gpui::{
+    App, Context, FocusHandle, IntoElement, Render, RenderImage, SharedString, TextRun, Window,
+    div, prelude::*, px,
+};
 use std::rc::Rc;
 use std::sync::Arc;
-use vetra_core::{BrowserState, Language, ShortcutAction, ShortcutBindings, TabId, TabLifecycle};
+use vetra_core::{
+    BrowserState, Language, ShortcutAction, ShortcutBindings, TabId, TabLifecycle,
+    can_step_page_zoom_in, can_step_page_zoom_out, format_zoom_percent,
+};
 
+use crate::motion::{InteractiveMotion, apply_press_tint, effects_fast_spring, lerp_optional_hsla};
 use crate::widgets::{
-    IconGlyph, MENU_DIVIDER_HEIGHT_PX, MENU_DIVIDER_MARGIN_Y_PX, MENU_ITEM_HEIGHT_PX,
+    IconButton, IconGlyph, MENU_DIVIDER_HEIGHT_PX, MENU_DIVIDER_MARGIN_Y_PX, MENU_ITEM_HEIGHT_PX,
     MENU_POPUP_BORDER_PX, MENU_POPUP_DEFAULT_MAX_WIDTH, MENU_POPUP_PADDING_PX, MenuItem,
     MenuItemSubtitle, MenuRowMeasure, PopupShell, UiPalette, measure_menu_popup_width,
     measure_menu_popup_width_with_submenus, measure_menu_rows_width, menu_popup_height,
     menu_popup_height_with_two_line, sync_window_hover_state,
 };
 
-pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(9, 3);
+pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(10, 4);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuZoomState {
+    pub zoom_percent: u16,
+    pub default_zoom_percent: u16,
+    pub can_zoom: bool,
+    pub can_reset: bool,
+}
+
+impl Default for MenuZoomState {
+    fn default() -> Self {
+        Self {
+            zoom_percent: 100,
+            default_zoom_percent: 100,
+            can_zoom: false,
+            can_reset: false,
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn measure_main_menu_width(
@@ -43,7 +69,30 @@ pub fn measure_main_menu_width(
         (strings.menu_restart, restart_hint),
         (strings.menu_exit, exit_hint),
     ];
-    measure_menu_popup_width(&rows, false, MENU_POPUP_DEFAULT_MAX_WIDTH, window)
+    let base_w = measure_menu_popup_width(&rows, false, MENU_POPUP_DEFAULT_MAX_WIDTH, window);
+    let text_style = window.text_style();
+    let zoom_label: SharedString = strings.menu_zoom.into();
+    let zoom_run = TextRun {
+        len: zoom_label.len(),
+        font: text_style.font(),
+        color: text_style.color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let zoom_label_w = f32::from(
+        window
+            .text_system()
+            .shape_line(zoom_label, px(13.0), &[zoom_run], None)
+            .width,
+    )
+    .ceil();
+    // Zoom controls width: 22px minus + 4px + 50px pill + 4px + 22px plus = 102px, + 18px gap + 2*(border+pad+10).
+    let zoom_row_w =
+        (zoom_label_w + 18.0 + 102.0 + 2.0 * (MENU_POPUP_BORDER_PX + MENU_POPUP_PADDING_PX + 10.0))
+            .ceil()
+            .min(MENU_POPUP_DEFAULT_MAX_WIDTH);
+    base_w.max(zoom_row_w)
 }
 
 pub fn toolbar_context_menu_height(
@@ -206,6 +255,7 @@ pub struct MenuPopupView {
     focus_handle: FocusHandle,
     palette: UiPalette,
     language: Language,
+    zoom: MenuZoomState,
     new_window_hint: Option<SharedString>,
     new_anonymous_window_hint: Option<SharedString>,
     close_window_hint: Option<SharedString>,
@@ -216,6 +266,9 @@ pub struct MenuPopupView {
     customizing_toolbar: bool,
     on_new_window: Rc<dyn Fn(&mut App)>,
     on_new_anonymous_window: Rc<dyn Fn(&mut App)>,
+    on_zoom_out: Rc<dyn Fn(&mut App)>,
+    on_zoom_in: Rc<dyn Fn(&mut App)>,
+    on_zoom_reset: Rc<dyn Fn(&mut App)>,
     on_close_window: Rc<dyn Fn(&mut App)>,
     on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
     on_open_history: Rc<dyn Fn(&mut App)>,
@@ -230,6 +283,7 @@ impl MenuPopupView {
     pub fn new(
         palette: UiPalette,
         language: Language,
+        zoom: MenuZoomState,
         new_window_hint: Option<SharedString>,
         new_anonymous_window_hint: Option<SharedString>,
         close_window_hint: Option<SharedString>,
@@ -240,6 +294,9 @@ impl MenuPopupView {
         customizing_toolbar: bool,
         on_new_window: Rc<dyn Fn(&mut App)>,
         on_new_anonymous_window: Rc<dyn Fn(&mut App)>,
+        on_zoom_out: Rc<dyn Fn(&mut App)>,
+        on_zoom_in: Rc<dyn Fn(&mut App)>,
+        on_zoom_reset: Rc<dyn Fn(&mut App)>,
         on_close_window: Rc<dyn Fn(&mut App)>,
         on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
         on_open_history: Rc<dyn Fn(&mut App)>,
@@ -256,6 +313,7 @@ impl MenuPopupView {
             focus_handle,
             palette,
             language,
+            zoom,
             new_window_hint,
             new_anonymous_window_hint,
             close_window_hint,
@@ -266,6 +324,9 @@ impl MenuPopupView {
             customizing_toolbar,
             on_new_window,
             on_new_anonymous_window,
+            on_zoom_out,
+            on_zoom_in,
+            on_zoom_reset,
             on_close_window,
             on_toggle_customize_toolbar,
             on_open_history,
@@ -273,6 +334,13 @@ impl MenuPopupView {
             on_open_about,
             on_restart,
             on_exit,
+        }
+    }
+
+    pub fn set_zoom_state(&mut self, zoom: MenuZoomState, cx: &mut Context<Self>) {
+        if self.zoom != zoom {
+            self.zoom = zoom;
+            cx.notify();
         }
     }
 
@@ -328,6 +396,110 @@ impl MenuPopupView {
     pub fn set_customizing_toolbar(&mut self, active: bool, cx: &mut Context<Self>) {
         self.customizing_toolbar = active;
         cx.notify();
+    }
+
+    fn render_zoom_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let strings = self.language.strings();
+        let can_zoom = self.zoom.can_zoom;
+        let can_out = can_zoom && can_step_page_zoom_out(self.zoom.zoom_percent);
+        let can_in = can_zoom && can_step_page_zoom_in(self.zoom.zoom_percent);
+        let can_reset = can_zoom && self.zoom.can_reset;
+        let pct_label = SharedString::from(format_zoom_percent(self.zoom.zoom_percent));
+        let on_out = self.on_zoom_out.clone();
+        let on_in = self.on_zoom_in.clone();
+        let on_reset = self.on_zoom_reset.clone();
+
+        let pct_pill = InteractiveMotion::new("menu-zoom-reset", move |frame| {
+            let bg = lerp_optional_hsla(
+                can_reset.then_some(p.control_bg),
+                Some(p.popup_item_hover_bg),
+                frame.hover,
+            )
+            .map(|c| apply_press_tint(c, frame.press));
+            let mut pill = div()
+                .id("menu-zoom-reset")
+                .w(px(50.0))
+                .h(px(22.0))
+                .rounded(px(5.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(if can_zoom {
+                    p.text_strong
+                } else {
+                    p.text_muted
+                })
+                .whitespace_nowrap()
+                .when_some(bg, |el, c| el.bg(c))
+                .child(pct_label.clone());
+            if can_reset {
+                let cb = on_reset.clone();
+                pill = pill.on_click(move |_, _win, cx| cb(cx));
+            } else if !can_zoom {
+                pill = pill.opacity(0.5);
+            }
+            pill
+        })
+        .hover_spring(Some(effects_fast_spring()))
+        .disabled(!can_reset);
+
+        div()
+            .id("menu-zoom-row")
+            .w_full()
+            .h(px(MENU_ITEM_HEIGHT_PX))
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(13.0))
+                    .text_color(if can_zoom {
+                        p.text_primary
+                    } else {
+                        p.text_muted
+                    })
+                    .when(!can_zoom, |el| el.opacity(0.55))
+                    .truncate()
+                    .child(strings.menu_zoom),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        IconButton::new("menu-zoom-out", IconGlyph::Minus)
+                            .palette(p)
+                            .box_size(22.0)
+                            .icon_size(12.5)
+                            .ghost()
+                            .disabled(!can_out)
+                            .on_click(cx.listener(move |_this, _, _win, cx| {
+                                on_out(cx);
+                            })),
+                    )
+                    .child(pct_pill)
+                    .child(
+                        IconButton::new("menu-zoom-in", IconGlyph::Plus)
+                            .palette(p)
+                            .box_size(22.0)
+                            .icon_size(12.5)
+                            .ghost()
+                            .disabled(!can_in)
+                            .on_click(cx.listener(move |_this, _, _win, cx| {
+                                on_in(cx);
+                            })),
+                    ),
+            )
     }
 }
 
@@ -424,6 +596,8 @@ impl Render for MenuPopupView {
             .palette(p)
             .item(new_window_item)
             .item(new_anonymous_window_item)
+            .divider()
+            .child(self.render_zoom_row(cx))
             .divider()
             .item(
                 MenuItem::new("menu-customize-toolbar", customize_label)

@@ -280,6 +280,10 @@ wrap_life_span_handler! {
                         muted: true,
                     });
                 }
+                state.pending_ops.push(EngineOp::ApplyTabZoom {
+                    tab_id: self.tab_id,
+                    explicit_percent: None,
+                });
                 if !state.media_deferred_tabs.contains(&self.tab_id) {
                     state
                         .pending_ops

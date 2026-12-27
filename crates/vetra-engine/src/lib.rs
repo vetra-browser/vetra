@@ -387,6 +387,10 @@ pub enum EngineEvent {
         tab_id: TabId,
         request_id: u64,
     },
+    ZoomChanged {
+        tab_id: TabId,
+        zoom_percent: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -614,6 +618,12 @@ pub trait WebEngine {
     /// Mutes or unmutes audio output for `tab_id` without pausing media playback.
     fn set_tab_audio_muted(&self, tab_id: TabId, muted: bool) -> Result<(), EngineError> {
         let _ = (tab_id, muted);
+        Ok(())
+    }
+
+    /// Sets the page zoom percentage (e.g. `100` for `100%`) on `tab_id`.
+    fn set_tab_zoom(&self, tab_id: TabId, zoom_percent: u16) -> Result<(), EngineError> {
+        let _ = (tab_id, zoom_percent);
         Ok(())
     }
 
@@ -906,6 +916,10 @@ impl WebEngine for HostEngine {
         self.inner.set_tab_audio_muted(tab_id, muted)
     }
 
+    fn set_tab_zoom(&self, tab_id: TabId, zoom_percent: u16) -> Result<(), EngineError> {
+        self.inner.set_tab_zoom(tab_id, zoom_percent)
+    }
+
     fn set_defer_background_tab_media(&self, enabled: bool) {
         self.inner.set_defer_background_tab_media(enabled);
     }
@@ -1029,6 +1043,7 @@ struct StubState {
     viewport: ViewportRect,
     live_tabs: HashMap<TabId, String>,
     muted_tabs: HashSet<TabId>,
+    tab_zooms: HashMap<TabId, u16>,
     defer_background_tab_media: bool,
     anonymous_hosts: HashSet<EngineHostId>,
     active: Option<TabId>,
@@ -1043,6 +1058,7 @@ impl Default for StubState {
             viewport: ViewportRect::default(),
             live_tabs: HashMap::new(),
             muted_tabs: HashSet::new(),
+            tab_zooms: HashMap::new(),
             defer_background_tab_media: true,
             anonymous_hosts: HashSet::new(),
             active: None,
@@ -1063,6 +1079,10 @@ pub struct StubEngine {
 impl StubEngine {
     pub fn is_tab_audio_muted(&self, tab_id: TabId) -> bool {
         self.state.borrow().muted_tabs.contains(&tab_id)
+    }
+
+    pub fn tab_zoom_percent(&self, tab_id: TabId) -> Option<u16> {
+        self.state.borrow().tab_zooms.get(&tab_id).copied()
     }
 
     pub fn defer_background_tab_media(&self) -> bool {
@@ -1175,13 +1195,16 @@ impl WebEngine for StubEngine {
     }
 
     fn unload_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
-        self.state.borrow_mut().live_tabs.remove(&tab_id);
+        let mut st = self.state.borrow_mut();
+        st.live_tabs.remove(&tab_id);
+        st.tab_zooms.remove(&tab_id);
         Ok(())
     }
 
     fn request_close_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
         let mut st = self.state.borrow_mut();
         st.live_tabs.remove(&tab_id);
+        st.tab_zooms.remove(&tab_id);
         st.events.push(EngineEvent::TabCloseApproved { tab_id });
         Ok(())
     }
@@ -1209,6 +1232,14 @@ impl WebEngine for StubEngine {
         Ok(())
     }
 
+    fn set_tab_zoom(&self, tab_id: TabId, zoom_percent: u16) -> Result<(), EngineError> {
+        self.state
+            .borrow_mut()
+            .tab_zooms
+            .insert(tab_id, vetra_core::clamp_page_zoom_percent(zoom_percent));
+        Ok(())
+    }
+
     fn set_defer_background_tab_media(&self, enabled: bool) {
         self.state.borrow_mut().defer_background_tab_media = enabled;
     }
@@ -1223,6 +1254,7 @@ impl WebEngine for StubEngine {
         let mut st = self.state.borrow_mut();
         st.live_tabs.clear();
         st.muted_tabs.clear();
+        st.tab_zooms.clear();
         st.anonymous_hosts.clear();
         st.reloads.clear();
         st.js_dialog_responses.clear();

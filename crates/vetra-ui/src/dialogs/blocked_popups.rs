@@ -3,17 +3,14 @@ use gpui::{
 };
 use std::rc::Rc;
 use std::time::Instant;
-use vetra_core::{
-    Language, format_permission_origin_for_display, format_url_for_display, map_key_to_us_qwerty,
-};
+use vetra_core::{Language, format_url_for_display, map_key_to_us_qwerty};
 
 use crate::motion::{
     POPUP_ENTER_DURATION, POPUP_EXIT_DURATION, m3_emphasized_accelerate, m3_standard,
 };
 use crate::platform::{make_popup_hwnd_clickthrough, sync_popup_hwnd_rect};
 use crate::widgets::{
-    Button, ButtonSize, ButtonVariant, IconButton, IconGlyph, UiPalette, VectorIcon,
-    sync_window_hover_state,
+    Button, ButtonSize, ButtonVariant, IconGlyph, UiPalette, VectorIcon, sync_window_hover_state,
 };
 
 pub const BLOCKED_POPUPS_WIDTH_PX: f32 = 368.0;
@@ -26,12 +23,12 @@ const LINK_ROW_GAP_PX: f32 = 4.0;
 pub fn blocked_popups_popup_height(openable_link_count: usize, is_anonymous: bool) -> f32 {
     let visible = openable_link_count.min(MAX_VISIBLE_BLOCKED_LINKS);
     let links_h = if visible > 0 {
-        visible as f32 * LINK_ROW_HEIGHT_PX + (visible - 1) as f32 * LINK_ROW_GAP_PX + 22.0
+        visible as f32 * LINK_ROW_HEIGHT_PX + (visible - 1) as f32 * LINK_ROW_GAP_PX + 24.0
     } else {
-        24.0
+        20.0
     };
-    let anon_h = if is_anonymous { 20.0 } else { 0.0 };
-    132.0 + links_h + anon_h
+    let anon_h = if is_anonymous { 24.0 } else { 0.0 };
+    62.0 + links_h + anon_h
 }
 
 pub type BlockedPopupsActionHandler = Rc<dyn Fn(&mut App)>;
@@ -41,7 +38,6 @@ pub type BlockedPopupsToggleAllowHandler = Rc<dyn Fn(bool, &mut App)>;
 pub struct BlockedPopupsPopupView {
     palette: UiPalette,
     language: Language,
-    origin_display: SharedString,
     has_origin: bool,
     currently_allowed: bool,
     openable_urls: Vec<String>,
@@ -83,16 +79,10 @@ impl BlockedPopupsPopupView {
         on_dismiss: BlockedPopupsActionHandler,
     ) -> Self {
         let has_origin = !source_origin.trim().is_empty();
-        let origin_display = if has_origin {
-            SharedString::from(format_permission_origin_for_display(source_origin))
-        } else {
-            SharedString::default()
-        };
         let height_logical = blocked_popups_popup_height(openable_urls.len(), is_anonymous);
         Self {
             palette,
             language,
-            origin_display,
             has_origin,
             currently_allowed,
             openable_urls,
@@ -263,7 +253,6 @@ impl Render for BlockedPopupsPopupView {
             0.0
         };
 
-        let on_dismiss = self.on_dismiss.clone();
         let on_dismiss_key = self.on_dismiss.clone();
         let on_manage = self.on_manage.clone();
         let on_toggle_allow = self.on_toggle_allow.clone();
@@ -287,6 +276,7 @@ impl Render for BlockedPopupsPopupView {
             links_col = links_col.child(
                 div()
                     .text_size(px(12.5))
+                    .line_height(px(18.0))
                     .text_color(palette.text_secondary)
                     .child(strings.popup_blocked_blank_hint),
             );
@@ -294,8 +284,12 @@ impl Render for BlockedPopupsPopupView {
             links_col = links_col.child(
                 div()
                     .text_size(px(12.5))
+                    .line_height(px(18.0))
                     .text_color(palette.text_secondary)
                     .pb(px(2.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .child(strings.popup_blocked_open_hint),
             );
             for (idx, url) in visible_urls.into_iter().enumerate() {
@@ -357,8 +351,9 @@ impl Render for BlockedPopupsPopupView {
             .flex()
             .flex_col()
             .justify_between()
-            .p(px(14.0))
-            .gap(px(10.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .gap(px(12.0))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _win, cx| {
                 let canonical = map_key_to_us_qwerty(&ev.keystroke.key)
                     .unwrap_or_else(|| ev.keystroke.key.to_ascii_lowercase());
@@ -366,92 +361,24 @@ impl Render for BlockedPopupsPopupView {
                     this.dispatch_once(&on_dismiss_key, cx);
                 }
             }))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
+            .child(div().flex().flex_col().gap(px(8.0)).child(links_col).when(
+                self.is_anonymous,
+                |col| {
+                    col.child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .w(px(26.0))
-                                            .h(px(26.0))
-                                            .rounded(px(6.0))
-                                            .bg(palette.control_bg)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                VectorIcon::new(IconGlyph::PopupBlocked)
-                                                    .size(15.0)
-                                                    .color(palette.accent_border),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.5))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(palette.text_strong)
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_ellipsis()
-                                                    .child(strings.popup_blocked_title),
-                                            )
-                                            .when(self.has_origin, |col| {
-                                                col.child(
-                                                    div()
-                                                        .text_size(px(12.0))
-                                                        .text_color(palette.text_subtle)
-                                                        .overflow_hidden()
-                                                        .whitespace_nowrap()
-                                                        .text_ellipsis()
-                                                        .child(self.origin_display.clone()),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                IconButton::new("blocked-popups-close", IconGlyph::Close)
-                                    .palette(palette)
-                                    .box_size(24.0)
-                                    .icon_size(14.0)
-                                    .ghost()
-                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                        this.dispatch_once(&on_dismiss, cx);
-                                    })),
-                            ),
+                            .text_size(px(11.5))
+                            .line_height(px(16.0))
+                            .text_color(palette.text_subtle)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(strings.permission_prompt_anonymous_hint),
                     )
-                    .child(links_col)
-                    .when(self.is_anonymous, |col| {
-                        col.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(palette.text_subtle)
-                                .child(strings.permission_prompt_anonymous_hint),
-                        )
-                    }),
-            )
+                },
+            ))
             .child(
                 div()
+                    .min_h(px(27.0))
                     .flex()
                     .items_center()
                     .justify_between()

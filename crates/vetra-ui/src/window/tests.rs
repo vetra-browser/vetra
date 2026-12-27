@@ -5281,3 +5281,30 @@ fn owned_modal_dialog_configures_frameless_size_and_position_while_hidden_before
         let _ = DestroyWindow(owner);
     }
 }
+
+#[test]
+fn address_inline_pills_fit_inside_address_input_and_freeze_closing_snapshot() {
+    use super::render_chrome::{ADDRESS_INLINE_PILL_HEIGHT_PX, resolve_frozen_badge_snapshot};
+    use crate::widgets::IconGlyph;
+    use gpui::SharedString;
+    use std::cell::RefCell;
+
+    // Inline address-bar pills (zoom & blocked popups) must never exceed `NAV_CONTROL_INNER_HEIGHT_PX`
+    // (18.0px), otherwise showing or hiding them expands `#address-input`, `#url-bar`, and `#chrome`
+    // vertically and triggers a `SetWindowPos` jump on the live web viewport.
+    assert_eq!(ADDRESS_INLINE_PILL_HEIGHT_PX, NAV_CONTROL_INNER_HEIGHT_PX);
+
+    let slot: RefCell<Option<(IconGlyph, SharedString)>> = RefCell::new(None);
+    let shown =
+        resolve_frozen_badge_snapshot(&slot, true, (IconGlyph::ZoomIn, SharedString::from("110%")));
+    assert_eq!(shown, (IconGlyph::ZoomIn, SharedString::from("110%")));
+
+    // When `Ctrl+0` resets zoom to `100%` while the popup is closed (`open == false`),
+    // the collapsing pill keeps its `(ZoomIn, "110%")` snapshot instead of flashing `(Search, "100%")`.
+    let closing = resolve_frozen_badge_snapshot(
+        &slot,
+        false,
+        (IconGlyph::Search, SharedString::from("100%")),
+    );
+    assert_eq!(closing, (IconGlyph::ZoomIn, SharedString::from("110%")));
+}

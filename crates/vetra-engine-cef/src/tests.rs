@@ -122,6 +122,102 @@ fn intercepts_registered_shortcuts_in_pre_key_event_and_passes_web_keys_through(
 }
 
 #[test]
+fn intercepts_zoom_shortcuts_across_main_row_shifted_plus_and_numpad() {
+    let ctrl_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_CONTROL_DOWN.0 as u32;
+    let shift_flag = cef::sys::cef_event_flags_t::CEF_EVENTFLAG_SHIFT_DOWN.0 as u32;
+
+    let shared = test_shared_state(&["ctrl++", "ctrl+=", "ctrl+-", "ctrl+0"]);
+    let tab = TabId(3);
+
+    // Main row `=/+` (VK_OEM_PLUS = 0xBB) without Shift -> "ctrl+="
+    let ctrl_eq = KeyEvent {
+        type_: KeyEventType::RAWKEYDOWN,
+        modifiers: ctrl_flag,
+        windows_key_code: 0xBB,
+        ..KeyEvent::default()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &ctrl_eq), 1);
+
+    // Main row `=/+` (0xBB) WITH Shift -> normalized to "ctrl++"
+    let ctrl_shift_eq = KeyEvent {
+        type_: KeyEventType::RAWKEYDOWN,
+        modifiers: ctrl_flag | shift_flag,
+        windows_key_code: 0xBB,
+        ..KeyEvent::default()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &ctrl_shift_eq), 1);
+
+    // Numpad `+` (VK_ADD = 0x6B) -> "ctrl++"
+    let ctrl_numpad_plus = KeyEvent {
+        type_: KeyEventType::RAWKEYDOWN,
+        modifiers: ctrl_flag,
+        windows_key_code: 0x6B,
+        ..KeyEvent::default()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &ctrl_numpad_plus), 1);
+
+    // Main row `-` (VK_OEM_MINUS = 0xBD) and Numpad `-` (VK_SUBTRACT = 0x6D) -> "ctrl+-"
+    let ctrl_minus = KeyEvent {
+        type_: KeyEventType::RAWKEYDOWN,
+        modifiers: ctrl_flag,
+        windows_key_code: 0xBD,
+        ..KeyEvent::default()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &ctrl_minus), 1);
+    let ctrl_numpad_minus = KeyEvent {
+        type_: KeyEventType::RAWKEYDOWN,
+        modifiers: ctrl_flag,
+        windows_key_code: 0x6D,
+        ..KeyEvent::default()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &ctrl_numpad_minus), 1);
+
+    // Main row `0` (0x30) and Numpad `0` (VK_NUMPAD0 = 0x60) -> "ctrl+0"
+    let ctrl_zero = KeyEvent {
+        type_: KeyEventType::RAWKEYDOWN,
+        modifiers: ctrl_flag,
+        windows_key_code: 0x30,
+        ..KeyEvent::default()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &ctrl_zero), 1);
+    let ctrl_numpad_zero = KeyEvent {
+        type_: KeyEventType::RAWKEYDOWN,
+        modifiers: ctrl_flag,
+        windows_key_code: 0x60,
+        ..KeyEvent::default()
+    };
+    assert_eq!(handle_pre_key_event(&shared, tab, &ctrl_numpad_zero), 1);
+
+    let events = std::mem::take(&mut shared.lock().unwrap().events);
+    assert_eq!(
+        events,
+        vec![
+            EngineEvent::HotkeyIntercepted {
+                shortcut: "ctrl+=".into(),
+            },
+            EngineEvent::HotkeyIntercepted {
+                shortcut: "ctrl++".into(),
+            },
+            EngineEvent::HotkeyIntercepted {
+                shortcut: "ctrl++".into(),
+            },
+            EngineEvent::HotkeyIntercepted {
+                shortcut: "ctrl+-".into(),
+            },
+            EngineEvent::HotkeyIntercepted {
+                shortcut: "ctrl+-".into(),
+            },
+            EngineEvent::HotkeyIntercepted {
+                shortcut: "ctrl+0".into(),
+            },
+            EngineEvent::HotkeyIntercepted {
+                shortcut: "ctrl+0".into(),
+            },
+        ]
+    );
+}
+
+#[test]
 fn normalizes_favicon_candidates_and_rejects_stale_or_unloaded_favicon_downloads() {
     let candidates = normalize_favicon_candidates(vec![
         "  ".to_string(),
