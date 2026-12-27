@@ -12,6 +12,7 @@ mod render_chrome;
 mod render_viewport;
 mod search_engines;
 mod settings;
+mod startup;
 mod tab_drag;
 mod tabs;
 #[cfg(test)]
@@ -28,6 +29,7 @@ use menus::{PopupCloseDisposition, advance_popup_close_slots};
 use page_menu::PageContextMenuState;
 use permissions::{BlockedPopupsUiState, PermissionPromptUiState, SitesSettingsUiState};
 use search_engines::SearchEngineEditorState;
+use startup::*;
 use tab_drag::DetachedTabDragState;
 use tabs::should_reload_button_click_ignore_cache;
 use zoom::PageZoomPopupUiState;
@@ -1106,6 +1108,7 @@ struct VetraWindow {
     page_zoom: PageZoomPopupUiState,
     sites_settings_ui: SitesSettingsUiState,
     pending_adopt_transfer_tab: Rc<Cell<Option<TabId>>>,
+    startup_load_queue: Rc<RefCell<StartupLoadQueue>>,
     is_popup_window: bool,
     nav_back_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     nav_fwd_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -1260,7 +1263,7 @@ impl VetraWindow {
         host_id: EngineHostId,
         tab_id_allocator: Arc<AtomicU64>,
         restored_window: Option<SavedWindowSession>,
-        adopted_tab: Option<Tab>,
+        adopted_tab: Option<(Tab, bool)>,
         is_popup_window: bool,
         is_anonymous: bool,
         engine_rc: Rc<dyn WebEngine>,
@@ -1301,68 +1304,93 @@ impl VetraWindow {
         };
         let favicons_path = favicons_cache_path(&config.session_path);
         let history_path = history_file_path(&config.session_path);
-        let (favicon_cache, pending_adopt_transfer_tab_id) = if let Some(tab) = adopted_tab {
-            let adopted_id = tab.id;
-            let needs_transfer = !tab.is_internal() && tab.lifecycle != TabLifecycle::Unloaded;
-            state.tabs.push(tab);
-            state.active_tab = Some(adopted_id);
-            let cache = if is_anonymous {
-                FaviconCache::default()
-            } else {
-                FaviconCache::load_from_file(&favicons_path)
-            };
-            (cache, needs_transfer.then_some(adopted_id))
-        } else if is_anonymous {
-            let mut cache = FaviconCache::default();
-            if let Some(restored) = restored_window.as_ref()
-                && !restored.tabs.is_empty()
-            {
-                let mut active_id = None;
-                for (idx, saved) in restored.tabs.iter().enumerate() {
-                    let is_active = idx == restored.active_index;
-                    let id = state.open_tab(saved.url.clone(), is_active);
-                    if let Some(tab) = state.tab_mut(id) {
-                        if !saved.title.trim().is_empty() {
-                            tab.title = saved.title.clone();
-                        }
-                        tab.restore_nav_history(
-                            saved.history.clone(),
-                            saved.history_index,
-                            settings.language,
-                        );
-                        if !is_active && !tab.is_internal() {
-                            tab.lifecycle = TabLifecycle::Unloaded;
-                        }
-                    }
-                    if is_active {
-                        active_id = Some(id);
-                    }
-                }
-                if let Some(id) = active_id {
-                    state.active_tab = Some(id);
-                }
-            } else {
-                let urls = if config.initial_urls.is_empty() {
-                    vec![InternalPage::NewTab.url().to_string()]
+        let (favicon_cache, pending_adopt_transfer_tab_id) =
+            if let Some((tab, live_in_engine)) = adopted_tab {
+                let adopted_id = tab.id;
+                let needs_transfer =
+                    live_in_engine && !tab.is_internal() && tab.lifecycle != TabLifecycle::Unloaded;
+                state.tabs.push(tab);
+                state.active_tab = Some(adopted_id);
+                let cache = if is_anonymous {
+                    FaviconCache::default()
                 } else {
-                    config.initial_urls.clone()
+                    FaviconCache::load_from_file(&favicons_path)
                 };
-                for (idx, url) in urls.into_iter().enumerate() {
-                    state.open_tab(url, idx == 0);
+                (cache, needs_transfer.then_some(adopted_id))
+            } else if is_anonymous {
+                let mut cache = FaviconCache::default();
+                if let Some(restored) = restored_window.as_ref()
+                    && !restored.tabs.is_empty()
+                {
+                    let mut active_id = None;
+                    for (idx, saved) in restored.tabs.iter().enumerate() {
+                        let is_active = idx == restored.active_index;
+                        let id = state.open_tab(saved.url.clone(), is_active);
+                        if let Some(tab) = state.tab_mut(id) {
+                            if !saved.title.trim().is_empty() {
+                                tab.title = saved.title.clone();
+                            }
+                            tab.restore_nav_history(
+                                saved.history.clone(),
+                                saved.history_index,
+                                settings.language,
+                            );
+                            if !is_active && !tab.is_internal() {
+                                tab.lifecycle = TabLifecycle::Unloaded;
+                            }
+                        }
+                        if is_active {
+                            active_id = Some(id);
+                        }
+                    }
+                    if let Some(id) = active_id {
+                        state.active_tab = Some(id);
+                    }
+                } else {
+                    let urls = if config.initial_urls.is_empty() {
+                        vec![InternalPage::NewTab.url().to_string()]
+                    } else {
+                        config.initial_urls.clone()
+                    };
+                    for (idx, url) in urls.into_iter().enumerate() {
+                        state.open_tab(url, idx == 0);
+                    }
                 }
-            }
-            let _ = &mut cache;
-            (cache, None)
-        } else {
-            let cache = populate_initial_tabs_from_window(
-                &mut state,
-                &settings,
-                &config.session_path,
-                &config.initial_urls,
-                restored_window.as_ref(),
-            );
-            (cache, None)
-        };
+                let _ = &mut cache;
+                (cache, None)
+            } else {
+                let cache = populate_initial_tabs_from_window(
+                    &mut state,
+                    &settings,
+                    &config.session_path,
+                    &config.initial_urls,
+                    restored_window.as_ref(),
+                );
+                (cache, None)
+            };
+        let active_id_init = state.active_tab;
+        let startup_queued_ids: Vec<TabId> = state
+            .tabs
+            .iter()
+            .filter(|t| {
+                !t.is_internal()
+                    && !t.url.trim().is_empty()
+                    && t.lifecycle != TabLifecycle::Unloaded
+                    && Some(t.id) != active_id_init
+                    && Some(t.id) != pending_adopt_transfer_tab_id
+            })
+            .map(|t| t.id)
+            .collect();
+        if let Some(active_id) = active_id_init
+            && Some(active_id) != pending_adopt_transfer_tab_id
+            && let Some(active_tab) = state.tab_mut(active_id)
+            && !active_tab.is_internal()
+            && !active_tab.url.trim().is_empty()
+            && active_tab.lifecycle != TabLifecycle::Unloaded
+        {
+            active_tab.begin_engine_session();
+        }
+        let startup_load_queue = Rc::new(RefCell::new(StartupLoadQueue::new(startup_queued_ids)));
         let observed_history_revision = shared_history.lock().map(|g| g.revision).unwrap_or(1);
         let now_init = Instant::now();
         let mut initial_tab_favicons = HashMap::new();
@@ -1676,6 +1704,7 @@ impl VetraWindow {
             page_zoom: PageZoomPopupUiState::default(),
             sites_settings_ui: SitesSettingsUiState::new(initial_now),
             pending_adopt_transfer_tab: Rc::new(Cell::new(pending_adopt_transfer_tab_id)),
+            startup_load_queue,
             is_popup_window,
             nav_back_btn_bounds: Rc::new(RefCell::new(None)),
             nav_fwd_btn_bounds: Rc::new(RefCell::new(None)),

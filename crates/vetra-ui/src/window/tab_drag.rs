@@ -545,7 +545,7 @@ impl VetraWindow {
         let init_x = ((sx - anchor_x_px) as f32) / scale;
         let init_y = ((sy - anchor_y_px) as f32) / scale;
 
-        let Some((tab, favicon_img, _)) =
+        let Some((tab, favicon_img, _, live_in_engine)) =
             self.detach_tab_for_transfer_with_options(drag.tab_id, false, cx)
         else {
             return;
@@ -580,7 +580,7 @@ impl VetraWindow {
         let open_task = open_browser_window(
             hub.clone(),
             None,
-            Some(tab),
+            Some((tab, live_in_engine)),
             Vec::new(),
             resolved_initial_window,
             background_test,
@@ -920,15 +920,19 @@ impl VetraWindow {
         resume_drag: Option<(DetachedTabDragState, i32, i32)>,
         cx: &mut Context<Self>,
     ) {
-        let Some((mut tab, favicon_img, source_empty)) =
+        let Some((mut tab, favicon_img, source_empty, live_in_engine)) =
             self.detach_tab_for_transfer_with_options(tab_id, false, cx)
         else {
             return;
         };
-        let is_live_web = !tab.is_internal() && tab.lifecycle != TabLifecycle::Unloaded;
-        if is_live_web {
+        let is_loaded_web = !tab.is_internal() && tab.lifecycle != TabLifecycle::Unloaded;
+        if is_loaded_web {
             tab.lifecycle = TabLifecycle::Active;
-            let _ = self.engine.transfer_tab(tab_id, target_host);
+            if live_in_engine {
+                let _ = self.engine.transfer_tab(tab_id, target_host);
+            } else {
+                tab.begin_engine_session();
+            }
         }
 
         let source_close_handle = if source_empty {
@@ -1076,7 +1080,7 @@ impl VetraWindow {
             });
             // Flush queued `EngineOp::TransferTab` (`SetParent`) off-borrow BEFORE destroying the
             // emptied source window so Windows never destroys the reparented child CEF HWND.
-            if is_live_web {
+            if live_in_engine {
                 engine_for_flush.tick();
             }
             if let Some(close_handle) = source_close_handle {

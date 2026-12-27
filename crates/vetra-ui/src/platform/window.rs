@@ -2119,6 +2119,22 @@ pub(crate) fn apply_anonymous_window_privacy(hwnd_raw: usize) {
     }
 }
 
+pub(crate) fn hide_window_immediately_for_exit(hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    if hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SW_HIDE, ShowWindow};
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = hwnd_raw;
+}
+
 pub(crate) fn bring_restarted_window_to_front(hwnd_raw: usize) {
     #[cfg(target_os = "windows")]
     if hwnd_raw != 0 {
@@ -2542,6 +2558,41 @@ mod tests {
                 read_cloaked(),
                 0,
                 "expected DWMWA_CLOAKED == 0 after uncloaking"
+            );
+        }
+    }
+
+    #[test]
+    fn hide_window_immediately_for_exit_clears_visible_state_synchronously() {
+        use super::hide_window_immediately_for_exit;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+        ensure_test_window_classes();
+        unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                HOST_CLASS_NAME.as_ptr(),
+                HOST_CLASS_NAME.as_ptr(),
+                WS_POPUP | WS_VISIBLE,
+                -28_000,
+                -28_000,
+                200,
+                160,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "failed to create test HWND");
+            let _guard = DestroyHwndGuard(hwnd);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+
+            hide_window_immediately_for_exit(hwnd as usize);
+            assert_eq!(
+                IsWindowVisible(hwnd),
+                0,
+                "expected window to become hidden immediately upon exit commitment"
             );
         }
     }

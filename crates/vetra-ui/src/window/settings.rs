@@ -610,7 +610,7 @@ impl VetraWindow {
             self.open_close_confirm_dialog(window, cx);
             false
         } else if self.has_live_attached_web_tabs() {
-            let all_tabs: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
+            let all_tabs = ordered_tabs_for_window_close(&self.state.tabs, self.state.active_tab);
             self.begin_close_batch(all_tabs, CloseBatchKind::CloseWindow, cx);
             false
         } else {
@@ -621,6 +621,7 @@ impl VetraWindow {
     }
 
     pub(super) fn prepare_for_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.startup_load_queue.borrow_mut().clear();
         self.close_address_suggestions(true, cx);
         self.close_permission_prompt_popup(true, cx);
         self.close_js_dialog_immediately(cx);
@@ -640,11 +641,18 @@ impl VetraWindow {
         self.close_customize_toolbar_bar(cx);
         let close_now = Instant::now();
         let mine = self.current_window_session();
-        {
+        let defer_favicon_disk_flush = {
             let mut hub = self.window_hub.borrow_mut();
             hub.update_window_snapshot(self.host_id, mine);
+            hub.exiting_all || hub.windows.len() <= 1
+        };
+        if defer_favicon_disk_flush {
+            if self.favicons_dirty_since.take().is_some() {
+                self.stage_unsaved_favicons_snapshot(close_now);
+            }
+        } else {
+            self.sync_favicons_persistence(close_now, true);
         }
-        self.sync_favicons_persistence(close_now, true);
     }
 
     pub(super) fn open_new_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -695,7 +703,7 @@ impl VetraWindow {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_new_regular_window(
         &mut self,
-        adopted_tab: Option<Tab>,
+        adopted_tab: Option<(Tab, bool)>,
         initial_urls: Vec<String>,
         focus_window: bool,
         focus_address_bar: bool,
@@ -865,7 +873,8 @@ impl VetraWindow {
                 continue;
             };
             if next_host == self.host_id {
-                let all_tabs: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
+                let all_tabs =
+                    ordered_tabs_for_window_close(&self.state.tabs, self.state.active_tab);
                 self.begin_close_batch(all_tabs, CloseBatchKind::ExitApproval, cx);
                 return;
             }
@@ -873,7 +882,8 @@ impl VetraWindow {
             let weak_self = cx.entity().downgrade();
             cx.spawn(async move |_, cx| {
                 let updated = handle.update(cx, |view, _, cx| {
-                    let all_tabs: Vec<TabId> = view.state.tabs.iter().map(|t| t.id).collect();
+                    let all_tabs =
+                        ordered_tabs_for_window_close(&view.state.tabs, view.state.active_tab);
                     view.begin_close_batch(all_tabs, CloseBatchKind::ExitApproval, cx);
                 });
                 if updated.is_err() {
@@ -901,6 +911,7 @@ impl VetraWindow {
                 true
             } else {
                 hub.exiting_all = true;
+                hub.acquire_shutdown_guard();
                 false
             }
         };
@@ -921,14 +932,25 @@ impl VetraWindow {
         let hub_for_exit = self.window_hub.clone();
         cx.spawn(async move |_, cx| {
             let mut snapshots = Vec::with_capacity(all_windows.len());
+            let mut hwnds_to_hide = Vec::with_capacity(all_windows.len());
             for (hid, handle) in &all_windows {
-                if let Ok(snap) = handle.update(cx, |view, win, cx| {
+                if let Ok((hwnd_raw, snap)) = handle.update(cx, |view, win, cx| {
                     view.exit_approved_tabs.clear();
                     view.prepare_for_window_close(win, cx);
-                    view.current_window_session()
+                    (
+                        view.window_hwnd.load(Ordering::Relaxed),
+                        view.current_window_session(),
+                    )
                 }) {
+                    if hwnd_raw != 0 {
+                        hwnds_to_hide.push(hwnd_raw);
+                    }
                     snapshots.push((*hid, snap));
                 }
+            }
+            for &hwnd_raw in &hwnds_to_hide {
+                quiesce_removed_gpui_hwnd(hwnd_raw);
+                hide_window_immediately_for_exit(hwnd_raw);
             }
             {
                 let mut hub = hub_for_exit.borrow_mut();

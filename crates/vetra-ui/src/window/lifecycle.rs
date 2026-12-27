@@ -551,6 +551,9 @@ impl VetraWindow {
                     can_go_back: _engine_can_go_back,
                     can_go_forward: _engine_can_go_forward,
                 } => {
+                    self.startup_load_queue
+                        .borrow_mut()
+                        .on_tab_loading_state_changed(tab_id, is_loading, Instant::now());
                     if let Some(tab) = self.state.tab_mut(tab_id)
                         && !tab.is_internal()
                         && tab.lifecycle != TabLifecycle::Unloaded
@@ -855,6 +858,7 @@ impl VetraWindow {
                     if self.active_before_unload_tab == Some(tab_id) {
                         self.active_before_unload_tab = None;
                         self.dismiss_modal_confirm_dialog(cx);
+                        needs_redraw = true;
                     }
                     let is_auto_waiting = self.active_close_batch.as_ref().is_some_and(|b| {
                         b.kind == CloseBatchKind::AutoUnloadIdleTabs
@@ -866,6 +870,7 @@ impl VetraWindow {
                         }
                         self.finalize_unload_batch_tabs(&[tab_id], None, true, cx);
                         self.advance_close_batch(cx);
+                        needs_redraw = true;
                     } else if self
                         .active_close_batch
                         .as_ref()
@@ -878,8 +883,8 @@ impl VetraWindow {
                         self.advance_close_batch(cx);
                     } else {
                         self.finalize_close_tab(tab_id, cx);
+                        needs_redraw = true;
                     }
-                    needs_redraw = true;
                 }
                 EngineEvent::PopupCreated {
                     source_tab_id,
@@ -917,7 +922,7 @@ impl VetraWindow {
                             tab.lifecycle = TabLifecycle::Active;
                             tab.begin_engine_session();
                             self.open_new_regular_window(
-                                Some(tab),
+                                Some((tab, true)),
                                 Vec::new(),
                                 true,
                                 false,
@@ -968,7 +973,7 @@ impl VetraWindow {
                                     tab.lifecycle = TabLifecycle::Active;
                                     tab.begin_engine_session();
                                     self.open_new_regular_window(
-                                        Some(tab),
+                                        Some((tab, true)),
                                         Vec::new(),
                                         eff_activate,
                                         false,
@@ -1185,6 +1190,7 @@ impl VetraWindow {
         // 4. Advance active awake clock (excluding OS sleep/hibernation gaps) and run periodic
         //    idle tab unload sweeps once per awake minute through the shared beforeunload pipeline.
         let now = Instant::now();
+        self.advance_startup_load_queue(now);
         let awake_now = self.awake_clock.tick(now);
         self.state.set_awake_elapsed(awake_now);
 

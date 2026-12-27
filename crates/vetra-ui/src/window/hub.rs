@@ -18,10 +18,14 @@ const CURSOR_POLL_MIN_INTERVAL: Duration = Duration::from_millis(12);
 
 pub(super) fn resolve_pump_max_interval(
     any_window_animating: bool,
+    has_active_close_batch: bool,
     boost_until: Option<Instant>,
     now: Instant,
 ) -> Duration {
-    if any_window_animating || boost_until.is_some_and(|until| now < until) {
+    if any_window_animating
+        || has_active_close_batch
+        || boost_until.is_some_and(|until| now < until)
+    {
         FAST_ANIMATION_PUMP_INTERVAL
     } else {
         IDLE_PUMP_INTERVAL
@@ -230,6 +234,7 @@ pub(super) struct ExitAllBatch {
 pub(super) struct WindowHub {
     pub(super) shared_engine: Rc<dyn WebEngine>,
     pub(super) restart_requested: Arc<AtomicBool>,
+    pub(super) shutdown_guard: Arc<Mutex<Option<vetra_core::ProfileShutdownGuard>>>,
     pub(super) unsaved_session: Arc<Mutex<Option<SavedSession>>>,
     pub(super) unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
     pub(super) shared_history: Arc<Mutex<SharedHistoryStore>>,
@@ -253,6 +258,17 @@ pub(super) struct WindowHub {
 }
 
 impl WindowHub {
+    pub(super) fn acquire_shutdown_guard(&self) {
+        let Some(dir) = self.config.session_path.parent() else {
+            return;
+        };
+        if let Ok(mut slot) = self.shutdown_guard.lock()
+            && slot.is_none()
+        {
+            *slot = vetra_core::ProfileShutdownGuard::acquire(dir);
+        }
+    }
+
     pub(super) fn bump_ui_animation_boost(&mut self, now: Instant) {
         let candidate = now + UI_ANIMATION_BOOST_HOLD;
         self.ui_animation_boost_until = Some(match self.ui_animation_boost_until {
@@ -450,7 +466,7 @@ pub(super) fn plan_startup_insert_after(
 pub(super) fn open_browser_window(
     hub: Rc<RefCell<WindowHub>>,
     restored_window: Option<SavedWindowSession>,
-    adopted_tab: Option<Tab>,
+    adopted_tab: Option<(Tab, bool)>,
     initial_urls: Vec<String>,
     resolved_initial_window: ResolvedInitialWindow,
     background_test: bool,
@@ -684,6 +700,9 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     let quitting_for_app = quitting.clone();
     let restart_requested = Arc::new(AtomicBool::new(false));
     let restart_for_app = restart_requested.clone();
+    let shutdown_guard: Arc<Mutex<Option<vetra_core::ProfileShutdownGuard>>> =
+        Arc::new(Mutex::new(None));
+    let shutdown_guard_for_app = shutdown_guard.clone();
     let unsaved_session: Arc<Mutex<Option<SavedSession>>> = Arc::new(Mutex::new(None));
     let unsaved_for_app = unsaved_session.clone();
     let session_path_after_run = config.session_path.clone();
@@ -726,6 +745,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         let hub = Rc::new(RefCell::new(WindowHub {
             shared_engine: engine_for_app.clone(),
             restart_requested: restart_for_app.clone(),
+            shutdown_guard: shutdown_guard_for_app,
             unsaved_session: unsaved_for_app.clone(),
             unsaved_favicons: unsaved_favicons_for_app.clone(),
             shared_history: shared_history_for_app.clone(),
@@ -842,6 +862,9 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                         inner.save_session_now(to_save);
                     }
                 }
+                if inner.windows.is_empty() {
+                    inner.acquire_shutdown_guard();
+                }
                 (
                     entry,
                     inner.windows.len(),
@@ -850,6 +873,9 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                 )
             };
             quiesce_removed_gpui_hwnd(removed.hwnd_raw);
+            if remaining_browser_windows == 0 {
+                hide_window_immediately_for_exit(removed.hwnd_raw);
+            }
             let _ = shared_engine.detach_host(removed.host_id);
             info!(
                 host_id = ?removed.host_id,
@@ -909,8 +935,9 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                     Arc<AtomicBool>,
                     Vec<usize>,
                 );
-                let (targets, any_animating, boost_until): (
+                let (targets, any_animating, any_close_batch, boost_until): (
                     Vec<PumpWindowTarget>,
+                    bool,
                     bool,
                     Option<Instant>,
                 ) = cx.update(|app| {
@@ -925,6 +952,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                     }
                     let boost_until = inner.ui_animation_boost_until;
                     let mut any_anim = false;
+                    let mut any_batch = inner.exiting_all || inner.exit_all_batch.is_some();
                     let targets = inner
                         .windows
                         .iter()
@@ -934,6 +962,11 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                                 .read_with(app, |view, _| {
                                     if view.is_ui_animating(reduce_motion) {
                                         any_anim = true;
+                                    }
+                                    if view.active_close_batch.is_some()
+                                        && view.active_before_unload_tab.is_none()
+                                    {
+                                        any_batch = true;
                                     }
                                     let mut popups =
                                         Vec::with_capacity(view.active_popup_hwnds.len() + 5);
@@ -977,10 +1010,15 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                                 .ok()
                         })
                         .collect();
-                    (targets, any_anim, boost_until)
+                    (targets, any_anim, any_batch, boost_until)
                 });
                 let now_poll = Instant::now();
-                max_pump_interval = resolve_pump_max_interval(any_animating, boost_until, now_poll);
+                max_pump_interval = resolve_pump_max_interval(
+                    any_animating,
+                    any_close_batch,
+                    boost_until,
+                    now_poll,
+                );
                 if max_pump_interval == FAST_ANIMATION_PUMP_INTERVAL {
                     if high_res_timer_guard.is_none() {
                         high_res_timer_guard = Some(HighResTimerGuard::acquire());
@@ -1290,6 +1328,9 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     flush_unsaved_favicons_slot(&unsaved_favicons, &favicons_path_after_run);
     flush_shared_history_slot(&shared_history, &history_path_after_run);
     engine_rc.shutdown();
+    if let Ok(mut guard) = shutdown_guard.lock() {
+        let _ = guard.take();
+    }
     if restart_requested.load(Ordering::Acquire) {
         spawn_detached_restart();
     }

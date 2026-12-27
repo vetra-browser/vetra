@@ -50,6 +50,19 @@ pub(super) fn should_reload_button_click_ignore_cache(event: &gpui::ClickEvent) 
 
 impl VetraWindow {
     pub(super) fn sync_active_tab_with_engine(&mut self) {
+        if let Some(active_id) = self.state.active_tab
+            && self
+                .startup_load_queue
+                .borrow_mut()
+                .promote_on_activate(active_id, Instant::now())
+            && let Some(tab) = self.state.tab_mut(active_id)
+        {
+            debug!(
+                tab_id = ?active_id,
+                "Promoted startup-queued tab on active sync"
+            );
+            tab.begin_engine_session();
+        }
         sync_active_tab_to_engine(
             &self.state,
             self.engine.as_ref(),
@@ -77,6 +90,19 @@ impl VetraWindow {
                     || b.approved.contains(&id))
         }) {
             self.cancel_close_batch(cx);
+        }
+        if !is_tab_already_active(&self.state, id)
+            && self
+                .startup_load_queue
+                .borrow_mut()
+                .promote_on_activate(id, Instant::now())
+            && let Some(tab) = self.state.tab_mut(id)
+        {
+            debug!(
+                tab_id = ?id,
+                "Promoted startup-queued tab on user activation"
+            );
+            tab.begin_engine_session();
         }
         let outcome = TabSwitchCtx {
             state: &mut self.state,
@@ -737,7 +763,8 @@ impl VetraWindow {
         if let Some(slot) = self.tab_active_visit.get_mut(&tab_id) {
             slot.2 = true;
         }
-        if is_unloaded {
+        let was_startup_queued = self.startup_load_queue.borrow_mut().remove(tab_id);
+        if is_unloaded || was_startup_queued {
             if let Some(tab) = self.state.tab_mut(tab_id) {
                 tab.begin_engine_session();
             }
@@ -843,6 +870,7 @@ impl VetraWindow {
                 continue;
             }
             if self.state.unload_tab(id) {
+                self.startup_load_queue.borrow_mut().remove(id);
                 self.fullscreen.forget_tab(id);
                 let _ = self.engine.unload_tab(id);
                 unloaded.push(id);
@@ -910,6 +938,7 @@ impl VetraWindow {
 
     pub(super) fn is_live_attached_web_tab(&self, id: TabId) -> bool {
         *self.host_attached.borrow()
+            && !self.is_tab_queued_for_startup_load(id)
             && self
                 .state
                 .tabs
@@ -920,11 +949,11 @@ impl VetraWindow {
 
     pub(super) fn has_live_attached_web_tabs(&self) -> bool {
         *self.host_attached.borrow()
-            && self
-                .state
-                .tabs
-                .iter()
-                .any(|t| !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded)
+            && self.state.tabs.iter().any(|t| {
+                !t.is_internal()
+                    && t.lifecycle != TabLifecycle::Unloaded
+                    && !self.is_tab_queued_for_startup_load(t.id)
+            })
     }
 
     pub(super) fn request_close_window(&mut self, cx: &mut Context<Self>) {
@@ -940,7 +969,7 @@ impl VetraWindow {
             self.close_current_window(false, cx);
             return;
         }
-        let all_tabs: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
+        let all_tabs = ordered_tabs_for_window_close(&self.state.tabs, self.state.active_tab);
         self.begin_close_batch(all_tabs, CloseBatchKind::CloseWindow, cx);
     }
 
@@ -1094,6 +1123,7 @@ impl VetraWindow {
         }
         let prev_active = self.state.active_tab;
         for id in &existing {
+            self.startup_load_queue.borrow_mut().remove(*id);
             self.record_closing_tab(*id);
             self.tab_active_visit.remove(id);
             self.tab_favicons.remove(id);
@@ -1190,7 +1220,7 @@ impl VetraWindow {
         &mut self,
         tab_id: TabId,
         cx: &mut Context<Self>,
-    ) -> Option<(Tab, Option<Arc<RenderImage>>, bool)> {
+    ) -> Option<(Tab, Option<Arc<RenderImage>>, bool, bool)> {
         self.detach_tab_for_transfer_with_options(tab_id, true, cx)
     }
 
@@ -1199,8 +1229,9 @@ impl VetraWindow {
         tab_id: TabId,
         fade_out_ghost: bool,
         cx: &mut Context<Self>,
-    ) -> Option<(Tab, Option<Arc<RenderImage>>, bool)> {
+    ) -> Option<(Tab, Option<Arc<RenderImage>>, bool, bool)> {
         let idx = self.state.tabs.iter().position(|t| t.id == tab_id)?;
+        let was_startup_queued = self.startup_load_queue.borrow_mut().remove(tab_id);
         let will_remain_open = self.state.tabs.len() > 1;
         let old_strip = (self.settings.animations && will_remain_open)
             .then(|| self.compute_settled_tab_strip_slots())
@@ -1248,9 +1279,11 @@ impl VetraWindow {
             }
         }
 
+        let live_in_engine =
+            !tab.is_internal() && tab.lifecycle != TabLifecycle::Unloaded && !was_startup_queued;
         self.stage_unsaved_session_snapshot(Instant::now());
         cx.notify();
-        Some((tab, favicon_img, window_empty))
+        Some((tab, favicon_img, window_empty, live_in_engine))
     }
 
     pub(super) fn move_tab_to_window(
@@ -1273,15 +1306,20 @@ impl VetraWindow {
         let Some((target_handle, target_hwnd)) = target_entry else {
             return;
         };
-        let Some((mut tab, favicon_img, source_empty)) = self.detach_tab_for_transfer(tab_id, cx)
+        let Some((mut tab, favicon_img, source_empty, live_in_engine)) =
+            self.detach_tab_for_transfer(tab_id, cx)
         else {
             return;
         };
 
-        let is_live_web = !tab.is_internal() && tab.lifecycle != TabLifecycle::Unloaded;
-        if is_live_web {
+        let is_loaded_web = !tab.is_internal() && tab.lifecycle != TabLifecycle::Unloaded;
+        if is_loaded_web {
             tab.lifecycle = TabLifecycle::Active;
-            let _ = self.engine.transfer_tab(tab_id, target_host);
+            if live_in_engine {
+                let _ = self.engine.transfer_tab(tab_id, target_host);
+            } else {
+                tab.begin_engine_session();
+            }
         }
 
         let target_tab_id = tab.id;
@@ -1338,7 +1376,8 @@ impl VetraWindow {
         if let Some(win) = main_window {
             self.refresh_tracked_window_placement(win, cx);
         }
-        let Some((tab, _favicon_img, _)) = self.detach_tab_for_transfer(tab_id, cx) else {
+        let Some((tab, _favicon_img, _, live_in_engine)) = self.detach_tab_for_transfer(tab_id, cx)
+        else {
             return;
         };
         let background_test = is_background_test_mode();
@@ -1361,7 +1400,7 @@ impl VetraWindow {
         open_browser_window(
             hub,
             None,
-            Some(tab),
+            Some((tab, live_in_engine)),
             Vec::new(),
             resolved_initial_window,
             background_test,
@@ -1543,13 +1582,7 @@ impl VetraWindow {
     }
 
     pub(super) fn close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
-        let should_defer = self
-            .state
-            .tabs
-            .iter()
-            .find(|t| t.id == id)
-            .is_some_and(|t| !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded)
-            && *self.host_attached.borrow();
+        let should_defer = self.is_live_attached_web_tab(id);
         if should_defer {
             let _ = self.engine.request_close_tab(id);
             return;
@@ -1559,6 +1592,7 @@ impl VetraWindow {
 
     pub(super) fn finalize_close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
         self.shortcut_edit = ShortcutEditState::Idle;
+        self.startup_load_queue.borrow_mut().remove(id);
         self.record_closing_tab(id);
         self.tab_active_visit.remove(&id);
         self.tab_favicons.remove(&id);
@@ -1591,6 +1625,20 @@ impl VetraWindow {
         }
         .close_and_sync_with_policy(id, self.settings.auto_load_unloaded_tabs);
         if let Some(outcome) = outcome {
+            if outcome.switched
+                && let Some(active_id) = self.state.active_tab
+                && self
+                    .startup_load_queue
+                    .borrow_mut()
+                    .promote_on_activate(active_id, Instant::now())
+                && let Some(tab) = self.state.tab_mut(active_id)
+            {
+                debug!(
+                    tab_id = ?active_id,
+                    "Promoted startup-queued tab after closing active tab"
+                );
+                tab.begin_engine_session();
+            }
             self.flush_closed_tabs_to_hub();
             self.reconcile_content_fullscreen_with_active_tab();
             if !outcome.script_commands.is_empty() {
@@ -1628,9 +1676,14 @@ impl VetraWindow {
     }
 
     pub(super) fn close_current_window(&self, from_last_tab: bool, cx: &mut Context<Self>) {
-        let handle = {
+        let (handle, is_last_window) = {
             let mut hub = self.window_hub.borrow_mut();
-            hub.windows
+            let is_last = hub.windows.len() <= 1;
+            if is_last {
+                hub.acquire_shutdown_guard();
+            }
+            let h = hub
+                .windows
                 .iter_mut()
                 .find(|entry| entry.host_id == self.host_id)
                 .map(|entry| {
@@ -1638,13 +1691,24 @@ impl VetraWindow {
                         entry.closed_via_last_tab = true;
                     }
                     entry.handle
-                })
+                });
+            (h, is_last)
         };
         if let Some(handle) = handle {
             cx.spawn(async move |_, cx| {
+                let mut hwnd_to_hide = 0usize;
                 let _ = handle.update(cx, |this, win, cx| {
                     this.close_close_confirm_dialog(cx);
                     this.prepare_for_window_close(win, cx);
+                    hwnd_to_hide = this.window_hwnd.load(Ordering::Relaxed);
+                });
+                if hwnd_to_hide != 0 {
+                    quiesce_removed_gpui_hwnd(hwnd_to_hide);
+                    if is_last_window {
+                        hide_window_immediately_for_exit(hwnd_to_hide);
+                    }
+                }
+                let _ = handle.update(cx, |_, win, _| {
                     remove_gpui_window_cleanly(win);
                 });
             })
@@ -1659,6 +1723,7 @@ impl VetraWindow {
         mut cx: Option<&mut App>,
     ) {
         self.select_state.dismiss();
+        self.startup_load_queue.borrow_mut().remove(tab_id);
         if let Some(slot) = self.tab_active_visit.get_mut(&tab_id) {
             slot.2 = true;
         }

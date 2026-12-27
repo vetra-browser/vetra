@@ -6,15 +6,15 @@ impl VetraWindow {
         let host_attached = self.host_attached.clone();
         let host_id = self.host_id;
         let pending_adopt_transfer_tab = self.pending_adopt_transfer_tab.clone();
+        let startup_load_queue = self.startup_load_queue.clone();
         let last_viewport = self.last_viewport.clone();
         let viewport_guard = self.viewport_guard.clone();
         let pending_paint_flush = self.pending_paint_flush.clone();
         let active_tab = self.state.active_tab().cloned();
         let adopt_skip_id = pending_adopt_transfer_tab.get();
-        let initial_loaded_web_tabs: Vec<(TabId, String)> = if !*self.host_attached.borrow() {
-            self.state
-                .tabs
-                .iter()
+        let initial_active_web_tab: Option<(TabId, String)> = if !*self.host_attached.borrow() {
+            active_tab
+                .as_ref()
                 .filter(|t| {
                     !t.is_internal()
                         && !t.url.trim().is_empty()
@@ -22,9 +22,8 @@ impl VetraWindow {
                         && Some(t.id) != adopt_skip_id
                 })
                 .map(|t| (t.id, t.url.clone()))
-                .collect()
         } else {
-            Vec::new()
+            None
         };
         let active_internal = active_tab.as_ref().and_then(|t| t.internal_page());
         let active_unloaded_web = active_tab
@@ -90,18 +89,21 @@ impl VetraWindow {
                                             warn!(%err, "transfer_tab failed on adopt");
                                         }
                                     }
-                                    for (tab_id, tab_url) in &initial_loaded_web_tabs {
+                                    if let Some((tab_id, ref tab_url)) = initial_active_web_tab {
                                         debug!(
                                             ?tab_id,
                                             url = %tab_url,
-                                            "Ensuring initial non-unloaded tab loaded"
+                                            "Ensuring initial active tab loaded"
                                         );
                                         if let Err(err) =
-                                            engine_rc.ensure_tab_loaded(*tab_id, tab_url)
+                                            engine_rc.ensure_tab_loaded(tab_id, tab_url)
                                         {
                                             warn!(%err, "ensure_tab_loaded failed");
                                         }
                                     }
+                                    let prio_id =
+                                        initial_active_web_tab.as_ref().map(|(id, _)| *id);
+                                    startup_load_queue.borrow_mut().arm(prio_id, Instant::now());
                                     if let Some(ref tab) = active_tab {
                                         if tab.is_internal()
                                             || tab.url.trim().is_empty()

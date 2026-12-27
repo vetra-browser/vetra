@@ -5048,21 +5048,27 @@ fn pump_frame_pacing_boosts_during_active_animations_and_relaxes_when_idle() {
 
     let t0 = Instant::now();
     assert_eq!(
-        resolve_pump_max_interval(false, None, t0),
+        resolve_pump_max_interval(false, false, None, t0),
         IDLE_PUMP_INTERVAL
     );
     assert_eq!(
-        resolve_pump_max_interval(true, None, t0),
+        resolve_pump_max_interval(true, false, None, t0),
         FAST_ANIMATION_PUMP_INTERVAL
+    );
+    assert_eq!(
+        resolve_pump_max_interval(false, true, None, t0),
+        FAST_ANIMATION_PUMP_INTERVAL,
+        "active sequential close/exit batch must boost pump & 1ms timer resolution so <1ms IPC replies never sleep 15.6ms"
     );
 
     let boost_until = Some(t0 + UI_ANIMATION_BOOST_HOLD);
     assert_eq!(
-        resolve_pump_max_interval(false, boost_until, t0 + Duration::from_millis(120)),
+        resolve_pump_max_interval(false, false, boost_until, t0 + Duration::from_millis(120)),
         FAST_ANIMATION_PUMP_INTERVAL
     );
     assert_eq!(
         resolve_pump_max_interval(
+            false,
             false,
             boost_until,
             t0 + UI_ANIMATION_BOOST_HOLD + Duration::from_millis(5)

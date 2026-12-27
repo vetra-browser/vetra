@@ -296,6 +296,7 @@ impl VetraWindow {
                 BrowserCommand::UnloadInactiveTabs => {
                     let unloaded = self.state.unload_all_inactive();
                     for id in &unloaded {
+                        self.startup_load_queue.borrow_mut().remove(*id);
                         self.fullscreen.forget_tab(*id);
                         let _ = self.engine.unload_tab(*id);
                     }
@@ -323,19 +324,12 @@ impl VetraWindow {
                 BrowserCommand::CloseActiveTab => {
                     if let Some(active) = self.state.active_tab {
                         self.select_state.dismiss();
-                        let should_defer = self
-                            .state
-                            .tabs
-                            .iter()
-                            .find(|t| t.id == active)
-                            .is_some_and(|t| {
-                                !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded
-                            })
-                            && *self.host_attached.borrow();
+                        let should_defer = self.is_live_attached_web_tab(active);
                         if should_defer {
                             let _ = self.engine.request_close_tab(active);
                             continue;
                         }
+                        self.startup_load_queue.borrow_mut().remove(active);
                         if self.state.tabs.len() <= 1 {
                             let _ = self.engine.unload_tab(active);
                             self.pending_close_window = true;

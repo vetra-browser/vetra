@@ -1420,7 +1420,7 @@ impl VetraWindow {
         open_browser_window(
             hub,
             None,
-            adopted_tab,
+            adopted_tab.map(|t| (t, true)),
             initial_urls,
             resolved_initial_window,
             background_test,
