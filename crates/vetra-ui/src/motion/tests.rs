@@ -1166,3 +1166,48 @@ fn modal_motion_reopen_keeps_settled_open_modal_flicker_free_and_reverses_mid_ex
     let reopened = modal.step(now, false);
     assert!((reopened.phase - 1.0).abs() < 1e-4 && !reopened.animating && !reopened.should_close);
 }
+
+#[test]
+fn inline_width_spring_mounts_at_target_then_morphs_smoothly_across_label_changes() {
+    let mut now = Instant::now();
+    let mut ws = InlineWidthSpringState::new();
+
+    // First appearance while opening locks immediately onto target width (`52.0`) so
+    // `AnimatedHorizontalReveal` handles the `0 -> width` entrance without double-springing.
+    assert_eq!(ws.step(52.0, now, false), (52.0, true));
+
+    // After an idle pause, stepping from "90%" (`52.0`) to "110%" (`59.0`) caps first-frame `dt`
+    // and smoothly interpolates toward `59.0` without overshoot.
+    now += Duration::from_secs(3);
+    let (w1, settled1) = ws.step(59.0, now, false);
+    assert!(
+        !settled1 && w1 > 52.0 && w1 < 59.0,
+        "expected smooth first step between 52 and 59, got w1={w1}, settled={settled1}"
+    );
+    let mut prev = w1;
+    let mut final_settled = false;
+    for _ in 0..24 {
+        now += Duration::from_millis(16);
+        let (w, settled) = ws.step(59.0, now, false);
+        assert!(
+            w >= prev - 0.01 && w <= 59.05,
+            "width must increase monotonically without overshoot: prev={prev}, cur={w}"
+        );
+        prev = w;
+        if settled {
+            final_settled = true;
+            assert!((w - 59.0).abs() < 1e-3);
+            break;
+        }
+    }
+    assert!(
+        final_settled,
+        "InlineWidthSpringState must settle within ~380ms"
+    );
+
+    // Resetting when the pill finishes closing allows the next open at a different width (`64.0`)
+    // to mount cleanly at `64.0` without sliding from the old `59.0`.
+    ws.reset();
+    now += Duration::from_secs(1);
+    assert_eq!(ws.step(64.0, now, false), (64.0, true));
+}

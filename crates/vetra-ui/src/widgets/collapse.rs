@@ -59,16 +59,13 @@ pub fn disclosure_header_fill(
     }
 }
 
-pub(super) struct BoundsProbe {
+pub struct BoundsProbe {
     inner: Option<AnyElement>,
     on_bounds: Box<dyn Fn(Bounds<Pixels>)>,
 }
 
 impl BoundsProbe {
-    pub(super) fn new(
-        inner: impl IntoElement,
-        on_bounds: impl Fn(Bounds<Pixels>) + 'static,
-    ) -> Self {
+    pub fn new(inner: impl IntoElement, on_bounds: impl Fn(Bounds<Pixels>) + 'static) -> Self {
         Self {
             inner: Some(inner.into_any_element()),
             on_bounds: Box::new(on_bounds),
@@ -325,6 +322,7 @@ pub struct AnimatedHorizontalReveal {
     id: ElementId,
     open: bool,
     leading_gap_px: f32,
+    known_width_px: Option<f32>,
     animate_on_mount: bool,
     on_settled_closed: Option<Box<dyn FnOnce()>>,
     builder: Option<Box<dyn FnOnce() -> AnyElement>>,
@@ -340,6 +338,7 @@ impl AnimatedHorizontalReveal {
             id: id.into(),
             open,
             leading_gap_px: 0.0,
+            known_width_px: None,
             animate_on_mount: false,
             on_settled_closed: None,
             builder: Some(Box::new(move || builder().into_any_element())),
@@ -348,6 +347,13 @@ impl AnimatedHorizontalReveal {
 
     pub fn leading_gap_px(mut self, gap_px: f32) -> Self {
         self.leading_gap_px = gap_px.max(0.0);
+        self
+    }
+
+    pub fn known_width_px(mut self, width_px: f32) -> Self {
+        if width_px.is_finite() && width_px > 0.5 {
+            self.known_width_px = Some(width_px);
+        }
         self
     }
 
@@ -384,6 +390,7 @@ impl Element for AnimatedHorizontalReveal {
         let reduce_motion = cx.reduce_motion();
         let open = self.open;
         let leading_gap_px = self.leading_gap_px;
+        let known_width_px = self.known_width_px;
         let animate_on_mount = self.animate_on_mount;
 
         window.with_element_state(
@@ -397,6 +404,9 @@ impl Element for AnimatedHorizontalReveal {
                         Rc::new(Cell::new(None)),
                     )
                 });
+                if let Some(w) = known_width_px {
+                    cell.set(Some(w));
+                }
                 let frame = motion.step(open, cell.get(), now, reduce_motion);
                 if !frame.settled {
                     window.request_animation_frame();
@@ -427,7 +437,8 @@ impl Element for AnimatedHorizontalReveal {
                     inner_div = inner_div.pl(px(leading_gap_px));
                 }
                 if !frame.settled {
-                    inner_div = inner_div.opacity(frame.phase.clamp(0.0, 1.0));
+                    let p = frame.phase.clamp(0.0, 1.0);
+                    inner_div = inner_div.opacity(p * p * (3.0 - 2.0 * p));
                 }
                 let cell_probe = cell.clone();
                 let probed = BoundsProbe::new(inner_div.child(content), move |b| {

@@ -1186,3 +1186,116 @@ impl TabScrollButtonsState {
         (left_op, right_op)
     }
 }
+
+const INLINE_WIDTH_CHANGE_THRESHOLD_PX: f32 = 0.25;
+const INLINE_WIDTH_SETTLE_POS_EPSILON_PX: f32 = 0.25;
+const INLINE_WIDTH_SETTLE_VEL_EPSILON_PX: f32 = 3.0;
+
+/// Critically damped horizontal width spring for live inline pills/badges (such as the address-bar
+/// zoom percentage and blocked-popup count badges) so digit/count changes morph smoothly in place
+/// without snapping width, while mounting directly at target width when opening from closed.
+#[derive(Clone, Debug)]
+pub struct InlineWidthSpringState {
+    target_width_px: Option<f32>,
+    spring: SpringState,
+    settled: bool,
+    was_animating: bool,
+    updated_at: Instant,
+}
+
+impl Default for InlineWidthSpringState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InlineWidthSpringState {
+    pub fn new() -> Self {
+        Self {
+            target_width_px: None,
+            spring: SpringState::default(),
+            settled: true,
+            was_animating: false,
+            updated_at: Instant::now(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.target_width_px = None;
+        self.spring = SpringState::default();
+        self.settled = true;
+        self.was_animating = false;
+    }
+
+    pub fn step(&mut self, target_width_px: f32, now: Instant, reduce_motion: bool) -> (f32, bool) {
+        let target_w = target_width_px.max(0.0);
+        if reduce_motion {
+            self.target_width_px = Some(target_w);
+            self.spring = SpringState {
+                position: target_w,
+                velocity: 0.0,
+            };
+            self.settled = true;
+            self.was_animating = false;
+            self.updated_at = now;
+            return (target_w, true);
+        }
+
+        let Some(prev_target) = self.target_width_px else {
+            self.target_width_px = Some(target_w);
+            self.spring = SpringState {
+                position: target_w,
+                velocity: 0.0,
+            };
+            self.settled = true;
+            self.was_animating = false;
+            self.updated_at = now;
+            return (target_w, true);
+        };
+
+        if (target_w - prev_target).abs() > INLINE_WIDTH_CHANGE_THRESHOLD_PX {
+            self.target_width_px = Some(target_w);
+            self.settled = false;
+        } else {
+            self.target_width_px = Some(target_w);
+            if self.settled {
+                self.spring.position = target_w;
+            }
+        }
+
+        if !self.settled {
+            let raw_dt = now
+                .saturating_duration_since(self.updated_at)
+                .as_secs_f32()
+                .min(0.05);
+            let dt = if self.was_animating {
+                raw_dt
+            } else {
+                raw_dt.min(1.0 / 60.0)
+            };
+            self.updated_at = now;
+            let cfg = spring_for_duration_ms(150, 1.0).unwrap_or_else(effects_standard_spring);
+            if dt > 0.0 {
+                self.spring = cfg.step(self.spring, target_w, dt);
+            }
+            if dt > 0.0
+                && (self.spring.position - target_w).abs() <= INLINE_WIDTH_SETTLE_POS_EPSILON_PX
+                && self.spring.velocity.abs() <= INLINE_WIDTH_SETTLE_VEL_EPSILON_PX
+            {
+                self.spring = SpringState {
+                    position: target_w,
+                    velocity: 0.0,
+                };
+                self.settled = true;
+                self.was_animating = false;
+                return (target_w, true);
+            }
+            self.was_animating = true;
+            return (self.spring.position.max(0.0), false);
+        }
+
+        self.updated_at = now;
+        self.was_animating = false;
+        (target_w, true)
+    }
+}

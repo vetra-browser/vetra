@@ -55,6 +55,8 @@ pub enum IconGlyph {
     Monitor,
     PopupBlocked,
     ExternalLink,
+    ZoomIn,
+    ZoomOut,
 }
 
 impl IconGlyph {
@@ -104,6 +106,8 @@ impl IconGlyph {
         Self::Monitor,
         Self::PopupBlocked,
         Self::ExternalLink,
+        Self::ZoomIn,
+        Self::ZoomOut,
     ];
 
     pub const fn cache_key(self) -> &'static str {
@@ -153,6 +157,8 @@ impl IconGlyph {
             Self::Monitor => "vetra://icons/monitor.svg",
             Self::PopupBlocked => "vetra://icons/popup-blocked.svg",
             Self::ExternalLink => "vetra://icons/external-link.svg",
+            Self::ZoomIn => "vetra://icons/zoom-in.svg",
+            Self::ZoomOut => "vetra://icons/zoom-out.svg",
         }
     }
 
@@ -203,6 +209,8 @@ impl IconGlyph {
             Self::Monitor => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>"##,
             Self::PopupBlocked => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/><path d="M3 9h10"/><path d="m21 3-5 5"/><path d="m16 3 5 5"/></svg>"##,
             Self::ExternalLink => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>"##,
+            Self::ZoomIn => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="11" x2="11" y1="8" y2="14"/><line x1="8" x2="14" y1="11" y2="11"/></svg>"##,
+            Self::ZoomOut => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="8" x2="14" y1="11" y2="11"/></svg>"##,
         }
     }
 }

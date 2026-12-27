@@ -736,7 +736,7 @@ impl RenderOnce for PopupShell {
                     PopupShellEntry::Item(item) if item.is_two_line() => two_line_items += 1,
                     PopupShellEntry::Item(_) => one_line_items += 1,
                     PopupShellEntry::Divider => dividers += 1,
-                    PopupShellEntry::Custom(_) => {}
+                    PopupShellEntry::Custom(_) => one_line_items += 1,
                 }
             }
             Rc::new(RefCell::new(PopupTestProbeState {
