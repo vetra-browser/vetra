@@ -3,6 +3,7 @@ mod binary_resources;
 mod common;
 mod hotkeys;
 mod idle_unload;
+mod js_dialogs;
 mod lifecycle;
 mod page_context_menu;
 mod permissions;
