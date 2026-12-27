@@ -150,6 +150,44 @@ impl ModalMotionState {
         !self.target_open
     }
 
+    pub fn current_phase(&self) -> f32 {
+        self.spring.position.clamp(0.0, 1.0)
+    }
+
+    pub fn reopen(&mut self, now: Instant, reduce_motion: bool) {
+        if reduce_motion {
+            self.target_open = true;
+            self.spring = SpringState {
+                position: 1.0,
+                velocity: 0.0,
+            };
+            self.settled = true;
+            self.was_animating = false;
+            self.updated_at = now;
+            return;
+        }
+        if self.target_open {
+            return;
+        }
+        if !self.settled {
+            let _ = self.step(now, false);
+        }
+        let was_midflight = !self.settled && self.was_animating;
+        self.target_open = true;
+        self.updated_at = now;
+        if (1.0 - self.spring.position) <= SPRING_SETTLE_EPSILON {
+            self.spring = SpringState {
+                position: 1.0,
+                velocity: 0.0,
+            };
+            self.settled = true;
+            self.was_animating = false;
+        } else {
+            self.settled = false;
+            self.was_animating = was_midflight;
+        }
+    }
+
     /// Re-anchors the entrance timestamp and resets any hidden pre-show spring steps right when
     /// the `WindowKind::PopUp` is revealed on screen so swapchain/window setup time neither eats
     /// initial entrance frames nor starts mid-curve.

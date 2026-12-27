@@ -1111,3 +1111,58 @@ fn modal_motion_restart_entrance_resets_hidden_pre_show_frames() {
         "restart_entrance must reset pre-show spring progress to Frame 0, got {f_first:?}"
     );
 }
+
+#[test]
+fn modal_motion_reopen_keeps_settled_open_modal_flicker_free_and_reverses_mid_exit() {
+    let t0 = Instant::now();
+    let mut modal = ModalMotionState::new(t0, false);
+    let mut now = t0;
+    for _ in 0..24 {
+        now += Duration::from_millis(16);
+        let _ = modal.step(now, false);
+    }
+    let settled = modal.step(now, false);
+    assert!((settled.phase - 1.0).abs() < 1e-4 && !settled.animating);
+
+    // Switching from one tab with an open dialog to another tab with an open dialog must keep
+    // phase at 1.0 and y_offset_px at 0.0 with zero dip or flicker.
+    now += Duration::from_millis(50);
+    modal.reopen(now, false);
+    assert!((modal.current_phase() - 1.0).abs() < 1e-4);
+    let after_swap = modal.step(now, false);
+    assert_eq!(after_swap.phase, 1.0);
+    assert_eq!(after_swap.y_offset_px, 0.0);
+    assert!(!after_swap.animating && !after_swap.should_close);
+
+    // Starting exit (switching to a tab without a dialog) and then switching back mid-fade
+    // must smoothly reverse back toward 1.0 from the current mid-exit phase without dropping to 0.
+    assert!(modal.begin_close(now, false));
+    for _ in 0..2 {
+        now += Duration::from_millis(16);
+        let _ = modal.step(now, false);
+    }
+    let mid_exit = modal.step(now, false);
+    assert!(
+        mid_exit.phase > 0.20 && mid_exit.phase < 0.90 && mid_exit.animating,
+        "expected mid-exit phase, got {mid_exit:?}"
+    );
+
+    modal.reopen(now, false);
+    assert!(!modal.is_closing());
+    assert!(
+        (modal.current_phase() - mid_exit.phase).abs() < 1e-3,
+        "reopen must preserve exact mid-exit phase without resetting to 0"
+    );
+    let mut prev_phase = mid_exit.phase;
+    for _ in 0..24 {
+        now += Duration::from_millis(16);
+        let f = modal.step(now, false);
+        assert!(
+            f.phase >= prev_phase - 0.05 && !f.should_close,
+            "reopen must rebound smoothly without dipping to 0: prev={prev_phase}, cur={f:?}"
+        );
+        prev_phase = f.phase;
+    }
+    let reopened = modal.step(now, false);
+    assert!((reopened.phase - 1.0).abs() < 1e-4 && !reopened.animating && !reopened.should_close);
+}

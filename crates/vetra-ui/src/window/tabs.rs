@@ -1227,6 +1227,7 @@ impl VetraWindow {
             self.tab_drag_generation = self.tab_drag_generation.wrapping_add(1);
         }
         self.fullscreen.forget_tab(tab_id);
+        self.stash_js_dialog_for_tab_transfer(tab_id, cx);
 
         let window_empty = self.state.tabs.is_empty();
         if window_empty {
@@ -1567,7 +1568,9 @@ impl VetraWindow {
         };
         if let Some(handle) = handle {
             cx.spawn(async move |_, cx| {
-                let _ = handle.update(cx, |_, win, _| {
+                let _ = handle.update(cx, |this, win, cx| {
+                    this.close_close_confirm_dialog(cx);
+                    this.prepare_for_window_close(win, cx);
                     remove_gpui_window_cleanly(win);
                 });
             })
@@ -1590,7 +1593,9 @@ impl VetraWindow {
         };
         if let Some(handle) = handle {
             cx.spawn(async move |_, cx| {
-                let _ = handle.update(cx, |_, win, _| {
+                let _ = handle.update(cx, |this, win, cx| {
+                    this.close_close_confirm_dialog(cx);
+                    this.prepare_for_window_close(win, cx);
                     remove_gpui_window_cleanly(win);
                 });
             })

@@ -828,6 +828,40 @@ pub(crate) fn make_popup_hwnd_clickthrough(hwnd_raw: usize) {
     let _ = hwnd_raw;
 }
 
+pub(crate) fn restore_interactive_popup_hwnd_raw(hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    if hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWLP_WNDPROC, GetPropW, GetWindowLongPtrW, IsWindow, RemovePropW, SetWindowLongPtrW,
+        };
+
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 || is_hwnd_quiesced_for_removal(hwnd) {
+                return;
+            }
+            let orig = GetPropW(hwnd, CLICKTHROUGH_ORIG_WNDPROC_PROP.as_ptr());
+            if orig.is_null() {
+                return;
+            }
+            let hook_fn: unsafe extern "system" fn(
+                windows_sys::Win32::Foundation::HWND,
+                u32,
+                windows_sys::Win32::Foundation::WPARAM,
+                windows_sys::Win32::Foundation::LPARAM,
+            )
+                -> windows_sys::Win32::Foundation::LRESULT = clickthrough_popup_wndproc;
+            if GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == hook_fn as usize as isize {
+                let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig as isize);
+            }
+            let _ = RemovePropW(hwnd, CLICKTHROUGH_ORIG_WNDPROC_PROP.as_ptr());
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = hwnd_raw;
+}
+
 #[cfg(target_os = "windows")]
 const REMOVED_ORIG_WNDPROC_PROP: &[u16] = &[
     b'V' as u16,

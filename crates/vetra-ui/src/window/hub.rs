@@ -249,6 +249,7 @@ pub(super) struct WindowHub {
     pub(super) permissions_path: PathBuf,
     pub(super) site_permissions: SitePermissions,
     pub(super) anonymous_site_permissions: SitePermissions,
+    pub(super) transferred_js_dialogs: HashMap<TabId, PendingTabJsDialog>,
 }
 
 impl WindowHub {
@@ -751,6 +752,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             permissions_path,
             site_permissions: initial_site_permissions,
             anonymous_site_permissions: SitePermissions::default(),
+            transferred_js_dialogs: HashMap::new(),
         }));
 
         let hub_for_close = hub.clone();
@@ -943,6 +945,12 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                                     }
                                     if view.closing_confirm_hwnd != 0 {
                                         popups.push(view.closing_confirm_hwnd);
+                                    }
+                                    if view.js_dialogs.hwnd != 0 {
+                                        popups.push(view.js_dialogs.hwnd);
+                                    }
+                                    if view.js_dialogs.closing_hwnd != 0 {
+                                        popups.push(view.js_dialogs.closing_hwnd);
                                     }
                                     if view.page_context_menu.closing_hwnd != 0 {
                                         popups.push(view.page_context_menu.closing_hwnd);

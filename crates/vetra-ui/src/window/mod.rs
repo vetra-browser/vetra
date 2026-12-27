@@ -2,6 +2,7 @@ mod address_suggestions;
 mod drag;
 mod hub;
 mod input;
+mod js_dialogs;
 mod lifecycle;
 mod menus;
 mod modals;
@@ -21,6 +22,7 @@ use address_suggestions::AddressSuggestionsState;
 use drag::CustomizeParentGeometryKey;
 use hub::*;
 pub use hub::{AppConfig, run_app};
+use js_dialogs::{JsDialogUiState, PendingTabJsDialog};
 use page_menu::PageContextMenuState;
 use permissions::{BlockedPopupsUiState, PermissionPromptUiState, SitesSettingsUiState};
 use search_engines::SearchEngineEditorState;
@@ -55,12 +57,12 @@ use vetra_core::TextInputState;
 use vetra_core::{
     AppSettings, AwakeClock, BrowserCommand, BrowserEvent, BrowserState, BrowsingHistory,
     ClosedTab, FaviconCache, HistoryClearRange, HistoryEntryId, HistoryRetention,
-    IdleUnloadTimeout, InternalPage, Language, MAX_CLOSED_TABS, SavedSession, SavedWindowPlacement,
-    SavedWindowSession, ScriptEngine, ScriptLogLevel, ShortcutAction, ShortcutBindings,
-    SitePermissions, StyleSheet, Tab, TabAudioIconPosition, TabHistoryDeltaPlan, TabHistoryItem,
-    TabId, TabLifecycle, TabUrlNavPlan, ToolbarItem, UnloadPolicy, WindowControlsSide,
-    civil_datetime_from_unix_ms, days_from_civil, format_shortcut, format_wall_time,
-    is_recordable_history_url, map_key_to_us_qwerty, normalize_url,
+    IdleUnloadTimeout, InternalPage, Language, MAX_CLOSED_TABS, PageDialogPosition, SavedSession,
+    SavedWindowPlacement, SavedWindowSession, ScriptEngine, ScriptLogLevel, ShortcutAction,
+    ShortcutBindings, SitePermissions, StyleSheet, Tab, TabAudioIconPosition, TabHistoryDeltaPlan,
+    TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan, ToolbarItem, UnloadPolicy,
+    WindowControlsSide, civil_datetime_from_unix_ms, days_from_civil, format_shortcut,
+    format_wall_time, is_recordable_history_url, map_key_to_us_qwerty, normalize_url,
     normalize_url_with_search_engines, parse_stylesheet,
 };
 use vetra_engine::{
@@ -1084,6 +1086,7 @@ struct VetraWindow {
     page_context_menu: PageContextMenuState,
     address_suggestions: AddressSuggestionsState,
     permission_prompt: PermissionPromptUiState,
+    js_dialogs: JsDialogUiState,
     blocked_popups: BlockedPopupsUiState,
     sites_settings_ui: SitesSettingsUiState,
     pending_adopt_transfer_tab: Rc<Cell<Option<TabId>>>,
@@ -1456,6 +1459,7 @@ impl VetraWindow {
             if this.is_blocked_popups_open(cx) {
                 this.close_blocked_popups_popup(true, cx);
             }
+            this.sync_js_dialog_for_active_tab(window, cx);
             if this.last_observed_bounds_state != next_bounds_state {
                 this.last_observed_bounds_state = next_bounds_state;
                 if !next_bounds_state.1 {
@@ -1487,33 +1491,7 @@ impl VetraWindow {
         window.on_window_should_close(cx, move |window, cx| {
             weak_for_close
                 .update(cx, |this, cx| {
-                    let (regular_open_count, exiting_all) = {
-                        let hub = this.window_hub.borrow();
-                        (
-                            hub.windows
-                                .iter()
-                                .filter(|w| !w.is_popup && !w.is_anonymous)
-                                .count(),
-                            hub.exiting_all,
-                        )
-                    };
-                    if this.confirmed_single_window_close || exiting_all {
-                        this.close_close_confirm_dialog(cx);
-                        this.prepare_for_window_close(window, cx);
-                        true
-                    } else if !this.is_popup_window && !this.is_anonymous && regular_open_count > 1
-                    {
-                        this.open_close_confirm_dialog(window, cx);
-                        false
-                    } else if this.has_live_attached_web_tabs() {
-                        let all_tabs: Vec<TabId> = this.state.tabs.iter().map(|t| t.id).collect();
-                        this.begin_close_batch(all_tabs, CloseBatchKind::CloseWindow, cx);
-                        false
-                    } else {
-                        this.close_close_confirm_dialog(cx);
-                        this.prepare_for_window_close(window, cx);
-                        true
-                    }
+                    this.handle_window_close_requested(window, cx)
                 })
                 .unwrap_or(true)
         });
@@ -1665,6 +1643,7 @@ impl VetraWindow {
             page_context_menu: PageContextMenuState::default(),
             address_suggestions: AddressSuggestionsState::default(),
             permission_prompt: PermissionPromptUiState::default(),
+            js_dialogs: JsDialogUiState::default(),
             blocked_popups: BlockedPopupsUiState::default(),
             sites_settings_ui: SitesSettingsUiState::new(initial_now),
             pending_adopt_transfer_tab: Rc::new(Cell::new(pending_adopt_transfer_tab_id)),

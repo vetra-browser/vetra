@@ -1,9 +1,13 @@
-use gpui::{App, Context, FocusHandle, IntoElement, KeyDownEvent, Render, SharedString, Window};
+use gpui::{
+    App, Context, FocusHandle, IntoElement, KeyDownEvent, Render, SharedString, SpringState, Window,
+};
 use std::rc::Rc;
 use std::time::Instant;
 use vetra_core::{Language, map_key_to_us_qwerty};
 
-use crate::motion::{MODAL_SLIDE_OFFSET_PX, ModalMotionFrame, ModalMotionState};
+use crate::motion::{
+    MODAL_SLIDE_OFFSET_PX, ModalMotionFrame, ModalMotionState, modal_enter_spring,
+};
 use crate::widgets::{Button, ButtonSize, ButtonVariant, DialogShell, UiPalette};
 use crate::{raw_window_hwnd_usize, sync_modal_overlay_hwnds};
 
@@ -149,6 +153,11 @@ pub struct ModalOverlayDriver {
     target_x_px: i32,
     target_y_px: i32,
     scale_factor: f32,
+    slide_sign: f32,
+    anchor_y_spring: SpringState,
+    anchor_y_settled: bool,
+    anchor_y_was_animating: bool,
+    anchor_y_updated_at: Instant,
     background_test: bool,
     action_dispatched: bool,
     close_scheduled: bool,
@@ -160,9 +169,14 @@ type ModalAppCallback = Rc<dyn Fn(&mut App)>;
 
 impl ModalOverlayDriver {
     pub fn new(window: &Window, reduce_motion: bool) -> Self {
+        Self::with_top_slide(window, reduce_motion, false)
+    }
+
+    pub fn with_top_slide(window: &Window, reduce_motion: bool, slide_from_top: bool) -> Self {
         let scale_factor = window.scale_factor();
+        let now = Instant::now();
         Self {
-            motion: ModalMotionState::new(Instant::now(), reduce_motion),
+            motion: ModalMotionState::new(now, reduce_motion),
             popup_hwnd_raw: raw_window_hwnd_usize(window),
             scrim_hwnd_raw: 0,
             host_attached: false,
@@ -173,6 +187,14 @@ impl ModalOverlayDriver {
             } else {
                 1.0
             },
+            slide_sign: if slide_from_top { -1.0 } else { 1.0 },
+            anchor_y_spring: SpringState {
+                position: 0.0,
+                velocity: 0.0,
+            },
+            anchor_y_settled: true,
+            anchor_y_was_animating: false,
+            anchor_y_updated_at: now,
             background_test: false,
             action_dispatched: false,
             close_scheduled: false,
@@ -182,8 +204,14 @@ impl ModalOverlayDriver {
     }
 
     pub fn initial_y_offset_px(reduce_motion: bool) -> f32 {
+        Self::initial_y_offset_for_direction(reduce_motion, false)
+    }
+
+    pub fn initial_y_offset_for_direction(reduce_motion: bool, slide_from_top: bool) -> f32 {
         if reduce_motion {
             0.0
+        } else if slide_from_top {
+            -MODAL_SLIDE_OFFSET_PX
         } else {
             MODAL_SLIDE_OFFSET_PX
         }
@@ -215,8 +243,82 @@ impl ModalOverlayDriver {
         self.motion.restart_entrance(Instant::now(), reduce_motion);
     }
 
+    pub fn update_host_anchor_with_direction(
+        &mut self,
+        target_x_px: i32,
+        target_y_px: i32,
+        scale_factor: f32,
+        slide_from_top: bool,
+        animate_y: bool,
+        reduce_motion: bool,
+    ) {
+        let next_sf = if scale_factor.is_finite() && scale_factor > 0.01 {
+            scale_factor
+        } else {
+            self.scale_factor
+        };
+        if animate_y && !reduce_motion && self.host_attached && self.target_y_px != target_y_px {
+            let delta_logical = (self.target_y_px - target_y_px) as f32 / next_sf;
+            self.anchor_y_spring.position += delta_logical;
+            if self.anchor_y_settled {
+                self.anchor_y_updated_at = Instant::now();
+            }
+            self.anchor_y_settled = false;
+        } else if reduce_motion {
+            self.anchor_y_spring = SpringState {
+                position: 0.0,
+                velocity: 0.0,
+            };
+            self.anchor_y_settled = true;
+            self.anchor_y_was_animating = false;
+        }
+        self.target_x_px = target_x_px;
+        self.target_y_px = target_y_px;
+        self.scale_factor = next_sf;
+        self.slide_sign = if slide_from_top { -1.0 } else { 1.0 };
+        self.last_synced = None;
+    }
+
     pub fn can_accept_input(&self) -> bool {
         !self.action_dispatched && !self.motion.is_closing()
+    }
+
+    pub fn is_close_scheduled(&self) -> bool {
+        self.close_scheduled
+    }
+
+    pub fn reopen_at_anchor(
+        &mut self,
+        target_x_px: i32,
+        target_y_px: i32,
+        scale_factor: f32,
+        slide_from_top: bool,
+        reduce_motion: bool,
+    ) -> (i32, u8) {
+        let next_sf = if scale_factor.is_finite() && scale_factor > 0.01 {
+            scale_factor
+        } else {
+            self.scale_factor
+        };
+        self.action_dispatched = false;
+        self.on_exit_complete = None;
+        self.anchor_y_spring = SpringState {
+            position: 0.0,
+            velocity: 0.0,
+        };
+        self.anchor_y_settled = true;
+        self.anchor_y_was_animating = false;
+        self.target_x_px = target_x_px;
+        self.target_y_px = target_y_px;
+        self.scale_factor = next_sf;
+        self.slide_sign = if slide_from_top { -1.0 } else { 1.0 };
+        self.motion.reopen(Instant::now(), reduce_motion);
+        let phase = self.motion.current_phase();
+        let y_offset_px = (1.0 - phase) * MODAL_SLIDE_OFFSET_PX * self.slide_sign;
+        let y_px = self.target_y_px + (y_offset_px * self.scale_factor).round() as i32;
+        let scrim_factor = (phase * 255.0).round().clamp(0.0, 255.0) as u8;
+        self.last_synced = None;
+        (y_px, scrim_factor)
     }
 
     pub fn try_dispatch_action(&mut self) -> bool {
@@ -264,7 +366,9 @@ impl ModalOverlayDriver {
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> ModalMotionFrame {
-        let frame = self.motion.step(Instant::now(), cx.reduce_motion());
+        let now = Instant::now();
+        let reduce_motion = cx.reduce_motion();
+        let frame = self.motion.step(now, reduce_motion);
         if frame.should_close {
             if !self.close_scheduled {
                 self.close_scheduled = true;
@@ -283,8 +387,42 @@ impl ModalOverlayDriver {
             return frame;
         }
 
+        if reduce_motion {
+            self.anchor_y_spring = SpringState {
+                position: 0.0,
+                velocity: 0.0,
+            };
+            self.anchor_y_settled = true;
+            self.anchor_y_was_animating = false;
+        } else if !self.anchor_y_settled {
+            let raw_dt = now
+                .saturating_duration_since(self.anchor_y_updated_at)
+                .as_secs_f32()
+                .min(0.05);
+            let dt = if self.anchor_y_was_animating {
+                raw_dt
+            } else {
+                raw_dt.min(1.0 / 60.0)
+            };
+            self.anchor_y_updated_at = now;
+            if dt > 0.0 {
+                let cfg = modal_enter_spring();
+                self.anchor_y_spring = cfg.step(self.anchor_y_spring, 0.0, dt);
+                if cfg.is_settled(self.anchor_y_spring, 0.0, 0.35) {
+                    self.anchor_y_spring = SpringState {
+                        position: 0.0,
+                        velocity: 0.0,
+                    };
+                    self.anchor_y_settled = true;
+                }
+            }
+            self.anchor_y_was_animating = !self.anchor_y_settled && dt > 0.0;
+        }
+
         if self.host_attached {
-            let y_px = self.target_y_px + (frame.y_offset_px * self.scale_factor).round() as i32;
+            let total_y_offset =
+                frame.y_offset_px * self.slide_sign + self.anchor_y_spring.position;
+            let y_px = self.target_y_px + (total_y_offset * self.scale_factor).round() as i32;
             let scrim_factor = (frame.phase * 255.0).round().clamp(0.0, 255.0) as u8;
             let key = (y_px, scrim_factor);
             if self.last_synced != Some(key) {
@@ -308,7 +446,7 @@ impl ModalOverlayDriver {
             }
         }
 
-        if frame.animating {
+        if frame.animating || !self.anchor_y_settled {
             window.request_animation_frame();
         }
         frame
@@ -496,5 +634,30 @@ impl Render for ModalConfirmDialogView {
         }
 
         shell
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_y_offset_slides_down_from_toolbar_when_top_anchored_and_up_when_centered() {
+        assert_eq!(
+            ModalOverlayDriver::initial_y_offset_for_direction(false, true),
+            -MODAL_SLIDE_OFFSET_PX
+        );
+        assert_eq!(
+            ModalOverlayDriver::initial_y_offset_for_direction(false, false),
+            MODAL_SLIDE_OFFSET_PX
+        );
+        assert_eq!(
+            ModalOverlayDriver::initial_y_offset_for_direction(true, true),
+            0.0
+        );
+        assert_eq!(
+            ModalOverlayDriver::initial_y_offset_for_direction(true, false),
+            0.0
+        );
     }
 }

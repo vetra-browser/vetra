@@ -25,6 +25,7 @@ impl VetraWindow {
                 || self.credits_smooth_scroll.borrow().active
                 || self.closing_tab_submenu_window.is_some()
                 || self.closing_confirm_window.is_some()
+                || self.js_dialogs.closing_window.is_some()
                 || self.page_context_menu.closing_window.is_some()
                 || self.page_context_menu.closing_submenu_window.is_some())
     }
@@ -137,6 +138,8 @@ impl VetraWindow {
     pub(super) fn apply_loaded_settings(&mut self, loaded: AppSettings, cx: &mut Context<Self>) {
         let lang_changed = self.settings.language != loaded.language;
         let animations_changed = self.settings.animations != loaded.animations;
+        let page_dialog_pos_changed =
+            self.settings.page_dialog_position != loaded.page_dialog_position;
         let auto_hide_changed = self.settings.auto_hide_tabs != loaded.auto_hide_tabs;
         let shortcuts_changed = self.settings.shortcuts != loaded.shortcuts;
         let defer_bg_media_changed =
@@ -358,6 +361,9 @@ impl VetraWindow {
             if let Some(tab_menu) = self.tab_context_menu_window {
                 let _ = tab_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
             }
+            if let Some(js_dlg) = self.js_dialogs.window {
+                let _ = js_dlg.update(cx, |view, _win, cx| view.set_language(language, cx));
+            }
             if let Some(nav_menu) = self.nav_history_menu_window {
                 let _ = nav_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
             }
@@ -393,7 +399,11 @@ impl VetraWindow {
             self.sync_customize_palette_state(cx);
         }
 
-        if menu_icon_changed || toolbar_layout_changed || auto_hide_changed {
+        if menu_icon_changed
+            || toolbar_layout_changed
+            || auto_hide_changed
+            || page_dialog_pos_changed
+        {
             self.bump_animation_pacing();
         }
 
@@ -569,9 +579,43 @@ impl VetraWindow {
         self.settings.requires_restart_vs(&startup)
     }
 
+    pub(super) fn handle_window_close_requested(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (regular_open_count, exiting_all) = {
+            let hub = self.window_hub.borrow();
+            (
+                hub.windows
+                    .iter()
+                    .filter(|w| !w.is_popup && !w.is_anonymous)
+                    .count(),
+                hub.exiting_all,
+            )
+        };
+        if self.confirmed_single_window_close || exiting_all {
+            self.close_close_confirm_dialog(cx);
+            self.prepare_for_window_close(window, cx);
+            true
+        } else if !self.is_popup_window && !self.is_anonymous && regular_open_count > 1 {
+            self.open_close_confirm_dialog(window, cx);
+            false
+        } else if self.has_live_attached_web_tabs() {
+            let all_tabs: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
+            self.begin_close_batch(all_tabs, CloseBatchKind::CloseWindow, cx);
+            false
+        } else {
+            self.close_close_confirm_dialog(cx);
+            self.prepare_for_window_close(window, cx);
+            true
+        }
+    }
+
     pub(super) fn prepare_for_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_address_suggestions(true, cx);
         self.close_permission_prompt_popup(true, cx);
+        self.close_js_dialog_immediately(cx);
         self.close_blocked_popups_popup(true, cx);
         if self.settings_slider_dragging {
             self.settings_slider_dragging = false;
@@ -940,6 +984,19 @@ impl VetraWindow {
             return;
         }
         self.settings.auto_load_unloaded_tabs = enabled;
+        self.persist_and_sync_settings(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_page_dialog_position(
+        &mut self,
+        position: PageDialogPosition,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.page_dialog_position == position {
+            return;
+        }
+        self.settings.page_dialog_position = position;
         self.persist_and_sync_settings(cx);
         cx.notify();
     }

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use vetra_core::{
     HistoryRetention, IdleUnloadTimeout, Language, LinkClickBindings, LinkClickGesture,
-    LinkOpenAction, PermissionDecision, SearchEngineCatalog, SearchEngineDraft,
+    LinkOpenAction, PageDialogPosition, PermissionDecision, SearchEngineCatalog, SearchEngineDraft,
     SearchEngineValidationError, ShortcutAction, ShortcutBindings, ShortcutGroup, SitePermission,
     SitePermissionGroup, SitePermissions, TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX,
     TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabAudioIconPosition, TabMinWidth,
@@ -123,6 +123,7 @@ pub type SearchEngineFieldMouseDownHandler =
 pub type SearchEngineFieldClearHandler =
     Rc<dyn Fn(&SearchEngineEditorField, &mut Window, &mut App)>;
 pub type IdleUnloadTimeoutSelectHandler = Rc<dyn Fn(&IdleUnloadTimeout, &mut Window, &mut App)>;
+pub type PageDialogPositionSelectHandler = Rc<dyn Fn(&PageDialogPosition, &mut Window, &mut App)>;
 pub type TabAudioIconPositionSelectHandler =
     Rc<dyn Fn(&TabAudioIconPosition, &mut Window, &mut App)>;
 pub type ToggleLinkClickPickerHandler =
@@ -133,6 +134,17 @@ pub type SelectLinkClickGestureHandler =
 pub type RemoveLinkClickGestureHandler =
     Rc<dyn Fn(&(LinkOpenAction, usize), &mut Window, &mut App)>;
 pub type ResetLinkClickActionHandler = Rc<dyn Fn(&LinkOpenAction, &mut Window, &mut App)>;
+
+pub const fn page_dialog_position_label(
+    position: PageDialogPosition,
+    language: Language,
+) -> &'static str {
+    let s = language.strings();
+    match position {
+        PageDialogPosition::Top => s.page_dialog_position_top,
+        PageDialogPosition::Center => s.page_dialog_position_center,
+    }
+}
 
 pub const fn tab_audio_icon_position_label(
     position: TabAudioIconPosition,
@@ -276,6 +288,7 @@ pub struct SettingsPageData {
     pub smooth_scroll: SmoothScrollHandle,
     pub overlay_scrollbars: bool,
     pub language_select_open: bool,
+    pub page_dialog_position_select_open: bool,
     pub history_retention_select_open: bool,
     pub idle_unload_select_open: bool,
     pub tab_audio_icon_select_open: bool,
@@ -290,6 +303,7 @@ pub struct SettingsPageData {
     pub address_bar_search_suggestions_in_anonymous: bool,
     pub animations: bool,
     pub system_window_frame: bool,
+    pub page_dialog_position: PageDialogPosition,
     pub restore_previous_tabs: bool,
     pub unload_background_tabs_on_startup: bool,
     pub defer_background_tab_media: bool,
@@ -357,6 +371,9 @@ pub struct SettingsPageActions {
     pub on_toggle_address_bar_search_suggestions_anonymous: ClickHandler,
     pub on_toggle_animations: ClickHandler,
     pub on_toggle_system_window_frame: ClickHandler,
+    pub on_toggle_page_dialog_position_select: ClickHandler,
+    pub on_dismiss_page_dialog_position_select: SelectDismissHandler,
+    pub on_select_page_dialog_position: PageDialogPositionSelectHandler,
     pub on_toggle_restore_tabs: ClickHandler,
     pub on_toggle_unload_bg_tabs_on_startup: ClickHandler,
     pub on_toggle_defer_bg_tab_media: ClickHandler,
@@ -854,6 +871,7 @@ pub fn render_settings_page(
         smooth_scroll,
         overlay_scrollbars,
         language_select_open,
+        page_dialog_position_select_open,
         history_retention_select_open,
         idle_unload_select_open,
         tab_audio_icon_select_open,
@@ -868,6 +886,7 @@ pub fn render_settings_page(
         address_bar_search_suggestions_in_anonymous,
         animations,
         system_window_frame,
+        page_dialog_position,
         restore_previous_tabs,
         unload_background_tabs_on_startup,
         defer_background_tab_media,
@@ -934,6 +953,9 @@ pub fn render_settings_page(
         on_toggle_address_bar_search_suggestions_anonymous,
         on_toggle_animations,
         on_toggle_system_window_frame,
+        on_toggle_page_dialog_position_select,
+        on_dismiss_page_dialog_position_select,
+        on_select_page_dialog_position,
         on_toggle_restore_tabs,
         on_toggle_unload_bg_tabs_on_startup,
         on_toggle_defer_bg_tab_media,
@@ -999,6 +1021,30 @@ pub fn render_settings_page(
         language_control = language_control.option(
             SelectOption::new(opt_id, candidate.autonym(), candidate == language)
                 .on_click(move |_, window, cx| cb(&candidate, window, cx)),
+        );
+    }
+
+    let mut page_dialog_position_control = Select::new(
+        "setting-page-dialog-position-select",
+        page_dialog_position_select_open,
+    )
+    .width(220.0)
+    .palette(palette)
+    .on_toggle(on_toggle_page_dialog_position_select)
+    .on_dismiss(on_dismiss_page_dialog_position_select);
+    for candidate in PageDialogPosition::ALL {
+        let opt_id = SharedString::from(format!(
+            "setting-page-dialog-position-{}",
+            candidate.config_key()
+        ));
+        let cb = on_select_page_dialog_position.clone();
+        page_dialog_position_control = page_dialog_position_control.option(
+            SelectOption::new(
+                opt_id,
+                page_dialog_position_label(candidate, language),
+                candidate == page_dialog_position,
+            )
+            .on_click(move |_, window, cx| cb(&candidate, window, cx)),
         );
     }
 
@@ -1152,6 +1198,7 @@ pub fn render_settings_page(
                 general_language: active_section == SettingsSection::General,
                 general_animations: active_section == SettingsSection::General,
                 general_system_frame: active_section == SettingsSection::General,
+                general_page_dialog_position: active_section == SettingsSection::General,
                 general_history_retention: active_section == SettingsSection::General,
                 general_file: active_section == SettingsSection::General,
                 search_engine_ids: if active_section == SettingsSection::Search {
@@ -1344,6 +1391,24 @@ pub fn render_settings_page(
                                     .description(s.settings_system_window_frame_description)
                                     .palette(palette)
                                     .on_click(on_toggle_system_window_frame),
+                                )
+                            },
+                        )
+                        .fast(true),
+                    )
+                    .child(
+                        AnimatedCollapse::new(
+                            "search-row-page-dialog-position",
+                            matches.general_page_dialog_position,
+                            move || {
+                                div().w_full().pb(px(16.0)).child(
+                                    SettingRow::new(
+                                        "setting-page-dialog-position",
+                                        s.settings_page_dialog_position_title,
+                                        page_dialog_position_control,
+                                    )
+                                    .description(s.settings_page_dialog_position_description)
+                                    .palette(palette),
                                 )
                             },
                         )

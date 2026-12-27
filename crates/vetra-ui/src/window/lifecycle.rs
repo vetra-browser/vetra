@@ -1111,6 +1111,14 @@ impl VetraWindow {
                     self.handle_permission_prompt_dismissed(tab_id, request_id, window, cx);
                     needs_redraw = true;
                 }
+                EngineEvent::JsDialogRequested { tab_id, request } => {
+                    self.handle_js_dialog_requested(tab_id, request, window, cx);
+                    needs_redraw = true;
+                }
+                EngineEvent::JsDialogDismissed { tab_id, request_id } => {
+                    self.handle_js_dialog_dismissed(tab_id, request_id, window, cx);
+                    needs_redraw = true;
+                }
                 EngineEvent::PopupBlocked {
                     tab_id,
                     source_origin,
@@ -1182,7 +1190,8 @@ impl VetraWindow {
             && awake_now.saturating_sub(self.last_sweep_awake) >= sweep_interval
         {
             self.last_sweep_awake = awake_now;
-            let candidates = self.state.collect_idle_unload_candidates();
+            let mut candidates = self.state.collect_idle_unload_candidates();
+            candidates.retain(|&id| !self.has_pending_js_dialog(id));
             if !candidates.is_empty() {
                 self.begin_close_batch(candidates, CloseBatchKind::AutoUnloadIdleTabs, cx);
                 needs_redraw = true;

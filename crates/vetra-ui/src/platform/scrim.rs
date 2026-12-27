@@ -612,6 +612,56 @@ pub(crate) fn set_dimming_scrim_passthrough(scrim_hwnd_raw: usize) {
     let _ = scrim_hwnd_raw;
 }
 
+pub(crate) fn set_dimming_scrim_blocking(scrim_hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    if scrim_hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, WS_EX_TRANSPARENT,
+        };
+
+        let hwnd = scrim_hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let next = ex & !(WS_EX_TRANSPARENT as isize);
+                if next != ex {
+                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = scrim_hwnd_raw;
+}
+
+pub(crate) fn focus_owner_from_modal_popup_hwnd(
+    owner_hwnd_raw: usize,
+    popup_hwnd_raw: usize,
+    background_test: bool,
+) {
+    #[cfg(target_os = "windows")]
+    if !background_test && owner_hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsChild, IsWindow, SetForegroundWindow};
+
+        unsafe {
+            let cur_focus = GetFocus();
+            let popup_holds_focus = popup_hwnd_raw == 0
+                || cur_focus == popup_hwnd_raw as HWND
+                || (!cur_focus.is_null() && IsChild(popup_hwnd_raw as HWND, cur_focus) != 0);
+            let owner = owner_hwnd_raw as HWND;
+            if popup_holds_focus && IsWindow(owner) != 0 {
+                let _ = SetForegroundWindow(owner);
+                let _ = SetFocus(owner);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (owner_hwnd_raw, popup_hwnd_raw, background_test);
+}
+
 pub(crate) fn sync_modal_overlay_hwnds(
     popup_hwnd_raw: usize,
     scrim_hwnd_raw: usize,
@@ -665,13 +715,29 @@ pub(crate) fn prepare_modal_exit_hwnds(
     popup_hwnd_raw: usize,
     background_test: bool,
 ) {
+    prepare_tab_modal_exit_hwnds(
+        owner_hwnd_raw,
+        scrim_hwnd_raw,
+        popup_hwnd_raw,
+        true,
+        background_test,
+    );
+}
+
+pub(crate) fn prepare_tab_modal_exit_hwnds(
+    owner_hwnd_raw: usize,
+    scrim_hwnd_raw: usize,
+    popup_hwnd_raw: usize,
+    force_owner_focus: bool,
+    background_test: bool,
+) {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            HWND_TOP, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
-            SetWindowPos,
+            HWND_TOP, IsChild, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SetForegroundWindow, SetWindowPos,
         };
 
         set_window_enabled(owner_hwnd_raw, true);
@@ -683,7 +749,14 @@ pub(crate) fn prepare_modal_exit_hwnds(
             return;
         }
         unsafe {
-            if owner_hwnd_raw != 0 && IsWindow(owner_hwnd_raw as HWND) != 0 {
+            let cur_focus = GetFocus();
+            let popup_holds_focus = popup_hwnd_raw != 0
+                && (cur_focus == popup_hwnd_raw as HWND
+                    || (!cur_focus.is_null() && IsChild(popup_hwnd_raw as HWND, cur_focus) != 0));
+            if (force_owner_focus || popup_holds_focus)
+                && owner_hwnd_raw != 0
+                && IsWindow(owner_hwnd_raw as HWND) != 0
+            {
                 let owner = owner_hwnd_raw as HWND;
                 let _ = SetForegroundWindow(owner);
                 let _ = SetFocus(owner);
@@ -717,6 +790,7 @@ pub(crate) fn prepare_modal_exit_hwnds(
         owner_hwnd_raw,
         scrim_hwnd_raw,
         popup_hwnd_raw,
+        force_owner_focus,
         background_test,
     );
 }

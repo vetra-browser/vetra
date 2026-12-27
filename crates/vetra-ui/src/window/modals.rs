@@ -247,6 +247,7 @@ impl VetraWindow {
         let is_fullscreen = self.is_fullscreen() || window.is_fullscreen();
 
         self.close_confirm_opening = true;
+        self.sync_js_dialog_for_active_tab(window, cx);
         self.bump_animation_pacing();
         let palette = self.ui_palette();
         let bg_test = is_background_test_mode();

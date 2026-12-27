@@ -21,19 +21,20 @@ pub(crate) use popups::{
     configure_owned_floating_panel_hwnd, configure_owned_modal_dialog_hwnd,
     focus_owned_modal_dialog_hwnd, hide_drag_ghost_hwnd, make_popup_hwnd_clickthrough,
     move_drag_ghost_hwnd, quiesce_removed_gpui_hwnd, remove_gpui_window_cleanly, resize_popup_hwnd,
-    show_and_focus_owned_modal_dialog_hwnd, sync_fullscreen_toast_hwnd, sync_popup_hwnd_rect,
-    was_menu_recently_closed,
+    restore_interactive_popup_hwnd_raw, show_and_focus_owned_modal_dialog_hwnd,
+    sync_fullscreen_toast_hwnd, sync_popup_hwnd_rect, was_menu_recently_closed,
 };
 pub(crate) use scrim::{
     CUSTOMIZE_SCRIM_ALPHA, DimmingScrimInput, MODAL_SCRIM_ALPHA, ModalScrimGeometry,
     compute_customize_scrim_geometry, destroy_dimming_scrim_hwnd, ensure_dimming_scrim_hwnd,
-    prepare_modal_exit_hwnds, present_dimming_scrim_hwnd, present_dimming_scrim_hwnd_with_factor,
-    query_modal_scrim_geometry, sync_modal_overlay_hwnds,
+    focus_owner_from_modal_popup_hwnd, prepare_modal_exit_hwnds, prepare_tab_modal_exit_hwnds,
+    present_dimming_scrim_hwnd, present_dimming_scrim_hwnd_with_factor, query_modal_scrim_geometry,
+    set_dimming_scrim_blocking, set_dimming_scrim_opacity_factor, sync_modal_overlay_hwnds,
 };
 #[cfg(test)]
 pub(crate) use scrim::{
     compute_modal_scrim_geometry, fill_rounded_scrim_premultiplied_bgra,
-    set_dimming_scrim_opacity_factor, set_dimming_scrim_passthrough,
+    set_dimming_scrim_passthrough,
 };
 pub(crate) use window::{
     HighResTimerGuard, SavedWin32Placement, activate_browser_window,

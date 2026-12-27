@@ -1,6 +1,7 @@
 mod address_suggestions;
 mod blocked_popups;
 mod customize;
+mod js_dialog;
 mod menus;
 mod modal;
 mod page_menu;
@@ -24,6 +25,11 @@ pub use customize::{
 };
 pub(crate) use customize::{
     render_menu_button_content, render_static_menu_button_content, toolbar_item_icon,
+};
+pub use js_dialog::{
+    JsDialogActivatedHandler, JsDialogDraft, JsDialogHostCallbacks, JsDialogResponseHandler,
+    JsDialogShortcutHandler, JsDialogView, JsDialogWindowCloseHandler,
+    resolve_js_dialog_metrics_for_window,
 };
 pub use menus::{
     MENU_POPUP_HEIGHT, MenuPopupView, NavHistoryDirection, NavHistoryMenuAction,

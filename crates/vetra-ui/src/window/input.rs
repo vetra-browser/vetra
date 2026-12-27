@@ -33,6 +33,9 @@ impl VetraWindow {
         if let Some(bp) = self.blocked_popups.window {
             let _ = bp.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
+        if let Some(js_dlg) = self.js_dialogs.window {
+            let _ = js_dlg.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
         self.sync_address_suggestions_palette(palette, cx);
     }
 
@@ -434,6 +437,7 @@ impl VetraWindow {
         self.search_engine_editor.blur_all();
         self.sites_settings_ui.blur();
         self.address.focus_select_all(Instant::now());
+        self.set_js_dialog_chrome_focus_override(true, cx);
         self.focus_handle.focus(window, cx);
         self.sync_engine_keyboard_focus_claim();
         let _ = self.engine.focus_host();
@@ -833,6 +837,7 @@ impl VetraWindow {
                     if let Some(tab) = self.state.active_tab() {
                         self.address.input.set_text(address_bar_text_for_tab(tab));
                     }
+                    self.focus_active_js_dialog_if_open(cx);
                     cx.notify();
                     return;
                 }

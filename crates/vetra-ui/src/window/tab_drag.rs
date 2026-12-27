@@ -327,6 +327,9 @@ impl VetraWindow {
             return;
         };
         if !drag.dragging {
+            if !self.address.focused {
+                self.focus_active_js_dialog_if_open(cx);
+            }
             return;
         }
         debug!(
@@ -355,6 +358,9 @@ impl VetraWindow {
         }
         if drag.dirty {
             self.sync_session_persistence(Instant::now(), false);
+        }
+        if !self.address.focused {
+            self.focus_active_js_dialog_if_open(cx);
         }
         self.bump_animation_pacing();
         cx.notify();
@@ -1074,7 +1080,9 @@ impl VetraWindow {
                 engine_for_flush.tick();
             }
             if let Some(close_handle) = source_close_handle {
-                let _ = close_handle.update(cx, |_, win, _| {
+                let _ = close_handle.update(cx, |this, win, cx| {
+                    this.close_close_confirm_dialog(cx);
+                    this.prepare_for_window_close(win, cx);
                     remove_gpui_window_cleanly(win);
                 });
             }

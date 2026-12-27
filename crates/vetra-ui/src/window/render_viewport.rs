@@ -476,6 +476,9 @@ impl VetraWindow {
                         smooth_scroll: self.settings_smooth_scroll.clone(),
                         overlay_scrollbars: self.prefers_overlay_scrollbars,
                         language_select_open: self.select_state.is_open("setting-language-select"),
+                        page_dialog_position_select_open: self
+                            .select_state
+                            .is_open("setting-page-dialog-position-select"),
                         history_retention_select_open: self
                             .select_state
                             .is_open("setting-history-retention-select"),
@@ -506,6 +509,7 @@ impl VetraWindow {
                             .address_bar_search_suggestions_in_anonymous,
                         animations: self.settings.animations,
                         system_window_frame: self.settings.system_window_frame,
+                        page_dialog_position: self.settings.page_dialog_position,
                         restore_previous_tabs: self.settings.restore_previous_tabs,
                         unload_background_tabs_on_startup: self
                             .settings
@@ -830,6 +834,31 @@ impl VetraWindow {
                         on_toggle_system_window_frame: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_system_window_frame(!this.settings.system_window_frame, cx);
                         })),
+                        on_toggle_page_dialog_position_select: Box::new(cx.listener(
+                            |this, _, window, cx| {
+                                this.address.blur();
+                                this.settings_search.blur();
+                                this.shortcut_edit = ShortcutEditState::Idle;
+                                this.link_click_edit = LinkClickEditState::Idle;
+                                this.focus_handle.focus(window, cx);
+                                this.select_state
+                                    .toggle("setting-page-dialog-position-select");
+                                cx.notify();
+                            },
+                        )),
+                        on_dismiss_page_dialog_position_select: Box::new(cx.listener(
+                            |this, _, _, cx| {
+                                if this.select_state.dismiss() {
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                        on_select_page_dialog_position: Rc::new(cx.listener(
+                            |this, &position, _, cx| {
+                                this.select_state.dismiss();
+                                this.set_page_dialog_position(position, cx);
+                            },
+                        )),
                         on_toggle_restore_tabs: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_restore_previous_tabs(
                                 !this.settings.restore_previous_tabs,
@@ -1413,6 +1442,7 @@ impl Render for VetraWindow {
         self.reconcile_content_fullscreen_with_active_tab();
         self.sync_window_fullscreen(window, cx);
         self.sync_permission_prompt_for_active_tab(window, cx);
+        self.sync_js_dialog_for_active_tab(window, cx);
         if !self.address.focused && self.is_address_suggestions_open(cx) {
             self.close_address_suggestions(false, cx);
         }

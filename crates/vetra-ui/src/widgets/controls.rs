@@ -410,6 +410,7 @@ pub struct Checkbox {
     id: ElementId,
     checked: bool,
     indeterminate: bool,
+    focused: bool,
     disabled: bool,
     palette: UiPalette,
     on_click: Option<ClickHandler>,
@@ -421,6 +422,7 @@ impl Checkbox {
             id: id.into(),
             checked,
             indeterminate: false,
+            focused: false,
             disabled: false,
             palette: UiPalette::default(),
             on_click: None,
@@ -429,6 +431,11 @@ impl Checkbox {
 
     pub fn indeterminate(mut self, indeterminate: bool) -> Self {
         self.indeterminate = indeterminate;
+        self
+    }
+
+    pub fn focused(mut self, focused: bool) -> Self {
+        self.focused = focused;
         self
     }
 
@@ -459,6 +466,9 @@ impl RenderOnce for Checkbox {
         let indeterminate = self.indeterminate && !checked;
         let active = checked || indeterminate;
         let disabled = self.disabled;
+        let focused = self.focused && !disabled;
+        let focus_ring_color = lerp_hsla(p.accent_border, p.text_strong, 0.45);
+        let ring_id = ElementId::Name(SharedString::from(format!("{id:?}-focus-ring")));
         let on_click = self.on_click;
         let glyph = if indeterminate {
             IconGlyph::Minus
@@ -466,7 +476,7 @@ impl RenderOnce for Checkbox {
             IconGlyph::Check
         };
 
-        InteractiveMotion::new(id.clone(), move |frame| {
+        let box_el = InteractiveMotion::new(id.clone(), move |frame| {
             let unchecked_bg = lerp_hsla(p.control_bg, p.control_hover_bg, frame.hover);
             let checked_bg = lerp_hsla(p.accent_bg, p.accent_hover_bg, frame.hover);
             let bg = apply_press_tint(
@@ -509,7 +519,28 @@ impl RenderOnce for Checkbox {
         })
         .active(active)
         .active_spring(Some(spatial_fast_spring()))
-        .disabled(disabled)
+        .disabled(disabled);
+
+        InteractiveMotion::new(ring_id.clone(), move |ring_frame| {
+            let mut wrap = div().id(ring_id).relative().flex_shrink_0();
+            if ring_frame.active > 0.01 {
+                wrap = wrap.child(
+                    div()
+                        .absolute()
+                        .top(px(-3.0))
+                        .left(px(-3.0))
+                        .right(px(-3.0))
+                        .bottom(px(-3.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(focus_ring_color.opacity(ring_frame.active)),
+                );
+            }
+            wrap.child(box_el)
+        })
+        .active(focused)
+        .pressable(false)
+        .active_spring(Some(effects_fast_spring()))
     }
 }
 

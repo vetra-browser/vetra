@@ -1962,6 +1962,7 @@ impl VetraWindow {
                             this.select_state.dismiss();
                             this.settings_search.blur();
                             this.history_search.blur();
+                            this.set_js_dialog_chrome_focus_override(true, cx);
                             this.focus_handle.focus(window, cx);
                             let _ = this.engine.focus_host();
                             let was_focused = this.address.focused;
