@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use vetra_core::{
     CivilDate, HistoryClearRange, HistoryEntryId, HistoryRetention, IdleUnloadTimeout, Language,
-    ShortcutAction, ShortcutBindings, ShortcutGroup, TabId, TabMinWidth,
+    ShortcutAction, ShortcutBindings, ShortcutGroup, TabId,
 };
 
 #[test]
@@ -255,7 +255,6 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         page_dialog_position_select_open: false,
                         history_retention_select_open: false,
                         idle_unload_select_open: false,
-                        tab_audio_icon_select_open: false,
                         search_engines: vetra_core::SearchEngineCatalog::default(),
                         search_engine_list_scroll: ScrollHandle::new(),
                         search_engine_list_smooth_scroll: new_smooth_scroll_handle(),
@@ -302,11 +301,6 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         tab_bar_wheel_scroll: true,
                         link_clicks: custom_links.clone(),
                         link_click_edit: link_edit,
-                        tab_min_width_lower_px: 34,
-                        tab_min_width: TabMinWidth::Px(80),
-                        tab_max_width_px: 240,
-                        tab_audio_icon_position:
-                            vetra_core::TabAudioIconPosition::LeftOfCloseButton,
                         shortcuts: custom.clone(),
                         shortcut_edit: state.clone(),
                         numbered_shortcuts_expanded: false,
@@ -372,9 +366,6 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         on_toggle_history_retention_select: Box::new(|_, _, _| {}),
                         on_dismiss_history_retention_select: Box::new(|_, _, _| {}),
                         on_select_history_retention: Rc::new(|_, _, _| {}),
-                        on_toggle_tab_audio_icon_select: Box::new(|_, _, _| {}),
-                        on_dismiss_tab_audio_icon_select: Box::new(|_, _, _| {}),
-                        on_select_tab_audio_icon_position: Rc::new(|_, _, _| {}),
                         on_toggle_auto_load_unloaded: Box::new(|_, _, _| {}),
                         on_toggle_idle_unload_select: Box::new(|_, _, _| {}),
                         on_dismiss_idle_unload_select: Box::new(|_, _, _| {}),
@@ -390,8 +381,6 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         on_reset_link_click_action: Rc::new(|_, _, _| {}),
                         on_confirm_link_click_conflict: Box::new(|_, _, _| {}),
                         on_cancel_link_click_edit: Box::new(|_, _, _| {}),
-                        on_change_tab_min_width: Rc::new(|_, _, _| {}),
-                        on_change_tab_max_width: Rc::new(|_, _, _| {}),
                         on_start_record_shortcut: Rc::new(|_, _, _| {}),
                         on_remove_shortcut: Rc::new(|_, _, _| {}),
                         on_reset_shortcut_action: Rc::new(|_, _, _| {}),
@@ -452,16 +441,6 @@ fn settings_search_normalizes_case_yo_and_matches_across_titles_and_shortcuts() 
             .contains(&ShortcutAction::SelectTab3)
     );
 
-    let width_ru = collect_settings_search_matches(
-        "ширина вкладки",
-        Language::Russian,
-        "settings.cfg",
-        &bindings,
-    );
-    assert!(width_ru.tabs_min_width);
-    assert!(width_ru.tabs_max_width);
-    assert!(!width_ru.general_language);
-
     let retention_ru =
         collect_settings_search_matches("бессрочно", Language::Russian, "settings.cfg", &bindings);
     assert!(retention_ru.general_history_retention);
@@ -512,10 +491,8 @@ fn settings_search_normalizes_case_yo_and_matches_across_titles_and_shortcuts() 
         &bindings,
     );
     assert!(
-        startup_ru.has_tabs_behavior()
-            && !startup_ru.has_general()
-            && !startup_ru.has_tabs_appearance(),
-        "startup tab restore/unload settings belong to Tabs and panels -> Behavior, not General"
+        startup_ru.has_tabs() && !startup_ru.has_general(),
+        "startup tab restore/unload settings belong to Tabs, not General"
     );
 
     let defer_media_ru = collect_settings_search_matches(
@@ -525,10 +502,9 @@ fn settings_search_normalizes_case_yo_and_matches_across_titles_and_shortcuts() 
         &bindings,
     );
     assert!(
-        defer_media_ru.has_tabs_behavior()
+        defer_media_ru.has_tabs()
             && defer_media_ru.tabs_defer_bg_media
             && !defer_media_ru.has_general()
-            && !defer_media_ru.has_tabs_appearance()
     );
 
     let defer_media_en = collect_settings_search_matches(
@@ -537,41 +513,16 @@ fn settings_search_normalizes_case_yo_and_matches_across_titles_and_shortcuts() 
         "settings.cfg",
         &bindings,
     );
-    assert!(defer_media_en.has_tabs_behavior() && defer_media_en.tabs_defer_bg_media);
+    assert!(defer_media_en.has_tabs() && defer_media_en.tabs_defer_bg_media);
 
-    let appearance_ru = collect_settings_search_matches(
-        "внешний вид",
-        Language::Russian,
-        "settings.cfg",
-        &bindings,
-    );
+    let tabs_ru =
+        collect_settings_search_matches("вкладки", Language::Russian, "settings.cfg", &bindings);
     assert!(
-        appearance_ru.tabs_min_width
-            && appearance_ru.tabs_max_width
-            && !appearance_ru.has_tabs_behavior()
+        tabs_ru.tabs_restore_on_startup
+            && tabs_ru.tabs_unload_bg_on_startup
+            && tabs_ru.tabs_idle_unload
+            && tabs_ru.tabs_auto_load
     );
-
-    let behavior_ru =
-        collect_settings_search_matches("поведение", Language::Russian, "settings.cfg", &bindings);
-    assert!(
-        behavior_ru.tabs_restore_on_startup
-            && behavior_ru.tabs_unload_bg_on_startup
-            && behavior_ru.tabs_idle_unload
-            && behavior_ru.tabs_auto_load
-            && !behavior_ru.has_tabs_appearance()
-    );
-
-    let behavior_en =
-        collect_settings_search_matches("behavior", Language::English, "settings.cfg", &bindings);
-    assert!(behavior_en.has_tabs_behavior() && !behavior_en.has_tabs_appearance());
-
-    let audio_pos_ru = collect_settings_search_matches(
-        "слева от кнопки закрытия",
-        Language::Russian,
-        "settings.cfg",
-        &bindings,
-    );
-    assert!(audio_pos_ru.has_tabs_appearance() && !audio_pos_ru.has_tabs_behavior());
 
     let mute_shortcut_ru =
         collect_settings_search_matches("ctrl+m", Language::Russian, "settings.cfg", &bindings);

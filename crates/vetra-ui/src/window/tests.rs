@@ -5344,7 +5344,11 @@ fn reload_button_ctrl_click_and_context_menu_layout_support_ignore_cache() {
         toolbar_widget_popover_height(
             ToolbarItem::TabStrip,
             &ToolbarWidgetSettingsState::TabStrip {
-                auto_hide_tabs: true
+                auto_hide_tabs: true,
+                tab_min_width_lower_px: 34,
+                tab_min_width: vetra_core::TabMinWidth::Auto,
+                tab_max_width_px: 240,
+                tab_audio_icon_position: vetra_core::TabAudioIconPosition::LeftOfCloseButton,
             },
         ) > toolbar_widget_popover_height(ToolbarItem::Reload, &ToolbarWidgetSettingsState::None,)
     );

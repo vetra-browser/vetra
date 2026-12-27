@@ -968,7 +968,7 @@ mod tests {
 
             let _ = tab.plan_user_url_navigation("vetra://settings/tabs", Language::Russian);
             assert_eq!(tab.url, "vetra://settings/tabs");
-            assert_eq!(tab.title, "Настройки \u{2014} Вкладки и панели");
+            assert_eq!(tab.title, "Настройки \u{2014} Вкладки");
             assert!(tab.can_go_back);
 
             let _ = tab.plan_user_url_navigation("vetra://settings/sites", Language::Russian);
@@ -979,7 +979,7 @@ mod tests {
             // Step back once to `/tabs` before saving session.
             let _ = tab.plan_history_delta_navigation(-1);
             assert_eq!(tab.url, "vetra://settings/tabs");
-            assert_eq!(tab.title, "Настройки \u{2014} Вкладки и панели");
+            assert_eq!(tab.title, "Настройки \u{2014} Вкладки");
             assert!(tab.can_go_back);
             assert!(tab.can_go_forward);
         }
@@ -992,7 +992,7 @@ mod tests {
 
         let rtab = &mut restored.tabs[0];
         assert_eq!(rtab.url, "vetra://settings/tabs");
-        assert_eq!(rtab.title, "Настройки \u{2014} Вкладки и панели");
+        assert_eq!(rtab.title, "Настройки \u{2014} Вкладки");
         assert_eq!(
             rtab.internal_page(),
             Some(InternalPage::Settings(SettingsSection::TabsAndPanels))

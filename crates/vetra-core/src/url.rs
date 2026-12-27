@@ -923,11 +923,11 @@ mod tests {
         assert_eq!(tabs_page.url(), "vetra://settings/tabs");
         assert_eq!(
             tabs_page.title_in(Language::English),
-            "Settings \u{2014} Tabs and panels"
+            "Settings \u{2014} Tabs"
         );
         assert_eq!(
             tabs_page.title_in(Language::Russian),
-            "Настройки \u{2014} Вкладки и панели"
+            "Настройки \u{2014} Вкладки"
         );
     }
 }

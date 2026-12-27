@@ -718,6 +718,7 @@ impl VetraWindow {
     pub(super) fn execute_nav_history_action(
         &mut self,
         tab_id: Option<TabId>,
+        direction: NavHistoryDirection,
         action: NavHistoryMenuAction,
         cx: &mut Context<Self>,
     ) {
@@ -728,7 +729,11 @@ impl VetraWindow {
                 }
             }
             NavHistoryMenuAction::CustomizeToolbar => {
-                self.set_customize_toolbar_active(!self.customize_toolbar_active, cx);
+                let item = match direction {
+                    NavHistoryDirection::Back => ToolbarItem::Back,
+                    NavHistoryDirection::Forward => ToolbarItem::Forward,
+                };
+                self.enter_customize_toolbar_for_item(item, cx);
             }
         }
     }
@@ -833,7 +838,7 @@ impl VetraWindow {
                 let _ = weak.update(cx, |this, cx| {
                     this.nav_history_menu_closed_at = None;
                     this.close_nav_history_menu(false, cx);
-                    this.execute_nav_history_action(target_tab_id, action, cx);
+                    this.execute_nav_history_action(target_tab_id, direction, action, cx);
                 });
             })
             .detach();

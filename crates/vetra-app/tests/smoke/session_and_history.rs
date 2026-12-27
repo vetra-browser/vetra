@@ -2073,14 +2073,14 @@ fn settings_section_paths_step_back_forward_open_in_new_tab_and_restore_on_resta
         false
     };
 
-    // 1. Click "Вкладки и панели" -> `/tabs`, then click "Общие" -> `/general`, then "Вкладки и панели" -> `/tabs`.
+    // 1. Click "Вкладки" -> `/tabs`, then click "Общие" -> `/general`, then "Вкладки" -> `/tabs`.
     assert!(
         click_and_wait_title(
             hwnd1,
             (sidebar_x, tabs_nav_y),
-            "Настройки \u{2014} Вкладки и панели • Vetra"
+            "Настройки \u{2014} Вкладки • Vetra"
         ),
-        "expected clicking 'Вкладки и панели' in sidebar to navigate to vetra://settings/tabs"
+        "expected clicking 'Вкладки' in sidebar to navigate to vetra://settings/tabs"
     );
     assert!(
         click_and_wait_title(
@@ -2094,23 +2094,19 @@ fn settings_section_paths_step_back_forward_open_in_new_tab_and_restore_on_resta
         click_and_wait_title(
             hwnd1,
             (sidebar_x, tabs_nav_y),
-            "Настройки \u{2014} Вкладки и панели • Vetra"
+            "Настройки \u{2014} Вкладки • Vetra"
         ),
-        "expected clicking 'Вкладки и панели' again to navigate to vetra://settings/tabs"
+        "expected clicking 'Вкладки' again to navigate to vetra://settings/tabs"
     );
 
-    // 2. Step Back -> "Общие", then Forward -> "Вкладки и панели".
+    // 2. Step Back -> "Общие", then Forward -> "Вкладки".
     assert!(
         click_and_wait_title(hwnd1, back_xy, "Настройки \u{2014} Общие • Vetra"),
         "expected Back button to return to previous Settings section ('Общие')"
     );
     assert!(
-        click_and_wait_title(
-            hwnd1,
-            forward_xy,
-            "Настройки \u{2014} Вкладки и панели • Vetra"
-        ),
-        "expected Forward button to advance back to 'Вкладки и панели'"
+        click_and_wait_title(hwnd1, forward_xy, "Настройки \u{2014} Вкладки • Vetra"),
+        "expected Forward button to advance back to 'Вкладки'"
     );
 
     // 3. Middle-click "Сайты" in sidebar -> opens a background tab at `vetra://settings/sites`
@@ -2124,7 +2120,7 @@ fn settings_section_paths_step_back_forward_open_in_new_tab_and_restore_on_resta
         let raw_sess = work_dir.read_profile("session.cfg");
         if raw_sess.contains("vetra://settings/sites")
             && raw_sess.contains("vetra://settings/tabs")
-            && read_window_title(hwnd1) == "Настройки \u{2014} Вкладки и панели • Vetra"
+            && read_window_title(hwnd1) == "Настройки \u{2014} Вкладки • Vetra"
         {
             middle_opened_sites_tab = true;
             break;
@@ -2159,7 +2155,7 @@ fn settings_section_paths_step_back_forward_open_in_new_tab_and_restore_on_resta
             let candidate = find_live_gpui_window_hwnd(session2.pid());
             if !candidate.is_null() {
                 pump_window_paint(candidate);
-                if read_window_title(candidate) == "Настройки \u{2014} Вкладки и панели • Vetra"
+                if read_window_title(candidate) == "Настройки \u{2014} Вкладки • Vetra"
                 {
                     hwnd2 = candidate;
                     break;
@@ -2170,7 +2166,7 @@ fn settings_section_paths_step_back_forward_open_in_new_tab_and_restore_on_resta
     }
     assert!(
         !hwnd2.is_null(),
-        "expected Launch 2 to restore directly into 'Настройки — Вкладки и панели'\nsession.cfg:\n{}",
+        "expected Launch 2 to restore directly into 'Настройки — Вкладки'\nsession.cfg:\n{}",
         work_dir.read_profile("session.cfg")
     );
     let back_after_restart =

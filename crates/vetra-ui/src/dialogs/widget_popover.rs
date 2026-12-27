@@ -4,7 +4,10 @@ use gpui::{
 };
 use std::rc::Rc;
 use std::time::Instant;
-use vetra_core::{Language, MenuButtonIcon, ToolbarItem};
+use vetra_core::{
+    Language, MenuButtonIcon, TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX,
+    TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabAudioIconPosition, TabMinWidth, ToolbarItem,
+};
 
 use super::customize::{
     MenuButtonIconConfig, render_logo_option_pill, render_menu_button_content, toolbar_item_icon,
@@ -12,25 +15,38 @@ use super::customize::{
 };
 use super::popup_motion::{PopupAppCallback, PopupWindowMotion};
 use crate::motion::{CollapseMotionState, InteractiveMotion, apply_press_tint, lerp_hsla};
+use crate::pages::tab_audio_icon_position_label;
 use crate::widgets::{
-    Checkbox, IconGlyph, UiLabel, UiPalette, VectorIcon, sync_window_hover_state,
+    Checkbox, IconGlyph, Slider, SliderChangeEvent, UiLabel, UiPalette, VectorIcon,
+    format_slider_readout_with_bounds, sync_window_hover_state,
 };
 
 pub const WIDGET_POPOVER_GAP_BELOW_ITEM_PX: f32 = 6.0;
 const WIDGET_POPOVER_SLIDE_OFFSET_PX: f32 = 6.0;
 
 const LOGO_OPTIONS_ROW_HEIGHT_PX: f32 = 32.0;
+const TAB_WIDTH_SLIDER_STEP_PX: u16 = 10;
+const TAB_STRIP_POPOVER_WIDTH_PX: f32 = 340.0;
+const TAB_STRIP_SLIDER_TRACK_WIDTH_PX: f32 = 310.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarWidgetSettingsState {
     Menu(MenuButtonIconConfig),
     NavHideWhenEmpty(bool),
-    TabStrip { auto_hide_tabs: bool },
+    TabStrip {
+        auto_hide_tabs: bool,
+        tab_min_width_lower_px: u16,
+        tab_min_width: TabMinWidth,
+        tab_max_width_px: u16,
+        tab_audio_icon_position: TabAudioIconPosition,
+    },
     None,
 }
 
 type MenuIconCallback = Rc<dyn Fn(MenuButtonIcon, &mut App)>;
 type BoolCallback = Rc<dyn Fn(bool, &mut App)>;
+type SliderAppCallback = Rc<dyn Fn(u16, bool, &mut App)>;
+type AudioIconPosCallback = Rc<dyn Fn(TabAudioIconPosition, &mut App)>;
 
 pub struct ToolbarWidgetPopoverCallbacks {
     pub on_set_menu_icon: Option<MenuIconCallback>,
@@ -38,6 +54,9 @@ pub struct ToolbarWidgetPopoverCallbacks {
     pub on_set_menu_logo_chevron: Option<BoolCallback>,
     pub on_toggle_hide_when_empty: Option<PopupAppCallback>,
     pub on_toggle_auto_hide_tabs: Option<PopupAppCallback>,
+    pub on_change_tab_min_width: Option<SliderAppCallback>,
+    pub on_change_tab_max_width: Option<SliderAppCallback>,
+    pub on_set_tab_audio_icon_position: Option<AudioIconPosCallback>,
     pub on_remove: PopupAppCallback,
     pub on_dismiss: PopupAppCallback,
 }
@@ -46,7 +65,7 @@ pub fn toolbar_widget_popover_width(item: ToolbarItem) -> f32 {
     match item {
         ToolbarItem::Menu => 232.0,
         ToolbarItem::Back | ToolbarItem::Forward => 256.0,
-        ToolbarItem::TabStrip => 264.0,
+        ToolbarItem::TabStrip => TAB_STRIP_POPOVER_WIDTH_PX,
         ToolbarItem::Reload
         | ToolbarItem::AddressBar
         | ToolbarItem::History
@@ -68,7 +87,7 @@ pub fn toolbar_widget_popover_height(
             }
         }
         (ToolbarItem::Back | ToolbarItem::Forward, _) => 126.0,
-        (ToolbarItem::TabStrip, _) => 126.0,
+        (ToolbarItem::TabStrip, _) => 286.0,
         _ => 84.0,
     }
 }
@@ -418,7 +437,13 @@ impl Render for ToolbarWidgetPopoverView {
                     ))
                     .child(make_divider());
             }
-            ToolbarWidgetSettingsState::TabStrip { auto_hide_tabs } => {
+            ToolbarWidgetSettingsState::TabStrip {
+                auto_hide_tabs,
+                tab_min_width_lower_px,
+                tab_min_width,
+                tab_max_width_px,
+                tab_audio_icon_position,
+            } => {
                 let on_toggle = self.callbacks.on_toggle_auto_hide_tabs.clone();
                 let on_click = cx.listener(move |this, _, _window, cx| {
                     if !this.motion.can_accept_input() {
@@ -426,6 +451,7 @@ impl Render for ToolbarWidgetPopoverView {
                     }
                     if let ToolbarWidgetSettingsState::TabStrip {
                         ref mut auto_hide_tabs,
+                        ..
                     } = this.settings
                     {
                         *auto_hide_tabs = !*auto_hide_tabs;
@@ -436,6 +462,178 @@ impl Render for ToolbarWidgetPopoverView {
                         this.motion.dispatch_live(move |cx| cb(cx), cx);
                     }
                 });
+
+                let min_lower =
+                    tab_min_width_lower_px.clamp(TAB_MIN_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX);
+                let max_lower = min_lower.max(TAB_MAX_WIDTH_LOWER_PX);
+                let shown_max_width_px = tab_max_width_px.clamp(max_lower, TAB_MAX_WIDTH_UPPER_PX);
+                let min_upper = shown_max_width_px.clamp(min_lower, TAB_MIN_WIDTH_UPPER_PX);
+                let shown_min_width_px = tab_min_width
+                    .resolve_px(min_lower, shown_max_width_px)
+                    .clamp(min_lower, min_upper);
+
+                let max_readout = format_slider_readout_with_bounds(
+                    shown_max_width_px,
+                    max_lower,
+                    TAB_MAX_WIDTH_UPPER_PX,
+                    Some(strings.settings_px_unit),
+                    Some(strings.settings_tab_min_width_auto),
+                    None,
+                );
+                let min_readout = if min_upper <= min_lower || tab_min_width == TabMinWidth::Auto {
+                    strings.settings_tab_min_width_auto.to_string()
+                } else if tab_min_width == TabMinWidth::Fixed {
+                    strings.settings_tab_min_width_fixed.to_string()
+                } else {
+                    format!("{shown_min_width_px} {}", strings.settings_px_unit)
+                };
+
+                let on_min_cb = self.callbacks.on_change_tab_min_width.clone();
+                let on_change_min = Rc::new(cx.listener(
+                    move |this, event: &SliderChangeEvent, _window, cx| {
+                        if !this.motion.can_accept_input() {
+                            return;
+                        }
+                        let val = event.value.clamp(min_lower, min_upper);
+                        let is_dragging = event.is_dragging;
+                        if let ToolbarWidgetSettingsState::TabStrip {
+                            ref mut tab_min_width,
+                            ..
+                        } = this.settings
+                        {
+                            *tab_min_width = if val <= min_lower {
+                                TabMinWidth::Auto
+                            } else if val >= min_upper {
+                                TabMinWidth::Fixed
+                            } else {
+                                TabMinWidth::Px(val)
+                            };
+                        }
+                        cx.notify();
+                        if let Some(ref cb) = on_min_cb {
+                            let cb = cb.clone();
+                            this.motion
+                                .dispatch_live(move |cx| cb(val, is_dragging, cx), cx);
+                        }
+                    },
+                ));
+
+                let on_max_cb = self.callbacks.on_change_tab_max_width.clone();
+                let on_change_max = Rc::new(cx.listener(
+                    move |this, event: &SliderChangeEvent, _window, cx| {
+                        if !this.motion.can_accept_input() {
+                            return;
+                        }
+                        let val = event.value;
+                        let is_dragging = event.is_dragging;
+                        if let ToolbarWidgetSettingsState::TabStrip {
+                            ref mut tab_min_width,
+                            ref mut tab_max_width_px,
+                            ..
+                        } = this.settings
+                        {
+                            let clamped = val.clamp(max_lower, TAB_MAX_WIDTH_UPPER_PX);
+                            *tab_max_width_px = clamped;
+                            if let TabMinWidth::Px(cur_min) = *tab_min_width
+                                && cur_min > clamped
+                            {
+                                *tab_min_width = if clamped <= min_lower {
+                                    TabMinWidth::Auto
+                                } else {
+                                    TabMinWidth::Px(clamped)
+                                };
+                            }
+                        }
+                        cx.notify();
+                        if let Some(ref cb) = on_max_cb {
+                            let cb = cb.clone();
+                            this.motion
+                                .dispatch_live(move |cx| cb(val, is_dragging, cx), cx);
+                        }
+                    },
+                ));
+
+                let audio_order = [
+                    TabAudioIconPosition::RightOfSiteIcon,
+                    TabAudioIconPosition::LeftOfCloseButton,
+                ];
+                let mut audio_segment_group = div()
+                    .w_full()
+                    .p(px(2.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(lerp_hsla(p.popup_border, p.text_strong, 0.10))
+                    .bg(lerp_hsla(p.popup_bg, p.text_strong, 0.04))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0));
+                for candidate in audio_order {
+                    let selected = candidate == tab_audio_icon_position;
+                    let on_select = self.callbacks.on_set_tab_audio_icon_position.clone();
+                    let opt_id = ElementId::Name(SharedString::from(format!(
+                        "widget-tab-audio-pos-{}",
+                        candidate.config_key()
+                    )));
+                    let label = tab_audio_icon_position_label(candidate, self.language);
+                    let on_click_opt = (!selected).then(|| {
+                        cx.listener(move |this, _, _window, cx| {
+                            if !this.motion.can_accept_input() {
+                                return;
+                            }
+                            if let ToolbarWidgetSettingsState::TabStrip {
+                                ref mut tab_audio_icon_position,
+                                ..
+                            } = this.settings
+                            {
+                                *tab_audio_icon_position = candidate;
+                            }
+                            cx.notify();
+                            if let Some(ref cb) = on_select {
+                                let cb = cb.clone();
+                                this.motion.dispatch_live(move |cx| cb(candidate, cx), cx);
+                            }
+                        })
+                    });
+                    audio_segment_group = audio_segment_group.child(
+                        InteractiveMotion::new(opt_id.clone(), move |frame| {
+                            let hover_bg = p.popup_item_hover_bg.opacity(0.65 * frame.hover);
+                            let active_bg = p.accent_bg.opacity(0.24);
+                            let bg = lerp_hsla(hover_bg, active_bg, frame.active);
+                            let border = accent.opacity(0.75 * frame.active);
+                            let fg = lerp_hsla(
+                                lerp_hsla(p.text_muted, p.text_strong, frame.hover),
+                                p.text_strong,
+                                frame.active,
+                            );
+                            let mut el = div()
+                                .id(opt_id)
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(26.0))
+                                .px(px(6.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(border)
+                                .bg(bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .line_height(px(16.0))
+                                .text_color(fg)
+                                .cursor_default()
+                                .child(div().min_w_0().truncate().child(UiLabel::new(label)));
+                            if let Some(on_click) = on_click_opt {
+                                el = el.on_click(on_click);
+                            }
+                            el
+                        })
+                        .active(selected)
+                        .pressable(false),
+                    );
+                }
+
                 content = content
                     .child(render_checkbox_setting_row(
                         "widget-tabs-auto-hide-row",
@@ -445,6 +643,122 @@ impl Render for ToolbarWidgetPopoverView {
                         p,
                         on_click,
                     ))
+                    .child(
+                        div()
+                            .w_full()
+                            .pt(px(6.0))
+                            .px(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .line_height(px(16.0))
+                                            .text_color(p.text_muted)
+                                            .child(UiLabel::new(
+                                                strings.settings_tab_max_width_title,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .line_height(px(16.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(p.text_strong)
+                                            .child(UiLabel::new(max_readout)),
+                                    ),
+                            )
+                            .child(
+                                Slider::new(
+                                    "widget-tab-max-width-slider",
+                                    shown_max_width_px,
+                                    max_lower,
+                                    TAB_MAX_WIDTH_UPPER_PX,
+                                )
+                                .step(TAB_WIDTH_SLIDER_STEP_PX)
+                                .track_width(TAB_STRIP_SLIDER_TRACK_WIDTH_PX)
+                                .hide_readout(true)
+                                .palette(p)
+                                .on_change(on_change_max),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .pt(px(6.0))
+                            .px(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .line_height(px(16.0))
+                                            .text_color(p.text_muted)
+                                            .child(UiLabel::new(
+                                                strings.settings_tab_min_width_title,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .line_height(px(16.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(p.text_strong)
+                                            .child(UiLabel::new(min_readout)),
+                                    ),
+                            )
+                            .child(
+                                Slider::new(
+                                    "widget-tab-min-width-slider",
+                                    shown_min_width_px,
+                                    min_lower,
+                                    min_upper,
+                                )
+                                .step(TAB_WIDTH_SLIDER_STEP_PX)
+                                .track_width(TAB_STRIP_SLIDER_TRACK_WIDTH_PX)
+                                .hide_readout(true)
+                                .disabled(min_upper <= min_lower)
+                                .palette(p)
+                                .on_change(on_change_min),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .pt(px(8.0))
+                            .px(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
+                                    .text_color(p.text_muted)
+                                    .child(UiLabel::new(
+                                        strings.settings_tab_audio_icon_position_title,
+                                    )),
+                            )
+                            .child(audio_segment_group),
+                    )
                     .child(make_divider());
             }
             ToolbarWidgetSettingsState::None => {}
@@ -480,7 +794,7 @@ impl Render for ToolbarWidgetPopoverView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(VectorIcon::new(IconGlyph::Close).size(13.0)),
+                        .child(VectorIcon::new(IconGlyph::Trash2).size(13.0)),
                 )
                 .child(
                     div()

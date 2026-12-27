@@ -264,8 +264,11 @@ impl VetraWindow {
             vetra_core::style::Length::Px(v) if v > 0.0 => Some(v),
             _ => None,
         });
-        let min_tab_width_px = explicit_css_tab_w
-            .unwrap_or(self.settings.tab_min_width.resolve_px(theme_min_u16) as f32);
+        let min_tab_width_px = explicit_css_tab_w.unwrap_or(
+            self.settings
+                .tab_min_width
+                .resolve_px(theme_min_u16, self.settings.tab_max_width_px) as f32,
+        );
         let mut max_tab_width_px = explicit_css_tab_w
             .unwrap_or(self.settings.tab_max_width_px as f32)
             .max(min_tab_width_px);
@@ -1511,7 +1514,7 @@ impl VetraWindow {
                 self.reopen_closed_tab_ui(cx);
             }
             TabContextAction::CustomizeToolbar => {
-                self.set_customize_toolbar_active(!self.customize_toolbar_active, cx);
+                self.enter_customize_toolbar_for_item(ToolbarItem::TabStrip, cx);
             }
         }
     }

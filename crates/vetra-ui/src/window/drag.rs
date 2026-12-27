@@ -70,6 +70,7 @@ impl VetraWindow {
             let _ = self.engine.focus_host();
         } else {
             self.customize_toolbar_started_at = None;
+            self.widget_popover.pending_open_target = None;
             self.close_widget_popover(false, cx);
             self.close_customize_toolbar_bar(cx);
             if self.settings.auto_hide_tabs {
@@ -88,6 +89,29 @@ impl VetraWindow {
             });
         }
         cx.notify();
+    }
+
+    pub(super) fn enter_customize_toolbar_for_item(
+        &mut self,
+        item: ToolbarItem,
+        cx: &mut Context<Self>,
+    ) {
+        if self.customize_toolbar_active {
+            self.set_customize_toolbar_active(false, cx);
+            return;
+        }
+        self.set_customize_toolbar_active(true, cx);
+        if matches!(
+            item,
+            ToolbarItem::Menu | ToolbarItem::Back | ToolbarItem::Forward | ToolbarItem::TabStrip
+        ) {
+            for panel in [ChromePanel::TabBar, ChromePanel::UrlBar] {
+                if let Some(index) = self.panel_items(panel).iter().position(|&i| i == item) {
+                    self.widget_popover.pending_open_target = Some((panel, index));
+                    break;
+                }
+            }
+        }
     }
 
     pub(super) fn panel_items(&self, panel: ChromePanel) -> &[ToolbarItem] {
@@ -168,6 +192,10 @@ impl VetraWindow {
             }
             ToolbarItem::TabStrip => ToolbarWidgetSettingsState::TabStrip {
                 auto_hide_tabs: self.settings.auto_hide_tabs,
+                tab_min_width_lower_px: resolve_theme_min_tab_width_px(&self.stylesheet),
+                tab_min_width: self.settings.tab_min_width,
+                tab_max_width_px: self.settings.tab_max_width_px,
+                tab_audio_icon_position: self.settings.tab_audio_icon_position,
             },
             ToolbarItem::Reload
             | ToolbarItem::AddressBar
@@ -407,13 +435,12 @@ impl VetraWindow {
         }
     }
 
-    pub(super) fn begin_toolbar_drag(
+    fn consume_same_widget_popover_toggle(
         &mut self,
         panel: ChromePanel,
         index: usize,
-        pointer_x: f32,
-        cx: &mut Context<Self>,
-    ) {
+        cx: &App,
+    ) -> bool {
         let was_same_popover = self.is_widget_popover_open(cx)
             && self
                 .widget_popover
@@ -422,8 +449,19 @@ impl VetraWindow {
         let recently_closed_same = self.widget_popover.closed_at.is_some_and(|(p, i, at)| {
             p == panel && i == index && was_menu_recently_closed(Some(at), Instant::now())
         });
-        let suppress_click_popover = was_same_popover || recently_closed_same;
         self.widget_popover.closed_at = None;
+        was_same_popover || recently_closed_same
+    }
+
+    pub(super) fn begin_toolbar_drag(
+        &mut self,
+        panel: ChromePanel,
+        index: usize,
+        pointer_x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.widget_popover.pending_open_target = None;
+        let suppress_click_popover = self.consume_same_widget_popover_toggle(panel, index, cx);
         self.dismiss_all_popup_menus(cx);
         let _ = self.engine.focus_host();
         let Some(&dragged_item) = self.panel_items(panel).get(index) else {
@@ -1223,6 +1261,9 @@ impl VetraWindow {
             .map(|d| d.bounds())
             .unwrap_or(parent_bounds);
         self.widget_popover.last_parent_context = Some((parent_bounds, area_bounds, parent_scale));
+        if let Some((panel, index)) = self.widget_popover.pending_open_target.take() {
+            self.open_toolbar_widget_popover(panel, index, Some(window), cx);
+        }
 
         if let Some(existing) = self.customize_toolbar_bar_window {
             if scrim_moved || self.customize_toolbar_bar_last_anchor != Some(anchor) {
@@ -1527,6 +1568,44 @@ impl VetraWindow {
                 .detach();
             }) as Rc<dyn Fn(&mut App)>
         });
+        let weak_min_width = cx.entity().downgrade();
+        let on_change_tab_min_width = (item == ToolbarItem::TabStrip).then(|| {
+            Rc::new(move |value: u16, is_dragging: bool, app: &mut App| {
+                let weak = weak_min_width.clone();
+                app.spawn(async move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.set_tab_min_width(value, is_dragging, cx);
+                    });
+                })
+                .detach();
+            }) as Rc<dyn Fn(u16, bool, &mut App)>
+        });
+        let weak_max_width = cx.entity().downgrade();
+        let on_change_tab_max_width = (item == ToolbarItem::TabStrip).then(|| {
+            Rc::new(move |value: u16, is_dragging: bool, app: &mut App| {
+                let weak = weak_max_width.clone();
+                app.spawn(async move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.set_tab_max_width(value, is_dragging, cx);
+                    });
+                })
+                .detach();
+            }) as Rc<dyn Fn(u16, bool, &mut App)>
+        });
+        let weak_audio_pos = cx.entity().downgrade();
+        let on_set_tab_audio_icon_position = (item == ToolbarItem::TabStrip).then(|| {
+            Rc::new(
+                move |position: vetra_core::TabAudioIconPosition, app: &mut App| {
+                    let weak = weak_audio_pos.clone();
+                    app.spawn(async move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.set_tab_audio_icon_position(position, cx);
+                        });
+                    })
+                    .detach();
+                },
+            ) as Rc<dyn Fn(vetra_core::TabAudioIconPosition, &mut App)>
+        });
         let weak_remove = cx.entity().downgrade();
         let on_remove = Rc::new(move |app: &mut App| {
             let weak = weak_remove.clone();
@@ -1555,6 +1634,9 @@ impl VetraWindow {
             on_set_menu_logo_chevron,
             on_toggle_hide_when_empty,
             on_toggle_auto_hide_tabs,
+            on_change_tab_min_width,
+            on_change_tab_max_width,
+            on_set_tab_audio_icon_position,
             on_remove,
             on_dismiss,
         };
@@ -1671,6 +1753,10 @@ impl VetraWindow {
         if self.customize_toolbar_active
             && let Some((panel, index)) = target_item
         {
+            if self.consume_same_widget_popover_toggle(panel, index, cx) {
+                self.dismiss_all_popup_menus(cx);
+                return;
+            }
             self.open_toolbar_widget_popover(panel, index, Some(window), cx);
             return;
         }
@@ -1734,7 +1820,11 @@ impl VetraWindow {
             app.spawn(async move |cx| {
                 let _ = weak.update(cx, |this, cx| {
                     this.close_toolbar_context_menu(false, cx);
-                    this.set_customize_toolbar_active(!this.customize_toolbar_active, cx);
+                    if let Some(item) = clicked_item {
+                        this.enter_customize_toolbar_for_item(item, cx);
+                    } else {
+                        this.set_customize_toolbar_active(!this.customize_toolbar_active, cx);
+                    }
                 });
             })
             .detach();

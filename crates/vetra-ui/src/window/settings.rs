@@ -1052,6 +1052,7 @@ impl VetraWindow {
         }
         self.settings.tab_audio_icon_position = position;
         self.persist_and_sync_settings(cx);
+        self.sync_widget_popover_settings(cx);
         cx.notify();
     }
 
@@ -1114,6 +1115,7 @@ impl VetraWindow {
     pub(super) fn set_auto_hide_tabs(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.auto_hide_tabs = enabled;
         self.persist_and_sync_settings(cx);
+        self.sync_widget_popover_settings(cx);
         if enabled {
             self.state.set_panel_visible(
                 "tab-bar",
@@ -1144,6 +1146,9 @@ impl VetraWindow {
         } else {
             self.persist_and_sync_settings(cx);
         }
+        if changed {
+            self.sync_widget_popover_settings(cx);
+        }
         if changed || !is_dragging {
             cx.notify();
         }
@@ -1167,6 +1172,9 @@ impl VetraWindow {
             }
         } else {
             self.persist_and_sync_settings(cx);
+        }
+        if changed {
+            self.sync_widget_popover_settings(cx);
         }
         if changed || !is_dragging {
             cx.notify();

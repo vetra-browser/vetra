@@ -1,13 +1,13 @@
 use vetra_core::{
     HistoryRetention, IdleUnloadTimeout, Language, LinkClickGesture, LinkOpenAction,
     PageDialogPosition, SearchEngineCatalog, ShortcutAction, ShortcutBindings, SitePermission,
-    SitePermissions, TabAudioIconPosition, format_permission_origin_for_display,
-    format_shortcut_display, format_zoom_percent,
+    SitePermissions, format_permission_origin_for_display, format_shortcut_display,
+    format_zoom_percent,
 };
 
 use super::{
     history_retention_label, idle_unload_timeout_label, page_dialog_position_label,
-    shortcut_group_title, tab_audio_icon_position_label,
+    shortcut_group_title,
 };
 
 pub fn normalize_settings_search_text(input: &str) -> String {
@@ -90,9 +90,6 @@ pub(crate) struct SettingsSearchMatches {
     pub address_bar_inline_autocomplete: bool,
     pub address_bar_search_suggestions: bool,
     pub address_bar_search_suggestions_anonymous: bool,
-    pub tabs_min_width: bool,
-    pub tabs_max_width: bool,
-    pub tabs_audio_icon_position: bool,
     pub tabs_restore_on_startup: bool,
     pub tabs_unload_bg_on_startup: bool,
     pub tabs_defer_bg_media: bool,
@@ -138,20 +135,12 @@ impl SettingsSearchMatches {
             || self.address_bar_search_suggestions_anonymous
     }
 
-    pub fn has_tabs_appearance(&self) -> bool {
-        self.tabs_min_width || self.tabs_max_width || self.tabs_audio_icon_position
-    }
-
-    pub fn has_tabs_behavior(&self) -> bool {
+    pub fn has_tabs(&self) -> bool {
         self.tabs_restore_on_startup
             || self.tabs_unload_bg_on_startup
             || self.tabs_defer_bg_media
             || self.tabs_idle_unload
             || self.tabs_auto_load
-    }
-
-    pub fn has_tabs(&self) -> bool {
-        self.has_tabs_appearance() || self.has_tabs_behavior()
     }
 
     pub fn has_mouse(&self) -> bool {
@@ -605,42 +594,10 @@ pub(crate) fn collect_settings_search_matches_full(
                 "приватный",
             ],
         ),
-        tabs_min_width: settings_search_matches(
-            query,
-            &[
-                tabs_title,
-                s.settings_tabs_group_appearance,
-                s.settings_tab_min_width_title,
-                s.settings_tab_min_width_description,
-                s.settings_tab_min_width_auto,
-            ],
-        ),
-        tabs_max_width: settings_search_matches(
-            query,
-            &[
-                tabs_title,
-                s.settings_tabs_group_appearance,
-                s.settings_tab_max_width_title,
-                s.settings_tab_max_width_description,
-            ],
-        ),
-        tabs_audio_icon_position: {
-            let mut fields = vec![
-                tabs_title,
-                s.settings_tabs_group_appearance,
-                s.settings_tab_audio_icon_position_title,
-                s.settings_tab_audio_icon_position_description,
-            ];
-            for pos in TabAudioIconPosition::ALL {
-                fields.push(tab_audio_icon_position_label(pos, language));
-            }
-            settings_search_matches(query, &fields)
-        },
         tabs_restore_on_startup: settings_search_matches(
             query,
             &[
                 tabs_title,
-                s.settings_tabs_group_behavior,
                 s.settings_restore_tabs_title,
                 s.settings_restore_tabs_description,
             ],
@@ -649,7 +606,6 @@ pub(crate) fn collect_settings_search_matches_full(
             query,
             &[
                 tabs_title,
-                s.settings_tabs_group_behavior,
                 s.settings_unload_bg_tabs_on_startup_title,
                 s.settings_unload_bg_tabs_on_startup_description,
             ],
@@ -658,7 +614,6 @@ pub(crate) fn collect_settings_search_matches_full(
             query,
             &[
                 tabs_title,
-                s.settings_tabs_group_behavior,
                 s.settings_defer_bg_tab_media_title,
                 s.settings_defer_bg_tab_media_description,
             ],
@@ -666,7 +621,6 @@ pub(crate) fn collect_settings_search_matches_full(
         tabs_idle_unload: {
             let mut fields = vec![
                 tabs_title,
-                s.settings_tabs_group_behavior,
                 s.settings_idle_unload_title,
                 s.settings_idle_unload_description,
             ];
@@ -679,7 +633,6 @@ pub(crate) fn collect_settings_search_matches_full(
             query,
             &[
                 tabs_title,
-                s.settings_tabs_group_behavior,
                 s.settings_auto_load_unloaded_tabs_title,
                 s.settings_auto_load_unloaded_tabs_description,
             ],

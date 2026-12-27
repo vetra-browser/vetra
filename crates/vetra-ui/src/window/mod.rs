@@ -125,10 +125,10 @@ use crate::style_bridge::{
 };
 use crate::widgets::{
     AnimatedHorizontalReveal, BoundsProbe, ButtonVariant, IconGlyph, LinkClickDisposition,
-    MenuItemSubtitle, MenuItemSubtitleLeading, ResolvedLinkClick, SelectState, SliderChangeEvent,
-    SmoothScrollHandle, TabStripScrollOverlay, UiLabel, UiPalette, VectorIcon,
-    keyboard_scroll_target_top, new_smooth_scroll_handle, resolve_optical_baseline_delta,
-    sync_window_hover_state, system_prefers_overlay_scrollbars,
+    MenuItemSubtitle, MenuItemSubtitleLeading, ResolvedLinkClick, SelectState, SmoothScrollHandle,
+    TabStripScrollOverlay, UiLabel, UiPalette, VectorIcon, keyboard_scroll_target_top,
+    new_smooth_scroll_handle, resolve_optical_baseline_delta, sync_window_hover_state,
+    system_prefers_overlay_scrollbars,
 };
 
 const HISTORY_PAGE_INITIAL_LIMIT: usize = 200;
@@ -1829,6 +1829,7 @@ pub(super) struct WidgetPopoverState {
     pub(super) hwnd: usize,
     pub(super) closing_hwnd: usize,
     pub(super) target: Option<(ChromePanel, usize, ToolbarItem)>,
+    pub(super) pending_open_target: Option<(ChromePanel, usize)>,
     pub(super) closed_at: Option<(ChromePanel, usize, Instant)>,
     pub(super) last_parent_context: Option<(Bounds<Pixels>, Bounds<Pixels>, f32)>,
 }

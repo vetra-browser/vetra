@@ -486,9 +486,6 @@ impl VetraWindow {
                         idle_unload_select_open: self
                             .select_state
                             .is_open("setting-idle-unload-select"),
-                        tab_audio_icon_select_open: self
-                            .select_state
-                            .is_open("setting-tab-audio-icon-select"),
                         search_engines: self.settings.search_engines.clone(),
                         search_engine_list_scroll: self.search_engine_list_scroll.clone(),
                         search_engine_list_smooth_scroll: self
@@ -525,10 +522,6 @@ impl VetraWindow {
                         tab_bar_wheel_scroll: self.settings.tab_bar_wheel_scroll,
                         link_clicks: self.settings.link_clicks.clone(),
                         link_click_edit: self.link_click_edit.clone(),
-                        tab_min_width_lower_px: resolve_theme_min_tab_width_px(&self.stylesheet),
-                        tab_min_width: self.settings.tab_min_width,
-                        tab_max_width_px: self.settings.tab_max_width_px,
-                        tab_audio_icon_position: self.settings.tab_audio_icon_position,
                         shortcuts: self.settings.shortcuts.clone(),
                         shortcut_edit: self.shortcut_edit.clone(),
                         numbered_shortcuts_expanded: self.numbered_shortcuts_expanded,
@@ -924,30 +917,6 @@ impl VetraWindow {
                                 cx.notify();
                             },
                         )),
-                        on_toggle_tab_audio_icon_select: Box::new(cx.listener(
-                            |this, _, window, cx| {
-                                this.address.blur();
-                                this.settings_search.blur();
-                                this.shortcut_edit = ShortcutEditState::Idle;
-                                this.link_click_edit = LinkClickEditState::Idle;
-                                this.focus_handle.focus(window, cx);
-                                this.select_state.toggle("setting-tab-audio-icon-select");
-                                cx.notify();
-                            },
-                        )),
-                        on_dismiss_tab_audio_icon_select: Box::new(cx.listener(
-                            |this, _, _, cx| {
-                                if this.select_state.dismiss() {
-                                    cx.notify();
-                                }
-                            },
-                        )),
-                        on_select_tab_audio_icon_position: Rc::new(cx.listener(
-                            |this, &position, _, cx| {
-                                this.select_state.dismiss();
-                                this.set_tab_audio_icon_position(position, cx);
-                            },
-                        )),
                         on_toggle_auto_load_unloaded: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_auto_load_unloaded_tabs(
                                 !this.settings.auto_load_unloaded_tabs,
@@ -1084,16 +1053,6 @@ impl VetraWindow {
                                 cx.notify();
                             }
                         })),
-                        on_change_tab_min_width: Rc::new(cx.listener(
-                            |this, event: &SliderChangeEvent, _window, cx| {
-                                this.set_tab_min_width(event.value, event.is_dragging, cx);
-                            },
-                        )),
-                        on_change_tab_max_width: Rc::new(cx.listener(
-                            |this, event: &SliderChangeEvent, _window, cx| {
-                                this.set_tab_max_width(event.value, event.is_dragging, cx);
-                            },
-                        )),
                         on_start_record_shortcut: Rc::new(cx.listener(
                             |this, &(action, replace_index), window, cx| {
                                 this.address.blur();

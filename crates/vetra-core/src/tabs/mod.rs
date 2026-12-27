@@ -787,7 +787,7 @@ mod tests {
         );
         assert_eq!(
             state.tab_mut(settings_tabs).unwrap().title,
-            "Settings \u{2014} Tabs and panels"
+            "Settings \u{2014} Tabs"
         );
         assert_eq!(state.tab_mut(about).unwrap().title, "About");
 
@@ -799,7 +799,7 @@ mod tests {
         );
         assert_eq!(
             state.tab_mut(settings_tabs).unwrap().title,
-            "Настройки \u{2014} Вкладки и панели"
+            "Настройки \u{2014} Вкладки"
         );
         assert_eq!(state.tab_mut(about).unwrap().title, "О программе");
         assert_eq!(state.tab_mut(web).unwrap().title, "Example Domain");
@@ -816,7 +816,7 @@ mod tests {
         );
         assert_eq!(
             state.tab_mut(settings_tabs).unwrap().title,
-            "Settings \u{2014} Tabs and panels"
+            "Settings \u{2014} Tabs"
         );
         assert_eq!(state.tab_mut(about).unwrap().title, "About");
         assert_eq!(state.tab_mut(web).unwrap().title, "Example Domain");

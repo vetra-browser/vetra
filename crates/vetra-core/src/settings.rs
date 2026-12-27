@@ -14,13 +14,14 @@ use std::path::Path;
 pub const DEFAULT_TAB_MIN_WIDTH_PX: u16 = 80;
 pub const DEFAULT_TAB_MAX_WIDTH_PX: u16 = 240;
 pub const TAB_MIN_WIDTH_LOWER_PX: u16 = 34;
-pub const TAB_MIN_WIDTH_UPPER_PX: u16 = 240;
+pub const TAB_MIN_WIDTH_UPPER_PX: u16 = TAB_MAX_WIDTH_UPPER_PX;
 pub const TAB_MAX_WIDTH_LOWER_PX: u16 = 34;
 pub const TAB_MAX_WIDTH_UPPER_PX: u16 = 400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TabMinWidth {
     Auto,
+    Fixed,
     Px(u16),
 }
 
@@ -31,11 +32,12 @@ impl Default for TabMinWidth {
 }
 
 impl TabMinWidth {
-    pub fn resolve_px(self, theme_floor_px: u16) -> u16 {
+    pub fn resolve_px(self, theme_floor_px: u16, max_width_px: u16) -> u16 {
         let floor = theme_floor_px.clamp(TAB_MIN_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX);
-        let upper = TAB_MIN_WIDTH_UPPER_PX.max(floor);
+        let upper = max_width_px.clamp(floor, TAB_MIN_WIDTH_UPPER_PX.max(floor));
         match self {
             Self::Auto => floor,
+            Self::Fixed => upper,
             Self::Px(px) => px.clamp(floor, upper),
         }
     }
@@ -522,6 +524,11 @@ impl AppSettings {
                 } else if key == "tab_min_width" {
                     if value.eq_ignore_ascii_case("auto") {
                         settings.tab_min_width = TabMinWidth::Auto;
+                    } else if value.eq_ignore_ascii_case("fixed")
+                        || value.eq_ignore_ascii_case("max")
+                        || value.eq_ignore_ascii_case("no_shrink")
+                    {
+                        settings.tab_min_width = TabMinWidth::Fixed;
                     } else if let Ok(parsed) = value.parse::<i32>() {
                         settings.tab_min_width =
                             if parsed <= 0 {
@@ -637,6 +644,7 @@ impl AppSettings {
     pub fn serialize(&self) -> String {
         let min_str = match self.tab_min_width {
             TabMinWidth::Auto => "auto".to_string(),
+            TabMinWidth::Fixed => "fixed".to_string(),
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
@@ -722,10 +730,16 @@ impl AppSettings {
 
     pub fn set_tab_min_width_with_floor_px(&mut self, width_px: u16, min_floor_px: u16) {
         let floor = min_floor_px.clamp(TAB_MIN_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX);
+        let max_width = self.tab_max_width_px.clamp(floor, TAB_MAX_WIDTH_UPPER_PX);
         let upper = TAB_MIN_WIDTH_UPPER_PX.max(floor);
         let clamped = width_px.clamp(floor, upper);
         if clamped <= floor {
             self.tab_min_width = TabMinWidth::Auto;
+            if self.tab_max_width_px < floor {
+                self.tab_max_width_px = floor;
+            }
+        } else if clamped == max_width {
+            self.tab_min_width = TabMinWidth::Fixed;
             if self.tab_max_width_px < floor {
                 self.tab_max_width_px = floor;
             }
@@ -1066,8 +1080,15 @@ mod tests {
         let auto_upper = "tab_min_width = AUTO\ntab_max_width = 180\n";
         let parsed_auto = AppSettings::parse(auto_upper);
         assert_eq!(parsed_auto.tab_min_width, TabMinWidth::Auto);
-        assert_eq!(parsed_auto.tab_min_width.resolve_px(57), 57);
-        assert_eq!(parsed_auto.tab_min_width.resolve_px(66), 66);
+        assert_eq!(parsed_auto.tab_min_width.resolve_px(57, 180), 57);
+        assert_eq!(parsed_auto.tab_min_width.resolve_px(66, 180), 66);
+
+        let fixed_raw = "tab_min_width = fixed\ntab_max_width = 220\n";
+        let parsed_fixed = AppSettings::parse(fixed_raw);
+        assert_eq!(parsed_fixed.tab_min_width, TabMinWidth::Fixed);
+        assert_eq!(parsed_fixed.tab_min_width.resolve_px(34, 220), 220);
+        assert_eq!(parsed_fixed.tab_min_width.resolve_px(34, 300), 300);
+        assert!(parsed_fixed.serialize().contains("tab_min_width = fixed\n"));
 
         let out_of_bounds = "tab_min_width = 12\ntab_max_width = 999\n";
         let clamped = AppSettings::parse(out_of_bounds);
@@ -1098,7 +1119,7 @@ mod tests {
         // so subsequent theme edits (e.g. 74px -> 57px) follow the theme down automatically.
         s.set_tab_min_width_with_floor_px(74, 74);
         assert_eq!(s.tab_min_width, TabMinWidth::Auto);
-        assert_eq!(s.tab_min_width.resolve_px(57), 57);
+        assert_eq!(s.tab_min_width.resolve_px(57, 74), 57);
         assert_eq!(s.tab_max_width_px, 74);
 
         // Dragging 1px above the theme floor switches back to an explicit pixel width.
@@ -1109,9 +1130,29 @@ mod tests {
         assert_eq!(s.tab_min_width, TabMinWidth::Auto);
         assert_eq!(s.tab_max_width_px, 74);
 
+        // Dragging min slider to the current max width switches into `TabMinWidth::Fixed`,
+        // which stays pinned to the max width when max width grows or shrinks.
+        s.set_tab_max_width_with_floor_px(200, 34);
+        s.set_tab_min_width_with_floor_px(200, 34);
+        assert_eq!(s.tab_min_width, TabMinWidth::Fixed);
+        s.set_tab_max_width_with_floor_px(320, 34);
+        assert_eq!(s.tab_min_width, TabMinWidth::Fixed);
+        assert_eq!(s.tab_min_width.resolve_px(34, s.tab_max_width_px), 320);
+        s.set_tab_max_width_with_floor_px(140, 34);
+        assert_eq!(s.tab_min_width, TabMinWidth::Fixed);
+        assert_eq!(s.tab_min_width.resolve_px(34, s.tab_max_width_px), 140);
+
+        // Numeric min width clamped by shrinking max width stays numeric when max grows back.
+        s.set_tab_min_width_with_floor_px(120, 34);
+        assert_eq!(s.tab_min_width, TabMinWidth::Px(120));
+        s.set_tab_max_width_with_floor_px(120, 34);
+        assert_eq!(s.tab_min_width, TabMinWidth::Px(120));
+        s.set_tab_max_width_with_floor_px(240, 34);
+        assert_eq!(s.tab_min_width, TabMinWidth::Px(120));
+
         s.set_tab_min_width_with_floor_px(250, 270);
         assert_eq!(s.tab_min_width, TabMinWidth::Auto);
-        assert_eq!(s.tab_min_width.resolve_px(270), 270);
+        assert_eq!(s.tab_min_width.resolve_px(270, 270), 270);
         assert_eq!(s.tab_max_width_px, 270);
     }
 
