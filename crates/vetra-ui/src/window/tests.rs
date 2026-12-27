@@ -2974,69 +2974,90 @@ fn icon_swap_cross_morphs_cleanly_in_both_directions() {
 #[test]
 fn switching_settings_section_resets_scroll_and_cancels_open_dropdown_or_shortcut_capture() {
     use super::{
-        SelectState, SettingsSection, ShortcutEditState, apply_settings_section_switch,
-        new_smooth_scroll_handle,
+        SelectState, SettingsSection, ShortcutEditState, new_smooth_scroll_handle,
+        reconcile_active_settings_view,
     };
     use gpui::{ScrollHandle, point};
-    use vetra_core::ShortcutAction;
+    use vetra_core::{ShortcutAction, TabId};
 
-    let mut section = SettingsSection::General;
+    let mut last_view = None;
     let mut select_state = SelectState::new();
+    let mut shortcut_edit = ShortcutEditState::Idle;
+    let scroll = ScrollHandle::new();
+    let smooth = new_smooth_scroll_handle();
+
+    // Initial mount records (TabId(1), General).
+    assert!(reconcile_active_settings_view(
+        &mut last_view,
+        Some((TabId(1), SettingsSection::General)),
+        &mut select_state,
+        &mut shortcut_edit,
+        &scroll,
+        &smooth,
+    ));
+    assert_eq!(last_view, Some((TabId(1), SettingsSection::General)));
+
     select_state.toggle("setting-language-select");
     assert!(select_state.is_open("setting-language-select"));
-
-    let mut shortcut_edit = ShortcutEditState::Recording {
+    shortcut_edit = ShortcutEditState::Recording {
         action: ShortcutAction::NewTab,
         replace_index: None,
     };
-    let scroll = ScrollHandle::new();
     scroll.set_offset(point(px(0.0), px(-180.0)));
-    let smooth = new_smooth_scroll_handle();
     smooth
         .borrow_mut()
         .animate_to_target(240.0, 180.0, 600.0, false);
     assert!(smooth.borrow().active);
 
-    // Switching from General -> Shortcuts resets scroll/momentum, dismisses select, and clears capture.
-    let changed = apply_settings_section_switch(
-        &mut section,
-        SettingsSection::Shortcuts,
+    // Peeking at a non-settings tab (`None`) and coming back to the same Settings tab & section
+    // preserves scroll position.
+    assert!(!reconcile_active_settings_view(
+        &mut last_view,
+        None,
+        &mut select_state,
+        &mut shortcut_edit,
+        &scroll,
+        &smooth,
+    ));
+    assert!(!reconcile_active_settings_view(
+        &mut last_view,
+        Some((TabId(1), SettingsSection::General)),
+        &mut select_state,
+        &mut shortcut_edit,
+        &scroll,
+        &smooth,
+    ));
+    assert_eq!(f32::from(scroll.offset().y), -180.0);
+
+    // Navigating General -> Shortcuts (via sidebar, Back/Forward, or address bar) resets scroll,
+    // momentum, open dropdowns, and shortcut capture.
+    let changed = reconcile_active_settings_view(
+        &mut last_view,
+        Some((TabId(1), SettingsSection::Shortcuts)),
         &mut select_state,
         &mut shortcut_edit,
         &scroll,
         &smooth,
     );
     assert!(changed);
-    assert_eq!(section, SettingsSection::Shortcuts);
+    assert_eq!(last_view, Some((TabId(1), SettingsSection::Shortcuts)));
     assert!(!select_state.has_open());
     assert_eq!(shortcut_edit, ShortcutEditState::Idle);
     assert_eq!(f32::from(scroll.offset().y), 0.0);
     assert!(!smooth.borrow().active);
     assert_eq!(smooth.borrow().target_top_px, 0.0);
 
-    // Clicking the already-active section preserves scroll and active shortcut editing.
-    shortcut_edit = ShortcutEditState::Recording {
-        action: ShortcutAction::CloseTab,
-        replace_index: Some(0),
-    };
+    // Switching to a second Settings tab (`TabId(2)`) also resets shared scroll state.
     scroll.set_offset(point(px(0.0), px(-96.0)));
-    let same = apply_settings_section_switch(
-        &mut section,
-        SettingsSection::Shortcuts,
+    assert!(reconcile_active_settings_view(
+        &mut last_view,
+        Some((TabId(2), SettingsSection::Shortcuts)),
         &mut select_state,
         &mut shortcut_edit,
         &scroll,
         &smooth,
-    );
-    assert!(!same);
-    assert_eq!(
-        shortcut_edit,
-        ShortcutEditState::Recording {
-            action: ShortcutAction::CloseTab,
-            replace_index: Some(0),
-        }
-    );
-    assert_eq!(f32::from(scroll.offset().y), -96.0);
+    ));
+    assert_eq!(f32::from(scroll.offset().y), 0.0);
 }
 
 #[test]

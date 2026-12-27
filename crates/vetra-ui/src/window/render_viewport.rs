@@ -348,18 +348,16 @@ impl VetraWindow {
                             |this, &disp: &LinkClickDisposition, window, cx| {
                                 match disp.resolve_link_click(&this.settings.link_clicks, None) {
                                     ResolvedLinkClick::Open(open_disp) => {
-                                        this.settings_section = SettingsSection::General;
                                         this.open_url_from_link(
                                             this.state.active_tab,
-                                            InternalPage::Settings.url().to_string(),
+                                            SettingsSection::General.url().to_string(),
                                             open_disp,
                                             Some(window),
                                             cx,
                                         );
                                     }
                                     ResolvedLinkClick::Default => {
-                                        this.settings_section = SettingsSection::General;
-                                        this.open_internal_tab(InternalPage::Settings, cx);
+                                        this.open_settings_tab(Some(SettingsSection::General), cx);
                                     }
                                     ResolvedLinkClick::Ignored => {}
                                 }
@@ -441,18 +439,18 @@ impl VetraWindow {
                     container
                         .child(page_overlay.child(render_history_page(page_data, page_actions)))
                 }
-                InternalPage::Settings => {
+                InternalPage::Settings(active_section) => {
+                    self.sync_active_settings_view(active_section);
                     let settings_path = std::path::absolute(&self.config.settings_path)
                         .unwrap_or_else(|_| self.config.settings_path.clone())
                         .display()
                         .to_string();
-                    let should_fetch_search_favicons = self.settings_section
-                        == SettingsSection::Search
+                    let should_fetch_search_favicons = active_section == SettingsSection::Search
                         || !self.settings_search.input.text().trim().is_empty();
                     let (search_engine_items, search_engine_editor) = self
                         .collect_search_engine_items_and_editor(should_fetch_search_favicons, cx);
                     let site_permissions = self.current_site_permissions();
-                    let is_sites_visible = self.settings_section == SettingsSection::Sites
+                    let is_sites_visible = active_section == SettingsSection::Sites
                         || !self.settings_search.input.text().trim().is_empty();
                     self.sites_settings_ui
                         .reconcile_sites_for_render(&site_permissions, is_sites_visible);
@@ -471,7 +469,7 @@ impl VetraWindow {
                     let page_data = SettingsPageData {
                         palette,
                         language: self.settings.language,
-                        active_section: self.settings_section,
+                        active_section,
                         scroll_handle: self.settings_scroll.clone(),
                         smooth_scroll: self.settings_smooth_scroll.clone(),
                         overlay_scrollbars: self.prefers_overlay_scrollbars,
@@ -582,51 +580,65 @@ impl VetraWindow {
                         select_state: self.select_state.clone(),
                     };
                     let page_actions = SettingsPageActions {
-                        on_select_section: Rc::new(cx.listener(|this, &section, window, cx| {
-                            this.address.blur();
-                            this.settings_search.blur();
-                            this.search_engine_editor.blur_all();
-                            this.sites_settings_ui.blur();
-                            let had_search = !this.settings_search.input.is_empty();
-                            if had_search {
-                                this.settings_search.input.set_text("");
-                            }
-                            this.focus_handle.focus(window, cx);
-                            let switched = apply_settings_section_switch(
-                                &mut this.settings_section,
-                                section,
-                                &mut this.select_state,
-                                &mut this.shortcut_edit,
-                                &this.settings_scroll,
-                                &this.settings_smooth_scroll,
-                            );
-                            if switched {
-                                this.search_engine_editor.cancel_or_revert(
-                                    &this.settings.search_engines,
-                                    this.settings.language,
-                                );
-                                this.search_engine_list_smooth_scroll
-                                    .borrow_mut()
-                                    .sync_direct(0.0);
-                                this.search_engine_list_scroll
-                                    .set_offset(point(px(0.0), px(0.0)));
-                                if section == SettingsSection::Search {
-                                    this.failed_standalone_favicons.clear();
+                        on_select_section: Rc::new(cx.listener(
+                            |this,
+                             &(section, disp): &(SettingsSection, LinkClickDisposition),
+                             window,
+                             cx| {
+                                match disp.resolve_link_click(&this.settings.link_clicks, None) {
+                                    ResolvedLinkClick::Open(open_disp) => {
+                                        this.open_url_from_link(
+                                            this.state.active_tab,
+                                            section.url().to_string(),
+                                            open_disp,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    }
+                                    ResolvedLinkClick::Default => {
+                                        this.address.blur();
+                                        this.settings_search.blur();
+                                        this.search_engine_editor.blur_all();
+                                        this.sites_settings_ui.blur();
+                                        let had_search = !this.settings_search.input.is_empty();
+                                        if had_search {
+                                            this.settings_search.input.set_text("");
+                                        }
+                                        this.focus_handle.focus(window, cx);
+                                        let current_section = this
+                                            .state
+                                            .active_tab()
+                                            .and_then(|t| t.internal_page())
+                                            .and_then(|p| p.settings_section())
+                                            .unwrap_or_default();
+                                        if current_section != section {
+                                            if let Some(active_id) = this.state.active_tab {
+                                                this.navigate_tab_normalized(
+                                                    active_id,
+                                                    section.url().to_string(),
+                                                    Some(cx),
+                                                );
+                                            }
+                                            this.sync_active_settings_view(section);
+                                            this.sync_session_persistence(Instant::now(), false);
+                                        } else {
+                                            this.select_state.dismiss();
+                                            if matches!(
+                                                this.link_click_edit,
+                                                LinkClickEditState::Selecting { .. }
+                                            ) {
+                                                this.link_click_edit = LinkClickEditState::Idle;
+                                            }
+                                            if had_search {
+                                                this.reset_settings_scroll();
+                                            }
+                                        }
+                                        cx.notify();
+                                    }
+                                    ResolvedLinkClick::Ignored => {}
                                 }
-                            }
-                            if switched
-                                || matches!(
-                                    this.link_click_edit,
-                                    LinkClickEditState::Selecting { .. }
-                                )
-                            {
-                                this.link_click_edit = LinkClickEditState::Idle;
-                            }
-                            if had_search && !switched {
-                                this.reset_settings_scroll();
-                            }
-                            cx.notify();
-                        })),
+                            },
+                        )),
                         on_search_mouse_down: Box::new(cx.listener(
                             |this, event: &gpui::MouseDownEvent, window, cx| {
                                 this.address.blur();

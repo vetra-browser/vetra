@@ -254,7 +254,7 @@ const fn internal_page_icon(page: InternalPage) -> IconGlyph {
     match page {
         InternalPage::NewTab => IconGlyph::Plus,
         InternalPage::History => IconGlyph::History,
-        InternalPage::Settings => IconGlyph::Settings,
+        InternalPage::Settings(_) => IconGlyph::Settings,
         InternalPage::About => IconGlyph::Info,
         InternalPage::Credits => IconGlyph::FileText,
     }
@@ -434,7 +434,7 @@ fn resolve_tab_leading_visual(
     match tab.internal_page() {
         Some(InternalPage::NewTab) => TabLeadingVisual::Internal(IconGlyph::Plus),
         Some(InternalPage::History) => TabLeadingVisual::Internal(IconGlyph::History),
-        Some(InternalPage::Settings) => TabLeadingVisual::Internal(IconGlyph::Settings),
+        Some(InternalPage::Settings(_)) => TabLeadingVisual::Internal(IconGlyph::Settings),
         Some(InternalPage::About) => TabLeadingVisual::Internal(IconGlyph::Info),
         Some(InternalPage::Credits) => TabLeadingVisual::Internal(IconGlyph::FileText),
         None => {
@@ -695,22 +695,27 @@ fn collect_intercepted_shortcuts(
     set
 }
 
-fn apply_settings_section_switch(
-    current_section: &mut SettingsSection,
-    next_section: SettingsSection,
+fn reconcile_active_settings_view(
+    last_view: &mut Option<(TabId, SettingsSection)>,
+    active_view: Option<(TabId, SettingsSection)>,
     select_state: &mut SelectState,
     shortcut_edit: &mut ShortcutEditState,
     scroll_handle: &ScrollHandle,
     smooth_scroll: &SmoothScrollHandle,
 ) -> bool {
-    select_state.dismiss();
-    if *current_section == next_section {
+    let Some(target) = active_view else {
+        return false;
+    };
+    if *last_view == Some(target) {
         return false;
     }
-    *current_section = next_section;
-    *shortcut_edit = ShortcutEditState::Idle;
-    smooth_scroll.borrow_mut().sync_direct(0.0);
-    scroll_handle.set_offset(point(px(0.0), px(0.0)));
+    let had_previous = last_view.replace(target).is_some();
+    if had_previous {
+        select_state.dismiss();
+        *shortcut_edit = ShortcutEditState::Idle;
+        smooth_scroll.borrow_mut().sync_direct(0.0);
+        scroll_handle.set_offset(point(px(0.0), px(0.0)));
+    }
     true
 }
 
@@ -1023,7 +1028,7 @@ struct VetraWindow {
     pending_paint_flush: Arc<AtomicBool>,
     last_observed_bounds_state: ((u32, u32), bool, bool),
     settings: AppSettings,
-    settings_section: SettingsSection,
+    last_settings_view: Option<(TabId, SettingsSection)>,
     settings_search: TextInputController,
     history_search: TextInputController,
     history_scroll: ScrollHandle,
@@ -1580,7 +1585,7 @@ impl VetraWindow {
             pending_paint_flush,
             last_observed_bounds_state: initial_bounds_state,
             settings,
-            settings_section: SettingsSection::default(),
+            last_settings_view: None,
             settings_search: TextInputController::new("", initial_now),
             history_search: TextInputController::new("", initial_now),
             history_scroll: ScrollHandle::new(),

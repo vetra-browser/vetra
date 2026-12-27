@@ -79,7 +79,7 @@ impl LinkClickDisposition {
 }
 
 pub type LinkClickHandler = Box<dyn Fn(&LinkClickDisposition, &mut Window, &mut App)>;
-type SharedLinkClickHandler = Rc<dyn Fn(&LinkClickDisposition, &mut Window, &mut App)>;
+pub(super) type SharedLinkClickHandler = Rc<dyn Fn(&LinkClickDisposition, &mut Window, &mut App)>;
 
 enum LinkActivation {
     PrimaryOnly(ClickHandler),

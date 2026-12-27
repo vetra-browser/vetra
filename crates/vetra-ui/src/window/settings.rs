@@ -1213,4 +1213,40 @@ impl VetraWindow {
             cx.open_with_system(&dir);
         }
     }
+
+    pub(super) fn sync_active_settings_view(&mut self, active_section: SettingsSection) {
+        let Some(active_id) = self.state.active_tab else {
+            return;
+        };
+        let had_previous = self.last_settings_view.is_some();
+        let changed = reconcile_active_settings_view(
+            &mut self.last_settings_view,
+            Some((active_id, active_section)),
+            &mut self.select_state,
+            &mut self.shortcut_edit,
+            &self.settings_scroll,
+            &self.settings_smooth_scroll,
+        );
+        if !changed {
+            return;
+        }
+        if had_previous {
+            self.link_click_edit = LinkClickEditState::Idle;
+            self.settings_search.blur();
+            if !self.settings_search.input.is_empty() {
+                self.settings_search.input.set_text("");
+            }
+            self.sites_settings_ui.blur();
+            self.search_engine_editor
+                .cancel_or_revert(&self.settings.search_engines, self.settings.language);
+            self.search_engine_list_smooth_scroll
+                .borrow_mut()
+                .sync_direct(0.0);
+            self.search_engine_list_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+        }
+        if active_section == SettingsSection::Search {
+            self.failed_standalone_favicons.clear();
+        }
+    }
 }

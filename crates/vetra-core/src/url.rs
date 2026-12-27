@@ -1,16 +1,119 @@
 use crate::i18n::Language;
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SettingsSection {
+    #[default]
+    General,
+    Search,
+    AddressBar,
+    TabsAndPanels,
+    Sites,
+    Shortcuts,
+}
+
+impl SettingsSection {
+    pub const ALL: &'static [Self] = &[
+        Self::General,
+        Self::Search,
+        Self::AddressBar,
+        Self::TabsAndPanels,
+        Self::Sites,
+        Self::Shortcuts,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::General => 0,
+            Self::Search => 1,
+            Self::AddressBar => 2,
+            Self::TabsAndPanels => 3,
+            Self::Sites => 4,
+            Self::Shortcuts => 5,
+        }
+    }
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Search => "search",
+            Self::AddressBar => "address-bar",
+            Self::TabsAndPanels => "tabs",
+            Self::Sites => "sites",
+            Self::Shortcuts => "shortcuts",
+        }
+    }
+
+    pub const fn id_suffix(self) -> &'static str {
+        self.slug()
+    }
+
+    pub fn parse_slug(raw: &str) -> Option<Self> {
+        let s = raw.trim().trim_matches('/');
+        if s.eq_ignore_ascii_case("general") {
+            Some(Self::General)
+        } else if s.eq_ignore_ascii_case("search") {
+            Some(Self::Search)
+        } else if s.eq_ignore_ascii_case("address-bar") {
+            Some(Self::AddressBar)
+        } else if s.eq_ignore_ascii_case("tabs") {
+            Some(Self::TabsAndPanels)
+        } else if s.eq_ignore_ascii_case("sites") {
+            Some(Self::Sites)
+        } else if s.eq_ignore_ascii_case("shortcuts") {
+            Some(Self::Shortcuts)
+        } else {
+            None
+        }
+    }
+
+    pub const fn url(self) -> &'static str {
+        match self {
+            Self::General => "vetra://settings/general",
+            Self::Search => "vetra://settings/search",
+            Self::AddressBar => "vetra://settings/address-bar",
+            Self::TabsAndPanels => "vetra://settings/tabs",
+            Self::Sites => "vetra://settings/sites",
+            Self::Shortcuts => "vetra://settings/shortcuts",
+        }
+    }
+
+    pub const fn title(self, language: Language) -> &'static str {
+        let s = language.strings();
+        match self {
+            Self::General => s.settings_section_general,
+            Self::Search => s.settings_section_search,
+            Self::AddressBar => s.settings_section_address_bar,
+            Self::TabsAndPanels => s.settings_section_tabs,
+            Self::Sites => s.settings_section_sites,
+            Self::Shortcuts => s.settings_section_shortcuts,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InternalPage {
     NewTab,
     History,
-    Settings,
+    Settings(SettingsSection),
     About,
     Credits,
 }
 
 impl InternalPage {
+    pub const SETTINGS_DEFAULT: Self = Self::Settings(SettingsSection::General);
+
+    pub const fn is_settings(self) -> bool {
+        matches!(self, Self::Settings(_))
+    }
+
+    pub const fn settings_section(self) -> Option<SettingsSection> {
+        match self {
+            Self::Settings(section) => Some(section),
+            _ => None,
+        }
+    }
+
     pub fn parse(url: &str) -> Option<Self> {
         let trimmed = url.trim().trim_end_matches('/');
         if trimmed.eq_ignore_ascii_case("vetra://newtab") {
@@ -18,7 +121,14 @@ impl InternalPage {
         } else if trimmed.eq_ignore_ascii_case("vetra://history") {
             Some(Self::History)
         } else if trimmed.eq_ignore_ascii_case("vetra://settings") {
-            Some(Self::Settings)
+            Some(Self::Settings(SettingsSection::General))
+        } else if trimmed
+            .get(.."vetra://settings/".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("vetra://settings/"))
+        {
+            let rest = &trimmed["vetra://settings/".len()..];
+            let section = SettingsSection::parse_slug(rest).unwrap_or_default();
+            Some(Self::Settings(section))
         } else if trimmed.eq_ignore_ascii_case("vetra://about") {
             Some(Self::About)
         } else if trimmed.eq_ignore_ascii_case("vetra://credits")
@@ -34,23 +144,26 @@ impl InternalPage {
         match self {
             Self::NewTab => "vetra://newtab",
             Self::History => "vetra://history",
-            Self::Settings => "vetra://settings",
+            Self::Settings(section) => section.url(),
             Self::About => "vetra://about",
             Self::Credits => "vetra://credits",
         }
     }
 
-    pub const fn title(self) -> &'static str {
+    pub fn title(self) -> String {
         self.title_in(Language::English)
     }
 
-    pub const fn title_in(self, language: Language) -> &'static str {
+    pub fn title_in(self, language: Language) -> String {
+        let s = language.strings();
         match self {
-            Self::NewTab => language.strings().new_tab,
-            Self::History => language.strings().history_title,
-            Self::Settings => language.strings().settings_title,
-            Self::About => language.strings().menu_about,
-            Self::Credits => language.strings().credits_tab_title,
+            Self::NewTab => s.new_tab.to_string(),
+            Self::History => s.history_title.to_string(),
+            Self::Settings(section) => {
+                format!("{} \u{2014} {}", s.settings_title, section.title(language))
+            }
+            Self::About => s.menu_about.to_string(),
+            Self::Credits => s.credits_tab_title.to_string(),
         }
     }
 }
@@ -619,7 +732,10 @@ mod tests {
             "view-source:https://example.com/page"
         );
         assert_eq!(normalize_url("VETRA://NewTab/"), "vetra://newtab");
-        assert_eq!(normalize_url("VETRA://Settings/"), "vetra://settings");
+        assert_eq!(
+            normalize_url("VETRA://Settings/"),
+            "vetra://settings/general"
+        );
         assert_eq!(normalize_url("vetra://about"), "vetra://about");
         assert_eq!(normalize_url("VETRA://Credits/"), "vetra://credits");
         assert_eq!(normalize_url("VETRA://Licenses/"), "vetra://credits");
@@ -743,6 +859,75 @@ mod tests {
                 .strings()
                 .settings_search_engine_default_badge,
             "По умолчанию"
+        );
+    }
+
+    #[test]
+    fn settings_section_urls_redirect_root_and_format_localized_titles() {
+        assert_eq!(
+            InternalPage::parse("vetra://settings"),
+            Some(InternalPage::Settings(SettingsSection::General))
+        );
+        assert_eq!(
+            InternalPage::parse("VETRA://Settings/"),
+            Some(InternalPage::Settings(SettingsSection::General))
+        );
+        assert_eq!(
+            InternalPage::parse("vetra://settings/general"),
+            Some(InternalPage::Settings(SettingsSection::General))
+        );
+        assert_eq!(
+            InternalPage::parse("VETRA://Settings/Tabs/"),
+            Some(InternalPage::Settings(SettingsSection::TabsAndPanels))
+        );
+        assert_eq!(
+            InternalPage::parse("vetra://settings/address-bar"),
+            Some(InternalPage::Settings(SettingsSection::AddressBar))
+        );
+        assert_eq!(
+            InternalPage::parse("vetra://settings/search"),
+            Some(InternalPage::Settings(SettingsSection::Search))
+        );
+        assert_eq!(
+            InternalPage::parse("vetra://settings/sites"),
+            Some(InternalPage::Settings(SettingsSection::Sites))
+        );
+        assert_eq!(
+            InternalPage::parse("vetra://settings/shortcuts"),
+            Some(InternalPage::Settings(SettingsSection::Shortcuts))
+        );
+        assert_eq!(
+            InternalPage::parse("vetra://settings/unknown-future-section"),
+            Some(InternalPage::Settings(SettingsSection::General))
+        );
+
+        assert_eq!(
+            normalize_url("vetra://settings"),
+            "vetra://settings/general"
+        );
+        assert_eq!(
+            normalize_url("VETRA://Settings/"),
+            "vetra://settings/general"
+        );
+        assert_eq!(
+            normalize_url("VETRA://Settings/Tabs/"),
+            "vetra://settings/tabs"
+        );
+        assert_eq!(
+            normalize_url("vetra://settings/nonexistent"),
+            "vetra://settings/general"
+        );
+        assert!(!is_recordable_history_url("vetra://settings/tabs"));
+
+        let tabs_page = InternalPage::Settings(SettingsSection::TabsAndPanels);
+        assert_eq!(tabs_page.url(), "vetra://settings/tabs");
+        assert_eq!(
+            tabs_page.title_in(Language::English),
+            "Settings \u{2014} Tabs and panels"
+        );
+        assert_eq!(
+            tabs_page.title_in(Language::Russian),
+            "Настройки \u{2014} Вкладки и панели"
         );
     }
 }

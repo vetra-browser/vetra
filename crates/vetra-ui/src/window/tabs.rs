@@ -1477,7 +1477,56 @@ impl VetraWindow {
         }
     }
 
+    pub(super) fn find_existing_settings_tab(&self) -> Option<TabId> {
+        if let Some(active_id) = self.state.active_tab
+            && self
+                .state
+                .tabs
+                .iter()
+                .any(|t| t.id == active_id && t.internal_page().is_some_and(|p| p.is_settings()))
+        {
+            return Some(active_id);
+        }
+        self.state
+            .tabs
+            .iter()
+            .find(|t| t.internal_page().is_some_and(|p| p.is_settings()))
+            .map(|t| t.id)
+    }
+
+    pub(super) fn open_settings_tab(
+        &mut self,
+        target_section: Option<SettingsSection>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing_id) = self.find_existing_settings_tab() {
+            self.pending_reveal_tab.set(Some(existing_id));
+            self.activate_tab(existing_id, cx);
+            if let Some(section) = target_section {
+                let current_sec = self
+                    .state
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == existing_id)
+                    .and_then(|t| t.internal_page())
+                    .and_then(|p| p.settings_section());
+                if current_sec != Some(section) {
+                    self.navigate_tab_normalized(existing_id, section.url().to_string(), Some(cx));
+                    self.sync_session_persistence(Instant::now(), false);
+                }
+            }
+            cx.notify();
+        } else {
+            let section = target_section.unwrap_or_default();
+            self.open_new_tab(section.url().to_string(), cx);
+        }
+    }
+
     pub(super) fn open_internal_tab(&mut self, page: InternalPage, cx: &mut Context<Self>) {
+        if let InternalPage::Settings(section) = page {
+            self.open_settings_tab(Some(section), cx);
+            return;
+        }
         if let Some(existing_id) = self
             .state
             .tabs
@@ -1671,6 +1720,13 @@ impl VetraWindow {
                 }
                 let _ = self.engine.navigate(tab_id, &url);
             }
+        }
+
+        if is_selected
+            && !self.address.focused
+            && let Some(tab) = self.state.active_tab()
+        {
+            self.address.input.set_text(address_bar_text_for_tab(tab));
         }
     }
 

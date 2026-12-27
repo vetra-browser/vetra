@@ -733,11 +733,14 @@ mod tests {
         });
 
         let web1 = state.open_tab("https://a.test", true);
-        let settings = state.open_tab(InternalPage::Settings.url(), true);
+        let settings = state.open_tab(InternalPage::SETTINGS_DEFAULT.url(), true);
         let about = state.open_tab(InternalPage::About.url(), true);
         let web2 = state.open_tab("https://b.test", true);
 
-        assert_eq!(state.tab_mut(settings).unwrap().title, "Settings");
+        assert_eq!(
+            state.tab_mut(settings).unwrap().title,
+            "Settings \u{2014} General"
+        );
         assert_eq!(state.tab_mut(about).unwrap().title, "About");
         assert_eq!(state.live_tab_count(), 2);
         assert_eq!(state.tab_mut(web1).unwrap().lifecycle, TabLifecycle::Loaded);
@@ -771,18 +774,33 @@ mod tests {
     fn set_language_retitles_open_internal_and_blank_tabs_without_touching_web_tabs() {
         let mut state = BrowserState::default();
         let blank = state.open_tab("", true);
-        let settings = state.open_tab(InternalPage::Settings.url(), true);
+        let settings = state.open_tab(InternalPage::SETTINGS_DEFAULT.url(), true);
+        let settings_tabs = state.open_tab("vetra://settings/tabs", true);
         let about = state.open_tab(InternalPage::About.url(), true);
         let web = state.open_tab("https://example.com", true);
         state.tab_mut(web).unwrap().title = "Example Domain".to_string();
 
         assert_eq!(state.tab_mut(blank).unwrap().title, "New Tab");
-        assert_eq!(state.tab_mut(settings).unwrap().title, "Settings");
+        assert_eq!(
+            state.tab_mut(settings).unwrap().title,
+            "Settings \u{2014} General"
+        );
+        assert_eq!(
+            state.tab_mut(settings_tabs).unwrap().title,
+            "Settings \u{2014} Tabs and panels"
+        );
         assert_eq!(state.tab_mut(about).unwrap().title, "About");
 
         state.set_language(Language::Russian);
         assert_eq!(state.tab_mut(blank).unwrap().title, "Новая вкладка");
-        assert_eq!(state.tab_mut(settings).unwrap().title, "Настройки");
+        assert_eq!(
+            state.tab_mut(settings).unwrap().title,
+            "Настройки \u{2014} Общие"
+        );
+        assert_eq!(
+            state.tab_mut(settings_tabs).unwrap().title,
+            "Настройки \u{2014} Вкладки и панели"
+        );
         assert_eq!(state.tab_mut(about).unwrap().title, "О программе");
         assert_eq!(state.tab_mut(web).unwrap().title, "Example Domain");
 
@@ -792,7 +810,14 @@ mod tests {
         state.set_language(Language::English);
         assert_eq!(state.tab_mut(blank).unwrap().title, "New Tab");
         assert_eq!(state.tab_mut(blank_ru).unwrap().title, "New Tab");
-        assert_eq!(state.tab_mut(settings).unwrap().title, "Settings");
+        assert_eq!(
+            state.tab_mut(settings).unwrap().title,
+            "Settings \u{2014} General"
+        );
+        assert_eq!(
+            state.tab_mut(settings_tabs).unwrap().title,
+            "Settings \u{2014} Tabs and panels"
+        );
         assert_eq!(state.tab_mut(about).unwrap().title, "About");
         assert_eq!(state.tab_mut(web).unwrap().title, "Example Domain");
     }

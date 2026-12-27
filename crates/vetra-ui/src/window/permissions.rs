@@ -1415,8 +1415,7 @@ impl VetraWindow {
 
     fn open_sites_settings_from_blocked_popups(&mut self, cx: &mut Context<Self>) {
         self.close_blocked_popups_popup(true, cx);
-        self.settings_section = SettingsSection::Sites;
-        self.open_internal_tab(InternalPage::Settings, cx);
+        self.open_settings_tab(Some(SettingsSection::Sites), cx);
         cx.notify();
     }
 

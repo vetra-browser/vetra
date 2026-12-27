@@ -1,7 +1,5 @@
 use crate::i18n::Language;
-use crate::url::{
-    SearchEngine, encode_search_query, url_origin_key,
-};
+use crate::url::{SearchEngine, encode_search_query, url_origin_key};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -818,7 +816,11 @@ mod tests {
         );
         assert_eq!(
             normalize_url_with_search_engines("vetra://settings", &catalog),
-            "vetra://settings"
+            "vetra://settings/general"
+        );
+        assert_eq!(
+            normalize_url_with_search_engines("vetra://settings/tabs/", &catalog),
+            "vetra://settings/tabs"
         );
     }
 

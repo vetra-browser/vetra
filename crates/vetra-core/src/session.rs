@@ -562,7 +562,7 @@ mod tests {
         state.tab_mut(t1).unwrap().title = "Title\twith\ttabs\nand\\slashes = #1".to_string();
         state.tab_mut(t1).unwrap().pinned = true;
 
-        let t2 = state.open_tab(InternalPage::Settings.url(), true);
+        let t2 = state.open_tab(InternalPage::SETTINGS_DEFAULT.url(), true);
         let _t3 = state.open_tab("", false);
         state.activate_tab(t2);
 
@@ -576,7 +576,11 @@ mod tests {
                     "Title\twith\ttabs\nand\\slashes = #1",
                     true,
                 ),
-                SavedTab::new("vetra://settings", "Settings", false),
+                SavedTab::new(
+                    "vetra://settings/general",
+                    "Settings \u{2014} General",
+                    false
+                ),
                 SavedTab::new("", "New Tab", false),
             ]
         );
@@ -809,8 +813,8 @@ mod tests {
         assert_eq!(state.tabs[1].lifecycle, TabLifecycle::Active);
         assert_eq!(state.active_tab, Some(state.tabs[1].id));
 
-        assert_eq!(state.tabs[2].url, "vetra://settings");
-        assert_eq!(state.tabs[2].title, "Настройки");
+        assert_eq!(state.tabs[2].url, "vetra://settings/general");
+        assert_eq!(state.tabs[2].title, "Настройки \u{2014} Общие");
         assert_eq!(state.tabs[2].lifecycle, TabLifecycle::Loaded);
 
         assert_eq!(state.live_tab_count(), 1);
@@ -943,5 +947,65 @@ mod tests {
         assert_eq!(restored.tabs[0].url, InternalPage::NewTab.url());
         assert_eq!(restored.tabs[0].internal_page(), Some(InternalPage::NewTab));
         assert_eq!(restored.tabs[0].lifecycle, TabLifecycle::Active);
+    }
+
+    #[test]
+    fn settings_section_history_and_active_section_survive_session_restore() {
+        use crate::url::SettingsSection;
+
+        let mut state = BrowserState::default();
+        state.set_language(Language::Russian);
+        let tid = state.open_tab("vetra://settings", true);
+        {
+            let tab = state.tab_mut(tid).unwrap();
+            assert_eq!(tab.url, "vetra://settings/general");
+            assert_eq!(tab.title, "Настройки \u{2014} Общие");
+            assert_eq!(
+                tab.internal_page(),
+                Some(InternalPage::Settings(SettingsSection::General))
+            );
+            assert!(!tab.can_go_back);
+
+            let _ = tab.plan_user_url_navigation("vetra://settings/tabs", Language::Russian);
+            assert_eq!(tab.url, "vetra://settings/tabs");
+            assert_eq!(tab.title, "Настройки \u{2014} Вкладки и панели");
+            assert!(tab.can_go_back);
+
+            let _ = tab.plan_user_url_navigation("vetra://settings/sites", Language::Russian);
+            assert_eq!(tab.url, "vetra://settings/sites");
+            assert_eq!(tab.title, "Настройки \u{2014} Сайты");
+            assert_eq!(tab.nav_entries.len(), 3);
+
+            // Step back once to `/tabs` before saving session.
+            let _ = tab.plan_history_delta_navigation(-1);
+            assert_eq!(tab.url, "vetra://settings/tabs");
+            assert_eq!(tab.title, "Настройки \u{2014} Вкладки и панели");
+            assert!(tab.can_go_back);
+            assert!(tab.can_go_forward);
+        }
+
+        let serialized = SavedSession::from_browser_state(&state).serialize();
+        let parsed = SavedSession::parse(&serialized);
+        let mut restored = BrowserState::default();
+        restored.set_language(Language::Russian);
+        assert!(parsed.restore_into(&mut restored));
+
+        let rtab = &mut restored.tabs[0];
+        assert_eq!(rtab.url, "vetra://settings/tabs");
+        assert_eq!(rtab.title, "Настройки \u{2014} Вкладки и панели");
+        assert_eq!(
+            rtab.internal_page(),
+            Some(InternalPage::Settings(SettingsSection::TabsAndPanels))
+        );
+        assert!(rtab.can_go_back);
+        assert!(rtab.can_go_forward);
+
+        let _ = rtab.plan_history_delta_navigation(-1);
+        assert_eq!(rtab.url, "vetra://settings/general");
+        assert_eq!(rtab.title, "Настройки \u{2014} Общие");
+
+        let _ = rtab.plan_history_delta_navigation(2);
+        assert_eq!(rtab.url, "vetra://settings/sites");
+        assert_eq!(rtab.title, "Настройки \u{2014} Сайты");
     }
 }

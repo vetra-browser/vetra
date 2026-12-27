@@ -563,13 +563,13 @@ impl VetraWindow {
             }
             ShortcutAction::FindInPage => {
                 if let Some(page) = self.state.active_tab().and_then(|t| t.internal_page())
-                    && matches!(page, InternalPage::Settings | InternalPage::History)
+                    && matches!(page, InternalPage::Settings(_) | InternalPage::History)
                 {
                     self.address.blur();
                     self.select_state.dismiss();
                     self.shortcut_edit = ShortcutEditState::Idle;
                     let now = Instant::now();
-                    if page == InternalPage::Settings {
+                    if page.is_settings() {
                         self.history_search.blur();
                         self.settings_search.focus_select_all(now);
                     } else {
@@ -597,7 +597,7 @@ impl VetraWindow {
                 self.open_internal_tab(InternalPage::History, cx);
             }
             ShortcutAction::OpenSettings => {
-                self.open_internal_tab(InternalPage::Settings, cx);
+                self.open_settings_tab(None, cx);
             }
             ShortcutAction::NewWindow => {
                 self.open_new_window(window, cx);
@@ -1052,7 +1052,7 @@ impl VetraWindow {
             let (scroll_handle, smooth_scroll) = match internal_page {
                 InternalPage::NewTab => return,
                 InternalPage::History => (&self.history_scroll, &self.history_smooth_scroll),
-                InternalPage::Settings => (&self.settings_scroll, &self.settings_smooth_scroll),
+                InternalPage::Settings(_) => (&self.settings_scroll, &self.settings_smooth_scroll),
                 InternalPage::About => (&self.about_scroll, &self.about_smooth_scroll),
                 InternalPage::Credits => (&self.credits_scroll, &self.credits_smooth_scroll),
             };

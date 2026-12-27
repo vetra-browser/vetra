@@ -29,82 +29,28 @@ use crate::motion::{PAGE_ENTER_DURATION, lerp_hsla, m3_emphasized_decelerate};
 use crate::widgets::{
     AnimatedCollapse, AnimatedHorizontalReveal, Button, ButtonSize, CaptionText, ClickHandler,
     DisclosureCard, Divider, FLUENT_SCROLLBAR_THICKNESS_PX, IconButton, IconGlyph,
-    SELECT_DEFAULT_WIDTH_PX, SearchEngineEditorSpec, SearchEngineFieldBinding,
-    SearchEngineListCard, SearchEngineListRowSpec, SearchInput, SectionHeader, Select,
-    SelectOption, SelectState, SettingRow, SettingToggleRow, ShortcutActionRow,
-    ShortcutAppendChipSpec, ShortcutBindingChipSpec, ShortcutConflictBanner, ShortcutDropdownSpec,
-    ShortcutEmptyChipSpec, SidebarNavItem, Slider, SliderChangeHandler, SmoothScrollHandle,
-    TextInputMouseDownHandler, TextLink, UiPalette, VectorIcon, VerticalScrollbar,
-    build_anchored_select_menu,
+    LinkClickDisposition, SELECT_DEFAULT_WIDTH_PX, SearchEngineEditorSpec,
+    SearchEngineFieldBinding, SearchEngineListCard, SearchEngineListRowSpec, SearchInput,
+    SectionHeader, Select, SelectOption, SelectState, SettingRow, SettingToggleRow,
+    ShortcutActionRow, ShortcutAppendChipSpec, ShortcutBindingChipSpec, ShortcutConflictBanner,
+    ShortcutDropdownSpec, ShortcutEmptyChipSpec, SidebarNavItem, Slider, SliderChangeHandler,
+    SmoothScrollHandle, TextInputMouseDownHandler, TextLink, UiPalette, VectorIcon,
+    VerticalScrollbar, build_anchored_select_menu,
 };
+
+pub use vetra_core::SettingsSection;
 
 pub const SETTINGS_SIDEBAR_WIDTH_PX: f32 = 236.0;
 pub const SETTINGS_CONTENT_MAX_WIDTH_PX: f32 = 760.0;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum SettingsSection {
-    #[default]
-    General,
-    Search,
-    AddressBar,
-    TabsAndPanels,
-    Sites,
-    Shortcuts,
-}
-
-impl SettingsSection {
-    pub const ALL: &'static [Self] = &[
-        Self::General,
-        Self::Search,
-        Self::AddressBar,
-        Self::TabsAndPanels,
-        Self::Sites,
-        Self::Shortcuts,
-    ];
-
-    pub const fn index(self) -> usize {
-        match self {
-            Self::General => 0,
-            Self::Search => 1,
-            Self::AddressBar => 2,
-            Self::TabsAndPanels => 3,
-            Self::Sites => 4,
-            Self::Shortcuts => 5,
-        }
-    }
-
-    pub const fn id_suffix(self) -> &'static str {
-        match self {
-            Self::General => "general",
-            Self::Search => "search",
-            Self::AddressBar => "address-bar",
-            Self::TabsAndPanels => "tabs",
-            Self::Sites => "sites",
-            Self::Shortcuts => "shortcuts",
-        }
-    }
-
-    pub const fn icon(self) -> IconGlyph {
-        match self {
-            Self::General => IconGlyph::SlidersHorizontal,
-            Self::Search => IconGlyph::Search,
-            Self::AddressBar => IconGlyph::Globe,
-            Self::TabsAndPanels => IconGlyph::PanelTop,
-            Self::Sites => IconGlyph::Shield,
-            Self::Shortcuts => IconGlyph::Keyboard,
-        }
-    }
-
-    pub const fn title(self, language: Language) -> &'static str {
-        let s = language.strings();
-        match self {
-            Self::General => s.settings_section_general,
-            Self::Search => s.settings_section_search,
-            Self::AddressBar => s.settings_section_address_bar,
-            Self::TabsAndPanels => s.settings_section_tabs,
-            Self::Sites => s.settings_section_sites,
-            Self::Shortcuts => s.settings_section_shortcuts,
-        }
+const fn settings_section_icon(section: SettingsSection) -> IconGlyph {
+    match section {
+        SettingsSection::General => IconGlyph::SlidersHorizontal,
+        SettingsSection::Search => IconGlyph::Search,
+        SettingsSection::AddressBar => IconGlyph::Globe,
+        SettingsSection::TabsAndPanels => IconGlyph::PanelTop,
+        SettingsSection::Sites => IconGlyph::Shield,
+        SettingsSection::Shortcuts => IconGlyph::Keyboard,
     }
 }
 
@@ -115,7 +61,8 @@ pub enum SearchEngineEditorField {
     Url,
 }
 
-pub type SelectSettingsSectionHandler = Rc<dyn Fn(&SettingsSection, &mut Window, &mut App)>;
+pub type SelectSettingsSectionHandler =
+    Rc<dyn Fn(&(SettingsSection, LinkClickDisposition), &mut Window, &mut App)>;
 pub type LanguageSelectHandler = Rc<dyn Fn(&Language, &mut Window, &mut App)>;
 pub type SearchEngineIdHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 pub type SearchEngineFieldMouseDownHandler =
@@ -1130,9 +1077,9 @@ pub fn render_settings_page(
                 section.title(language),
                 !is_searching && section == active_section,
             )
-            .icon(section.icon())
+            .icon(settings_section_icon(section))
             .palette(palette)
-            .on_click(move |_, window, cx| cb(&section, window, cx)),
+            .on_link_click(move |&disp, window, cx| cb(&(section, disp), window, cx)),
         );
     }
 

@@ -669,7 +669,7 @@ impl VetraWindow {
                             None
                         };
                         let title = if let Some(p) = page {
-                            p.title_in(language).to_string()
+                            p.title_in(language)
                         } else if !tab.title.trim().is_empty() {
                             tab.title.clone()
                         } else if !tab.url.trim().is_empty() {
@@ -1375,7 +1375,7 @@ impl VetraWindow {
                 let _ = weak.update(cx, |this, cx| {
                     this.popup_dismiss_watcher_gen = this.popup_dismiss_watcher_gen.wrapping_add(1);
                     this.menu_window = None;
-                    this.open_internal_tab(InternalPage::Settings, cx);
+                    this.open_settings_tab(None, cx);
                 });
             })
             .detach();

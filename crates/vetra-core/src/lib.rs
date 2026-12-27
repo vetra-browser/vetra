@@ -90,7 +90,7 @@ pub use tabs::{
 };
 pub use text_input::TextInputState;
 pub use url::{
-    InternalPage, SearchEngine, encode_search_query, format_url_for_display,
+    InternalPage, SearchEngine, SettingsSection, encode_search_query, format_url_for_display,
     normalize_favicon_url_key, normalize_url, normalize_url_with_search_engine,
     sanitize_address_bar_paste, strip_view_source_prefix, url_origin_key,
 };

@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::{
-    AnimatedHorizontalReveal, ClickHandler, DismissHandler, IconGlyph, MENU_DIVIDER_HEIGHT_PX,
-    MENU_DIVIDER_MARGIN_Y_PX, MENU_ITEM_HEIGHT_PX, MENU_POPUP_PADDING_PX, SELECT_DEFAULT_WIDTH_PX,
-    SELECT_MAX_VISIBLE_ITEMS, SELECT_TRIGGER_HEIGHT_PX, SelectMenuScrollHost, UiLabel, UiPalette,
-    VectorIcon, resolve_optical_baseline_delta, select_popup_height,
-    system_prefers_overlay_scrollbars,
+    AnimatedHorizontalReveal, ClickHandler, DismissHandler, IconGlyph, LinkClickDisposition,
+    MENU_DIVIDER_HEIGHT_PX, MENU_DIVIDER_MARGIN_Y_PX, MENU_ITEM_HEIGHT_PX, MENU_POPUP_PADDING_PX,
+    SELECT_DEFAULT_WIDTH_PX, SELECT_MAX_VISIBLE_ITEMS, SELECT_TRIGGER_HEIGHT_PX,
+    SelectMenuScrollHost, SharedLinkClickHandler, UiLabel, UiPalette, VectorIcon,
+    resolve_optical_baseline_delta, select_popup_height, system_prefers_overlay_scrollbars,
 };
 use crate::motion::{
     InteractiveMotion, MotionFrame, POPUP_ENTER_DURATION, apply_press_tint, caret_blink_alpha,
@@ -1427,6 +1427,11 @@ impl RenderOnce for LicenseNoticeBox {
     }
 }
 
+enum SidebarNavActivation {
+    PrimaryOnly(ClickHandler),
+    Navigation(SharedLinkClickHandler),
+}
+
 #[derive(IntoElement)]
 pub struct SidebarNavItem {
     id: ElementId,
@@ -1434,7 +1439,7 @@ pub struct SidebarNavItem {
     icon: Option<IconGlyph>,
     selected: bool,
     palette: UiPalette,
-    on_click: Option<ClickHandler>,
+    activation: Option<SidebarNavActivation>,
 }
 
 impl SidebarNavItem {
@@ -1445,7 +1450,7 @@ impl SidebarNavItem {
             icon: None,
             selected,
             palette: UiPalette::default(),
-            on_click: None,
+            activation: None,
         }
     }
 
@@ -1463,7 +1468,15 @@ impl SidebarNavItem {
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.on_click = Some(Box::new(handler));
+        self.activation = Some(SidebarNavActivation::PrimaryOnly(Box::new(handler)));
+        self
+    }
+
+    pub fn on_link_click(
+        mut self,
+        handler: impl Fn(&LinkClickDisposition, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.activation = Some(SidebarNavActivation::Navigation(Rc::new(handler)));
         self
     }
 }
@@ -1519,7 +1532,7 @@ impl RenderOnce for SidebarNavItem {
         let label = self.label;
         let icon = self.icon;
         let selected = self.selected;
-        let on_click = self.on_click;
+        let activation = self.activation;
 
         configure_sidebar_nav_motion(
             InteractiveMotion::new(id.clone(), move |frame| {
@@ -1575,10 +1588,22 @@ impl RenderOnce for SidebarNavItem {
                         .child(UiLabel::new(label)),
                 );
 
-                if let Some(handler) = on_click {
-                    row.on_click(handler)
-                } else {
-                    row
+                match activation {
+                    Some(SidebarNavActivation::PrimaryOnly(handler)) => row.on_click(handler),
+                    Some(SidebarNavActivation::Navigation(shared_cb)) => {
+                        let primary_cb = shared_cb.clone();
+                        let aux_cb = shared_cb;
+                        row.on_click(move |event, window, cx| {
+                            let disp = LinkClickDisposition::from_primary_click(event);
+                            primary_cb(&disp, window, cx);
+                        })
+                        .on_aux_click(move |event, window, cx| {
+                            if let Some(disp) = LinkClickDisposition::from_aux_click(event) {
+                                aux_cb(&disp, window, cx);
+                            }
+                        })
+                    }
+                    None => row,
                 }
             }),
             selected,
