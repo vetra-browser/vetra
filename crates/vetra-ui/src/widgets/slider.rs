@@ -34,12 +34,34 @@ pub fn slider_value_for_local_x(
     min_value: u16,
     max_value: u16,
 ) -> u16 {
+    slider_value_for_local_x_stepped(local_x_px, track_width_px, min_value, max_value, 1)
+}
+
+pub fn slider_value_for_local_x_stepped(
+    local_x_px: f32,
+    track_width_px: f32,
+    min_value: u16,
+    max_value: u16,
+    step: u16,
+) -> u16 {
     if max_value <= min_value || track_width_px <= 1e-3 {
         return min_value;
     }
     let ratio = (local_x_px / track_width_px).clamp(0.0, 1.0);
+    if ratio <= 0.0 {
+        return min_value;
+    }
+    if ratio >= 1.0 {
+        return max_value;
+    }
     let raw = min_value as f32 + ratio * (max_value - min_value) as f32;
-    (raw.round() as i32).clamp(min_value as i32, max_value as i32) as u16
+    let snapped = if step > 1 {
+        let s = step as f32;
+        ((raw / s).round() as i32) * (step as i32)
+    } else {
+        raw.round() as i32
+    };
+    snapped.clamp(min_value as i32, max_value as i32) as u16
 }
 
 #[derive(Clone, Copy, Default)]
@@ -72,6 +94,8 @@ struct SliderTrackElement {
     value: u16,
     min_value: u16,
     max_value: u16,
+    step: u16,
+    track_width_px: f32,
     disabled: bool,
     palette: UiPalette,
     on_change: Option<SliderChangeHandler>,
@@ -191,7 +215,7 @@ impl Element for SliderTrackElement {
 
                 let style = Style {
                     size: Size {
-                        width: px(SLIDER_TRACK_BOX_WIDTH_PX).into(),
+                        width: px(self.track_width_px).into(),
                         height: px(SLIDER_TRACK_BOX_HEIGHT_PX).into(),
                     },
                     flex_shrink: 0.0,
@@ -314,6 +338,7 @@ impl Element for SliderTrackElement {
         let current_view = window.current_view();
         let min_val = self.min_value;
         let max_val = self.max_value;
+        let step = self.step;
         let cur_val = self.value;
 
         let hb_down = hitbox.clone();
@@ -326,7 +351,8 @@ impl Element for SliderTrackElement {
             {
                 cx.stop_propagation();
                 let mx = f32::from(event.position.x);
-                let val = slider_value_for_local_x(mx - rail_x, usable_w, min_val, max_val);
+                let val =
+                    slider_value_for_local_x_stepped(mx - rail_x, usable_w, min_val, max_val, step);
                 let mut cur = flags_down.get();
                 cur.hovered = true;
                 cur.pressed = true;
@@ -365,7 +391,13 @@ impl Element for SliderTrackElement {
                         cur.drag_moved = true;
                     }
                     flags_move.set(cur);
-                    let val = slider_value_for_local_x(mx - rail_x, usable_w, min_val, max_val);
+                    let val = slider_value_for_local_x_stepped(
+                        mx - rail_x,
+                        usable_w,
+                        min_val,
+                        max_val,
+                        step,
+                    );
                     if val != cur_val
                         && let Some(ref cb) = cb_move
                     {
@@ -400,7 +432,13 @@ impl Element for SliderTrackElement {
                     cur.hovered = hb_up.is_hovered(window);
                     flags_up.set(cur);
                     let mx = f32::from(event.position.x);
-                    let val = slider_value_for_local_x(mx - rail_x, usable_w, min_val, max_val);
+                    let val = slider_value_for_local_x_stepped(
+                        mx - rail_x,
+                        usable_w,
+                        min_val,
+                        max_val,
+                        step,
+                    );
                     if let Some(ref cb) = cb_up {
                         cb(
                             &SliderChangeEvent {
@@ -424,9 +462,26 @@ pub fn format_slider_readout(
     unit: Option<&str>,
     min_label: Option<&str>,
 ) -> String {
+    format_slider_readout_with_bounds(value, min_value, u16::MAX, unit, min_label, None)
+}
+
+pub fn format_slider_readout_with_bounds(
+    value: u16,
+    min_value: u16,
+    max_value: u16,
+    unit: Option<&str>,
+    min_label: Option<&str>,
+    max_label: Option<&str>,
+) -> String {
     if let Some(label) = min_label
         && !label.is_empty()
         && value <= min_value
+    {
+        return label.to_string();
+    }
+    if let Some(label) = max_label
+        && !label.is_empty()
+        && value >= max_value
     {
         return label.to_string();
     }
@@ -442,8 +497,12 @@ pub struct Slider {
     value: u16,
     min_value: u16,
     max_value: u16,
+    step: u16,
+    track_width_px: f32,
     unit: Option<SharedString>,
     min_label: Option<SharedString>,
+    max_label: Option<SharedString>,
+    hide_readout: bool,
     disabled: bool,
     palette: UiPalette,
     on_change: Option<SliderChangeHandler>,
@@ -456,12 +515,26 @@ impl Slider {
             value,
             min_value,
             max_value,
+            step: 1,
+            track_width_px: SLIDER_TRACK_BOX_WIDTH_PX,
             unit: None,
             min_label: None,
+            max_label: None,
+            hide_readout: false,
             disabled: false,
             palette: UiPalette::default(),
             on_change: None,
         }
+    }
+
+    pub fn step(mut self, step: u16) -> Self {
+        self.step = step.max(1);
+        self
+    }
+
+    pub fn track_width(mut self, width_px: f32) -> Self {
+        self.track_width_px = width_px.max(40.0);
+        self
     }
 
     pub fn unit(mut self, unit: impl Into<SharedString>) -> Self {
@@ -471,6 +544,16 @@ impl Slider {
 
     pub fn min_label(mut self, label: impl Into<SharedString>) -> Self {
         self.min_label = Some(label.into());
+        self
+    }
+
+    pub fn max_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.max_label = Some(label.into());
+        self
+    }
+
+    pub fn hide_readout(mut self, hide: bool) -> Self {
+        self.hide_readout = hide;
         self
     }
 
@@ -493,11 +576,29 @@ impl Slider {
 impl RenderOnce for Slider {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let p = self.palette;
-        let readout = format_slider_readout(
+        let track = SliderTrackElement {
+            id: self.id,
+            value: self.value,
+            min_value: self.min_value,
+            max_value: self.max_value,
+            step: self.step,
+            track_width_px: self.track_width_px,
+            disabled: self.disabled,
+            palette: p,
+            on_change: self.on_change,
+        };
+
+        if self.hide_readout {
+            return div().flex_shrink_0().child(track);
+        }
+
+        let readout = format_slider_readout_with_bounds(
             self.value,
             self.min_value,
+            self.max_value,
             self.unit.as_deref(),
             self.min_label.as_deref(),
+            self.max_label.as_deref(),
         );
 
         div()
@@ -506,15 +607,7 @@ impl RenderOnce for Slider {
             .flex_row()
             .items_center()
             .gap(px(10.0))
-            .child(SliderTrackElement {
-                id: self.id,
-                value: self.value,
-                min_value: self.min_value,
-                max_value: self.max_value,
-                disabled: self.disabled,
-                palette: p,
-                on_change: self.on_change,
-            })
+            .child(track)
             .child(
                 div()
                     .min_w(px(72.0))

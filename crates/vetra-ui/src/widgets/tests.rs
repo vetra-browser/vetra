@@ -676,6 +676,49 @@ fn slider_math_maps_clamps_and_rounds_cleanly() {
         "67 пикс."
     );
     assert_eq!(format_slider_readout(240, 66, Some("px"), None), "240 px");
+
+    assert_eq!(
+        slider_value_for_local_x_stepped(0.0, 200.0, 34, 240, 10),
+        34
+    );
+    assert_eq!(
+        slider_value_for_local_x_stepped(200.0, 200.0, 34, 240, 10),
+        240
+    );
+    assert_eq!(
+        slider_value_for_local_x_stepped(100.0, 200.0, 40, 240, 10),
+        140
+    );
+    assert_eq!(
+        slider_value_for_local_x_stepped(104.0, 200.0, 40, 240, 10),
+        140
+    );
+    assert_eq!(
+        slider_value_for_local_x_stepped(106.0, 200.0, 40, 240, 10),
+        150
+    );
+    assert_eq!(
+        format_slider_readout_with_bounds(
+            240,
+            34,
+            240,
+            Some("пикс."),
+            Some("Без текста"),
+            Some("Не сжимать"),
+        ),
+        "Не сжимать"
+    );
+    assert_eq!(
+        format_slider_readout_with_bounds(
+            34,
+            34,
+            34,
+            Some("пикс."),
+            Some("Без текста"),
+            Some("Не сжимать"),
+        ),
+        "Без текста"
+    );
 }
 
 #[test]
