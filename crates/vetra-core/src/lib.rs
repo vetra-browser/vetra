@@ -1,6 +1,7 @@
 pub mod favicons;
 pub mod history;
 pub mod i18n;
+pub mod js_dialog;
 pub mod link_clicks;
 pub mod logging;
 pub mod page_menu;
@@ -28,6 +29,14 @@ pub use history::{
     local_day_start_unix_ms,
 };
 pub use i18n::{Language, UiStrings};
+pub use js_dialog::{
+    JS_DIALOG_FULLSCREEN_TOP_MARGIN_PX, JS_DIALOG_MAX_MESSAGE_VIEWPORT_HEIGHT_PX,
+    JS_DIALOG_MAX_WIDTH_PX, JS_DIALOG_MIN_WIDTH_PX, JS_DIALOG_TOP_MARGIN_PX, JsDialogFocusTarget,
+    JsDialogKeyOutcome, JsDialogKind, JsDialogLayoutMetrics, JsDialogRequest, JsDialogResponse,
+    compute_js_dialog_layout, compute_js_dialog_local_y, format_js_dialog_title,
+    initial_js_dialog_focus, is_system_close_window_shortcut, js_dialog_focus_order,
+    resolve_js_dialog_fallback_shortcut, resolve_js_dialog_key,
+};
 pub use link_clicks::{LinkClickBindings, LinkClickGesture, LinkOpenAction};
 pub use logging::{DEFAULT_LOG_FILTER, ResolvedLogFilter, resolve_log_filter};
 pub use page_menu::{
@@ -60,8 +69,8 @@ pub use search_suggestions::{
 pub use session::{SavedSession, SavedTab, SavedWindowPlacement, SavedWindowSession};
 pub use settings::{
     AppSettings, DEFAULT_TAB_MAX_WIDTH_PX, DEFAULT_TAB_MIN_WIDTH_PX, MenuButtonIcon,
-    TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX,
-    TabAudioIconPosition, TabMinWidth, ToolbarItem, WindowControlsSide,
+    PageDialogPosition, TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX,
+    TAB_MIN_WIDTH_UPPER_PX, TabAudioIconPosition, TabMinWidth, ToolbarItem, WindowControlsSide,
 };
 pub use shortcuts::{
     ShortcutAction, ShortcutBindings, ShortcutGroup, format_shortcut, format_shortcut_display,

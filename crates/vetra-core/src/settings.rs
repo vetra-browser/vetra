@@ -199,6 +199,34 @@ impl WindowControlsSide {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PageDialogPosition {
+    #[default]
+    Top,
+    Center,
+}
+
+impl PageDialogPosition {
+    pub const ALL: [Self; 2] = [Self::Top, Self::Center];
+
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Center => "center",
+        }
+    }
+
+    pub fn parse_config_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top" | "top_center" | "top-center" | "below_toolbar" | "below-toolbar" => {
+                Some(Self::Top)
+            }
+            "center" | "middle" | "centered" => Some(Self::Center),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TabAudioIconPosition {
     #[default]
     LeftOfCloseButton,
@@ -278,6 +306,7 @@ pub struct AppSettings {
     pub address_bar_search_suggestions_in_anonymous: bool,
     pub animations: bool,
     pub system_window_frame: bool,
+    pub page_dialog_position: PageDialogPosition,
     pub auto_hide_tabs: bool,
     pub restore_previous_tabs: bool,
     pub unload_background_tabs_on_startup: bool,
@@ -316,6 +345,7 @@ impl Default for AppSettings {
             address_bar_search_suggestions_in_anonymous: false,
             animations: true,
             system_window_frame: false,
+            page_dialog_position: PageDialogPosition::default(),
             auto_hide_tabs: false,
             restore_previous_tabs: true,
             unload_background_tabs_on_startup: false,
@@ -419,6 +449,10 @@ impl AppSettings {
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.system_window_frame = parsed;
+                } else if key == "page_dialog_position"
+                    && let Some(parsed) = PageDialogPosition::parse_config_key(value)
+                {
+                    settings.page_dialog_position = parsed;
                 } else if key == "auto_hide_tabs"
                     && let Ok(parsed) = parse_bool(value)
                 {
@@ -606,7 +640,7 @@ impl AppSettings {
             TabMinWidth::Px(px) => px.to_string(),
         };
         let mut out = format!(
-            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
+            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nanimations = {}\nsystem_window_frame = {}\npage_dialog_position = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
             self.language.code(),
             self.search_engines.default_id(),
             self.address_bar_history_suggestions,
@@ -615,6 +649,7 @@ impl AppSettings {
             self.address_bar_search_suggestions_in_anonymous,
             self.animations,
             self.system_window_frame,
+            self.page_dialog_position.config_key(),
             self.auto_hide_tabs,
             self.restore_previous_tabs,
             self.unload_background_tabs_on_startup,
@@ -745,8 +780,8 @@ fn parse_bool(value: &str) -> Result<bool, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppSettings, HistoryRetention, MenuButtonIcon, ShortcutAction, TabAudioIconPosition,
-        TabMinWidth, ToolbarItem, WindowControlsSide,
+        AppSettings, HistoryRetention, MenuButtonIcon, PageDialogPosition, ShortcutAction,
+        TabAudioIconPosition, TabMinWidth, ToolbarItem, WindowControlsSide,
     };
     use crate::i18n::Language;
     use crate::paths::{ProfileHostOs, resolve_profile_dir_from_env};
@@ -928,6 +963,7 @@ mod tests {
             address_bar_search_suggestions_in_anonymous: true,
             animations: true,
             system_window_frame: true,
+            page_dialog_position: PageDialogPosition::Top,
             auto_hide_tabs: true,
             restore_previous_tabs: true,
             unload_background_tabs_on_startup: true,
@@ -975,6 +1011,7 @@ mod tests {
             address_bar_search_suggestions_in_anonymous: false,
             animations: false,
             system_window_frame: false,
+            page_dialog_position: PageDialogPosition::Center,
             auto_hide_tabs: false,
             restore_previous_tabs: false,
             unload_background_tabs_on_startup: false,
@@ -1814,5 +1851,26 @@ mod tests {
 
         settings.link_clicks.reset_all();
         assert!(settings.link_clicks.is_all_default());
+    }
+
+    #[test]
+    fn round_trips_page_dialog_position_and_defaults_to_top_on_legacy_files() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.page_dialog_position, PageDialogPosition::Top);
+
+        let legacy = AppSettings::parse("language = en\nanimations = true\n");
+        assert_eq!(legacy.page_dialog_position, PageDialogPosition::Top);
+
+        let custom = AppSettings {
+            page_dialog_position: PageDialogPosition::Center,
+            ..Default::default()
+        };
+        let serialized = custom.serialize();
+        assert!(serialized.contains("page_dialog_position = center\n"));
+        let reparsed = AppSettings::parse(&serialized);
+        assert_eq!(reparsed.page_dialog_position, PageDialogPosition::Center);
+
+        let top_alias = AppSettings::parse("page_dialog_position = below_toolbar\n");
+        assert_eq!(top_alias.page_dialog_position, PageDialogPosition::Top);
     }
 }

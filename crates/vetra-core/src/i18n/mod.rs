@@ -34,6 +34,10 @@ pub struct UiStrings {
     pub settings_animations_description: &'static str,
     pub settings_system_window_frame_title: &'static str,
     pub settings_system_window_frame_description: &'static str,
+    pub settings_page_dialog_position_title: &'static str,
+    pub settings_page_dialog_position_description: &'static str,
+    pub page_dialog_position_top: &'static str,
+    pub page_dialog_position_center: &'static str,
     pub settings_restart_required_message: &'static str,
     pub settings_restart_button: &'static str,
     pub settings_restore_tabs_title: &'static str,
@@ -432,6 +436,9 @@ pub struct UiStrings {
     pub popup_blocked_always_allow: &'static str,
     pub popup_blocked_continue_blocking: &'static str,
     pub popup_blocked_manage: &'static str,
+    pub js_dialog_page_says: &'static str,
+    pub js_dialog_ok: &'static str,
+    pub js_dialog_suppress_additional: &'static str,
 }
 
 fn truncate_confirm_label(raw: &str, max_chars: usize) -> String {
@@ -576,6 +583,13 @@ impl Language {
         match self {
             Self::English => format!("Show more ({remaining} left)"),
             Self::Russian => format!("Показать ещё (осталось {remaining})"),
+        }
+    }
+
+    pub fn format_js_dialog_host_title(self, host: &str) -> String {
+        match self {
+            Self::English => format!("{host} says"),
+            Self::Russian => format!("{host} сообщает"),
         }
     }
 
@@ -858,6 +872,10 @@ mod tests {
             s.settings_animations_description,
             s.settings_system_window_frame_title,
             s.settings_system_window_frame_description,
+            s.settings_page_dialog_position_title,
+            s.settings_page_dialog_position_description,
+            s.page_dialog_position_top,
+            s.page_dialog_position_center,
             s.settings_restart_required_message,
             s.settings_restart_button,
             s.settings_restore_tabs_title,

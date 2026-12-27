@@ -23,6 +23,10 @@ pub(super) const RU_STRINGS: UiStrings = UiStrings {
     settings_animations_description: "Плавные переходы панелей, вкладок, меню и элементов управления",
     settings_system_window_frame_title: "Системная рамка окна",
     settings_system_window_frame_description: "Использовать стандартный заголовок и рамку окна системы (применится после перезапуска)",
+    settings_page_dialog_position_title: "Расположение диалогов страниц",
+    settings_page_dialog_position_description: "Где на вкладке показывать сообщения и запросы от сайтов",
+    page_dialog_position_top: "Сверху под панелью",
+    page_dialog_position_center: "По центру страницы",
     settings_restart_required_message: "Чтобы изменения вступили в силу, перезапустите браузер",
     settings_restart_button: "Перезапустить",
     settings_restore_tabs_title: "Открывать предыдущие вкладки при запуске",
@@ -434,4 +438,7 @@ pub(super) const RU_STRINGS: UiStrings = UiStrings {
     popup_blocked_always_allow: "Всегда разрешать для этого сайта",
     popup_blocked_continue_blocking: "Продолжать блокировать",
     popup_blocked_manage: "Настроить",
+    js_dialog_page_says: "Эта страница сообщает",
+    js_dialog_ok: "ОК",
+    js_dialog_suppress_additional: "Не давать этой странице открывать новые диалоги",
 };

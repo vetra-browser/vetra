@@ -23,6 +23,10 @@ pub(super) const EN_STRINGS: UiStrings = UiStrings {
     settings_animations_description: "Smooth transitions for panels, tabs, menus, and controls",
     settings_system_window_frame_title: "System window frame",
     settings_system_window_frame_description: "Use the operating system's standard title bar and window borders (applies after restart)",
+    settings_page_dialog_position_title: "Page dialog position",
+    settings_page_dialog_position_description: "Where on the tab to show messages and prompts from websites",
+    page_dialog_position_top: "Top, below toolbar",
+    page_dialog_position_center: "Center of page",
     settings_restart_required_message: "Restart the browser to apply changes",
     settings_restart_button: "Restart",
     settings_restore_tabs_title: "Open previous tabs on startup",
@@ -434,4 +438,7 @@ pub(super) const EN_STRINGS: UiStrings = UiStrings {
     popup_blocked_always_allow: "Always allow for this site",
     popup_blocked_continue_blocking: "Continue blocking",
     popup_blocked_manage: "Manage",
+    js_dialog_page_says: "This page says",
+    js_dialog_ok: "OK",
+    js_dialog_suppress_additional: "Prevent this page from creating additional dialogs",
 };
