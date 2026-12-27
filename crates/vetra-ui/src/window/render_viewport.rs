@@ -517,7 +517,6 @@ impl VetraWindow {
                             .unload_background_tabs_on_startup,
                         defer_background_tab_media: self.settings.defer_background_tab_media,
                         history_retention: self.settings.history_retention,
-                        auto_hide_tabs: self.settings.auto_hide_tabs,
                         auto_load_unloaded_tabs: self.settings.auto_load_unloaded_tabs,
                         idle_unload_timeout: self.settings.idle_unload_timeout,
                         alt_click_toggle_tab_load: self.settings.alt_click_toggle_tab_load,
@@ -925,9 +924,6 @@ impl VetraWindow {
                                 cx.notify();
                             },
                         )),
-                        on_toggle_auto_hide: Box::new(cx.listener(|this, _, _, cx| {
-                            this.set_auto_hide_tabs(!this.settings.auto_hide_tabs, cx);
-                        })),
                         on_toggle_tab_audio_icon_select: Box::new(cx.listener(
                             |this, _, window, cx| {
                                 this.address.blur();
@@ -1668,6 +1664,20 @@ impl Render for VetraWindow {
             } else {
                 None
             };
+            let tab_bar_controls_reserve =
+                tab_bar_controls_side.map(|side| (side, WINDOW_CONTROLS_TOTAL_WIDTH_PX));
+            let url_bar_controls_reserve = if let Some(side) = url_bar_controls_side {
+                Some((side, WINDOW_CONTROLS_TOTAL_WIDTH_PX))
+            } else if frameless && url_bar_visible && controls_on_tab_bar && !tab_bar_settled {
+                let factor =
+                    crate::motion::m3_emphasized_decelerate((1.0 - tab_bar_phase).clamp(0.0, 1.0));
+                let reserve_px = WINDOW_CONTROLS_TOTAL_WIDTH_PX * factor;
+                active_controls_side
+                    .filter(|_| reserve_px > 0.5)
+                    .map(|side| (side, reserve_px))
+            } else {
+                None
+            };
 
             let tab_strip_in_tab_bar = self.settings.tab_bar_items.contains(&ToolbarItem::TabStrip);
             let tab_strip_in_url_bar = self.settings.url_bar_items.contains(&ToolbarItem::TabStrip);
@@ -1714,6 +1724,7 @@ impl Render for VetraWindow {
                     ChromePanel::TabBar,
                     tab_bar_strip,
                     tab_bar_controls_side,
+                    tab_bar_controls_reserve,
                     tab_bar_settled,
                     scale_factor,
                     now,
@@ -1747,6 +1758,7 @@ impl Render for VetraWindow {
                         ChromePanel::UrlBar,
                         url_bar_strip,
                         url_bar_controls_side,
+                        url_bar_controls_reserve,
                         tab_bar_settled,
                         scale_factor,
                         now,

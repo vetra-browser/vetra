@@ -125,6 +125,10 @@ impl VetraWindow {
         )
     }
 
+    pub(super) fn is_widget_popover_open(&self, cx: &App) -> bool {
+        Self::is_popup_window_open(self.widget_popover.opening, self.widget_popover.window, cx)
+    }
+
     pub(super) fn is_tab_submenu_open(&self, cx: &App) -> bool {
         Self::is_popup_window_open(self.tab_submenu_opening, self.tab_submenu_window, cx)
     }
@@ -137,6 +141,7 @@ impl VetraWindow {
             || self.is_page_submenu_open(cx)
             || self.is_nav_history_menu_open(cx)
             || self.is_toolbar_context_menu_open(cx)
+            || self.is_widget_popover_open(cx)
             || self.is_address_suggestions_open(cx)
             || self.is_blocked_popups_open(cx)
             || self.is_page_zoom_popup_open(cx)
@@ -475,6 +480,70 @@ impl VetraWindow {
         }
     }
 
+    pub(super) fn close_widget_popover(&mut self, immediate: bool, cx: &mut Context<Self>) {
+        self.widget_popover.open_gen = self.widget_popover.open_gen.wrapping_add(1);
+        self.widget_popover.opening = false;
+        self.widget_popover.target = None;
+
+        match advance_popup_close_slots(
+            &mut self.widget_popover.window,
+            &mut self.widget_popover.hwnd,
+            &mut self.widget_popover.closing_window,
+            &mut self.widget_popover.closing_hwnd,
+            &mut self.active_popup_hwnds,
+            immediate,
+            self.settings.animations,
+        ) {
+            PopupCloseDisposition::NothingToAnimate { flushed_closing } => {
+                if let Some(prev) = flushed_closing {
+                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                }
+            }
+            PopupCloseDisposition::CloseImmediate {
+                active,
+                flushed_closing,
+            } => {
+                if let Some(prev) = flushed_closing {
+                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                }
+                let _ = active.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+            }
+            PopupCloseDisposition::AnimateExit {
+                closing,
+                replaced_closing,
+            } => {
+                if let Some(prev) = replaced_closing {
+                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                }
+                self.bump_animation_pacing();
+                let weak_self = cx.entity().downgrade();
+                let on_done = Rc::new(move |app: &mut App| {
+                    let weak = weak_self.clone();
+                    app.spawn(async move |cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            if view.widget_popover.closing_window == Some(closing) {
+                                view.widget_popover.closing_window = None;
+                                let ch = view.widget_popover.closing_hwnd;
+                                view.widget_popover.closing_hwnd = 0;
+                                if ch != 0 {
+                                    view.active_popup_hwnds.retain(|&h| h != ch);
+                                }
+                            }
+                            let _ = closing.update(cx, |_, win, _| {
+                                remove_gpui_window_cleanly(win);
+                            });
+                        });
+                    })
+                    .detach();
+                });
+                let _ = closing.update(cx, |view, win, cx| {
+                    view.begin_exit(on_done, cx);
+                    win.refresh();
+                });
+            }
+        }
+    }
+
     pub(super) fn close_all_popup_menus(&mut self, cx: &mut Context<Self>) {
         self.close_all_popup_menus_inner(true, cx);
     }
@@ -491,6 +560,7 @@ impl VetraWindow {
         self.close_page_context_menu(!immediate, cx);
         self.close_nav_history_menu(immediate, cx);
         self.close_toolbar_context_menu(immediate, cx);
+        self.close_widget_popover(immediate, cx);
         self.close_address_suggestions(immediate, cx);
         self.close_blocked_popups_popup(immediate, cx);
         self.close_page_zoom_popup(immediate, cx);
@@ -511,6 +581,11 @@ impl VetraWindow {
         }
         if self.is_page_zoom_popup_open(cx) {
             self.page_zoom.closed_at = Some(now);
+        }
+        if let Some((panel, index, _)) = self.widget_popover.target
+            && self.is_widget_popover_open(cx)
+        {
+            self.widget_popover.closed_at = Some((panel, index, now));
         }
         self.close_all_popup_menus_inner(false, cx);
         cx.notify();
@@ -1579,7 +1654,7 @@ impl VetraWindow {
         }
         self.pointer_near_top = near_top;
         let mut changed = false;
-        if self.settings.auto_hide_tabs {
+        if self.settings.auto_hide_tabs && !self.customize_toolbar_active {
             self.state.set_panel_visible("tab-bar", near_top);
             changed = true;
         }

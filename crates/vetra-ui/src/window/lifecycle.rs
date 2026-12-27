@@ -333,7 +333,7 @@ impl VetraWindow {
             self.close_all_popup_menus(cx);
             if self.pointer_near_top {
                 self.pointer_near_top = false;
-                if self.settings.auto_hide_tabs {
+                if self.settings.auto_hide_tabs && !self.customize_toolbar_active {
                     self.state.set_panel_visible("tab-bar", false);
                 }
             }

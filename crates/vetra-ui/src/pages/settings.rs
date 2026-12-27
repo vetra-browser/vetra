@@ -256,7 +256,6 @@ pub struct SettingsPageData {
     pub unload_background_tabs_on_startup: bool,
     pub defer_background_tab_media: bool,
     pub history_retention: HistoryRetention,
-    pub auto_hide_tabs: bool,
     pub auto_load_unloaded_tabs: bool,
     pub idle_unload_timeout: IdleUnloadTimeout,
     pub alt_click_toggle_tab_load: bool,
@@ -331,7 +330,6 @@ pub struct SettingsPageActions {
     pub on_toggle_history_retention_select: ClickHandler,
     pub on_dismiss_history_retention_select: SelectDismissHandler,
     pub on_select_history_retention: HistoryRetentionSelectHandler,
-    pub on_toggle_auto_hide: ClickHandler,
     pub on_toggle_tab_audio_icon_select: ClickHandler,
     pub on_dismiss_tab_audio_icon_select: SelectDismissHandler,
     pub on_select_tab_audio_icon_position: TabAudioIconPositionSelectHandler,
@@ -852,7 +850,6 @@ pub fn render_settings_page(
         unload_background_tabs_on_startup,
         defer_background_tab_media,
         history_retention,
-        auto_hide_tabs,
         auto_load_unloaded_tabs,
         idle_unload_timeout,
         alt_click_toggle_tab_load,
@@ -926,7 +923,6 @@ pub fn render_settings_page(
         on_toggle_history_retention_select,
         on_dismiss_history_retention_select,
         on_select_history_retention,
-        on_toggle_auto_hide,
         on_toggle_tab_audio_icon_select,
         on_dismiss_tab_audio_icon_select,
         on_select_tab_audio_icon_position,
@@ -1183,7 +1179,6 @@ pub fn render_settings_page(
                 address_bar_search_suggestions_anonymous: active_section
                     == SettingsSection::AddressBar
                     && address_bar_search_suggestions,
-                tabs_auto_hide: active_section == SettingsSection::TabsAndPanels,
                 tabs_min_width: active_section == SettingsSection::TabsAndPanels,
                 tabs_max_width: active_section == SettingsSection::TabsAndPanels,
                 tabs_audio_icon_position: active_section == SettingsSection::TabsAndPanels,
@@ -1242,7 +1237,6 @@ pub fn render_settings_page(
         let has_tabs = matches.has_tabs();
         let has_tabs_appearance = matches.has_tabs_appearance();
         let has_tabs_behavior = matches.has_tabs_behavior();
-        let tabs_auto_hide_match = matches.tabs_auto_hide;
         let tabs_min_width_match = matches.tabs_min_width;
         let tabs_max_width_match = matches.tabs_max_width;
         let tabs_audio_icon_match = matches.tabs_audio_icon_position;
@@ -1854,25 +1848,6 @@ pub fn render_settings_page(
                                         SectionHeader::new(s.settings_tabs_group_appearance)
                                             .palette(palette),
                                     ),
-                                )
-                                .child(
-                                    AnimatedCollapse::new(
-                                        "search-row-auto-hide",
-                                        tabs_auto_hide_match,
-                                        move || {
-                                            div().w_full().pb(px(16.0)).child(
-                                                SettingToggleRow::new(
-                                                    "setting-auto-hide-tabs",
-                                                    s.settings_auto_hide_tabs_title,
-                                                    auto_hide_tabs,
-                                                )
-                                                .description(s.settings_auto_hide_tabs_description)
-                                                .palette(palette)
-                                                .on_click(on_toggle_auto_hide),
-                                            )
-                                        },
-                                    )
-                                    .fast(true),
                                 )
                                 .child(
                                     AnimatedCollapse::new(

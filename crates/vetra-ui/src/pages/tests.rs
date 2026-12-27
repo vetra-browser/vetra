@@ -294,7 +294,6 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         unload_background_tabs_on_startup: false,
                         defer_background_tab_media: true,
                         history_retention: HistoryRetention::Forever,
-                        auto_hide_tabs: false,
                         auto_load_unloaded_tabs: true,
                         idle_unload_timeout: IdleUnloadTimeout::Minutes30,
                         alt_click_toggle_tab_load: true,
@@ -373,7 +372,6 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         on_toggle_history_retention_select: Box::new(|_, _, _| {}),
                         on_dismiss_history_retention_select: Box::new(|_, _, _| {}),
                         on_select_history_retention: Rc::new(|_, _, _| {}),
-                        on_toggle_auto_hide: Box::new(|_, _, _| {}),
                         on_toggle_tab_audio_icon_select: Box::new(|_, _, _| {}),
                         on_dismiss_tab_audio_icon_select: Box::new(|_, _, _| {}),
                         on_select_tab_audio_icon_position: Rc::new(|_, _, _| {}),
@@ -548,8 +546,7 @@ fn settings_search_normalizes_case_yo_and_matches_across_titles_and_shortcuts() 
         &bindings,
     );
     assert!(
-        appearance_ru.tabs_auto_hide
-            && appearance_ru.tabs_min_width
+        appearance_ru.tabs_min_width
             && appearance_ru.tabs_max_width
             && !appearance_ru.has_tabs_behavior()
     );

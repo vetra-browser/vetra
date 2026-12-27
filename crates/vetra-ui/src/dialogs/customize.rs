@@ -11,20 +11,17 @@ use crate::motion::{
     ICON_SWAP_DURATION, InteractiveMotion, apply_press_tint, lerp_hsla, m3_emphasized_decelerate,
 };
 use crate::widgets::{
-    AnimatedCollapse, AnimatedHorizontalReveal, AppIcon, Button, ButtonSize, ButtonVariant,
-    Checkbox, IconGlyph, UiLabel, UiPalette, VectorIcon, sync_window_hover_state,
+    AnimatedHorizontalReveal, AppIcon, Button, ButtonSize, ButtonVariant, Checkbox, IconGlyph,
+    UiLabel, UiPalette, VectorIcon, sync_window_hover_state,
 };
 
 pub const CUSTOMIZE_TOOLBAR_PALETTE_WIDTH: f32 = 468.0;
-pub const CUSTOMIZE_TOOLBAR_PALETTE_MIN_HEIGHT: f32 = 310.0;
+pub const CUSTOMIZE_TOOLBAR_PALETTE_MIN_HEIGHT: f32 = 220.0;
 const CUSTOMIZE_PALETTE_TILE_WIDTH_PX: f32 = 102.0;
 const CUSTOMIZE_PALETTE_TILE_HEIGHT_PX: f32 = 76.0;
 const CUSTOMIZE_PALETTE_TILE_GAP_PX: f32 = 8.0;
 const CUSTOMIZE_PALETTE_COLS: usize = 4;
-// Stationary chrome budget so expanding/collapsing the logo sub-options inside
-// `AnimatedCollapse` smoothly shares vertical space with `drop_zone` without
-// calling `SetWindowPos` or jumping the floating `HWND`.
-const CUSTOMIZE_PALETTE_CHROME_HEIGHT_PX: f32 = 266.0;
+const CUSTOMIZE_PALETTE_CHROME_HEIGHT_PX: f32 = 166.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MenuButtonIconConfig {
@@ -359,7 +356,7 @@ pub fn compute_customize_palette_height(
     (CUSTOMIZE_PALETTE_CHROME_HEIGHT_PX + grid_h).max(CUSTOMIZE_TOOLBAR_PALETTE_MIN_HEIGHT)
 }
 
-fn toolbar_item_label(item: ToolbarItem, language: Language) -> &'static str {
+pub(crate) fn toolbar_item_label(item: ToolbarItem, language: Language) -> &'static str {
     let s = language.strings();
     match item {
         ToolbarItem::TabStrip => s.toolbar_item_tab_strip,
@@ -387,8 +384,6 @@ pub(crate) fn toolbar_item_icon(item: ToolbarItem) -> IconGlyph {
 }
 
 type ToolbarDragCallback = Rc<dyn Fn(ToolbarItem, &mut App)>;
-type MenuIconCallback = Rc<dyn Fn(MenuButtonIcon, &mut App)>;
-type MenuOptionCallback = Rc<dyn Fn(bool, &mut App)>;
 
 /// Centered floating customization palette (`WindowKind::PopUp`) shown while toolbar
 /// customization mode is active. Displays repeatable items (such as `Spacer`) plus any
@@ -403,9 +398,6 @@ pub struct CustomizeToolbarBarView {
     menu_icon: MenuButtonIconConfig,
     drop_hover: bool,
     on_start_drag: ToolbarDragCallback,
-    on_set_menu_icon: MenuIconCallback,
-    on_set_menu_logo_color: MenuOptionCallback,
-    on_set_menu_logo_chevron: MenuOptionCallback,
     on_reset: Rc<dyn Fn(&mut App)>,
     on_done: Rc<dyn Fn(&mut App)>,
 }
@@ -419,9 +411,6 @@ impl CustomizeToolbarBarView {
         available_items: Vec<ToolbarItem>,
         menu_icon: MenuButtonIconConfig,
         on_start_drag: ToolbarDragCallback,
-        on_set_menu_icon: MenuIconCallback,
-        on_set_menu_logo_color: MenuOptionCallback,
-        on_set_menu_logo_chevron: MenuOptionCallback,
         on_reset: Rc<dyn Fn(&mut App)>,
         on_done: Rc<dyn Fn(&mut App)>,
         _window: &mut Window,
@@ -436,9 +425,6 @@ impl CustomizeToolbarBarView {
             menu_icon,
             drop_hover: false,
             on_start_drag,
-            on_set_menu_icon,
-            on_set_menu_logo_color,
-            on_set_menu_logo_chevron,
             on_reset,
             on_done,
         }
@@ -655,156 +641,6 @@ impl Render for CustomizeToolbarBarView {
                 )
             });
 
-        let mut menu_icon_buttons = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .flex_shrink_0();
-        for icon_opt in MenuButtonIcon::ALL {
-            let selected = self.menu_icon.icon == icon_opt;
-            let on_select = self.on_set_menu_icon.clone();
-            let btn_key = icon_opt.config_key();
-            let btn_id =
-                gpui::ElementId::Name(SharedString::from(format!("customize-menu-icon-{btn_key}")));
-            let preview_id = SharedString::from(format!("customize-picker-{btn_key}"));
-            let preview_cfg = MenuButtonIconConfig {
-                icon: icon_opt,
-                logo_color: self.menu_icon.logo_color,
-                logo_chevron: false,
-            };
-            let on_click_opt = (!selected).then(|| {
-                cx.listener(move |this, _, _window, cx| {
-                    this.menu_icon.icon = icon_opt;
-                    cx.notify();
-                    on_select(icon_opt, cx);
-                })
-            });
-            menu_icon_buttons = menu_icon_buttons.child(
-                InteractiveMotion::new(btn_id.clone(), move |frame| {
-                    let rest_bg = lerp_hsla(p.popup_bg, p.text_strong, 0.055);
-                    let hover_bg = lerp_hsla(rest_bg, p.popup_item_hover_bg, frame.hover);
-                    let active_bg = p.accent_bg.opacity(0.22);
-                    let bg = lerp_hsla(hover_bg, active_bg, frame.active);
-                    let rest_border = lerp_hsla(p.popup_border, p.text_strong, 0.12);
-                    let hover_border = lerp_hsla(rest_border, drop_accent, frame.hover * 0.5);
-                    let border = lerp_hsla(hover_border, drop_accent, frame.active);
-                    let fg = lerp_hsla(
-                        lerp_hsla(p.text_primary, p.text_strong, frame.hover),
-                        p.text_strong,
-                        frame.active,
-                    );
-                    let mut el = div()
-                        .id(btn_id)
-                        .min_w(px(34.0))
-                        .h(px(30.0))
-                        .px(px(7.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(border)
-                        .bg(bg)
-                        .text_color(fg)
-                        .cursor_default()
-                        .child(render_menu_button_content(preview_id, preview_cfg, 15.0));
-                    if let Some(on_click) = on_click_opt {
-                        el = el.on_click(on_click);
-                    }
-                    el
-                })
-                .active(selected)
-                .pressable(false),
-            );
-        }
-
-        let is_logo_selected = self.menu_icon.icon == MenuButtonIcon::Logo;
-        let logo_color = self.menu_icon.logo_color;
-        let logo_chevron = self.menu_icon.logo_chevron;
-        let on_color = self.on_set_menu_logo_color.clone();
-        let on_chevron = self.on_set_menu_logo_chevron.clone();
-        let color_label = strings.toolbar_customize_menu_logo_color;
-        let chevron_label = strings.toolbar_customize_menu_logo_chevron;
-        let on_color_click = cx.listener(move |this, _, _window, cx| {
-            let next = !this.menu_icon.logo_color;
-            this.menu_icon.logo_color = next;
-            cx.notify();
-            on_color(next, cx);
-        });
-        let on_chevron_click = cx.listener(move |this, _, _window, cx| {
-            let next = !this.menu_icon.logo_chevron;
-            this.menu_icon.logo_chevron = next;
-            cx.notify();
-            on_chevron(next, cx);
-        });
-
-        let menu_icon_section = div()
-            .w_full()
-            .flex_shrink_0()
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(p.popup_border)
-            .bg(p.text_primary.opacity(0.03))
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.0))
-                            .line_height(px(16.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .truncate()
-                            .child(UiLabel::new(strings.toolbar_customize_menu_icon_label)),
-                    )
-                    .child(menu_icon_buttons),
-            )
-            .child(
-                AnimatedCollapse::new(
-                    "customize-menu-logo-options-collapse",
-                    is_logo_selected,
-                    move || {
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(10.0))
-                            .child(render_logo_option_pill(
-                                "customize-menu-logo-color-row",
-                                "customize-menu-logo-color",
-                                logo_color,
-                                color_label,
-                                p,
-                                on_color_click,
-                            ))
-                            .child(render_logo_option_pill(
-                                "customize-menu-logo-chevron-row",
-                                "customize-menu-logo-chevron",
-                                logo_chevron,
-                                chevron_label,
-                                p,
-                                on_chevron_click,
-                            ))
-                    },
-                )
-                .fast(true)
-                .top_gap_px(8.0),
-            );
-
         div()
             .id("customize-toolbar-floating-bar")
             .track_focus(&self.focus_handle)
@@ -854,7 +690,6 @@ impl Render for CustomizeToolbarBarView {
                     ),
             )
             .child(drop_zone)
-            .child(menu_icon_section)
             .child(
                 div()
                     .w_full()
@@ -870,7 +705,7 @@ impl Render for CustomizeToolbarBarView {
     }
 }
 
-fn render_logo_option_pill(
+pub(crate) fn render_logo_option_pill(
     row_id: &'static str,
     checkbox_id: &'static str,
     checked: bool,

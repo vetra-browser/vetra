@@ -97,15 +97,8 @@ pub fn measure_main_menu_width(
     base_w.max(zoom_row_w)
 }
 
-pub fn toolbar_context_menu_height(
-    has_reload_ignore_cache: bool,
-    has_remove_item: bool,
-    has_hide_when_empty: bool,
-) -> f32 {
-    if has_remove_item {
-        let items = if has_hide_when_empty { 3 } else { 2 };
-        menu_popup_height(items, 1)
-    } else if has_reload_ignore_cache {
+pub fn toolbar_context_menu_height(has_reload_ignore_cache: bool) -> f32 {
+    if has_reload_ignore_cache {
         menu_popup_height(2, 1)
     } else {
         menu_popup_height(1, 0)
@@ -117,8 +110,6 @@ pub fn measure_toolbar_context_menu_width(
     customizing_toolbar: bool,
     has_reload_ignore_cache: bool,
     reload_ignore_cache_hint: Option<&str>,
-    has_remove_item: bool,
-    has_hide_when_empty: bool,
     window: &Window,
 ) -> f32 {
     let strings = language.strings();
@@ -127,25 +118,15 @@ pub fn measure_toolbar_context_menu_width(
     } else {
         strings.menu_customize_toolbar
     };
-    let mut rows = Vec::with_capacity(3);
-    if has_remove_item {
-        rows.push((strings.menu_remove_toolbar_item, None));
-        if has_hide_when_empty {
-            rows.push((strings.nav_menu_hide_when_empty, None));
-        }
-    } else if has_reload_ignore_cache {
+    let mut rows = Vec::with_capacity(2);
+    if has_reload_ignore_cache {
         rows.push((
             strings.toolbar_menu_reload_ignore_cache,
             reload_ignore_cache_hint,
         ));
     }
     rows.push((toggle_label, None));
-    measure_menu_popup_width(
-        &rows,
-        has_remove_item && has_hide_when_empty,
-        MENU_POPUP_DEFAULT_MAX_WIDTH,
-        window,
-    )
+    measure_menu_popup_width(&rows, false, MENU_POPUP_DEFAULT_MAX_WIDTH, window)
 }
 
 #[cfg(test)]
@@ -1598,7 +1579,6 @@ impl Render for NavHistoryMenuView {
 }
 
 type AppCallback = Rc<dyn Fn(&mut App)>;
-type HideWhenEmptyToggle = (bool, AppCallback);
 
 #[derive(Clone)]
 pub struct ToolbarReloadActionSpec {
@@ -1615,8 +1595,6 @@ pub struct ToolbarContextMenuView {
     reload_ignore_cache: Option<ToolbarReloadActionSpec>,
     motion: PopupWindowMotion,
     on_toggle_customize: AppCallback,
-    on_remove_item: Option<AppCallback>,
-    hide_when_empty: Option<HideWhenEmptyToggle>,
     on_dismiss: MenuPopupCallback,
 }
 
@@ -1631,8 +1609,6 @@ impl ToolbarContextMenuView {
         width_logical: f32,
         height_logical: f32,
         on_toggle_customize: AppCallback,
-        on_remove_item: Option<AppCallback>,
-        hide_when_empty: Option<HideWhenEmptyToggle>,
         on_dismiss: MenuPopupCallback,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -1650,8 +1626,6 @@ impl ToolbarContextMenuView {
                 MENU_POPUP_SLIDE_OFFSET_PX,
             ),
             on_toggle_customize,
-            on_remove_item,
-            hide_when_empty,
             on_dismiss,
         }
     }
@@ -1697,9 +1671,6 @@ impl ToolbarContextMenuView {
         self.customizing_toolbar = customizing_toolbar;
         if customizing_toolbar {
             self.reload_ignore_cache = None;
-        } else {
-            self.on_remove_item = None;
-            self.hide_when_empty = None;
         }
         cx.notify();
     }
@@ -1731,33 +1702,7 @@ impl Render for ToolbarContextMenuView {
                     on_dismiss(cx);
                 }
             });
-        if self.customizing_toolbar
-            && let Some(on_remove) = self.on_remove_item.clone()
-        {
-            shell = shell.item(
-                MenuItem::new("toolbar-menu-remove-item", strings.menu_remove_toolbar_item)
-                    .palette(p)
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        let cb = on_remove.clone();
-                        this.motion.dispatch_terminal(move |cx| cb(cx), cx);
-                    })),
-            );
-            if let Some((checked, on_toggle_hide)) = self.hide_when_empty.clone() {
-                shell = shell.item(
-                    MenuItem::new(
-                        "toolbar-menu-hide-when-empty",
-                        strings.nav_menu_hide_when_empty,
-                    )
-                    .palette(p)
-                    .checked(checked)
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        let cb = on_toggle_hide.clone();
-                        this.motion.dispatch_terminal(move |cx| cb(cx), cx);
-                    })),
-                );
-            }
-            shell = shell.divider();
-        } else if !self.customizing_toolbar
+        if !self.customizing_toolbar
             && let Some(spec) = self.reload_ignore_cache.clone()
         {
             let on_reload_no_cache = spec.on_trigger;

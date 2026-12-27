@@ -375,6 +375,9 @@ impl VetraWindow {
             if let Some(tb_menu) = self.toolbar_context_menu_window {
                 let _ = tb_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
             }
+            if let Some(popover) = self.widget_popover.window {
+                let _ = popover.update(cx, |view, _win, cx| view.set_language(language, cx));
+            }
             if let Some(bar) = self.customize_toolbar_bar_window {
                 let _ = bar.update(cx, |view, _win, cx| {
                     view.set_language(language, cx);
@@ -393,8 +396,10 @@ impl VetraWindow {
 
         if auto_hide_changed {
             if self.settings.auto_hide_tabs {
-                self.state
-                    .set_panel_visible("tab-bar", self.pointer_near_top);
+                self.state.set_panel_visible(
+                    "tab-bar",
+                    self.customize_toolbar_active || self.pointer_near_top,
+                );
             } else {
                 self.state.set_panel_visible("tab-bar", true);
             }
@@ -402,6 +407,9 @@ impl VetraWindow {
 
         if menu_icon_changed {
             self.sync_customize_palette_state(cx);
+        }
+        if menu_icon_changed || auto_hide_changed || toolbar_layout_changed {
+            self.sync_widget_popover_settings(cx);
         }
 
         if menu_icon_changed
@@ -465,6 +473,9 @@ impl VetraWindow {
         }
         if let Some(tb_menu) = self.toolbar_context_menu_window {
             let _ = tb_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(popover) = self.widget_popover.window {
+            let _ = popover.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
         if let Some(bar) = self.customize_toolbar_bar_window {
             let _ = bar.update(cx, |view, _win, cx| {
@@ -1104,8 +1115,10 @@ impl VetraWindow {
         self.settings.auto_hide_tabs = enabled;
         self.persist_and_sync_settings(cx);
         if enabled {
-            self.state
-                .set_panel_visible("tab-bar", self.pointer_near_top);
+            self.state.set_panel_visible(
+                "tab-bar",
+                self.customize_toolbar_active || self.pointer_near_top,
+            );
         } else {
             self.state.set_panel_visible("tab-bar", true);
         }

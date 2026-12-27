@@ -1037,6 +1037,7 @@ impl VetraWindow {
         panel: ChromePanel,
         mut tab_strip_el: Option<AnyElement>,
         controls_side: Option<WindowControlsSide>,
+        controls_reserve: Option<(WindowControlsSide, f32)>,
         tab_bar_settled: bool,
         scale_factor: f32,
         now: Instant,
@@ -1151,7 +1152,7 @@ impl VetraWindow {
                 continue;
             }
             let is_dragged = active_drag
-                .is_some_and(|d| d.panel == current_panel && d.index == item_idx)
+                .is_some_and(|d| d.dragging && d.panel == current_panel && d.index == item_idx)
                 || self
                     .palette_drag
                     .and_then(|d| d.placed)
@@ -1235,6 +1236,25 @@ impl VetraWindow {
                             );
                             cx.stop_propagation();
                         });
+                    let tb_right_down =
+                        cx.listener(|this, _event: &gpui::MouseDownEvent, _window, cx| {
+                            this.right_pressed_toolbar = true;
+                            cx.stop_propagation();
+                        });
+                    let tb_right_up =
+                        cx.listener(move |this, event: &gpui::MouseUpEvent, window, cx| {
+                            if this.right_pressed_toolbar {
+                                this.right_pressed_toolbar = false;
+                                this.open_toolbar_context_menu(
+                                    event.position,
+                                    Some((current_panel, item_idx)),
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }
+                        });
+                    let badge_bg = self.ui_palette().popup_bg.opacity(0.85);
                     let strip_wrap = div()
                         .id("chrome-tab-strip-slot")
                         .relative()
@@ -1254,6 +1274,11 @@ impl VetraWindow {
                                 !is_dragged,
                                 None,
                             ))
+                            .child(customize_settings_badge_overlay(
+                                (0.0, 0.0, 0.0, 0.0),
+                                item_customize_border,
+                                badge_bg,
+                            ))
                             .child(
                                 div()
                                     .id("chrome-tab-strip-drag-shield")
@@ -1262,7 +1287,9 @@ impl VetraWindow {
                                     .occlude()
                                     .cursor_grab()
                                     .when(is_dragged, |s| s.cursor_grabbing())
-                                    .on_mouse_down(gpui::MouseButton::Left, drag_start),
+                                    .on_mouse_down(gpui::MouseButton::Left, drag_start)
+                                    .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
+                                    .on_mouse_up(gpui::MouseButton::Right, tb_right_up),
                             )
                         });
                     let strip_slot = div()
@@ -1402,6 +1429,7 @@ impl VetraWindow {
 
                     let btn_border_insets = style_border_widths(&st.base);
                     let btn_radius = st.base.border_radius.unwrap_or(6.0);
+                    let badge_bg = self.ui_palette().popup_bg.opacity(0.85);
                     let btn = InteractiveMotion::new(id, move |frame| {
                         let mut el = apply_animated_interactive_style(
                             div()
@@ -1445,6 +1473,13 @@ impl VetraWindow {
                                     !is_dragged,
                                     None,
                                 ))
+                                .child(
+                                    customize_settings_badge_overlay(
+                                        btn_border_insets,
+                                        item_customize_border,
+                                        badge_bg,
+                                    ),
+                                )
                             })
                     })
                     .disabled(!customizing && !can_nav)
@@ -1767,6 +1802,7 @@ impl VetraWindow {
                     let menu_border_insets = style_border_widths(&inactive_st.base);
                     let menu_radius = inactive_st.base.border_radius.unwrap_or(6.0);
                     let menu_icon_cfg = MenuButtonIconConfig::from_settings(&self.settings);
+                    let badge_bg = self.ui_palette().popup_bg.opacity(0.85);
                     let btn = InteractiveMotion::new("nav-menu", move |frame| {
                         let mut el = apply_animated_interactive_style(
                             div()
@@ -1810,6 +1846,13 @@ impl VetraWindow {
                                     !is_dragged,
                                     None,
                                 ))
+                                .child(
+                                    customize_settings_badge_overlay(
+                                        menu_border_insets,
+                                        item_customize_border,
+                                        badge_bg,
+                                    ),
+                                )
                             })
                     })
                     .active(menu_open)
@@ -2442,17 +2485,19 @@ impl VetraWindow {
         for el in bar_items {
             chrome_bar = chrome_bar.child(el);
         }
-        if let Some(side) = controls_side {
+        if let Some((side, reserve_px)) = controls_reserve {
             match side {
                 WindowControlsSide::Right => {
                     let orig_pr = bar_style.padding.map(|p| p.right.max(0.0)).unwrap_or(0.0);
-                    chrome_bar = chrome_bar.pr(px(orig_pr + WINDOW_CONTROLS_TOTAL_WIDTH_PX));
+                    chrome_bar = chrome_bar.pr(px(orig_pr + reserve_px));
                 }
                 WindowControlsSide::Left => {
                     let orig_pl = bar_style.padding.map(|p| p.left.max(0.0)).unwrap_or(0.0);
-                    chrome_bar = chrome_bar.pl(px(orig_pl + WINDOW_CONTROLS_TOTAL_WIDTH_PX));
+                    chrome_bar = chrome_bar.pl(px(orig_pl + reserve_px));
                 }
             }
+        }
+        if controls_side.is_some() {
             let has_flex_grow_item = panel_items.contains(&ToolbarItem::AddressBar)
                 || panel_items.contains(&ToolbarItem::TabStrip);
             if is_tab_bar && !has_flex_grow_item {

@@ -83,16 +83,19 @@ use crate::dialogs::{
     NavHistoryMenuEntry, NavHistoryMenuView, PageContextMenuView, PageSubmenuEvent, SubmenuEntry,
     SubmenuItemSpec, SubmenuPopupView, TabContextAction, TabContextMenuFlags, TabContextMenuView,
     TabMoveWindowTarget, TabSubmenuEvent, ToolbarContextMenuView, ToolbarDragGhostView,
-    ToolbarReloadActionSpec, clamp_context_menu_origin, clamp_submenu_origin,
-    compute_customize_palette_height, compute_nav_history_menu_height, fullscreen_toast_copy,
-    measure_fullscreen_toast_width, measure_main_menu_width, measure_nav_history_menu_width,
-    measure_page_context_menu_width, measure_submenu_popup_width, measure_tab_context_menu_width,
-    measure_toolbar_context_menu_width, page_context_menu_submenu_row_top_y, page_zoom_icon_glyph,
-    render_menu_button_content, render_static_menu_button_content,
-    resolve_page_context_menu_box_size, resolve_page_menu_shortcut_hints,
-    resolve_tab_context_menu_flags, resolve_tab_context_menu_hints, resolve_tab_move_submenu_hints,
-    submenu_popup_height, tab_context_menu_height, tab_context_menu_move_row_top_y,
-    toolbar_context_menu_height, toolbar_drag_ghost_size_for, toolbar_item_icon,
+    ToolbarReloadActionSpec, ToolbarWidgetPopoverCallbacks, ToolbarWidgetPopoverView,
+    ToolbarWidgetSettingsState, WIDGET_POPOVER_GAP_BELOW_ITEM_PX, clamp_context_menu_origin,
+    clamp_submenu_origin, compute_customize_palette_height, compute_nav_history_menu_height,
+    fullscreen_toast_copy, measure_fullscreen_toast_width, measure_main_menu_width,
+    measure_nav_history_menu_width, measure_page_context_menu_width, measure_submenu_popup_width,
+    measure_tab_context_menu_width, measure_toolbar_context_menu_width,
+    page_context_menu_submenu_row_top_y, page_zoom_icon_glyph, render_menu_button_content,
+    render_static_menu_button_content, resolve_page_context_menu_box_size,
+    resolve_page_menu_shortcut_hints, resolve_tab_context_menu_flags,
+    resolve_tab_context_menu_hints, resolve_tab_move_submenu_hints, submenu_popup_height,
+    tab_context_menu_height, tab_context_menu_move_row_top_y, toolbar_context_menu_height,
+    toolbar_drag_ghost_size_for, toolbar_item_icon, toolbar_widget_popover_height,
+    toolbar_widget_popover_width,
 };
 use crate::fullscreen_anim;
 use crate::fullscreen_anim::{
@@ -1144,6 +1147,7 @@ struct VetraWindow {
     closing_toolbar_context_menu_window: Option<WindowHandle<ToolbarContextMenuView>>,
     toolbar_context_menu_hwnd: usize,
     closing_toolbar_context_menu_hwnd: usize,
+    widget_popover: WidgetPopoverState,
     customize_toolbar_bar_opening: bool,
     customize_toolbar_bar_window: Option<WindowHandle<CustomizeToolbarBarView>>,
     customize_toolbar_bar_hwnd: usize,
@@ -1740,6 +1744,7 @@ impl VetraWindow {
             closing_toolbar_context_menu_window: None,
             toolbar_context_menu_hwnd: 0,
             closing_toolbar_context_menu_hwnd: 0,
+            widget_popover: WidgetPopoverState::default(),
             customize_toolbar_bar_opening: false,
             customize_toolbar_bar_window: None,
             customize_toolbar_bar_hwnd: 0,
@@ -1815,6 +1820,19 @@ fn style_border_widths(decl: &vetra_core::style::StyleDeclaration) -> (f32, f32,
     (top, right, bottom, left)
 }
 
+#[derive(Default)]
+pub(super) struct WidgetPopoverState {
+    pub(super) opening: bool,
+    pub(super) open_gen: u64,
+    pub(super) window: Option<WindowHandle<ToolbarWidgetPopoverView>>,
+    pub(super) closing_window: Option<WindowHandle<ToolbarWidgetPopoverView>>,
+    pub(super) hwnd: usize,
+    pub(super) closing_hwnd: usize,
+    pub(super) target: Option<(ChromePanel, usize, ToolbarItem)>,
+    pub(super) closed_at: Option<(ChromePanel, usize, Instant)>,
+    pub(super) last_parent_context: Option<(Bounds<Pixels>, Bounds<Pixels>, f32)>,
+}
+
 fn customize_outline_overlay(
     border_insets: (f32, f32, f32, f32),
     radius_px: f32,
@@ -1834,6 +1852,27 @@ fn customize_outline_overlay(
         .when(dashed, |el| el.border_dashed())
         .border_color(border_color)
         .when_some(fill, |el, bg| el.bg(bg))
+}
+
+fn customize_settings_badge_overlay(
+    border_insets: (f32, f32, f32, f32),
+    icon_color: Hsla,
+    bg_color: Hsla,
+) -> gpui::Div {
+    let (bt, br, _, _) = border_insets;
+    div()
+        .absolute()
+        .top(px(-bt + 1.0))
+        .right(px(-br + 1.0))
+        .w(px(12.0))
+        .h(px(12.0))
+        .rounded(px(6.0))
+        .bg(bg_color)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(icon_color)
+        .child(VectorIcon::new(IconGlyph::Settings).size(8.5))
 }
 
 fn style_horizontal_pad_and_border(decl: &vetra_core::style::StyleDeclaration) -> f32 {

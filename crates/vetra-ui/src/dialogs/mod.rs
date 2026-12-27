@@ -9,6 +9,7 @@ mod page_zoom;
 mod permission_prompt;
 mod popup_motion;
 mod toast;
+mod widget_popover;
 
 pub use address_suggestions::{
     ADDRESS_SUGGESTIONS_GAP_BELOW_BAR_PX, ADDRESS_SUGGESTIONS_MIN_WIDTH_PX,
@@ -70,6 +71,10 @@ pub use permission_prompt::{
 pub use toast::{
     FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, fullscreen_toast_copy,
     measure_fullscreen_toast_width,
+};
+pub use widget_popover::{
+    ToolbarWidgetPopoverCallbacks, ToolbarWidgetPopoverView, ToolbarWidgetSettingsState,
+    WIDGET_POPOVER_GAP_BELOW_ITEM_PX, toolbar_widget_popover_height, toolbar_widget_popover_width,
 };
 
 #[cfg(test)]

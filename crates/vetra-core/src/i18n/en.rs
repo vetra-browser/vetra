@@ -87,7 +87,6 @@ pub(super) const EN_STRINGS: UiStrings = UiStrings {
     settings_tabs_group_appearance: "Appearance",
     settings_tabs_group_behavior: "Behavior",
     settings_auto_hide_tabs_title: "Auto-hide tab bar",
-    settings_auto_hide_tabs_description: "Hides the tab bar when the cursor leaves the top edge of the window",
     settings_auto_load_unloaded_tabs_title: "Load unloaded tabs immediately on switch",
     settings_auto_load_unloaded_tabs_description: "When turned off, switching to an unloaded tab opens a placeholder with a Load button first",
     settings_idle_unload_title: "Unload inactive tabs",

@@ -5248,13 +5248,17 @@ fn anonymous_theme_palette_title_and_recently_closed_isolation_work() {
 
 #[test]
 fn reload_button_ctrl_click_and_context_menu_layout_support_ignore_cache() {
-    use super::{should_reload_button_click_ignore_cache, toolbar_context_menu_height};
+    use super::{
+        MenuButtonIconConfig, ToolbarWidgetSettingsState, should_reload_button_click_ignore_cache,
+        toolbar_context_menu_height, toolbar_widget_popover_height,
+    };
     use crate::widgets::menu_popup_height;
     use gpui::{
         Bounds, ClickEvent, KeyboardButton, KeyboardClickEvent, Modifiers, MouseButton,
         MouseClickEvent, MouseDownEvent, MouseUpEvent, point, px,
     };
     use vetra_core::TabId;
+    use vetra_core::ToolbarItem;
     use vetra_engine::WebEngine;
 
     let make_mouse_click = |modifiers: Modifiers| {
@@ -5317,25 +5321,32 @@ fn reload_button_ctrl_click_and_context_menu_layout_support_ignore_cache() {
     ));
 
     // Toolbar context menu heights:
-    // - Normal mode on ordinary button -> 1 item ("Customize toolbar"), 0 dividers.
+    // - Normal mode on ordinary button or empty bar -> 1 item ("Customize toolbar" / "Done"), 0 dividers.
     // - Normal mode on Reload button -> 2 items ("Reload without cache", "Customize toolbar"), 1 divider.
-    // - Customize mode on Reload button -> 2 items ("Remove from toolbar", "Done customizing"), 1 divider.
-    // - Customize mode on Back/Forward -> 3 items ("Remove", "Hide when empty", "Done"), 1 divider.
-    assert_eq!(
-        toolbar_context_menu_height(false, false, false),
-        menu_popup_height(1, 0)
+    assert_eq!(toolbar_context_menu_height(false), menu_popup_height(1, 0));
+    assert_eq!(toolbar_context_menu_height(true), menu_popup_height(2, 1));
+
+    // Customize-mode per-widget popover heights scale with widget settings.
+    assert!(
+        toolbar_widget_popover_height(
+            ToolbarItem::Menu,
+            &ToolbarWidgetSettingsState::Menu(MenuButtonIconConfig {
+                icon: vetra_core::MenuButtonIcon::Logo,
+                logo_color: false,
+                logo_chevron: true,
+            }),
+        ) > toolbar_widget_popover_height(
+            ToolbarItem::Menu,
+            &ToolbarWidgetSettingsState::Menu(MenuButtonIconConfig::default()),
+        )
     );
-    assert_eq!(
-        toolbar_context_menu_height(true, false, false),
-        menu_popup_height(2, 1)
-    );
-    assert_eq!(
-        toolbar_context_menu_height(false, true, false),
-        menu_popup_height(2, 1)
-    );
-    assert_eq!(
-        toolbar_context_menu_height(false, true, true),
-        menu_popup_height(3, 1)
+    assert!(
+        toolbar_widget_popover_height(
+            ToolbarItem::TabStrip,
+            &ToolbarWidgetSettingsState::TabStrip {
+                auto_hide_tabs: true
+            },
+        ) > toolbar_widget_popover_height(ToolbarItem::Reload, &ToolbarWidgetSettingsState::None,)
     );
 
     let stub = vetra_engine::StubEngine::default();

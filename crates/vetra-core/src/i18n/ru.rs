@@ -87,7 +87,6 @@ pub(super) const RU_STRINGS: UiStrings = UiStrings {
     settings_tabs_group_appearance: "Внешний вид",
     settings_tabs_group_behavior: "Поведение",
     settings_auto_hide_tabs_title: "Автосворачивание панели вкладок",
-    settings_auto_hide_tabs_description: "Скрывает панель вкладок, когда курсор уходит от верхнего края окна",
     settings_auto_load_unloaded_tabs_title: "Загружать выгруженные вкладки сразу при переходе",
     settings_auto_load_unloaded_tabs_description: "Если выключено, при переходе на выгруженную вкладку сначала открывается заглушка с кнопкой «Загрузить»",
     settings_idle_unload_title: "Выгружать неактивные вкладки",

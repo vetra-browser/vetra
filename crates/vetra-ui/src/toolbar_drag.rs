@@ -50,10 +50,17 @@ pub(crate) fn build_panel_item_keys(items: &[ToolbarItem]) -> Vec<ToolbarItemKey
         .collect()
 }
 
+pub(crate) const TOOLBAR_DRAG_THRESHOLD_PX: f32 = 5.0;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ToolbarDragState {
     pub(crate) panel: ChromePanel,
     pub(crate) index: usize,
+    pub(crate) item: ToolbarItem,
+    pub(crate) start_screen_x: i32,
+    pub(crate) start_screen_y: i32,
+    pub(crate) dragging: bool,
+    pub(crate) suppress_click_popover: bool,
     /// Current pointer X in window coordinates.
     pub(crate) current_x: f32,
     pub(crate) dirty: bool,

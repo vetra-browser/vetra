@@ -60,6 +60,9 @@ impl VetraWindow {
         if active {
             self.customize_toolbar_started_at = Some(Instant::now());
             self.bump_animation_pacing();
+            if self.settings.auto_hide_tabs {
+                self.state.set_panel_visible("tab-bar", true);
+            }
             self.address.blur();
             self.close_address_suggestions(true, cx);
             self.nav_press_state = None;
@@ -67,7 +70,12 @@ impl VetraWindow {
             let _ = self.engine.focus_host();
         } else {
             self.customize_toolbar_started_at = None;
+            self.close_widget_popover(false, cx);
             self.close_customize_toolbar_bar(cx);
+            if self.settings.auto_hide_tabs {
+                self.state
+                    .set_panel_visible("tab-bar", self.pointer_near_top);
+            }
         }
         if let Some(menu) = self.menu_window {
             let _ = menu.update(cx, |view, _win, cx| {
@@ -131,6 +139,43 @@ impl VetraWindow {
         }
     }
 
+    pub(super) fn sync_widget_popover_settings(&self, cx: &mut Context<Self>) {
+        let Some(popover) = self.widget_popover.window else {
+            return;
+        };
+        let Some((_, _, item)) = self.widget_popover.target else {
+            return;
+        };
+        let state = self.widget_settings_state_for(item);
+        let _ = popover.update(cx, |view, _win, cx| {
+            view.set_settings(state, cx);
+        });
+    }
+
+    pub(super) fn widget_settings_state_for(
+        &self,
+        item: ToolbarItem,
+    ) -> ToolbarWidgetSettingsState {
+        match item {
+            ToolbarItem::Menu => ToolbarWidgetSettingsState::Menu(
+                MenuButtonIconConfig::from_settings(&self.settings),
+            ),
+            ToolbarItem::Back => {
+                ToolbarWidgetSettingsState::NavHideWhenEmpty(self.settings.hide_back_when_empty)
+            }
+            ToolbarItem::Forward => {
+                ToolbarWidgetSettingsState::NavHideWhenEmpty(self.settings.hide_forward_when_empty)
+            }
+            ToolbarItem::TabStrip => ToolbarWidgetSettingsState::TabStrip {
+                auto_hide_tabs: self.settings.auto_hide_tabs,
+            },
+            ToolbarItem::Reload
+            | ToolbarItem::AddressBar
+            | ToolbarItem::History
+            | ToolbarItem::Spacer => ToolbarWidgetSettingsState::None,
+        }
+    }
+
     pub(super) fn set_menu_button_icon(
         &mut self,
         icon: vetra_core::MenuButtonIcon,
@@ -142,6 +187,7 @@ impl VetraWindow {
         self.settings.menu_button_icon = icon;
         self.persist_and_sync_settings(cx);
         self.sync_customize_palette_state(cx);
+        self.sync_widget_popover_settings(cx);
         cx.notify();
     }
 
@@ -152,6 +198,7 @@ impl VetraWindow {
         self.settings.menu_button_logo_color = color;
         self.persist_and_sync_settings(cx);
         self.sync_customize_palette_state(cx);
+        self.sync_widget_popover_settings(cx);
         cx.notify();
     }
 
@@ -162,6 +209,7 @@ impl VetraWindow {
         self.settings.menu_button_logo_chevron = chevron;
         self.persist_and_sync_settings(cx);
         self.sync_customize_palette_state(cx);
+        self.sync_widget_popover_settings(cx);
         cx.notify();
     }
 
@@ -189,11 +237,19 @@ impl VetraWindow {
         tracing::debug!(
             panel = ?drag.panel,
             index = drag.index,
+            dragging = drag.dragging,
             dirty = drag.dirty,
             over_palette = drag.over_palette,
             "finish_toolbar_drag"
         );
         self.hide_drag_ghost(cx);
+        if !drag.dragging {
+            if !drag.suppress_click_popover && self.customize_toolbar_active {
+                self.open_toolbar_widget_popover(drag.panel, drag.index, None, cx);
+            }
+            cx.notify();
+            return;
+        }
         if drag.over_palette {
             self.remove_toolbar_item_at(drag.panel, drag.index, cx);
         } else {
@@ -220,6 +276,17 @@ impl VetraWindow {
             .customize_toolbar_bar_last_anchor
             .map(|(_, _, _, _, sf)| sf)
             .unwrap_or(1.0);
+        if !drag.dragging {
+            let dist_px =
+                ((sx - drag.start_screen_x) as f32).hypot((sy - drag.start_screen_y) as f32);
+            if dist_px < TOOLBAR_DRAG_THRESHOLD_PX * scale {
+                return;
+            }
+            drag.dragging = true;
+            self.toolbar_drag = Some(drag);
+            self.show_drag_ghost(drag.item, sx, sy, scale, cx);
+            cx.notify();
+        }
         self.move_drag_ghost(sx, sy, scale, cx);
         let Some((cur_x, cur_y)) = screen_point_to_client_logical(parent_hwnd_raw, sx, sy, scale)
         else {
@@ -347,6 +414,16 @@ impl VetraWindow {
         pointer_x: f32,
         cx: &mut Context<Self>,
     ) {
+        let was_same_popover = self.is_widget_popover_open(cx)
+            && self
+                .widget_popover
+                .target
+                .is_some_and(|(p, i, _)| p == panel && i == index);
+        let recently_closed_same = self.widget_popover.closed_at.is_some_and(|(p, i, at)| {
+            p == panel && i == index && was_menu_recently_closed(Some(at), Instant::now())
+        });
+        let suppress_click_popover = was_same_popover || recently_closed_same;
+        self.widget_popover.closed_at = None;
         self.dismiss_all_popup_menus(cx);
         let _ = self.engine.focus_host();
         let Some(&dragged_item) = self.panel_items(panel).get(index) else {
@@ -358,6 +435,7 @@ impl VetraWindow {
             .and_then(|slot| *slot.borrow())
             .map(|b| f32::from(b.origin.x))
             .unwrap_or(pointer_x);
+        let (start_screen_x, start_screen_y) = capture_cursor_screen_pos().unwrap_or((0, 0));
         tracing::debug!(
             ?panel,
             index,
@@ -371,17 +449,15 @@ impl VetraWindow {
         self.toolbar_drag = Some(ToolbarDragState {
             panel,
             index,
+            item: dragged_item,
+            start_screen_x,
+            start_screen_y,
+            dragging: false,
+            suppress_click_popover,
             current_x: pointer_x,
             dirty: false,
             over_palette: false,
         });
-        let scale = self
-            .customize_toolbar_bar_last_anchor
-            .map(|(_, _, _, _, sf)| sf)
-            .unwrap_or(1.0);
-        if let Some((sx, sy)) = capture_cursor_screen_pos() {
-            self.show_drag_ghost(dragged_item, sx, sy, scale, cx);
-        }
         let weak_this = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             loop {
@@ -1142,6 +1218,11 @@ impl VetraWindow {
             bar_height.round() as i32,
             parent_scale,
         );
+        let area_bounds = window
+            .display(cx)
+            .map(|d| d.bounds())
+            .unwrap_or(parent_bounds);
+        self.widget_popover.last_parent_context = Some((parent_bounds, area_bounds, parent_scale));
 
         if let Some(existing) = self.customize_toolbar_bar_window {
             if scrim_moved || self.customize_toolbar_bar_last_anchor != Some(anchor) {
@@ -1193,36 +1274,6 @@ impl VetraWindow {
             })
             .detach();
         });
-        let weak_menu_icon = cx.entity().downgrade();
-        let on_set_menu_icon = Rc::new(move |icon: vetra_core::MenuButtonIcon, app: &mut App| {
-            let weak = weak_menu_icon.clone();
-            app.spawn(async move |cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.set_menu_button_icon(icon, cx);
-                });
-            })
-            .detach();
-        });
-        let weak_menu_color = cx.entity().downgrade();
-        let on_set_menu_logo_color = Rc::new(move |color: bool, app: &mut App| {
-            let weak = weak_menu_color.clone();
-            app.spawn(async move |cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.set_menu_button_logo_color(color, cx);
-                });
-            })
-            .detach();
-        });
-        let weak_menu_chevron = cx.entity().downgrade();
-        let on_set_menu_logo_chevron = Rc::new(move |chevron: bool, app: &mut App| {
-            let weak = weak_menu_chevron.clone();
-            app.spawn(async move |cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.set_menu_button_logo_chevron(chevron, cx);
-                });
-            })
-            .detach();
-        });
         let weak_reset = cx.entity().downgrade();
         let on_reset = Rc::new(move |app: &mut App| {
             let weak = weak_reset.clone();
@@ -1264,9 +1315,6 @@ impl VetraWindow {
                                 available_items,
                                 menu_icon,
                                 on_start_drag,
-                                on_set_menu_icon,
-                                on_set_menu_logo_color,
-                                on_set_menu_logo_chevron,
                                 on_reset,
                                 on_done,
                                 win,
@@ -1335,7 +1383,279 @@ impl VetraWindow {
         self.apply_loaded_settings(next, cx);
         self.persist_and_sync_settings(cx);
         self.sync_customize_palette_state(cx);
+        self.sync_widget_popover_settings(cx);
         cx.notify();
+    }
+
+    pub(super) fn open_toolbar_widget_popover(
+        &mut self,
+        panel: ChromePanel,
+        index: usize,
+        window_opt: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_popup_window || !self.customize_toolbar_active {
+            return;
+        }
+        let Some(&item) = self.panel_items(panel).get(index) else {
+            return;
+        };
+        let parent_context = window_opt
+            .map(|w| {
+                let pb = w.bounds();
+                let ab = w.display(cx).map(|d| d.bounds()).unwrap_or(pb);
+                (pb, ab, w.scale_factor())
+            })
+            .or(self.widget_popover.last_parent_context);
+        let Some((parent_bounds, area_bounds, parent_scale)) = parent_context else {
+            return;
+        };
+
+        self.dismiss_all_popup_menus(cx);
+
+        let settings_state = self.widget_settings_state_for(item);
+        let popup_w = toolbar_widget_popover_width(item);
+        let popup_h = toolbar_widget_popover_height(item, &settings_state);
+        let item_bounds = self
+            .key_for_panel_index(panel, index)
+            .and_then(|k| self.toolbar_item_bounds.get(&k))
+            .and_then(|slot| *slot.borrow());
+        let (raw_x, raw_y) = if let Some(b) = item_bounds {
+            let center_x = f32::from(b.origin.x) + f32::from(b.size.width) * 0.5;
+            let bottom_y = f32::from(b.origin.y + b.size.height);
+            (
+                center_x - popup_w * 0.5,
+                bottom_y + WIDGET_POPOVER_GAP_BELOW_ITEM_PX,
+            )
+        } else {
+            (
+                (f32::from(parent_bounds.size.width) - popup_w) * 0.5,
+                self.measured_tab_bar_height.get()
+                    + self.measured_url_bar_height.get()
+                    + WIDGET_POPOVER_GAP_BELOW_ITEM_PX,
+            )
+        };
+        let (local_x, local_y) = clamp_context_menu_origin(
+            raw_x,
+            raw_y,
+            popup_w,
+            popup_h,
+            8.0,
+            0.0,
+            f32::from(parent_bounds.size.width) - 8.0,
+            f32::from(parent_bounds.size.height),
+        );
+        let popup_x = parent_bounds.origin.x + px(local_x);
+        let popup_y = parent_bounds.origin.y + px(local_y);
+        let popup_bounds = bounds(point(popup_x, popup_y), size(px(popup_w), px(popup_h)));
+        let parent_hwnd_raw = window_opt
+            .map(raw_window_hwnd_usize)
+            .unwrap_or_else(|| self.window_hwnd.load(Ordering::Relaxed));
+        let anchor_screen_px =
+            client_point_to_screen_px(parent_hwnd_raw, local_x, local_y, parent_scale);
+        let area_left_px = (f32::from(area_bounds.origin.x) * parent_scale).round() as i32;
+        let area_top_px = (f32::from(area_bounds.origin.y) * parent_scale).round() as i32;
+        let area_right_px = (f32::from(area_bounds.origin.x + area_bounds.size.width)
+            * parent_scale)
+            .round() as i32;
+        let area_bottom_px = (f32::from(area_bounds.origin.y + area_bounds.size.height)
+            * parent_scale)
+            .round() as i32;
+
+        let weak_menu_icon = cx.entity().downgrade();
+        let on_set_menu_icon = (item == ToolbarItem::Menu).then(|| {
+            Rc::new(move |icon: vetra_core::MenuButtonIcon, app: &mut App| {
+                let weak = weak_menu_icon.clone();
+                app.spawn(async move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.set_menu_button_icon(icon, cx);
+                    });
+                })
+                .detach();
+            }) as Rc<dyn Fn(vetra_core::MenuButtonIcon, &mut App)>
+        });
+        let weak_menu_color = cx.entity().downgrade();
+        let on_set_menu_logo_color = (item == ToolbarItem::Menu).then(|| {
+            Rc::new(move |color: bool, app: &mut App| {
+                let weak = weak_menu_color.clone();
+                app.spawn(async move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.set_menu_button_logo_color(color, cx);
+                    });
+                })
+                .detach();
+            }) as Rc<dyn Fn(bool, &mut App)>
+        });
+        let weak_menu_chevron = cx.entity().downgrade();
+        let on_set_menu_logo_chevron = (item == ToolbarItem::Menu).then(|| {
+            Rc::new(move |chevron: bool, app: &mut App| {
+                let weak = weak_menu_chevron.clone();
+                app.spawn(async move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.set_menu_button_logo_chevron(chevron, cx);
+                    });
+                })
+                .detach();
+            }) as Rc<dyn Fn(bool, &mut App)>
+        });
+        let weak_hide = cx.entity().downgrade();
+        let on_toggle_hide_when_empty = match item {
+            ToolbarItem::Back => Some(NavHistoryDirection::Back),
+            ToolbarItem::Forward => Some(NavHistoryDirection::Forward),
+            _ => None,
+        }
+        .map(|dir| {
+            Rc::new(move |app: &mut App| {
+                let weak = weak_hide.clone();
+                app.spawn(async move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.toggle_hide_nav_when_empty(dir, cx);
+                    });
+                })
+                .detach();
+            }) as Rc<dyn Fn(&mut App)>
+        });
+        let weak_auto_hide = cx.entity().downgrade();
+        let on_toggle_auto_hide_tabs = (item == ToolbarItem::TabStrip).then(|| {
+            Rc::new(move |app: &mut App| {
+                let weak = weak_auto_hide.clone();
+                app.spawn(async move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.set_auto_hide_tabs(!this.settings.auto_hide_tabs, cx);
+                    });
+                })
+                .detach();
+            }) as Rc<dyn Fn(&mut App)>
+        });
+        let weak_remove = cx.entity().downgrade();
+        let on_remove = Rc::new(move |app: &mut App| {
+            let weak = weak_remove.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.close_widget_popover(false, cx);
+                    this.remove_toolbar_item_at(panel, index, cx);
+                });
+            })
+            .detach();
+        });
+        let weak_dismiss = cx.entity().downgrade();
+        let on_dismiss = Rc::new(move |app: &mut App| {
+            let weak = weak_dismiss.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.close_widget_popover(false, cx);
+                });
+            })
+            .detach();
+        });
+
+        let callbacks = ToolbarWidgetPopoverCallbacks {
+            on_set_menu_icon,
+            on_set_menu_logo_color,
+            on_set_menu_logo_chevron,
+            on_toggle_hide_when_empty,
+            on_toggle_auto_hide_tabs,
+            on_remove,
+            on_dismiss,
+        };
+
+        let animations_enabled = self.settings.animations;
+        self.widget_popover.open_gen = self.widget_popover.open_gen.wrapping_add(1);
+        let open_gen = self.widget_popover.open_gen;
+        self.widget_popover.opening = true;
+        self.widget_popover.target = Some((panel, index, item));
+        self.bump_animation_pacing();
+        cx.notify();
+
+        let palette = self.ui_palette();
+        let language = self.settings.language;
+        let bg_test = is_background_test_mode();
+        let open_task = cx.open_window(
+            popup_overlay_window_options(popup_bounds, "vetra-widget-popover", false, None),
+            move |win, cx| {
+                cx.new(|cx| {
+                    ToolbarWidgetPopoverView::new(
+                        palette,
+                        language,
+                        item,
+                        settings_state,
+                        animations_enabled,
+                        popup_w,
+                        popup_h,
+                        callbacks,
+                        win,
+                        cx,
+                    )
+                })
+            },
+        );
+
+        cx.spawn(async move |this, cx| match open_task.await {
+            Ok(handle) => {
+                let (popup_hwnd, sf) = handle
+                    .update(cx, |_, win, _| {
+                        (raw_window_hwnd_usize(win), win.scale_factor())
+                    })
+                    .unwrap_or((0, parent_scale));
+                let mut should_close = false;
+                let _ = this.update(cx, |view, cx| {
+                    if view.widget_popover.open_gen != open_gen {
+                        view.widget_popover.opening = false;
+                        should_close = true;
+                        return;
+                    }
+                    view.widget_popover.opening = false;
+                    view.widget_popover.window = Some(handle);
+                    view.widget_popover.hwnd = popup_hwnd;
+                    view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
+                });
+                if should_close {
+                    let _ = handle.update(cx, |_, win, _| {
+                        remove_gpui_window_cleanly(win);
+                    });
+                    return;
+                }
+                let w_px = (popup_w * sf).round().max(1.0) as i32;
+                let h_px = (popup_h * sf).round().max(1.0) as i32;
+                let (target_x_px, target_y_px) = if let Some((ax_px, ay_px)) = anchor_screen_px {
+                    let min_x = area_left_px;
+                    let max_x = (area_right_px - w_px).max(min_x);
+                    let min_y = area_top_px;
+                    let max_y = (area_bottom_px - h_px).max(min_y);
+                    (ax_px.clamp(min_x, max_x), ay_px.clamp(min_y, max_y))
+                } else {
+                    (
+                        (f32::from(popup_x) * sf).round() as i32,
+                        (f32::from(popup_y) * sf).round() as i32,
+                    )
+                };
+                configure_frameless_popup_menu_hwnd_hidden(
+                    popup_hwnd,
+                    target_x_px,
+                    target_y_px,
+                    popup_w,
+                    popup_h,
+                    sf,
+                    bg_test,
+                );
+                let _ = handle.update(cx, |view, win, cx| {
+                    view.begin_enter(popup_hwnd, target_x_px, target_y_px, sf, cx);
+                    win.refresh();
+                });
+                show_noactivate_popup_hwnd(popup_hwnd, true, bg_test);
+            }
+            Err(err) => {
+                let _ = this.update(cx, |view, cx| {
+                    if view.widget_popover.open_gen == open_gen {
+                        view.widget_popover.opening = false;
+                        view.widget_popover.target = None;
+                        cx.notify();
+                    }
+                });
+                warn!(%err, "Failed to open toolbar widget popover");
+            }
+        })
+        .detach();
     }
 
     pub(super) fn open_toolbar_context_menu(
@@ -1346,6 +1666,12 @@ impl VetraWindow {
         cx: &mut Context<Self>,
     ) {
         if self.is_popup_window {
+            return;
+        }
+        if self.customize_toolbar_active
+            && let Some((panel, index)) = target_item
+        {
+            self.open_toolbar_widget_popover(panel, index, Some(window), cx);
             return;
         }
         self.dismiss_all_popup_menus(cx);
@@ -1363,21 +1689,6 @@ impl VetraWindow {
             })
             .flatten();
         let can_reload_active = self.state.active_tab().is_some_and(|t| !t.is_internal());
-        let remove_target = if customizing { target_item } else { None };
-        let hide_when_empty_dir = remove_target.and_then(|(panel, index)| {
-            let item = self.panel_items(panel).get(index).copied()?;
-            match item {
-                ToolbarItem::Back => Some((
-                    NavHistoryDirection::Back,
-                    self.settings.hide_back_when_empty,
-                )),
-                ToolbarItem::Forward => Some((
-                    NavHistoryDirection::Forward,
-                    self.settings.hide_forward_when_empty,
-                )),
-                _ => None,
-            }
-        });
         let parent_bounds = window.bounds();
         let area_bounds = window
             .display(cx)
@@ -1390,15 +1701,9 @@ impl VetraWindow {
             self.customize_toolbar_active,
             is_reload_button,
             reload_no_cache_hint.as_deref(),
-            remove_target.is_some(),
-            hide_when_empty_dir.is_some(),
             window,
         );
-        let popup_h = toolbar_context_menu_height(
-            is_reload_button,
-            remove_target.is_some(),
-            hide_when_empty_dir.is_some(),
-        );
+        let popup_h = toolbar_context_menu_height(is_reload_button);
         let (local_x, local_y) = clamp_context_menu_origin(
             f32::from(cursor_local.x),
             f32::from(cursor_local.y),
@@ -1433,35 +1738,6 @@ impl VetraWindow {
                 });
             })
             .detach();
-        });
-
-        let on_remove_item = remove_target.map(|(panel, index)| {
-            let weak_remove = cx.entity().downgrade();
-            Rc::new(move |app: &mut App| {
-                let weak = weak_remove.clone();
-                app.spawn(async move |cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.close_toolbar_context_menu(false, cx);
-                        this.remove_toolbar_item_at(panel, index, cx);
-                    });
-                })
-                .detach();
-            }) as Rc<dyn Fn(&mut App)>
-        });
-
-        let hide_when_empty = hide_when_empty_dir.map(|(dir, checked)| {
-            let weak_hide = cx.entity().downgrade();
-            let cb = Rc::new(move |app: &mut App| {
-                let weak = weak_hide.clone();
-                app.spawn(async move |cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.close_toolbar_context_menu(false, cx);
-                        this.toggle_hide_nav_when_empty(dir, cx);
-                    });
-                })
-                .detach();
-            }) as Rc<dyn Fn(&mut App)>;
-            (checked, cb)
         });
 
         let reload_ignore_cache = is_reload_button.then(|| {
@@ -1518,8 +1794,6 @@ impl VetraWindow {
                         popup_w,
                         popup_h,
                         on_toggle,
-                        on_remove_item,
-                        hide_when_empty,
                         on_dismiss,
                         win,
                         cx,

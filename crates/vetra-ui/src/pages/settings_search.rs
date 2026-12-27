@@ -90,7 +90,6 @@ pub(crate) struct SettingsSearchMatches {
     pub address_bar_inline_autocomplete: bool,
     pub address_bar_search_suggestions: bool,
     pub address_bar_search_suggestions_anonymous: bool,
-    pub tabs_auto_hide: bool,
     pub tabs_min_width: bool,
     pub tabs_max_width: bool,
     pub tabs_audio_icon_position: bool,
@@ -140,10 +139,7 @@ impl SettingsSearchMatches {
     }
 
     pub fn has_tabs_appearance(&self) -> bool {
-        self.tabs_auto_hide
-            || self.tabs_min_width
-            || self.tabs_max_width
-            || self.tabs_audio_icon_position
+        self.tabs_min_width || self.tabs_max_width || self.tabs_audio_icon_position
     }
 
     pub fn has_tabs_behavior(&self) -> bool {
@@ -607,15 +603,6 @@ pub(crate) fn collect_settings_search_matches_full(
                 "анонимный",
                 "инкогнито",
                 "приватный",
-            ],
-        ),
-        tabs_auto_hide: settings_search_matches(
-            query,
-            &[
-                tabs_title,
-                s.settings_tabs_group_appearance,
-                s.settings_auto_hide_tabs_title,
-                s.settings_auto_hide_tabs_description,
             ],
         ),
         tabs_min_width: settings_search_matches(

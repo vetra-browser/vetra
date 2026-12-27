@@ -24,6 +24,9 @@ impl VetraWindow {
         if let Some(tb_menu) = self.toolbar_context_menu_window {
             let _ = tb_menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
+        if let Some(popover) = self.widget_popover.window {
+            let _ = popover.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
         if let Some(bar) = self.customize_toolbar_bar_window {
             let _ = bar.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
