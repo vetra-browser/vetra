@@ -2129,7 +2129,7 @@ fn repeated_click_on_active_tab_and_background_tab_close_skip_redundant_activati
     let mut select_state = SelectState::default();
     let mut address_input = TextInputState::new("https://one.example");
     let mut address_focused = false;
-    let mut address_dragging = false;
+    let mut address_drag = crate::text_input::TextSelectionDrag::None;
     let pending_reveal_tab = Cell::new(None);
     let engine = CountingEngine::default();
     let mut se = ScriptEngine::new().expect("script engine");
@@ -2145,7 +2145,7 @@ fn repeated_click_on_active_tab_and_background_tab_close_skip_redundant_activati
         select_state: &mut select_state,
         address_input: &mut address_input,
         address_focused: &mut address_focused,
-        address_dragging: &mut address_dragging,
+        address_drag: &mut address_drag,
         pending_reveal_tab: &pending_reveal_tab,
         engine: &engine,
         host_attached: true,
@@ -2176,7 +2176,7 @@ fn repeated_click_on_active_tab_and_background_tab_close_skip_redundant_activati
         select_state: &mut select_state,
         address_input: &mut address_input,
         address_focused: &mut address_focused,
-        address_dragging: &mut address_dragging,
+        address_drag: &mut address_drag,
         pending_reveal_tab: &pending_reveal_tab,
         engine: &engine,
         host_attached: true,
@@ -2208,7 +2208,7 @@ fn repeated_click_on_active_tab_and_background_tab_close_skip_redundant_activati
         select_state: &mut select_state,
         address_input: &mut address_input,
         address_focused: &mut address_focused,
-        address_dragging: &mut address_dragging,
+        address_drag: &mut address_drag,
         pending_reveal_tab: &pending_reveal_tab,
         engine: &engine,
         host_attached: true,
@@ -2231,7 +2231,7 @@ fn repeated_click_on_active_tab_and_background_tab_close_skip_redundant_activati
         select_state: &mut select_state,
         address_input: &mut address_input,
         address_focused: &mut address_focused,
-        address_dragging: &mut address_dragging,
+        address_drag: &mut address_drag,
         pending_reveal_tab: &pending_reveal_tab,
         engine: &engine,
         host_attached: true,
@@ -2253,7 +2253,7 @@ fn repeated_click_on_active_tab_and_background_tab_close_skip_redundant_activati
         select_state: &mut select_state,
         address_input: &mut address_input,
         address_focused: &mut address_focused,
-        address_dragging: &mut address_dragging,
+        address_drag: &mut address_drag,
         pending_reveal_tab: &pending_reveal_tab,
         engine: &engine,
         host_attached: true,
@@ -2389,7 +2389,7 @@ fn default_init_js_is_silent_and_tab_switch_logs_at_debug_not_info() {
     let mut select_state = SelectState::default();
     let mut address_input = TextInputState::new("https://one.example");
     let mut address_focused = false;
-    let mut address_dragging = false;
+    let mut address_drag = crate::text_input::TextSelectionDrag::None;
     let pending_reveal_tab = Cell::new(None);
     let engine = NoopEngine;
     let mut script_engine = Some(se);
@@ -2406,7 +2406,7 @@ fn default_init_js_is_silent_and_tab_switch_logs_at_debug_not_info() {
             select_state: &mut select_state,
             address_input: &mut address_input,
             address_focused: &mut address_focused,
-            address_dragging: &mut address_dragging,
+            address_drag: &mut address_drag,
             pending_reveal_tab: &pending_reveal_tab,
             engine: &engine,
             host_attached: true,
@@ -2434,7 +2434,7 @@ fn default_init_js_is_silent_and_tab_switch_logs_at_debug_not_info() {
             select_state: &mut select_state,
             address_input: &mut address_input,
             address_focused: &mut address_focused,
-            address_dragging: &mut address_dragging,
+            address_drag: &mut address_drag,
             pending_reveal_tab: &pending_reveal_tab,
             engine: &engine,
             host_attached: true,
@@ -2866,7 +2866,7 @@ fn switching_to_unloaded_tab_with_auto_load_disabled_hides_engine_view_until_exp
     let mut select_state = SelectState::default();
     let mut address_input = TextInputState::new("https://live.example");
     let mut address_focused = false;
-    let mut address_dragging = false;
+    let mut address_drag = crate::text_input::TextSelectionDrag::None;
     let pending_reveal_tab = Cell::new(None);
     let mut script_engine = None;
 
@@ -2877,7 +2877,7 @@ fn switching_to_unloaded_tab_with_auto_load_disabled_hides_engine_view_until_exp
         select_state: &mut select_state,
         address_input: &mut address_input,
         address_focused: &mut address_focused,
-        address_dragging: &mut address_dragging,
+        address_drag: &mut address_drag,
         pending_reveal_tab: &pending_reveal_tab,
         engine: &engine,
         host_attached: true,
@@ -2896,7 +2896,7 @@ fn switching_to_unloaded_tab_with_auto_load_disabled_hides_engine_view_until_exp
         select_state: &mut select_state,
         address_input: &mut address_input,
         address_focused: &mut address_focused,
-        address_dragging: &mut address_dragging,
+        address_drag: &mut address_drag,
         pending_reveal_tab: &pending_reveal_tab,
         engine: &engine,
         host_attached: true,

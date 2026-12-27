@@ -10,6 +10,7 @@ use vetra_core::{
 use vetra_engine::WebEngine;
 
 use crate::motion::{InteractiveMotion, lerp_hsla};
+use crate::text_input::TextSelectionDrag;
 use crate::widgets::{IconGlyph, SelectState, UiPalette, VectorIcon};
 use crate::{
     NAV_CONTROL_INNER_HEIGHT_PX, TAB_CONTROL_INNER_HEIGHT_PX, TAB_FAVICON_SIZE_PX,
@@ -1033,7 +1034,7 @@ pub(crate) struct TabSwitchCtx<'a> {
     pub(crate) select_state: &'a mut SelectState,
     pub(crate) address_input: &'a mut TextInputState,
     pub(crate) address_focused: &'a mut bool,
-    pub(crate) address_dragging: &'a mut bool,
+    pub(crate) address_drag: &'a mut TextSelectionDrag,
     pub(crate) pending_reveal_tab: &'a Cell<Option<TabId>>,
     pub(crate) engine: &'a dyn WebEngine,
     pub(crate) host_attached: bool,
@@ -1053,9 +1054,9 @@ impl TabSwitchCtx<'_> {
     ) -> TabActivationOutcome {
         if is_tab_already_active(self.state, id) {
             let select_dismissed = self.select_state.dismiss();
-            let focus_cleared = *self.address_focused || *self.address_dragging;
+            let focus_cleared = *self.address_focused || self.address_drag.is_active();
             *self.address_focused = false;
-            *self.address_dragging = false;
+            *self.address_drag = TextSelectionDrag::None;
             return TabActivationOutcome {
                 switched: false,
                 needs_notify: select_dismissed || focus_cleared,
@@ -1099,7 +1100,7 @@ impl TabSwitchCtx<'_> {
         if let Some(tab) = self.state.active_tab() {
             self.address_input.set_text(address_bar_text_for_tab(tab));
             *self.address_focused = false;
-            *self.address_dragging = false;
+            *self.address_drag = TextSelectionDrag::None;
         }
         for dead_id in unloaded {
             let _ = self.engine.unload_tab(dead_id);

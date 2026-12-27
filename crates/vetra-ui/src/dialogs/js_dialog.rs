@@ -14,7 +14,7 @@ use vetra_core::{
 
 use crate::dialogs::ModalOverlayDriver;
 use crate::motion::{InteractiveMotion, effects_fast_spring, lerp_hsla};
-use crate::text_input::{TextInputController, TextInputKeyOutcome};
+use crate::text_input::{TextInputController, TextInputKeyOutcome, text_drag_capture_canvas};
 use crate::widgets::{
     Button, ButtonSize, ButtonVariant, Checkbox, DialogShell, FLUENT_SCROLLBAR_THICKNESS_PX,
     SmoothScrollHandle, TextField, UiLabel, UiPalette, VerticalScrollbar,
@@ -764,6 +764,7 @@ impl Render for JsDialogView {
                         this.focused_target = JsDialogFocusTarget::PromptInput;
                         if let Some(ref mut ctrl) = this.prompt_ctrl {
                             ctrl.focused = true;
+                            ctrl.stop_dragging();
                             ctrl.input.set_text("");
                             ctrl.caret_active_at = Instant::now();
                         }
@@ -854,24 +855,88 @@ impl Render for JsDialogView {
             }));
         shell = shell.footer_action(ok_btn);
 
-        div()
+        let prompt_dragging = self
+            .prompt_ctrl
+            .as_ref()
+            .is_some_and(TextInputController::is_dragging);
+        let mut root = div()
+            .relative()
             .size_full()
             .rounded(px(8.0))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _win, cx| {
-                if let Some(ref mut ctrl) = this.prompt_ctrl
-                    && ctrl.handle_drag_move(f32::from(ev.position.x), Instant::now())
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    if let Some(ref mut ctrl) = this.prompt_ctrl
+                        && ctrl.handle_drag_move(f32::from(ev.position.x), Instant::now())
+                    {
+                        cx.notify();
+                    }
+                } else if let Some(ref mut ctrl) = this.prompt_ctrl
+                    && ctrl.is_dragging()
                 {
-                    cx.notify();
+                    let ex = f32::from(ev.position.x);
+                    let ey = f32::from(ev.position.y);
+                    if ex != crate::widgets::OFF_WINDOW_CURSOR_COORD
+                        || ey != crate::widgets::OFF_WINDOW_CURSOR_COORD
+                    {
+                        ctrl.stop_dragging();
+                    }
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _win, _cx| {
                     if let Some(ref mut ctrl) = this.prompt_ctrl {
-                        ctrl.dragging = false;
+                        ctrl.stop_dragging();
                     }
                 }),
             )
-            .child(shell)
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _win, _cx| {
+                    if let Some(ref mut ctrl) = this.prompt_ctrl {
+                        ctrl.stop_dragging();
+                    }
+                }),
+            )
+            .child(shell);
+
+        if prompt_dragging {
+            let weak_move = cx.entity().downgrade();
+            let weak_up = cx.entity().downgrade();
+            root = root.child(div().absolute().left_0().top_0().size(px(0.0)).child(
+                text_drag_capture_canvas(
+                    move |ev, _win, cx| {
+                        let ex = f32::from(ev.position.x);
+                        let ey = f32::from(ev.position.y);
+                        if ev.pressed_button.is_none()
+                            && ex == crate::widgets::OFF_WINDOW_CURSOR_COORD
+                            && ey == crate::widgets::OFF_WINDOW_CURSOR_COORD
+                        {
+                            return;
+                        }
+                        let _ = weak_move.update(cx, |this, cx| {
+                            if let Some(ref mut ctrl) = this.prompt_ctrl {
+                                if ev.pressed_button == Some(MouseButton::Left) {
+                                    if ctrl.handle_drag_move(ex, Instant::now()) {
+                                        cx.notify();
+                                    }
+                                } else {
+                                    ctrl.stop_dragging();
+                                }
+                            }
+                        });
+                    },
+                    move |_ev, _win, cx| {
+                        let _ = weak_up.update(cx, |this, _cx| {
+                            if let Some(ref mut ctrl) = this.prompt_ctrl {
+                                ctrl.stop_dragging();
+                            }
+                        });
+                    },
+                ),
+            ));
+        }
+
+        root
     }
 }

@@ -308,7 +308,7 @@ impl VetraWindow {
                         on_clear_search: Box::new(cx.listener(|this, _, window, cx| {
                             this.history_search.input.set_text("");
                             this.history_search.focused = true;
-                            this.history_search.dragging = false;
+                            this.history_search.stop_dragging();
                             this.history_search.caret_active_at = Instant::now();
                             this.history_visible_limit = HISTORY_PAGE_INITIAL_LIMIT;
                             this.select_state.dismiss();
@@ -679,7 +679,7 @@ impl VetraWindow {
                             this.search_engine_editor.blur_all();
                             this.settings_search.input.set_text("");
                             this.settings_search.focused = true;
-                            this.settings_search.dragging = false;
+                            this.settings_search.stop_dragging();
                             this.settings_search.caret_active_at = Instant::now();
                             this.select_state.dismiss();
                             this.shortcut_edit = ShortcutEditState::Idle;
@@ -1265,6 +1265,7 @@ impl VetraWindow {
                         )),
                         on_clear_add_site: Box::new(cx.listener(|this, _, _, cx| {
                             this.sites_settings_ui.add_site_input.input.set_text("");
+                            this.sites_settings_ui.add_site_input.stop_dragging();
                             this.sites_settings_ui.add_site_invalid = false;
                             cx.notify();
                         })),
@@ -1471,6 +1472,7 @@ impl Render for VetraWindow {
 
         let root_style = self.resolve_chrome_style(Some("root"), &[]);
         let mut root = apply_style(div(), &root_style)
+            .relative()
             .size_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
@@ -1478,9 +1480,7 @@ impl Render for VetraWindow {
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.address.dragging = false;
-                    this.settings_search.dragging = false;
-                    this.history_search.dragging = false;
+                    this.stop_all_text_input_drags();
                     this.nav_press_state = None;
                     *this.nav_hold_task.borrow_mut() = None;
                     *this.tab_scroll_hold_task.borrow_mut() = None;
@@ -1509,6 +1509,12 @@ impl Render for VetraWindow {
                         cx.notify();
                     }
                     this.finish_toolbar_drag(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.stop_all_text_input_drags();
                 }),
             )
             .on_mouse_up(
@@ -1945,6 +1951,39 @@ impl Render for VetraWindow {
             if !self.tab_scroll_buttons.borrow().is_settled() {
                 window.request_animation_frame();
             }
+        }
+
+        if self.is_any_text_input_dragging() {
+            let weak_move = cx.entity().downgrade();
+            let weak_up = cx.entity().downgrade();
+            root = root.child(div().absolute().left_0().top_0().size(px(0.0)).child(
+                crate::text_input::text_drag_capture_canvas(
+                    move |event, _window, cx| {
+                        let ex = f32::from(event.position.x);
+                        let ey = f32::from(event.position.y);
+                        if event.pressed_button.is_none()
+                            && ex == crate::widgets::OFF_WINDOW_CURSOR_COORD
+                            && ey == crate::widgets::OFF_WINDOW_CURSOR_COORD
+                        {
+                            return;
+                        }
+                        let _ = weak_move.update(cx, |this, cx| {
+                            if event.pressed_button == Some(gpui::MouseButton::Left) {
+                                if this.update_text_input_drag(ex, Instant::now()) {
+                                    cx.notify();
+                                }
+                            } else {
+                                this.stop_all_text_input_drags();
+                            }
+                        });
+                    },
+                    move |_event, _window, cx| {
+                        let _ = weak_up.update(cx, |this, _cx| {
+                            this.stop_all_text_input_drags();
+                        });
+                    },
+                ),
+            ));
         }
 
         root.child(self.render_viewport_slot(cx))

@@ -98,6 +98,16 @@ impl SearchEngineEditorState {
         was_focused
     }
 
+    pub(super) fn is_dragging(&self) -> bool {
+        self.name.is_dragging() || self.keyword.is_dragging() || self.url.is_dragging()
+    }
+
+    pub(super) fn stop_dragging(&mut self) {
+        self.name.stop_dragging();
+        self.keyword.stop_dragging();
+        self.url.stop_dragging();
+    }
+
     pub(super) fn handle_drag_move(&mut self, window_x: f32, now: Instant) -> bool {
         self.name.handle_drag_move(window_x, now)
             || self.keyword.handle_drag_move(window_x, now)
@@ -138,7 +148,7 @@ impl SearchEngineEditorState {
         let ctrl = self.controller_mut(field);
         ctrl.input.set_text("");
         ctrl.focused = true;
-        ctrl.dragging = false;
+        ctrl.stop_dragging();
         ctrl.caret_active_at = now;
     }
 

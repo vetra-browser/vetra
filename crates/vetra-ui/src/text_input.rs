@@ -1,8 +1,54 @@
-use gpui::{App, ClipboardItem, KeyDownEvent, ShapedLine, px};
+use gpui::{
+    App, Canvas, ClipboardItem, DispatchPhase, KeyDownEvent, LineLayout, MouseButton,
+    MouseMoveEvent, MouseUpEvent, ShapedLine, Window, canvas, px,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 use vetra_core::TextInputState;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum TextSelectionDrag {
+    #[default]
+    None,
+    /// Character-granularity selection drag started by a single click.
+    Character,
+    /// Word-granularity selection drag started by a double-click, anchored to the initial token.
+    Word {
+        anchor_start: usize,
+        anchor_end: usize,
+    },
+}
+
+impl TextSelectionDrag {
+    pub(crate) fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Zero-size paint-phase listener that keeps active text-selection drags updating
+/// and terminating cleanly even when a captured mouse pointer moves or releases
+/// outside the window's root hitbox.
+pub(crate) fn text_drag_capture_canvas(
+    mut on_move: impl FnMut(&MouseMoveEvent, &mut Window, &mut App) + 'static,
+    mut on_up: impl FnMut(&MouseUpEvent, &mut Window, &mut App) + 'static,
+) -> Canvas<()> {
+    canvas(
+        |_, _, _| {},
+        move |_, (), window, _cx| {
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    on_move(event, window, cx);
+                }
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    on_up(event, window, cx);
+                }
+            });
+        },
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextInputKeyOutcome {
@@ -23,11 +69,13 @@ pub(crate) enum TextInputKeyOutcome {
 pub(crate) struct TextInputController {
     pub(crate) input: TextInputState,
     pub(crate) focused: bool,
-    pub(crate) dragging: bool,
+    pub(crate) drag: TextSelectionDrag,
     pub(crate) caret_active_at: Instant,
     pub(crate) shaped_line: Rc<RefCell<Option<ShapedLine>>>,
     pub(crate) text_origin_x: Rc<RefCell<f32>>,
     paste_sanitizer: Option<fn(&str) -> String>,
+    #[cfg(test)]
+    test_layout: Option<LineLayout>,
 }
 
 impl TextInputController {
@@ -35,11 +83,13 @@ impl TextInputController {
         Self {
             input: TextInputState::new(initial_text),
             focused: false,
-            dragging: false,
+            drag: TextSelectionDrag::None,
             caret_active_at: now,
             shaped_line: Rc::new(RefCell::new(None)),
             text_origin_x: Rc::new(RefCell::new(0.0)),
             paste_sanitizer: None,
+            #[cfg(test)]
+            test_layout: None,
         }
     }
 
@@ -48,36 +98,86 @@ impl TextInputController {
         self
     }
 
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.drag.is_active()
+    }
+
+    pub(crate) fn stop_dragging(&mut self) {
+        self.drag = TextSelectionDrag::None;
+    }
+
+    fn caret_index_in_layout(layout: &LineLayout, rel_x: f32) -> usize {
+        layout.closest_index_for_x(px(rel_x.max(0.0)))
+    }
+
+    fn word_index_in_layout(layout: &LineLayout, rel_x: f32, text_len: usize) -> usize {
+        layout.index_for_x(px(rel_x.max(0.0))).unwrap_or(text_len)
+    }
+
     pub(crate) fn index_for_x(&self, window_x: f32) -> usize {
         let origin_x = *self.text_origin_x.borrow();
-        let rel_x = (window_x - origin_x).max(0.0);
+        let rel_x = window_x - origin_x;
         if let Some(ref line) = *self.shaped_line.borrow() {
-            line.closest_index_for_x(px(rel_x))
+            Self::caret_index_in_layout(line, rel_x)
         } else {
+            #[cfg(test)]
+            if let Some(ref layout) = self.test_layout {
+                return Self::caret_index_in_layout(layout, rel_x);
+            }
             self.input.text().len()
+        }
+    }
+
+    pub(crate) fn word_index_for_x(&self, window_x: f32) -> usize {
+        let origin_x = *self.text_origin_x.borrow();
+        let rel_x = window_x - origin_x;
+        let text_len = self.input.text().len();
+        if let Some(ref line) = *self.shaped_line.borrow() {
+            Self::word_index_in_layout(line, rel_x, text_len)
+        } else {
+            #[cfg(test)]
+            if let Some(ref layout) = self.test_layout {
+                return Self::word_index_in_layout(layout, rel_x, text_len);
+            }
+            text_len
         }
     }
 
     pub(crate) fn blur(&mut self) {
         self.focused = false;
-        self.dragging = false;
+        self.drag = TextSelectionDrag::None;
     }
 
     pub(crate) fn focus_select_all(&mut self, now: Instant) {
         self.focused = true;
-        self.dragging = false;
+        self.drag = TextSelectionDrag::None;
         self.caret_active_at = now;
         self.input.select_all();
     }
 
     pub(crate) fn handle_drag_move(&mut self, window_x: f32, now: Instant) -> bool {
-        if self.dragging && self.focused {
-            let idx = self.index_for_x(window_x);
-            self.input.set_cursor(idx, true);
-            self.caret_active_at = now;
-            true
-        } else {
-            false
+        if !self.focused {
+            self.drag = TextSelectionDrag::None;
+            return false;
+        }
+        match self.drag {
+            TextSelectionDrag::None => false,
+            TextSelectionDrag::Character => {
+                let idx = self.index_for_x(window_x);
+                self.input.set_cursor(idx, true);
+                self.caret_active_at = now;
+                true
+            }
+            TextSelectionDrag::Word {
+                anchor_start,
+                anchor_end,
+            } => {
+                let idx = self.word_index_for_x(window_x);
+                self.input
+                    .extend_word_selection(anchor_start..anchor_end, idx);
+                self.caret_active_at = now;
+                true
+            }
         }
     }
 
@@ -91,20 +191,22 @@ impl TextInputController {
         self.caret_active_at = now;
         if !self.focused {
             self.focused = true;
-            self.dragging = false;
+            self.drag = TextSelectionDrag::None;
             self.input.select_all();
+        } else if click_count >= 3 {
+            self.input.select_all();
+            self.drag = TextSelectionDrag::None;
+        } else if click_count == 2 {
+            let idx = self.word_index_for_x(window_x);
+            let word = self.input.select_word_at(idx);
+            self.drag = TextSelectionDrag::Word {
+                anchor_start: word.start,
+                anchor_end: word.end,
+            };
         } else {
             let idx = self.index_for_x(window_x);
-            if click_count >= 3 {
-                self.input.select_all();
-                self.dragging = false;
-            } else if click_count == 2 {
-                self.input.select_word_at(idx);
-                self.dragging = false;
-            } else {
-                self.input.set_cursor(idx, shift);
-                self.dragging = true;
-            }
+            self.input.set_cursor(idx, shift);
+            self.drag = TextSelectionDrag::Character;
         }
     }
 
@@ -120,7 +222,7 @@ impl TextInputController {
         let alt = ks.modifiers.alt;
 
         self.caret_active_at = Instant::now();
-        if ctrl && !alt {
+        let outcome = if ctrl && !alt {
             match key_canonical {
                 "a" if !shift => {
                     self.input.select_all();
@@ -215,6 +317,172 @@ impl TextInputController {
             }
         } else {
             TextInputKeyOutcome::Ignored
+        };
+        if outcome != TextInputKeyOutcome::Ignored {
+            self.stop_dragging();
         }
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedGlyphs, ShapedRun, point};
+
+    fn make_monospace_controller(text: &str, origin_x: f32, char_w: f32) -> TextInputController {
+        let now = Instant::now();
+        let mut ctrl = TextInputController::new(text, now);
+        *ctrl.text_origin_x.borrow_mut() = origin_x;
+        let mut glyphs = Vec::new();
+        let mut x = 0.0_f32;
+        for (byte_idx, _) in text.char_indices() {
+            glyphs.push(ShapedGlyph {
+                id: GlyphId(0),
+                position: point(px(x), px(0.0)),
+                index: byte_idx,
+                is_emoji: false,
+            });
+            x += char_w;
+        }
+        ctrl.test_layout = Some(LineLayout {
+            font_size: px(16.0),
+            width: px(x),
+            ascent: px(12.0),
+            descent: px(4.0),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: ShapedGlyphs::from_vec(glyphs),
+            }],
+            len: text.len(),
+        });
+        ctrl
+    }
+
+    fn x_at_char(origin_x: f32, char_w: f32, char_idx: usize, frac_within_char: f32) -> f32 {
+        origin_x + (char_idx as f32 + frac_within_char) * char_w
+    }
+
+    #[test]
+    fn double_click_hold_and_drag_extends_selection_by_whole_words_both_ways() {
+        // Char positions (each 10px wide, origin_x = 100):
+        // 0..5:   "https"
+        // 5..8:   "://"
+        // 8..15:  "example"
+        // 15..16: "."
+        // 16..19: "com"
+        // 19..20: "/"
+        // 20..24: "docs"
+        // 24..25: "/"
+        // 25..30: "guide"
+        let url = "https://example.com/docs/guide";
+        let origin = 100.0;
+        let cw = 10.0;
+        let mut ctrl = make_monospace_controller(url, origin, cw);
+        let now = Instant::now();
+
+        // 1st click on unfocused address bar focuses and selects all.
+        ctrl.handle_mouse_down(x_at_char(origin, cw, 10, 0.4), 1, false, now);
+        assert!(ctrl.focused);
+        assert_eq!(ctrl.input.selected_text(), url);
+
+        // 2nd click of double-click on "example" (char 10 = 'a') selects "example" and starts word drag.
+        ctrl.handle_mouse_down(x_at_char(origin, cw, 10, 0.4), 2, false, now);
+        assert_eq!(ctrl.input.selected_text(), "example");
+
+        // Dragging within "example" keeps "example" selected.
+        assert!(ctrl.handle_drag_move(x_at_char(origin, cw, 14, 0.8), now));
+        assert_eq!(ctrl.input.selected_text(), "example");
+
+        // Dragging onto "." includes "."
+        assert!(ctrl.handle_drag_move(x_at_char(origin, cw, 15, 0.3), now));
+        assert_eq!(ctrl.input.selected_text(), "example.");
+
+        // Dragging onto the very start of 'c' in "com" snaps immediately to the end of "com".
+        assert!(ctrl.handle_drag_move(x_at_char(origin, cw, 16, 0.1), now));
+        assert_eq!(ctrl.input.selected_text(), "example.com");
+        assert_eq!(ctrl.input.anchor(), 8);
+        assert_eq!(ctrl.input.cursor(), 19);
+
+        // Dragging further right onto 'd' in "docs" selects "example.com/docs".
+        assert!(ctrl.handle_drag_move(x_at_char(origin, cw, 20, 0.2), now));
+        assert_eq!(ctrl.input.selected_text(), "example.com/docs");
+
+        // Dragging past the right end of the text selects through "guide".
+        assert!(ctrl.handle_drag_move(origin + 500.0, now));
+        assert_eq!(ctrl.input.selected_text(), "example.com/docs/guide");
+
+        // Reversing back onto "example" without releasing restores just "example".
+        assert!(ctrl.handle_drag_move(x_at_char(origin, cw, 9, 0.5), now));
+        assert_eq!(ctrl.input.selected_text(), "example");
+
+        // Continuing left onto "://" keeps the entire anchor word "example" selected!
+        assert!(ctrl.handle_drag_move(x_at_char(origin, cw, 6, 0.5), now));
+        assert_eq!(ctrl.input.selected_text(), "://example");
+        assert_eq!(ctrl.input.anchor(), 15);
+        assert_eq!(ctrl.input.cursor(), 5);
+
+        // Continuing left onto 't' of "https" (and past origin_x) selects "https://example".
+        assert!(ctrl.handle_drag_move(x_at_char(origin, cw, 4, 0.8), now));
+        assert_eq!(ctrl.input.selected_text(), "https://example");
+        assert!(ctrl.handle_drag_move(-25.0, now));
+        assert_eq!(ctrl.input.selected_text(), "https://example");
+        assert_eq!(ctrl.input.anchor(), 15);
+        assert_eq!(ctrl.input.cursor(), 0);
+
+        // Releasing the mouse button stops word dragging so subsequent pointer moves leave selection intact.
+        ctrl.stop_dragging();
+        assert!(!ctrl.is_dragging());
+        assert!(!ctrl.handle_drag_move(x_at_char(origin, cw, 22, 0.5), now));
+        assert_eq!(ctrl.input.selected_text(), "https://example");
+    }
+
+    #[test]
+    fn double_click_on_right_half_of_last_letter_before_dot_selects_word_not_dot() {
+        let url = "https://example.com";
+        let origin = 50.0;
+        let cw = 10.0;
+        let mut ctrl = make_monospace_controller(url, origin, cw);
+        ctrl.focused = true;
+        let now = Instant::now();
+
+        // Char 14 is the trailing 'e' of "example", right before '.' at char 15.
+        // Clicking at 85% across 'e' is visually inside 'e', even though closest_index_for_x
+        // would snap the caret boundary to index 15 ('.').
+        ctrl.handle_mouse_down(x_at_char(origin, cw, 14, 0.85), 2, false, now);
+        assert_eq!(ctrl.input.selected_text(), "example");
+    }
+
+    #[test]
+    fn double_click_drag_handles_cyrillic_utf8_words_and_triple_click_stays_all() {
+        // Char indices:
+        // 0..8:   "https://"
+        // 8..14:  "пример"
+        // 14..15: "."
+        // 15..17: "рф"
+        // 17..18: "/"
+        // 18..22: "путь"
+        let url = "https://пример.рф/путь";
+        let origin = 20.0;
+        let cw = 10.0;
+        let mut ctrl = make_monospace_controller(url, origin, cw);
+        ctrl.focused = true;
+        let now = Instant::now();
+
+        // Double-click "рф" (char 15) and drag left to "пример" (char 13, right half of 'р'), then right to "путь" (char 18).
+        ctrl.handle_mouse_down(x_at_char(origin, cw, 15, 0.7), 2, false, now);
+        assert_eq!(ctrl.input.selected_text(), "рф");
+
+        assert!(ctrl.handle_drag_move(x_at_char(origin, cw, 13, 0.8), now));
+        assert_eq!(ctrl.input.selected_text(), "пример.рф");
+
+        assert!(ctrl.handle_drag_move(x_at_char(origin, cw, 18, 0.1), now));
+        assert_eq!(ctrl.input.selected_text(), "рф/путь");
+
+        // Triple-click selects all and moving mouse while held keeps the whole line selected.
+        ctrl.handle_mouse_down(x_at_char(origin, cw, 10, 0.3), 3, false, now);
+        assert_eq!(ctrl.input.selected_text(), url);
+        assert!(!ctrl.handle_drag_move(x_at_char(origin, cw, 2, 0.5), now));
+        assert_eq!(ctrl.input.selected_text(), url);
     }
 }

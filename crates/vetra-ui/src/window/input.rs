@@ -1101,6 +1101,33 @@ impl VetraWindow {
         }
     }
 
+    pub(super) fn is_any_text_input_dragging(&self) -> bool {
+        self.address.is_dragging()
+            || self.settings_search.is_dragging()
+            || self.search_engine_editor.is_dragging()
+            || self.sites_settings_ui.add_site_input.is_dragging()
+            || self.history_search.is_dragging()
+    }
+
+    pub(super) fn stop_all_text_input_drags(&mut self) {
+        self.address.stop_dragging();
+        self.settings_search.stop_dragging();
+        self.search_engine_editor.stop_dragging();
+        self.sites_settings_ui.add_site_input.stop_dragging();
+        self.history_search.stop_dragging();
+    }
+
+    pub(super) fn update_text_input_drag(&mut self, drag_x: f32, drag_now: Instant) -> bool {
+        self.address.handle_drag_move(drag_x, drag_now)
+            || self.settings_search.handle_drag_move(drag_x, drag_now)
+            || self.search_engine_editor.handle_drag_move(drag_x, drag_now)
+            || self
+                .sites_settings_ui
+                .add_site_input
+                .handle_drag_move(drag_x, drag_now)
+            || self.history_search.handle_drag_move(drag_x, drag_now)
+    }
+
     pub(super) fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -1156,16 +1183,17 @@ impl VetraWindow {
 
         let drag_x = f32::from(event.position.x);
         let drag_now = Instant::now();
-        if self.address.handle_drag_move(drag_x, drag_now)
-            || self.settings_search.handle_drag_move(drag_x, drag_now)
-            || self.search_engine_editor.handle_drag_move(drag_x, drag_now)
-            || self
-                .sites_settings_ui
-                .add_site_input
-                .handle_drag_move(drag_x, drag_now)
-            || self.history_search.handle_drag_move(drag_x, drag_now)
-        {
-            cx.notify();
+        if event.pressed_button == Some(gpui::MouseButton::Left) {
+            if self.update_text_input_drag(drag_x, drag_now) {
+                cx.notify();
+            }
+        } else if self.is_any_text_input_dragging() {
+            let drag_y = f32::from(event.position.y);
+            if drag_x != crate::widgets::OFF_WINDOW_CURSOR_COORD
+                || drag_y != crate::widgets::OFF_WINDOW_CURSOR_COORD
+            {
+                self.stop_all_text_input_drags();
+            }
         }
 
         if let Some(mut press) = self.nav_press_state

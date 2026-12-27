@@ -90,12 +90,10 @@ impl TextInputState {
         }
     }
 
-    pub fn select_word_at(&mut self, byte_index: usize) {
+    pub fn word_range_at(&self, byte_index: usize) -> Range<usize> {
         let idx = self.clamp_to_char_boundary(byte_index);
         if self.text.is_empty() {
-            self.anchor = 0;
-            self.cursor = 0;
-            return;
+            return 0..0;
         }
         let probe = if idx == self.text.len() {
             self.prev_char_boundary(idx)
@@ -127,8 +125,32 @@ impl TextInputState {
             end += ch.len_utf8();
         }
 
-        self.anchor = start;
-        self.cursor = end;
+        start..end
+    }
+
+    pub fn select_word_at(&mut self, byte_index: usize) -> Range<usize> {
+        let range = self.word_range_at(byte_index);
+        self.anchor = range.start;
+        self.cursor = range.end;
+        range
+    }
+
+    pub fn extend_word_selection(&mut self, anchor_word: Range<usize>, byte_index: usize) {
+        let anchor_start = self.clamp_to_char_boundary(anchor_word.start);
+        let anchor_end = self
+            .clamp_to_char_boundary(anchor_word.end)
+            .max(anchor_start);
+        let target = self.word_range_at(byte_index);
+        if target.start < anchor_start {
+            self.anchor = anchor_end;
+            self.cursor = target.start;
+        } else if target.end > anchor_end {
+            self.anchor = anchor_start;
+            self.cursor = target.end;
+        } else {
+            self.anchor = anchor_start;
+            self.cursor = anchor_end;
+        }
     }
 
     pub fn insert_str(&mut self, input: &str) {
@@ -367,7 +389,36 @@ mod tests {
     fn double_click_selects_word_segment() {
         let mut input = TextInputState::new("https://example.com/path");
         let idx = input.text().find("amp").unwrap();
-        input.select_word_at(idx);
+        let word = input.select_word_at(idx);
+        assert_eq!(input.selected_text(), "example");
+        assert_eq!(word, 8..15);
+    }
+
+    #[test]
+    fn extend_word_selection_keeps_anchor_word_when_dragging_right_and_left() {
+        let mut input = TextInputState::new("https://example.com/docs/guide");
+        let idx = input.text().find("amp").unwrap();
+        let anchor_word = input.select_word_at(idx);
+        assert_eq!(input.selected_text(), "example");
+
+        let com_idx = input.text().find("com").unwrap();
+        input.extend_word_selection(anchor_word.clone(), com_idx);
+        assert_eq!(input.selected_text(), "example.com");
+        assert_eq!(input.anchor(), anchor_word.start);
+        assert_eq!(input.cursor(), com_idx + 3);
+
+        let scheme_idx = input.text().find("tps").unwrap();
+        input.extend_word_selection(anchor_word.clone(), scheme_idx);
+        assert_eq!(input.selected_text(), "https://example");
+        assert_eq!(input.anchor(), anchor_word.end);
+        assert_eq!(input.cursor(), 0);
+
+        // Subsequent Shift+Right shrinks from the active left edge while keeping anchor_word.end.
+        input.move_right(true, false);
+        assert_eq!(input.selected_text(), "ttps://example");
+
+        // Returning onto the original anchor word restores exact initial word selection.
+        input.extend_word_selection(anchor_word, idx);
         assert_eq!(input.selected_text(), "example");
     }
 }
