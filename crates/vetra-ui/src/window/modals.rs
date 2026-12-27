@@ -203,7 +203,7 @@ impl VetraWindow {
             self.close_confirm_window = None;
             self.close_confirm_hwnd = 0;
         }
-        self.close_all_popup_menus(cx);
+        self.dismiss_all_popup_menus(cx);
         self.select_state.dismiss();
         self.finish_closing_confirm_modal_immediately(cx);
 

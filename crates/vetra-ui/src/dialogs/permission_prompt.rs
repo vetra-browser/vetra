@@ -2,16 +2,12 @@ use gpui::{
     App, Context, IntoElement, KeyDownEvent, Render, SharedString, Window, div, prelude::*, px,
 };
 use std::rc::Rc;
-use std::time::Instant;
 use vetra_core::{
     Language, SitePermission, format_permission_list, format_permission_origin_for_display,
     map_key_to_us_qwerty,
 };
 
-use crate::motion::{
-    POPUP_ENTER_DURATION, POPUP_EXIT_DURATION, m3_emphasized_accelerate, m3_standard,
-};
-use crate::platform::{make_popup_hwnd_clickthrough, sync_popup_hwnd_rect};
+use super::popup_motion::PopupWindowMotion;
 use crate::widgets::{
     Button, ButtonSize, ButtonVariant, IconButton, IconGlyph, UiPalette, VectorIcon,
     sync_window_hover_state,
@@ -74,24 +70,10 @@ pub struct PermissionPromptPopupView {
     permissions_text: SharedString,
     icon: IconGlyph,
     is_anonymous: bool,
-    animations_enabled: bool,
-    entered: bool,
-    closing: bool,
-    phase: f32,
-    exit_from_phase: f32,
-    anim_started_at: Option<Instant>,
-    popup_hwnd: usize,
-    target_x_px: i32,
-    target_y_px: i32,
-    width_logical: f32,
-    height_logical: f32,
-    scale_factor: f32,
-    action_dispatched: bool,
-    last_synced_rect_px: Option<(i32, i32, i32, i32)>,
+    motion: PopupWindowMotion,
     on_allow: PermissionPromptActionHandler,
     on_block: PermissionPromptActionHandler,
     on_dismiss: PermissionPromptActionHandler,
-    on_exit_complete: Option<PermissionPromptActionHandler>,
 }
 
 impl PermissionPromptPopupView {
@@ -122,24 +104,15 @@ impl PermissionPromptPopupView {
             permissions_text,
             icon,
             is_anonymous,
-            animations_enabled,
-            entered: !animations_enabled,
-            closing: false,
-            phase: if animations_enabled { 0.0 } else { 1.0 },
-            exit_from_phase: 1.0,
-            anim_started_at: None,
-            popup_hwnd: 0,
-            target_x_px: 0,
-            target_y_px: 0,
-            width_logical: PERMISSION_PROMPT_WIDTH_PX,
-            height_logical,
-            scale_factor: 1.0,
-            action_dispatched: false,
-            last_synced_rect_px: None,
+            motion: PopupWindowMotion::new(
+                animations_enabled,
+                PERMISSION_PROMPT_WIDTH_PX,
+                height_logical,
+                PERMISSION_PROMPT_SLIDE_OFFSET_PX,
+            ),
             on_allow,
             on_block,
             on_dismiss,
-            on_exit_complete: None,
         }
     }
 
@@ -151,23 +124,8 @@ impl PermissionPromptPopupView {
         scale_factor: f32,
         cx: &mut Context<Self>,
     ) {
-        self.popup_hwnd = popup_hwnd;
-        self.target_x_px = target_x_px;
-        self.target_y_px = target_y_px;
-        self.scale_factor = if scale_factor.is_finite() && scale_factor > 0.01 {
-            scale_factor
-        } else {
-            1.0
-        };
-        self.entered = true;
-        if self.animations_enabled && !self.closing {
-            self.phase = 0.0;
-            self.anim_started_at = Some(Instant::now());
-        } else {
-            self.phase = 1.0;
-            self.anim_started_at = None;
-        }
-        cx.notify();
+        self.motion
+            .begin_enter(popup_hwnd, target_x_px, target_y_px, scale_factor, cx);
     }
 
     pub fn begin_exit(
@@ -175,112 +133,23 @@ impl PermissionPromptPopupView {
         on_complete: PermissionPromptActionHandler,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.closing {
-            return true;
-        }
-        self.closing = true;
-        if self.popup_hwnd != 0 {
-            make_popup_hwnd_clickthrough(self.popup_hwnd);
-        }
-        if !self.animations_enabled || self.phase <= 0.01 {
-            self.phase = 0.0;
-            self.anim_started_at = None;
-            on_complete(cx);
-            return false;
-        }
-        self.exit_from_phase = self.phase.clamp(0.0, 1.0);
-        self.anim_started_at = Some(Instant::now());
-        self.on_exit_complete = Some(on_complete);
-        cx.notify();
-        true
+        self.motion.begin_exit(on_complete, cx)
     }
 
     fn dispatch_once(&mut self, cb: &PermissionPromptActionHandler, cx: &mut Context<Self>) {
-        if self.closing || self.action_dispatched {
-            return;
-        }
-        self.action_dispatched = true;
         let cb = cb.clone();
-        cx.defer(move |cx| {
-            cb(cx);
-        });
-    }
-
-    fn step_motion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let now = Instant::now();
-        let mut needs_frame = false;
-        if let Some(started) = self.anim_started_at {
-            if self.closing {
-                let raw = (now.saturating_duration_since(started).as_secs_f32()
-                    / POPUP_EXIT_DURATION.as_secs_f32())
-                .clamp(0.0, 1.0);
-                let eased = m3_emphasized_accelerate(raw);
-                self.phase = (self.exit_from_phase * (1.0 - eased)).clamp(0.0, 1.0);
-                if raw >= 1.0 || self.phase <= 0.005 {
-                    self.phase = 0.0;
-                    self.anim_started_at = None;
-                    if let Some(done) = self.on_exit_complete.take() {
-                        cx.defer(move |cx| done(cx));
-                    }
-                } else {
-                    needs_frame = true;
-                }
-            } else {
-                let raw = (now.saturating_duration_since(started).as_secs_f32()
-                    / POPUP_ENTER_DURATION.as_secs_f32())
-                .clamp(0.0, 1.0);
-                self.phase = m3_standard(raw).clamp(0.0, 1.0);
-                if raw >= 1.0 {
-                    self.phase = 1.0;
-                    self.anim_started_at = None;
-                } else {
-                    needs_frame = true;
-                }
-            }
-        }
-
-        if self.popup_hwnd != 0 && self.entered {
-            let slide_px = if self.animations_enabled {
-                -((1.0 - self.phase) * PERMISSION_PROMPT_SLIDE_OFFSET_PX * self.scale_factor)
-                    .round() as i32
-            } else {
-                0
-            };
-            let rect = (
-                self.target_x_px,
-                self.target_y_px + slide_px,
-                (self.width_logical * self.scale_factor).round().max(1.0) as i32,
-                (self.height_logical * self.scale_factor).round().max(1.0) as i32,
-            );
-            if self.last_synced_rect_px != Some(rect) {
-                self.last_synced_rect_px = Some(rect);
-                let hwnd = self.popup_hwnd;
-                cx.foreground_executor()
-                    .spawn(async move {
-                        sync_popup_hwnd_rect(hwnd, rect.0, rect.1, rect.2, rect.3, true, true);
-                    })
-                    .detach();
-            }
-        }
-
-        if needs_frame {
-            window.request_animation_frame();
-        }
+        self.motion.dispatch_terminal(move |cx| cb(cx), cx);
     }
 }
 
 impl Render for PermissionPromptPopupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_window_hover_state(window, cx);
-        self.step_motion(window, cx);
+        self.motion.step_motion(window, cx);
 
         let palette = self.palette;
         let strings = self.language.strings();
-        let opacity = if self.entered {
-            self.phase.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let opacity = self.motion.opacity();
 
         let on_allow = self.on_allow.clone();
         let on_block = self.on_block.clone();

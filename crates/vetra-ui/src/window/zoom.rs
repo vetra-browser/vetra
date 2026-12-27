@@ -281,7 +281,7 @@ impl VetraWindow {
             return;
         };
 
-        self.close_all_popup_menus(cx);
+        self.dismiss_all_popup_menus(cx);
 
         let parent_bounds = window.bounds();
         let area_bounds = window
@@ -488,7 +488,7 @@ impl VetraWindow {
                     } else {
                         ty
                     };
-                    configure_owned_floating_panel_hwnd(
+                    configure_owned_floating_panel_hwnd_hidden(
                         popup_hwnd,
                         parent_hwnd_raw,
                         tx,
@@ -499,9 +499,11 @@ impl VetraWindow {
                         bg_test,
                     );
                 }
-                let _ = handle.update(cx, |view, _, cx| {
+                let _ = handle.update(cx, |view, win, cx| {
                     view.begin_enter(popup_hwnd, final_tx, final_ty, sf, cx);
+                    win.refresh();
                 });
+                show_noactivate_popup_hwnd(popup_hwnd, false, bg_test);
             }
             Err(_) => {
                 let _ = this.update(cx, |view, cx| {
@@ -523,59 +525,62 @@ impl VetraWindow {
         self.page_zoom.displayed_tab = None;
         self.page_zoom.displayed_origin = None;
 
-        let old_hwnd = self.page_zoom.hwnd;
-        self.page_zoom.hwnd = 0;
-        if old_hwnd != 0 {
-            self.active_popup_hwnds.retain(|&h| h != old_hwnd);
-        }
-
-        if let Some(prev_closing) = self.page_zoom.closing_window.take() {
-            let prev_hwnd = self.page_zoom.closing_hwnd;
-            self.page_zoom.closing_hwnd = 0;
-            if prev_hwnd != 0 {
-                self.active_popup_hwnds.retain(|&h| h != prev_hwnd);
+        match advance_popup_close_slots(
+            &mut self.page_zoom.window,
+            &mut self.page_zoom.hwnd,
+            &mut self.page_zoom.closing_window,
+            &mut self.page_zoom.closing_hwnd,
+            &mut self.active_popup_hwnds,
+            immediate,
+            self.settings.animations,
+        ) {
+            PopupCloseDisposition::NothingToAnimate { flushed_closing } => {
+                if let Some(prev) = flushed_closing {
+                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                }
             }
-            let _ = prev_closing.update(cx, |_, win, _| {
-                remove_gpui_window_cleanly(win);
-            });
-        }
-
-        let Some(existing) = self.page_zoom.window.take() else {
-            return;
-        };
-
-        if immediate || !self.settings.animations {
-            let _ = existing.update(cx, |_, win, _| {
-                remove_gpui_window_cleanly(win);
-            });
-            return;
-        }
-
-        self.bump_animation_pacing();
-        self.page_zoom.closing_window = Some(existing);
-        self.page_zoom.closing_hwnd = old_hwnd;
-        let weak_self = cx.entity().downgrade();
-        let on_done = Rc::new(move |app: &mut App| {
-            let weak = weak_self.clone();
-            app.spawn(async move |cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    if view.page_zoom.closing_window == Some(existing) {
-                        view.page_zoom.closing_window = None;
-                        let ch = view.page_zoom.closing_hwnd;
-                        view.page_zoom.closing_hwnd = 0;
-                        if ch != 0 {
-                            view.active_popup_hwnds.retain(|&h| h != ch);
-                        }
-                    }
-                    let _ = existing.update(cx, |_, win, _| {
-                        remove_gpui_window_cleanly(win);
-                    });
+            PopupCloseDisposition::CloseImmediate {
+                active,
+                flushed_closing,
+            } => {
+                if let Some(prev) = flushed_closing {
+                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                }
+                let _ = active.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+            }
+            PopupCloseDisposition::AnimateExit {
+                closing,
+                replaced_closing,
+            } => {
+                if let Some(prev) = replaced_closing {
+                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                }
+                self.bump_animation_pacing();
+                let weak_self = cx.entity().downgrade();
+                let on_done = Rc::new(move |app: &mut App| {
+                    let weak = weak_self.clone();
+                    app.spawn(async move |cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            if view.page_zoom.closing_window == Some(closing) {
+                                view.page_zoom.closing_window = None;
+                                let ch = view.page_zoom.closing_hwnd;
+                                view.page_zoom.closing_hwnd = 0;
+                                if ch != 0 {
+                                    view.active_popup_hwnds.retain(|&h| h != ch);
+                                }
+                            }
+                            let _ = closing.update(cx, |_, win, _| {
+                                remove_gpui_window_cleanly(win);
+                            });
+                        });
+                    })
+                    .detach();
                 });
-            })
-            .detach();
-        });
-        let _ = existing.update(cx, |view, _, cx| {
-            view.begin_exit(on_done, cx);
-        });
+                let _ = closing.update(cx, |view, win, cx| {
+                    view.begin_exit(on_done, cx);
+                    win.refresh();
+                });
+            }
+        }
     }
 }

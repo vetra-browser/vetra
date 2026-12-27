@@ -347,7 +347,7 @@ impl VetraWindow {
         pointer_x: f32,
         cx: &mut Context<Self>,
     ) {
-        self.close_all_popup_menus(cx);
+        self.dismiss_all_popup_menus(cx);
         let _ = self.engine.focus_host();
         let Some(&dragged_item) = self.panel_items(panel).get(index) else {
             return;
@@ -416,7 +416,7 @@ impl VetraWindow {
     }
 
     pub(super) fn begin_palette_item_drag(&mut self, item: ToolbarItem, cx: &mut Context<Self>) {
-        self.close_all_popup_menus(cx);
+        self.dismiss_all_popup_menus(cx);
         self.toolbar_drag = None;
         self.toolbar_drag_generation = self.toolbar_drag_generation.wrapping_add(1);
         let generation = self.palette_drag_generation.wrapping_add(1);
@@ -1348,7 +1348,7 @@ impl VetraWindow {
         if self.is_popup_window {
             return;
         }
-        self.close_all_popup_menus(cx);
+        self.dismiss_all_popup_menus(cx);
 
         let customizing = self.customize_toolbar_active;
         let clicked_item =
@@ -1428,8 +1428,7 @@ impl VetraWindow {
             let weak = weak_toggle.clone();
             app.spawn(async move |cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.popup_dismiss_watcher_gen = this.popup_dismiss_watcher_gen.wrapping_add(1);
-                    this.toolbar_context_menu_window = None;
+                    this.close_toolbar_context_menu(false, cx);
                     this.set_customize_toolbar_active(!this.customize_toolbar_active, cx);
                 });
             })
@@ -1442,9 +1441,7 @@ impl VetraWindow {
                 let weak = weak_remove.clone();
                 app.spawn(async move |cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        this.popup_dismiss_watcher_gen =
-                            this.popup_dismiss_watcher_gen.wrapping_add(1);
-                        this.toolbar_context_menu_window = None;
+                        this.close_toolbar_context_menu(false, cx);
                         this.remove_toolbar_item_at(panel, index, cx);
                     });
                 })
@@ -1458,9 +1455,7 @@ impl VetraWindow {
                 let weak = weak_hide.clone();
                 app.spawn(async move |cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        this.popup_dismiss_watcher_gen =
-                            this.popup_dismiss_watcher_gen.wrapping_add(1);
-                        this.toolbar_context_menu_window = None;
+                        this.close_toolbar_context_menu(false, cx);
                         this.toggle_hide_nav_when_empty(dir, cx);
                     });
                 })
@@ -1475,9 +1470,7 @@ impl VetraWindow {
                 let weak = weak_reload.clone();
                 app.spawn(async move |cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        this.popup_dismiss_watcher_gen =
-                            this.popup_dismiss_watcher_gen.wrapping_add(1);
-                        this.toolbar_context_menu_window = None;
+                        this.close_toolbar_context_menu(false, cx);
                         if let Some(active_id) = this.state.active_tab {
                             this.reload_or_load_tab_with_cache_mode(active_id, true, cx);
                         }
@@ -1491,8 +1484,22 @@ impl VetraWindow {
                 on_trigger,
             }
         });
+        let weak_dismiss = cx.entity().downgrade();
+        let on_dismiss = Rc::new(move |app: &mut App| {
+            let weak = weak_dismiss.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.close_toolbar_context_menu(false, cx);
+                });
+            })
+            .detach();
+        });
 
+        let animations_enabled = self.settings.animations;
+        self.toolbar_context_menu_open_gen = self.toolbar_context_menu_open_gen.wrapping_add(1);
+        let open_gen = self.toolbar_context_menu_open_gen;
         self.toolbar_context_menu_opening = true;
+        self.bump_animation_pacing();
         cx.notify();
         let palette = self.ui_palette();
         let language = self.settings.language;
@@ -1507,9 +1514,13 @@ impl VetraWindow {
                         language,
                         customizing,
                         reload_ignore_cache,
+                        animations_enabled,
+                        popup_w,
+                        popup_h,
                         on_toggle,
                         on_remove_item,
                         hide_when_empty,
+                        on_dismiss,
                         win,
                         cx,
                     )
@@ -1524,6 +1535,24 @@ impl VetraWindow {
                         (raw_window_hwnd_usize(win), win.scale_factor())
                     })
                     .unwrap_or((0, parent_scale));
+                let mut should_close = false;
+                let _ = this.update(cx, |view, cx| {
+                    if view.toolbar_context_menu_open_gen != open_gen {
+                        view.toolbar_context_menu_opening = false;
+                        should_close = true;
+                        return;
+                    }
+                    view.toolbar_context_menu_opening = false;
+                    view.toolbar_context_menu_window = Some(handle);
+                    view.toolbar_context_menu_hwnd = popup_hwnd;
+                    view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
+                });
+                if should_close {
+                    let _ = handle.update(cx, |_, win, _| {
+                        remove_gpui_window_cleanly(win);
+                    });
+                    return;
+                }
                 let w_px = (popup_w * sf).round().max(1.0) as i32;
                 let h_px = (popup_h * sf).round().max(1.0) as i32;
                 let (target_x_px, target_y_px) = if let Some((ax_px, ay_px)) = anchor_screen_px {
@@ -1543,29 +1572,32 @@ impl VetraWindow {
                         (f32::from(popup_y) * sf).round() as i32,
                     )
                 };
-                configure_frameless_popup_menu_hwnd(
+                let initial_ty = if animations_enabled {
+                    target_y_px - (crate::dialogs::MENU_POPUP_SLIDE_OFFSET_PX * sf).round() as i32
+                } else {
+                    target_y_px
+                };
+                configure_frameless_popup_menu_hwnd_hidden(
                     popup_hwnd,
                     target_x_px,
-                    target_y_px,
+                    initial_ty,
                     popup_w,
                     popup_h,
                     sf,
                     bg_test,
                 );
-                let _ = handle.update(cx, |_, win, cx| {
+                let _ = handle.update(cx, |view, win, cx| {
+                    view.begin_enter(popup_hwnd, target_x_px, target_y_px, sf, cx);
                     win.refresh();
-                    cx.notify();
                 });
-                let _ = this.update(cx, |view, cx| {
-                    view.toolbar_context_menu_opening = false;
-                    view.toolbar_context_menu_window = Some(handle);
-                    view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
-                });
+                show_noactivate_popup_hwnd(popup_hwnd, true, bg_test);
             }
             Err(err) => {
                 let _ = this.update(cx, |view, cx| {
-                    view.toolbar_context_menu_opening = false;
-                    cx.notify();
+                    if view.toolbar_context_menu_open_gen == open_gen {
+                        view.toolbar_context_menu_opening = false;
+                        cx.notify();
+                    }
                 });
                 warn!(%err, "Failed to open toolbar context menu");
             }

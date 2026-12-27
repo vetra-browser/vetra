@@ -214,7 +214,7 @@ impl VetraWindow {
             drag.dragging = true;
             became_dragging = true;
             self.tab_slide_offsets.remove(&drag.tab_id);
-            self.close_all_popup_menus(cx);
+            self.dismiss_all_popup_menus(cx);
             debug!(tab_id = drag.tab_id.0, cur_x, cur_y, "begin_tab_drag");
             if self.state.tabs.len() <= 1 {
                 self.start_single_tab_window_drag(drag, sx, sy, cx);

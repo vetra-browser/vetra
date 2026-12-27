@@ -131,53 +131,61 @@ impl VetraWindow {
         self.address_suggestions.last_popup_width = None;
 
         let old_hwnd = self.address_suggestions.hwnd;
-        self.address_suggestions.hwnd = 0;
-        if old_hwnd != 0 {
-            self.active_popup_hwnds.retain(|&h| h != old_hwnd);
-        }
-
-        if let Some(prev_closing) = self.address_suggestions.closing_window.take() {
-            let _ = prev_closing.update(cx, |_, win, _| {
-                remove_gpui_window_cleanly(win);
-            });
-        }
-
-        let Some(existing) = self.address_suggestions.window.take() else {
-            return;
-        };
-
-        if immediate || !self.settings.animations {
-            let _ = existing.update(cx, |_, win, _| {
-                remove_gpui_window_cleanly(win);
-            });
-            return;
-        }
-
-        if old_hwnd != 0 {
-            cx.foreground_executor()
-                .spawn(async move {
+        let mut dummy_closing_hwnd = 0;
+        match advance_popup_close_slots(
+            &mut self.address_suggestions.window,
+            &mut self.address_suggestions.hwnd,
+            &mut self.address_suggestions.closing_window,
+            &mut dummy_closing_hwnd,
+            &mut self.active_popup_hwnds,
+            immediate,
+            self.settings.animations,
+        ) {
+            PopupCloseDisposition::NothingToAnimate { flushed_closing } => {
+                if let Some(prev) = flushed_closing {
+                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                }
+            }
+            PopupCloseDisposition::CloseImmediate {
+                active,
+                flushed_closing,
+            } => {
+                if let Some(prev) = flushed_closing {
+                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                }
+                let _ = active.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+            }
+            PopupCloseDisposition::AnimateExit {
+                closing,
+                replaced_closing,
+            } => {
+                if let Some(prev) = replaced_closing {
+                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                }
+                if old_hwnd != 0 {
                     make_popup_hwnd_clickthrough(old_hwnd);
+                }
+                self.bump_animation_pacing();
+                let _ = closing.update(cx, |view, win, cx| {
+                    view.begin_close(cx);
+                    win.refresh();
+                });
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(crate::motion::POPUP_EXIT_DURATION)
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        if view.address_suggestions.closing_window == Some(closing) {
+                            view.address_suggestions.closing_window = None;
+                        }
+                        let _ = closing.update(cx, |_, win, _| {
+                            remove_gpui_window_cleanly(win);
+                        });
+                    });
                 })
                 .detach();
+            }
         }
-        self.address_suggestions.closing_window = Some(existing);
-        let _ = existing.update(cx, |view, _win, cx| {
-            view.begin_close(cx);
-        });
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(crate::motion::POPUP_EXIT_DURATION)
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                if view.address_suggestions.closing_window == Some(existing) {
-                    view.address_suggestions.closing_window = None;
-                }
-                let _ = existing.update(cx, |_, win, _| {
-                    remove_gpui_window_cleanly(win);
-                });
-            });
-        })
-        .detach();
     }
 
     pub(super) fn refresh_address_suggestions(
@@ -877,7 +885,7 @@ impl VetraWindow {
                     } else {
                         ty
                     };
-                    configure_owned_floating_panel_hwnd(
+                    configure_owned_floating_panel_hwnd_hidden(
                         popup_hwnd,
                         parent_hwnd_raw,
                         tx,
@@ -888,9 +896,11 @@ impl VetraWindow {
                         bg_test,
                     );
                 }
-                let _ = handle.update(cx, |view, _, cx| {
+                let _ = handle.update(cx, |view, win, cx| {
                     view.begin_enter(popup_hwnd, final_tx, final_ty, popup_w, sf, cx);
+                    win.refresh();
                 });
+                show_noactivate_popup_hwnd(popup_hwnd, false, bg_test);
             }
             Err(_) => {
                 let _ = this.update(cx, |view, _| {

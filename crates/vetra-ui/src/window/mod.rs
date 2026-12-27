@@ -24,6 +24,7 @@ use drag::CustomizeParentGeometryKey;
 use hub::*;
 pub use hub::{AppConfig, run_app};
 use js_dialogs::{JsDialogUiState, PendingTabJsDialog};
+use menus::{PopupCloseDisposition, advance_popup_close_slots};
 use page_menu::PageContextMenuState;
 use permissions::{BlockedPopupsUiState, PermissionPromptUiState, SitesSettingsUiState};
 use search_engines::SearchEngineEditorState;
@@ -1062,7 +1063,11 @@ struct VetraWindow {
     credits_expanded: HashSet<String>,
     menu_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     menu_popup_opening: bool,
+    menu_popup_open_gen: u64,
     menu_window: Option<WindowHandle<MenuPopupView>>,
+    closing_menu_window: Option<WindowHandle<MenuPopupView>>,
+    menu_popup_hwnd: usize,
+    closing_menu_hwnd: usize,
     menu_popup_closed_at: Option<Instant>,
     close_confirm_opening: bool,
     close_confirm_window: Option<WindowHandle<CloseConfirmDialogView>>,
@@ -1080,8 +1085,11 @@ struct VetraWindow {
     right_pressed_tab: Option<TabId>,
     middle_pressed_tab: Option<TabId>,
     tab_context_menu_opening: bool,
+    tab_context_menu_open_gen: u64,
     tab_context_menu_window: Option<WindowHandle<TabContextMenuView>>,
+    closing_tab_context_menu_window: Option<WindowHandle<TabContextMenuView>>,
     tab_context_menu_hwnd: usize,
+    closing_tab_context_menu_hwnd: usize,
     tab_context_menu_rect_px: Option<(i32, i32, i32, i32, f32)>,
     tab_context_menu_area_px: Option<(i32, i32, i32, i32)>,
     tab_context_menu_target: Option<(TabId, TabContextMenuFlags)>,
@@ -1106,7 +1114,11 @@ struct VetraWindow {
     nav_press_generation: u64,
     nav_hold_task: Rc<RefCell<Option<gpui::Task<()>>>>,
     nav_history_menu_opening: bool,
+    nav_history_menu_open_gen: u64,
     nav_history_menu_window: Option<WindowHandle<NavHistoryMenuView>>,
+    closing_nav_history_menu_window: Option<WindowHandle<NavHistoryMenuView>>,
+    nav_history_menu_hwnd: usize,
+    closing_nav_history_menu_hwnd: usize,
     nav_history_menu_context: Option<(Option<TabId>, NavHistoryDirection)>,
     nav_history_menu_closed_at: Option<(NavHistoryDirection, Instant)>,
     nav_history_cache: HashMap<TabId, (Vec<NavigationHistoryEntry>, Vec<NavigationHistoryEntry>)>,
@@ -1124,7 +1136,11 @@ struct VetraWindow {
     toolbar_fade_ghosts: Vec<ToolbarFadeGhost>,
     toolbar_item_fade_in: HashMap<ToolbarItemKey, Instant>,
     toolbar_context_menu_opening: bool,
+    toolbar_context_menu_open_gen: u64,
     toolbar_context_menu_window: Option<WindowHandle<ToolbarContextMenuView>>,
+    closing_toolbar_context_menu_window: Option<WindowHandle<ToolbarContextMenuView>>,
+    toolbar_context_menu_hwnd: usize,
+    closing_toolbar_context_menu_hwnd: usize,
     customize_toolbar_bar_opening: bool,
     customize_toolbar_bar_window: Option<WindowHandle<CustomizeToolbarBarView>>,
     customize_toolbar_bar_hwnd: usize,
@@ -1440,7 +1456,7 @@ impl VetraWindow {
             } else {
                 let mut changed = this.select_state.dismiss();
                 if this.is_any_popup_menu_open(cx) {
-                    this.close_all_popup_menus(cx);
+                    this.dismiss_all_popup_menus(cx);
                     changed = true;
                 }
                 if changed {
@@ -1458,17 +1474,11 @@ impl VetraWindow {
             let win_phys = window_physical_size(window);
             let hwnd_raw = this.window_hwnd.load(Ordering::Relaxed);
             let next_bounds_state = (win_phys, is_hwnd_minimized(hwnd_raw), window.is_maximized());
-            if this.is_address_suggestions_open(cx) {
-                this.close_address_suggestions(true, cx);
+            if this.is_any_popup_menu_open(cx) {
+                this.close_all_popup_menus(cx);
             }
             if this.is_permission_prompt_open(cx) {
                 this.close_permission_prompt_popup(true, cx);
-            }
-            if this.is_blocked_popups_open(cx) {
-                this.close_blocked_popups_popup(true, cx);
-            }
-            if this.is_page_zoom_popup_open(cx) {
-                this.close_page_zoom_popup(true, cx);
             }
             this.sync_js_dialog_for_active_tab(window, cx);
             if this.last_observed_bounds_state != next_bounds_state {
@@ -1623,7 +1633,11 @@ impl VetraWindow {
             credits_expanded: HashSet::new(),
             menu_btn_bounds: Rc::new(RefCell::new(None)),
             menu_popup_opening: false,
+            menu_popup_open_gen: 0,
             menu_window: None,
+            closing_menu_window: None,
+            menu_popup_hwnd: 0,
+            closing_menu_hwnd: 0,
             menu_popup_closed_at: None,
             close_confirm_opening: false,
             close_confirm_window: None,
@@ -1641,8 +1655,11 @@ impl VetraWindow {
             right_pressed_tab: None,
             middle_pressed_tab: None,
             tab_context_menu_opening: false,
+            tab_context_menu_open_gen: 0,
             tab_context_menu_window: None,
+            closing_tab_context_menu_window: None,
             tab_context_menu_hwnd: 0,
+            closing_tab_context_menu_hwnd: 0,
             tab_context_menu_rect_px: None,
             tab_context_menu_area_px: None,
             tab_context_menu_target: None,
@@ -1667,7 +1684,11 @@ impl VetraWindow {
             nav_press_generation: 0,
             nav_hold_task: Rc::new(RefCell::new(None)),
             nav_history_menu_opening: false,
+            nav_history_menu_open_gen: 0,
             nav_history_menu_window: None,
+            closing_nav_history_menu_window: None,
+            nav_history_menu_hwnd: 0,
+            closing_nav_history_menu_hwnd: 0,
             nav_history_menu_context: None,
             nav_history_menu_closed_at: None,
             nav_history_cache: HashMap::new(),
@@ -1685,7 +1706,11 @@ impl VetraWindow {
             toolbar_fade_ghosts: Vec::new(),
             toolbar_item_fade_in: HashMap::new(),
             toolbar_context_menu_opening: false,
+            toolbar_context_menu_open_gen: 0,
             toolbar_context_menu_window: None,
+            closing_toolbar_context_menu_window: None,
+            toolbar_context_menu_hwnd: 0,
+            closing_toolbar_context_menu_hwnd: 0,
             customize_toolbar_bar_opening: false,
             customize_toolbar_bar_window: None,
             customize_toolbar_bar_hwnd: 0,

@@ -790,7 +790,7 @@ impl VetraWindow {
             return;
         }
         if key_canonical == "escape" && self.is_any_popup_menu_open(cx) {
-            self.close_all_popup_menus(cx);
+            self.dismiss_all_popup_menus(cx);
             cx.notify();
             return;
         }

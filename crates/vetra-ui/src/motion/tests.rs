@@ -1211,3 +1211,81 @@ fn inline_width_spring_mounts_at_target_then_morphs_smoothly_across_label_change
     now += Duration::from_secs(1);
     assert_eq!(ws.step(64.0, now, false), (64.0, true));
 }
+
+#[test]
+fn popup_motion_state_caps_first_frame_dt_across_swapchain_stalls_on_enter_and_exit() {
+    let t0 = Instant::now();
+    let mut motion = PopupMotionState::new(true);
+    assert_eq!(motion.opacity(), 0.0);
+    assert!(!motion.is_closing());
+
+    motion.begin_enter(t0);
+    // Simulate a 50ms DXGI swapchain/window setup delay before Frame 0 paints: Frame 0 must NOT
+    // leap straight to ~80% opacity (`m3_standard(50/140)`), preventing the 1-frame pop-in flash.
+    let f0 = motion.step(t0 + Duration::from_millis(50));
+    assert!(
+        f0.phase > 0.0 && f0.phase < 0.16 && f0.animating && !f0.should_close,
+        "first enter frame after setup stall must stay near start of curve, got {f0:?}"
+    );
+
+    let mut now = t0 + Duration::from_millis(50);
+    let mut prev = f0.phase;
+    let mut entered_settled = false;
+    for _ in 0..16 {
+        now += Duration::from_millis(16);
+        let f = motion.step(now);
+        assert!(
+            f.phase >= prev - 1e-4 && f.phase <= 1.0,
+            "enter phase must advance monotonically: prev={prev}, cur={f:?}"
+        );
+        prev = f.phase;
+        if !f.animating {
+            entered_settled = true;
+            assert!((f.phase - 1.0).abs() < 1e-4);
+            break;
+        }
+    }
+    assert!(entered_settled, "popup entrance must settle to 1.0");
+
+    // Simulate closing while opening a sibling popup blocks the UI thread for 45ms in `open_window`:
+    // the exiting popup must NOT skip half its 100ms fade-out before painting its first exit frame.
+    assert!(motion.begin_exit(now));
+    let e0 = motion.step(now + Duration::from_millis(45));
+    assert!(
+        e0.phase > 0.90 && e0.phase < 1.0 && e0.animating && !e0.should_close,
+        "first exit frame after sibling open_window stall must start near 1.0, got {e0:?}"
+    );
+
+    now += Duration::from_millis(45);
+    let mut prev_exit = e0.phase;
+    let mut exited = false;
+    for _ in 0..14 {
+        now += Duration::from_millis(16);
+        let f = motion.step(now);
+        assert!(
+            f.phase <= prev_exit + 1e-4 && f.phase >= 0.0,
+            "exit phase must decay monotonically: prev={prev_exit}, cur={f:?}"
+        );
+        prev_exit = f.phase;
+        if f.should_close {
+            exited = true;
+            assert!(f.phase.abs() < 1e-4 && !f.animating);
+            break;
+        }
+    }
+    assert!(exited, "popup exit must reach 0.0 and signal should_close");
+
+    // Mid-enter exit must decay smoothly from the partial phase without snapping to 1.0 or 0.0.
+    let mut mid = PopupMotionState::new(true);
+    mid.begin_enter(now);
+    let _ = mid.step(now + Duration::from_millis(8));
+    let m1 = mid.step(now + Duration::from_millis(24));
+    assert!(m1.phase > 0.20 && m1.phase < 0.75);
+    assert!(mid.begin_exit(now + Duration::from_millis(24)));
+    let me0 = mid.step(now + Duration::from_millis(32));
+    assert!(
+        me0.phase < m1.phase && me0.phase > m1.phase * 0.80 && !me0.should_close,
+        "mid-enter exit must start from partial phase {}, got {me0:?}",
+        m1.phase
+    );
+}

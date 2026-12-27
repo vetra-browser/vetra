@@ -330,14 +330,7 @@ impl VetraWindow {
             self.chrome_reveal_started_at = None;
             self.select_state.dismiss();
             self.address.blur();
-            self.close_address_suggestions(true, cx);
-            self.close_page_zoom_popup(true, cx);
-            if let Some(existing) = self.menu_window.take() {
-                let _ = existing.update(cx, |_, win, _| {
-                    remove_gpui_window_cleanly(win);
-                });
-            }
-            self.menu_popup_opening = false;
+            self.close_all_popup_menus(cx);
             if self.pointer_near_top {
                 self.pointer_near_top = false;
                 if self.settings.auto_hide_tabs {
@@ -1059,7 +1052,7 @@ impl VetraWindow {
                         let mut changed = false;
                         if self.address.focused {
                             self.address.blur();
-                            self.close_address_suggestions(true, cx);
+                            self.close_address_suggestions(false, cx);
                             changed = true;
                         }
                         if self.settings_search.focused {
@@ -1077,7 +1070,7 @@ impl VetraWindow {
                             changed = true;
                         }
                         if self.is_any_popup_menu_open(cx) {
-                            self.close_all_popup_menus(cx);
+                            self.dismiss_all_popup_menus(cx);
                             changed = true;
                         }
                         self.sync_engine_keyboard_focus_claim();

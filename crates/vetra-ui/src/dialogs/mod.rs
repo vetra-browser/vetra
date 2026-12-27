@@ -7,6 +7,7 @@ mod modal;
 mod page_menu;
 mod page_zoom;
 mod permission_prompt;
+mod popup_motion;
 mod toast;
 
 pub use address_suggestions::{
@@ -33,12 +34,13 @@ pub use js_dialog::{
     resolve_js_dialog_metrics_for_window,
 };
 pub use menus::{
-    MENU_POPUP_HEIGHT, MenuPopupView, MenuZoomState, NavHistoryDirection, NavHistoryMenuAction,
-    NavHistoryMenuEntry, NavHistoryMenuView, SubmenuEntry, SubmenuItemSpec, SubmenuPopupView,
-    TabContextAction, TabContextMenuFlags, TabContextMenuView, TabMoveWindowTarget,
-    TabSubmenuEvent, ToolbarContextMenuView, ToolbarReloadActionSpec, clamp_context_menu_origin,
-    clamp_submenu_origin, compute_nav_history_menu_height, measure_main_menu_width,
-    measure_nav_history_menu_width, measure_submenu_popup_width, measure_tab_context_menu_width,
+    MENU_POPUP_HEIGHT, MENU_POPUP_SLIDE_OFFSET_PX, MenuPopupView, MenuZoomState,
+    NavHistoryDirection, NavHistoryMenuAction, NavHistoryMenuEntry, NavHistoryMenuView,
+    SubmenuEntry, SubmenuItemSpec, SubmenuPopupView, TabContextAction, TabContextMenuFlags,
+    TabContextMenuView, TabMoveWindowTarget, TabSubmenuEvent, ToolbarContextMenuView,
+    ToolbarReloadActionSpec, clamp_context_menu_origin, clamp_submenu_origin,
+    compute_nav_history_menu_height, measure_main_menu_width, measure_nav_history_menu_width,
+    measure_submenu_popup_width, measure_tab_context_menu_width,
     measure_toolbar_context_menu_width, resolve_tab_context_menu_flags,
     resolve_tab_context_menu_hints, resolve_tab_move_submenu_hints, submenu_popup_height,
     tab_context_menu_height, tab_context_menu_move_row_top_y, toolbar_context_menu_height,

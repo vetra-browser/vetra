@@ -1281,6 +1281,147 @@ fn quiesce_removed_gpui_hwnd_absorbs_late_paint_resize_and_hittest_while_forward
 }
 
 #[test]
+fn popup_close_slots_preserve_in_flight_exit_on_redundant_animated_close() {
+    use super::{PopupCloseDisposition, advance_popup_close_slots};
+
+    let mut active = Some(10_u32);
+    let mut active_hwnd = 0x1000_usize;
+    let mut closing = None;
+    let mut closing_hwnd = 0_usize;
+    let mut tracked_hwnds = vec![0x1000_usize, 0x2000_usize];
+
+    // First animated close (e.g. `spawn_popup_dismiss_watcher` on mouse-down) moves active -> closing.
+    let first = advance_popup_close_slots(
+        &mut active,
+        &mut active_hwnd,
+        &mut closing,
+        &mut closing_hwnd,
+        &mut tracked_hwnds,
+        false,
+        true,
+    );
+    assert_eq!(
+        first,
+        PopupCloseDisposition::AnimateExit {
+            closing: 10,
+            replaced_closing: None,
+        }
+    );
+    assert_eq!(active, None);
+    assert_eq!(active_hwnd, 0);
+    assert_eq!(closing, Some(10));
+    assert_eq!(closing_hwnd, 0x1000);
+    assert_eq!(tracked_hwnds, vec![0x2000]);
+
+    // Second animated close milliseconds later (e.g. button `on_mouse_down` -> `dismiss_all_popup_menus`)
+    // MUST NOT destroy `closing`, preventing 1-frame snap flicker.
+    let second = advance_popup_close_slots(
+        &mut active,
+        &mut active_hwnd,
+        &mut closing,
+        &mut closing_hwnd,
+        &mut tracked_hwnds,
+        false,
+        true,
+    );
+    assert_eq!(
+        second,
+        PopupCloseDisposition::NothingToAnimate {
+            flushed_closing: None,
+        }
+    );
+    assert_eq!(closing, Some(10));
+    assert_eq!(closing_hwnd, 0x1000);
+
+    // An explicit immediate close (e.g. browser window teardown or resize) flushes `closing`.
+    let third = advance_popup_close_slots(
+        &mut active,
+        &mut active_hwnd,
+        &mut closing,
+        &mut closing_hwnd,
+        &mut tracked_hwnds,
+        true,
+        true,
+    );
+    assert_eq!(
+        third,
+        PopupCloseDisposition::NothingToAnimate {
+            flushed_closing: Some(10),
+        }
+    );
+    assert_eq!(closing, None);
+    assert_eq!(closing_hwnd, 0);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn hidden_popup_configure_resizes_frameless_offscreen_before_show() {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetClientRect, IsWindowVisible, WS_OVERLAPPEDWINDOW,
+    };
+
+    static CLASS_NAME: &[u16] = &[
+        b'S' as u16,
+        b't' as u16,
+        b'a' as u16,
+        b't' as u16,
+        b'i' as u16,
+        b'c' as u16,
+        0,
+    ];
+
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            CLASS_NAME.as_ptr(),
+            CLASS_NAME.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            100,
+            100,
+            300,
+            200,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert!(!hwnd.is_null());
+
+        super::configure_frameless_popup_menu_hwnd_hidden(
+            hwnd as usize,
+            240,
+            180,
+            252.0,
+            310.0,
+            1.0,
+            false,
+        );
+        assert_eq!(
+            IsWindowVisible(hwnd),
+            0,
+            "hidden configure must strip frame and resize client rect before revealing HWND"
+        );
+        let mut client = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        assert_ne!(GetClientRect(hwnd, &mut client), 0);
+        assert_eq!(
+            (client.right - client.left, client.bottom - client.top),
+            (252, 310)
+        );
+
+        super::show_noactivate_popup_hwnd(hwnd as usize, true, false);
+        assert_ne!(IsWindowVisible(hwnd), 0);
+
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[test]
 fn resolve_initial_window_placement_handles_multimonitor_dpi_taskbar_and_unplugged_display() {
     use super::{
         DisplayLayoutSnapshot, SavedWindowPlacement, WindowBounds, bounds, point, px,

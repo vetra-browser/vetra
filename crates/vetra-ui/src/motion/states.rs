@@ -1299,3 +1299,194 @@ impl InlineWidthSpringState {
         (target_w, true)
     }
 }
+
+/// Sampled per-frame channels for `WindowKind::PopUp` menu and anchored-panel transitions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PopupMotionFrame {
+    pub phase: f32,
+    pub animating: bool,
+    pub should_close: bool,
+}
+
+/// Frame-stepped entrance/exit controller for `WindowKind::PopUp` menus and anchored tool panels.
+///
+/// Caps the first rendered frame's `dt` (`<= 1/120s`) and per-frame `dt` (`<= 1/30s`) so synchronous
+/// Win32/DXGI swapchain setup or sibling `open_window` stalls never skip the initial fade-in or
+/// fade-out frames.
+#[derive(Clone, Debug)]
+pub struct PopupMotionState {
+    animations_enabled: bool,
+    entered: bool,
+    closing: bool,
+    phase: f32,
+    exit_from_phase: f32,
+    elapsed_s: f32,
+    animating: bool,
+    was_animating: bool,
+    updated_at: Instant,
+}
+
+impl PopupMotionState {
+    pub fn new(animations_enabled: bool) -> Self {
+        Self {
+            animations_enabled,
+            entered: !animations_enabled,
+            closing: false,
+            phase: if animations_enabled { 0.0 } else { 1.0 },
+            exit_from_phase: 1.0,
+            elapsed_s: 0.0,
+            animating: false,
+            was_animating: false,
+            updated_at: Instant::now(),
+        }
+    }
+
+    pub fn animations_enabled(&self) -> bool {
+        self.animations_enabled
+    }
+
+    pub fn is_entered(&self) -> bool {
+        self.entered
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing
+    }
+
+    pub fn opacity(&self) -> f32 {
+        if self.entered || self.closing {
+            self.phase.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    #[cfg(test)]
+    pub fn force_settled_open(&mut self) {
+        self.entered = true;
+        self.closing = false;
+        self.phase = 1.0;
+        self.elapsed_s = 0.0;
+        self.animating = false;
+        self.was_animating = false;
+    }
+
+    pub fn begin_enter(&mut self, now: Instant) {
+        self.entered = true;
+        if self.closing {
+            return;
+        }
+        self.elapsed_s = 0.0;
+        self.was_animating = false;
+        self.updated_at = now;
+        if self.animations_enabled {
+            self.phase = 0.0;
+            self.animating = true;
+        } else {
+            self.phase = 1.0;
+            self.animating = false;
+        }
+    }
+
+    /// Starts an animated exit from the current visible phase. Returns `true` when an animated
+    /// fade-out is active (which will emit `should_close = true` once settled), or `false` when
+    /// the popup can be removed immediately.
+    pub fn begin_exit(&mut self, now: Instant) -> bool {
+        if self.closing {
+            return self.animating;
+        }
+        self.closing = true;
+        if !self.animations_enabled || !self.entered || self.phase <= SPRING_SETTLE_EPSILON {
+            self.phase = 0.0;
+            self.elapsed_s = 0.0;
+            self.animating = false;
+            self.was_animating = false;
+            self.updated_at = now;
+            return false;
+        }
+        self.exit_from_phase = self.phase.clamp(0.0, 1.0);
+        self.elapsed_s = 0.0;
+        self.animating = true;
+        self.was_animating = false;
+        self.updated_at = now;
+        true
+    }
+
+    pub fn step(&mut self, now: Instant) -> PopupMotionFrame {
+        if !self.animations_enabled {
+            self.phase = if self.closing { 0.0 } else { 1.0 };
+            self.animating = false;
+            self.was_animating = false;
+            self.updated_at = now;
+            return PopupMotionFrame {
+                phase: self.phase,
+                animating: false,
+                should_close: self.closing,
+            };
+        }
+        if !self.animating {
+            self.updated_at = now;
+            return PopupMotionFrame {
+                phase: self.opacity(),
+                animating: false,
+                should_close: self.closing,
+            };
+        }
+
+        let raw_dt = now
+            .saturating_duration_since(self.updated_at)
+            .as_secs_f32()
+            .max(0.0);
+        let dt = if self.was_animating {
+            raw_dt.min(1.0 / 30.0)
+        } else {
+            raw_dt.min(1.0 / 120.0)
+        };
+        self.updated_at = now;
+        self.elapsed_s += dt;
+        if dt > 0.0 {
+            self.was_animating = true;
+        }
+
+        if self.closing {
+            let dur = super::curves::POPUP_EXIT_DURATION.as_secs_f32().max(0.001);
+            let raw = (self.elapsed_s / dur).clamp(0.0, 1.0);
+            let eased = super::curves::m3_emphasized_accelerate(raw);
+            self.phase = (self.exit_from_phase * (1.0 - eased)).clamp(0.0, 1.0);
+            if raw >= 1.0 || self.phase <= SPRING_SETTLE_EPSILON {
+                self.phase = 0.0;
+                self.animating = false;
+                self.was_animating = false;
+                return PopupMotionFrame {
+                    phase: 0.0,
+                    animating: false,
+                    should_close: true,
+                };
+            }
+            PopupMotionFrame {
+                phase: self.phase,
+                animating: true,
+                should_close: false,
+            }
+        } else {
+            let dur = super::curves::POPUP_ENTER_DURATION.as_secs_f32().max(0.001);
+            let raw = (self.elapsed_s / dur).clamp(0.0, 1.0);
+            self.phase = super::curves::m3_standard(raw).clamp(0.0, 1.0);
+            if raw >= 1.0 {
+                self.phase = 1.0;
+                self.animating = false;
+                self.was_animating = false;
+                return PopupMotionFrame {
+                    phase: 1.0,
+                    animating: false,
+                    should_close: false,
+                };
+            }
+            PopupMotionFrame {
+                phase: self.phase,
+                animating: true,
+                should_close: false,
+            }
+        }
+    }
+}

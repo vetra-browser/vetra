@@ -82,6 +82,7 @@ fn configure_popup_hwnd_common(
     height_logical: f32,
     scale_factor: f32,
     background_test: bool,
+    show_window: bool,
 ) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Dwm::{
@@ -184,15 +185,17 @@ fn configure_popup_hwnd_common(
             );
         }
 
-        if matches!(kind, PopupHwndKind::OwnedModalDialog { .. }) {
-            let border_none = DWMWA_COLOR_NONE;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_BORDER_COLOR as u32,
-                (&raw const border_none).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-        }
+        // Strip Windows 11's opaque `#454545` 1px outer DWM frame across all GPUI `WindowKind::PopUp`
+        // menus, panels, modals, and drag ghosts: every popup paints its own 1px GPUI border that
+        // fades smoothly with `.opacity(phase)`, whereas the default DWM border flashes at 100%
+        // opacity on Frame 0 and lingers until `DestroyWindow`.
+        let border_none = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            (&raw const border_none).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
 
         let s = if scale_factor.is_finite() && scale_factor > 0.01 {
             scale_factor
@@ -215,6 +218,7 @@ fn configure_popup_hwnd_common(
             return;
         }
 
+        let show_flag = if show_window { SWP_SHOWWINDOW } else { 0 };
         match kind {
             PopupHwndKind::FramelessMenu => {
                 let _ = SetWindowPos(
@@ -224,7 +228,7 @@ fn configure_popup_hwnd_common(
                     target_y_px,
                     w_px,
                     h_px,
-                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED | show_flag,
                 );
             }
             PopupHwndKind::OwnedFloatingPanel { .. } => {
@@ -235,7 +239,7 @@ fn configure_popup_hwnd_common(
                     target_y_px,
                     w_px,
                     h_px,
-                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED | show_flag,
                 );
             }
             PopupHwndKind::OwnedModalDialog { .. } => {
@@ -280,11 +284,11 @@ fn configure_popup_hwnd_common(
     }
 }
 
-/// Converts a `WindowKind::PopUp` window created by `gpui_platform_windows 0.3` (which uses
-/// `WS_OVERLAPPED` and leaves an invisible 16x39px non-client frame) into a true frameless
-/// `WS_POPUP` menu with `WS_EX_NOACTIVATE` + `MA_NOACTIVATE`, placed 1:1 at device-pixel bounds.
+/// Strips `WS_OVERLAPPED` frame bits and sizes/places a frameless `WS_POPUP` menu while keeping it
+/// hidden so GPUI's `WM_SIZE` DXGI swapchain resize completes off-screen before Frame 0 is staged
+/// and revealed via `show_noactivate_popup_hwnd`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn configure_frameless_popup_menu_hwnd(
+pub(crate) fn configure_frameless_popup_menu_hwnd_hidden(
     hwnd_raw: usize,
     target_x_px: i32,
     target_y_px: i32,
@@ -303,6 +307,7 @@ pub(crate) fn configure_frameless_popup_menu_hwnd(
         height_logical,
         scale_factor,
         background_test,
+        false,
     );
     #[cfg(not(target_os = "windows"))]
     let _ = (
@@ -340,6 +345,7 @@ pub(crate) fn configure_owned_floating_panel_hwnd(
         height_logical,
         scale_factor,
         background_test,
+        true,
     );
     #[cfg(not(target_os = "windows"))]
     let _ = (
@@ -352,6 +358,78 @@ pub(crate) fn configure_owned_floating_panel_hwnd(
         scale_factor,
         background_test,
     );
+}
+
+/// Strips `WS_OVERLAPPED` frame bits and sizes/places an owned floating tool panel while keeping
+/// it hidden so GPUI's `WM_SIZE` DXGI swapchain resize finishes off-screen before `begin_enter`
+/// stages Frame 0 and `show_noactivate_popup_hwnd` reveals it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn configure_owned_floating_panel_hwnd_hidden(
+    hwnd_raw: usize,
+    owner_hwnd_raw: usize,
+    target_x_px: i32,
+    target_y_px: i32,
+    width_logical: f32,
+    height_logical: f32,
+    scale_factor: f32,
+    background_test: bool,
+) {
+    #[cfg(target_os = "windows")]
+    configure_popup_hwnd_common(
+        hwnd_raw,
+        PopupHwndKind::OwnedFloatingPanel { owner_hwnd_raw },
+        target_x_px,
+        target_y_px,
+        width_logical,
+        height_logical,
+        scale_factor,
+        background_test,
+        false,
+    );
+    #[cfg(not(target_os = "windows"))]
+    let _ = (
+        hwnd_raw,
+        owner_hwnd_raw,
+        target_x_px,
+        target_y_px,
+        width_logical,
+        height_logical,
+        scale_factor,
+        background_test,
+    );
+}
+
+/// Reveals an already-configured `NOACTIVATE` popup menu or owned floating panel in place and
+/// flushes Frame 0 via `UpdateWindow` without stealing focus or triggering another resize.
+pub(crate) fn show_noactivate_popup_hwnd(hwnd_raw: usize, topmost: bool, background_test: bool) {
+    #[cfg(target_os = "windows")]
+    if !background_test && hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HWND_TOP, HWND_TOPMOST, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SetWindowPos,
+        };
+
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 && !is_hwnd_quiesced_for_removal(hwnd) {
+                let z_order = if topmost { HWND_TOPMOST } else { HWND_TOP };
+                let _ = SetWindowPos(
+                    hwnd,
+                    z_order,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = UpdateWindow(hwnd);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (hwnd_raw, topmost, background_test);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -375,6 +453,7 @@ pub(crate) fn configure_owned_modal_dialog_hwnd(
         height_logical,
         scale_factor,
         background_test,
+        false,
     );
     #[cfg(not(target_os = "windows"))]
     let _ = (
@@ -470,6 +549,7 @@ pub(crate) fn configure_drag_ghost_hwnd(
         height_logical,
         scale_factor,
         background_test,
+        true,
     );
     #[cfg(not(target_os = "windows"))]
     let _ = (

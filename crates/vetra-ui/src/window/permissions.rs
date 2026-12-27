@@ -570,7 +570,7 @@ impl VetraWindow {
                     } else {
                         ty
                     };
-                    configure_owned_floating_panel_hwnd(
+                    configure_owned_floating_panel_hwnd_hidden(
                         popup_hwnd,
                         parent_hwnd_raw,
                         tx,
@@ -581,9 +581,11 @@ impl VetraWindow {
                         bg_test,
                     );
                 }
-                let _ = handle.update(cx, |view, _, cx| {
+                let _ = handle.update(cx, |view, win, cx| {
                     view.begin_enter(popup_hwnd, final_tx, final_ty, sf, cx);
+                    win.refresh();
                 });
+                show_noactivate_popup_hwnd(popup_hwnd, false, bg_test);
             }
             Err(_) => {
                 let _ = this.update(cx, |view, _| {
@@ -606,63 +608,63 @@ impl VetraWindow {
         self.permission_prompt.opening = false;
         self.permission_prompt.displayed = None;
 
-        let old_hwnd = self.permission_prompt.hwnd;
-        self.permission_prompt.hwnd = 0;
-        if old_hwnd != 0 {
-            self.active_popup_hwnds.retain(|&h| h != old_hwnd);
-        }
-
-        if let Some(prev_closing) = self.permission_prompt.closing_window.take() {
-            let prev_hwnd = self.permission_prompt.closing_hwnd;
-            self.permission_prompt.closing_hwnd = 0;
-            if prev_hwnd != 0 {
-                self.active_popup_hwnds.retain(|&h| h != prev_hwnd);
+        match advance_popup_close_slots(
+            &mut self.permission_prompt.window,
+            &mut self.permission_prompt.hwnd,
+            &mut self.permission_prompt.closing_window,
+            &mut self.permission_prompt.closing_hwnd,
+            &mut self.active_popup_hwnds,
+            immediate,
+            self.settings.animations,
+        ) {
+            PopupCloseDisposition::NothingToAnimate { flushed_closing } => {
+                if let Some(prev) = flushed_closing {
+                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                }
             }
-            let _ = prev_closing.update(cx, |_, win, _| {
-                remove_gpui_window_cleanly(win);
-            });
-        }
-
-        let Some(existing) = self.permission_prompt.window.take() else {
-            return;
-        };
-
-        if immediate || !self.settings.animations {
-            let _ = existing.update(cx, |_, win, _| {
-                remove_gpui_window_cleanly(win);
-            });
-            return;
-        }
-
-        self.bump_animation_pacing();
-        self.permission_prompt.closing_window = Some(existing);
-        self.permission_prompt.closing_hwnd = old_hwnd;
-        if old_hwnd != 0 && !self.active_popup_hwnds.contains(&old_hwnd) {
-            self.active_popup_hwnds.push(old_hwnd);
-        }
-        let weak_self = cx.entity().downgrade();
-        let on_done = Rc::new(move |app: &mut App| {
-            let weak = weak_self.clone();
-            app.spawn(async move |cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    if view.permission_prompt.closing_window == Some(existing) {
-                        view.permission_prompt.closing_window = None;
-                        let ch = view.permission_prompt.closing_hwnd;
-                        view.permission_prompt.closing_hwnd = 0;
-                        if ch != 0 {
-                            view.active_popup_hwnds.retain(|&h| h != ch);
-                        }
-                    }
-                    let _ = existing.update(cx, |_, win, _| {
-                        remove_gpui_window_cleanly(win);
-                    });
+            PopupCloseDisposition::CloseImmediate {
+                active,
+                flushed_closing,
+            } => {
+                if let Some(prev) = flushed_closing {
+                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                }
+                let _ = active.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+            }
+            PopupCloseDisposition::AnimateExit {
+                closing,
+                replaced_closing,
+            } => {
+                if let Some(prev) = replaced_closing {
+                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                }
+                self.bump_animation_pacing();
+                let weak_self = cx.entity().downgrade();
+                let on_done = Rc::new(move |app: &mut App| {
+                    let weak = weak_self.clone();
+                    app.spawn(async move |cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            if view.permission_prompt.closing_window == Some(closing) {
+                                view.permission_prompt.closing_window = None;
+                                let ch = view.permission_prompt.closing_hwnd;
+                                view.permission_prompt.closing_hwnd = 0;
+                                if ch != 0 {
+                                    view.active_popup_hwnds.retain(|&h| h != ch);
+                                }
+                            }
+                            let _ = closing.update(cx, |_, win, _| {
+                                remove_gpui_window_cleanly(win);
+                            });
+                        });
+                    })
+                    .detach();
                 });
-            })
-            .detach();
-        });
-        let _ = existing.update(cx, |view, _, cx| {
-            view.begin_exit(on_done, cx);
-        });
+                let _ = closing.update(cx, |view, win, cx| {
+                    view.begin_exit(on_done, cx);
+                    win.refresh();
+                });
+            }
+        }
     }
 
     pub(super) fn respond_active_permission_prompt(
@@ -1098,7 +1100,7 @@ impl VetraWindow {
                 == PermissionDecision::Allow
         };
 
-        self.close_all_popup_menus(cx);
+        self.dismiss_all_popup_menus(cx);
 
         let parent_bounds = window.bounds();
         let area_bounds = window
@@ -1280,7 +1282,7 @@ impl VetraWindow {
                     } else {
                         ty
                     };
-                    configure_owned_floating_panel_hwnd(
+                    configure_owned_floating_panel_hwnd_hidden(
                         popup_hwnd,
                         parent_hwnd_raw,
                         tx,
@@ -1291,9 +1293,11 @@ impl VetraWindow {
                         bg_test,
                     );
                 }
-                let _ = handle.update(cx, |view, _, cx| {
+                let _ = handle.update(cx, |view, win, cx| {
                     view.begin_enter(popup_hwnd, final_tx, final_ty, sf, cx);
+                    win.refresh();
                 });
+                show_noactivate_popup_hwnd(popup_hwnd, false, bg_test);
             }
             Err(_) => {
                 let _ = this.update(cx, |view, _| {
@@ -1312,60 +1316,63 @@ impl VetraWindow {
         self.blocked_popups.opening = false;
         self.blocked_popups.displayed_tab = None;
 
-        let old_hwnd = self.blocked_popups.hwnd;
-        self.blocked_popups.hwnd = 0;
-        if old_hwnd != 0 {
-            self.active_popup_hwnds.retain(|&h| h != old_hwnd);
-        }
-
-        if let Some(prev_closing) = self.blocked_popups.closing_window.take() {
-            let prev_hwnd = self.blocked_popups.closing_hwnd;
-            self.blocked_popups.closing_hwnd = 0;
-            if prev_hwnd != 0 {
-                self.active_popup_hwnds.retain(|&h| h != prev_hwnd);
+        match advance_popup_close_slots(
+            &mut self.blocked_popups.window,
+            &mut self.blocked_popups.hwnd,
+            &mut self.blocked_popups.closing_window,
+            &mut self.blocked_popups.closing_hwnd,
+            &mut self.active_popup_hwnds,
+            immediate,
+            self.settings.animations,
+        ) {
+            PopupCloseDisposition::NothingToAnimate { flushed_closing } => {
+                if let Some(prev) = flushed_closing {
+                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                }
             }
-            let _ = prev_closing.update(cx, |_, win, _| {
-                remove_gpui_window_cleanly(win);
-            });
-        }
-
-        let Some(existing) = self.blocked_popups.window.take() else {
-            return;
-        };
-
-        if immediate || !self.settings.animations {
-            let _ = existing.update(cx, |_, win, _| {
-                remove_gpui_window_cleanly(win);
-            });
-            return;
-        }
-
-        self.bump_animation_pacing();
-        self.blocked_popups.closing_window = Some(existing);
-        self.blocked_popups.closing_hwnd = old_hwnd;
-        let weak_self = cx.entity().downgrade();
-        let on_done = Rc::new(move |app: &mut App| {
-            let weak = weak_self.clone();
-            app.spawn(async move |cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    if view.blocked_popups.closing_window == Some(existing) {
-                        view.blocked_popups.closing_window = None;
-                        let ch = view.blocked_popups.closing_hwnd;
-                        view.blocked_popups.closing_hwnd = 0;
-                        if ch != 0 {
-                            view.active_popup_hwnds.retain(|&h| h != ch);
-                        }
-                    }
-                    let _ = existing.update(cx, |_, win, _| {
-                        remove_gpui_window_cleanly(win);
-                    });
+            PopupCloseDisposition::CloseImmediate {
+                active,
+                flushed_closing,
+            } => {
+                if let Some(prev) = flushed_closing {
+                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                }
+                let _ = active.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+            }
+            PopupCloseDisposition::AnimateExit {
+                closing,
+                replaced_closing,
+            } => {
+                if let Some(prev) = replaced_closing {
+                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                }
+                self.bump_animation_pacing();
+                let weak_self = cx.entity().downgrade();
+                let on_done = Rc::new(move |app: &mut App| {
+                    let weak = weak_self.clone();
+                    app.spawn(async move |cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            if view.blocked_popups.closing_window == Some(closing) {
+                                view.blocked_popups.closing_window = None;
+                                let ch = view.blocked_popups.closing_hwnd;
+                                view.blocked_popups.closing_hwnd = 0;
+                                if ch != 0 {
+                                    view.active_popup_hwnds.retain(|&h| h != ch);
+                                }
+                            }
+                            let _ = closing.update(cx, |_, win, _| {
+                                remove_gpui_window_cleanly(win);
+                            });
+                        });
+                    })
+                    .detach();
                 });
-            })
-            .detach();
-        });
-        let _ = existing.update(cx, |view, _, cx| {
-            view.begin_exit(on_done, cx);
-        });
+                let _ = closing.update(cx, |view, win, cx| {
+                    view.begin_exit(on_done, cx);
+                    win.refresh();
+                });
+            }
+        }
     }
 
     pub(super) fn open_popup_browser_window(

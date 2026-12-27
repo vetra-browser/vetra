@@ -713,14 +713,14 @@ impl VetraWindow {
                     let mut changed = false;
                     if this.address.focused {
                         this.address.blur();
-                        this.close_address_suggestions(true, cx);
+                        this.close_address_suggestions(false, cx);
                         changed = true;
                     }
                     if this.select_state.dismiss() {
                         changed = true;
                     }
                     if this.is_any_popup_menu_open(cx) {
-                        this.close_all_popup_menus(cx);
+                        this.dismiss_all_popup_menus(cx);
                         changed = true;
                     }
                     if changed {
@@ -835,9 +835,8 @@ impl VetraWindow {
             return false;
         };
 
-        self.close_all_popup_menus(cx);
+        self.dismiss_all_popup_menus(cx);
         self.select_state.dismiss();
-        self.close_address_suggestions(true, cx);
 
         let new_anchor = (
             geom.target_x_px,
@@ -925,9 +924,8 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_all_popup_menus(cx);
+        self.dismiss_all_popup_menus(cx);
         self.select_state.dismiss();
-        self.close_address_suggestions(true, cx);
 
         let reduce_motion = !self.settings.animations;
         let pos_mode = self.settings.page_dialog_position;

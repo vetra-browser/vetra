@@ -108,8 +108,9 @@ impl VetraWindow {
             });
         }
         self.page_context_menu.closing_submenu_hwnd = old_hwnd;
-        let _ = existing.update(cx, |view, _win, cx| {
+        let _ = existing.update(cx, |view, win, cx| {
             view.begin_close(cx);
+            win.refresh();
         });
         self.bump_animation_pacing();
         cx.spawn(async move |this, cx| {
@@ -164,8 +165,9 @@ impl VetraWindow {
             });
         }
         self.page_context_menu.closing_hwnd = old_hwnd;
-        let _ = existing.update(cx, |view, _win, cx| {
+        let _ = existing.update(cx, |view, win, cx| {
             view.begin_close(cx);
+            win.refresh();
         });
         self.bump_animation_pacing();
         cx.spawn(async move |this, cx| {
@@ -404,7 +406,7 @@ impl VetraWindow {
                     area_right as f32,
                     area_bottom as f32,
                 );
-                configure_frameless_popup_menu_hwnd(
+                configure_frameless_popup_menu_hwnd_hidden(
                     submenu_hwnd,
                     final_x_px.round() as i32,
                     final_y_px.round() as i32,
@@ -417,6 +419,7 @@ impl VetraWindow {
                     win.refresh();
                     cx.notify();
                 });
+                show_noactivate_popup_hwnd(submenu_hwnd, true, bg_test);
                 let _ = this.update(cx, |view, cx| {
                     view.page_context_menu.submenu_opening = false;
                     if !view.is_page_context_menu_open(cx)
@@ -492,8 +495,7 @@ impl VetraWindow {
             self.shortcut_edit = ShortcutEditState::Idle;
         }
         self.select_state.dismiss();
-        self.close_all_popup_menus(cx);
-        self.flush_closing_page_popups(cx);
+        self.dismiss_all_popup_menus(cx);
 
         let parent_bounds = window.bounds();
         let area_bounds = window
@@ -586,7 +588,7 @@ impl VetraWindow {
             let weak = weak_dismiss.clone();
             app.spawn(async move |cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.close_all_popup_menus(cx);
+                    this.dismiss_all_popup_menus(cx);
                 });
             })
             .detach();
@@ -671,7 +673,7 @@ impl VetraWindow {
                         (clamped_y * sf).round() as i32,
                     )
                 };
-                configure_frameless_popup_menu_hwnd(
+                configure_frameless_popup_menu_hwnd_hidden(
                     popup_hwnd,
                     target_x_px,
                     target_y_px,
@@ -684,6 +686,7 @@ impl VetraWindow {
                     win.refresh();
                     cx.notify();
                 });
+                show_noactivate_popup_hwnd(popup_hwnd, true, bg_test);
                 let _ = this.update(cx, |view, cx| {
                     if view.page_context_menu.open_gen != open_gen {
                         let _ = handle.update(cx, |_, win, _| {
@@ -736,11 +739,11 @@ impl VetraWindow {
             let _ = self
                 .engine
                 .execute_context_menu_command(tab_id, req.menu_id, cmd);
-            self.close_all_popup_menus(cx);
+            self.dismiss_all_popup_menus(cx);
             return;
         }
 
-        self.close_all_popup_menus(cx);
+        self.dismiss_all_popup_menus(cx);
         self.execute_browser_page_menu_action(tab_id, &req, action, main_window, cx);
     }
 

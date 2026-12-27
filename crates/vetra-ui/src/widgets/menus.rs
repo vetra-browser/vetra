@@ -642,6 +642,7 @@ pub struct PopupShell {
     focus_handle: FocusHandle,
     close_on_escape: bool,
     closing: bool,
+    animate: bool,
     enter_offset_x: f32,
     enter_offset_y: f32,
     palette: UiPalette,
@@ -656,6 +657,7 @@ impl PopupShell {
             focus_handle,
             close_on_escape: true,
             closing: false,
+            animate: true,
             enter_offset_x: 0.0,
             enter_offset_y: -4.0,
             palette: UiPalette::default(),
@@ -672,6 +674,11 @@ impl PopupShell {
 
     pub fn closing(mut self, closing: bool) -> Self {
         self.closing = closing;
+        self
+    }
+
+    pub fn animate(mut self, enabled: bool) -> Self {
+        self.animate = enabled;
         self
     }
 
@@ -763,42 +770,49 @@ impl RenderOnce for PopupShell {
         let enter_offset_x = self.enter_offset_x;
         let enter_offset_y = self.enter_offset_y;
         let closing = self.closing;
+        let animate = self.animate;
         let content_base = div().w_full().flex().flex_col().children(children);
-        let content = if closing {
-            content_base.with_animation(
-                "popup-shell-content-exit",
-                Animation::new(POPUP_EXIT_DURATION).with_easing(m3_emphasized_accelerate),
-                move |el, t| {
-                    let el = if enter_offset_x != 0.0 {
-                        el.ml(px(enter_offset_x * t))
-                    } else {
-                        el
-                    };
-                    if enter_offset_y != 0.0 {
-                        el.mt(px(enter_offset_y * t))
-                    } else {
-                        el
-                    }
-                },
-            )
+        let content = if !animate {
+            content_base.into_any_element()
+        } else if closing {
+            content_base
+                .with_animation(
+                    "popup-shell-content-exit",
+                    Animation::new(POPUP_EXIT_DURATION).with_easing(m3_emphasized_accelerate),
+                    move |el, t| {
+                        let el = if enter_offset_x != 0.0 {
+                            el.ml(px(enter_offset_x * t))
+                        } else {
+                            el
+                        };
+                        if enter_offset_y != 0.0 {
+                            el.mt(px(enter_offset_y * t))
+                        } else {
+                            el
+                        }
+                    },
+                )
+                .into_any_element()
         } else {
-            content_base.with_animation(
-                "popup-shell-content-enter",
-                Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
-                move |el, t| {
-                    let rem = 1.0 - t;
-                    let el = if enter_offset_x != 0.0 {
-                        el.ml(px(enter_offset_x * rem))
-                    } else {
-                        el
-                    };
-                    if enter_offset_y != 0.0 {
-                        el.mt(px(enter_offset_y * rem))
-                    } else {
-                        el
-                    }
-                },
-            )
+            content_base
+                .with_animation(
+                    "popup-shell-content-enter",
+                    Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
+                    move |el, t| {
+                        let rem = 1.0 - t;
+                        let el = if enter_offset_x != 0.0 {
+                            el.ml(px(enter_offset_x * rem))
+                        } else {
+                            el
+                        };
+                        if enter_offset_y != 0.0 {
+                            el.mt(px(enter_offset_y * rem))
+                        } else {
+                            el
+                        }
+                    },
+                )
+                .into_any_element()
         };
 
         let scroll_handle = self.scroll_handle;
@@ -897,18 +911,22 @@ impl RenderOnce for PopupShell {
                 .inset_0(),
             );
         }
-        if closing {
+        if !animate {
+            root.into_any_element()
+        } else if closing {
             root.with_animation(
                 "popup-shell-exit",
                 Animation::new(POPUP_EXIT_DURATION).with_easing(m3_emphasized_accelerate),
                 |el, t| el.opacity(1.0 - t),
             )
+            .into_any_element()
         } else {
             root.with_animation(
                 "popup-shell-enter",
                 Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
                 |el, t| el.opacity(t),
             )
+            .into_any_element()
         }
     }
 }

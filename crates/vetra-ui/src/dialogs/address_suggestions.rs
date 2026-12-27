@@ -8,9 +8,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::motion::{
-    InteractiveMotion, POPUP_ENTER_DURATION, POPUP_EXIT_DURATION, apply_press_tint,
-    effects_fast_spring, lerp_hsla, lerp_optional_hsla, m3_emphasized_accelerate, m3_standard,
-    spring_for_duration_ms,
+    InteractiveMotion, PopupMotionState, apply_press_tint, effects_fast_spring, lerp_hsla,
+    lerp_optional_hsla, spring_for_duration_ms,
 };
 use crate::platform::sync_popup_hwnd_rect;
 use crate::widgets::{
@@ -93,11 +92,7 @@ pub struct AddressSuggestionsPopupView {
     selected_index: Option<usize>,
     delete_hint: Option<SharedString>,
     animations_enabled: bool,
-    entered: bool,
-    closing: bool,
-    phase: f32,
-    exit_from_phase: f32,
-    anim_started_at: Option<Instant>,
+    phase_motion: PopupMotionState,
     width_logical: f32,
     frozen_close_height_px: Option<f32>,
     was_animating_springs: bool,
@@ -153,11 +148,7 @@ impl AddressSuggestionsPopupView {
             selected_index,
             delete_hint,
             animations_enabled,
-            entered: !animations_enabled,
-            closing: false,
-            phase: if animations_enabled { 0.0 } else { 1.0 },
-            exit_from_phase: 1.0,
-            anim_started_at: None,
+            phase_motion: PopupMotionState::new(animations_enabled),
             width_logical: width_logical.max(ADDRESS_SUGGESTIONS_MIN_WIDTH_PX),
             frozen_close_height_px: None,
             was_animating_springs: false,
@@ -209,9 +200,8 @@ impl AddressSuggestionsPopupView {
         if scale_factor.is_finite() && scale_factor > 0.01 {
             self.scale_factor = scale_factor;
         }
-        if !self.entered {
+        if !self.phase_motion.is_entered() {
             let now = Instant::now();
-            self.entered = true;
             self.last_motion_step = now;
             let initial_y_px = if self.animations_enabled {
                 target_y_px
@@ -224,13 +214,7 @@ impl AddressSuggestionsPopupView {
                 .round()
                 .max(1.0) as i32;
             self.last_synced_rect_px = Some((target_x_px, initial_y_px, w_px, h_px));
-            if self.animations_enabled {
-                self.phase = 0.0;
-                self.anim_started_at = Some(now);
-            } else {
-                self.phase = 1.0;
-                self.anim_started_at = None;
-            }
+            self.phase_motion.begin_enter(now);
             cx.notify();
         }
     }
@@ -265,11 +249,10 @@ impl AddressSuggestionsPopupView {
         width_logical: f32,
     ) {
         self.selected_index = selected_index;
-        self.closing = false;
         self.frozen_close_height_px = None;
         self.width_logical = width_logical.max(ADDRESS_SUGGESTIONS_MIN_WIDTH_PX);
 
-        let animate = self.animations_enabled && self.entered;
+        let animate = self.animations_enabled && self.phase_motion.is_entered();
         if !animate {
             self.collapsing_rows.clear();
             let mut prev_ids: HashMap<String, VecDeque<u64>> = HashMap::new();
@@ -444,55 +427,34 @@ impl AddressSuggestionsPopupView {
     }
 
     pub fn begin_close(&mut self, cx: &mut Context<Self>) {
-        if !self.closing {
+        if !self.phase_motion.is_closing() {
             self.frozen_close_height_px = Some(self.current_popup_height_logical());
-            self.closing = true;
-            self.exit_from_phase = self.phase.clamp(0.0, 1.0);
-            self.anim_started_at = self.animations_enabled.then(Instant::now);
+            let _ = self.phase_motion.begin_exit(Instant::now());
             cx.notify();
         }
     }
 
     fn step_motion_at(&mut self, now: Instant) -> (f32, bool) {
         if !self.animations_enabled {
-            self.phase = if self.closing { 0.0 } else { 1.0 };
+            let phase = if self.phase_motion.is_closing() {
+                0.0
+            } else {
+                1.0
+            };
             self.collapsing_rows.clear();
             self.was_animating_springs = false;
             self.last_motion_step = now;
-            return (self.phase, false);
+            return (phase, false);
         }
-        if !self.entered && !self.closing {
-            self.phase = 0.0;
+        if !self.phase_motion.is_entered() && !self.phase_motion.is_closing() {
             self.was_animating_springs = false;
             self.last_motion_step = now;
             return (0.0, false);
         }
 
-        let mut phase_animating = false;
-        if let Some(started_at) = self.anim_started_at {
-            let elapsed = now.saturating_duration_since(started_at).as_secs_f32();
-            if self.closing {
-                let dur = POPUP_EXIT_DURATION.as_secs_f32().max(0.001);
-                let raw = (elapsed / dur).clamp(0.0, 1.0);
-                let eased = m3_emphasized_accelerate(raw);
-                self.phase = (self.exit_from_phase * (1.0 - eased)).clamp(0.0, 1.0);
-                if raw < 1.0 {
-                    phase_animating = true;
-                } else {
-                    self.anim_started_at = None;
-                }
-            } else {
-                let dur = POPUP_ENTER_DURATION.as_secs_f32().max(0.001);
-                let raw = (elapsed / dur).clamp(0.0, 1.0);
-                let eased = m3_standard(raw);
-                self.phase = eased.clamp(0.0, 1.0);
-                if raw < 1.0 {
-                    phase_animating = true;
-                } else {
-                    self.anim_started_at = None;
-                }
-            }
-        }
+        let phase_frame = self.phase_motion.step(now);
+        let phase = phase_frame.phase;
+        let phase_animating = phase_frame.animating;
 
         let raw_dt = now
             .saturating_duration_since(self.last_motion_step)
@@ -506,7 +468,7 @@ impl AddressSuggestionsPopupView {
         self.last_motion_step = now;
 
         let mut springs_animating = false;
-        if !self.closing {
+        if !self.phase_motion.is_closing() {
             let row_cfg =
                 spring_for_duration_ms(LIST_ROW_SPRING_MS, 1.0).unwrap_or_else(effects_fast_spring);
 
@@ -555,14 +517,16 @@ impl AddressSuggestionsPopupView {
 
         self.was_animating_springs = springs_animating && dt > 0.0;
         let animating = phase_animating || springs_animating;
-        (self.phase, animating)
+        (phase, animating)
     }
 
     fn step_motion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> f32 {
         let now = Instant::now();
         let (phase, animating) = self.step_motion_at(now);
 
-        if self.popup_hwnd != 0 && (self.entered || self.closing) {
+        if self.popup_hwnd != 0
+            && (self.phase_motion.is_entered() || self.phase_motion.is_closing())
+        {
             let y_offset_logical = -ADDRESS_SUGGESTIONS_SLIDE_OFFSET_PX * (1.0 - phase);
             let x_px = self.target_x_px;
             let y_px = self.target_y_px + (y_offset_logical * self.scale_factor).round() as i32;
@@ -746,7 +710,7 @@ impl Render for AddressSuggestionsPopupView {
         let palette = self.palette;
         let selected_index = self.selected_index;
         let delete_hint = self.delete_hint.clone();
-        let closing = self.closing;
+        let closing = self.phase_motion.is_closing();
         let live_count = self.rows.len();
 
         let mut rows_col = div().size_full().overflow_hidden().flex().flex_col();
@@ -972,8 +936,7 @@ mod tests {
             Rc::new(|_, _, _| {}),
             Rc::new(|_, _| {}),
         );
-        view.entered = true;
-        view.phase = 1.0;
+        view.phase_motion.force_settled_open();
         view
     }
 

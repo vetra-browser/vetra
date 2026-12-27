@@ -9,6 +9,7 @@ use vetra_core::{
     can_step_page_zoom_in, can_step_page_zoom_out, format_zoom_percent,
 };
 
+use super::popup_motion::{PopupAppCallback, PopupWindowMotion};
 use crate::motion::{InteractiveMotion, apply_press_tint, effects_fast_spring, lerp_optional_hsla};
 use crate::widgets::{
     IconButton, IconGlyph, MENU_DIVIDER_HEIGHT_PX, MENU_DIVIDER_MARGIN_Y_PX, MENU_ITEM_HEIGHT_PX,
@@ -19,6 +20,7 @@ use crate::widgets::{
 };
 
 pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(10, 4);
+pub const MENU_POPUP_SLIDE_OFFSET_PX: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MenuZoomState {
@@ -251,6 +253,8 @@ pub fn compute_nav_history_menu_height(entry_count: usize) -> f32 {
     menu_popup_height(history_rows + 1, 1)
 }
 
+type MenuPopupCallback = PopupAppCallback;
+
 pub struct MenuPopupView {
     focus_handle: FocusHandle,
     palette: UiPalette,
@@ -264,18 +268,20 @@ pub struct MenuPopupView {
     restart_hint: Option<SharedString>,
     exit_hint: Option<SharedString>,
     customizing_toolbar: bool,
-    on_new_window: Rc<dyn Fn(&mut App)>,
-    on_new_anonymous_window: Rc<dyn Fn(&mut App)>,
-    on_zoom_out: Rc<dyn Fn(&mut App)>,
-    on_zoom_in: Rc<dyn Fn(&mut App)>,
-    on_zoom_reset: Rc<dyn Fn(&mut App)>,
-    on_close_window: Rc<dyn Fn(&mut App)>,
-    on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
-    on_open_history: Rc<dyn Fn(&mut App)>,
-    on_open_settings: Rc<dyn Fn(&mut App)>,
-    on_open_about: Rc<dyn Fn(&mut App)>,
-    on_restart: Rc<dyn Fn(&mut App)>,
-    on_exit: Rc<dyn Fn(&mut App)>,
+    motion: PopupWindowMotion,
+    on_new_window: MenuPopupCallback,
+    on_new_anonymous_window: MenuPopupCallback,
+    on_zoom_out: MenuPopupCallback,
+    on_zoom_in: MenuPopupCallback,
+    on_zoom_reset: MenuPopupCallback,
+    on_close_window: MenuPopupCallback,
+    on_toggle_customize_toolbar: MenuPopupCallback,
+    on_open_history: MenuPopupCallback,
+    on_open_settings: MenuPopupCallback,
+    on_open_about: MenuPopupCallback,
+    on_restart: MenuPopupCallback,
+    on_exit: MenuPopupCallback,
+    on_dismiss: MenuPopupCallback,
 }
 
 impl MenuPopupView {
@@ -292,18 +298,22 @@ impl MenuPopupView {
         restart_hint: Option<SharedString>,
         exit_hint: Option<SharedString>,
         customizing_toolbar: bool,
-        on_new_window: Rc<dyn Fn(&mut App)>,
-        on_new_anonymous_window: Rc<dyn Fn(&mut App)>,
-        on_zoom_out: Rc<dyn Fn(&mut App)>,
-        on_zoom_in: Rc<dyn Fn(&mut App)>,
-        on_zoom_reset: Rc<dyn Fn(&mut App)>,
-        on_close_window: Rc<dyn Fn(&mut App)>,
-        on_toggle_customize_toolbar: Rc<dyn Fn(&mut App)>,
-        on_open_history: Rc<dyn Fn(&mut App)>,
-        on_open_settings: Rc<dyn Fn(&mut App)>,
-        on_open_about: Rc<dyn Fn(&mut App)>,
-        on_restart: Rc<dyn Fn(&mut App)>,
-        on_exit: Rc<dyn Fn(&mut App)>,
+        animations_enabled: bool,
+        width_logical: f32,
+        height_logical: f32,
+        on_new_window: MenuPopupCallback,
+        on_new_anonymous_window: MenuPopupCallback,
+        on_zoom_out: MenuPopupCallback,
+        on_zoom_in: MenuPopupCallback,
+        on_zoom_reset: MenuPopupCallback,
+        on_close_window: MenuPopupCallback,
+        on_toggle_customize_toolbar: MenuPopupCallback,
+        on_open_history: MenuPopupCallback,
+        on_open_settings: MenuPopupCallback,
+        on_open_about: MenuPopupCallback,
+        on_restart: MenuPopupCallback,
+        on_exit: MenuPopupCallback,
+        on_dismiss: MenuPopupCallback,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -322,6 +332,12 @@ impl MenuPopupView {
             restart_hint,
             exit_hint,
             customizing_toolbar,
+            motion: PopupWindowMotion::new(
+                animations_enabled,
+                width_logical,
+                height_logical,
+                MENU_POPUP_SLIDE_OFFSET_PX,
+            ),
             on_new_window,
             on_new_anonymous_window,
             on_zoom_out,
@@ -334,7 +350,33 @@ impl MenuPopupView {
             on_open_about,
             on_restart,
             on_exit,
+            on_dismiss,
         }
+    }
+
+    pub fn begin_enter(
+        &mut self,
+        popup_hwnd: usize,
+        target_x_px: i32,
+        target_y_px: i32,
+        scale_factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.motion
+            .begin_enter(popup_hwnd, target_x_px, target_y_px, scale_factor, cx);
+    }
+
+    pub fn begin_exit(&mut self, on_complete: MenuPopupCallback, cx: &mut Context<Self>) -> bool {
+        self.motion.begin_exit(on_complete, cx)
+    }
+
+    fn dispatch_terminal(&mut self, cb: &MenuPopupCallback, cx: &mut Context<Self>) {
+        let cb = cb.clone();
+        self.motion.dispatch_terminal(move |cx| cb(cx), cx);
+    }
+
+    fn step_motion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.motion.step_motion(window, cx);
     }
 
     pub fn set_zoom_state(&mut self, zoom: MenuZoomState, cx: &mut Context<Self>) {
@@ -506,8 +548,11 @@ impl MenuPopupView {
 impl Render for MenuPopupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_window_hover_state(window, cx);
+        self.step_motion(window, cx);
         let p = self.palette;
         let strings = self.language.strings();
+        let closing = self.motion.is_closing();
+        let opacity = self.motion.opacity();
         let on_new_window = self.on_new_window.clone();
         let on_new_anonymous_window = self.on_new_anonymous_window.clone();
         let on_close_window = self.on_close_window.clone();
@@ -517,6 +562,7 @@ impl Render for MenuPopupView {
         let on_about = self.on_open_about.clone();
         let on_restart = self.on_restart.clone();
         let on_exit = self.on_exit.clone();
+        let on_dismiss = self.on_dismiss.clone();
         let customize_label = if self.customizing_toolbar {
             strings.menu_done_customizing
         } else {
@@ -524,9 +570,8 @@ impl Render for MenuPopupView {
         };
         let mut new_window_item = MenuItem::new("menu-new-window", strings.menu_new_window)
             .palette(p)
-            .on_click(cx.listener(move |_this, _, window, cx| {
-                crate::platform::remove_gpui_window_cleanly(window);
-                on_new_window(cx);
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.dispatch_terminal(&on_new_window, cx);
             }));
         if let Some(ref hint) = self.new_window_hint {
             new_window_item = new_window_item.hint(hint.clone());
@@ -536,27 +581,24 @@ impl Render for MenuPopupView {
             strings.menu_new_anonymous_window,
         )
         .palette(p)
-        .on_click(cx.listener(move |_this, _, window, cx| {
-            crate::platform::remove_gpui_window_cleanly(window);
-            on_new_anonymous_window(cx);
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            this.dispatch_terminal(&on_new_anonymous_window, cx);
         }));
         if let Some(ref hint) = self.new_anonymous_window_hint {
             new_anonymous_window_item = new_anonymous_window_item.hint(hint.clone());
         }
         let mut history_item = MenuItem::new("menu-history", strings.menu_history)
             .palette(p)
-            .on_click(cx.listener(move |_this, _, window, cx| {
-                crate::platform::remove_gpui_window_cleanly(window);
-                on_history(cx);
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.dispatch_terminal(&on_history, cx);
             }));
         if let Some(ref hint) = self.history_hint {
             history_item = history_item.hint(hint.clone());
         }
         let mut settings_item = MenuItem::new("menu-settings", strings.menu_settings)
             .palette(p)
-            .on_click(cx.listener(move |_this, _, window, cx| {
-                crate::platform::remove_gpui_window_cleanly(window);
-                on_settings(cx);
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.dispatch_terminal(&on_settings, cx);
             }));
         if let Some(ref hint) = self.settings_hint {
             settings_item = settings_item.hint(hint.clone());
@@ -564,9 +606,8 @@ impl Render for MenuPopupView {
 
         let mut close_window_item = MenuItem::new("menu-close-window", strings.menu_close_window)
             .palette(p)
-            .on_click(cx.listener(move |_this, _, window, cx| {
-                crate::platform::remove_gpui_window_cleanly(window);
-                on_close_window(cx);
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.dispatch_terminal(&on_close_window, cx);
             }));
         if let Some(ref hint) = self.close_window_hint {
             close_window_item = close_window_item.hint(hint.clone());
@@ -574,9 +615,8 @@ impl Render for MenuPopupView {
 
         let mut restart_item = MenuItem::new("menu-restart", strings.menu_restart)
             .palette(p)
-            .on_click(cx.listener(move |_this, _, window, cx| {
-                crate::platform::remove_gpui_window_cleanly(window);
-                on_restart(cx);
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.dispatch_terminal(&on_restart, cx);
             }));
         if let Some(ref hint) = self.restart_hint {
             restart_item = restart_item.hint(hint.clone());
@@ -584,44 +624,51 @@ impl Render for MenuPopupView {
 
         let mut exit_item = MenuItem::new("menu-exit", strings.menu_exit)
             .palette(p)
-            .on_click(cx.listener(move |_this, _, window, cx| {
-                crate::platform::remove_gpui_window_cleanly(window);
-                on_exit(cx);
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.dispatch_terminal(&on_exit, cx);
             }));
         if let Some(ref hint) = self.exit_hint {
             exit_item = exit_item.hint(hint.clone());
         }
 
-        PopupShell::new(self.focus_handle.clone())
-            .palette(p)
-            .item(new_window_item)
-            .item(new_anonymous_window_item)
-            .divider()
-            .child(self.render_zoom_row(cx))
-            .divider()
-            .item(
-                MenuItem::new("menu-customize-toolbar", customize_label)
-                    .palette(p)
-                    .on_click(cx.listener(move |_this, _, window, cx| {
-                        crate::platform::remove_gpui_window_cleanly(window);
-                        on_customize(cx);
-                    })),
-            )
-            .divider()
-            .item(history_item)
-            .item(settings_item)
-            .item(
-                MenuItem::new("menu-about", strings.menu_about)
-                    .palette(p)
-                    .on_click(cx.listener(move |_this, _, window, cx| {
-                        crate::platform::remove_gpui_window_cleanly(window);
-                        on_about(cx);
-                    })),
-            )
-            .divider()
-            .item(close_window_item)
-            .item(restart_item)
-            .item(exit_item)
+        div().size_full().opacity(opacity).child(
+            PopupShell::new(self.focus_handle.clone())
+                .palette(p)
+                .animate(false)
+                .closing(closing)
+                .close_on_escape(false)
+                .on_key_down(move |event, _window, cx| {
+                    if !closing && event.keystroke.key.eq_ignore_ascii_case("escape") {
+                        on_dismiss(cx);
+                    }
+                })
+                .item(new_window_item)
+                .item(new_anonymous_window_item)
+                .divider()
+                .child(self.render_zoom_row(cx))
+                .divider()
+                .item(
+                    MenuItem::new("menu-customize-toolbar", customize_label)
+                        .palette(p)
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.dispatch_terminal(&on_customize, cx);
+                        })),
+                )
+                .divider()
+                .item(history_item)
+                .item(settings_item)
+                .item(
+                    MenuItem::new("menu-about", strings.menu_about)
+                        .palette(p)
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.dispatch_terminal(&on_about, cx);
+                        })),
+                )
+                .divider()
+                .item(close_window_item)
+                .item(restart_item)
+                .item(exit_item),
+        )
     }
 }
 
@@ -1083,8 +1130,10 @@ pub struct TabContextMenuView {
     hints: TabContextMenuHints,
     customizing_toolbar: bool,
     move_submenu_open: bool,
+    motion: PopupWindowMotion,
     on_action: TabContextCallback,
     on_move_submenu: TabSubmenuEventCallback,
+    on_dismiss: MenuPopupCallback,
 }
 
 impl TabContextMenuView {
@@ -1095,8 +1144,12 @@ impl TabContextMenuView {
         flags: TabContextMenuFlags,
         hints: TabContextMenuHints,
         customizing_toolbar: bool,
+        animations_enabled: bool,
+        width_logical: f32,
+        height_logical: f32,
         on_action: TabContextCallback,
         on_move_submenu: TabSubmenuEventCallback,
+        on_dismiss: MenuPopupCallback,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1110,9 +1163,32 @@ impl TabContextMenuView {
             hints,
             customizing_toolbar,
             move_submenu_open: false,
+            motion: PopupWindowMotion::new(
+                animations_enabled,
+                width_logical,
+                height_logical,
+                MENU_POPUP_SLIDE_OFFSET_PX,
+            ),
             on_action,
             on_move_submenu,
+            on_dismiss,
         }
+    }
+
+    pub fn begin_enter(
+        &mut self,
+        popup_hwnd: usize,
+        target_x_px: i32,
+        target_y_px: i32,
+        scale_factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.motion
+            .begin_enter(popup_hwnd, target_x_px, target_y_px, scale_factor, cx);
+    }
+
+    pub fn begin_exit(&mut self, on_complete: MenuPopupCallback, cx: &mut Context<Self>) -> bool {
+        self.motion.begin_exit(on_complete, cx)
     }
 
     pub fn set_move_submenu_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -1139,11 +1215,16 @@ impl TabContextMenuView {
 }
 
 impl Render for TabContextMenuView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
+        self.motion.step_motion(window, cx);
         let p = self.palette;
         let strings = self.language.strings();
         let flags = self.flags;
         let hints = self.hints.clone();
+        let closing = self.motion.is_closing();
+        let opacity = self.motion.opacity();
+        let on_dismiss = self.on_dismiss.clone();
         let on_move_cb = self.on_move_submenu.clone();
         let make_item = |id: &'static str,
                          label: &'static str,
@@ -1160,9 +1241,9 @@ impl Render for TabContextMenuView {
                         on_leave_move(TabSubmenuEvent::HoverLeave, cx);
                     }
                 })
-                .on_click(cx.listener(move |_this, _, window, cx| {
-                    crate::platform::remove_gpui_window_cleanly(window);
-                    cb(action, cx);
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    let cb = cb.clone();
+                    this.motion.dispatch_terminal(move |cx| cb(action, cx), cx);
                 }));
             if let Some(h) = hint {
                 item = item.hint(h);
@@ -1197,7 +1278,16 @@ impl Render for TabContextMenuView {
             });
         }
 
-        let mut shell = PopupShell::new(self.focus_handle.clone()).palette(p);
+        let mut shell = PopupShell::new(self.focus_handle.clone())
+            .palette(p)
+            .animate(false)
+            .closing(closing)
+            .close_on_escape(false)
+            .on_key_down(move |event, _window, cx| {
+                if !closing && event.keystroke.key.eq_ignore_ascii_case("escape") {
+                    on_dismiss(cx);
+                }
+            });
         if flags.show_mute_tab {
             shell = shell.item(
                 make_item(
@@ -1210,114 +1300,116 @@ impl Render for TabContextMenuView {
                 .checked(flags.is_audio_muted),
             );
         }
-        shell
-            .item(make_item(
-                "tab-ctx-reload",
-                strings.tab_menu_reload,
-                hints.reload,
-                flags.can_reload,
-                TabContextAction::Reload,
-            ))
-            .item(make_item(
-                "tab-ctx-duplicate",
-                strings.tab_menu_duplicate,
-                hints.duplicate,
-                true,
-                TabContextAction::Duplicate,
-            ))
-            .item(make_item(
-                "tab-ctx-copy-url",
-                strings.tab_menu_copy_url,
-                hints.copy_address,
-                flags.can_copy_address,
-                TabContextAction::CopyAddress,
-            ))
-            .item(move_item)
-            .divider()
-            .item(make_item(
-                "tab-ctx-unload",
-                strings.tab_menu_unload,
-                hints.unload_tab,
-                flags.can_unload_tab,
-                TabContextAction::UnloadTab,
-            ))
-            .item(make_item(
-                "tab-ctx-unload-others",
-                strings.tab_menu_unload_others,
-                hints.unload_others,
-                flags.can_unload_others,
-                TabContextAction::UnloadOtherTabs,
-            ))
-            .divider()
-            .item(make_item(
-                "tab-ctx-new-left",
-                strings.tab_menu_new_tab_left,
-                hints.new_tab_left,
-                true,
-                TabContextAction::NewTabLeft,
-            ))
-            .item(make_item(
-                "tab-ctx-new-right",
-                strings.tab_menu_new_tab_right,
-                hints.new_tab_right,
-                true,
-                TabContextAction::NewTabRight,
-            ))
-            .item(make_item(
-                "tab-ctx-new-window",
-                strings.menu_new_window,
-                hints.new_window,
-                true,
-                TabContextAction::NewWindow,
-            ))
-            .item(make_item(
-                "tab-ctx-new-anonymous-window",
-                strings.menu_new_anonymous_window,
-                hints.new_anonymous_window,
-                true,
-                TabContextAction::NewAnonymousWindow,
-            ))
-            .divider()
-            .item(make_item(
-                "tab-ctx-close",
-                strings.tab_menu_close,
-                hints.close_tab,
-                true,
-                TabContextAction::CloseTab,
-            ))
-            .item(make_item(
-                "tab-ctx-close-others",
-                strings.tab_menu_close_others,
-                hints.close_others,
-                flags.can_close_others,
-                TabContextAction::CloseOtherTabs,
-            ))
-            .item(make_item(
-                "tab-ctx-close-right",
-                strings.tab_menu_close_right,
-                hints.close_right,
-                flags.can_close_right,
-                TabContextAction::CloseTabsToRight,
-            ))
-            .item(make_item(
-                "tab-ctx-reopen-closed",
-                strings.tab_menu_reopen_closed,
-                hints.reopen_closed,
-                flags.can_reopen_closed,
-                TabContextAction::ReopenClosedTab,
-            ))
-            .divider()
-            .item(make_item(
-                "tab-ctx-customize-toolbar",
-                if self.customizing_toolbar {
-                    strings.menu_done_customizing
-                } else {
-                    strings.menu_customize_toolbar
-                },
-                None,
-                true,
-                TabContextAction::CustomizeToolbar,
-            ))
+        div().size_full().opacity(opacity).child(
+            shell
+                .item(make_item(
+                    "tab-ctx-reload",
+                    strings.tab_menu_reload,
+                    hints.reload,
+                    flags.can_reload,
+                    TabContextAction::Reload,
+                ))
+                .item(make_item(
+                    "tab-ctx-duplicate",
+                    strings.tab_menu_duplicate,
+                    hints.duplicate,
+                    true,
+                    TabContextAction::Duplicate,
+                ))
+                .item(make_item(
+                    "tab-ctx-copy-url",
+                    strings.tab_menu_copy_url,
+                    hints.copy_address,
+                    flags.can_copy_address,
+                    TabContextAction::CopyAddress,
+                ))
+                .item(move_item)
+                .divider()
+                .item(make_item(
+                    "tab-ctx-unload",
+                    strings.tab_menu_unload,
+                    hints.unload_tab,
+                    flags.can_unload_tab,
+                    TabContextAction::UnloadTab,
+                ))
+                .item(make_item(
+                    "tab-ctx-unload-others",
+                    strings.tab_menu_unload_others,
+                    hints.unload_others,
+                    flags.can_unload_others,
+                    TabContextAction::UnloadOtherTabs,
+                ))
+                .divider()
+                .item(make_item(
+                    "tab-ctx-new-left",
+                    strings.tab_menu_new_tab_left,
+                    hints.new_tab_left,
+                    true,
+                    TabContextAction::NewTabLeft,
+                ))
+                .item(make_item(
+                    "tab-ctx-new-right",
+                    strings.tab_menu_new_tab_right,
+                    hints.new_tab_right,
+                    true,
+                    TabContextAction::NewTabRight,
+                ))
+                .item(make_item(
+                    "tab-ctx-new-window",
+                    strings.menu_new_window,
+                    hints.new_window,
+                    true,
+                    TabContextAction::NewWindow,
+                ))
+                .item(make_item(
+                    "tab-ctx-new-anonymous-window",
+                    strings.menu_new_anonymous_window,
+                    hints.new_anonymous_window,
+                    true,
+                    TabContextAction::NewAnonymousWindow,
+                ))
+                .divider()
+                .item(make_item(
+                    "tab-ctx-close",
+                    strings.tab_menu_close,
+                    hints.close_tab,
+                    true,
+                    TabContextAction::CloseTab,
+                ))
+                .item(make_item(
+                    "tab-ctx-close-others",
+                    strings.tab_menu_close_others,
+                    hints.close_others,
+                    flags.can_close_others,
+                    TabContextAction::CloseOtherTabs,
+                ))
+                .item(make_item(
+                    "tab-ctx-close-right",
+                    strings.tab_menu_close_right,
+                    hints.close_right,
+                    flags.can_close_right,
+                    TabContextAction::CloseTabsToRight,
+                ))
+                .item(make_item(
+                    "tab-ctx-reopen-closed",
+                    strings.tab_menu_reopen_closed,
+                    hints.reopen_closed,
+                    flags.can_reopen_closed,
+                    TabContextAction::ReopenClosedTab,
+                ))
+                .divider()
+                .item(make_item(
+                    "tab-ctx-customize-toolbar",
+                    if self.customizing_toolbar {
+                        strings.menu_done_customizing
+                    } else {
+                        strings.menu_customize_toolbar
+                    },
+                    None,
+                    true,
+                    TabContextAction::CustomizeToolbar,
+                )),
+        )
     }
 }
 
@@ -1349,7 +1441,9 @@ pub struct NavHistoryMenuView {
     language: Language,
     direction: NavHistoryDirection,
     entries: Vec<NavHistoryMenuEntry>,
+    motion: PopupWindowMotion,
     on_action: NavHistoryCallback,
+    on_dismiss: MenuPopupCallback,
 }
 
 impl NavHistoryMenuView {
@@ -1359,7 +1453,11 @@ impl NavHistoryMenuView {
         language: Language,
         direction: NavHistoryDirection,
         entries: Vec<NavHistoryMenuEntry>,
+        animations_enabled: bool,
+        width_logical: f32,
+        height_logical: f32,
         on_action: NavHistoryCallback,
+        on_dismiss: MenuPopupCallback,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1371,8 +1469,35 @@ impl NavHistoryMenuView {
             language,
             direction,
             entries,
+            motion: PopupWindowMotion::new(
+                animations_enabled,
+                width_logical,
+                height_logical,
+                MENU_POPUP_SLIDE_OFFSET_PX,
+            ),
             on_action,
+            on_dismiss,
         }
+    }
+
+    pub fn begin_enter(
+        &mut self,
+        popup_hwnd: usize,
+        target_x_px: i32,
+        target_y_px: i32,
+        scale_factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.motion
+            .begin_enter(popup_hwnd, target_x_px, target_y_px, scale_factor, cx);
+    }
+
+    pub fn begin_exit(&mut self, on_complete: MenuPopupCallback, cx: &mut Context<Self>) -> bool {
+        self.motion.begin_exit(on_complete, cx)
+    }
+
+    pub fn set_logical_size(&mut self, width_logical: f32, height_logical: f32) {
+        self.motion.set_logical_size(width_logical, height_logical);
     }
 
     pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
@@ -1394,13 +1519,26 @@ impl NavHistoryMenuView {
 impl Render for NavHistoryMenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_window_hover_state(window, cx);
+        self.motion.step_motion(window, cx);
         let p = self.palette;
         let strings = self.language.strings();
+        let closing = self.motion.is_closing();
+        let opacity = self.motion.opacity();
+        let on_dismiss = self.on_dismiss.clone();
         let dir_tag = match self.direction {
             NavHistoryDirection::Back => "back",
             NavHistoryDirection::Forward => "forward",
         };
-        let mut shell = PopupShell::new(self.focus_handle.clone()).palette(p);
+        let mut shell = PopupShell::new(self.focus_handle.clone())
+            .palette(p)
+            .animate(false)
+            .closing(closing)
+            .close_on_escape(false)
+            .on_key_down(move |event, _window, cx| {
+                if !closing && event.keystroke.key.eq_ignore_ascii_case("escape") {
+                    on_dismiss(cx);
+                }
+            });
 
         if self.entries.is_empty() {
             let empty_id =
@@ -1423,9 +1561,12 @@ impl Render for NavHistoryMenuView {
                 let cb = self.on_action.clone();
                 let id =
                     gpui::ElementId::Name(SharedString::from(format!("nav-hist-{dir_tag}-{idx}")));
-                let on_click = cx.listener(move |_this, _, window, cx| {
-                    crate::platform::remove_gpui_window_cleanly(window);
-                    cb(NavHistoryMenuAction::GoToDelta(delta), cx);
+                let on_click = cx.listener(move |this, _, _window, cx| {
+                    let cb = cb.clone();
+                    this.motion.dispatch_terminal(
+                        move |cx| cb(NavHistoryMenuAction::GoToDelta(delta), cx),
+                        cx,
+                    );
                 });
                 let mut item = MenuItem::new(id, title).palette(p).on_click(on_click);
                 if let Some(fav) = favicon {
@@ -1440,15 +1581,18 @@ impl Render for NavHistoryMenuView {
         let customize_cb = self.on_action.clone();
         let customize_id =
             gpui::ElementId::Name(SharedString::from(format!("nav-hist-customize-{dir_tag}")));
-        let on_customize = cx.listener(move |_this, _, window, cx| {
-            crate::platform::remove_gpui_window_cleanly(window);
-            customize_cb(NavHistoryMenuAction::CustomizeToolbar, cx);
+        let on_customize = cx.listener(move |this, _, _window, cx| {
+            let cb = customize_cb.clone();
+            this.motion
+                .dispatch_terminal(move |cx| cb(NavHistoryMenuAction::CustomizeToolbar, cx), cx);
         });
 
-        shell.divider().item(
-            MenuItem::new(customize_id, strings.menu_customize_toolbar)
-                .palette(p)
-                .on_click(on_customize),
+        div().size_full().opacity(opacity).child(
+            shell.divider().item(
+                MenuItem::new(customize_id, strings.menu_customize_toolbar)
+                    .palette(p)
+                    .on_click(on_customize),
+            ),
         )
     }
 }
@@ -1469,9 +1613,11 @@ pub struct ToolbarContextMenuView {
     language: Language,
     customizing_toolbar: bool,
     reload_ignore_cache: Option<ToolbarReloadActionSpec>,
+    motion: PopupWindowMotion,
     on_toggle_customize: AppCallback,
     on_remove_item: Option<AppCallback>,
     hide_when_empty: Option<HideWhenEmptyToggle>,
+    on_dismiss: MenuPopupCallback,
 }
 
 impl ToolbarContextMenuView {
@@ -1481,9 +1627,13 @@ impl ToolbarContextMenuView {
         language: Language,
         customizing_toolbar: bool,
         reload_ignore_cache: Option<ToolbarReloadActionSpec>,
+        animations_enabled: bool,
+        width_logical: f32,
+        height_logical: f32,
         on_toggle_customize: AppCallback,
         on_remove_item: Option<AppCallback>,
         hide_when_empty: Option<HideWhenEmptyToggle>,
+        on_dismiss: MenuPopupCallback,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1493,10 +1643,33 @@ impl ToolbarContextMenuView {
             language,
             customizing_toolbar,
             reload_ignore_cache,
+            motion: PopupWindowMotion::new(
+                animations_enabled,
+                width_logical,
+                height_logical,
+                MENU_POPUP_SLIDE_OFFSET_PX,
+            ),
             on_toggle_customize,
             on_remove_item,
             hide_when_empty,
+            on_dismiss,
         }
+    }
+
+    pub fn begin_enter(
+        &mut self,
+        popup_hwnd: usize,
+        target_x_px: i32,
+        target_y_px: i32,
+        scale_factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.motion
+            .begin_enter(popup_hwnd, target_x_px, target_y_px, scale_factor, cx);
+    }
+
+    pub fn begin_exit(&mut self, on_complete: MenuPopupCallback, cx: &mut Context<Self>) -> bool {
+        self.motion.begin_exit(on_complete, cx)
     }
 
     pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
@@ -1535,8 +1708,12 @@ impl ToolbarContextMenuView {
 impl Render for ToolbarContextMenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_window_hover_state(window, cx);
+        self.motion.step_motion(window, cx);
         let p = self.palette;
         let strings = self.language.strings();
+        let closing = self.motion.is_closing();
+        let opacity = self.motion.opacity();
+        let on_dismiss = self.on_dismiss.clone();
         let on_toggle = self.on_toggle_customize.clone();
         let toggle_label = if self.customizing_toolbar {
             strings.menu_done_customizing
@@ -1544,16 +1721,25 @@ impl Render for ToolbarContextMenuView {
             strings.menu_customize_toolbar
         };
 
-        let mut shell = PopupShell::new(self.focus_handle.clone()).palette(p);
+        let mut shell = PopupShell::new(self.focus_handle.clone())
+            .palette(p)
+            .animate(false)
+            .closing(closing)
+            .close_on_escape(false)
+            .on_key_down(move |event, _window, cx| {
+                if !closing && event.keystroke.key.eq_ignore_ascii_case("escape") {
+                    on_dismiss(cx);
+                }
+            });
         if self.customizing_toolbar
             && let Some(on_remove) = self.on_remove_item.clone()
         {
             shell = shell.item(
                 MenuItem::new("toolbar-menu-remove-item", strings.menu_remove_toolbar_item)
                     .palette(p)
-                    .on_click(cx.listener(move |_this, _, window, cx| {
-                        crate::platform::remove_gpui_window_cleanly(window);
-                        on_remove(cx);
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        let cb = on_remove.clone();
+                        this.motion.dispatch_terminal(move |cx| cb(cx), cx);
                     })),
             );
             if let Some((checked, on_toggle_hide)) = self.hide_when_empty.clone() {
@@ -1564,9 +1750,9 @@ impl Render for ToolbarContextMenuView {
                     )
                     .palette(p)
                     .checked(checked)
-                    .on_click(cx.listener(move |_this, _, window, cx| {
-                        crate::platform::remove_gpui_window_cleanly(window);
-                        on_toggle_hide(cx);
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        let cb = on_toggle_hide.clone();
+                        this.motion.dispatch_terminal(move |cx| cb(cx), cx);
                     })),
                 );
             }
@@ -1581,9 +1767,9 @@ impl Render for ToolbarContextMenuView {
             )
             .palette(p)
             .disabled(!spec.enabled)
-            .on_click(cx.listener(move |_this, _, window, cx| {
-                crate::platform::remove_gpui_window_cleanly(window);
-                on_reload_no_cache(cx);
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                let cb = on_reload_no_cache.clone();
+                this.motion.dispatch_terminal(move |cx| cb(cx), cx);
             }));
             if let Some(hint) = spec.hint {
                 item = item.hint(hint);
@@ -1591,13 +1777,15 @@ impl Render for ToolbarContextMenuView {
             shell = shell.item(item).divider();
         }
 
-        shell.item(
-            MenuItem::new("toolbar-menu-customize", toggle_label)
-                .palette(p)
-                .on_click(cx.listener(move |_this, _, window, cx| {
-                    crate::platform::remove_gpui_window_cleanly(window);
-                    on_toggle(cx);
-                })),
+        div().size_full().opacity(opacity).child(
+            shell.item(
+                MenuItem::new("toolbar-menu-customize", toggle_label)
+                    .palette(p)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        let cb = on_toggle.clone();
+                        this.motion.dispatch_terminal(move |cx| cb(cx), cx);
+                    })),
+            ),
         )
     }
 }

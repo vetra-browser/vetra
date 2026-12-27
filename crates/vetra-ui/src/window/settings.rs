@@ -631,10 +631,10 @@ impl VetraWindow {
         }
         self.refresh_tracked_window_placement(window, cx);
         self.active_popup_hwnds.clear();
-        self.close_menu_popup(cx);
-        self.close_tab_context_menu(cx);
-        self.close_nav_history_menu(cx);
-        self.close_toolbar_context_menu(cx);
+        self.close_menu_popup(true, cx);
+        self.close_tab_context_menu(true, cx);
+        self.close_nav_history_menu(true, cx);
+        self.close_toolbar_context_menu(true, cx);
         self.close_fullscreen_toast(cx);
         self.close_page_context_menu(false, cx);
         self.close_customize_toolbar_bar(cx);
