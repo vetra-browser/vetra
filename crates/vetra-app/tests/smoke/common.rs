@@ -419,6 +419,54 @@ pub fn find_live_gpui_window_hwnd(target_pid: u32) -> windows_sys::Win32::Founda
 }
 
 #[cfg(all(target_os = "windows", feature = "cef"))]
+pub fn is_closing_or_removed_gpui_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetPropW;
+
+    const CLICKTHROUGH_PROP: &[u16] = &[
+        b'V' as u16,
+        b'e' as u16,
+        b't' as u16,
+        b'r' as u16,
+        b'a' as u16,
+        b'C' as u16,
+        b'l' as u16,
+        b'k' as u16,
+        b'T' as u16,
+        b'h' as u16,
+        b'r' as u16,
+        b'u' as u16,
+        b'P' as u16,
+        b'r' as u16,
+        b'o' as u16,
+        b'c' as u16,
+        0,
+    ];
+    const REMOVED_PROP: &[u16] = &[
+        b'V' as u16,
+        b'e' as u16,
+        b't' as u16,
+        b'r' as u16,
+        b'a' as u16,
+        b'R' as u16,
+        b'm' as u16,
+        b'W' as u16,
+        b'n' as u16,
+        b'd' as u16,
+        b'P' as u16,
+        b'r' as u16,
+        b'o' as u16,
+        b'c' as u16,
+        0,
+    ];
+
+    hwnd.is_null()
+        || unsafe {
+            !GetPropW(hwnd, CLICKTHROUGH_PROP.as_ptr()).is_null()
+                || !GetPropW(hwnd, REMOVED_PROP.as_ptr()).is_null()
+        }
+}
+
+#[cfg(all(target_os = "windows", feature = "cef"))]
 pub fn find_all_gpui_window_hwnds(target_pid: u32) -> Vec<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -440,7 +488,7 @@ pub fn find_all_gpui_window_hwnds(target_pid: u32) -> Vec<windows_sys::Win32::Fo
             let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
             if len > 0 {
                 let class_name = String::from_utf16_lossy(&buf[..len as usize]);
-                if class_name == "Zed::Window" {
+                if class_name == "Zed::Window" && !is_closing_or_removed_gpui_hwnd(hwnd) {
                     ctx.found.push(hwnd);
                 }
             }

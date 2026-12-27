@@ -15,15 +15,27 @@ fn wait_for_js_dialog_hwnd(
     main_hwnd: windows_sys::Win32::Foundation::HWND,
     timeout: Duration,
 ) -> Option<windows_sys::Win32::Foundation::HWND> {
+    wait_for_next_js_dialog_hwnd(session, pid, main_hwnd, None, timeout)
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn wait_for_next_js_dialog_hwnd(
+    session: &mut VetraSession,
+    pid: u32,
+    main_hwnd: windows_sys::Win32::Foundation::HWND,
+    excluded_closing_hwnd: Option<windows_sys::Win32::Foundation::HWND>,
+    timeout: Duration,
+) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if !session.is_running() {
             return None;
         }
-        if let Some(hwnd) = find_all_gpui_window_hwnds(pid)
-            .into_iter()
-            .find(|h| *h != main_hwnd)
-        {
+        if let Some(hwnd) = find_all_gpui_window_hwnds(pid).into_iter().find(|&h| {
+            h != main_hwnd && Some(h) != excluded_closing_hwnd && unsafe { IsWindowVisible(h) != 0 }
+        }) {
             return Some(hwnd);
         }
         std::thread::sleep(Duration::from_millis(40));
@@ -306,8 +318,13 @@ vetra.log("smoke-bg-tab-opened");
     let saw_alert_done = wait_for_report(&reports, "alert_done", Duration::from_secs(5));
 
     // 3b. confirm("Confirm OK?") -> Enter => true
-    let confirm1_dlg =
-        wait_for_js_dialog_hwnd(&mut session, pid, main_hwnd, Duration::from_secs(5));
+    let confirm1_dlg = wait_for_next_js_dialog_hwnd(
+        &mut session,
+        pid,
+        main_hwnd,
+        alert_dlg,
+        Duration::from_secs(5),
+    );
     if let Some(dlg) = confirm1_dlg {
         std::thread::sleep(Duration::from_millis(80));
         post_gpui_key(dlg, VK_RETURN, 0x001C_0001);
@@ -316,8 +333,13 @@ vetra.log("smoke-bg-tab-opened");
 
     // 3c. Switch `page_dialog_position = center` live via settings.cfg while confirm("Confirm Cancel?")
     //     is open, then press Escape => false.
-    let confirm2_dlg =
-        wait_for_js_dialog_hwnd(&mut session, pid, main_hwnd, Duration::from_secs(5));
+    let confirm2_dlg = wait_for_next_js_dialog_hwnd(
+        &mut session,
+        pid,
+        main_hwnd,
+        confirm1_dlg,
+        Duration::from_secs(5),
+    );
     work_dir.write_profile(
         "settings.cfg",
         "language = en\npage_dialog_position = center\nshortcut.next_tab = Ctrl+Tab | F7\nshortcut.previous_tab = Ctrl+Shift+Tab | F8\nshortcut.close_tab = Ctrl+W | F9\n",
@@ -331,7 +353,13 @@ vetra.log("smoke-bg-tab-opened");
     let saw_confirm2 = wait_for_report(&reports, "confirm2=false", Duration::from_secs(5));
 
     // 3d. prompt("Your name?", "Alex") -> End, Backspace ("Ale"), Enter => "Ale"
-    let prompt1_dlg = wait_for_js_dialog_hwnd(&mut session, pid, main_hwnd, Duration::from_secs(5));
+    let prompt1_dlg = wait_for_next_js_dialog_hwnd(
+        &mut session,
+        pid,
+        main_hwnd,
+        confirm2_dlg,
+        Duration::from_secs(5),
+    );
     if let Some(dlg) = prompt1_dlg {
         std::thread::sleep(Duration::from_millis(100));
         post_gpui_key(dlg, VK_END, 0x014F_0001);
@@ -343,7 +371,13 @@ vetra.log("smoke-bg-tab-opened");
     let saw_prompt1 = wait_for_report(&reports, "prompt1=Ale", Duration::from_secs(5));
 
     // 3e. prompt("Cancel prompt?", "ignored") -> Escape => null
-    let prompt2_dlg = wait_for_js_dialog_hwnd(&mut session, pid, main_hwnd, Duration::from_secs(5));
+    let prompt2_dlg = wait_for_next_js_dialog_hwnd(
+        &mut session,
+        pid,
+        main_hwnd,
+        prompt1_dlg,
+        Duration::from_secs(5),
+    );
     if let Some(dlg) = prompt2_dlg {
         std::thread::sleep(Duration::from_millis(80));
         post_gpui_key(dlg, VK_ESCAPE, 0x0001_0001);
@@ -352,7 +386,13 @@ vetra.log("smoke-bg-tab-opened");
 
     // 3f. Repeated confirm loop: Tab from OK -> SuppressCheckbox, Space to check it, Enter to
     //     confirm #0 -> remaining #1..#3 are suppressed automatically (`confirm` returns `false`).
-    let spam0_dlg = wait_for_js_dialog_hwnd(&mut session, pid, main_hwnd, Duration::from_secs(5));
+    let spam0_dlg = wait_for_next_js_dialog_hwnd(
+        &mut session,
+        pid,
+        main_hwnd,
+        prompt2_dlg,
+        Duration::from_secs(5),
+    );
     if let Some(dlg) = spam0_dlg {
         std::thread::sleep(Duration::from_millis(80));
         post_gpui_key(dlg, VK_TAB, 0x000F_0001);

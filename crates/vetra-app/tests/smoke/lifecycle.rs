@@ -1082,3 +1082,235 @@ window.addEventListener('beforeunload', (e) => {
     );
     assert_no_fatal_logs("beforeunload unload tab", &stdout, &stderr);
 }
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn startup_staggers_background_tabs_promotes_out_of_order_click_and_coordinates_fast_relaunch_with_cef()
+ {
+    use crate::common::LocalHttpServer;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let _live_guard = lock_live_smoke();
+
+    // Dedicated subresource hold listener so Tab 1 (`/active`) stays `is_loading = true`
+    // without blocking `LocalHttpServer`'s single-thread accept loop.
+    let hold_listener = TcpListener::bind("127.0.0.1:0").expect("bind hold listener");
+    hold_listener
+        .set_nonblocking(true)
+        .expect("set hold listener nonblocking");
+    let hold_port = hold_listener.local_addr().expect("hold addr").port();
+
+    let active_hits = Arc::new(AtomicUsize::new(0));
+    let bg0_hits = Arc::new(AtomicUsize::new(0));
+    let bg2_hits = Arc::new(AtomicUsize::new(0));
+    let bg3_hits = Arc::new(AtomicUsize::new(0));
+    let arrival_order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let active_hits_srv = active_hits.clone();
+    let bg0_hits_srv = bg0_hits.clone();
+    let bg2_hits_srv = bg2_hits.clone();
+    let bg3_hits_srv = bg3_hits.clone();
+    let arrival_srv = arrival_order.clone();
+
+    let mut server = LocalHttpServer::start(move |path| match path {
+        "/active" => {
+            active_hits_srv.fetch_add(1, Ordering::AcqRel);
+            arrival_srv.lock().expect("arrival lock").push("active");
+            let html = format!(
+                "<!doctype html><html><head><title>Active 1</title></head><body>Active<img src=\"http://127.0.0.1:{hold_port}/hold.png\" /></body></html>"
+            );
+            ("200 OK", "text/html; charset=utf-8", html.into_bytes())
+        }
+        "/bg0" => {
+            bg0_hits_srv.fetch_add(1, Ordering::AcqRel);
+            arrival_srv.lock().expect("arrival lock").push("bg0");
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head><title>Bg 0</title></head><body>Bg0</body></html>"
+                    .to_vec(),
+            )
+        }
+        "/bg2" => {
+            bg2_hits_srv.fetch_add(1, Ordering::AcqRel);
+            arrival_srv.lock().expect("arrival lock").push("bg2");
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head><title>Bg 2</title></head><body>Bg2</body></html>"
+                    .to_vec(),
+            )
+        }
+        "/bg3" => {
+            bg3_hits_srv.fetch_add(1, Ordering::AcqRel);
+            arrival_srv.lock().expect("arrival lock").push("bg3");
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head><title>Bg 3</title></head><body>Bg3</body></html>"
+                    .to_vec(),
+            )
+        }
+        _ => ("200 OK", "text/plain", b"ok".to_vec()),
+    });
+
+    let work_dir = SmokeWorkDir::new("startup-stagger-and-fast-relaunch");
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nrestore_previous_tabs = true\nunload_background_tabs_on_startup = false\n",
+    );
+    let u_bg0 = server.url("/bg0");
+    let u_active = server.url("/active");
+    let u_bg2 = server.url("/bg2");
+    let u_bg3 = server.url("/bg3");
+    work_dir.write_profile(
+        "session.cfg",
+        format!(
+            "active_index = 1\ntab = 0\t{u_bg0}\tBg 0\ntab = 0\t{u_active}\tActive 1\ntab = 0\t{u_bg2}\tBg 2\ntab = 0\t{u_bg3}\tBg 3\n"
+        ),
+    );
+
+    let mut session1 = VetraSession::spawn(&work_dir, "cef");
+    let pid1 = session1.pid();
+
+    // 1. Wait for `/active` and its held subresource connection; verify zero background tabs
+    //    stampede on Frame 0 while `/active` is loading.
+    let mut held_stream = None;
+    let active_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < active_deadline {
+        assert!(session1.is_running(), "session1 exited early during boot");
+        if held_stream.is_none()
+            && let Ok((stream, _)) = hold_listener.accept()
+        {
+            held_stream = Some(stream);
+        }
+        if active_hits.load(Ordering::Acquire) >= 1 && held_stream.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        active_hits.load(Ordering::Acquire),
+        1,
+        "expected active tab to start loading immediately on Frame 0"
+    );
+    assert_eq!(
+        (
+            bg0_hits.load(Ordering::Acquire),
+            bg2_hits.load(Ordering::Acquire),
+            bg3_hits.load(Ordering::Acquire),
+        ),
+        (0, 0, 0),
+        "background tabs must wait in StartupLoadQueue while active tab is loading"
+    );
+
+    // 2. User activates Tab 3 (`/bg3`) out of order while Tab 0, Tab 2, Tab 3 are still queued!
+    work_dir.write_profile("init.js", "vetra.tabs.activate(3);\n");
+    let promote_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < promote_deadline {
+        if bg3_hits.load(Ordering::Acquire) >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        bg3_hits.load(Ordering::Acquire),
+        1,
+        "out-of-order activation of Tab 3 must load /bg3 immediately without waiting for queue"
+    );
+
+    // Release `/active`'s held subresource and clear `init.js` before relaunch.
+    if let Some(mut stream) = held_stream.take() {
+        let _ = stream.write_all(
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+    }
+    work_dir.write_profile("init.js", "// clean\n");
+
+    // 3. Remaining queued tabs (`/bg0`, `/bg2`) must finish loading in order without re-loading `/bg3`.
+    let drain_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < drain_deadline {
+        if bg0_hits.load(Ordering::Acquire) >= 1 && bg2_hits.load(Ordering::Acquire) >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let recorded_order = arrival_order.lock().expect("arrival lock").clone();
+    assert_eq!(
+        recorded_order,
+        vec!["active", "bg3", "bg0", "bg2"],
+        "expected active tab first, promoted Tab 3 second, then remaining queue [bg0, bg2] without duplicates"
+    );
+    assert_eq!(
+        (
+            active_hits.load(Ordering::Acquire),
+            bg0_hits.load(Ordering::Acquire),
+            bg2_hits.load(Ordering::Acquire),
+            bg3_hits.load(Ordering::Acquire),
+        ),
+        (1, 1, 1, 1),
+        "each restored tab must load exactly once"
+    );
+
+    let hwnd1 = find_live_gpui_window_hwnd(pid1);
+    assert!(!hwnd1.is_null(), "expected live GPUI window on session1");
+    let clean1 = session1.close_gracefully(hwnd1, Duration::from_secs(6));
+    let (stdout1, stderr1) = session1.finish_and_read_logs();
+    assert!(
+        clean1,
+        "expected fast clean exit with 4 loaded web tabs\nSTDOUT:\n{stdout1}\nSTDERR:\n{stderr1}"
+    );
+    assert_no_fatal_logs("startup stagger session1", &stdout1, &stderr1);
+
+    // 4. Simulate an immediate relaunch while the previous process's background shutdown lock
+    //    (`.shutdown.lock`) is still held for ~300ms; the new launch must wait cleanly and open.
+    let guard = vetra_core::ProfileShutdownGuard::acquire(work_dir.profile_dir())
+        .expect("acquire profile shutdown guard");
+    let release_thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(guard);
+    });
+
+    let mut session2 =
+        VetraSession::spawn_with(&work_dir, "cef", "2", &[], &[("VETRA_LOG", "debug")]);
+    release_thread.join().expect("join shutdown guard thread");
+
+    let mut opened2 = false;
+    let open2_deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < open2_deadline {
+        if !session2.is_running() {
+            break;
+        }
+        if session2.stdout().contains("GPUI window opened") {
+            opened2 = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let hwnd2 = if opened2 {
+        find_live_gpui_window_hwnd(session2.pid())
+    } else {
+        std::ptr::null_mut()
+    };
+    let clean2 = if !hwnd2.is_null() {
+        session2.close_gracefully(hwnd2, Duration::from_secs(6))
+    } else {
+        false
+    };
+    let (stdout2, stderr2) = session2.finish_and_read_logs();
+    server.stop();
+
+    assert!(
+        opened2 && clean2,
+        "expected relaunched session2 to wait for background shutdown lock and open cleanly\nSTDOUT:\n{stdout2}\nSTDERR:\n{stderr2}"
+    );
+    assert!(
+        stdout2.contains("Waited for exiting Vetra instance to finish background profile shutdown"),
+        "expected debug log confirming session2 waited on ProfileShutdownGuard\nSTDOUT:\n{stdout2}"
+    );
+    assert_no_fatal_logs("fast relaunch session2", &stdout2, &stderr2);
+}

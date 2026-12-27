@@ -1384,7 +1384,7 @@ setInterval(() => {{
     //    as a two-line row ("Window with 1 tab" / subtitle "About").
     pump_window_paint(win2_hwnd);
     post_right_click(win2_hwnd, 48, 16);
-    let menu2 = wait_for_popup(&[win1_hwnd, win2_hwnd], 280, 760);
+    let menu2 = wait_for_popup(&[win1_hwnd, win2_hwnd, menu1, sub1], 280, 760);
     assert!(
         !menu2.is_null(),
         "expected TabContextMenuView popup on single-tab Window 2"
@@ -1392,7 +1392,7 @@ setInterval(() => {{
 
     click_popup_menu_item(&work_dir, menu2, "Move");
 
-    let sub2 = wait_for_popup(&[win1_hwnd, win2_hwnd, menu2], 160, 420);
+    let sub2 = wait_for_popup(&[win1_hwnd, win2_hwnd, menu1, sub1, menu2], 160, 420);
     assert!(
         !sub2.is_null(),
         "expected Move SubmenuPopupView to open on single-tab Window 2 when another window exists"
