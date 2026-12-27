@@ -123,7 +123,7 @@ fn opens_settings_and_about_as_tabs_and_hides_cef_child_hwnd() {
         .as_deref()
         .is_some_and(|raw| raw.contains("language = en"));
 
-    // 1. Open vetra://settings tab -> CEF child HWND must be hidden and title becomes "Settings • Vetra".
+    // 1. Open vetra://settings tab -> redirects to vetra://settings/general, CEF child HWND must be hidden and title becomes "Settings — General • Vetra".
     work_dir.write_profile(
         "init.js",
         r#"
@@ -137,7 +137,7 @@ vetra.log("smoke-internal-settings");
     while Instant::now() < deadline {
         if session.stdout().contains("smoke-internal-settings")
             && find_cef_widget_child_hwnd(gpui_hwnd).is_null()
-            && read_window_title(gpui_hwnd) == "Settings • Vetra"
+            && read_window_title(gpui_hwnd) == "Settings \u{2014} General • Vetra"
         {
             settings_ok = true;
             break;
@@ -238,7 +238,7 @@ vetra.log("smoke-internal-settings-ru");
     while Instant::now() < deadline {
         if session.stdout().contains("smoke-internal-settings-ru")
             && find_cef_widget_child_hwnd(gpui_hwnd).is_null()
-            && read_window_title(gpui_hwnd) == "Настройки • Vetra"
+            && read_window_title(gpui_hwnd) == "Настройки \u{2014} Общие • Vetra"
         {
             settings_ru_ok = true;
             break;
@@ -276,7 +276,7 @@ vetra.log("smoke-internal-chrome-credits");
     );
     assert!(
         settings_ok,
-        "expected vetra://settings tab to hide CEF HWND and set title to 'Settings • Vetra'\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "expected vetra://settings tab to hide CEF HWND and set title to 'Settings — General • Vetra'\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         about_ok,
@@ -296,7 +296,7 @@ vetra.log("smoke-internal-chrome-credits");
     );
     assert!(
         settings_ru_ok,
-        "expected already-open Settings tab to retitle to 'Настройки • Vetra' after language switch\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "expected already-open Settings tab to retitle to 'Настройки — Общие • Vetra' after language switch\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         back_to_web_ok,

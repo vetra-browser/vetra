@@ -678,7 +678,7 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
         "expected clicking 'Выйти' in main menu to exit Vetra cleanly without WM_CLOSE\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
-        saved_session.contains("about:blank") && saved_session.contains("vetra://settings"),
+        saved_session.contains("about:blank") && saved_session.contains("vetra://settings/general"),
         "expected exiting via main menu 'Выйти' to flush unsaved session tabs to session.cfg, got:\n{saved_session}"
     );
     assert_no_fatal_logs("main menu exit smoke test", &stdout, &stderr);
@@ -1747,7 +1747,7 @@ fn search_settings_fetches_standalone_favicons_and_switches_search_engine_in_cef
     while Instant::now() < deadline {
         pump_window_paint(hwnd);
         if session.stdout().contains("smoke-settings-ready")
-            && read_window_title(hwnd) == "Settings • Vetra"
+            && read_window_title(hwnd) == "Settings \u{2014} General • Vetra"
         {
             opened_settings = true;
             break;
@@ -1997,4 +1997,193 @@ fn search_settings_fetches_standalone_favicons_and_switches_search_engine_in_cef
         &stdout,
         &stderr,
     );
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn settings_section_paths_step_back_forward_open_in_new_tab_and_restore_on_restart() {
+    let _live_guard = lock_live_smoke();
+    let work_dir = SmokeWorkDir::new("settings-section-paths");
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = ru\nauto_hide_tabs = false\nrestore_previous_tabs = true\nhide_back_when_empty = false\nhide_forward_when_empty = false\n",
+    );
+    let mut session1 = VetraSession::spawn(&work_dir, "cef");
+    let mut hwnd1 = std::ptr::null_mut();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        assert!(
+            session1.is_running(),
+            "vetra exited prematurely on Launch 1"
+        );
+        if session1.stdout().contains("GPUI window opened") {
+            let candidate = find_live_gpui_window_hwnd(session1.pid());
+            if !candidate.is_null() {
+                hwnd1 = candidate;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(!hwnd1.is_null(), "expected GPUI window on Launch 1");
+
+    work_dir.write_profile(
+        "init.js",
+        "vetra.tabs.open(\"vetra://settings\");\nvetra.log(\"smoke-settings-paths-ready\");\n",
+    );
+    let mut opened_settings = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        pump_window_paint(hwnd1);
+        if session1.stdout().contains("smoke-settings-paths-ready")
+            && read_window_title(hwnd1) == "Настройки \u{2014} Общие • Vetra"
+        {
+            opened_settings = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(
+        opened_settings,
+        "expected Settings — General window on Launch 1"
+    );
+    work_dir.write_profile("init.js", "// idle\n");
+
+    let wr = crate::common::window_rect(hwnd1);
+    let scale = ((wr.right - wr.left) as f32 / 1280.0).clamp(0.75, 3.0);
+    let sidebar_x = (118.0_f32 * scale).round() as i32;
+    let general_nav_y = (224.0_f32 * scale).round() as i32;
+    let tabs_nav_y = (350.0_f32 * scale).round() as i32;
+    let sites_nav_y = (392.0_f32 * scale).round() as i32;
+    let url_bar_y = (58.0_f32 * scale).round() as i32;
+    let back_xy = ((25.0_f32 * scale).round() as i32, url_bar_y);
+    let forward_xy = ((65.0_f32 * scale).round() as i32, url_bar_y);
+
+    let click_and_wait_title = |hwnd, (x, y): (i32, i32), expected: &str| -> bool {
+        pump_window_paint(hwnd);
+        post_left_click(hwnd, x, y);
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            pump_window_paint(hwnd);
+            if read_window_title(hwnd) == expected {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        false
+    };
+
+    // 1. Click "Вкладки и панели" -> `/tabs`, then click "Общие" -> `/general`, then "Вкладки и панели" -> `/tabs`.
+    assert!(
+        click_and_wait_title(
+            hwnd1,
+            (sidebar_x, tabs_nav_y),
+            "Настройки \u{2014} Вкладки и панели • Vetra"
+        ),
+        "expected clicking 'Вкладки и панели' in sidebar to navigate to vetra://settings/tabs"
+    );
+    assert!(
+        click_and_wait_title(
+            hwnd1,
+            (sidebar_x, general_nav_y),
+            "Настройки \u{2014} Общие • Vetra"
+        ),
+        "expected clicking 'Общие' after `/tabs` to navigate to vetra://settings/general"
+    );
+    assert!(
+        click_and_wait_title(
+            hwnd1,
+            (sidebar_x, tabs_nav_y),
+            "Настройки \u{2014} Вкладки и панели • Vetra"
+        ),
+        "expected clicking 'Вкладки и панели' again to navigate to vetra://settings/tabs"
+    );
+
+    // 2. Step Back -> "Общие", then Forward -> "Вкладки и панели".
+    assert!(
+        click_and_wait_title(hwnd1, back_xy, "Настройки \u{2014} Общие • Vetra"),
+        "expected Back button to return to previous Settings section ('Общие')"
+    );
+    assert!(
+        click_and_wait_title(
+            hwnd1,
+            forward_xy,
+            "Настройки \u{2014} Вкладки и панели • Vetra"
+        ),
+        "expected Forward button to advance back to 'Вкладки и панели'"
+    );
+
+    // 3. Middle-click "Сайты" in sidebar -> opens a background tab at `vetra://settings/sites`
+    //    while keeping the current tab on `vetra://settings/tabs`.
+    pump_window_paint(hwnd1);
+    crate::common::post_middle_click(hwnd1, sidebar_x, sites_nav_y);
+    let mut middle_opened_sites_tab = false;
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl {
+        pump_window_paint(hwnd1);
+        let raw_sess = work_dir.read_profile("session.cfg");
+        if raw_sess.contains("vetra://settings/sites")
+            && raw_sess.contains("vetra://settings/tabs")
+            && read_window_title(hwnd1) == "Настройки \u{2014} Вкладки и панели • Vetra"
+        {
+            middle_opened_sites_tab = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let closed1 = session1.close_gracefully(hwnd1, Duration::from_secs(6));
+    let (stdout1, stderr1) = session1.finish_and_read_logs();
+    assert!(
+        closed1,
+        "expected clean close on Launch 1\nSTDOUT:\n{stdout1}\nSTDERR:\n{stderr1}"
+    );
+    assert!(
+        middle_opened_sites_tab,
+        "expected middle-clicking 'Сайты' in sidebar to open background vetra://settings/sites tab while keeping active vetra://settings/tabs\nsession.cfg:\n{}",
+        work_dir.read_profile("session.cfg")
+    );
+    assert_no_fatal_logs("settings section paths Launch 1", &stdout1, &stderr1);
+
+    // 4. Launch 2: restarting the browser restores the active tab directly on `vetra://settings/tabs`,
+    //    and pressing Back still steps back to `vetra://settings/general`.
+    let mut session2 = VetraSession::spawn(&work_dir, "cef");
+    let mut hwnd2 = std::ptr::null_mut();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        assert!(
+            session2.is_running(),
+            "vetra exited prematurely on Launch 2"
+        );
+        if session2.stdout().contains("GPUI window opened") {
+            let candidate = find_live_gpui_window_hwnd(session2.pid());
+            if !candidate.is_null() {
+                pump_window_paint(candidate);
+                if read_window_title(candidate) == "Настройки \u{2014} Вкладки и панели • Vetra"
+                {
+                    hwnd2 = candidate;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    assert!(
+        !hwnd2.is_null(),
+        "expected Launch 2 to restore directly into 'Настройки — Вкладки и панели'\nsession.cfg:\n{}",
+        work_dir.read_profile("session.cfg")
+    );
+    let back_after_restart =
+        click_and_wait_title(hwnd2, back_xy, "Настройки \u{2014} Общие • Vetra");
+    let closed2 = session2.close_gracefully(hwnd2, Duration::from_secs(6));
+    let (stdout2, stderr2) = session2.finish_and_read_logs();
+    assert!(
+        back_after_restart,
+        "expected Back button after restart to step back from `/tabs` to `/general`\nSTDOUT:\n{stdout2}"
+    );
+    assert!(
+        closed2,
+        "expected clean close on Launch 2\nSTDOUT:\n{stdout2}\nSTDERR:\n{stderr2}"
+    );
+    assert_no_fatal_logs("settings section paths Launch 2", &stdout2, &stderr2);
 }

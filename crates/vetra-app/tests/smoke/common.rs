@@ -673,6 +673,18 @@ pub fn post_left_click(hwnd: windows_sys::Win32::Foundation::HWND, x: i32, y: i3
 }
 
 #[cfg(target_os = "windows")]
+pub fn post_middle_click(hwnd: windows_sys::Win32::Foundation::HWND, x: i32, y: i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_MBUTTONDOWN, WM_MBUTTONUP};
+
+    const MK_MBUTTON_WPARAM: usize = 0x0010;
+    let lparam = pack_lparam(x, y);
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_MBUTTONDOWN, MK_MBUTTON_WPARAM, lparam);
+        let _ = PostMessageW(hwnd, WM_MBUTTONUP, 0, lparam);
+    }
+}
+
+#[cfg(target_os = "windows")]
 #[derive(Debug, Clone)]
 pub struct PopupMenuItemSnapshot {
     pub id: String,
