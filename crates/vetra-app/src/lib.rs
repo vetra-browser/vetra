@@ -40,9 +40,17 @@ pub fn run_vetra(sandbox_info: *mut u8) -> i32 {
     }
 
     let profile_dir = default_profile_dir();
+    let waited_for_previous_shutdown =
+        vetra_core::wait_for_profile_shutdown(&profile_dir, std::time::Duration::from_secs(6));
     let (theme_path, script_path, settings_path, session_path) = ensure_profile_files(&profile_dir);
     let log_path = profile_dir.join("vetra.log");
     init_logging(&log_path);
+    if waited_for_previous_shutdown {
+        tracing::debug!(
+            profile = %profile_dir.display(),
+            "Waited for exiting Vetra instance to finish background profile shutdown"
+        );
+    }
 
     #[cfg(all(feature = "cef", target_os = "linux"))]
     if let Ok(active_ffmpeg) =

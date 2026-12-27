@@ -77,7 +77,9 @@ pub use shortcuts::{
     ShortcutAction, ShortcutBindings, ShortcutGroup, format_shortcut, format_shortcut_display,
     map_key_to_us_qwerty, normalize_shortcut, parse_browser_shortcut,
 };
-pub use storage::{ensure_private_dir, restrict_file_permissions};
+pub use storage::{
+    ProfileShutdownGuard, ensure_private_dir, restrict_file_permissions, wait_for_profile_shutdown,
+};
 pub use style::{
     Color, ColorStop, DEFAULT_THEME_CSS, DisplayMode, Edges, FlexDirection, Length, LinearGradient,
     Selector, StyleDeclaration, StyleError, StyleSheet, TransitionSpec,

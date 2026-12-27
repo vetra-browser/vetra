@@ -1,4 +1,86 @@
-use std::path::Path;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const SHUTDOWN_LOCK_FILENAME: &str = ".shutdown.lock";
+
+/// Exclusive OS-level file lock acquired once Vetra commits to exiting (right as browser windows
+/// hide) and released immediately after background profile flushes and engine teardown finish.
+///
+/// While held, a newly launched `vetra` instance calling [`wait_for_profile_shutdown`] waits for
+/// this exiting instance to finish releasing the profile instead of colliding on the engine cache
+/// lock or reading partially flushed session files. If the exiting process crashes, the OS kernel
+/// releases the file lock automatically.
+pub struct ProfileShutdownGuard {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl ProfileShutdownGuard {
+    pub fn acquire(profile_dir: &Path) -> Option<Self> {
+        let _ = ensure_private_dir(profile_dir);
+        let path = profile_dir.join(SHUTDOWN_LOCK_FILENAME);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .ok()?;
+        let _ = restrict_file_permissions(&path);
+        file.try_lock().ok()?;
+        Some(Self {
+            file: Some(file),
+            path,
+        })
+    }
+}
+
+impl Drop for ProfileShutdownGuard {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+            drop(file);
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Waits up to `timeout` if an exiting Vetra process currently holds [`ProfileShutdownGuard`] on
+/// `profile_dir`. Returns `true` when an in-progress shutdown was detected and waited on until it
+/// released, or `false` when no shutdown lock was active (or when `timeout` elapsed).
+pub fn wait_for_profile_shutdown(profile_dir: &Path, timeout: Duration) -> bool {
+    let path = profile_dir.join(SHUTDOWN_LOCK_FILENAME);
+    let Ok(file) = std::fs::OpenOptions::new().read(true).open(&path) else {
+        return false;
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            return false;
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {}
+        Err(std::fs::TryLockError::Error(_)) => return false,
+    }
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let sleep_for = (deadline - now).min(Duration::from_millis(12));
+        std::thread::sleep(sleep_for);
+        match file.try_lock_shared() {
+            Ok(()) => {
+                let _ = file.unlock();
+                return true;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::Error(_)) => return true,
+        }
+    }
+}
 
 /// Ensures `dir` exists and restricts its permissions to owner-only (`0700`) on Unix.
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -128,5 +210,70 @@ mod tests {
         assert!(!escaped.contains('\n'));
         assert!(!escaped.contains('\r'));
         assert_eq!(unescape_field(&escaped), raw);
+    }
+
+    fn unique_temp_profile_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "vetra-shutdown-lock-test-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp profile dir");
+        dir
+    }
+
+    #[test]
+    fn wait_for_profile_shutdown_returns_false_immediately_when_unlocked() {
+        let dir = unique_temp_profile_dir("unlocked");
+        let start = std::time::Instant::now();
+        assert!(!wait_for_profile_shutdown(&dir, Duration::from_millis(500)));
+        assert!(start.elapsed() < Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_for_profile_shutdown_waits_for_active_guard_release() {
+        let dir = unique_temp_profile_dir("waits-release");
+        let guard = ProfileShutdownGuard::acquire(&dir).expect("acquire shutdown guard");
+        let dir_for_waiter = dir.clone();
+        let waiter = std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let waited = wait_for_profile_shutdown(&dir_for_waiter, Duration::from_secs(2));
+            (waited, t0.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        drop(guard);
+        let (waited, elapsed) = waiter.join().expect("waiter join");
+        assert!(
+            waited,
+            "expected waiter to detect and wait for active shutdown guard"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(60),
+            "expected waiter to block until guard dropped, elapsed={elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_for_profile_shutdown_respects_timeout_when_guard_stays_held() {
+        let dir = unique_temp_profile_dir("timeout");
+        let _guard = ProfileShutdownGuard::acquire(&dir).expect("acquire shutdown guard");
+        let t0 = std::time::Instant::now();
+        let waited = wait_for_profile_shutdown(&dir, Duration::from_millis(60));
+        let elapsed = t0.elapsed();
+        assert!(
+            !waited,
+            "expected false when guard does not release within timeout"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(45) && elapsed < Duration::from_millis(500),
+            "expected bounded wait around timeout, elapsed={elapsed:?}"
+        );
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
