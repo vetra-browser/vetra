@@ -51,29 +51,32 @@ pub enum ToolbarItem {
     Reload,
     AddressBar,
     History,
+    Downloads,
     Menu,
     Spacer,
 }
 
 impl ToolbarItem {
-    pub const ALL_ITEMS: [Self; 8] = [
+    pub const ALL_ITEMS: [Self; 9] = [
         Self::TabStrip,
         Self::Back,
         Self::Forward,
         Self::Reload,
         Self::AddressBar,
         Self::History,
+        Self::Downloads,
         Self::Menu,
         Self::Spacer,
     ];
 
     pub const DEFAULT_TAB_BAR_ORDER: [Self; 1] = [Self::TabStrip];
 
-    pub const DEFAULT_ORDER: [Self; 6] = [
+    pub const DEFAULT_ORDER: [Self; 7] = [
         Self::Back,
         Self::Forward,
         Self::Reload,
         Self::AddressBar,
+        Self::Downloads,
         Self::Menu,
         Self::Spacer,
     ];
@@ -90,6 +93,7 @@ impl ToolbarItem {
             Self::Reload => "reload",
             Self::AddressBar => "address_bar",
             Self::History => "history",
+            Self::Downloads => "downloads",
             Self::Menu => "menu",
             Self::Spacer => "spacer",
         }
@@ -103,6 +107,7 @@ impl ToolbarItem {
             "reload" => Some(Self::Reload),
             "address_bar" | "address-bar" | "address" => Some(Self::AddressBar),
             "history" => Some(Self::History),
+            "downloads" | "download" => Some(Self::Downloads),
             "menu" => Some(Self::Menu),
             "spacer" | "space" => Some(Self::Spacer),
             _ => None,
@@ -293,6 +298,9 @@ pub struct AppSettings {
     pub tab_bar_wheel_scroll: bool,
     pub hide_back_when_empty: bool,
     pub hide_forward_when_empty: bool,
+    pub hide_downloads_when_empty: bool,
+    pub downloads_dir: Option<std::path::PathBuf>,
+    pub ask_where_to_save_downloads: bool,
     pub tab_bar_items: Vec<ToolbarItem>,
     pub url_bar_items: Vec<ToolbarItem>,
     pub tab_bar_above_url_bar: bool,
@@ -331,6 +339,9 @@ impl Default for AppSettings {
             tab_bar_wheel_scroll: true,
             hide_back_when_empty: false,
             hide_forward_when_empty: false,
+            hide_downloads_when_empty: true,
+            downloads_dir: None,
+            ask_where_to_save_downloads: true,
             tab_bar_items: ToolbarItem::default_tab_bar_order(),
             url_bar_items: ToolbarItem::default_order(),
             tab_bar_above_url_bar: true,
@@ -377,6 +388,7 @@ impl AppSettings {
         let mut explicit_search_items: Vec<SearchEngineEntry> = Vec::new();
         let mut saw_tab_bar_items = false;
         let mut saw_url_bar_items = false;
+        let mut saw_hide_downloads_when_empty = false;
         for raw_line in content.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -473,6 +485,22 @@ impl AppSettings {
                     && let Ok(parsed) = parse_bool(value)
                 {
                     settings.hide_forward_when_empty = parsed;
+                } else if key == "hide_downloads_when_empty"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.hide_downloads_when_empty = parsed;
+                    saw_hide_downloads_when_empty = true;
+                } else if key == "downloads_dir" {
+                    let trimmed = value.trim();
+                    settings.downloads_dir = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(std::path::PathBuf::from(trimmed))
+                    };
+                } else if key == "ask_where_to_save_downloads"
+                    && let Ok(parsed) = parse_bool(value)
+                {
+                    settings.ask_where_to_save_downloads = parsed;
                 } else if key == "tab_bar_items" {
                     settings.tab_bar_items = ToolbarItem::parse_raw_list(value);
                     saw_tab_bar_items = true;
@@ -576,6 +604,20 @@ impl AppSettings {
             }
         }
         if saw_tab_bar_items || saw_url_bar_items {
+            const LEGACY_DEFAULT_URL_BAR: [ToolbarItem; 6] = [
+                ToolbarItem::Back,
+                ToolbarItem::Forward,
+                ToolbarItem::Reload,
+                ToolbarItem::AddressBar,
+                ToolbarItem::Menu,
+                ToolbarItem::Spacer,
+            ];
+            if !saw_hide_downloads_when_empty
+                && settings.url_bar_items == LEGACY_DEFAULT_URL_BAR
+                && !settings.tab_bar_items.contains(&ToolbarItem::Downloads)
+            {
+                settings.url_bar_items = ToolbarItem::default_order();
+            }
             ToolbarItem::reconcile_panels(&mut settings.tab_bar_items, &mut settings.url_bar_items);
         }
         if let TabMinWidth::Px(min_px) = settings.tab_min_width
@@ -613,8 +655,13 @@ impl AppSettings {
             TabMinWidth::Fixed => "fixed".to_string(),
             TabMinWidth::Px(px) => px.to_string(),
         };
+        let downloads_dir_str = self
+            .downloads_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let mut out = format!(
-            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
+            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
             self.language.code(),
             self.search_engines.default_id(),
             self.address_bar_history_suggestions,
@@ -636,6 +683,9 @@ impl AppSettings {
             self.tab_bar_wheel_scroll,
             self.hide_back_when_empty,
             self.hide_forward_when_empty,
+            self.hide_downloads_when_empty,
+            downloads_dir_str,
+            self.ask_where_to_save_downloads,
             ToolbarItem::format_order(&self.tab_bar_items),
             ToolbarItem::format_order(&self.url_bar_items),
             self.tab_bar_above_url_bar,
@@ -955,6 +1005,9 @@ mod tests {
             tab_bar_wheel_scroll: true,
             hide_back_when_empty: true,
             hide_forward_when_empty: false,
+            hide_downloads_when_empty: true,
+            downloads_dir: None,
+            ask_where_to_save_downloads: true,
             tab_bar_items: ToolbarItem::default_tab_bar_order(),
             url_bar_items: ToolbarItem::default_order(),
             tab_bar_above_url_bar: true,
@@ -1002,6 +1055,9 @@ mod tests {
             tab_bar_wheel_scroll: false,
             hide_back_when_empty: false,
             hide_forward_when_empty: true,
+            hide_downloads_when_empty: false,
+            downloads_dir: Some(std::path::PathBuf::from("D:\\Downloads")),
+            ask_where_to_save_downloads: false,
             tab_bar_items: ToolbarItem::default_tab_bar_order(),
             url_bar_items: vec![
                 ToolbarItem::Menu,
@@ -1487,6 +1543,7 @@ mod tests {
                 ShortcutAction::FocusAddressBar,
                 ShortcutAction::DeleteAddressSuggestion,
                 ShortcutAction::OpenHistory,
+                ShortcutAction::OpenDownloads,
                 ShortcutAction::OpenSettings,
             ]
         );

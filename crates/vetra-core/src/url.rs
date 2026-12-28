@@ -95,6 +95,7 @@ impl SettingsSection {
 pub enum InternalPage {
     NewTab,
     History,
+    Downloads,
     Settings(SettingsSection),
     About,
     Credits,
@@ -120,6 +121,8 @@ impl InternalPage {
             Some(Self::NewTab)
         } else if trimmed.eq_ignore_ascii_case("vetra://history") {
             Some(Self::History)
+        } else if trimmed.eq_ignore_ascii_case("vetra://downloads") {
+            Some(Self::Downloads)
         } else if trimmed.eq_ignore_ascii_case("vetra://settings") {
             Some(Self::Settings(SettingsSection::General))
         } else if trimmed
@@ -144,6 +147,7 @@ impl InternalPage {
         match self {
             Self::NewTab => "vetra://newtab",
             Self::History => "vetra://history",
+            Self::Downloads => "vetra://downloads",
             Self::Settings(section) => section.url(),
             Self::About => "vetra://about",
             Self::Credits => "vetra://credits",
@@ -159,6 +163,7 @@ impl InternalPage {
         match self {
             Self::NewTab => s.new_tab.to_string(),
             Self::History => s.history_title.to_string(),
+            Self::Downloads => s.downloads_title.to_string(),
             Self::Settings(section) => {
                 format!("{} \u{2014} {}", s.settings_title, section.title(language))
             }

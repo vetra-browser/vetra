@@ -1,3 +1,4 @@
+pub mod downloads;
 pub mod favicons;
 pub mod history;
 pub mod i18n;
@@ -20,6 +21,11 @@ pub mod text_input;
 pub mod url;
 pub mod zoom;
 
+pub use downloads::{
+    DownloadFilter, DownloadHistory, DownloadId, DownloadRecord, DownloadState,
+    MAX_DOWNLOAD_HISTORY_ENTRIES, default_downloads_dir, format_byte_size, format_download_eta,
+    format_download_speed, unique_download_path,
+};
 pub use favicons::FaviconCache;
 pub use history::{
     BrowsingHistory, CivilDate, CivilDateTime, DAY_MS, DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT,
