@@ -17,7 +17,7 @@ use super::popup_motion::{PopupAppCallback, PopupWindowMotion};
 use crate::motion::{CollapseMotionState, InteractiveMotion, apply_press_tint, lerp_hsla};
 use crate::pages::tab_audio_icon_position_label;
 use crate::widgets::{
-    Checkbox, IconGlyph, Slider, SliderChangeEvent, UiLabel, UiPalette, VectorIcon,
+    Checkbox, IconButton, IconGlyph, Slider, SliderChangeEvent, UiLabel, UiPalette, VectorIcon,
     format_slider_readout_with_bounds, sync_window_hover_state,
 };
 
@@ -206,12 +206,13 @@ impl Render for ToolbarWidgetPopoverView {
         let opacity = self.motion.opacity();
         let accent: gpui::Hsla = gpui::rgba(0x60a5faff).into();
         let on_dismiss = self.callbacks.on_dismiss.clone();
+        let on_close_dismiss = on_dismiss.clone();
         let on_remove = self.callbacks.on_remove.clone();
 
         let header = div()
             .w_full()
             .h(px(22.0))
-            .px(px(4.0))
+            .pl(px(4.0))
             .flex()
             .flex_row()
             .items_center()
@@ -238,6 +239,18 @@ impl Render for ToolbarWidgetPopoverView {
                     .text_color(p.text_strong)
                     .truncate()
                     .child(UiLabel::new(toolbar_item_label(self.item, self.language))),
+            )
+            .child(
+                IconButton::new("widget-popover-close", IconGlyph::Close)
+                    .palette(p)
+                    .box_size(22.0)
+                    .icon_size(14.0)
+                    .ghost()
+                    .tooltip(strings.tooltip_close)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        let cb = on_close_dismiss.clone();
+                        this.motion.dispatch_terminal(move |cx| cb(cx), cx);
+                    })),
             );
 
         let make_divider = || div().w_full().h(px(1.0)).my(px(6.0)).bg(p.popup_border);
