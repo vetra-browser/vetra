@@ -98,3 +98,86 @@ pub fn default_profile_dir() -> PathBuf {
         &cwd,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_profile_dir_across_os_defaults_and_override() {
+        let cwd = Path::new("/fallback");
+
+        // Explicit VETRA_PROFILE_DIR always wins.
+        assert_eq!(
+            resolve_profile_dir_from_env(
+                ProfileHostOs::Windows,
+                Some(OsStr::new("  D:\\CustomProfile  ")),
+                Some(OsStr::new("C:\\Local")),
+                None,
+                Some(OsStr::new("C:\\Users\\alex")),
+                cwd,
+            ),
+            PathBuf::from("D:\\CustomProfile")
+        );
+
+        // Windows LOCALAPPDATA -> USERPROFILE fallback.
+        assert_eq!(
+            resolve_profile_dir_from_env(
+                ProfileHostOs::Windows,
+                Some(OsStr::new("   ")),
+                Some(OsStr::new("C:\\Local")),
+                None,
+                Some(OsStr::new("C:\\Users\\alex")),
+                cwd,
+            ),
+            PathBuf::from("C:\\Local").join("Vetra").join("profile")
+        );
+        assert_eq!(
+            resolve_profile_dir_from_env(
+                ProfileHostOs::Windows,
+                None,
+                None,
+                None,
+                Some(OsStr::new("C:\\Users\\alex")),
+                cwd,
+            ),
+            PathBuf::from("C:\\Users\\alex")
+                .join("AppData")
+                .join("Local")
+                .join("Vetra")
+                .join("profile")
+        );
+
+        // macOS and Linux XDG/HOME + cwd fallback.
+        assert_eq!(
+            resolve_profile_dir_from_env(
+                ProfileHostOs::MacOs,
+                None,
+                None,
+                None,
+                Some(OsStr::new("/Users/alex")),
+                cwd,
+            ),
+            PathBuf::from("/Users/alex")
+                .join("Library")
+                .join("Application Support")
+                .join("Vetra")
+                .join("profile")
+        );
+        assert_eq!(
+            resolve_profile_dir_from_env(
+                ProfileHostOs::LinuxOrOther,
+                None,
+                None,
+                Some(OsStr::new("/xdg")),
+                Some(OsStr::new("/home/alex")),
+                cwd,
+            ),
+            PathBuf::from("/xdg").join("vetra").join("profile")
+        );
+        assert_eq!(
+            resolve_profile_dir_from_env(ProfileHostOs::LinuxOrOther, None, None, None, None, cwd,),
+            cwd.join("profile")
+        );
+    }
+}

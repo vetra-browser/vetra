@@ -82,3 +82,131 @@ pub fn format_history_day_heading(date: CivilDate, today: CivilDate, language: L
 pub fn format_wall_time(hour: u8, minute: u8) -> String {
     format!("{hour:02}:{minute:02}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_days_round_trip_across_epoch_and_leap_years() {
+        for date in [
+            CivilDate {
+                year: 1970,
+                month: 1,
+                day: 1,
+            },
+            CivilDate {
+                year: 2000,
+                month: 2,
+                day: 29,
+            },
+            CivilDate {
+                year: 2024,
+                month: 2,
+                day: 29,
+            },
+            CivilDate {
+                year: 2026,
+                month: 12,
+                day: 31,
+            },
+            CivilDate {
+                year: 2100,
+                month: 3,
+                day: 1,
+            },
+        ] {
+            let days = days_from_civil(date);
+            assert_eq!(civil_from_days(days), date);
+        }
+        assert_eq!(
+            days_from_civil(CivilDate {
+                year: 1970,
+                month: 1,
+                day: 1,
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn local_datetime_and_day_start_respect_positive_and_negative_utc_offsets() {
+        // 2026-01-01 23:30 UTC -> 2026-01-02 02:30 at UTC+3, and 2026-01-01 18:30 at UTC-5.
+        let base_days = days_from_civil(CivilDate {
+            year: 2026,
+            month: 1,
+            day: 1,
+        });
+        let unix_ms = base_days * DAY_MS + 23 * HOUR_MS + 30 * MINUTE_MS;
+
+        let plus3 = civil_datetime_from_unix_ms(unix_ms, 180);
+        assert_eq!(
+            plus3,
+            CivilDateTime {
+                date: CivilDate {
+                    year: 2026,
+                    month: 1,
+                    day: 2,
+                },
+                hour: 2,
+                minute: 30,
+            }
+        );
+
+        let minus5 = civil_datetime_from_unix_ms(unix_ms, -300);
+        assert_eq!(
+            minus5,
+            CivilDateTime {
+                date: CivilDate {
+                    year: 2026,
+                    month: 1,
+                    day: 1,
+                },
+                hour: 18,
+                minute: 30,
+            }
+        );
+
+        let day_start_plus3 = local_day_start_unix_ms(unix_ms, 180);
+        assert_eq!(
+            civil_datetime_from_unix_ms(day_start_plus3, 180),
+            CivilDateTime {
+                date: plus3.date,
+                hour: 0,
+                minute: 0,
+            }
+        );
+        assert_eq!(format_wall_time(plus3.hour, plus3.minute), "02:30");
+    }
+
+    #[test]
+    fn history_day_heading_formats_today_yesterday_and_dates() {
+        let today = CivilDate {
+            year: 2026,
+            month: 5,
+            day: 10,
+        };
+        let yesterday = CivilDate {
+            year: 2026,
+            month: 5,
+            day: 9,
+        };
+        let earlier = CivilDate {
+            year: 2025,
+            month: 11,
+            day: 3,
+        };
+        for lang in Language::ALL {
+            assert_eq!(
+                format_history_day_heading(today, today, *lang),
+                lang.strings().history_today
+            );
+            assert_eq!(
+                format_history_day_heading(yesterday, today, *lang),
+                lang.strings().history_yesterday
+            );
+            let old = format_history_day_heading(earlier, today, *lang);
+            assert!(old.contains("2025"), "expected year in {old:?}");
+        }
+    }
+}

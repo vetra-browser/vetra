@@ -113,7 +113,7 @@ impl LinkClickGesture {
     }
 
     pub fn parse_token(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        match raw.trim().to_lowercase().as_str() {
             "middle_click" | "middle-click" | "mmb" | "link_middle_click" | "скм" => {
                 Some(Self::MiddleClick)
             }
@@ -359,5 +359,91 @@ impl LinkClickBindings {
 
     pub fn reset_all(&mut self) {
         *self = Self::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_actions_and_localized_gesture_tokens() {
+        assert_eq!(
+            LinkOpenAction::parse_config_key("background-tab"),
+            Some(LinkOpenAction::BackgroundTab)
+        );
+        assert_eq!(
+            LinkOpenAction::parse_config_key("active"),
+            Some(LinkOpenAction::ForegroundTab)
+        );
+        assert_eq!(
+            LinkOpenAction::parse_optional_config_key("none"),
+            Some(None)
+        );
+        assert_eq!(LinkOpenAction::parse_optional_config_key(""), Some(None));
+        assert_eq!(
+            LinkClickGesture::parse_token("скм"),
+            Some(LinkClickGesture::MiddleClick)
+        );
+        assert_eq!(
+            LinkClickGesture::parse_token("Ctrl + ЛКМ"),
+            Some(LinkClickGesture::CtrlClick)
+        );
+        assert_eq!(
+            LinkClickGesture::parse_token("shift+mmb"),
+            Some(LinkClickGesture::ShiftMiddleClick)
+        );
+        assert_eq!(LinkClickGesture::parse_token("unknown"), None);
+    }
+
+    #[test]
+    fn explicit_overrides_deduplicate_and_strip_stolen_defaults() {
+        let bindings = LinkClickBindings::from_explicit_overrides(&[(
+            LinkOpenAction::ForegroundTab,
+            vec![
+                LinkClickGesture::MiddleClick,
+                LinkClickGesture::MiddleClick,
+                LinkClickGesture::ShiftClick,
+            ],
+        )]);
+        assert_eq!(
+            bindings.gestures_for(LinkOpenAction::ForegroundTab),
+            &[LinkClickGesture::MiddleClick, LinkClickGesture::ShiftClick]
+        );
+        assert_eq!(
+            bindings.action_for(LinkClickGesture::MiddleClick),
+            Some(LinkOpenAction::ForegroundTab)
+        );
+        assert_eq!(
+            bindings.gestures_for(LinkOpenAction::BackgroundTab),
+            &[LinkClickGesture::CtrlClick]
+        );
+        assert!(bindings.gestures_for(LinkOpenAction::NewWindow).is_empty());
+    }
+
+    #[test]
+    fn set_action_and_reset_action_detect_and_steal_conflicts() {
+        let mut bindings = LinkClickBindings::default();
+        assert!(bindings.set_action(
+            LinkClickGesture::MiddleClick,
+            Some(LinkOpenAction::NewWindow)
+        ));
+        assert!(!bindings.set_action(
+            LinkClickGesture::MiddleClick,
+            Some(LinkOpenAction::NewWindow)
+        ));
+        assert_eq!(
+            bindings.reset_action(LinkOpenAction::BackgroundTab, false),
+            Err((LinkClickGesture::MiddleClick, LinkOpenAction::NewWindow))
+        );
+        assert_eq!(
+            bindings.reset_action(LinkOpenAction::BackgroundTab, true),
+            Ok(())
+        );
+        assert!(bindings.is_action_default(LinkOpenAction::BackgroundTab));
+        assert_eq!(
+            bindings.action_for(LinkClickGesture::MiddleClick),
+            Some(LinkOpenAction::BackgroundTab)
+        );
     }
 }
