@@ -603,10 +603,22 @@ fn page_context_menu_supports_open_link_submenu_image_save_stop_and_mhtml_export
     std::thread::sleep(Duration::from_millis(220));
 
     // 3b. Right-click image again and invoke 'Сохранить страницу как...' directly from the image menu.
+    // Saving tiny.png auto-opens the Downloads popup; exclude any currently open secondary popup
+    // HWNDs so we wait for the freshly created PageContextMenuView rather than the Downloads popup.
     let _ = std::fs::remove_file(&expected_mhtml);
+    let mut pre_existing_popups = vec![main_hwnd];
+    for cand in find_all_gpui_window_hwnds(pid) {
+        if cand != main_hwnd && !pre_existing_popups.contains(&cand) {
+            pre_existing_popups.push(cand);
+        }
+    }
     post_right_click(cef_hwnd, 60, 130);
-    let img_save_page_hwnd =
-        wait_for_popup_hwnd(&mut session, pid, &[main_hwnd], Duration::from_secs(4));
+    let img_save_page_hwnd = wait_for_popup_hwnd(
+        &mut session,
+        pid,
+        &pre_existing_popups,
+        Duration::from_secs(4),
+    );
     assert!(
         !img_save_page_hwnd.is_null(),
         "expected image context menu HWND for Save Page As"

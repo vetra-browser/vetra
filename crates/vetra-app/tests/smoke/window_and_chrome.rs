@@ -1299,7 +1299,11 @@ fn toolbar_customize_mode_keeps_cef_viewport_stationary() {
             }
             pump_window_paint(gpui_hwnd);
             for cand in find_all_gpui_window_hwnds(pid) {
-                if cand != gpui_hwnd {
+                if cand != gpui_hwnd
+                    && unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(cand) != 0
+                    }
+                {
                     let (mw, _mh) = client_dims(cand);
                     if mw >= 420 {
                         palette_hwnd = cand;
@@ -1323,15 +1327,29 @@ fn toolbar_customize_mode_keeps_cef_viewport_stationary() {
     let entered_customize = !palette_hwnd.is_null();
     let mut exited_customize = false;
     let mut rect_after = rect_during;
+    let mut palette_diag = String::new();
     if entered_customize {
+        let vis_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < vis_deadline
+            && unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(palette_hwnd) == 0
+            }
+        {
+            pump_window_paint(gpui_hwnd);
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let (pw, ph) = client_dims(palette_hwnd);
         let pal_scale = (pw as f32 / 468.0).max(0.5);
-        pump_window_paint(palette_hwnd);
-        post_left_click(
-            palette_hwnd,
-            (pw - (34.0 * pal_scale).round() as i32).max(16),
-            (ph - (28.0 * pal_scale).round() as i32).max(16),
+        let click_x = (pw - (34.0 * pal_scale).round() as i32).max(16);
+        let click_y = (ph - (28.0 * pal_scale).round() as i32).max(16);
+        let vis = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(palette_hwnd) != 0
+        };
+        palette_diag = format!(
+            "pw={pw} ph={ph} pal_scale={pal_scale:.2} click=({click_x},{click_y}) vis={vis}"
         );
+        pump_window_paint(palette_hwnd);
+        post_left_click(palette_hwnd, click_x, click_y);
         let close_deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < close_deadline {
             unsafe {
@@ -1361,7 +1379,7 @@ fn toolbar_customize_mode_keeps_cef_viewport_stationary() {
     );
     assert!(
         exited_customize,
-        "expected 'Done customizing' to exit customize mode\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "expected 'Done customizing' to exit customize mode ({palette_diag})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert_eq!(
         rect_during, rect_before,
