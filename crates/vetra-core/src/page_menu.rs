@@ -428,10 +428,12 @@ fn sanitize_filename_inner(
     let (mut stem, ext) = if let Some(fext) = forced_ext {
         let clean_ext = fext.trim_start_matches('.');
         let suffix = format!(".{clean_ext}");
-        let stripped = if cleaned.len() > suffix.len()
-            && cleaned[cleaned.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+        let stripped = if let Some(prefix_len) = cleaned.len().checked_sub(suffix.len())
+            && prefix_len > 0
+            && cleaned.is_char_boundary(prefix_len)
+            && cleaned[prefix_len..].eq_ignore_ascii_case(&suffix)
         {
-            cleaned[..cleaned.len() - suffix.len()].to_string()
+            cleaned[..prefix_len].to_string()
         } else {
             cleaned
         };
@@ -1849,6 +1851,16 @@ mod tests {
                 PageSaveFormat::Mhtml
             ),
             "Vetra Browser _ Документация.mhtml"
+        );
+        // Titles whose byte length minus the forced extension length lands mid-UTF-8 char
+        // (e.g. Cyrillic + 1-byte ASCII punctuation or 3-byte ellipsis) must never panic.
+        assert_eq!(
+            suggest_page_save_filename("Отчёт!", "https://example.com/", PageSaveFormat::Mhtml),
+            "Отчёт!.mhtml"
+        );
+        assert_eq!(
+            suggest_page_save_filename("Страница…", "https://example.com/", PageSaveFormat::Pdf),
+            "Страница….pdf"
         );
         assert_eq!(
             suggest_page_save_filename("", "https://example.com/blog/", PageSaveFormat::HtmlOnly),

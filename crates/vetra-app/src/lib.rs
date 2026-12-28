@@ -133,6 +133,27 @@ fn init_logging(log_path: &Path) {
         .with(tracing_subscriber::fmt::layer())
         .with(file_layer)
         .init();
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic payload>");
+        let backtrace = std::backtrace::Backtrace::capture();
+        tracing::error!(
+            location = %location,
+            panic = %payload,
+            backtrace = %backtrace,
+            "Unhandled panic"
+        );
+        prev_hook(info);
+    }));
     if let Some(invalid) = resolved.invalid_vetra_log {
         tracing::warn!(
             vetra_log = %invalid,
