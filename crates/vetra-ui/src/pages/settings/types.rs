@@ -1,0 +1,338 @@
+use gpui::{App, MouseDownEvent, RenderImage, ScrollHandle, ShapedLine, Window};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+use vetra_core::{
+    HistoryRetention, IdleUnloadTimeout, Language, LinkClickBindings, LinkClickGesture,
+    LinkOpenAction, PermissionDecision, SearchEngineCatalog, ShortcutAction, ShortcutBindings,
+    SitePermission, SitePermissionGroup, SitePermissions, TabAudioIconPosition,
+};
+
+use super::super::{
+    ClearAllSitePermissionsHandler, ClosingSiteCardSnapshot, DismissSiteSelectHandler,
+    HistoryRetentionSelectHandler, RemoveSitePermissionsHandler, ResetDefaultPermissionsHandler,
+    SelectDismissHandler, SetDefaultPermissionHandler, SetDefaultZoomHandler,
+    SetSitePermissionHandler, SetSiteZoomHandler, SiteAddInputView,
+    ToggleDefaultGroupExpandedHandler, ToggleSiteExpandedHandler, ToggleSiteSelectHandler,
+};
+use crate::widgets::{
+    ClickHandler, IconGlyph, LinkClickDisposition, SelectState, SmoothScrollHandle,
+    TextInputMouseDownHandler, UiPalette,
+};
+
+pub use vetra_core::SettingsSection;
+
+pub const SETTINGS_SIDEBAR_WIDTH_PX: f32 = 236.0;
+pub const SETTINGS_CONTENT_MAX_WIDTH_PX: f32 = 760.0;
+
+pub(super) const fn settings_section_icon(section: SettingsSection) -> IconGlyph {
+    match section {
+        SettingsSection::General => IconGlyph::SlidersHorizontal,
+        SettingsSection::Search => IconGlyph::Search,
+        SettingsSection::AddressBar => IconGlyph::Globe,
+        SettingsSection::TabsAndPanels => IconGlyph::PanelTop,
+        SettingsSection::Sites => IconGlyph::Shield,
+        SettingsSection::Shortcuts => IconGlyph::Keyboard,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchEngineEditorField {
+    Name,
+    Keyword,
+    Url,
+}
+
+pub type SelectSettingsSectionHandler =
+    Rc<dyn Fn(&(SettingsSection, LinkClickDisposition), &mut Window, &mut App)>;
+pub type LanguageSelectHandler = Rc<dyn Fn(&Language, &mut Window, &mut App)>;
+pub type SearchEngineIdHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+pub type SearchEngineFieldMouseDownHandler =
+    Rc<dyn Fn(&(SearchEngineEditorField, MouseDownEvent), &mut Window, &mut App)>;
+pub type SearchEngineFieldClearHandler =
+    Rc<dyn Fn(&SearchEngineEditorField, &mut Window, &mut App)>;
+pub type IdleUnloadTimeoutSelectHandler = Rc<dyn Fn(&IdleUnloadTimeout, &mut Window, &mut App)>;
+pub type ToggleLinkClickPickerHandler =
+    Rc<dyn Fn(&(LinkOpenAction, Option<usize>), &mut Window, &mut App)>;
+pub type LinkClickPickerDismissHandler = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+pub type SelectLinkClickGestureHandler =
+    Rc<dyn Fn(&(LinkOpenAction, Option<usize>, LinkClickGesture), &mut Window, &mut App)>;
+pub type RemoveLinkClickGestureHandler =
+    Rc<dyn Fn(&(LinkOpenAction, usize), &mut Window, &mut App)>;
+pub type ResetLinkClickActionHandler = Rc<dyn Fn(&LinkOpenAction, &mut Window, &mut App)>;
+
+pub const fn tab_audio_icon_position_label(
+    position: TabAudioIconPosition,
+    language: Language,
+) -> &'static str {
+    let s = language.strings();
+    match position {
+        TabAudioIconPosition::LeftOfCloseButton => s.tab_audio_icon_left_of_close,
+        TabAudioIconPosition::RightOfSiteIcon => s.tab_audio_icon_right_of_site_icon,
+    }
+}
+
+pub const fn idle_unload_timeout_label(
+    timeout: IdleUnloadTimeout,
+    language: Language,
+) -> &'static str {
+    let s = language.strings();
+    match timeout {
+        IdleUnloadTimeout::Never => s.idle_unload_never,
+        IdleUnloadTimeout::Minutes10 => s.idle_unload_10m,
+        IdleUnloadTimeout::Minutes30 => s.idle_unload_30m,
+        IdleUnloadTimeout::Hour1 => s.idle_unload_1h,
+        IdleUnloadTimeout::Hours3 => s.idle_unload_3h,
+        IdleUnloadTimeout::Hours6 => s.idle_unload_6h,
+        IdleUnloadTimeout::Hours12 => s.idle_unload_12h,
+    }
+}
+pub type StartShortcutRecordHandler =
+    Rc<dyn Fn(&(ShortcutAction, Option<usize>), &mut Window, &mut App)>;
+pub type RemoveShortcutHandler = Rc<dyn Fn(&(ShortcutAction, usize), &mut Window, &mut App)>;
+pub type ResetShortcutActionHandler = Rc<dyn Fn(&ShortcutAction, &mut Window, &mut App)>;
+pub(super) type WindowActionCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingShortcutOp {
+    Assign {
+        replace_index: Option<usize>,
+        shortcut: String,
+    },
+    ResetAction {
+        conflicting_shortcut: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ShortcutEditState {
+    #[default]
+    Idle,
+    Recording {
+        action: ShortcutAction,
+        replace_index: Option<usize>,
+    },
+    Conflict {
+        action: ShortcutAction,
+        conflicting_action: ShortcutAction,
+        pending: PendingShortcutOp,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingLinkClickOp {
+    Assign {
+        replace_index: Option<usize>,
+        gesture: LinkClickGesture,
+    },
+    ResetAction {
+        conflicting_gesture: LinkClickGesture,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LinkClickEditState {
+    #[default]
+    Idle,
+    Selecting {
+        action: LinkOpenAction,
+        replace_index: Option<usize>,
+    },
+    Conflict {
+        action: LinkOpenAction,
+        conflicting_action: LinkOpenAction,
+        pending: PendingLinkClickOp,
+    },
+}
+
+#[derive(Clone)]
+pub struct SearchEngineFieldView {
+    pub value: String,
+    pub focused: bool,
+    pub cursor: usize,
+    pub selection: Range<usize>,
+    pub caret_active_at: Instant,
+    pub text_line: Rc<RefCell<Option<ShapedLine>>>,
+    pub text_origin_x: Rc<RefCell<f32>>,
+}
+
+impl SearchEngineFieldView {
+    #[cfg(test)]
+    pub fn empty(now: Instant) -> Self {
+        Self {
+            value: String::new(),
+            focused: false,
+            cursor: 0,
+            selection: 0..0,
+            caret_active_at: now,
+            text_line: Rc::new(RefCell::new(None)),
+            text_origin_x: Rc::new(RefCell::new(0.0)),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SearchEngineItemView {
+    pub id: String,
+    pub title: String,
+    pub keyword: String,
+    pub favicon: Option<Arc<RenderImage>>,
+    pub favicon_opacity: f32,
+    pub transition_phase: Option<f32>,
+    pub is_closing_ghost: bool,
+}
+
+#[derive(Clone)]
+pub struct SearchEngineEditorView {
+    pub inspected_id: String,
+    pub is_adding: bool,
+    pub is_dirty: bool,
+    pub submit_attempted: bool,
+    pub preview_favicon: Option<Arc<RenderImage>>,
+    pub preview_favicon_opacity: f32,
+    pub name: SearchEngineFieldView,
+    pub keyword: SearchEngineFieldView,
+    pub url: SearchEngineFieldView,
+}
+
+pub struct SettingsPageData {
+    pub palette: UiPalette,
+    pub language: Language,
+    pub active_section: SettingsSection,
+    pub scroll_handle: ScrollHandle,
+    pub smooth_scroll: SmoothScrollHandle,
+    pub overlay_scrollbars: bool,
+    pub language_select_open: bool,
+    pub history_retention_select_open: bool,
+    pub idle_unload_select_open: bool,
+    pub search_engines: SearchEngineCatalog,
+    pub search_engine_list_scroll: ScrollHandle,
+    pub search_engine_list_smooth_scroll: SmoothScrollHandle,
+    pub search_engine_items: Vec<SearchEngineItemView>,
+    pub search_engine_editor: SearchEngineEditorView,
+    pub address_bar_history_suggestions: bool,
+    pub address_bar_inline_autocomplete: bool,
+    pub address_bar_search_suggestions: bool,
+    pub address_bar_search_suggestions_in_anonymous: bool,
+    pub animations: bool,
+    pub system_window_frame: bool,
+    pub restore_previous_tabs: bool,
+    pub unload_background_tabs_on_startup: bool,
+    pub defer_background_tab_media: bool,
+    pub history_retention: HistoryRetention,
+    pub downloads_dir_display: String,
+    pub downloads_dir_is_custom: bool,
+    pub ask_where_to_save_downloads: bool,
+    pub auto_load_unloaded_tabs: bool,
+    pub idle_unload_timeout: IdleUnloadTimeout,
+    pub alt_click_toggle_tab_load: bool,
+    pub middle_click_close_tab: bool,
+    pub tab_drag_reorder: bool,
+    pub tab_bar_wheel_scroll: bool,
+    pub link_clicks: LinkClickBindings,
+    pub link_click_edit: LinkClickEditState,
+    pub shortcuts: ShortcutBindings,
+    pub shortcut_edit: ShortcutEditState,
+    pub numbered_shortcuts_expanded: bool,
+    pub restart_required: bool,
+    pub settings_path: String,
+    pub search_query: String,
+    pub search_focused: bool,
+    pub search_cursor: usize,
+    pub search_selection: Range<usize>,
+    pub search_caret_active_at: Instant,
+    pub search_text_line: Rc<RefCell<Option<ShapedLine>>>,
+    pub search_text_origin_x: Rc<RefCell<f32>>,
+    pub is_anonymous: bool,
+    pub site_permissions: SitePermissions,
+    pub site_favicons: HashMap<String, Arc<RenderImage>>,
+    pub site_add_input: SiteAddInputView,
+    pub added_empty_sites: Vec<String>,
+    pub expanded_site_origins: HashSet<String>,
+    pub expanded_default_groups: HashSet<SitePermissionGroup>,
+    pub entering_site_origins: HashSet<String>,
+    pub closing_sites: HashMap<String, ClosingSiteCardSnapshot>,
+    pub settled_closed_sites: Rc<RefCell<Vec<String>>>,
+    pub entering_site_perms: HashSet<(String, SitePermission)>,
+    pub closing_site_perms: HashMap<(String, SitePermission), PermissionDecision>,
+    pub settled_closed_site_perms: Rc<RefCell<Vec<(String, SitePermission)>>>,
+    pub entering_site_zoom: HashSet<String>,
+    pub closing_site_zoom: HashMap<String, u16>,
+    pub settled_closed_site_zoom: Rc<RefCell<Vec<String>>>,
+    pub select_state: SelectState,
+}
+
+pub struct SettingsPageActions {
+    pub on_select_section: SelectSettingsSectionHandler,
+    pub on_search_mouse_down: TextInputMouseDownHandler,
+    pub on_clear_search: ClickHandler,
+    pub on_toggle_language_select: ClickHandler,
+    pub on_dismiss_language_select: SelectDismissHandler,
+    pub on_select_language: LanguageSelectHandler,
+    pub on_inspect_search_engine: SearchEngineIdHandler,
+    pub on_set_default_search_engine: SearchEngineIdHandler,
+    pub on_start_add_search_engine: ClickHandler,
+    pub on_restore_default_search_engines: ClickHandler,
+    pub on_search_engine_field_mouse_down: SearchEngineFieldMouseDownHandler,
+    pub on_clear_search_engine_field: SearchEngineFieldClearHandler,
+    pub on_delete_search_engine: ClickHandler,
+    pub on_cancel_search_engine_edit: ClickHandler,
+    pub on_save_search_engine_edit: ClickHandler,
+    pub on_toggle_address_bar_history_suggestions: ClickHandler,
+    pub on_toggle_address_bar_inline_autocomplete: ClickHandler,
+    pub on_toggle_address_bar_search_suggestions: ClickHandler,
+    pub on_toggle_address_bar_search_suggestions_anonymous: ClickHandler,
+    pub on_toggle_animations: ClickHandler,
+    pub on_toggle_system_window_frame: ClickHandler,
+    pub on_toggle_restore_tabs: ClickHandler,
+    pub on_toggle_unload_bg_tabs_on_startup: ClickHandler,
+    pub on_toggle_defer_bg_tab_media: ClickHandler,
+    pub on_toggle_history_retention_select: ClickHandler,
+    pub on_dismiss_history_retention_select: SelectDismissHandler,
+    pub on_select_history_retention: HistoryRetentionSelectHandler,
+    pub on_choose_downloads_dir: ClickHandler,
+    pub on_reset_downloads_dir: ClickHandler,
+    pub on_toggle_ask_where_to_save_downloads: ClickHandler,
+    pub on_toggle_auto_load_unloaded: ClickHandler,
+    pub on_toggle_idle_unload_select: ClickHandler,
+    pub on_dismiss_idle_unload_select: SelectDismissHandler,
+    pub on_select_idle_unload_timeout: IdleUnloadTimeoutSelectHandler,
+    pub on_toggle_alt_click_toggle_tab_load: ClickHandler,
+    pub on_toggle_middle_click_close_tab: ClickHandler,
+    pub on_toggle_tab_drag_reorder: ClickHandler,
+    pub on_toggle_tab_bar_wheel_scroll: ClickHandler,
+    pub on_toggle_link_click_picker: ToggleLinkClickPickerHandler,
+    pub on_dismiss_link_click_picker: LinkClickPickerDismissHandler,
+    pub on_select_link_click_gesture: SelectLinkClickGestureHandler,
+    pub on_remove_link_click_gesture: RemoveLinkClickGestureHandler,
+    pub on_reset_link_click_action: ResetLinkClickActionHandler,
+    pub on_confirm_link_click_conflict: ClickHandler,
+    pub on_cancel_link_click_edit: ClickHandler,
+    pub on_start_record_shortcut: StartShortcutRecordHandler,
+    pub on_remove_shortcut: RemoveShortcutHandler,
+    pub on_reset_shortcut_action: ResetShortcutActionHandler,
+    pub on_reset_all_shortcuts: ClickHandler,
+    pub on_confirm_shortcut_conflict: ClickHandler,
+    pub on_cancel_shortcut_edit: ClickHandler,
+    pub on_toggle_numbered_shortcuts: ClickHandler,
+    pub on_restart_app: ClickHandler,
+    pub on_open_settings_file: ClickHandler,
+    pub on_toggle_site_select: ToggleSiteSelectHandler,
+    pub on_dismiss_site_select: DismissSiteSelectHandler,
+    pub on_set_site_permission: SetSitePermissionHandler,
+    pub on_set_site_zoom: SetSiteZoomHandler,
+    pub on_remove_site_permissions: RemoveSitePermissionsHandler,
+    pub on_request_clear_all_site_permissions: ClearAllSitePermissionsHandler,
+    pub on_set_default_permission: SetDefaultPermissionHandler,
+    pub on_set_default_zoom: SetDefaultZoomHandler,
+    pub on_reset_default_permissions: ResetDefaultPermissionsHandler,
+    pub on_toggle_add_site_form: ClickHandler,
+    pub on_add_site_mouse_down: TextInputMouseDownHandler,
+    pub on_clear_add_site: ClickHandler,
+    pub on_submit_add_site: ClickHandler,
+    pub on_toggle_site_expanded: ToggleSiteExpandedHandler,
+    pub on_toggle_default_group_expanded: ToggleDefaultGroupExpandedHandler,
+}
