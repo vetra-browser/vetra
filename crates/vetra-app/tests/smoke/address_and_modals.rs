@@ -22,6 +22,36 @@ fn post_vk_key(hwnd: windows_sys::Win32::Foundation::HWND, vk: u16) {
 }
 
 #[cfg(target_os = "windows")]
+fn switch_window_to_english_keyboard_layout(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_INPUTLANGCHANGEREQUEST};
+
+    const US_ENGLISH_HKL: isize = 0x0409_0409;
+    const LANG_ENGLISH_PRIMARY: usize = 0x09;
+
+    unsafe {
+        let mut hkl = US_ENGLISH_HKL;
+        let count = GetKeyboardLayoutList(0, std::ptr::null_mut());
+        if count > 0 {
+            let mut list = vec![std::ptr::null_mut(); count as usize];
+            let got = GetKeyboardLayoutList(count, list.as_mut_ptr());
+            if got > 0 {
+                let layouts = &list[..got as usize];
+                if let Some(&exact) = layouts.iter().find(|&&l| (l as isize) == US_ENGLISH_HKL) {
+                    hkl = exact as isize;
+                } else if let Some(&english) = layouts
+                    .iter()
+                    .find(|&&l| ((l as usize) & 0x3FF) == LANG_ENGLISH_PRIMARY)
+                {
+                    hkl = english as isize;
+                }
+            }
+        }
+        let _ = SendMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, hkl);
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn post_ascii_text(hwnd: windows_sys::Win32::Foundation::HWND, text: &str) {
     for ch in text.bytes() {
         let vk = ch.to_ascii_uppercase() as u16;
@@ -73,6 +103,7 @@ fn address_suggestions_autocomplete_keyboard_nav_and_click_in_stub() {
         "expected GPUI window to open on stub engine"
     );
     let gpui_hwnd = find_live_gpui_window_hwnd(pid);
+    switch_window_to_english_keyboard_layout(gpui_hwnd);
     pump_window_paint(gpui_hwnd);
 
     let wait_popup = |want_open: bool, timeout: Duration| {
