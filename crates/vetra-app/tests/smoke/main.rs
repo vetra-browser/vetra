@@ -1,6 +1,8 @@
+mod address_and_modals;
 mod background_media;
 mod binary_resources;
 mod common;
+mod downloads;
 mod hotkeys;
 mod idle_unload;
 mod js_dialogs;

@@ -1156,6 +1156,7 @@ vetra.log("smoke-overflow-tabs-ready");
     );
 
     let reloaded = session.wait_for_log("Hot-reloaded settings.cfg", Duration::from_secs(4));
+    let theme_reloaded = session.wait_for_log("Hot-reloaded theme.css", Duration::from_secs(4));
     std::thread::sleep(Duration::from_millis(250));
     assert!(
         session.is_running(),
@@ -1184,8 +1185,8 @@ vetra.log("smoke-overflow-collapsed-back");
     let (stdout, stderr) = session.finish_and_read_logs();
 
     assert!(
-        reloaded && collapsed_back,
-        "expected settings.cfg hot-reload and overflow exit\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        reloaded && theme_reloaded && collapsed_back,
+        "expected settings.cfg + theme.css hot-reload and overflow exit (settings={reloaded}, theme={theme_reloaded}, collapsed={collapsed_back})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert_no_fatal_logs("tab overflow smoke test", &stdout, &stderr);
 }
@@ -1394,10 +1395,8 @@ fn toolbar_customize_mode_keeps_cef_viewport_stationary() {
 #[cfg(all(feature = "cef", target_os = "windows"))]
 #[test]
 fn toolbar_widget_popover_close_button_dismisses_popover() {
-    use windows_sys::Win32::Foundation::{POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, IsWindow, IsWindowVisible, PostMessageW, WM_PAINT,
+        IsWindow, IsWindowVisible, PostMessageW, WM_PAINT,
     };
 
     let _live_guard = lock_live_smoke();
@@ -1408,57 +1407,28 @@ fn toolbar_widget_popover_close_button_dismisses_popover() {
     );
     work_dir.seed_blank_session();
 
-    let mut session = VetraSession::spawn_with(&work_dir, "cef", "", &["about:blank"], &[]);
+    // Pure chrome/popup interaction: run on the lightweight stub engine instead of booting Chromium.
+    let mut session = VetraSession::spawn(&work_dir, "stub");
     let pid = session.pid();
 
-    let ready_deadline = Instant::now() + Duration::from_secs(12);
-    let mut gpui_hwnd = std::ptr::null_mut();
-    let mut cef_hwnd = std::ptr::null_mut();
-    while Instant::now() < ready_deadline {
-        assert!(
-            session.is_running(),
-            "vetra exited prematurely before CEF child HWND appeared"
-        );
-        if session.stdout().contains("GPUI window opened") {
-            let parent = find_live_gpui_window_hwnd(pid);
-            let cef_child = find_cef_widget_child_hwnd(parent);
-            if !cef_child.is_null() {
-                gpui_hwnd = parent;
-                cef_hwnd = cef_child;
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(80));
-    }
     assert!(
-        !gpui_hwnd.is_null() && !cef_hwnd.is_null(),
-        "expected initial GPUI window and live CEF child HWND"
+        session.wait_for_log("GPUI window opened", Duration::from_secs(12)),
+        "expected GPUI window to open on stub engine"
     );
+    let gpui_hwnd = find_live_gpui_window_hwnd(pid);
 
     for _ in 0..4 {
         pump_window_paint(gpui_hwnd);
         std::thread::sleep(Duration::from_millis(40));
     }
 
-    let mut cef_rc = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    let cef_top_y = unsafe {
-        assert_ne!(GetWindowRect(cef_hwnd, &mut cef_rc), 0);
-        let mut pt = POINT {
-            x: cef_rc.left,
-            y: cef_rc.top,
-        };
-        assert_ne!(ScreenToClient(gpui_hwnd, &mut pt), 0);
-        pt.y
-    };
-    let menu_btn_y = (cef_top_y - 20).max(40);
+    let (win_w, _win_h) = client_dims(gpui_hwnd);
+    let scale = (win_w as f32 / 1280.0).max(0.5);
+    let menu_btn_x = (24.0 * scale).round() as i32;
+    let menu_btn_y = (54.0 * scale).round() as i32;
 
     // 1. Right-click `#nav-menu` and enter customize mode.
-    post_right_click(gpui_hwnd, 24, menu_btn_y);
+    post_right_click(gpui_hwnd, menu_btn_x, menu_btn_y);
     let mut ctx_menu_hwnd = std::ptr::null_mut();
     let menu_deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < menu_deadline {
@@ -1597,6 +1567,87 @@ fn toolbar_widget_popover_close_button_dismisses_popover() {
         palette_still_open,
         "expected closing widget popover to keep customize mode open\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn reopen_closed_tab_shortcut_restores_closed_tab_in_stub() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F9;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
+
+    let _live_guard = lock_live_smoke();
+    let work_dir = SmokeWorkDir::new("reopen-closed-stub");
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nrestore_previous_tabs = true\nshortcut.reopen_closed_tab = Ctrl+Shift+T | F9\n",
+    );
+    work_dir.seed_blank_session();
+
+    let mut session = VetraSession::spawn(&work_dir, "stub");
+    let pid = session.pid();
+    assert!(
+        session.wait_for_log("GPUI window opened", Duration::from_secs(12)),
+        "expected GPUI window to open on stub engine"
+    );
+    let gpui_hwnd = find_live_gpui_window_hwnd(pid);
+    pump_window_paint(gpui_hwnd);
+
+    // 1. Open `vetra://about`, confirm title updates to "About • Vetra".
+    work_dir.write_profile(
+        "init.js",
+        "vetra.tabs.open(\"vetra://about\");\nvetra.log(\"smoke-opened-about\");\n",
+    );
+    assert!(session.wait_for_log("smoke-opened-about", Duration::from_secs(4)));
+    let opened_deadline = Instant::now() + Duration::from_secs(4);
+    let mut saw_about = false;
+    while Instant::now() < opened_deadline {
+        pump_window_paint(gpui_hwnd);
+        if read_window_title(gpui_hwnd).contains("About") {
+            saw_about = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    // 2. Close the active `vetra://about` tab.
+    work_dir.write_profile(
+        "init.js",
+        "vetra.tabs.closeActive();\nvetra.log(\"smoke-closed-about\");\n",
+    );
+    assert!(session.wait_for_log("smoke-closed-about", Duration::from_secs(4)));
+    let closed_deadline = Instant::now() + Duration::from_secs(4);
+    let mut closed_about = false;
+    while Instant::now() < closed_deadline {
+        pump_window_paint(gpui_hwnd);
+        if !read_window_title(gpui_hwnd).contains("About") {
+            closed_about = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    // 3. Press F9 (bound to `reopen_closed_tab`) and verify `vetra://about` is restored.
+    unsafe {
+        let _ = PostMessageW(gpui_hwnd, WM_KEYDOWN, VK_F9 as usize, 0x0043_0001);
+        let _ = PostMessageW(gpui_hwnd, WM_KEYUP, VK_F9 as usize, 0xC043_0001u32 as isize);
+    }
+    let reopen_deadline = Instant::now() + Duration::from_secs(4);
+    let mut reopened_about = false;
+    while Instant::now() < reopen_deadline {
+        pump_window_paint(gpui_hwnd);
+        if read_window_title(gpui_hwnd).contains("About") {
+            reopened_about = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    let (stdout, stderr) = session.finish_and_read_logs();
+    assert!(
+        saw_about && closed_about && reopened_about,
+        "expected reopen_closed_tab shortcut to restore vetra://about (saw={saw_about}, closed={closed_about}, reopened={reopened_about})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_no_fatal_logs("reopen closed tab smoke test", &stdout, &stderr);
 }
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
