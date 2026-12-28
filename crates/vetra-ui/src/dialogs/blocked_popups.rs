@@ -164,43 +164,47 @@ impl Render for BlockedPopupsPopupView {
             for (idx, url) in visible_urls.into_iter().enumerate() {
                 let display_url = SharedString::from(format_url_for_display(&url));
                 let on_open = self.on_open_url.clone();
-                links_col = links_col.child(
-                    div()
-                        .id(("blocked-popup-link", idx))
-                        .h(px(LINK_ROW_HEIGHT_PX))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(palette.control_bg)
-                        .hover(|s| s.bg(palette.popup_item_hover_bg))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |this, _ev, _win, cx| {
-                                let cb = on_open.clone();
-                                let target = url.clone();
-                                this.motion.dispatch_terminal(move |cx| cb(target, cx), cx);
-                            }),
-                        )
-                        .child(
-                            VectorIcon::new(IconGlyph::ExternalLink)
-                                .size(13.0)
-                                .color(palette.accent_border),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(12.5))
-                                .text_color(palette.text_primary)
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(display_url),
-                        ),
-                );
+                #[cfg_attr(not(test), allow(unused_mut))]
+                let mut link_row = div()
+                    .id(("blocked-popup-link", idx))
+                    .h(px(LINK_ROW_HEIGHT_PX))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(palette.control_bg)
+                    .hover(|s| s.bg(palette.popup_item_hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _ev, _win, cx| {
+                            let cb = on_open.clone();
+                            let target = url.clone();
+                            this.motion.dispatch_terminal(move |cx| cb(target, cx), cx);
+                        }),
+                    )
+                    .child(
+                        VectorIcon::new(IconGlyph::ExternalLink)
+                            .size(13.0)
+                            .color(palette.accent_border),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.5))
+                            .text_color(palette.text_primary)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(display_url),
+                    );
+                #[cfg(test)]
+                {
+                    link_row = link_row.debug_selector(move || format!("blocked-popup-link:{idx}"));
+                }
+                links_col = links_col.child(link_row);
             }
         }
 

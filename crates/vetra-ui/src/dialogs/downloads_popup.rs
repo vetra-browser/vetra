@@ -525,7 +525,8 @@ impl Render for DownloadsPopupView {
             list_col = list_col.child(row);
         }
 
-        let footer = div()
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut footer = div()
             .id("dl-popup-all-downloads")
             .w_full()
             .h(px(FOOTER_HEIGHT_PX))
@@ -557,6 +558,10 @@ impl Render for DownloadsPopupView {
                         .child(UiLabel::new(hint)),
                 )
             });
+        #[cfg(test)]
+        {
+            footer = footer.debug_selector(|| "dl-popup-all-downloads".to_string());
+        }
 
         div()
             .id("downloads-popup")

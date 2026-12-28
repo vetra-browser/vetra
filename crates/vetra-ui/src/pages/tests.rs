@@ -947,3 +947,192 @@ fn settings_search_finds_address_bar_section_and_autocomplete_toggles() {
     assert!(en_section.address_bar_history_suggestions);
     assert!(en_section.address_bar_inline_autocomplete);
 }
+
+#[gpui::test]
+fn downloads_page_renders_and_dispatches_filter_header_and_card_actions(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Context, Modifiers, Render, Window, px, size};
+    use std::cell::Cell;
+    use vetra_core::{DownloadFilter, DownloadId, DownloadRecord, DownloadState};
+
+    fn make_record(id: u64, filename: &str, state: DownloadState) -> DownloadRecord {
+        DownloadRecord {
+            id: DownloadId(id),
+            url: format!("https://example.com/{filename}"),
+            original_url: format!("https://example.com/{filename}"),
+            filename: filename.to_string(),
+            full_path: std::path::PathBuf::new(),
+            mime_type: "application/octet-stream".to_string(),
+            total_bytes: 4096,
+            received_bytes: if state == DownloadState::Completed {
+                4096
+            } else {
+                1024
+            },
+            current_speed_bps: if state == DownloadState::InProgress {
+                512
+            } else {
+                0
+            },
+            state,
+            started_at_ms: 1_700_000_000_000,
+            finished_at_ms: if state.is_finished() {
+                Some(1_700_000_005_000)
+            } else {
+                None
+            },
+            opened_or_acknowledged: false,
+        }
+    }
+
+    struct DownloadsPageHarness {
+        filter: DownloadFilter,
+        entries: Vec<DownloadRecord>,
+        opened_folder: Rc<Cell<usize>>,
+        cleared: Rc<Cell<usize>>,
+        selected_filters: Rc<RefCell<Vec<DownloadFilter>>>,
+        paused: Rc<RefCell<Vec<DownloadId>>>,
+        resumed: Rc<RefCell<Vec<DownloadId>>>,
+        canceled: Rc<RefCell<Vec<DownloadId>>>,
+        retried: Rc<RefCell<Vec<DownloadId>>>,
+        copied: Rc<RefCell<Vec<DownloadId>>>,
+        removed: Rc<RefCell<Vec<DownloadId>>>,
+        scroll_handle: ScrollHandle,
+        smooth_scroll: crate::widgets::SmoothScrollHandle,
+        search_text_line: Rc<RefCell<Option<gpui::ShapedLine>>>,
+        search_text_origin_x: Rc<RefCell<f32>>,
+    }
+
+    impl Render for DownloadsPageHarness {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let opened_folder = self.opened_folder.clone();
+            let cleared = self.cleared.clone();
+            let selected_filters = self.selected_filters.clone();
+            let paused = self.paused.clone();
+            let resumed = self.resumed.clone();
+            let canceled = self.canceled.clone();
+            let retried = self.retried.clone();
+            let copied = self.copied.clone();
+            let removed = self.removed.clone();
+            render_downloads_page(
+                DownloadsPageData {
+                    palette: UiPalette::dark(),
+                    language: Language::English,
+                    scroll_handle: self.scroll_handle.clone(),
+                    smooth_scroll: self.smooth_scroll.clone(),
+                    overlay_scrollbars: false,
+                    is_anonymous: false,
+                    filter: self.filter,
+                    entries: self.entries.clone(),
+                    has_finished: true,
+                    search_query: String::new(),
+                    search_focused: false,
+                    search_cursor: 0,
+                    search_selection: 0..0,
+                    search_caret_active_at: Instant::now(),
+                    search_text_line: self.search_text_line.clone(),
+                    search_text_origin_x: self.search_text_origin_x.clone(),
+                },
+                DownloadsPageActions {
+                    on_search_mouse_down: Box::new(|_, _, _| {}),
+                    on_clear_search: Box::new(|_, _, _| {}),
+                    on_select_filter: Rc::new(move |f, _, _| {
+                        selected_filters.borrow_mut().push(*f);
+                    }),
+                    on_open_downloads_folder: Box::new(move |_, _, _| {
+                        opened_folder.set(opened_folder.get() + 1);
+                    }),
+                    on_clear_finished: Box::new(move |_, _, _| {
+                        cleared.set(cleared.get() + 1);
+                    }),
+                    on_open_file: Rc::new(|_, _, _| {}),
+                    on_show_in_folder: Rc::new(|_, _, _| {}),
+                    on_pause: Rc::new(move |id, _, _| paused.borrow_mut().push(*id)),
+                    on_resume: Rc::new(move |id, _, _| resumed.borrow_mut().push(*id)),
+                    on_cancel: Rc::new(move |id, _, _| canceled.borrow_mut().push(*id)),
+                    on_retry: Rc::new(move |id, _, _| retried.borrow_mut().push(*id)),
+                    on_copy_link: Rc::new(move |id, _, _| copied.borrow_mut().push(*id)),
+                    on_remove: Rc::new(move |id, _, _| removed.borrow_mut().push(*id)),
+                },
+            )
+        }
+    }
+
+    let opened_folder = Rc::new(Cell::new(0usize));
+    let cleared = Rc::new(Cell::new(0usize));
+    let selected_filters = Rc::new(RefCell::new(Vec::new()));
+    let paused = Rc::new(RefCell::new(Vec::new()));
+    let resumed = Rc::new(RefCell::new(Vec::new()));
+    let canceled = Rc::new(RefCell::new(Vec::new()));
+    let retried = Rc::new(RefCell::new(Vec::new()));
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    let removed = Rc::new(RefCell::new(Vec::new()));
+
+    let of = opened_folder.clone();
+    let cl = cleared.clone();
+    let sf = selected_filters.clone();
+    let pa = paused.clone();
+    let re = resumed.clone();
+    let ca = canceled.clone();
+    let rt = retried.clone();
+    let cp = copied.clone();
+    let rm = removed.clone();
+
+    let (_view, vcx) = cx.add_window_view(move |_w, _cx| DownloadsPageHarness {
+        filter: DownloadFilter::All,
+        entries: vec![
+            make_record(1, "active.zip", DownloadState::InProgress),
+            make_record(2, "paused.iso", DownloadState::Paused),
+            make_record(3, "canceled.bin", DownloadState::Canceled),
+            make_record(4, "done.pdf", DownloadState::Completed),
+        ],
+        opened_folder: of,
+        cleared: cl,
+        selected_filters: sf,
+        paused: pa,
+        resumed: re,
+        canceled: ca,
+        retried: rt,
+        copied: cp,
+        removed: rm,
+        scroll_handle: ScrollHandle::new(),
+        smooth_scroll: new_smooth_scroll_handle(),
+        search_text_line: Rc::new(RefCell::new(None)),
+        search_text_origin_x: Rc::new(RefCell::new(0.0)),
+    });
+    vcx.simulate_resize(size(px(960.0), px(900.0)));
+    vcx.run_until_parked();
+
+    for sel in [
+        "downloads-open-folder-btn",
+        "downloads-clear-finished-btn",
+        "downloads-filter-active",
+        "downloads-filter-completed",
+        "dl-page-pause:1",
+        "dl-page-cancel:1",
+        "dl-page-resume:2",
+        "dl-page-retry:3",
+        "dl-page-copy:4",
+        "dl-page-remove:4",
+    ] {
+        let bounds = vcx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("expected downloads page element {sel:?}"));
+        vcx.simulate_click(bounds.center(), Modifiers::default());
+        vcx.run_until_parked();
+    }
+
+    assert_eq!(opened_folder.get(), 1);
+    assert_eq!(cleared.get(), 1);
+    assert_eq!(
+        *selected_filters.borrow(),
+        vec![DownloadFilter::Active, DownloadFilter::Completed]
+    );
+    assert_eq!(*paused.borrow(), vec![DownloadId(1)]);
+    assert_eq!(*canceled.borrow(), vec![DownloadId(1)]);
+    assert_eq!(*resumed.borrow(), vec![DownloadId(2)]);
+    assert_eq!(*retried.borrow(), vec![DownloadId(3)]);
+    assert_eq!(*copied.borrow(), vec![DownloadId(4)]);
+    assert_eq!(*removed.borrow(), vec![DownloadId(4)]);
+}

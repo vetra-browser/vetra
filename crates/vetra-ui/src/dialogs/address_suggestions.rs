@@ -773,6 +773,10 @@ impl Render for AddressSuggestionsPopupView {
                     .cursor_default()
                     .child(leading)
                     .child(text_row);
+                #[cfg(test)]
+                {
+                    el = el.debug_selector(move || format!("address-suggestion-item-{slot_id}"));
+                }
 
                 let actions_opacity = active_mix.max(hover_mix);
                 if !item.is_search && (is_selected || actions_opacity > 0.02) {
@@ -821,6 +825,11 @@ impl Render for AddressSuggestionsPopupView {
                                 .text_color(palette.text_strong)
                         })
                         .child(VectorIcon::new(IconGlyph::Trash2).size(13.0));
+                    #[cfg(test)]
+                    {
+                        delete_btn = delete_btn
+                            .debug_selector(move || format!("address-suggestion-delete-{slot_id}"));
+                    }
 
                     if !closing {
                         delete_btn = delete_btn

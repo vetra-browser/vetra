@@ -170,7 +170,13 @@ fn parse_cargo_toml(
     let mut meta = CrateMetadata::default();
     let mut section = String::new();
     let mut current_subdep: Option<String> = None;
+    let mut current_subdep_pkg: Option<String> = None;
     let mut in_authors_array = false;
+    let mut current_feature: Option<String> = None;
+    let mut optional_deps: BTreeSet<String> = BTreeSet::new();
+    let mut dep_alias_to_pkg: HashMap<String, String> = HashMap::new();
+    let mut default_feature_items: BTreeSet<String> = BTreeSet::new();
+    let mut test_only_feature_items: BTreeSet<String> = BTreeSet::new();
 
     for raw_line in contents.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -179,8 +185,10 @@ fn parse_cargo_toml(
         }
         if line.starts_with('[') && line.ends_with(']') && !line.starts_with("[[") {
             in_authors_array = false;
+            current_feature = None;
             section = line[1..line.len() - 1].trim().to_string();
             current_subdep = subtable_dep_key(&section, target_os).map(str::to_string);
+            current_subdep_pkg = current_subdep.clone();
             if let Some(ref dep_key) = current_subdep {
                 meta.normal_deps.insert(dep_key.clone());
             }
@@ -188,8 +196,10 @@ fn parse_cargo_toml(
         }
         if line.starts_with("[[") {
             in_authors_array = false;
+            current_feature = None;
             section.clear();
             current_subdep = None;
+            current_subdep_pkg = None;
             continue;
         }
 
@@ -203,6 +213,50 @@ fn parse_cargo_toml(
             }
             if line.contains(']') {
                 in_authors_array = false;
+            }
+            continue;
+        }
+
+        if section == "features" {
+            let mut value_slice = line;
+            if current_feature.is_none()
+                && let Some((feat_name, rhs)) = line.split_once('=')
+            {
+                let feat = feat_name
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string();
+                current_feature = Some(feat);
+                value_slice = rhs;
+            }
+            if let Some(ref feat) = current_feature {
+                let is_default = feat == "default";
+                let is_test_only =
+                    matches!(feat.as_str(), "test-support" | "bench-support" | "bench");
+                if is_default || is_test_only {
+                    for part in value_slice.split(',') {
+                        if let Some(item) = unquote(part) {
+                            let dep = item
+                                .strip_prefix("dep:")
+                                .unwrap_or(item.as_str())
+                                .split('/')
+                                .next()
+                                .unwrap_or("")
+                                .trim_end_matches('?');
+                            if !dep.is_empty() {
+                                if is_default {
+                                    default_feature_items.insert(dep.to_string());
+                                } else {
+                                    test_only_feature_items.insert(dep.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if value_slice.contains(']') {
+                    current_feature = None;
+                }
             }
             continue;
         }
@@ -258,7 +312,18 @@ fn parse_cargo_toml(
                     && let Some(real_pkg) = unquote(val)
                 {
                     meta.normal_deps.remove(subdep);
-                    meta.normal_deps.insert(real_pkg);
+                    meta.normal_deps.insert(real_pkg.clone());
+                    dep_alias_to_pkg.insert(subdep.clone(), real_pkg.clone());
+                    if optional_deps.remove(subdep) {
+                        optional_deps.insert(real_pkg.clone());
+                    }
+                    current_subdep_pkg = Some(real_pkg);
+                } else if let Some(rest) = line.strip_prefix("optional")
+                    && let Some(val) = rest.trim_start().strip_prefix('=')
+                    && val.trim() == "true"
+                {
+                    let target_pkg = current_subdep_pkg.clone().unwrap_or_else(|| subdep.clone());
+                    optional_deps.insert(target_pkg);
                 }
             } else if let Some((raw_key, rhs)) = line.split_once('=') {
                 let raw_key = raw_key.trim();
@@ -280,8 +345,24 @@ fn parse_cargo_toml(
                 } else {
                     key.to_string()
                 };
+                if pkg_name != key {
+                    dep_alias_to_pkg.insert(key.to_string(), pkg_name.clone());
+                }
+                if rhs.contains("optional") && rhs.contains("true") {
+                    optional_deps.insert(pkg_name.clone());
+                }
                 meta.normal_deps.insert(pkg_name);
             }
+        }
+    }
+
+    for item in test_only_feature_items {
+        if default_feature_items.contains(&item) {
+            continue;
+        }
+        let pkg = dep_alias_to_pkg.get(&item).cloned().unwrap_or(item);
+        if optional_deps.contains(&pkg) {
+            meta.normal_deps.remove(&pkg);
         }
     }
 

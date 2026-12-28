@@ -553,6 +553,8 @@ impl Render for CustomizeToolbarBarView {
                 let base_border = lerp_hsla(p.popup_border, p.text_strong, 0.14);
                 let border_col = lerp_hsla(base_border, drop_accent, frame.hover * 0.75);
                 let fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
+                #[cfg(test)]
+                let tile_debug_sel = format!("customize-palette-item-{}", item.config_key());
                 let mut tile = div()
                     .id(tile_id)
                     .w(px(CUSTOMIZE_PALETTE_TILE_WIDTH_PX))
@@ -603,6 +605,10 @@ impl Render for CustomizeToolbarBarView {
                             .truncate()
                             .child(UiLabel::new(label)),
                     );
+                #[cfg(test)]
+                {
+                    tile = tile.debug_selector(move || tile_debug_sel.clone());
+                }
                 if is_repeatable {
                     tile = tile.child(
                         div()

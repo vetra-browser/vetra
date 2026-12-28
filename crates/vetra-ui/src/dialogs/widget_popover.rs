@@ -328,6 +328,8 @@ impl Render for ToolbarWidgetPopoverView {
                                 p.text_strong,
                                 frame.active,
                             );
+                            #[cfg(test)]
+                            let btn_debug_sel = format!("widget-menu-icon-{btn_key}");
                             let mut el = div()
                                 .id(btn_id)
                                 .flex_1()
@@ -342,6 +344,10 @@ impl Render for ToolbarWidgetPopoverView {
                                 .text_color(fg)
                                 .cursor_default()
                                 .child(render_menu_button_content(preview_id, preview_cfg, 15.0));
+                            #[cfg(test)]
+                            {
+                                el = el.debug_selector(move || btn_debug_sel.clone());
+                            }
                             if let Some(on_click) = on_click_opt {
                                 el = el.on_click(on_click);
                             }
@@ -820,7 +826,8 @@ impl Render for ToolbarWidgetPopoverView {
                     let hover_bg = p.danger_bg.opacity(0.85 * frame.hover);
                     let bg = apply_press_tint(hover_bg, frame.press);
                     let fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
-                    div()
+                    #[cfg_attr(not(test), allow(unused_mut))]
+                    let mut remove_el = div()
                         .id("widget-popover-remove")
                         .h(px(28.0))
                         .px(px(10.0))
@@ -849,7 +856,13 @@ impl Render for ToolbarWidgetPopoverView {
                                 .line_height(px(18.0))
                                 .whitespace_nowrap()
                                 .child(UiLabel::new(strings.menu_remove_toolbar_item)),
-                        )
+                        );
+                    #[cfg(test)]
+                    {
+                        remove_el =
+                            remove_el.debug_selector(|| "widget-popover-remove".to_string());
+                    }
+                    remove_el
                 },
             ));
 
@@ -877,7 +890,8 @@ fn render_checkbox_setting_row(
             let hover_bg = p.popup_item_hover_bg.opacity(0.75 * frame.hover);
             let bg = apply_press_tint(hover_bg, frame.press * 0.65);
             let fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
-            div()
+            #[cfg_attr(not(test), allow(unused_mut))]
+            let mut row_el = div()
                 .id(row_id)
                 .max_w_full()
                 .h(px(30.0))
@@ -900,6 +914,11 @@ fn render_checkbox_setting_row(
                         .text_color(fg)
                         .truncate()
                         .child(UiLabel::new(label)),
-                )
+                );
+            #[cfg(test)]
+            {
+                row_el = row_el.debug_selector(move || row_id.to_string());
+            }
+            row_el
         }))
 }

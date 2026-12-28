@@ -21,6 +21,15 @@ use crate::motion::{
     spatial_fast_spring,
 };
 
+#[cfg(test)]
+pub(crate) fn element_id_debug_selector(id: &ElementId) -> String {
+    match id {
+        ElementId::Name(name) => name.to_string(),
+        ElementId::NamedInteger(name, n) => format!("{name}:{n}"),
+        other => format!("{other:?}"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonVariant {
     Secondary,
@@ -243,6 +252,8 @@ impl RenderOnce for Button {
                 .map(|c| apply_press_tint(c, frame.press));
             let cur_border = lerp_optional_hsla(border, hover_border, frame.hover);
 
+            #[cfg(test)]
+            let debug_sel = element_id_debug_selector(&id);
             let mut el = div()
                 .id(id)
                 .px(px(m.px_val))
@@ -256,6 +267,10 @@ impl RenderOnce for Button {
                 .text_size(px(m.text_px))
                 .line_height(px(m.line_height_px))
                 .text_color(cur_fg);
+            #[cfg(test)]
+            {
+                el = el.debug_selector(move || debug_sel.clone());
+            }
             el = match m.fixed_height_px {
                 Some(h_px) => el.h(px(h_px)),
                 None => el.py(px(m.py_val)),
@@ -463,6 +478,8 @@ impl RenderOnce for IconButton {
                 .map(|c| apply_press_tint(c, frame.press));
             let cur_fg = lerp_hsla(p.text_primary, p.text_strong, emph);
 
+            #[cfg(test)]
+            let debug_sel = element_id_debug_selector(&id);
             let mut el = div()
                 .id(id)
                 .w(px(box_size_px))
@@ -475,6 +492,10 @@ impl RenderOnce for IconButton {
                 .cursor_default()
                 .text_color(cur_fg)
                 .child(VectorIcon::new(glyph).size(icon_size_px));
+            #[cfg(test)]
+            {
+                el = el.debug_selector(move || debug_sel.clone());
+            }
 
             if let Some(bg_color) = cur_bg {
                 el = el.bg(bg_color);

@@ -13,6 +13,9 @@ mod toast;
 mod tooltip;
 mod widget_popover;
 
+#[cfg(test)]
+mod headless_tests;
+
 pub use address_suggestions::{
     ADDRESS_SUGGESTIONS_GAP_BELOW_BAR_PX, ADDRESS_SUGGESTIONS_MIN_WIDTH_PX,
     ADDRESS_SUGGESTIONS_SLIDE_OFFSET_PX, AddressSuggestionRow, AddressSuggestionsPopupView,

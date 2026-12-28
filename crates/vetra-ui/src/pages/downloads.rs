@@ -224,7 +224,8 @@ pub fn render_downloads_page(
                 palette.text_strong,
                 frame.active.max(frame.hover * 0.5),
             );
-            div()
+            #[cfg_attr(not(test), allow(unused_mut))]
+            let mut pill_el = div()
                 .id(pill_id)
                 .px(px(12.0))
                 .h(px(30.0))
@@ -241,7 +242,12 @@ pub fn render_downloads_page(
                 .on_click(move |_, window, cx| {
                     on_sel(&candidate, window, cx);
                 })
-                .child(UiLabel::new(label))
+                .child(UiLabel::new(label));
+            #[cfg(test)]
+            {
+                pill_el = pill_el.debug_selector(move || pill_id.to_string());
+            }
+            pill_el
         })
         .active(is_active)
         .pressable(false);
