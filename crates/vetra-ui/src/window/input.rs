@@ -360,6 +360,7 @@ impl VetraWindow {
                             }
                             debug!(tab_id = ?next_id, "Activated tab");
                         }
+                        self.flush_closed_tabs_to_hub();
                         self.pending_reveal_tab.set(self.state.active_tab);
                         if let Some(tab) = self.state.active_tab() {
                             self.address.input.set_text(address_bar_text_for_tab(tab));
@@ -1117,20 +1118,19 @@ impl VetraWindow {
             && !alt
             && !self.select_state.has_open()
             && let Some(internal_page) = self.state.active_tab().and_then(|t| t.internal_page())
-        {
-            let (scroll_handle, smooth_scroll) = match internal_page {
-                InternalPage::NewTab => return,
-                InternalPage::History => (&self.history_scroll, &self.history_smooth_scroll),
-                InternalPage::Downloads => (&self.downloads_scroll, &self.downloads_smooth_scroll),
-                InternalPage::Settings(_) => {
-                    let Some(st) = self.active_settings_state() else {
-                        return;
-                    };
-                    (&st.settings_scroll, &st.settings_smooth_scroll)
+            && let Some((scroll_handle, smooth_scroll)) = match internal_page {
+                InternalPage::NewTab => None,
+                InternalPage::History => Some((&self.history_scroll, &self.history_smooth_scroll)),
+                InternalPage::Downloads => {
+                    Some((&self.downloads_scroll, &self.downloads_smooth_scroll))
                 }
-                InternalPage::About => (&self.about_scroll, &self.about_smooth_scroll),
-                InternalPage::Credits => (&self.credits_scroll, &self.credits_smooth_scroll),
-            };
+                InternalPage::Settings(_) => self
+                    .active_settings_state()
+                    .map(|st| (&st.settings_scroll, &st.settings_smooth_scroll)),
+                InternalPage::About => Some((&self.about_scroll, &self.about_smooth_scroll)),
+                InternalPage::Credits => Some((&self.credits_scroll, &self.credits_smooth_scroll)),
+            }
+        {
             let max_scroll_px = f32::from(scroll_handle.max_offset().y).max(0.0);
             let actual_top = (-f32::from(scroll_handle.offset().y)).clamp(0.0, max_scroll_px);
             let base_top = {
