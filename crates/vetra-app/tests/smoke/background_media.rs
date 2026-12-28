@@ -8,9 +8,7 @@ fn background_tab_defers_media_until_first_activated_and_startup_restored_with_c
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        PostMessageW, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_PAINT,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_MBUTTONDOWN, WM_MBUTTONUP};
 
     const MK_MBUTTON: usize = 0x0010;
 
@@ -251,9 +249,7 @@ fn background_tab_defers_media_until_first_activated_and_startup_restored_with_c
 
     let bg_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < bg_deadline {
-        unsafe {
-            let _ = PostMessageW(main_hwnd, WM_PAINT, 0, 0);
-        }
+        crate::common::post_paint(main_hwnd);
         if plain_probe.loaded.load(Ordering::Acquire) && blank_probe.loaded.load(Ordering::Acquire)
         {
             break;
@@ -296,9 +292,7 @@ fn background_tab_defers_media_until_first_activated_and_startup_restored_with_c
         );
         let step_deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < step_deadline {
-            unsafe {
-                let _ = PostMessageW(main_hwnd, WM_PAINT, 0, 0);
-            }
+            crate::common::post_paint(main_hwnd);
             if !work_dir.read_profile("vetra.log").contains(&marker) {
                 std::thread::sleep(Duration::from_millis(40));
                 continue;
@@ -338,9 +332,7 @@ fn background_tab_defers_media_until_first_activated_and_startup_restored_with_c
     );
     let back_deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < back_deadline {
-        unsafe {
-            let _ = PostMessageW(main_hwnd, WM_PAINT, 0, 0);
-        }
+        crate::common::post_paint(main_hwnd);
         if read_window_title(main_hwnd) == "Media Links Hub • Vetra" {
             break;
         }
@@ -364,9 +356,7 @@ fn background_tab_defers_media_until_first_activated_and_startup_restored_with_c
 
     let toggle_load_deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < toggle_load_deadline {
-        unsafe {
-            let _ = PostMessageW(main_hwnd, WM_PAINT, 0, 0);
-        }
+        crate::common::post_paint(main_hwnd);
         if live_toggle_probe.loaded.load(Ordering::Acquire) {
             break;
         }
@@ -385,9 +375,7 @@ fn background_tab_defers_media_until_first_activated_and_startup_restored_with_c
     );
     let release_deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < release_deadline {
-        unsafe {
-            let _ = PostMessageW(main_hwnd, WM_PAINT, 0, 0);
-        }
+        crate::common::post_paint(main_hwnd);
         if live_toggle_probe.playing.load(Ordering::Acquire) {
             break;
         }
@@ -401,9 +389,7 @@ fn background_tab_defers_media_until_first_activated_and_startup_restored_with_c
     middle_click_at(home_cef_hwnd, (ch * 7) / 8);
     let disabled_deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < disabled_deadline {
-        unsafe {
-            let _ = PostMessageW(main_hwnd, WM_PAINT, 0, 0);
-        }
+        crate::common::post_paint(main_hwnd);
         if disabled_probe.playing.load(Ordering::Acquire) {
             break;
         }

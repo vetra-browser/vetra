@@ -171,7 +171,6 @@ fn address_suggestions_autocomplete_keyboard_nav_and_click_in_stub() {
 fn multi_window_close_confirm_modal_closes_one_or_exits_all_in_stub() {
     use std::time::{Duration, Instant};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F9, VK_RETURN, VK_RIGHT};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
     let _live_guard = lock_live_smoke();
     let work_dir = SmokeWorkDir::new("multi-window-close-confirm-stub");
@@ -235,9 +234,7 @@ fn multi_window_close_confirm_modal_closes_one_or_exits_all_in_stub() {
         .expect("distinct Window 2 HWND");
 
     // 2. Request close on Window 1 -> multi-window close-confirm modal opens (3 HWNDs).
-    unsafe {
-        let _ = PostMessageW(hwnd1, WM_CLOSE, 0, 0);
-    }
+    crate::common::post_close(hwnd1);
     let with_modal_1 = wait_window_count(3, Duration::from_secs(4));
     assert_eq!(
         with_modal_1.len(),
@@ -261,9 +258,7 @@ fn multi_window_close_confirm_modal_closes_one_or_exits_all_in_stub() {
 
     // 4. Request close on Window 1 again -> Enter triggers default focus ("Close window"):
     //    Window 1 closes while Window 2 remains open.
-    unsafe {
-        let _ = PostMessageW(hwnd1, WM_CLOSE, 0, 0);
-    }
+    crate::common::post_close(hwnd1);
     let with_modal_2 = wait_window_count(3, Duration::from_secs(4));
     assert_eq!(
         with_modal_2.len(),
@@ -295,9 +290,7 @@ fn multi_window_close_confirm_modal_closes_one_or_exits_all_in_stub() {
         .find(|&h| h != hwnd2)
         .expect("distinct Window 3 HWND");
 
-    unsafe {
-        let _ = PostMessageW(hwnd2, WM_CLOSE, 0, 0);
-    }
+    crate::common::post_close(hwnd2);
     let with_modal_3 = wait_window_count(3, Duration::from_secs(4));
     assert_eq!(
         with_modal_3.len(),

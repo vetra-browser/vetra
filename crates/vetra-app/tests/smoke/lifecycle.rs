@@ -601,7 +601,7 @@ fn beforeunload_blocks_window_close_until_confirmed_with_cef() {
         find_live_gpui_window_hwnd, post_left_click,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        PostMessageW, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+        PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
     };
 
     let _live_guard = lock_live_smoke();
@@ -685,9 +685,7 @@ window.addEventListener('beforeunload', (e) => {
 
     // Close the main window directly via WM_CLOSE (simulates clicking X / Alt+F4).
     // Tab 0 (clean) approves first, then Tab 1 (dirty) must block closing with a modal dialog.
-    unsafe {
-        let _ = PostMessageW(main_gpui_hwnd, WM_CLOSE, 0, 0);
-    }
+    crate::common::post_close(main_gpui_hwnd);
 
     let prompt_deadline = Instant::now() + Duration::from_secs(6);
     let mut saw_prompt = false;
@@ -759,7 +757,7 @@ fn beforeunload_two_dirty_tabs_both_prompt_on_window_close_with_cef() {
         find_live_gpui_window_hwnd, post_left_click,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IsWindowVisible, PostMessageW, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+        IsWindowVisible, PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
     };
 
     let _live_guard = lock_live_smoke();
@@ -833,9 +831,7 @@ window.addEventListener('beforeunload', (e) => {
     activate_and_type(main_gpui_hwnd);
 
     // Now close the window via WM_CLOSE: tab 1 should prompt first.
-    unsafe {
-        let _ = PostMessageW(main_gpui_hwnd, WM_CLOSE, 0, 0);
-    }
+    crate::common::post_close(main_gpui_hwnd);
 
     let wait_for_prompts = |session: &mut VetraSession, expected: usize, secs: u64| -> bool {
         let deadline = Instant::now() + Duration::from_secs(secs);

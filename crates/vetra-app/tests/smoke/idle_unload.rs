@@ -10,7 +10,7 @@ fn idle_timer_unloads_clean_tab_while_protecting_beforeunload_and_playing_media_
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        PostMessageW, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+        PostMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
     };
 
     let _live_guard = lock_live_smoke();
@@ -330,7 +330,7 @@ window.addEventListener('beforeunload', (e) => {
     );
 
     // Cleanly terminate session (dirty Tab 2 would prompt on WM_CLOSE, so kill/drop via session).
-    let _ = unsafe { PostMessageW(main_gpui_hwnd, WM_CLOSE, 0, 0) };
+    crate::common::post_close(main_gpui_hwnd);
     std::thread::sleep(Duration::from_millis(150));
     drop(session);
     drop(server);

@@ -1040,6 +1040,22 @@ pub fn switch_window_to_english_keyboard_layout(hwnd: windows_sys::Win32::Founda
 }
 
 #[cfg(target_os = "windows")]
+pub fn post_paint(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_PAINT};
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_PAINT, 0, 0);
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn post_close(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+}
+
+#[cfg(target_os = "windows")]
 pub fn post_ascii_text(hwnd: windows_sys::Win32::Foundation::HWND, text: &str) {
     for ch in text.bytes() {
         let vk = ch.to_ascii_uppercase() as u16;
