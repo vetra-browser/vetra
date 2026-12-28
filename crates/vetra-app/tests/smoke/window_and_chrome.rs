@@ -1393,6 +1393,214 @@ fn toolbar_customize_mode_keeps_cef_viewport_stationary() {
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
 #[test]
+fn toolbar_widget_popover_close_button_dismisses_popover() {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, IsWindow, IsWindowVisible, PostMessageW, WM_PAINT,
+    };
+
+    let _live_guard = lock_live_smoke();
+    let work_dir = SmokeWorkDir::new("widget-popover-close");
+    work_dir.write_profile(
+        "settings.cfg",
+        "language = en\nrestore_previous_tabs = true\nurl_bar_items = menu, reload, back, forward, address_bar\n",
+    );
+    work_dir.seed_blank_session();
+
+    let mut session = VetraSession::spawn_with(&work_dir, "cef", "", &["about:blank"], &[]);
+    let pid = session.pid();
+
+    let ready_deadline = Instant::now() + Duration::from_secs(12);
+    let mut gpui_hwnd = std::ptr::null_mut();
+    let mut cef_hwnd = std::ptr::null_mut();
+    while Instant::now() < ready_deadline {
+        assert!(
+            session.is_running(),
+            "vetra exited prematurely before CEF child HWND appeared"
+        );
+        if session.stdout().contains("GPUI window opened") {
+            let parent = find_live_gpui_window_hwnd(pid);
+            let cef_child = find_cef_widget_child_hwnd(parent);
+            if !cef_child.is_null() {
+                gpui_hwnd = parent;
+                cef_hwnd = cef_child;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        !gpui_hwnd.is_null() && !cef_hwnd.is_null(),
+        "expected initial GPUI window and live CEF child HWND"
+    );
+
+    for _ in 0..4 {
+        pump_window_paint(gpui_hwnd);
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    let mut cef_rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let cef_top_y = unsafe {
+        assert_ne!(GetWindowRect(cef_hwnd, &mut cef_rc), 0);
+        let mut pt = POINT {
+            x: cef_rc.left,
+            y: cef_rc.top,
+        };
+        assert_ne!(ScreenToClient(gpui_hwnd, &mut pt), 0);
+        pt.y
+    };
+    let menu_btn_y = (cef_top_y - 20).max(40);
+
+    // 1. Right-click `#nav-menu` and enter customize mode.
+    post_right_click(gpui_hwnd, 24, menu_btn_y);
+    let mut ctx_menu_hwnd = std::ptr::null_mut();
+    let menu_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < menu_deadline {
+        for cand in find_all_gpui_window_hwnds(pid) {
+            if cand != gpui_hwnd {
+                let (mw, _mh) = client_dims(cand);
+                if (80..=360).contains(&mw) {
+                    ctx_menu_hwnd = cand;
+                    break;
+                }
+            }
+        }
+        if !ctx_menu_hwnd.is_null() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let mut palette_hwnd = std::ptr::null_mut();
+    if !ctx_menu_hwnd.is_null() {
+        click_popup_menu_item(&work_dir, ctx_menu_hwnd, "toolbar-menu-customize");
+        let palette_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < palette_deadline {
+            unsafe {
+                if IsWindow(ctx_menu_hwnd) != 0 {
+                    let _ = PostMessageW(ctx_menu_hwnd, WM_PAINT, 0, 0);
+                }
+            }
+            pump_window_paint(gpui_hwnd);
+            for cand in find_all_gpui_window_hwnds(pid) {
+                if cand != gpui_hwnd && unsafe { IsWindowVisible(cand) != 0 } {
+                    let (mw, _mh) = client_dims(cand);
+                    if mw >= 420 {
+                        palette_hwnd = cand;
+                        break;
+                    }
+                }
+            }
+            if !palette_hwnd.is_null() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    let mut popover_hwnd = std::ptr::null_mut();
+    let mut popover_closed = false;
+    let mut palette_still_open = false;
+    let mut diag = String::new();
+    if !palette_hwnd.is_null() {
+        for _ in 0..5 {
+            pump_window_paint(gpui_hwnd);
+            std::thread::sleep(Duration::from_millis(35));
+        }
+
+        // 2. Entering customize mode from `#nav-menu`'s context menu auto-opens its widget popover.
+        let popover_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < popover_deadline {
+            pump_window_paint(gpui_hwnd);
+            for cand in find_all_gpui_window_hwnds(pid) {
+                if cand != gpui_hwnd
+                    && cand != palette_hwnd
+                    && cand != ctx_menu_hwnd
+                    && unsafe { IsWindowVisible(cand) != 0 }
+                {
+                    let (mw, _mh) = client_dims(cand);
+                    if (180..=420).contains(&mw) {
+                        popover_hwnd = cand;
+                        break;
+                    }
+                }
+            }
+            if !popover_hwnd.is_null() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if popover_hwnd.is_null() {
+            let cands: Vec<String> = find_all_gpui_window_hwnds(pid)
+                .into_iter()
+                .map(|h| {
+                    let (w, ht) = client_dims(h);
+                    let vis = unsafe { IsWindowVisible(h) != 0 };
+                    format!("{h:?}:({w}x{ht},vis={vis})")
+                })
+                .collect();
+            diag = format!("gpui={gpui_hwnd:?} palette={palette_hwnd:?} cands={cands:?}");
+        }
+
+        // 3. Click the top-right close button (`22x22` inside `8px` padding) on the header row.
+        if !popover_hwnd.is_null() {
+            for _ in 0..4 {
+                pump_window_paint(popover_hwnd);
+                pump_window_paint(gpui_hwnd);
+                std::thread::sleep(Duration::from_millis(35));
+            }
+            let (pw, ph) = client_dims(popover_hwnd);
+            let pop_scale = (pw as f32 / 232.0).max(0.5);
+            let close_x = (pw - (19.0 * pop_scale).round() as i32).max(12);
+            let close_y = (19.0 * pop_scale).round() as i32;
+            diag = format!("pw={pw} ph={ph} pop_scale={pop_scale:.2} click=({close_x},{close_y})");
+            post_left_click(popover_hwnd, close_x, close_y);
+            let close_deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < close_deadline {
+                unsafe {
+                    if IsWindow(popover_hwnd) != 0 {
+                        let _ = PostMessageW(popover_hwnd, WM_PAINT, 0, 0);
+                    }
+                }
+                pump_window_paint(gpui_hwnd);
+                if unsafe { IsWindow(popover_hwnd) == 0 } {
+                    popover_closed = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            palette_still_open = unsafe { IsWindow(palette_hwnd) != 0 };
+        }
+    }
+
+    let (stdout, stderr) = session.finish_and_read_logs();
+
+    assert!(
+        !ctx_menu_hwnd.is_null() && !palette_hwnd.is_null(),
+        "expected customize mode to open\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        !popover_hwnd.is_null(),
+        "expected entering customize mode from #nav-menu to auto-open widget popover ({diag})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        popover_closed,
+        "expected close button in widget popover header to dismiss popover ({diag})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        palette_still_open,
+        "expected closing widget popover to keep customize mode open\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
 fn paints_background_browser_window_without_waiting_for_foreground_tab_loads() {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
