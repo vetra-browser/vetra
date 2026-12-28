@@ -762,9 +762,7 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.shortcut_edit, ShortcutEditState::Recording { .. }) {
-            self.shortcut_edit = ShortcutEditState::Idle;
-        }
+        self.cancel_active_shortcut_recording();
         self.select_state.dismiss();
         self.dismiss_all_popup_menus(cx);
 
@@ -1425,9 +1423,7 @@ impl VetraWindow {
                 e.host_id != self.host_id && !e.is_popup && e.is_anonymous == self.is_anonymous
             });
         }
-        if matches!(self.shortcut_edit, ShortcutEditState::Recording { .. }) {
-            self.shortcut_edit = ShortcutEditState::Idle;
-        }
+        self.cancel_active_shortcut_recording();
         self.select_state.dismiss();
         self.dismiss_all_popup_menus(cx);
 
@@ -1678,9 +1674,7 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.shortcut_edit, ShortcutEditState::Recording { .. }) {
-            self.shortcut_edit = ShortcutEditState::Idle;
-        }
+        self.cancel_active_shortcut_recording();
         self.select_state.dismiss();
         let was_open = self.is_menu_popup_open(cx);
         let recently_closed = was_menu_recently_closed(self.menu_popup_closed_at, Instant::now());

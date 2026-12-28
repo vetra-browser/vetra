@@ -332,6 +332,7 @@ impl VetraWindow {
                             let _ = self.engine.request_close_tab(active);
                             continue;
                         }
+                        self.settings_tabs.remove(&active);
                         self.startup_load_queue.borrow_mut().remove(active);
                         if self.state.tabs.len() <= 1 {
                             let _ = self.engine.unload_tab(active);
@@ -411,11 +412,13 @@ impl VetraWindow {
 
     pub(super) fn chrome_claims_keyboard_focus(&self) -> bool {
         self.address.focused
-            || self.settings_search.focused
             || self.history_search.focused
-            || self.search_engine_editor.has_focus()
-            || self.sites_settings_ui.add_site_input.focused
-            || self.shortcut_edit != ShortcutEditState::Idle
+            || self.active_settings_state().is_some_and(|st| {
+                st.settings_search.focused
+                    || st.search_engine_editor.has_focus()
+                    || st.sites_settings_ui.add_site_input.focused
+                    || st.shortcut_edit != ShortcutEditState::Idle
+            })
             || self.customize_toolbar_active
             || self.active_web_tab_id().is_none()
     }
@@ -432,10 +435,9 @@ impl VetraWindow {
             }
             self.sync_window_fullscreen(window, cx);
         }
-        self.shortcut_edit = ShortcutEditState::Idle;
+        self.cancel_active_shortcut_recording();
         self.select_state.dismiss();
-        self.search_engine_editor.blur_all();
-        self.sites_settings_ui.blur();
+        self.blur_active_settings_inputs();
         self.address.focus_select_all(Instant::now());
         self.set_js_dialog_chrome_focus_override(true, cx);
         self.focus_handle.focus(window, cx);
@@ -567,13 +569,15 @@ impl VetraWindow {
                 {
                     self.address.blur();
                     self.select_state.dismiss();
-                    self.shortcut_edit = ShortcutEditState::Idle;
+                    self.cancel_active_shortcut_recording();
                     let now = Instant::now();
                     if page.is_settings() {
                         self.history_search.blur();
-                        self.settings_search.focus_select_all(now);
+                        if let Some(st) = self.active_settings_state_mut() {
+                            st.settings_search.focus_select_all(now);
+                        }
                     } else {
-                        self.settings_search.blur();
+                        self.blur_active_settings_inputs();
                         self.history_search.focus_select_all(now);
                     }
                     self.focus_handle.focus(window, cx);
@@ -731,13 +735,9 @@ impl VetraWindow {
     }
 
     pub(super) fn reset_settings_scroll(&self) {
-        self.settings_smooth_scroll.borrow_mut().sync_direct(0.0);
-        self.settings_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.search_engine_list_smooth_scroll
-            .borrow_mut()
-            .sync_direct(0.0);
-        self.search_engine_list_scroll
-            .set_offset(point(px(0.0), px(0.0)));
+        if let Some(st) = self.active_settings_state() {
+            st.reset_scroll();
+        }
     }
 
     pub(super) fn reset_history_scroll(&self) {
@@ -756,12 +756,15 @@ impl VetraWindow {
         let shift = ks.modifiers.shift;
         let alt = ks.modifiers.alt;
 
-        if self.shortcut_edit != ShortcutEditState::Idle {
+        if let Some(settings_tab_id) = self.active_settings_tab_id()
+            && let Some(st) = self.settings_tabs.get_mut(&settings_tab_id)
+            && st.shortcut_edit != ShortcutEditState::Idle
+        {
             if event.is_held {
                 return;
             }
             match record_key_during_capture(
-                &mut self.shortcut_edit,
+                &mut st.shortcut_edit,
                 &mut self.settings.shortcuts,
                 ctrl,
                 shift,
@@ -866,8 +869,11 @@ impl VetraWindow {
             }
         }
 
-        if self.settings_search.focused {
-            let outcome = self
+        if let Some(settings_tab_id) = self.active_settings_tab_id()
+            && let Some(st) = self.settings_tabs.get_mut(&settings_tab_id)
+            && st.settings_search.focused
+        {
+            let outcome = st
                 .settings_search
                 .handle_key_down(event, &key_canonical, cx);
             debug!(
@@ -882,23 +888,27 @@ impl VetraWindow {
             );
             match outcome {
                 TextInputKeyOutcome::Escaped => {
-                    if !self.settings_search.input.is_empty() {
-                        self.settings_search.input.set_text("");
+                    if !st.settings_search.input.is_empty() {
+                        st.settings_search.input.set_text("");
+                        st.cancel_shortcut_recording();
+                        if matches!(st.link_click_edit, LinkClickEditState::Selecting { .. }) {
+                            st.link_click_edit = LinkClickEditState::Idle;
+                        }
+                        st.reset_scroll();
                         self.select_state.dismiss();
-                        self.shortcut_edit = ShortcutEditState::Idle;
-                        self.link_click_edit = LinkClickEditState::Idle;
-                        self.reset_settings_scroll();
                     } else {
-                        self.settings_search.blur();
+                        st.settings_search.blur();
                     }
                     cx.notify();
                     return;
                 }
                 TextInputKeyOutcome::TextChanged => {
+                    st.cancel_shortcut_recording();
+                    if matches!(st.link_click_edit, LinkClickEditState::Selecting { .. }) {
+                        st.link_click_edit = LinkClickEditState::Idle;
+                    }
+                    st.reset_scroll();
                     self.select_state.dismiss();
-                    self.shortcut_edit = ShortcutEditState::Idle;
-                    self.link_click_edit = LinkClickEditState::Idle;
-                    self.reset_settings_scroll();
                     cx.notify();
                     return;
                 }
@@ -910,9 +920,12 @@ impl VetraWindow {
             }
         }
 
-        if self.sites_settings_ui.add_site_input.focused {
+        if let Some(settings_tab_id) = self.active_settings_tab_id()
+            && let Some(st) = self.settings_tabs.get_mut(&settings_tab_id)
+            && st.sites_settings_ui.add_site_input.focused
+        {
             let outcome =
-                self.sites_settings_ui
+                st.sites_settings_ui
                     .add_site_input
                     .handle_key_down(event, &key_canonical, cx);
             match outcome {
@@ -921,15 +934,15 @@ impl VetraWindow {
                     return;
                 }
                 TextInputKeyOutcome::Escaped => {
-                    self.sites_settings_ui.add_site_open = false;
-                    self.sites_settings_ui.add_site_invalid = false;
-                    self.sites_settings_ui.add_site_input.input.set_text("");
-                    self.sites_settings_ui.add_site_input.blur();
+                    st.sites_settings_ui.add_site_open = false;
+                    st.sites_settings_ui.add_site_invalid = false;
+                    st.sites_settings_ui.add_site_input.input.set_text("");
+                    st.sites_settings_ui.add_site_input.blur();
                     cx.notify();
                     return;
                 }
                 TextInputKeyOutcome::TextChanged => {
-                    self.sites_settings_ui.add_site_invalid = false;
+                    st.sites_settings_ui.add_site_invalid = false;
                     cx.notify();
                     return;
                 }
@@ -941,14 +954,17 @@ impl VetraWindow {
             }
         }
 
-        if let Some(focused_se_field) = self.search_engine_editor.focused_field() {
+        if let Some(settings_tab_id) = self.active_settings_tab_id()
+            && let Some(st) = self.settings_tabs.get_mut(&settings_tab_id)
+            && let Some(focused_se_field) = st.search_engine_editor.focused_field()
+        {
             if !ctrl && !alt && key_canonical == "tab" {
-                self.search_engine_editor
+                st.search_engine_editor
                     .cycle_tab_focus(shift, Instant::now());
                 cx.notify();
                 return;
             }
-            let outcome = self
+            let outcome = st
                 .search_engine_editor
                 .controller_mut(focused_se_field)
                 .handle_key_down(event, &key_canonical, cx);
@@ -958,16 +974,16 @@ impl VetraWindow {
                     return;
                 }
                 TextInputKeyOutcome::Escaped => {
-                    if self.search_engine_editor.is_adding || self.search_engine_editor.is_dirty() {
+                    if st.search_engine_editor.is_adding || st.search_engine_editor.is_dirty() {
                         self.cancel_search_engine_edit(cx);
                     } else {
-                        self.search_engine_editor.blur_all();
+                        st.search_engine_editor.blur_all();
                         cx.notify();
                     }
                     return;
                 }
                 TextInputKeyOutcome::TextChanged => {
-                    self.search_engine_editor.submit_attempted = false;
+                    st.search_engine_editor.submit_attempted = false;
                     cx.notify();
                     return;
                 }
@@ -1023,8 +1039,10 @@ impl VetraWindow {
 
         if !ctrl && !alt && key_canonical == "escape" {
             let mut dismissed = self.select_state.dismiss();
-            if self.link_click_edit != LinkClickEditState::Idle {
-                self.link_click_edit = LinkClickEditState::Idle;
+            if let Some(st) = self.active_settings_state_mut()
+                && st.link_click_edit != LinkClickEditState::Idle
+            {
+                st.link_click_edit = LinkClickEditState::Idle;
                 dismissed = true;
             }
             if dismissed {
@@ -1061,7 +1079,12 @@ impl VetraWindow {
             let (scroll_handle, smooth_scroll) = match internal_page {
                 InternalPage::NewTab => return,
                 InternalPage::History => (&self.history_scroll, &self.history_smooth_scroll),
-                InternalPage::Settings(_) => (&self.settings_scroll, &self.settings_smooth_scroll),
+                InternalPage::Settings(_) => {
+                    let Some(st) = self.active_settings_state() else {
+                        return;
+                    };
+                    (&st.settings_scroll, &st.settings_smooth_scroll)
+                }
                 InternalPage::About => (&self.about_scroll, &self.about_smooth_scroll),
                 InternalPage::Credits => (&self.credits_scroll, &self.credits_smooth_scroll),
             };
@@ -1112,28 +1135,34 @@ impl VetraWindow {
 
     pub(super) fn is_any_text_input_dragging(&self) -> bool {
         self.address.is_dragging()
-            || self.settings_search.is_dragging()
-            || self.search_engine_editor.is_dragging()
-            || self.sites_settings_ui.add_site_input.is_dragging()
+            || self.active_settings_state().is_some_and(|st| {
+                st.settings_search.is_dragging()
+                    || st.search_engine_editor.is_dragging()
+                    || st.sites_settings_ui.add_site_input.is_dragging()
+            })
             || self.history_search.is_dragging()
     }
 
     pub(super) fn stop_all_text_input_drags(&mut self) {
         self.address.stop_dragging();
-        self.settings_search.stop_dragging();
-        self.search_engine_editor.stop_dragging();
-        self.sites_settings_ui.add_site_input.stop_dragging();
+        if let Some(st) = self.active_settings_state_mut() {
+            st.settings_search.stop_dragging();
+            st.search_engine_editor.stop_dragging();
+            st.sites_settings_ui.add_site_input.stop_dragging();
+        }
         self.history_search.stop_dragging();
     }
 
     pub(super) fn update_text_input_drag(&mut self, drag_x: f32, drag_now: Instant) -> bool {
         self.address.handle_drag_move(drag_x, drag_now)
-            || self.settings_search.handle_drag_move(drag_x, drag_now)
-            || self.search_engine_editor.handle_drag_move(drag_x, drag_now)
-            || self
-                .sites_settings_ui
-                .add_site_input
-                .handle_drag_move(drag_x, drag_now)
+            || self.active_settings_state_mut().is_some_and(|st| {
+                st.settings_search.handle_drag_move(drag_x, drag_now)
+                    || st.search_engine_editor.handle_drag_move(drag_x, drag_now)
+                    || st
+                        .sites_settings_ui
+                        .add_site_input
+                        .handle_drag_move(drag_x, drag_now)
+            })
             || self.history_search.handle_drag_move(drag_x, drag_now)
     }
 

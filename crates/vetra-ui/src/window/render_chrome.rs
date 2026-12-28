@@ -2004,11 +2004,9 @@ impl VetraWindow {
                     let on_addr_down =
                         cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. }) {
-                                this.shortcut_edit = ShortcutEditState::Idle;
-                            }
+                            this.cancel_active_shortcut_recording();
                             this.select_state.dismiss();
-                            this.settings_search.blur();
+                            this.blur_active_settings_inputs();
                             this.history_search.blur();
                             this.set_js_dialog_chrome_focus_override(true, cx);
                             this.focus_handle.focus(window, cx);

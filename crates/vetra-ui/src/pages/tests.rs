@@ -252,7 +252,6 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         smooth_scroll: new_smooth_scroll_handle(),
                         overlay_scrollbars: false,
                         language_select_open: false,
-                        page_dialog_position_select_open: false,
                         history_retention_select_open: false,
                         idle_unload_select_open: false,
                         search_engines: vetra_core::SearchEngineCatalog::default(),
@@ -288,7 +287,6 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         address_bar_search_suggestions_in_anonymous: false,
                         animations: true,
                         system_window_frame: false,
-                        page_dialog_position: vetra_core::PageDialogPosition::Top,
                         restore_previous_tabs: true,
                         unload_background_tabs_on_startup: false,
                         defer_background_tab_media: true,
@@ -357,9 +355,6 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
                         on_toggle_address_bar_search_suggestions_anonymous: Box::new(|_, _, _| {}),
                         on_toggle_animations: Box::new(|_, _, _| {}),
                         on_toggle_system_window_frame: Box::new(|_, _, _| {}),
-                        on_toggle_page_dialog_position_select: Box::new(|_, _, _| {}),
-                        on_dismiss_page_dialog_position_select: Box::new(|_, _, _| {}),
-                        on_select_page_dialog_position: Rc::new(|_, _, _| {}),
                         on_toggle_restore_tabs: Box::new(|_, _, _| {}),
                         on_toggle_unload_bg_tabs_on_startup: Box::new(|_, _, _| {}),
                         on_toggle_defer_bg_tab_media: Box::new(|_, _, _| {}),
@@ -945,34 +940,4 @@ fn settings_search_finds_address_bar_section_and_autocomplete_toggles() {
     assert!(en_section.has_address_bar());
     assert!(en_section.address_bar_history_suggestions);
     assert!(en_section.address_bar_inline_autocomplete);
-}
-
-#[test]
-fn settings_search_matches_page_dialog_position_in_general_section() {
-    let shortcuts = ShortcutBindings::default();
-
-    let ru_dialog = collect_settings_search_matches(
-        "диалогов страниц",
-        Language::Russian,
-        "settings.cfg",
-        &shortcuts,
-    );
-    assert!(ru_dialog.has_general());
-    assert!(ru_dialog.general_page_dialog_position);
-
-    let ru_opt = collect_settings_search_matches(
-        "сверху под панелью",
-        Language::Russian,
-        "settings.cfg",
-        &shortcuts,
-    );
-    assert!(ru_opt.general_page_dialog_position);
-
-    let en_alias = collect_settings_search_matches(
-        "alert prompt",
-        Language::English,
-        "settings.cfg",
-        &shortcuts,
-    );
-    assert!(en_alias.general_page_dialog_position);
 }

@@ -29,6 +29,7 @@ use menus::{PopupCloseDisposition, advance_popup_close_slots};
 use page_menu::PageContextMenuState;
 use permissions::{BlockedPopupsUiState, PermissionPromptUiState, SitesSettingsUiState};
 use search_engines::SearchEngineEditorState;
+use settings::{PendingSettingsLeaveAction, SettingsTabState};
 use startup::*;
 use tab_drag::DetachedTabDragState;
 use tabs::should_reload_button_click_ignore_cache;
@@ -62,13 +63,13 @@ use vetra_core::TextInputState;
 use vetra_core::{
     AppSettings, AwakeClock, BrowserCommand, BrowserEvent, BrowserState, BrowsingHistory,
     ClosedTab, FaviconCache, HistoryClearRange, HistoryEntryId, HistoryRetention,
-    IdleUnloadTimeout, InternalPage, Language, MAX_CLOSED_TABS, PageDialogPosition, SavedSession,
-    SavedWindowPlacement, SavedWindowSession, ScriptEngine, ScriptLogLevel, ShortcutAction,
-    ShortcutBindings, SitePermissions, StyleSheet, Tab, TabAudioIconPosition, TabHistoryDeltaPlan,
-    TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan, ToolbarItem, UnloadPolicy,
-    WindowControlsSide, civil_datetime_from_unix_ms, days_from_civil, format_shortcut,
-    format_wall_time, format_zoom_percent, is_recordable_history_url, map_key_to_us_qwerty,
-    normalize_url, normalize_url_with_search_engines, parse_stylesheet,
+    IdleUnloadTimeout, InternalPage, Language, MAX_CLOSED_TABS, SavedSession, SavedWindowPlacement,
+    SavedWindowSession, ScriptEngine, ScriptLogLevel, ShortcutAction, ShortcutBindings,
+    SitePermissions, StyleSheet, Tab, TabAudioIconPosition, TabHistoryDeltaPlan, TabHistoryItem,
+    TabId, TabLifecycle, TabUrlNavPlan, ToolbarItem, UnloadPolicy, WindowControlsSide,
+    civil_datetime_from_unix_ms, days_from_civil, format_shortcut, format_wall_time,
+    format_zoom_percent, is_recordable_history_url, map_key_to_us_qwerty, normalize_url,
+    normalize_url_with_search_engines, parse_stylesheet,
 };
 use vetra_engine::{
     EngineEvent, EngineHostId, HostEngine, NavigationHistoryEntry, OpenTabDisposition,
@@ -79,23 +80,24 @@ use crate::dialogs::{
     CLOSE_CONFIRM_DIALOG_HEIGHT, CLOSE_CONFIRM_DIALOG_WIDTH, CUSTOMIZE_TOOLBAR_PALETTE_WIDTH,
     CloseConfirmDialogView, CustomizeToolbarBarView, FULLSCREEN_TOAST_HEIGHT, FullscreenToastView,
     MENU_POPUP_HEIGHT, MenuButtonIconConfig, MenuPopupView, ModalConfirmActionSpec,
-    ModalConfirmSpec, ModalOverlayDriver, NavHistoryDirection, NavHistoryMenuAction,
-    NavHistoryMenuEntry, NavHistoryMenuView, PageContextMenuView, PageSubmenuEvent, SubmenuEntry,
-    SubmenuItemSpec, SubmenuPopupView, TabContextAction, TabContextMenuFlags, TabContextMenuView,
-    TabMoveWindowTarget, TabSubmenuEvent, ToolbarContextMenuView, ToolbarDragGhostView,
-    ToolbarReloadActionSpec, ToolbarWidgetPopoverCallbacks, ToolbarWidgetPopoverView,
-    ToolbarWidgetSettingsState, WIDGET_POPOVER_GAP_BELOW_ITEM_PX, clamp_context_menu_origin,
-    clamp_submenu_origin, compute_customize_palette_height, compute_nav_history_menu_height,
-    fullscreen_toast_copy, measure_fullscreen_toast_width, measure_main_menu_width,
-    measure_nav_history_menu_width, measure_page_context_menu_width, measure_submenu_popup_width,
-    measure_tab_context_menu_width, measure_toolbar_context_menu_width,
-    page_context_menu_submenu_row_top_y, page_zoom_icon_glyph, render_menu_button_content,
-    render_static_menu_button_content, resolve_page_context_menu_box_size,
-    resolve_page_menu_shortcut_hints, resolve_tab_context_menu_flags,
-    resolve_tab_context_menu_hints, resolve_tab_move_submenu_hints, submenu_popup_height,
-    tab_context_menu_height, tab_context_menu_move_row_top_y, toolbar_context_menu_height,
-    toolbar_drag_ghost_size_for, toolbar_item_icon, toolbar_widget_popover_height,
-    toolbar_widget_popover_width,
+    ModalConfirmPlacement, ModalConfirmSpec, ModalOverlayDriver, NavHistoryDirection,
+    NavHistoryMenuAction, NavHistoryMenuEntry, NavHistoryMenuView, PageContextMenuView,
+    PageSubmenuEvent, SubmenuEntry, SubmenuItemSpec, SubmenuPopupView, TabContextAction,
+    TabContextMenuFlags, TabContextMenuView, TabMoveWindowTarget, TabSubmenuEvent,
+    ToolbarContextMenuView, ToolbarDragGhostView, ToolbarReloadActionSpec,
+    ToolbarWidgetPopoverCallbacks, ToolbarWidgetPopoverView, ToolbarWidgetSettingsState,
+    WIDGET_POPOVER_GAP_BELOW_ITEM_PX, clamp_context_menu_origin, clamp_submenu_origin,
+    compute_customize_palette_height, compute_modal_confirm_layout,
+    compute_nav_history_menu_height, fullscreen_toast_copy, measure_fullscreen_toast_width,
+    measure_main_menu_width, measure_nav_history_menu_width, measure_page_context_menu_width,
+    measure_submenu_popup_width, measure_tab_context_menu_width,
+    measure_toolbar_context_menu_width, page_context_menu_submenu_row_top_y, page_zoom_icon_glyph,
+    render_menu_button_content, render_static_menu_button_content,
+    resolve_page_context_menu_box_size, resolve_page_menu_shortcut_hints,
+    resolve_tab_context_menu_flags, resolve_tab_context_menu_hints, resolve_tab_move_submenu_hints,
+    submenu_popup_height, tab_context_menu_height, tab_context_menu_move_row_top_y,
+    toolbar_context_menu_height, toolbar_drag_ghost_size_for, toolbar_item_icon,
+    toolbar_widget_popover_height, toolbar_widget_popover_width,
 };
 use crate::fullscreen_anim;
 use crate::fullscreen_anim::{
@@ -703,27 +705,24 @@ fn collect_intercepted_shortcuts(
     set
 }
 
-fn reconcile_active_settings_view(
-    last_view: &mut Option<(TabId, SettingsSection)>,
-    active_view: Option<(TabId, SettingsSection)>,
+fn reconcile_settings_tab_section(
+    last_section: &mut SettingsSection,
+    active_section: SettingsSection,
     select_state: &mut SelectState,
     shortcut_edit: &mut ShortcutEditState,
     scroll_handle: &ScrollHandle,
     smooth_scroll: &SmoothScrollHandle,
 ) -> bool {
-    let Some(target) = active_view else {
-        return false;
-    };
-    if *last_view == Some(target) {
+    if *last_section == active_section {
         return false;
     }
-    let had_previous = last_view.replace(target).is_some();
-    if had_previous {
-        select_state.dismiss();
+    *last_section = active_section;
+    select_state.dismiss();
+    if matches!(shortcut_edit, ShortcutEditState::Recording { .. }) {
         *shortcut_edit = ShortcutEditState::Idle;
-        smooth_scroll.borrow_mut().sync_direct(0.0);
-        scroll_handle.set_offset(point(px(0.0), px(0.0)));
     }
+    smooth_scroll.borrow_mut().sync_direct(0.0);
+    scroll_handle.set_offset(point(px(0.0), px(0.0)));
     true
 }
 
@@ -1036,8 +1035,7 @@ struct VetraWindow {
     pending_paint_flush: Arc<AtomicBool>,
     last_observed_bounds_state: ((u32, u32), bool, bool),
     settings: AppSettings,
-    last_settings_view: Option<(TabId, SettingsSection)>,
-    settings_search: TextInputController,
+    settings_tabs: HashMap<TabId, SettingsTabState>,
     history_search: TextInputController,
     history_scroll: ScrollHandle,
     history_smooth_scroll: SmoothScrollHandle,
@@ -1049,18 +1047,10 @@ struct VetraWindow {
     history_path: PathBuf,
     observed_history_revision: u64,
     tab_active_visit: HashMap<TabId, (usize, HistoryEntryId, bool)>,
-    shortcut_edit: ShortcutEditState,
-    link_click_edit: LinkClickEditState,
-    numbered_shortcuts_expanded: bool,
     prefers_overlay_scrollbars: bool,
     select_state: SelectState,
     pending_focus_address_bar: bool,
     pending_close_window: bool,
-    settings_scroll: ScrollHandle,
-    settings_smooth_scroll: SmoothScrollHandle,
-    search_engine_list_scroll: ScrollHandle,
-    search_engine_list_smooth_scroll: SmoothScrollHandle,
-    search_engine_editor: SearchEngineEditorState,
     about_scroll: ScrollHandle,
     about_smooth_scroll: SmoothScrollHandle,
     credits_scroll: ScrollHandle,
@@ -1109,7 +1099,6 @@ struct VetraWindow {
     js_dialogs: JsDialogUiState,
     blocked_popups: BlockedPopupsUiState,
     page_zoom: PageZoomPopupUiState,
-    sites_settings_ui: SitesSettingsUiState,
     pending_adopt_transfer_tab: Rc<Cell<Option<TabId>>>,
     startup_load_queue: Rc<RefCell<StartupLoadQueue>>,
     is_popup_window: bool,
@@ -1575,8 +1564,6 @@ impl VetraWindow {
         let initial_now = Instant::now();
         let initial_tab_bar_visible = state.is_panel_visible("tab-bar");
         let initial_active_tab = state.active_tab;
-        let initial_search_engine_editor =
-            SearchEngineEditorState::new(&settings.search_engines, settings.language, initial_now);
 
         Self {
             state,
@@ -1633,8 +1620,7 @@ impl VetraWindow {
             pending_paint_flush,
             last_observed_bounds_state: initial_bounds_state,
             settings,
-            last_settings_view: None,
-            settings_search: TextInputController::new("", initial_now),
+            settings_tabs: HashMap::new(),
             history_search: TextInputController::new("", initial_now),
             history_scroll: ScrollHandle::new(),
             history_smooth_scroll: new_smooth_scroll_handle(),
@@ -1646,18 +1632,10 @@ impl VetraWindow {
             history_path,
             observed_history_revision,
             tab_active_visit: HashMap::new(),
-            shortcut_edit: ShortcutEditState::Idle,
-            link_click_edit: LinkClickEditState::Idle,
-            numbered_shortcuts_expanded: false,
             prefers_overlay_scrollbars: system_prefers_overlay_scrollbars(),
             select_state: SelectState::new(),
             pending_focus_address_bar: initial_focus_address_bar,
             pending_close_window: false,
-            settings_scroll: ScrollHandle::new(),
-            settings_smooth_scroll: new_smooth_scroll_handle(),
-            search_engine_list_scroll: ScrollHandle::new(),
-            search_engine_list_smooth_scroll: new_smooth_scroll_handle(),
-            search_engine_editor: initial_search_engine_editor,
             about_scroll: ScrollHandle::new(),
             about_smooth_scroll: new_smooth_scroll_handle(),
             credits_scroll: ScrollHandle::new(),
@@ -1706,7 +1684,6 @@ impl VetraWindow {
             js_dialogs: JsDialogUiState::default(),
             blocked_popups: BlockedPopupsUiState::default(),
             page_zoom: PageZoomPopupUiState::default(),
-            sites_settings_ui: SitesSettingsUiState::new(initial_now),
             pending_adopt_transfer_tab: Rc::new(Cell::new(pending_adopt_transfer_tab_id)),
             startup_load_queue,
             is_popup_window,

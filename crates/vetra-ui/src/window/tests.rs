@@ -3116,27 +3116,26 @@ fn icon_swap_cross_morphs_cleanly_in_both_directions() {
 fn switching_settings_section_resets_scroll_and_cancels_open_dropdown_or_shortcut_capture() {
     use super::{
         SelectState, SettingsSection, ShortcutEditState, new_smooth_scroll_handle,
-        reconcile_active_settings_view,
+        reconcile_settings_tab_section,
     };
     use gpui::{ScrollHandle, point};
-    use vetra_core::{ShortcutAction, TabId};
+    use vetra_core::ShortcutAction;
 
-    let mut last_view = None;
+    let mut last_section = SettingsSection::General;
     let mut select_state = SelectState::new();
     let mut shortcut_edit = ShortcutEditState::Idle;
     let scroll = ScrollHandle::new();
     let smooth = new_smooth_scroll_handle();
 
-    // Initial mount records (TabId(1), General).
-    assert!(reconcile_active_settings_view(
-        &mut last_view,
-        Some((TabId(1), SettingsSection::General)),
+    // Staying on the same section is a no-op.
+    assert!(!reconcile_settings_tab_section(
+        &mut last_section,
+        SettingsSection::General,
         &mut select_state,
         &mut shortcut_edit,
         &scroll,
         &smooth,
     ));
-    assert_eq!(last_view, Some((TabId(1), SettingsSection::General)));
 
     select_state.toggle("setting-language-select");
     assert!(select_state.is_open("setting-language-select"));
@@ -3150,55 +3149,116 @@ fn switching_settings_section_resets_scroll_and_cancels_open_dropdown_or_shortcu
         .animate_to_target(240.0, 180.0, 600.0, false);
     assert!(smooth.borrow().active);
 
-    // Peeking at a non-settings tab (`None`) and coming back to the same Settings tab & section
-    // preserves scroll position.
-    assert!(!reconcile_active_settings_view(
-        &mut last_view,
-        None,
-        &mut select_state,
-        &mut shortcut_edit,
-        &scroll,
-        &smooth,
-    ));
-    assert!(!reconcile_active_settings_view(
-        &mut last_view,
-        Some((TabId(1), SettingsSection::General)),
-        &mut select_state,
-        &mut shortcut_edit,
-        &scroll,
-        &smooth,
-    ));
-    assert_eq!(f32::from(scroll.offset().y), -180.0);
-
     // Navigating General -> Shortcuts (via sidebar, Back/Forward, or address bar) resets scroll,
     // momentum, open dropdowns, and shortcut capture.
-    let changed = reconcile_active_settings_view(
-        &mut last_view,
-        Some((TabId(1), SettingsSection::Shortcuts)),
+    let changed = reconcile_settings_tab_section(
+        &mut last_section,
+        SettingsSection::Shortcuts,
         &mut select_state,
         &mut shortcut_edit,
         &scroll,
         &smooth,
     );
     assert!(changed);
-    assert_eq!(last_view, Some((TabId(1), SettingsSection::Shortcuts)));
+    assert_eq!(last_section, SettingsSection::Shortcuts);
     assert!(!select_state.has_open());
     assert_eq!(shortcut_edit, ShortcutEditState::Idle);
     assert_eq!(f32::from(scroll.offset().y), 0.0);
     assert!(!smooth.borrow().active);
     assert_eq!(smooth.borrow().target_top_px, 0.0);
+}
 
-    // Switching to a second Settings tab (`TabId(2)`) also resets shared scroll state.
-    scroll.set_offset(point(px(0.0), px(-96.0)));
-    assert!(reconcile_active_settings_view(
-        &mut last_view,
-        Some((TabId(2), SettingsSection::Shortcuts)),
-        &mut select_state,
-        &mut shortcut_edit,
-        &scroll,
-        &smooth,
-    ));
-    assert_eq!(f32::from(scroll.offset().y), 0.0);
+#[test]
+fn settings_tab_state_tracks_unsaved_changes_and_isolates_tabs() {
+    use super::{
+        LinkClickEditState, PendingLinkClickOp, PendingShortcutOp, SettingsSection,
+        SettingsTabState, ShortcutEditState,
+    };
+    use std::time::Instant;
+    use vetra_core::{
+        Language, LinkClickGesture, LinkOpenAction, SearchEngineCatalog, ShortcutAction,
+    };
+
+    let catalog = SearchEngineCatalog::default();
+    let now = Instant::now();
+    let mut tab_a =
+        SettingsTabState::new(SettingsSection::Search, &catalog, Language::English, now);
+    let tab_b = SettingsTabState::new(SettingsSection::Shortcuts, &catalog, Language::English, now);
+
+    assert!(!tab_a.has_unsaved_changes());
+    assert!(!tab_b.has_unsaved_changes());
+
+    // 1. Search engine editor: starting Add with empty fields is still clean; typing makes it dirty.
+    tab_a.search_engine_editor.start_add(now);
+    assert!(!tab_a.has_unsaved_changes());
+    tab_a.search_engine_editor.name.input.set_text("Custom");
+    assert!(tab_a.has_unsaved_changes());
+    assert!(!tab_b.has_unsaved_changes());
+
+    // Transient interaction cleanup (e.g. tab switch) preserves unsaved drafts.
+    tab_a.clear_transient_interaction();
+    assert!(tab_a.has_unsaved_changes());
+
+    tab_a.discard_unsaved_changes(&catalog, Language::English);
+    assert!(!tab_a.has_unsaved_changes());
+
+    // 2. Shortcut recording is transient (not unsaved), while a conflict is unsaved.
+    tab_a.shortcut_edit = ShortcutEditState::Recording {
+        action: ShortcutAction::NewTab,
+        replace_index: None,
+    };
+    assert!(!tab_a.has_unsaved_changes());
+    tab_a.clear_transient_interaction();
+    assert_eq!(tab_a.shortcut_edit, ShortcutEditState::Idle);
+
+    tab_a.shortcut_edit = ShortcutEditState::Conflict {
+        action: ShortcutAction::NewTab,
+        conflicting_action: ShortcutAction::CloseTab,
+        pending: PendingShortcutOp::Assign {
+            replace_index: None,
+            shortcut: "Ctrl+W".to_string(),
+        },
+    };
+    assert!(tab_a.has_unsaved_changes());
+    tab_a.clear_transient_interaction();
+    assert!(tab_a.has_unsaved_changes());
+    tab_a.discard_unsaved_changes(&catalog, Language::English);
+    assert!(!tab_a.has_unsaved_changes());
+
+    // 3. Link-click gesture conflict is unsaved; dropdown selection is transient.
+    tab_a.link_click_edit = LinkClickEditState::Selecting {
+        action: LinkOpenAction::BackgroundTab,
+        replace_index: None,
+    };
+    assert!(!tab_a.has_unsaved_changes());
+    tab_a.clear_transient_interaction();
+    assert_eq!(tab_a.link_click_edit, LinkClickEditState::Idle);
+
+    tab_a.link_click_edit = LinkClickEditState::Conflict {
+        action: LinkOpenAction::BackgroundTab,
+        conflicting_action: LinkOpenAction::ForegroundTab,
+        pending: PendingLinkClickOp::Assign {
+            replace_index: None,
+            gesture: LinkClickGesture::MiddleClick,
+        },
+    };
+    assert!(tab_a.has_unsaved_changes());
+    tab_a.discard_unsaved_changes(&catalog, Language::English);
+    assert!(!tab_a.has_unsaved_changes());
+
+    // 4. Open Add-Site form with non-whitespace input is unsaved.
+    tab_a.sites_settings_ui.add_site_open = true;
+    tab_a.sites_settings_ui.add_site_input.input.set_text("   ");
+    assert!(!tab_a.has_unsaved_changes());
+    tab_a
+        .sites_settings_ui
+        .add_site_input
+        .input
+        .set_text("example.com");
+    assert!(tab_a.has_unsaved_changes());
+    tab_a.discard_unsaved_changes(&catalog, Language::English);
+    assert!(!tab_a.has_unsaved_changes());
+    assert!(!tab_a.sites_settings_ui.add_site_open);
 }
 
 #[test]

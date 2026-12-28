@@ -1,14 +1,10 @@
 use vetra_core::{
     HistoryRetention, IdleUnloadTimeout, Language, LinkClickGesture, LinkOpenAction,
-    PageDialogPosition, SearchEngineCatalog, ShortcutAction, ShortcutBindings, SitePermission,
-    SitePermissions, format_permission_origin_for_display, format_shortcut_display,
-    format_zoom_percent,
+    SearchEngineCatalog, ShortcutAction, ShortcutBindings, SitePermission, SitePermissions,
+    format_permission_origin_for_display, format_shortcut_display, format_zoom_percent,
 };
 
-use super::{
-    history_retention_label, idle_unload_timeout_label, page_dialog_position_label,
-    shortcut_group_title,
-};
+use super::{history_retention_label, idle_unload_timeout_label, shortcut_group_title};
 
 pub fn normalize_settings_search_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -82,7 +78,6 @@ pub(crate) struct SettingsSearchMatches {
     pub general_language: bool,
     pub general_animations: bool,
     pub general_system_frame: bool,
-    pub general_page_dialog_position: bool,
     pub general_history_retention: bool,
     pub general_file: bool,
     pub search_engine_ids: Vec<String>,
@@ -119,7 +114,6 @@ impl SettingsSearchMatches {
         self.general_language
             || self.general_animations
             || self.general_system_frame
-            || self.general_page_dialog_position
             || self.general_history_retention
             || self.general_file
     }
@@ -437,23 +431,6 @@ pub(crate) fn collect_settings_search_matches_full(
                 s.settings_system_window_frame_description,
             ],
         ),
-        general_page_dialog_position: {
-            let mut fields = vec![
-                general_title,
-                s.settings_page_dialog_position_title,
-                s.settings_page_dialog_position_description,
-                "alert",
-                "confirm",
-                "prompt",
-                "js dialog",
-                "диалог",
-                "всплывающ",
-            ];
-            for pos in PageDialogPosition::ALL {
-                fields.push(page_dialog_position_label(pos, language));
-            }
-            settings_search_matches(query, &fields)
-        },
         general_history_retention: {
             let mut fields = vec![
                 general_title,

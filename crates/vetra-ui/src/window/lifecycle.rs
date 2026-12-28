@@ -1021,11 +1021,16 @@ impl VetraWindow {
                     }
                 }
                 EngineEvent::HotkeyIntercepted { shortcut } => {
-                    if let ShortcutEditState::Recording {
-                        action,
-                        replace_index,
-                    } = self.shortcut_edit
-                    {
+                    let recording_target =
+                        self.active_settings_state()
+                            .and_then(|st| match st.shortcut_edit {
+                                ShortcutEditState::Recording {
+                                    action,
+                                    replace_index,
+                                } => Some((action, replace_index)),
+                                _ => None,
+                            });
+                    if let Some((action, replace_index)) = recording_target {
                         match self.settings.shortcuts.assign_shortcut(
                             action,
                             replace_index,
@@ -1033,18 +1038,22 @@ impl VetraWindow {
                             false,
                         ) {
                             Ok(()) => {
-                                self.shortcut_edit = ShortcutEditState::Idle;
+                                if let Some(st) = self.active_settings_state_mut() {
+                                    st.shortcut_edit = ShortcutEditState::Idle;
+                                }
                                 self.persist_and_sync_shortcuts(cx);
                             }
                             Err(conflicting_action) => {
-                                self.shortcut_edit = ShortcutEditState::Conflict {
-                                    action,
-                                    conflicting_action,
-                                    pending: PendingShortcutOp::Assign {
-                                        replace_index,
-                                        shortcut,
-                                    },
-                                };
+                                if let Some(st) = self.active_settings_state_mut() {
+                                    st.shortcut_edit = ShortcutEditState::Conflict {
+                                        action,
+                                        conflicting_action,
+                                        pending: PendingShortcutOp::Assign {
+                                            replace_index,
+                                            shortcut,
+                                        },
+                                    };
+                                }
                             }
                         }
                         needs_redraw = true;
@@ -1060,15 +1069,11 @@ impl VetraWindow {
                             self.close_address_suggestions(false, cx);
                             changed = true;
                         }
-                        if self.settings_search.focused {
-                            self.settings_search.blur();
+                        if self.blur_active_settings_inputs() {
                             changed = true;
                         }
                         if self.history_search.focused {
                             self.history_search.blur();
-                            changed = true;
-                        }
-                        if self.search_engine_editor.blur_all() {
                             changed = true;
                         }
                         if self.select_state.dismiss() {

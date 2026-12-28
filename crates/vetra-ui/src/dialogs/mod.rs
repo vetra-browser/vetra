@@ -50,7 +50,8 @@ pub use menus::{
 pub(crate) use menus::{TAB_CONTEXT_MENU_WIDTH, collect_submenu_measurement_rows};
 pub use modal::{
     CLOSE_CONFIRM_DIALOG_HEIGHT, CLOSE_CONFIRM_DIALOG_WIDTH, CloseConfirmDialogView,
-    ModalConfirmActionSpec, ModalConfirmSpec, ModalOverlayDriver,
+    ModalConfirmActionSpec, ModalConfirmPlacement, ModalConfirmSpec, ModalOverlayDriver,
+    compute_modal_confirm_layout,
 };
 #[cfg(test)]
 pub use modal::{ModalConfirmKeyOutcome, resolve_modal_confirm_key};

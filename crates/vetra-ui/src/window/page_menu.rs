@@ -491,9 +491,7 @@ impl VetraWindow {
             return;
         }
 
-        if matches!(self.shortcut_edit, ShortcutEditState::Recording { .. }) {
-            self.shortcut_edit = ShortcutEditState::Idle;
-        }
+        self.cancel_active_shortcut_recording();
         self.select_state.dismiss();
         self.dismiss_all_popup_menus(cx);
 

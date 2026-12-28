@@ -331,8 +331,7 @@ vetra.log("smoke-bg-tab-opened");
     }
     let saw_confirm1 = wait_for_report(&reports, "confirm1=true", Duration::from_secs(5));
 
-    // 3c. Switch `page_dialog_position = center` live via settings.cfg while confirm("Confirm Cancel?")
-    //     is open, then press Escape => false.
+    // 3c. confirm("Confirm Cancel?") -> press Escape => false.
     let confirm2_dlg = wait_for_next_js_dialog_hwnd(
         &mut session,
         pid,
@@ -340,12 +339,6 @@ vetra.log("smoke-bg-tab-opened");
         confirm1_dlg,
         Duration::from_secs(5),
     );
-    work_dir.write_profile(
-        "settings.cfg",
-        "language = en\npage_dialog_position = center\nshortcut.next_tab = Ctrl+Tab | F7\nshortcut.previous_tab = Ctrl+Shift+Tab | F8\nshortcut.close_tab = Ctrl+W | F9\n",
-    );
-    let saw_center_hot_reload =
-        session.wait_for_log("Hot-reloaded settings.cfg", Duration::from_secs(4));
     if let Some(dlg) = confirm2_dlg {
         std::thread::sleep(Duration::from_millis(80));
         post_gpui_key(dlg, VK_ESCAPE, 0x0001_0001);
@@ -485,14 +478,13 @@ vetra.log("smoke-loop-exit-tab-opened");
         "expected NextTab/PreviousTab shortcuts on JS dialog to switch tabs while reusing the dialog HWND in place and preserving prompt draft (sw1={switched_to_tab1}, sw0={switched_back_to_tab0}, sw1b={switched_to_tab1_again}, reuse=({reused_hwnd_on_next1}, {reused_hwnd_on_prev}, {reused_hwnd_on_next2}), bg_done={saw_bg_alert_done}, draft={saw_draft_preserved}, reports={recorded:?})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
-        saw_center_hot_reload
-            && saw_alert_done
+        saw_alert_done
             && saw_confirm1
             && saw_confirm2
             && saw_prompt1
             && saw_prompt2
             && saw_spam_suppressed,
-        "expected alert/confirm/prompt/suppress sequence + live center position hot-reload to resolve cleanly, got {recorded:?} (hot_reload={saw_center_hot_reload})\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        "expected alert/confirm/prompt/suppress sequence to resolve cleanly, got {recorded:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         escaped_loop_cleanly,

@@ -218,11 +218,25 @@ impl VetraWindow {
         let parent_h = f32::from(parent_vp.height);
         let dlg_w = CLOSE_CONFIRM_DIALOG_WIDTH;
         let dlg_h = CLOSE_CONFIRM_DIALOG_HEIGHT;
-        let local_x = ((parent_w - dlg_w) * 0.5).max(0.0);
-        let local_y = ((parent_h - dlg_h) * 0.5).max(0.0);
+        let system_window_frame = self.startup_system_window_frame;
+        let is_fullscreen = self.is_fullscreen() || window.is_fullscreen();
+        let chrome_bottom = if is_fullscreen {
+            0.0
+        } else {
+            (*self.expanded_chrome_bottom_y.borrow()).max(0.0)
+        };
+        let (local_x, local_y, slide_from_top) = compute_modal_confirm_layout(
+            spec.placement,
+            parent_w,
+            parent_h,
+            chrome_bottom,
+            dlg_w,
+            dlg_h,
+        );
         let anchor_screen_px =
             client_point_to_screen_px(parent_hwnd_raw, local_x, local_y, parent_scale);
-        let y_slide_logical = ModalOverlayDriver::initial_y_offset_px(reduce_motion);
+        let y_slide_logical =
+            ModalOverlayDriver::initial_y_offset_for_direction(reduce_motion, slide_from_top);
         let safe_scale = if parent_scale.is_finite() && parent_scale > 0.01 {
             parent_scale
         } else {
@@ -243,8 +257,6 @@ impl VetraWindow {
         let client_origin_px = client_point_to_screen_px(parent_hwnd_raw, 0.0, 0.0, parent_scale);
         let client_w_px = (parent_w * parent_scale).round().max(1.0) as i32;
         let client_h_px = (parent_h * parent_scale).round().max(1.0) as i32;
-        let system_window_frame = self.startup_system_window_frame;
-        let is_fullscreen = self.is_fullscreen() || window.is_fullscreen();
 
         self.close_confirm_opening = true;
         self.sync_js_dialog_for_active_tab(window, cx);
@@ -257,7 +269,9 @@ impl VetraWindow {
         // `activate()`, yanking the modal out of its centered `WS_POPUP` screen coordinates.
         let open_task = cx.open_window(
             popup_overlay_window_options(popup_bounds, "vetra-dialog", false, parent_display_id),
-            move |win, cx| cx.new(|cx| CloseConfirmDialogView::new(palette, spec, win, cx)),
+            move |win, cx| {
+                cx.new(|cx| CloseConfirmDialogView::new(palette, spec, slide_from_top, win, cx))
+            },
         );
 
         cx.spawn(async move |this, cx| match open_task.await {
@@ -427,6 +441,177 @@ impl VetraWindow {
         self.open_modal_confirm_dialog(spec, window, cx);
     }
 
+    pub(super) fn request_settings_before_unload(
+        &mut self,
+        tab_id: TabId,
+        action: PendingSettingsLeaveAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_before_unload_tab.is_some() {
+            return;
+        }
+        if !is_background_test_mode() {
+            let hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
+            cx.foreground_executor()
+                .spawn(async move {
+                    activate_browser_window(hwnd_raw);
+                })
+                .detach();
+        }
+        if self.state.active_tab != Some(tab_id) {
+            self.activate_tab(tab_id, cx);
+        }
+        self.active_before_unload_tab = Some(tab_id);
+        let own_handle = self
+            .window_hub
+            .borrow()
+            .windows
+            .iter()
+            .find(|entry| entry.host_id == self.host_id)
+            .map(|entry| entry.handle);
+        let Some(handle) = own_handle else {
+            self.active_before_unload_tab = None;
+            return;
+        };
+        cx.spawn(async move |_, cx| {
+            let _ = handle.update(cx, |this, win, cx| {
+                this.open_settings_before_unload_dialog(tab_id, action, win, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_settings_before_unload_dialog(
+        &mut self,
+        tab_id: TabId,
+        action: PendingSettingsLeaveAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_reload = matches!(action, PendingSettingsLeaveAction::Reload);
+        self.active_before_unload_tab = Some(tab_id);
+
+        let proceed_action = action.clone();
+        let weak_proceed = cx.entity().downgrade();
+        let on_proceed = Rc::new(move |app: &mut App| {
+            let weak = weak_proceed.clone();
+            let action = proceed_action.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.active_before_unload_tab == Some(tab_id) {
+                        this.active_before_unload_tab = None;
+                    }
+                    this.dismiss_modal_confirm_dialog(cx);
+                    match action {
+                        PendingSettingsLeaveAction::CloseTab => {
+                            this.finalize_close_tab(tab_id, cx);
+                        }
+                        PendingSettingsLeaveAction::NavigateUrl { url, clear_search } => {
+                            let catalog = &this.settings.search_engines;
+                            let language = this.settings.language;
+                            if let Some(st) = this.settings_tabs.get_mut(&tab_id) {
+                                st.discard_unsaved_changes(catalog, language);
+                                if clear_search && !st.settings_search.input.is_empty() {
+                                    st.settings_search.input.set_text("");
+                                }
+                                st.reset_scroll();
+                            }
+                            this.navigate_tab_normalized(tab_id, url, Some(cx));
+                            if let Some(section) = this
+                                .state
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == tab_id)
+                                .and_then(|t| t.internal_page())
+                                .and_then(|p| p.settings_section())
+                                && this.state.active_tab == Some(tab_id)
+                            {
+                                this.sync_active_settings_view(section);
+                            }
+                            this.sync_session_persistence(Instant::now(), false);
+                        }
+                        PendingSettingsLeaveAction::StepHistory { delta } => {
+                            let catalog = &this.settings.search_engines;
+                            let language = this.settings.language;
+                            if let Some(st) = this.settings_tabs.get_mut(&tab_id) {
+                                st.discard_unsaved_changes(catalog, language);
+                            }
+                            this.step_tab_history_unchecked(tab_id, delta, cx);
+                        }
+                        PendingSettingsLeaveAction::Reload => {
+                            let catalog = &this.settings.search_engines;
+                            let language = this.settings.language;
+                            if let Some(st) = this.settings_tabs.get_mut(&tab_id) {
+                                st.discard_unsaved_changes(catalog, language);
+                                if !st.settings_search.input.is_empty() {
+                                    st.settings_search.input.set_text("");
+                                }
+                                st.reset_scroll();
+                            }
+                            this.select_state.dismiss();
+                        }
+                        PendingSettingsLeaveAction::CloseBatch => {
+                            if this
+                                .active_close_batch
+                                .as_ref()
+                                .is_some_and(|b| b.waiting_tab == Some(tab_id))
+                            {
+                                if let Some(batch) = this.active_close_batch.as_mut() {
+                                    batch.waiting_tab = None;
+                                    batch.approved.push(tab_id);
+                                }
+                                this.advance_close_batch(cx);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        });
+
+        let cancel_action = action;
+        let weak_cancel = cx.entity().downgrade();
+        let on_cancel = Rc::new(move |app: &mut App| {
+            let weak = weak_cancel.clone();
+            let action = cancel_action.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.active_before_unload_tab == Some(tab_id) {
+                        this.active_before_unload_tab = None;
+                    }
+                    this.dismiss_modal_confirm_dialog(cx);
+                    match action {
+                        PendingSettingsLeaveAction::CloseBatch => {
+                            this.cancel_close_batch(cx);
+                        }
+                        PendingSettingsLeaveAction::NavigateUrl { .. } => {
+                            if this.state.active_tab == Some(tab_id)
+                                && !this.address.focused
+                                && let Some(tab) = this.state.active_tab()
+                            {
+                                this.address.input.set_text(address_bar_text_for_tab(tab));
+                            }
+                        }
+                        PendingSettingsLeaveAction::CloseTab
+                        | PendingSettingsLeaveAction::StepHistory { .. }
+                        | PendingSettingsLeaveAction::Reload => {}
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        });
+
+        let spec = ModalConfirmSpec::before_unload(
+            self.settings.language,
+            is_reload,
+            on_proceed,
+            on_cancel,
+        );
+        self.open_modal_confirm_dialog(spec, window, cx);
+    }
+
     pub(super) fn open_close_confirm_dialog(
         &mut self,
         window: &mut Window,
@@ -540,6 +725,7 @@ impl VetraWindow {
                 on_confirm,
             }],
             initial_focus: 1,
+            placement: ModalConfirmPlacement::WindowCenter,
         };
         self.open_modal_confirm_dialog(spec, window, cx);
     }

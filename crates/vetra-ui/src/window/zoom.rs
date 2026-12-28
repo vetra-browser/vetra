@@ -138,9 +138,11 @@ impl VetraWindow {
             store.site_zoom_override(&origin).is_some()
         };
         if has_override_after {
-            self.sites_settings_ui
-                .added_empty_sites
-                .retain(|o| o != &origin);
+            for st in self.settings_tabs.values_mut() {
+                st.sites_settings_ui
+                    .added_empty_sites
+                    .retain(|o| o != &origin);
+            }
         }
         self.commit_zoom_mutation(cx);
         true
@@ -190,9 +192,11 @@ impl VetraWindow {
             store.set_site_zoom_override(&origin, zoom)
         };
         if zoom.is_some() {
-            self.sites_settings_ui
-                .added_empty_sites
-                .retain(|o| o != &origin);
+            for st in self.settings_tabs.values_mut() {
+                st.sites_settings_ui
+                    .added_empty_sites
+                    .retain(|o| o != &origin);
+            }
         }
         if changed {
             self.commit_zoom_mutation(cx);
@@ -240,9 +244,11 @@ impl VetraWindow {
             (changed, store.site_zoom_override(&origin).is_some())
         };
         if has_override_after {
-            self.sites_settings_ui
-                .added_empty_sites
-                .retain(|o| o != &origin);
+            for st in self.settings_tabs.values_mut() {
+                st.sites_settings_ui
+                    .added_empty_sites
+                    .retain(|o| o != &origin);
+            }
         }
         if changed {
             let snapshot = self.current_site_permissions();

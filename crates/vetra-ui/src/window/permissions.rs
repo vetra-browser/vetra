@@ -756,9 +756,11 @@ impl VetraWindow {
             store.set_site_override(&origin, permission, decision)
         };
         if decision.is_some() {
-            self.sites_settings_ui
-                .added_empty_sites
-                .retain(|o| o != &origin);
+            for st in self.settings_tabs.values_mut() {
+                st.sites_settings_ui
+                    .added_empty_sites
+                    .retain(|o| o != &origin);
+            }
         }
         if changed {
             self.engine.sync_site_permission(
@@ -777,14 +779,17 @@ impl VetraWindow {
         origin: String,
         cx: &mut Context<Self>,
     ) {
-        let removed_empty = {
-            let before = self.sites_settings_ui.added_empty_sites.len();
-            self.sites_settings_ui
+        let mut removed_empty = false;
+        for st in self.settings_tabs.values_mut() {
+            let before = st.sites_settings_ui.added_empty_sites.len();
+            st.sites_settings_ui
                 .added_empty_sites
                 .retain(|o| o != &origin);
-            self.sites_settings_ui.expanded_site_origins.remove(&origin);
-            self.sites_settings_ui.added_empty_sites.len() != before
-        };
+            st.sites_settings_ui.expanded_site_origins.remove(&origin);
+            if st.sites_settings_ui.added_empty_sites.len() != before {
+                removed_empty = true;
+            }
+        }
         let (removed_perms, had_zoom): (Vec<SitePermission>, bool) = {
             let mut hub = self.window_hub.borrow_mut();
             let store = if self.is_anonymous {
@@ -819,9 +824,14 @@ impl VetraWindow {
     }
 
     pub(super) fn clear_all_site_permissions_from_settings(&mut self, cx: &mut Context<Self>) {
-        let had_empty = !self.sites_settings_ui.added_empty_sites.is_empty();
-        self.sites_settings_ui.added_empty_sites.clear();
-        self.sites_settings_ui.expanded_site_origins.clear();
+        let mut had_empty = false;
+        for st in self.settings_tabs.values_mut() {
+            if !st.sites_settings_ui.added_empty_sites.is_empty() {
+                had_empty = true;
+            }
+            st.sites_settings_ui.added_empty_sites.clear();
+            st.sites_settings_ui.expanded_site_origins.clear();
+        }
         let (removed, had_zoom): (Vec<(String, Vec<SitePermission>)>, bool) = {
             let mut hub = self.window_hub.borrow_mut();
             let store = if self.is_anonymous {
@@ -913,41 +923,50 @@ impl VetraWindow {
 
     pub(super) fn toggle_add_site_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.select_state.dismiss();
-        self.sites_settings_ui.add_site_open = !self.sites_settings_ui.add_site_open;
-        self.sites_settings_ui.add_site_invalid = false;
-        if self.sites_settings_ui.add_site_open {
+        let Some(tab_id) = self.active_settings_tab_id() else {
+            return;
+        };
+        let is_open = {
+            let st = self.settings_tab_state_mut(tab_id);
+            st.sites_settings_ui.add_site_open = !st.sites_settings_ui.add_site_open;
+            st.sites_settings_ui.add_site_invalid = false;
+            if st.sites_settings_ui.add_site_open {
+                st.settings_search.blur();
+                st.search_engine_editor.blur_all();
+                st.sites_settings_ui
+                    .add_site_input
+                    .focus_select_all(Instant::now());
+            } else {
+                st.sites_settings_ui.add_site_input.input.set_text("");
+                st.sites_settings_ui.add_site_input.blur();
+            }
+            st.sites_settings_ui.add_site_open
+        };
+        if is_open {
             self.address.blur();
-            self.settings_search.blur();
-            self.search_engine_editor.blur_all();
             self.focus_handle.focus(window, cx);
             let _ = self.engine.focus_host();
-            self.sites_settings_ui
-                .add_site_input
-                .focus_select_all(Instant::now());
-        } else {
-            self.sites_settings_ui.add_site_input.input.set_text("");
-            self.sites_settings_ui.add_site_input.blur();
         }
         cx.notify();
     }
 
     pub(super) fn submit_add_site(&mut self, cx: &mut Context<Self>) {
-        let raw = self
-            .sites_settings_ui
-            .add_site_input
-            .input
-            .text()
-            .to_string();
+        let Some(tab_id) = self.active_settings_tab_id() else {
+            return;
+        };
+        let raw = {
+            let Some(st) = self.settings_tabs.get(&tab_id) else {
+                return;
+            };
+            st.sites_settings_ui.add_site_input.input.text().to_string()
+        };
         let Some(origin) = parse_user_site_origin(&raw) else {
-            self.sites_settings_ui.add_site_invalid = true;
+            if let Some(st) = self.settings_tabs.get_mut(&tab_id) {
+                st.sites_settings_ui.add_site_invalid = true;
+            }
             cx.notify();
             return;
         };
-        self.sites_settings_ui.add_site_invalid = false;
-        self.sites_settings_ui.add_site_open = false;
-        self.sites_settings_ui.add_site_input.input.set_text("");
-        self.sites_settings_ui.add_site_input.blur();
-
         let already_saved = {
             let hub = self.window_hub.borrow();
             let store = if self.is_anonymous {
@@ -957,19 +976,25 @@ impl VetraWindow {
             };
             store.sites.contains_key(&origin) || store.site_zoom.contains_key(&origin)
         };
-        if !already_saved && !self.sites_settings_ui.added_empty_sites.contains(&origin) {
-            self.sites_settings_ui
-                .added_empty_sites
-                .push(origin.clone());
+        if let Some(st) = self.settings_tabs.get_mut(&tab_id) {
+            st.sites_settings_ui.add_site_invalid = false;
+            st.sites_settings_ui.add_site_open = false;
+            st.sites_settings_ui.add_site_input.input.set_text("");
+            st.sites_settings_ui.add_site_input.blur();
+            if !already_saved && !st.sites_settings_ui.added_empty_sites.contains(&origin) {
+                st.sites_settings_ui.added_empty_sites.push(origin.clone());
+            }
+            st.sites_settings_ui.expanded_site_origins.insert(origin);
         }
-        self.sites_settings_ui.expanded_site_origins.insert(origin);
         cx.notify();
     }
 
     pub(super) fn toggle_site_expanded(&mut self, origin: String, cx: &mut Context<Self>) {
         self.select_state.dismiss();
-        if !self.sites_settings_ui.expanded_site_origins.remove(&origin) {
-            self.sites_settings_ui.expanded_site_origins.insert(origin);
+        if let Some(st) = self.active_settings_state_mut()
+            && !st.sites_settings_ui.expanded_site_origins.remove(&origin)
+        {
+            st.sites_settings_ui.expanded_site_origins.insert(origin);
         }
         cx.notify();
     }
@@ -980,12 +1005,10 @@ impl VetraWindow {
         cx: &mut Context<Self>,
     ) {
         self.select_state.dismiss();
-        if !self
-            .sites_settings_ui
-            .expanded_default_groups
-            .remove(&group)
+        if let Some(st) = self.active_settings_state_mut()
+            && !st.sites_settings_ui.expanded_default_groups.remove(&group)
         {
-            self.sites_settings_ui.expanded_default_groups.insert(group);
+            st.sites_settings_ui.expanded_default_groups.insert(group);
         }
         cx.notify();
     }

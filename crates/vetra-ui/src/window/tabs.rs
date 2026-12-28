@@ -80,9 +80,8 @@ impl VetraWindow {
         auto_load_unloaded: bool,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.shortcut_edit, ShortcutEditState::Recording { .. }) {
-            self.shortcut_edit = ShortcutEditState::Idle;
-        }
+        let prev_active = self.state.active_tab;
+        self.cancel_active_shortcut_recording();
         if self.active_close_batch.as_ref().is_some_and(|b| {
             b.kind == CloseBatchKind::AutoUnloadIdleTabs
                 && (b.waiting_tab == Some(id)
@@ -117,7 +116,11 @@ impl VetraWindow {
         }
         .activate_with_policy(id, auto_load_unloaded);
         if outcome.switched {
-            self.shortcut_edit = ShortcutEditState::Idle;
+            if let Some(prev_id) = prev_active
+                && let Some(st) = self.settings_tabs.get_mut(&prev_id)
+            {
+                st.clear_transient_interaction();
+            }
             self.reconcile_content_fullscreen_with_active_tab();
             if self
                 .state
@@ -755,6 +758,9 @@ impl VetraWindow {
             return;
         };
         if is_internal {
+            if self.has_unsaved_settings_changes(tab_id) {
+                self.request_settings_before_unload(tab_id, PendingSettingsLeaveAction::Reload, cx);
+            }
             return;
         }
         let is_active = self.state.active_tab == Some(tab_id);
@@ -959,6 +965,20 @@ impl VetraWindow {
             })
     }
 
+    pub(super) fn has_close_guarded_tabs(&self) -> bool {
+        self.has_live_attached_web_tabs() || self.has_any_unsaved_settings_tabs()
+    }
+
+    fn is_tab_guarded_for_batch(&self, id: TabId, kind: CloseBatchKind) -> bool {
+        if self.is_live_attached_web_tab(id) {
+            return true;
+        }
+        matches!(
+            kind,
+            CloseBatchKind::TabsOnly | CloseBatchKind::CloseWindow | CloseBatchKind::ExitApproval
+        ) && self.has_unsaved_settings_changes(id)
+    }
+
     pub(super) fn request_close_window(&mut self, cx: &mut Context<Self>) {
         if self
             .active_close_batch
@@ -967,7 +987,7 @@ impl VetraWindow {
         {
             return;
         }
-        if !self.has_live_attached_web_tabs() {
+        if !self.has_close_guarded_tabs() {
             self.confirmed_single_window_close = true;
             self.close_current_window(false, cx);
             return;
@@ -996,7 +1016,10 @@ impl VetraWindow {
             return;
         }
         // Fast path when no targeted tab can trigger `beforeunload`.
-        if !unique.iter().any(|id| self.is_live_attached_web_tab(*id)) {
+        if !unique
+            .iter()
+            .any(|id| self.is_tab_guarded_for_batch(*id, kind))
+        {
             match kind {
                 CloseBatchKind::CloseWindow => {
                     self.confirmed_single_window_close = true;
@@ -1074,6 +1097,20 @@ impl VetraWindow {
                     batch.waiting_tab = Some(tab_id);
                 }
                 let _ = self.engine.request_close_tab(tab_id);
+                return;
+            }
+            let batch_kind = self.active_close_batch.as_ref().map(|b| b.kind);
+            if let Some(kind) = batch_kind
+                && self.is_tab_guarded_for_batch(tab_id, kind)
+            {
+                if let Some(batch) = self.active_close_batch.as_mut() {
+                    batch.waiting_tab = Some(tab_id);
+                }
+                self.request_settings_before_unload(
+                    tab_id,
+                    PendingSettingsLeaveAction::CloseBatch,
+                    cx,
+                );
                 return;
             }
             if let Some(batch) = self.active_close_batch.as_mut() {
@@ -1250,6 +1287,7 @@ impl VetraWindow {
         let was_active = self.state.active_tab == Some(tab_id);
 
         self.opening_tabs.remove(&tab_id);
+        self.settings_tabs.remove(&tab_id);
         self.tab_widths.borrow_mut().remove(&tab_id);
         self.tab_active_visit.remove(&tab_id);
         self.tab_favicon_opacity.borrow_mut().remove(&tab_id);
@@ -1309,9 +1347,13 @@ impl VetraWindow {
         let Some((target_handle, target_hwnd)) = target_entry else {
             return;
         };
+        let transferred_settings = self.settings_tabs.remove(&tab_id);
         let Some((mut tab, favicon_img, source_empty, live_in_engine)) =
             self.detach_tab_for_transfer(tab_id, cx)
         else {
+            if let Some(st) = transferred_settings {
+                self.settings_tabs.insert(tab_id, st);
+            }
             return;
         };
 
@@ -1334,6 +1376,9 @@ impl VetraWindow {
                     .then(|| target.compute_settled_tab_strip_slots())
                     .flatten();
                 let now = Instant::now();
+                if let Some(st) = transferred_settings {
+                    target.settings_tabs.insert(target_tab_id, st);
+                }
                 if let Some(img) = favicon_img {
                     target.tab_favicons.insert(target_tab_id, img);
                 }
@@ -1519,49 +1564,13 @@ impl VetraWindow {
         }
     }
 
-    pub(super) fn find_existing_settings_tab(&self) -> Option<TabId> {
-        if let Some(active_id) = self.state.active_tab
-            && self
-                .state
-                .tabs
-                .iter()
-                .any(|t| t.id == active_id && t.internal_page().is_some_and(|p| p.is_settings()))
-        {
-            return Some(active_id);
-        }
-        self.state
-            .tabs
-            .iter()
-            .find(|t| t.internal_page().is_some_and(|p| p.is_settings()))
-            .map(|t| t.id)
-    }
-
     pub(super) fn open_settings_tab(
         &mut self,
         target_section: Option<SettingsSection>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(existing_id) = self.find_existing_settings_tab() {
-            self.pending_reveal_tab.set(Some(existing_id));
-            self.activate_tab(existing_id, cx);
-            if let Some(section) = target_section {
-                let current_sec = self
-                    .state
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == existing_id)
-                    .and_then(|t| t.internal_page())
-                    .and_then(|p| p.settings_section());
-                if current_sec != Some(section) {
-                    self.navigate_tab_normalized(existing_id, section.url().to_string(), Some(cx));
-                    self.sync_session_persistence(Instant::now(), false);
-                }
-            }
-            cx.notify();
-        } else {
-            let section = target_section.unwrap_or_default();
-            self.open_new_tab(section.url().to_string(), cx);
-        }
+        let section = target_section.unwrap_or_default();
+        self.open_new_tab(section.url().to_string(), cx);
     }
 
     pub(super) fn open_internal_tab(&mut self, page: InternalPage, cx: &mut Context<Self>) {
@@ -1585,16 +1594,19 @@ impl VetraWindow {
     }
 
     pub(super) fn close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
-        let should_defer = self.is_live_attached_web_tab(id);
-        if should_defer {
+        if self.is_live_attached_web_tab(id) {
             let _ = self.engine.request_close_tab(id);
+            return;
+        }
+        if self.has_unsaved_settings_changes(id) {
+            self.request_settings_before_unload(id, PendingSettingsLeaveAction::CloseTab, cx);
             return;
         }
         self.finalize_close_tab(id, cx);
     }
 
     pub(super) fn finalize_close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
-        self.shortcut_edit = ShortcutEditState::Idle;
+        self.settings_tabs.remove(&id);
         self.startup_load_queue.borrow_mut().remove(id);
         self.record_closing_tab(id);
         self.tab_active_visit.remove(&id);
@@ -1741,7 +1753,10 @@ impl VetraWindow {
         };
 
         match plan {
-            TabUrlNavPlan::ShowInternal(_page) => {
+            TabUrlNavPlan::ShowInternal(page) => {
+                if !page.is_settings() {
+                    self.settings_tabs.remove(&tab_id);
+                }
                 if let Some(tab) = self.state.tab_mut(tab_id) {
                     tab.lifecycle = if is_selected {
                         TabLifecycle::Active
@@ -1761,6 +1776,7 @@ impl VetraWindow {
                 }
             }
             TabUrlNavPlan::LoadFreshWeb { url } => {
+                self.settings_tabs.remove(&tab_id);
                 let evicted = self.state.load_tab_in_place(tab_id).unwrap_or_default();
                 for dead_id in evicted {
                     self.fullscreen.forget_tab(dead_id);
@@ -1799,6 +1815,29 @@ impl VetraWindow {
     }
 
     pub(super) fn step_tab_history(&mut self, tab_id: TabId, delta: isize, cx: &mut Context<Self>) {
+        let can_step = self
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(|t| (delta < 0 && t.can_go_back) || (delta > 0 && t.can_go_forward));
+        if can_step && self.has_unsaved_settings_changes(tab_id) {
+            self.request_settings_before_unload(
+                tab_id,
+                PendingSettingsLeaveAction::StepHistory { delta },
+                cx,
+            );
+            return;
+        }
+        self.step_tab_history_unchecked(tab_id, delta, cx);
+    }
+
+    pub(super) fn step_tab_history_unchecked(
+        &mut self,
+        tab_id: TabId,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
         self.select_state.dismiss();
         if let Some(slot) = self.tab_active_visit.get_mut(&tab_id) {
             slot.2 = true;
@@ -1813,7 +1852,10 @@ impl VetraWindow {
         };
 
         match plan {
-            TabHistoryDeltaPlan::ShowInternal(_page) => {
+            TabHistoryDeltaPlan::ShowInternal(page) => {
+                if !page.is_settings() {
+                    self.settings_tabs.remove(&tab_id);
+                }
                 if let Some(tab) = self.state.tab_mut(tab_id) {
                     tab.lifecycle = if is_selected {
                         TabLifecycle::Active
@@ -1843,6 +1885,7 @@ impl VetraWindow {
                 let _ = self.engine.navigate(tab_id, &url);
             }
             TabHistoryDeltaPlan::LoadFreshWeb { url } => {
+                self.settings_tabs.remove(&tab_id);
                 let evicted = self.state.load_tab_in_place(tab_id).unwrap_or_default();
                 for dead_id in evicted {
                     self.fullscreen.forget_tab(dead_id);
@@ -1886,6 +1929,18 @@ impl VetraWindow {
         self.address.blur();
         self.close_address_suggestions(true, cx);
         if let Some(active_id) = self.state.active_tab {
+            if self.has_unsaved_settings_changes(active_id) {
+                self.request_settings_before_unload(
+                    active_id,
+                    PendingSettingsLeaveAction::NavigateUrl {
+                        url,
+                        clear_search: true,
+                    },
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
             self.navigate_tab_normalized(active_id, url, Some(cx));
         }
         self.sync_session_persistence(Instant::now(), false);

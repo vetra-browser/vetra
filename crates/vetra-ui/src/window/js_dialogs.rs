@@ -26,7 +26,6 @@ pub(super) struct JsDialogUiState {
     pub(super) scrim_hwnd: usize,
     pub(super) last_scrim_geom: Option<ModalScrimGeometry>,
     pub(super) last_anchor: Option<(i32, i32, i32, i32, f32)>,
-    pub(super) last_position_mode: Option<PageDialogPosition>,
     pub(super) closing_window: Option<WindowHandle<JsDialogView>>,
     pub(super) closing_hwnd: usize,
     pub(super) closing_scrim_cell: Option<Rc<Cell<usize>>>,
@@ -181,7 +180,6 @@ impl VetraWindow {
         self.js_dialogs.hwnd = 0;
         self.js_dialogs.last_scrim_geom = None;
         self.js_dialogs.last_anchor = None;
-        self.js_dialogs.last_position_mode = None;
         let active_scrim = std::mem::replace(&mut self.js_dialogs.scrim_hwnd, 0);
         let active_win = self.js_dialogs.window.take();
         let (closing_win, _closing_hwnd, closing_scrim) = self.take_closing_js_dialog_parts();
@@ -221,7 +219,6 @@ impl VetraWindow {
         self.js_dialogs.displayed = None;
         self.js_dialogs.last_scrim_geom = None;
         self.js_dialogs.last_anchor = None;
-        self.js_dialogs.last_position_mode = None;
 
         let closing_hwnd = std::mem::replace(&mut self.js_dialogs.hwnd, 0);
         let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
@@ -465,12 +462,7 @@ impl VetraWindow {
         let scrim_geom = compute_customize_scrim_geometry(full_scrim_geom, scrim_y_px);
 
         let local_x = ((vp_w - metrics.width_px) * 0.5).max(8.0);
-        let local_y = compute_js_dialog_local_y(
-            self.settings.page_dialog_position,
-            chrome_bottom,
-            avail_h,
-            metrics.height_px,
-        );
+        let local_y = compute_js_dialog_local_y(chrome_bottom, avail_h, metrics.height_px);
         let (target_x_px, target_y_px) =
             client_point_to_screen_px(parent_hwnd_raw, local_x, local_y, safe_scale).unwrap_or((
                 (f32::from(parent_bounds.origin.x + px(local_x)) * safe_scale).round() as i32,
@@ -512,14 +504,7 @@ impl VetraWindow {
             geom.metrics.height_px.round() as i32,
             geom.scale_factor,
         );
-        let pos_mode = self.settings.page_dialog_position;
-        let pos_mode_changed = self.js_dialogs.last_position_mode != Some(pos_mode);
-        let animate_pos_change = self
-            .js_dialogs
-            .last_position_mode
-            .is_some_and(|prev| prev != pos_mode);
-        self.js_dialogs.last_position_mode = Some(pos_mode);
-        if scrim_moved || pos_mode_changed || self.js_dialogs.last_anchor != Some(anchor) {
+        if scrim_moved || self.js_dialogs.last_anchor != Some(anchor) {
             let size_changed = self.js_dialogs.last_anchor.is_none_or(|prev| {
                 prev.2 != anchor.2 || prev.3 != anchor.3 || (prev.4 - anchor.4).abs() > 0.001
             });
@@ -529,9 +514,8 @@ impl VetraWindow {
             let tx = geom.target_x_px;
             let ty = geom.target_y_px;
             let sf = geom.scale_factor;
-            let slide_from_top = pos_mode == PageDialogPosition::Top;
             let _ = existing.update(cx, |view, win, cx| {
-                view.sync_host_anchor(tx, ty, sf, slide_from_top, animate_pos_change, metrics, cx);
+                view.sync_host_anchor(tx, ty, sf, true, false, metrics, cx);
                 win.refresh();
             });
             if size_changed && popup_hwnd != 0 {
@@ -781,8 +765,6 @@ impl VetraWindow {
             return false;
         };
 
-        let pos_mode = self.settings.page_dialog_position;
-        let slide_from_top = pos_mode == PageDialogPosition::Top;
         let geom = self.compute_tab_js_dialog_geometry(&request, window);
         let palette = self.ui_palette();
         let language = self.settings.language;
@@ -803,7 +785,7 @@ impl VetraWindow {
                     geom.target_x_px,
                     geom.target_y_px,
                     geom.scale_factor,
-                    slide_from_top,
+                    true,
                     win,
                     cx,
                 )
@@ -867,7 +849,6 @@ impl VetraWindow {
         self.js_dialogs.scrim_hwnd = scrim_hwnd;
         self.js_dialogs.last_scrim_geom = Some(geom.scrim_geom);
         self.js_dialogs.last_anchor = Some(new_anchor);
-        self.js_dialogs.last_position_mode = Some(pos_mode);
 
         let should_focus_hwnd = is_app_foreground_on_current_thread();
         if should_focus_hwnd && self.address.focused {
@@ -928,8 +909,7 @@ impl VetraWindow {
         self.select_state.dismiss();
 
         let reduce_motion = !self.settings.animations;
-        let pos_mode = self.settings.page_dialog_position;
-        let slide_from_top = pos_mode == PageDialogPosition::Top;
+        let slide_from_top = true;
         let geom = self.compute_tab_js_dialog_geometry(&request, window);
         let parent_bounds = window.bounds();
         let parent_display_id = window.display(cx).map(|d| d.id());
@@ -969,7 +949,6 @@ impl VetraWindow {
             geom.metrics.height_px.round() as i32,
             geom.scale_factor,
         ));
-        self.js_dialogs.last_position_mode = Some(pos_mode);
         self.bump_animation_pacing();
 
         let palette = self.ui_palette();

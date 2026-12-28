@@ -1,7 +1,196 @@
 use super::*;
 
+pub(super) struct SettingsTabState {
+    pub(super) last_section: SettingsSection,
+    pub(super) settings_search: TextInputController,
+    pub(super) shortcut_edit: ShortcutEditState,
+    pub(super) link_click_edit: LinkClickEditState,
+    pub(super) numbered_shortcuts_expanded: bool,
+    pub(super) settings_scroll: ScrollHandle,
+    pub(super) settings_smooth_scroll: SmoothScrollHandle,
+    pub(super) search_engine_list_scroll: ScrollHandle,
+    pub(super) search_engine_list_smooth_scroll: SmoothScrollHandle,
+    pub(super) search_engine_editor: SearchEngineEditorState,
+    pub(super) sites_settings_ui: SitesSettingsUiState,
+}
+
+impl SettingsTabState {
+    pub(super) fn new(
+        section: SettingsSection,
+        catalog: &vetra_core::SearchEngineCatalog,
+        language: Language,
+        now: Instant,
+    ) -> Self {
+        Self {
+            last_section: section,
+            settings_search: TextInputController::new("", now),
+            shortcut_edit: ShortcutEditState::Idle,
+            link_click_edit: LinkClickEditState::Idle,
+            numbered_shortcuts_expanded: false,
+            settings_scroll: ScrollHandle::new(),
+            settings_smooth_scroll: new_smooth_scroll_handle(),
+            search_engine_list_scroll: ScrollHandle::new(),
+            search_engine_list_smooth_scroll: new_smooth_scroll_handle(),
+            search_engine_editor: SearchEngineEditorState::new(catalog, language, now),
+            sites_settings_ui: SitesSettingsUiState::new(now),
+        }
+    }
+
+    pub(super) fn has_unsaved_changes(&self) -> bool {
+        self.search_engine_editor.is_dirty()
+            || matches!(self.shortcut_edit, ShortcutEditState::Conflict { .. })
+            || matches!(self.link_click_edit, LinkClickEditState::Conflict { .. })
+            || (self.sites_settings_ui.add_site_open
+                && !self
+                    .sites_settings_ui
+                    .add_site_input
+                    .input
+                    .text()
+                    .trim()
+                    .is_empty())
+    }
+
+    pub(super) fn discard_unsaved_changes(
+        &mut self,
+        catalog: &vetra_core::SearchEngineCatalog,
+        language: Language,
+    ) {
+        self.search_engine_editor
+            .cancel_or_revert(catalog, language);
+        self.shortcut_edit = ShortcutEditState::Idle;
+        self.link_click_edit = LinkClickEditState::Idle;
+        self.sites_settings_ui.add_site_open = false;
+        self.sites_settings_ui.add_site_invalid = false;
+        self.sites_settings_ui.add_site_input.input.set_text("");
+        self.sites_settings_ui.add_site_input.blur();
+    }
+
+    pub(super) fn clear_transient_interaction(&mut self) {
+        self.cancel_shortcut_recording();
+        if matches!(self.link_click_edit, LinkClickEditState::Selecting { .. }) {
+            self.link_click_edit = LinkClickEditState::Idle;
+        }
+        self.settings_search.blur();
+        self.search_engine_editor.blur_all();
+        self.sites_settings_ui.blur();
+    }
+
+    pub(super) fn cancel_shortcut_recording(&mut self) {
+        if matches!(self.shortcut_edit, ShortcutEditState::Recording { .. }) {
+            self.shortcut_edit = ShortcutEditState::Idle;
+        }
+    }
+
+    pub(super) fn reset_scroll(&self) {
+        self.settings_smooth_scroll.borrow_mut().sync_direct(0.0);
+        self.settings_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.search_engine_list_smooth_scroll
+            .borrow_mut()
+            .sync_direct(0.0);
+        self.search_engine_list_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+    }
+
+    pub(super) fn is_animating(&self, now: Instant) -> bool {
+        self.settings_smooth_scroll.borrow().active
+            || self.search_engine_list_smooth_scroll.borrow().active
+            || self.search_engine_editor.is_animating(now)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum PendingSettingsLeaveAction {
+    CloseTab,
+    NavigateUrl { url: String, clear_search: bool },
+    StepHistory { delta: isize },
+    Reload,
+    CloseBatch,
+}
+
 impl VetraWindow {
+    pub(super) fn active_settings_tab_id(&self) -> Option<TabId> {
+        let active_id = self.state.active_tab?;
+        self.state
+            .tabs
+            .iter()
+            .find(|t| t.id == active_id)
+            .and_then(|t| t.internal_page())
+            .filter(|p| p.is_settings())
+            .map(|_| active_id)
+    }
+
+    pub(super) fn active_settings_state(&self) -> Option<&SettingsTabState> {
+        let id = self.active_settings_tab_id()?;
+        self.settings_tabs.get(&id)
+    }
+
+    pub(super) fn settings_tab_state_mut(&mut self, tab_id: TabId) -> &mut SettingsTabState {
+        let section = self
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.internal_page())
+            .and_then(|p| p.settings_section())
+            .unwrap_or_default();
+        let catalog = &self.settings.search_engines;
+        let language = self.settings.language;
+        self.settings_tabs
+            .entry(tab_id)
+            .or_insert_with(|| SettingsTabState::new(section, catalog, language, Instant::now()))
+    }
+
+    pub(super) fn active_settings_state_mut(&mut self) -> Option<&mut SettingsTabState> {
+        let id = self.active_settings_tab_id()?;
+        Some(self.settings_tab_state_mut(id))
+    }
+
+    pub(super) fn has_unsaved_settings_changes(&self, tab_id: TabId) -> bool {
+        self.state
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(|t| t.internal_page().is_some_and(|p| p.is_settings()))
+            && self
+                .settings_tabs
+                .get(&tab_id)
+                .is_some_and(SettingsTabState::has_unsaved_changes)
+    }
+
+    pub(super) fn has_any_unsaved_settings_tabs(&self) -> bool {
+        self.state
+            .tabs
+            .iter()
+            .any(|t| self.has_unsaved_settings_changes(t.id))
+    }
+
+    pub(super) fn cancel_active_shortcut_recording(&mut self) {
+        if let Some(st) = self.active_settings_state_mut() {
+            st.cancel_shortcut_recording();
+        }
+    }
+
+    pub(super) fn blur_active_settings_inputs(&mut self) -> bool {
+        let Some(st) = self.active_settings_state_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        if st.settings_search.focused {
+            st.settings_search.blur();
+            changed = true;
+        }
+        if st.search_engine_editor.blur_all() {
+            changed = true;
+        }
+        if st.sites_settings_ui.add_site_input.focused {
+            st.sites_settings_ui.blur();
+            changed = true;
+        }
+        changed
+    }
+
     pub(super) fn is_ui_animating(&self, reduce_motion: bool) -> bool {
+        let now = Instant::now();
         !reduce_motion
             && (self.customize_toolbar_active
                 || !self.opening_tabs.is_empty()
@@ -16,9 +205,9 @@ impl VetraWindow {
                 || !self.tab_bar_slide.is_settled()
                 || !self.tab_scroll_buttons.borrow().is_settled()
                 || self.tab_bar_smooth_scroll.borrow().active
-                || self.settings_smooth_scroll.borrow().active
-                || self.search_engine_list_smooth_scroll.borrow().active
-                || self.search_engine_editor.is_animating(Instant::now())
+                || self
+                    .active_settings_state()
+                    .is_some_and(|st| st.is_animating(now))
                 || !self.site_favicon_fade_in.is_empty()
                 || self.history_smooth_scroll.borrow().active
                 || self.about_smooth_scroll.borrow().active
@@ -140,8 +329,6 @@ impl VetraWindow {
     pub(super) fn apply_loaded_settings(&mut self, loaded: AppSettings, cx: &mut Context<Self>) {
         let lang_changed = self.settings.language != loaded.language;
         let animations_changed = self.settings.animations != loaded.animations;
-        let page_dialog_pos_changed =
-            self.settings.page_dialog_position != loaded.page_dialog_position;
         let auto_hide_changed = self.settings.auto_hide_tabs != loaded.auto_hide_tabs;
         let shortcuts_changed = self.settings.shortcuts != loaded.shortcuts;
         let defer_bg_media_changed =
@@ -319,7 +506,9 @@ impl VetraWindow {
             resolve_effective_unload_policy(self.settings.idle_unload_timeout);
 
         if shortcuts_changed {
-            self.shortcut_edit = ShortcutEditState::Idle;
+            for st in self.settings_tabs.values_mut() {
+                st.shortcut_edit = ShortcutEditState::Idle;
+            }
             self.sync_intercepted_shortcuts();
             self.sync_dialog_shortcut_hints(cx);
         }
@@ -343,7 +532,9 @@ impl VetraWindow {
                 self.toolbar_fade_ghosts.clear();
                 self.toolbar_item_fade_in.clear();
                 self.chrome_reveal_started_at = None;
-                self.search_engine_editor.clear_animations();
+                for st in self.settings_tabs.values_mut() {
+                    st.search_engine_editor.clear_animations();
+                }
                 self.tab_scroll_buttons
                     .borrow_mut()
                     .snap_to_targets(Instant::now());
@@ -351,8 +542,10 @@ impl VetraWindow {
             cx.set_reduce_motion(should_reduce_motion(&self.settings));
         }
 
-        self.search_engine_editor
-            .reconcile_with_catalog(&self.settings.search_engines, self.settings.language);
+        for st in self.settings_tabs.values_mut() {
+            st.search_engine_editor
+                .reconcile_with_catalog(&self.settings.search_engines, self.settings.language);
+        }
 
         if lang_changed {
             let language = self.settings.language;
@@ -412,11 +605,7 @@ impl VetraWindow {
             self.sync_widget_popover_settings(cx);
         }
 
-        if menu_icon_changed
-            || toolbar_layout_changed
-            || auto_hide_changed
-            || page_dialog_pos_changed
-        {
+        if menu_icon_changed || toolbar_layout_changed || auto_hide_changed {
             self.bump_animation_pacing();
         }
 
@@ -620,7 +809,7 @@ impl VetraWindow {
         } else if !self.is_popup_window && !self.is_anonymous && regular_open_count > 1 {
             self.open_close_confirm_dialog(window, cx);
             false
-        } else if self.has_live_attached_web_tabs() {
+        } else if self.has_close_guarded_tabs() {
             let all_tabs = ordered_tabs_for_window_close(&self.state.tabs, self.state.active_tab);
             self.begin_close_batch(all_tabs, CloseBatchKind::CloseWindow, cx);
             false
@@ -1029,19 +1218,6 @@ impl VetraWindow {
         cx.notify();
     }
 
-    pub(super) fn set_page_dialog_position(
-        &mut self,
-        position: PageDialogPosition,
-        cx: &mut Context<Self>,
-    ) {
-        if self.settings.page_dialog_position == position {
-            return;
-        }
-        self.settings.page_dialog_position = position;
-        self.persist_and_sync_settings(cx);
-        cx.notify();
-    }
-
     pub(super) fn set_tab_audio_icon_position(
         &mut self,
         position: TabAudioIconPosition,
@@ -1269,33 +1445,34 @@ impl VetraWindow {
         let Some(active_id) = self.state.active_tab else {
             return;
         };
-        let had_previous = self.last_settings_view.is_some();
-        let changed = reconcile_active_settings_view(
-            &mut self.last_settings_view,
-            Some((active_id, active_section)),
+        let catalog = &self.settings.search_engines;
+        let language = self.settings.language;
+        let st = self.settings_tabs.entry(active_id).or_insert_with(|| {
+            SettingsTabState::new(active_section, catalog, language, Instant::now())
+        });
+        let changed = reconcile_settings_tab_section(
+            &mut st.last_section,
+            active_section,
             &mut self.select_state,
-            &mut self.shortcut_edit,
-            &self.settings_scroll,
-            &self.settings_smooth_scroll,
+            &mut st.shortcut_edit,
+            &st.settings_scroll,
+            &st.settings_smooth_scroll,
         );
         if !changed {
             return;
         }
-        if had_previous {
-            self.link_click_edit = LinkClickEditState::Idle;
-            self.settings_search.blur();
-            if !self.settings_search.input.is_empty() {
-                self.settings_search.input.set_text("");
-            }
-            self.sites_settings_ui.blur();
-            self.search_engine_editor
-                .cancel_or_revert(&self.settings.search_engines, self.settings.language);
-            self.search_engine_list_smooth_scroll
-                .borrow_mut()
-                .sync_direct(0.0);
-            self.search_engine_list_scroll
-                .set_offset(point(px(0.0), px(0.0)));
+        st.link_click_edit = LinkClickEditState::Idle;
+        st.settings_search.blur();
+        if !st.settings_search.input.is_empty() {
+            st.settings_search.input.set_text("");
         }
+        st.sites_settings_ui.blur();
+        st.search_engine_editor.cancel_or_revert(catalog, language);
+        st.search_engine_list_smooth_scroll
+            .borrow_mut()
+            .sync_direct(0.0);
+        st.search_engine_list_scroll
+            .set_offset(point(px(0.0), px(0.0)));
         if active_section == SettingsSection::Search {
             self.failed_standalone_favicons.clear();
         }

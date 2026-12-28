@@ -3,7 +3,7 @@ use gpui::{
 };
 use std::rc::Rc;
 use std::time::Instant;
-use vetra_core::{Language, map_key_to_us_qwerty};
+use vetra_core::{Language, compute_js_dialog_local_y, map_key_to_us_qwerty};
 
 use crate::motion::{
     MODAL_SLIDE_OFFSET_PX, ModalMotionFrame, ModalMotionState, modal_enter_spring,
@@ -15,6 +15,41 @@ pub const MODAL_CONFIRM_DIALOG_WIDTH: f32 = 420.0;
 pub const MODAL_CONFIRM_DIALOG_HEIGHT: f32 = 172.0;
 pub const CLOSE_CONFIRM_DIALOG_WIDTH: f32 = MODAL_CONFIRM_DIALOG_WIDTH;
 pub const CLOSE_CONFIRM_DIALOG_HEIGHT: f32 = MODAL_CONFIRM_DIALOG_HEIGHT;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalConfirmPlacement {
+    /// Centered over the entire browser window (app/window-level prompts).
+    WindowCenter,
+    /// Positioned below the toolbar inside the tab content area, matching `alert`/`confirm`/`prompt`.
+    PageDialog,
+}
+
+/// Computes `(local_x, local_y, slide_from_top)` in logical pixels for a modal confirmation dialog.
+pub fn compute_modal_confirm_layout(
+    placement: ModalConfirmPlacement,
+    parent_w: f32,
+    parent_h: f32,
+    chrome_bottom: f32,
+    dlg_w: f32,
+    dlg_h: f32,
+) -> (f32, f32, bool) {
+    match placement {
+        ModalConfirmPlacement::WindowCenter => (
+            ((parent_w - dlg_w) * 0.5).max(0.0),
+            ((parent_h - dlg_h) * 0.5).max(0.0),
+            false,
+        ),
+        ModalConfirmPlacement::PageDialog => {
+            let chrome_bottom = chrome_bottom.max(0.0);
+            let avail_h = (parent_h - chrome_bottom).max(140.0);
+            (
+                ((parent_w - dlg_w) * 0.5).max(8.0),
+                compute_js_dialog_local_y(chrome_bottom, avail_h, dlg_h),
+                true,
+            )
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ModalConfirmActionSpec {
@@ -35,6 +70,7 @@ pub struct ModalConfirmSpec {
     pub actions: Vec<ModalConfirmActionSpec>,
     /// Index across `[Cancel (0), actions[0] (1), actions[1] (2), ...]`.
     pub initial_focus: usize,
+    pub placement: ModalConfirmPlacement,
 }
 
 impl ModalConfirmSpec {
@@ -67,6 +103,7 @@ impl ModalConfirmSpec {
                 },
             ],
             initial_focus: 1,
+            placement: ModalConfirmPlacement::WindowCenter,
         }
     }
 
@@ -102,6 +139,7 @@ impl ModalConfirmSpec {
                 on_confirm: on_proceed,
             }],
             initial_focus: 1,
+            placement: ModalConfirmPlacement::PageDialog,
         }
     }
 }
@@ -168,10 +206,6 @@ pub struct ModalOverlayDriver {
 type ModalAppCallback = Rc<dyn Fn(&mut App)>;
 
 impl ModalOverlayDriver {
-    pub fn new(window: &Window, reduce_motion: bool) -> Self {
-        Self::with_top_slide(window, reduce_motion, false)
-    }
-
     pub fn with_top_slide(window: &Window, reduce_motion: bool, slide_from_top: bool) -> Self {
         let scale_factor = window.scale_factor();
         let now = Instant::now();
@@ -201,10 +235,6 @@ impl ModalOverlayDriver {
             last_synced: None,
             on_exit_complete: None,
         }
-    }
-
-    pub fn initial_y_offset_px(reduce_motion: bool) -> f32 {
-        Self::initial_y_offset_for_direction(reduce_motion, false)
     }
 
     pub fn initial_y_offset_for_direction(reduce_motion: bool, slide_from_top: bool) -> f32 {
@@ -467,6 +497,7 @@ impl ModalConfirmDialogView {
     pub fn new(
         palette: UiPalette,
         spec: ModalConfirmSpec,
+        slide_from_top: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -474,7 +505,8 @@ impl ModalConfirmDialogView {
         focus_handle.focus(window, cx);
         let total = 1 + spec.actions.len();
         let focused_button = spec.initial_focus.min(total.saturating_sub(1));
-        let overlay = ModalOverlayDriver::new(window, cx.reduce_motion());
+        let overlay =
+            ModalOverlayDriver::with_top_slide(window, cx.reduce_motion(), slide_from_top);
         Self {
             focus_handle,
             palette,
@@ -659,5 +691,33 @@ mod tests {
             ModalOverlayDriver::initial_y_offset_for_direction(true, false),
             0.0
         );
+    }
+
+    #[test]
+    fn compute_modal_confirm_layout_places_page_dialogs_below_toolbar_and_window_dialogs_centered()
+    {
+        let (x_win, y_win, slide_win) = compute_modal_confirm_layout(
+            ModalConfirmPlacement::WindowCenter,
+            1200.0,
+            800.0,
+            96.0,
+            420.0,
+            172.0,
+        );
+        assert_eq!(x_win, 390.0);
+        assert_eq!(y_win, 314.0);
+        assert!(!slide_win);
+
+        let (x_top, y_top, slide_top) = compute_modal_confirm_layout(
+            ModalConfirmPlacement::PageDialog,
+            1200.0,
+            800.0,
+            96.0,
+            420.0,
+            172.0,
+        );
+        assert_eq!(x_top, 390.0);
+        assert_eq!(y_top, compute_js_dialog_local_y(96.0, 704.0, 172.0));
+        assert!(slide_top);
     }
 }

@@ -1,6 +1,5 @@
 use crate::i18n::Language;
 use crate::permissions::normalize_permission_origin;
-use crate::settings::PageDialogPosition;
 use crate::shortcuts::{format_shortcut, map_key_to_us_qwerty};
 use crate::url::format_url_for_display;
 
@@ -253,7 +252,6 @@ pub fn compute_js_dialog_layout(
 }
 
 pub fn compute_js_dialog_local_y(
-    position: PageDialogPosition,
     chrome_bottom_px: f32,
     avail_height_px: f32,
     dialog_height_px: f32,
@@ -274,18 +272,13 @@ pub fn compute_js_dialog_local_y(
         0.0
     };
     let floor_y = chrome_bottom + 8.0;
-    match position {
-        PageDialogPosition::Top => {
-            let top_inset = if chrome_bottom > 0.5 {
-                JS_DIALOG_TOP_MARGIN_PX
-            } else {
-                JS_DIALOG_FULLSCREEN_TOP_MARGIN_PX
-            };
-            let max_fit_y = (chrome_bottom + avail_h - dlg_h - 8.0).max(floor_y);
-            (chrome_bottom + top_inset).min(max_fit_y).max(floor_y)
-        }
-        PageDialogPosition::Center => (chrome_bottom + (avail_h - dlg_h) * 0.5).max(floor_y),
-    }
+    let top_inset = if chrome_bottom > 0.5 {
+        JS_DIALOG_TOP_MARGIN_PX
+    } else {
+        JS_DIALOG_FULLSCREEN_TOP_MARGIN_PX
+    };
+    let max_fit_y = (chrome_bottom + avail_h - dlg_h - 8.0).max(floor_y);
+    (chrome_bottom + top_inset).min(max_fit_y).max(floor_y)
 }
 
 #[cfg(test)]
@@ -502,19 +495,15 @@ mod tests {
     }
 
     #[test]
-    fn page_dialog_vertical_position_places_top_below_toolbar_and_centers_when_configured() {
-        let top_y = compute_js_dialog_local_y(PageDialogPosition::Top, 80.0, 640.0, 152.0);
+    fn page_dialog_vertical_position_places_top_below_toolbar_and_respects_floor() {
+        let top_y = compute_js_dialog_local_y(80.0, 640.0, 152.0);
         assert_eq!(top_y, 80.0 + JS_DIALOG_TOP_MARGIN_PX);
 
-        let center_y = compute_js_dialog_local_y(PageDialogPosition::Center, 80.0, 640.0, 152.0);
-        assert_eq!(center_y, 80.0 + (640.0 - 152.0) * 0.5);
-        assert!(top_y < center_y - 100.0);
-
-        let fs_top_y = compute_js_dialog_local_y(PageDialogPosition::Top, 0.0, 900.0, 152.0);
+        let fs_top_y = compute_js_dialog_local_y(0.0, 900.0, 152.0);
         assert_eq!(fs_top_y, JS_DIALOG_FULLSCREEN_TOP_MARGIN_PX);
 
         // When the window is very short vertically, top position nudges up to the 8px safety floor.
-        let tight_top_y = compute_js_dialog_local_y(PageDialogPosition::Top, 80.0, 160.0, 152.0);
+        let tight_top_y = compute_js_dialog_local_y(80.0, 160.0, 152.0);
         assert_eq!(tight_top_y, 88.0);
     }
 

@@ -152,9 +152,8 @@ impl VetraWindow {
                         debug!(target_page = ?page, "Blurred address input via internal page overlay click");
                         changed = true;
                     }
-                    if this.settings_search.focused {
-                        this.settings_search.blur();
-                        debug!(target_page = ?page, "Blurred settings search via internal page overlay click");
+                    if this.blur_active_settings_inputs() {
+                        debug!(target_page = ?page, "Blurred settings inputs via internal page overlay click");
                         changed = true;
                     }
                     if this.history_search.focused {
@@ -162,11 +161,10 @@ impl VetraWindow {
                         debug!(target_page = ?page, "Blurred history search via internal page overlay click");
                         changed = true;
                     }
-                    if this.search_engine_editor.blur_all() {
-                        changed = true;
-                    }
-                    if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. }) {
-                        this.shortcut_edit = ShortcutEditState::Idle;
+                    if let Some(st) = this.active_settings_state_mut()
+                        && matches!(st.shortcut_edit, ShortcutEditState::Recording { .. })
+                    {
+                        st.shortcut_edit = ShortcutEditState::Idle;
                         changed = true;
                     }
                     if changed {
@@ -285,7 +283,7 @@ impl VetraWindow {
                         on_search_mouse_down: Box::new(cx.listener(
                             |this, event: &gpui::MouseDownEvent, window, cx| {
                                 this.address.blur();
-                                this.settings_search.blur();
+                                this.blur_active_settings_inputs();
                                 this.select_state.dismiss();
                                 this.focus_handle.focus(window, cx);
                                 let _ = this.engine.focus_host();
@@ -443,25 +441,39 @@ impl VetraWindow {
                 }
                 InternalPage::Settings(active_section) => {
                     self.sync_active_settings_view(active_section);
+                    let Some(settings_tab_id) = self.state.active_tab else {
+                        return container;
+                    };
                     let settings_path = std::path::absolute(&self.config.settings_path)
                         .unwrap_or_else(|_| self.config.settings_path.clone())
                         .display()
                         .to_string();
-                    let should_fetch_search_favicons = active_section == SettingsSection::Search
-                        || !self.settings_search.input.text().trim().is_empty();
+                    let has_search_query = self
+                        .settings_tabs
+                        .get(&settings_tab_id)
+                        .is_some_and(|st| !st.settings_search.input.text().trim().is_empty());
+                    let should_fetch_search_favicons =
+                        active_section == SettingsSection::Search || has_search_query;
                     let (search_engine_items, search_engine_editor) = self
-                        .collect_search_engine_items_and_editor(should_fetch_search_favicons, cx);
+                        .collect_search_engine_items_and_editor(
+                            settings_tab_id,
+                            should_fetch_search_favicons,
+                            cx,
+                        );
                     let site_permissions = self.current_site_permissions();
-                    let is_sites_visible = active_section == SettingsSection::Sites
-                        || !self.settings_search.input.text().trim().is_empty();
-                    self.sites_settings_ui
-                        .reconcile_sites_for_render(&site_permissions, is_sites_visible);
+                    let is_sites_visible =
+                        active_section == SettingsSection::Sites || has_search_query;
+                    if let Some(st) = self.settings_tabs.get_mut(&settings_tab_id) {
+                        st.sites_settings_ui
+                            .reconcile_sites_for_render(&site_permissions, is_sites_visible);
+                    }
+                    let st = &self.settings_tabs[&settings_tab_id];
                     let site_favicons: HashMap<String, Arc<RenderImage>> = site_permissions
                         .sites
                         .keys()
                         .chain(site_permissions.site_zoom.keys())
-                        .chain(self.sites_settings_ui.added_empty_sites.iter())
-                        .chain(self.sites_settings_ui.closing_sites.keys())
+                        .chain(st.sites_settings_ui.added_empty_sites.iter())
+                        .chain(st.sites_settings_ui.closing_sites.keys())
                         .filter_map(|origin| {
                             self.favicon_cache
                                 .get(origin)
@@ -473,13 +485,10 @@ impl VetraWindow {
                         palette,
                         language: self.settings.language,
                         active_section,
-                        scroll_handle: self.settings_scroll.clone(),
-                        smooth_scroll: self.settings_smooth_scroll.clone(),
+                        scroll_handle: st.settings_scroll.clone(),
+                        smooth_scroll: st.settings_smooth_scroll.clone(),
                         overlay_scrollbars: self.prefers_overlay_scrollbars,
                         language_select_open: self.select_state.is_open("setting-language-select"),
-                        page_dialog_position_select_open: self
-                            .select_state
-                            .is_open("setting-page-dialog-position-select"),
                         history_retention_select_open: self
                             .select_state
                             .is_open("setting-history-retention-select"),
@@ -487,8 +496,8 @@ impl VetraWindow {
                             .select_state
                             .is_open("setting-idle-unload-select"),
                         search_engines: self.settings.search_engines.clone(),
-                        search_engine_list_scroll: self.search_engine_list_scroll.clone(),
-                        search_engine_list_smooth_scroll: self
+                        search_engine_list_scroll: st.search_engine_list_scroll.clone(),
+                        search_engine_list_smooth_scroll: st
                             .search_engine_list_smooth_scroll
                             .clone(),
                         search_engine_items,
@@ -507,7 +516,6 @@ impl VetraWindow {
                             .address_bar_search_suggestions_in_anonymous,
                         animations: self.settings.animations,
                         system_window_frame: self.settings.system_window_frame,
-                        page_dialog_position: self.settings.page_dialog_position,
                         restore_previous_tabs: self.settings.restore_previous_tabs,
                         unload_background_tabs_on_startup: self
                             .settings
@@ -521,60 +529,55 @@ impl VetraWindow {
                         tab_drag_reorder: self.settings.tab_drag_reorder,
                         tab_bar_wheel_scroll: self.settings.tab_bar_wheel_scroll,
                         link_clicks: self.settings.link_clicks.clone(),
-                        link_click_edit: self.link_click_edit.clone(),
+                        link_click_edit: st.link_click_edit.clone(),
                         shortcuts: self.settings.shortcuts.clone(),
-                        shortcut_edit: self.shortcut_edit.clone(),
-                        numbered_shortcuts_expanded: self.numbered_shortcuts_expanded,
+                        shortcut_edit: st.shortcut_edit.clone(),
+                        numbered_shortcuts_expanded: st.numbered_shortcuts_expanded,
                         restart_required: self.settings_require_restart(),
                         settings_path,
-                        search_query: self.settings_search.input.text().to_string(),
-                        search_focused: self.settings_search.focused,
-                        search_cursor: self.settings_search.input.cursor(),
-                        search_selection: self.settings_search.input.selected_range(),
-                        search_caret_active_at: self.settings_search.caret_active_at,
-                        search_text_line: self.settings_search.shaped_line.clone(),
-                        search_text_origin_x: self.settings_search.text_origin_x.clone(),
+                        search_query: st.settings_search.input.text().to_string(),
+                        search_focused: st.settings_search.focused,
+                        search_cursor: st.settings_search.input.cursor(),
+                        search_selection: st.settings_search.input.selected_range(),
+                        search_caret_active_at: st.settings_search.caret_active_at,
+                        search_text_line: st.settings_search.shaped_line.clone(),
+                        search_text_origin_x: st.settings_search.text_origin_x.clone(),
                         is_anonymous: self.is_anonymous,
                         site_permissions,
                         site_favicons,
                         site_add_input: crate::pages::SiteAddInputView {
-                            open: self.sites_settings_ui.add_site_open,
-                            value: self
-                                .sites_settings_ui
-                                .add_site_input
-                                .input
-                                .text()
-                                .to_string(),
-                            invalid: self.sites_settings_ui.add_site_invalid,
-                            focused: self.sites_settings_ui.add_site_input.focused,
-                            cursor: self.sites_settings_ui.add_site_input.input.cursor(),
-                            selection: self.sites_settings_ui.add_site_input.input.selected_range(),
-                            caret_active_at: self.sites_settings_ui.add_site_input.caret_active_at,
-                            text_line: self.sites_settings_ui.add_site_input.shaped_line.clone(),
-                            text_origin_x: self
+                            open: st.sites_settings_ui.add_site_open,
+                            value: st.sites_settings_ui.add_site_input.input.text().to_string(),
+                            invalid: st.sites_settings_ui.add_site_invalid,
+                            focused: st.sites_settings_ui.add_site_input.focused,
+                            cursor: st.sites_settings_ui.add_site_input.input.cursor(),
+                            selection: st.sites_settings_ui.add_site_input.input.selected_range(),
+                            caret_active_at: st.sites_settings_ui.add_site_input.caret_active_at,
+                            text_line: st.sites_settings_ui.add_site_input.shaped_line.clone(),
+                            text_origin_x: st
                                 .sites_settings_ui
                                 .add_site_input
                                 .text_origin_x
                                 .clone(),
                         },
-                        added_empty_sites: self.sites_settings_ui.added_empty_sites.clone(),
-                        expanded_site_origins: self.sites_settings_ui.expanded_site_origins.clone(),
-                        expanded_default_groups: self
+                        added_empty_sites: st.sites_settings_ui.added_empty_sites.clone(),
+                        expanded_site_origins: st.sites_settings_ui.expanded_site_origins.clone(),
+                        expanded_default_groups: st
                             .sites_settings_ui
                             .expanded_default_groups
                             .clone(),
-                        entering_site_origins: self.sites_settings_ui.entering_site_origins.clone(),
-                        closing_sites: self.sites_settings_ui.closing_sites.clone(),
-                        settled_closed_sites: self.sites_settings_ui.settled_closed_sites.clone(),
-                        entering_site_perms: self.sites_settings_ui.entering_site_perms.clone(),
-                        closing_site_perms: self.sites_settings_ui.closing_site_perms.clone(),
-                        settled_closed_site_perms: self
+                        entering_site_origins: st.sites_settings_ui.entering_site_origins.clone(),
+                        closing_sites: st.sites_settings_ui.closing_sites.clone(),
+                        settled_closed_sites: st.sites_settings_ui.settled_closed_sites.clone(),
+                        entering_site_perms: st.sites_settings_ui.entering_site_perms.clone(),
+                        closing_site_perms: st.sites_settings_ui.closing_site_perms.clone(),
+                        settled_closed_site_perms: st
                             .sites_settings_ui
                             .settled_closed_site_perms
                             .clone(),
-                        entering_site_zoom: self.sites_settings_ui.entering_site_zoom.clone(),
-                        closing_site_zoom: self.sites_settings_ui.closing_site_zoom.clone(),
-                        settled_closed_site_zoom: self
+                        entering_site_zoom: st.sites_settings_ui.entering_site_zoom.clone(),
+                        closing_site_zoom: st.sites_settings_ui.closing_site_zoom.clone(),
+                        settled_closed_site_zoom: st
                             .sites_settings_ui
                             .settled_closed_site_zoom
                             .clone(),
@@ -598,13 +601,7 @@ impl VetraWindow {
                                     }
                                     ResolvedLinkClick::Default => {
                                         this.address.blur();
-                                        this.settings_search.blur();
-                                        this.search_engine_editor.blur_all();
-                                        this.sites_settings_ui.blur();
-                                        let had_search = !this.settings_search.input.is_empty();
-                                        if had_search {
-                                            this.settings_search.input.set_text("");
-                                        }
+                                        this.blur_active_settings_inputs();
                                         this.focus_handle.focus(window, cx);
                                         let current_section = this
                                             .state
@@ -614,6 +611,24 @@ impl VetraWindow {
                                             .unwrap_or_default();
                                         if current_section != section {
                                             if let Some(active_id) = this.state.active_tab {
+                                                if this.has_unsaved_settings_changes(active_id) {
+                                                    this.request_settings_before_unload(
+                                                        active_id,
+                                                        PendingSettingsLeaveAction::NavigateUrl {
+                                                            url: section.url().to_string(),
+                                                            clear_search: true,
+                                                        },
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                if let Some(st) =
+                                                    this.settings_tabs.get_mut(&active_id)
+                                                    && !st.settings_search.input.is_empty()
+                                                {
+                                                    st.settings_search.input.set_text("");
+                                                }
                                                 this.navigate_tab_normalized(
                                                     active_id,
                                                     section.url().to_string(),
@@ -624,12 +639,23 @@ impl VetraWindow {
                                             this.sync_session_persistence(Instant::now(), false);
                                         } else {
                                             this.select_state.dismiss();
-                                            if matches!(
-                                                this.link_click_edit,
-                                                LinkClickEditState::Selecting { .. }
-                                            ) {
-                                                this.link_click_edit = LinkClickEditState::Idle;
-                                            }
+                                            let had_search = if let Some(st) =
+                                                this.active_settings_state_mut()
+                                            {
+                                                if matches!(
+                                                    st.link_click_edit,
+                                                    LinkClickEditState::Selecting { .. }
+                                                ) {
+                                                    st.link_click_edit = LinkClickEditState::Idle;
+                                                }
+                                                let had = !st.settings_search.input.is_empty();
+                                                if had {
+                                                    st.settings_search.input.set_text("");
+                                                }
+                                                had
+                                            } else {
+                                                false
+                                            };
                                             if had_search {
                                                 this.reset_settings_scroll();
                                             }
@@ -643,31 +669,34 @@ impl VetraWindow {
                         on_search_mouse_down: Box::new(cx.listener(
                             |this, event: &gpui::MouseDownEvent, window, cx| {
                                 this.address.blur();
-                                this.search_engine_editor.blur_all();
-                                this.sites_settings_ui.blur();
                                 this.select_state.dismiss();
-                                if matches!(this.shortcut_edit, ShortcutEditState::Recording { .. })
-                                {
-                                    this.shortcut_edit = ShortcutEditState::Idle;
-                                }
-                                if matches!(
-                                    this.link_click_edit,
-                                    LinkClickEditState::Selecting { .. }
-                                ) {
-                                    this.link_click_edit = LinkClickEditState::Idle;
-                                }
+                                let (was_focused, now_focused) =
+                                    if let Some(st) = this.active_settings_state_mut() {
+                                        st.search_engine_editor.blur_all();
+                                        st.sites_settings_ui.blur();
+                                        st.cancel_shortcut_recording();
+                                        if matches!(
+                                            st.link_click_edit,
+                                            LinkClickEditState::Selecting { .. }
+                                        ) {
+                                            st.link_click_edit = LinkClickEditState::Idle;
+                                        }
+                                        let was = st.settings_search.focused;
+                                        st.settings_search.handle_mouse_down(
+                                            f32::from(event.position.x),
+                                            event.click_count,
+                                            event.modifiers.shift,
+                                            Instant::now(),
+                                        );
+                                        (was, st.settings_search.focused)
+                                    } else {
+                                        (false, false)
+                                    };
                                 this.focus_handle.focus(window, cx);
                                 let _ = this.engine.focus_host();
-                                let was_focused = this.settings_search.focused;
-                                this.settings_search.handle_mouse_down(
-                                    f32::from(event.position.x),
-                                    event.click_count,
-                                    event.modifiers.shift,
-                                    Instant::now(),
-                                );
                                 debug!(
                                     was_focused,
-                                    now_focused = this.settings_search.focused,
+                                    now_focused,
                                     window_focused = this.focus_handle.is_focused(window),
                                     click_count = event.click_count,
                                     "Settings search mouse down"
@@ -677,15 +706,22 @@ impl VetraWindow {
                             },
                         )),
                         on_clear_search: Box::new(cx.listener(|this, _, window, cx| {
-                            this.search_engine_editor.blur_all();
-                            this.settings_search.input.set_text("");
-                            this.settings_search.focused = true;
-                            this.settings_search.stop_dragging();
-                            this.settings_search.caret_active_at = Instant::now();
                             this.select_state.dismiss();
-                            this.shortcut_edit = ShortcutEditState::Idle;
-                            this.link_click_edit = LinkClickEditState::Idle;
-                            this.reset_settings_scroll();
+                            if let Some(st) = this.active_settings_state_mut() {
+                                st.search_engine_editor.blur_all();
+                                st.settings_search.input.set_text("");
+                                st.settings_search.focused = true;
+                                st.settings_search.stop_dragging();
+                                st.settings_search.caret_active_at = Instant::now();
+                                st.cancel_shortcut_recording();
+                                if matches!(
+                                    st.link_click_edit,
+                                    LinkClickEditState::Selecting { .. }
+                                ) {
+                                    st.link_click_edit = LinkClickEditState::Idle;
+                                }
+                                st.reset_scroll();
+                            }
                             this.focus_handle.focus(window, cx);
                             let _ = this.engine.focus_host();
                             debug!(
@@ -696,9 +732,9 @@ impl VetraWindow {
                         })),
                         on_toggle_language_select: Box::new(cx.listener(|this, _, window, cx| {
                             this.address.blur();
-                            this.settings_search.blur();
-                            this.shortcut_edit = ShortcutEditState::Idle;
-                            this.link_click_edit = LinkClickEditState::Idle;
+                            if let Some(st) = this.active_settings_state_mut() {
+                                st.clear_transient_interaction();
+                            }
                             this.focus_handle.focus(window, cx);
                             this.select_state.toggle("setting-language-select");
                             cx.notify();
@@ -716,9 +752,9 @@ impl VetraWindow {
                         on_inspect_search_engine: Rc::new(cx.listener(
                             |this, id: &str, window, cx| {
                                 this.address.blur();
-                                this.settings_search.blur();
-                                this.shortcut_edit = ShortcutEditState::Idle;
-                                this.link_click_edit = LinkClickEditState::Idle;
+                                if let Some(st) = this.active_settings_state_mut() {
+                                    st.clear_transient_interaction();
+                                }
                                 this.select_state.dismiss();
                                 this.focus_handle.focus(window, cx);
                                 this.inspect_search_engine(id, cx);
@@ -727,9 +763,9 @@ impl VetraWindow {
                         on_set_default_search_engine: Rc::new(cx.listener(
                             |this, id: &str, window, cx| {
                                 this.address.blur();
-                                this.settings_search.blur();
-                                this.shortcut_edit = ShortcutEditState::Idle;
-                                this.link_click_edit = LinkClickEditState::Idle;
+                                if let Some(st) = this.active_settings_state_mut() {
+                                    st.clear_transient_interaction();
+                                }
                                 this.select_state.dismiss();
                                 this.focus_handle.focus(window, cx);
                                 this.set_default_search_engine_by_id(id, cx);
@@ -741,9 +777,9 @@ impl VetraWindow {
                         on_restore_default_search_engines: Box::new(cx.listener(
                             |this, _, window, cx| {
                                 this.address.blur();
-                                this.settings_search.blur();
-                                this.shortcut_edit = ShortcutEditState::Idle;
-                                this.link_click_edit = LinkClickEditState::Idle;
+                                if let Some(st) = this.active_settings_state_mut() {
+                                    st.clear_transient_interaction();
+                                }
                                 this.select_state.dismiss();
                                 this.focus_handle.focus(window, cx);
                                 this.restore_default_search_engines(cx);
@@ -758,19 +794,26 @@ impl VetraWindow {
                              window,
                              cx| {
                                 this.address.blur();
-                                this.settings_search.blur();
                                 this.select_state.dismiss();
-                                this.shortcut_edit = ShortcutEditState::Idle;
-                                this.link_click_edit = LinkClickEditState::Idle;
+                                if let Some(st) = this.active_settings_state_mut() {
+                                    st.settings_search.blur();
+                                    st.cancel_shortcut_recording();
+                                    if matches!(
+                                        st.link_click_edit,
+                                        LinkClickEditState::Selecting { .. }
+                                    ) {
+                                        st.link_click_edit = LinkClickEditState::Idle;
+                                    }
+                                    st.search_engine_editor.handle_field_mouse_down(
+                                        *field,
+                                        f32::from(event.position.x),
+                                        event.click_count,
+                                        event.modifiers.shift,
+                                        Instant::now(),
+                                    );
+                                }
                                 this.focus_handle.focus(window, cx);
                                 let _ = this.engine.focus_host();
-                                this.search_engine_editor.handle_field_mouse_down(
-                                    *field,
-                                    f32::from(event.position.x),
-                                    event.click_count,
-                                    event.modifiers.shift,
-                                    Instant::now(),
-                                );
                                 cx.stop_propagation();
                                 cx.notify();
                             },
@@ -778,11 +821,12 @@ impl VetraWindow {
                         on_clear_search_engine_field: Rc::new(cx.listener(
                             |this, field: &crate::pages::SearchEngineEditorField, window, cx| {
                                 this.address.blur();
-                                this.settings_search.blur();
                                 this.select_state.dismiss();
-                                this.search_engine_editor
-                                    .clear_field(*field, Instant::now());
-                                this.search_engine_editor.submit_attempted = false;
+                                if let Some(st) = this.active_settings_state_mut() {
+                                    st.settings_search.blur();
+                                    st.search_engine_editor.clear_field(*field, Instant::now());
+                                    st.search_engine_editor.submit_attempted = false;
+                                }
                                 this.focus_handle.focus(window, cx);
                                 let _ = this.engine.focus_host();
                                 cx.notify();
@@ -790,12 +834,10 @@ impl VetraWindow {
                         )),
                         on_delete_search_engine: Box::new(cx.listener(|this, _, window, cx| {
                             this.address.blur();
-                            this.settings_search.blur();
-                            this.search_engine_editor.blur_all();
-                            this.sites_settings_ui.blur();
+                            if let Some(st) = this.active_settings_state_mut() {
+                                st.clear_transient_interaction();
+                            }
                             this.select_state.dismiss();
-                            this.shortcut_edit = ShortcutEditState::Idle;
-                            this.link_click_edit = LinkClickEditState::Idle;
                             this.focus_handle.focus(window, cx);
                             this.request_delete_inspected_search_engine(window, cx);
                         })),
@@ -847,31 +889,6 @@ impl VetraWindow {
                         on_toggle_system_window_frame: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_system_window_frame(!this.settings.system_window_frame, cx);
                         })),
-                        on_toggle_page_dialog_position_select: Box::new(cx.listener(
-                            |this, _, window, cx| {
-                                this.address.blur();
-                                this.settings_search.blur();
-                                this.shortcut_edit = ShortcutEditState::Idle;
-                                this.link_click_edit = LinkClickEditState::Idle;
-                                this.focus_handle.focus(window, cx);
-                                this.select_state
-                                    .toggle("setting-page-dialog-position-select");
-                                cx.notify();
-                            },
-                        )),
-                        on_dismiss_page_dialog_position_select: Box::new(cx.listener(
-                            |this, _, _, cx| {
-                                if this.select_state.dismiss() {
-                                    cx.notify();
-                                }
-                            },
-                        )),
-                        on_select_page_dialog_position: Rc::new(cx.listener(
-                            |this, &position, _, cx| {
-                                this.select_state.dismiss();
-                                this.set_page_dialog_position(position, cx);
-                            },
-                        )),
                         on_toggle_restore_tabs: Box::new(cx.listener(|this, _, _, cx| {
                             this.set_restore_previous_tabs(
                                 !this.settings.restore_previous_tabs,
@@ -895,9 +912,9 @@ impl VetraWindow {
                         on_toggle_history_retention_select: Box::new(cx.listener(
                             |this, _, window, cx| {
                                 this.address.blur();
-                                this.settings_search.blur();
-                                this.shortcut_edit = ShortcutEditState::Idle;
-                                this.link_click_edit = LinkClickEditState::Idle;
+                                if let Some(st) = this.active_settings_state_mut() {
+                                    st.clear_transient_interaction();
+                                }
                                 this.focus_handle.focus(window, cx);
                                 this.select_state.toggle("setting-history-retention-select");
                                 cx.notify();
@@ -926,9 +943,9 @@ impl VetraWindow {
                         on_toggle_idle_unload_select: Box::new(cx.listener(
                             |this, _, window, cx| {
                                 this.address.blur();
-                                this.settings_search.blur();
-                                this.shortcut_edit = ShortcutEditState::Idle;
-                                this.link_click_edit = LinkClickEditState::Idle;
+                                if let Some(st) = this.active_settings_state_mut() {
+                                    st.clear_transient_interaction();
+                                }
                                 this.focus_handle.focus(window, cx);
                                 this.select_state.toggle("setting-idle-unload-select");
                                 cx.notify();
@@ -970,33 +987,45 @@ impl VetraWindow {
                         on_toggle_link_click_picker: Rc::new(cx.listener(
                             |this, &(action, replace_index), window, cx| {
                                 this.address.blur();
-                                this.settings_search.blur();
                                 this.select_state.dismiss();
-                                this.shortcut_edit = ShortcutEditState::Idle;
-                                this.focus_handle.focus(window, cx);
-                                let next = LinkClickEditState::Selecting {
-                                    action,
-                                    replace_index,
-                                };
-                                if this.link_click_edit == next {
-                                    this.link_click_edit = LinkClickEditState::Idle;
-                                } else {
-                                    this.link_click_edit = next;
+                                if let Some(st) = this.active_settings_state_mut() {
+                                    st.settings_search.blur();
+                                    st.cancel_shortcut_recording();
+                                    let next = LinkClickEditState::Selecting {
+                                        action,
+                                        replace_index,
+                                    };
+                                    if st.link_click_edit == next {
+                                        st.link_click_edit = LinkClickEditState::Idle;
+                                    } else {
+                                        st.link_click_edit = next;
+                                    }
                                 }
+                                this.focus_handle.focus(window, cx);
                                 cx.notify();
                             },
                         )),
                         on_dismiss_link_click_picker: Rc::new(cx.listener(|this, _, _, cx| {
-                            if matches!(this.link_click_edit, LinkClickEditState::Selecting { .. })
+                            if let Some(st) = this.active_settings_state_mut()
+                                && matches!(
+                                    st.link_click_edit,
+                                    LinkClickEditState::Selecting { .. }
+                                )
                             {
-                                this.link_click_edit = LinkClickEditState::Idle;
+                                st.link_click_edit = LinkClickEditState::Idle;
                                 cx.notify();
                             }
                         })),
                         on_select_link_click_gesture: Rc::new(cx.listener(
                             |this, &(action, replace_index, gesture), _, cx| {
+                                let Some(tab_id) = this.active_settings_tab_id() else {
+                                    return;
+                                };
+                                let Some(st) = this.settings_tabs.get_mut(&tab_id) else {
+                                    return;
+                                };
                                 match select_link_click_gesture(
-                                    &mut this.link_click_edit,
+                                    &mut st.link_click_edit,
                                     &mut this.settings.link_clicks,
                                     action,
                                     replace_index,
@@ -1015,7 +1044,9 @@ impl VetraWindow {
                         )),
                         on_remove_link_click_gesture: Rc::new(cx.listener(
                             |this, &(action, index), _, cx| {
-                                this.link_click_edit = LinkClickEditState::Idle;
+                                if let Some(st) = this.active_settings_state_mut() {
+                                    st.link_click_edit = LinkClickEditState::Idle;
+                                }
                                 if this.settings.link_clicks.remove_gesture_at(action, index) {
                                     this.persist_and_sync_settings(cx);
                                 }
@@ -1023,8 +1054,14 @@ impl VetraWindow {
                             },
                         )),
                         on_reset_link_click_action: Rc::new(cx.listener(|this, &action, _, cx| {
+                            let Some(tab_id) = this.active_settings_tab_id() else {
+                                return;
+                            };
+                            let Some(st) = this.settings_tabs.get_mut(&tab_id) else {
+                                return;
+                            };
                             match reset_link_click_action(
-                                &mut this.link_click_edit,
+                                &mut st.link_click_edit,
                                 &mut this.settings.link_clicks,
                                 action,
                             ) {
@@ -1039,30 +1076,45 @@ impl VetraWindow {
                             }
                         })),
                         on_confirm_link_click_conflict: Box::new(cx.listener(|this, _, _, cx| {
-                            if confirm_pending_link_click_conflict(
-                                &mut this.link_click_edit,
-                                &mut this.settings.link_clicks,
-                            ) {
+                            let confirmed = this
+                                .active_settings_tab_id()
+                                .and_then(|tab_id| this.settings_tabs.get_mut(&tab_id))
+                                .is_some_and(|st| {
+                                    confirm_pending_link_click_conflict(
+                                        &mut st.link_click_edit,
+                                        &mut this.settings.link_clicks,
+                                    )
+                                });
+                            if confirmed {
                                 this.persist_and_sync_settings(cx);
                             }
                             cx.notify();
                         })),
                         on_cancel_link_click_edit: Box::new(cx.listener(|this, _, _, cx| {
-                            if this.link_click_edit != LinkClickEditState::Idle {
-                                this.link_click_edit = LinkClickEditState::Idle;
+                            if let Some(st) = this.active_settings_state_mut()
+                                && st.link_click_edit != LinkClickEditState::Idle
+                            {
+                                st.link_click_edit = LinkClickEditState::Idle;
                                 cx.notify();
                             }
                         })),
                         on_start_record_shortcut: Rc::new(cx.listener(
                             |this, &(action, replace_index), window, cx| {
                                 this.address.blur();
-                                this.settings_search.blur();
                                 this.select_state.dismiss();
-                                this.link_click_edit = LinkClickEditState::Idle;
-                                this.shortcut_edit = ShortcutEditState::Recording {
-                                    action,
-                                    replace_index,
-                                };
+                                if let Some(st) = this.active_settings_state_mut() {
+                                    st.settings_search.blur();
+                                    if matches!(
+                                        st.link_click_edit,
+                                        LinkClickEditState::Selecting { .. }
+                                    ) {
+                                        st.link_click_edit = LinkClickEditState::Idle;
+                                    }
+                                    st.shortcut_edit = ShortcutEditState::Recording {
+                                        action,
+                                        replace_index,
+                                    };
+                                }
                                 this.focus_handle.focus(window, cx);
                                 let _ = this.engine.focus_host();
                                 cx.notify();
@@ -1070,7 +1122,9 @@ impl VetraWindow {
                         )),
                         on_remove_shortcut: Rc::new(cx.listener(
                             |this, &(action, index), _window, cx| {
-                                this.shortcut_edit = ShortcutEditState::Idle;
+                                if let Some(st) = this.active_settings_state_mut() {
+                                    st.shortcut_edit = ShortcutEditState::Idle;
+                                }
                                 if this.settings.shortcuts.remove_shortcut_at(action, index) {
                                     this.persist_and_sync_shortcuts(cx);
                                 } else {
@@ -1082,25 +1136,31 @@ impl VetraWindow {
                             |this, &action, _window, cx| {
                                 match this.settings.shortcuts.reset_action(action, false) {
                                     Ok(()) => {
-                                        this.shortcut_edit = ShortcutEditState::Idle;
+                                        if let Some(st) = this.active_settings_state_mut() {
+                                            st.shortcut_edit = ShortcutEditState::Idle;
+                                        }
                                         this.persist_and_sync_shortcuts(cx);
                                     }
                                     Err((conflicting_shortcut, conflicting_action)) => {
-                                        this.shortcut_edit = ShortcutEditState::Conflict {
-                                            action,
-                                            conflicting_action,
-                                            pending: PendingShortcutOp::ResetAction {
-                                                conflicting_shortcut,
-                                            },
-                                        };
+                                        if let Some(st) = this.active_settings_state_mut() {
+                                            st.shortcut_edit = ShortcutEditState::Conflict {
+                                                action,
+                                                conflicting_action,
+                                                pending: PendingShortcutOp::ResetAction {
+                                                    conflicting_shortcut,
+                                                },
+                                            };
+                                        }
                                         cx.notify();
                                     }
                                 }
                             },
                         )),
                         on_reset_all_shortcuts: Box::new(cx.listener(|this, _, _, cx| {
-                            this.shortcut_edit = ShortcutEditState::Idle;
-                            this.link_click_edit = LinkClickEditState::Idle;
+                            if let Some(st) = this.active_settings_state_mut() {
+                                st.shortcut_edit = ShortcutEditState::Idle;
+                                st.link_click_edit = LinkClickEditState::Idle;
+                            }
                             if !are_all_shortcuts_and_link_clicks_default(
                                 &this.settings.shortcuts,
                                 &this.settings.link_clicks,
@@ -1113,23 +1173,33 @@ impl VetraWindow {
                             }
                         })),
                         on_confirm_shortcut_conflict: Box::new(cx.listener(|this, _, _, cx| {
-                            if confirm_pending_shortcut_conflict(
-                                &mut this.shortcut_edit,
-                                &mut this.settings.shortcuts,
-                            ) {
+                            let confirmed = this
+                                .active_settings_tab_id()
+                                .and_then(|tab_id| this.settings_tabs.get_mut(&tab_id))
+                                .is_some_and(|st| {
+                                    confirm_pending_shortcut_conflict(
+                                        &mut st.shortcut_edit,
+                                        &mut this.settings.shortcuts,
+                                    )
+                                });
+                            if confirmed {
                                 this.persist_and_sync_shortcuts(cx);
                             } else {
                                 cx.notify();
                             }
                         })),
                         on_cancel_shortcut_edit: Box::new(cx.listener(|this, _, _, cx| {
-                            if this.shortcut_edit != ShortcutEditState::Idle {
-                                this.shortcut_edit = ShortcutEditState::Idle;
+                            if let Some(st) = this.active_settings_state_mut()
+                                && st.shortcut_edit != ShortcutEditState::Idle
+                            {
+                                st.shortcut_edit = ShortcutEditState::Idle;
                                 cx.notify();
                             }
                         })),
                         on_toggle_numbered_shortcuts: Box::new(cx.listener(|this, _, _, cx| {
-                            this.numbered_shortcuts_expanded = !this.numbered_shortcuts_expanded;
+                            if let Some(st) = this.active_settings_state_mut() {
+                                st.numbered_shortcuts_expanded = !st.numbered_shortcuts_expanded;
+                            }
                             cx.notify();
                         })),
                         on_restart_app: Box::new(cx.listener(|this, _, window, cx| {
@@ -1141,7 +1211,7 @@ impl VetraWindow {
                         on_toggle_site_select: Rc::new(cx.listener(
                             |this, select_id: &SharedString, window, cx| {
                                 this.address.blur();
-                                this.settings_search.blur();
+                                this.blur_active_settings_inputs();
                                 this.focus_handle.focus(window, cx);
                                 this.select_state.toggle(select_id.clone());
                                 cx.notify();
@@ -1223,24 +1293,29 @@ impl VetraWindow {
                         on_add_site_mouse_down: Box::new(cx.listener(
                             |this, event: &gpui::MouseDownEvent, window, cx| {
                                 this.address.blur();
-                                this.settings_search.blur();
-                                this.search_engine_editor.blur_all();
                                 this.select_state.dismiss();
+                                if let Some(st) = this.active_settings_state_mut() {
+                                    st.settings_search.blur();
+                                    st.search_engine_editor.blur_all();
+                                    st.sites_settings_ui.add_site_input.handle_mouse_down(
+                                        f32::from(event.position.x),
+                                        event.click_count,
+                                        event.modifiers.shift,
+                                        Instant::now(),
+                                    );
+                                }
                                 this.focus_handle.focus(window, cx);
                                 let _ = this.engine.focus_host();
-                                this.sites_settings_ui.add_site_input.handle_mouse_down(
-                                    f32::from(event.position.x),
-                                    event.click_count,
-                                    event.modifiers.shift,
-                                    Instant::now(),
-                                );
+                                cx.stop_propagation();
                                 cx.notify();
                             },
                         )),
                         on_clear_add_site: Box::new(cx.listener(|this, _, _, cx| {
-                            this.sites_settings_ui.add_site_input.input.set_text("");
-                            this.sites_settings_ui.add_site_input.stop_dragging();
-                            this.sites_settings_ui.add_site_invalid = false;
+                            if let Some(st) = this.active_settings_state_mut() {
+                                st.sites_settings_ui.add_site_input.input.set_text("");
+                                st.sites_settings_ui.add_site_input.stop_dragging();
+                                st.sites_settings_ui.add_site_invalid = false;
+                            }
                             cx.notify();
                         })),
                         on_submit_add_site: Box::new(cx.listener(|this, _, _, cx| {
