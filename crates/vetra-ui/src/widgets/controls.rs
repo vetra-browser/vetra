@@ -1933,7 +1933,10 @@ impl RenderOnce for TextField {
                 .child(clear_wrap);
 
             if let Some(handler) = on_mouse_down {
-                row = row.on_mouse_down(MouseButton::Left, handler);
+                row = row.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    cx.stop_propagation();
+                    handler(event, window, cx);
+                });
             }
 
             row
