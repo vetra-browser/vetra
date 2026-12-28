@@ -267,20 +267,23 @@ impl DownloadHistory {
             out.push_str(&format!("state = {}\n", persisted_state.config_key()));
             out.push_str(&format!(
                 "filename = {}\n",
-                escape_cfg_value(&entry.filename)
+                crate::storage::escape_field(&entry.filename)
             ));
             out.push_str(&format!(
                 "full_path = {}\n",
-                escape_cfg_value(&full_path_str)
+                crate::storage::escape_field(&full_path_str)
             ));
-            out.push_str(&format!("url = {}\n", escape_cfg_value(&entry.url)));
+            out.push_str(&format!(
+                "url = {}\n",
+                crate::storage::escape_field(&entry.url)
+            ));
             out.push_str(&format!(
                 "original_url = {}\n",
-                escape_cfg_value(&entry.original_url)
+                crate::storage::escape_field(&entry.original_url)
             ));
             out.push_str(&format!(
                 "mime_type = {}\n",
-                escape_cfg_value(&entry.mime_type)
+                crate::storage::escape_field(&entry.mime_type)
             ));
             out.push_str(&format!("total_bytes = {}\n", entry.total_bytes));
             out.push_str(&format!("received_bytes = {}\n", entry.received_bytes));
@@ -315,7 +318,7 @@ impl DownloadHistory {
                 continue;
             };
             let key = key.trim();
-            let value = unescape_cfg_value(value.trim());
+            let value = crate::storage::unescape_field(value.trim());
             match key {
                 "id" => rec.id = value.parse::<u64>().ok(),
                 "state" => rec.state = DownloadState::from_config_key(&value),
@@ -413,41 +416,6 @@ impl PartialRecord {
             can_resume: false,
         })
     }
-}
-
-fn escape_cfg_value(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn unescape_cfg_value(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 /// Resolves the OS default Downloads directory, falling back to the system temp directory.

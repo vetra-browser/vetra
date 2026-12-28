@@ -1,10 +1,10 @@
+use super::url_fetch::{BoundedDownloadBuffer, create_get_request, extract_request_result};
 use crate::app::{PumpWakeSlot, notify_pump_wake_host};
 use crate::state::{SharedState, trigger_ui_work};
 use cef::rc::Rc;
 use cef::{
-    CefString, ImplRequest, ImplResponse, ImplUrlrequest, ImplUrlrequestClient, RequestContext,
-    Urlrequest, UrlrequestClient, UrlrequestStatus, WrapUrlrequestClient, request_create,
-    urlrequest_create, wrap_urlrequest_client,
+    ImplUrlrequest, ImplUrlrequestClient, RequestContext, Urlrequest, UrlrequestClient,
+    WrapUrlrequestClient, urlrequest_create, wrap_urlrequest_client,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -19,12 +19,6 @@ pub(crate) struct SearchSuggestionsRequestSpec {
     pub(crate) request_id: u64,
     pub(crate) is_anonymous: bool,
     pub(crate) url: String,
-}
-
-#[derive(Default)]
-struct SuggestDownloadBuffer {
-    bytes: Vec<u8>,
-    overflowed: bool,
 }
 
 pub(crate) fn complete_search_suggestions_request(
@@ -61,7 +55,7 @@ wrap_urlrequest_client! {
         host_id: EngineHostId,
         request_id: u64,
         is_anonymous: bool,
-        buffer: Arc<Mutex<SuggestDownloadBuffer>>,
+        buffer: Arc<Mutex<BoundedDownloadBuffer>>,
         shared: Weak<Mutex<SharedState>>,
         pump_wake: PumpWakeSlot,
     }
@@ -73,23 +67,13 @@ wrap_urlrequest_client! {
             data: *const u8,
             data_length: usize,
         ) {
-            if data.is_null() || data_length == 0 {
-                return;
-            }
-            let should_cancel = {
-                let mut buf = self.buffer.lock().expect("suggest download buffer lock");
-                if buf.overflowed {
-                    return;
-                }
-                if buf.bytes.len().saturating_add(data_length) > MAX_SEARCH_SUGGESTIONS_BYTES {
-                    buf.overflowed = true;
-                    buf.bytes.clear();
-                    true
-                } else {
-                    let chunk = unsafe { std::slice::from_raw_parts(data, data_length) };
-                    buf.bytes.extend_from_slice(chunk);
-                    false
-                }
+            let should_cancel = unsafe {
+                BoundedDownloadBuffer::push_chunk(
+                    &self.buffer,
+                    data,
+                    data_length,
+                    MAX_SEARCH_SUGGESTIONS_BYTES,
+                )
             };
             if should_cancel && let Some(req) = request {
                 req.cancel();
@@ -107,23 +91,8 @@ wrap_urlrequest_client! {
                     .push((self.host_id, self.request_id));
                 state.ui_work_scheduler()
             };
-            let (succeeded, http_status) = match request {
-                Some(req) => {
-                    let ok =
-                        req.request_status().get_raw() == UrlrequestStatus::SUCCESS.get_raw();
-                    let status = req.response().map(|resp| resp.status()).unwrap_or(0);
-                    (ok, status)
-                }
-                None => (false, 0),
-            };
-            let payload = {
-                let mut buf = self.buffer.lock().expect("suggest download buffer lock");
-                if buf.overflowed {
-                    Vec::new()
-                } else {
-                    std::mem::take(&mut buf.bytes)
-                }
-            };
+            let (succeeded, http_status) = extract_request_result(request);
+            let payload = BoundedDownloadBuffer::take_payload(&self.buffer);
             if complete_search_suggestions_request(
                 &shared,
                 self.host_id,
@@ -173,20 +142,15 @@ pub(crate) fn start_search_suggestions_request(
         return;
     }
 
-    let Some(mut req) = request_create() else {
+    let Some(mut req) = create_get_request(trimmed) else {
         return;
     };
-    let cef_url = CefString::from(trimmed);
-    let cef_method = CefString::from("GET");
-    req.set_url(Some(&cef_url));
-    req.set_method(Some(&cef_method));
-    req.set_flags(0);
 
     let mut client = VetraSearchSuggestClient::new(
         host_id,
         request_id,
         is_anonymous,
-        Arc::new(Mutex::new(SuggestDownloadBuffer::default())),
+        Arc::new(Mutex::new(BoundedDownloadBuffer::default())),
         Arc::downgrade(shared),
         pump_wake.clone(),
     );

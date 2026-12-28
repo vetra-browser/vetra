@@ -45,6 +45,14 @@ pub use js_dialog::{
     resolve_js_dialog_fallback_shortcut, resolve_js_dialog_key,
 };
 pub use link_clicks::{LinkClickBindings, LinkClickGesture, LinkOpenAction};
+/// Checks whether a boolean environment variable is enabled (`1`, `true`, `TRUE`, `yes`).
+pub fn is_env_flag_enabled(name: &str) -> bool {
+    matches!(
+        std::env::var(name).as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes")
+    )
+}
+
 pub use logging::{DEFAULT_LOG_FILTER, ResolvedLogFilter, resolve_log_filter};
 pub use page_menu::{
     PageContextEditFlags, PageContextMediaFlags, PageContextMediaKind, PageContextMenuRequest,

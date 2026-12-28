@@ -1,10 +1,10 @@
+use super::url_fetch::{BoundedDownloadBuffer, create_get_request, extract_request_result};
 use crate::app::{PumpWakeSlot, notify_pump_schedule_cef, notify_pump_wake_ui};
 use crate::state::{EngineOp, SharedState, trigger_ui_work};
 use cef::rc::Rc;
 use cef::{
-    CefString, ImplRequest, ImplResponse, ImplUrlrequest, ImplUrlrequestClient, RequestContext,
-    Urlrequest, UrlrequestClient, UrlrequestStatus, WrapUrlrequestClient, request_create,
-    urlrequest_create, wrap_urlrequest_client,
+    ImplUrlrequest, ImplUrlrequestClient, RequestContext, Urlrequest, UrlrequestClient,
+    WrapUrlrequestClient, urlrequest_create, wrap_urlrequest_client,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -25,12 +25,6 @@ pub(crate) enum StandaloneFaviconAttemptOutcome {
     Delivered,
     RetryNext(Vec<String>),
     Aborted,
-}
-
-#[derive(Default)]
-struct DownloadBuffer {
-    bytes: Vec<u8>,
-    overflowed: bool,
 }
 
 fn trim_ascii_whitespace_and_bom(mut bytes: &[u8]) -> &[u8] {
@@ -137,7 +131,7 @@ wrap_urlrequest_client! {
         is_anonymous: bool,
         cache_url: String,
         remaining_urls: Vec<String>,
-        buffer: Arc<Mutex<DownloadBuffer>>,
+        buffer: Arc<Mutex<BoundedDownloadBuffer>>,
         shared: Weak<Mutex<SharedState>>,
         pump_wake: PumpWakeSlot,
     }
@@ -149,23 +143,13 @@ wrap_urlrequest_client! {
             data: *const u8,
             data_length: usize,
         ) {
-            if data.is_null() || data_length == 0 {
-                return;
-            }
-            let should_cancel = {
-                let mut buf = self.buffer.lock().expect("favicon download buffer lock");
-                if buf.overflowed {
-                    return;
-                }
-                if buf.bytes.len().saturating_add(data_length) > MAX_STANDALONE_FAVICON_BYTES {
-                    buf.overflowed = true;
-                    buf.bytes.clear();
-                    true
-                } else {
-                    let chunk = unsafe { std::slice::from_raw_parts(data, data_length) };
-                    buf.bytes.extend_from_slice(chunk);
-                    false
-                }
+            let should_cancel = unsafe {
+                BoundedDownloadBuffer::push_chunk(
+                    &self.buffer,
+                    data,
+                    data_length,
+                    MAX_STANDALONE_FAVICON_BYTES,
+                )
             };
             if should_cancel && let Some(req) = request {
                 req.cancel();
@@ -181,23 +165,8 @@ wrap_urlrequest_client! {
                 state.completed_favicon_request_ids.push(self.req_id);
                 state.ui_work_scheduler()
             };
-            let (succeeded, http_status) = match request {
-                Some(req) => {
-                    let ok =
-                        req.request_status().get_raw() == UrlrequestStatus::SUCCESS.get_raw();
-                    let status = req.response().map(|resp| resp.status()).unwrap_or(0);
-                    (ok, status)
-                }
-                None => (false, 0),
-            };
-            let payload = {
-                let mut buf = self.buffer.lock().expect("favicon download buffer lock");
-                if buf.overflowed {
-                    Vec::new()
-                } else {
-                    std::mem::take(&mut buf.bytes)
-                }
-            };
+            let (succeeded, http_status) = extract_request_result(request);
+            let payload = BoundedDownloadBuffer::take_payload(&self.buffer);
             match complete_standalone_favicon_attempt(
                 &shared,
                 self.is_anonymous,
@@ -267,14 +236,9 @@ pub(crate) fn start_standalone_favicon_request(
     }
 
     let target_url = normalized.remove(0);
-    let Some(mut req) = request_create() else {
+    let Some(mut req) = create_get_request(&target_url) else {
         return;
     };
-    let cef_url = CefString::from(target_url.as_str());
-    let cef_method = CefString::from("GET");
-    req.set_url(Some(&cef_url));
-    req.set_method(Some(&cef_method));
-    req.set_flags(0);
 
     *next_req_id = next_req_id.wrapping_add(1).max(1);
     let req_id = *next_req_id;
@@ -283,7 +247,7 @@ pub(crate) fn start_standalone_favicon_request(
         is_anonymous,
         cache_url.clone(),
         normalized.clone(),
-        Arc::new(Mutex::new(DownloadBuffer::default())),
+        Arc::new(Mutex::new(BoundedDownloadBuffer::default())),
         Arc::downgrade(shared),
         pump_wake.clone(),
     );

@@ -87,6 +87,11 @@ pub fn run_vetra(sandbox_info: *mut u8) -> i32 {
     0
 }
 
+/// Entry point invoked by the Windows Chromium sandbox bootstrap launcher (`vetra.exe`).
+///
+/// # Safety
+/// `sandbox_info` must be either null or a valid Chromium `CefSandboxInfo` pointer provided by the
+/// CEF bootstrap launcher for the duration of the process.
 #[cfg(target_os = "windows")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn RunWinMain(
@@ -99,6 +104,11 @@ pub unsafe extern "C" fn RunWinMain(
     run_vetra(sandbox_info.cast::<u8>())
 }
 
+/// Console entry point invoked by the Windows Chromium sandbox bootstrap launcher.
+///
+/// # Safety
+/// `sandbox_info` must be either null or a valid Chromium `CefSandboxInfo` pointer provided by the
+/// CEF bootstrap launcher for the duration of the process.
 #[cfg(target_os = "windows")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn RunConsoleMain(

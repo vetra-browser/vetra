@@ -681,9 +681,7 @@ const fn is_modifier_vk(vk: u16) -> bool {
 #[cfg(target_os = "windows")]
 fn is_background_test_mode() -> bool {
     static BG_TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *BG_TEST.get_or_init(|| {
-        std::env::var_os("VETRA_TEST_BACKGROUND").is_some_and(|v| v == "1" || v == "true")
-    })
+    *BG_TEST.get_or_init(|| vetra_core::is_env_flag_enabled("VETRA_TEST_BACKGROUND"))
 }
 
 #[cfg(target_os = "windows")]

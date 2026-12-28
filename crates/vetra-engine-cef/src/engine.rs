@@ -337,8 +337,7 @@ impl CefRuntime {
         }
     }
 
-    fn begin_shutdown_on_ui_thread(self: &Arc<Self>) {
-        crate::win32::uninstall_mouse_gesture_hook();
+    fn drain_and_close_for_shutdown(&self) {
         let (
             browsers,
             stale_cbs,
@@ -454,6 +453,11 @@ impl CefRuntime {
                 host.close_browser(1);
             }
         }
+    }
+
+    fn begin_shutdown_on_ui_thread(self: &Arc<Self>) {
+        crate::win32::uninstall_mouse_gesture_hook();
+        self.drain_and_close_for_shutdown();
         self.poll_shutdown_on_ui_thread();
     }
 
@@ -2920,125 +2924,7 @@ impl WebEngine for CefEngine {
         }
 
         info!("Shutting down CEF engine");
-        let (
-            browsers,
-            stale_cbs,
-            stale_js_dlgs,
-            stale_perms,
-            stale_ctx_menus,
-            stale_regs,
-            stale_downloads,
-        ): (
-            Vec<Browser>,
-            Vec<_>,
-            Vec<_>,
-            Vec<_>,
-            Vec<_>,
-            Vec<_>,
-            Vec<cef::DownloadItemCallback>,
-        ) = {
-            let mut state = self.runtime.shared.lock().expect("cef state lock");
-            state.shutting_down = true;
-            state.hosts.clear();
-            state.tab_hosts.clear();
-            state.pending_ops.clear();
-            state.pending_creates.clear();
-            state.pending_navigations.clear();
-            state.favicon_generations.clear();
-            state.tab_loads.clear();
-            state.fullscreen_tabs.clear();
-            state.muted_tabs.clear();
-            state.media_deferred_tabs.clear();
-            state.js_dialog_counts.clear();
-            state.suppressed_js_dialog_tabs.clear();
-            state.pending_hide_until.clear();
-            state.pending_closes.clear();
-            state.pending_user_closes.clear();
-            state.last_context_link_text.clear();
-            state.completed_favicon_request_ids.clear();
-            state.completed_suggest_request_hosts.clear();
-            state.pending_drop_anonymous_ctx = false;
-            let regs = state
-                .pending_devtools_registrations
-                .drain()
-                .map(|(_, reg)| reg)
-                .collect();
-            let mut ctx_menus = std::mem::take(&mut state.pending_cancel_context_menus);
-            ctx_menus.extend(state.active_context_menus.drain().map(|(_, m)| m));
-            let dl_cbs: Vec<cef::DownloadItemCallback> = state
-                .active_downloads
-                .drain()
-                .filter_map(|(_, d)| d.callback)
-                .collect();
-            #[cfg(target_os = "windows")]
-            {
-                let approved: Vec<usize> = state
-                    .pending_approved_close_hwnds
-                    .drain()
-                    .map(|(_, (_, hwnd))| hwnd)
-                    .collect();
-                state.pending_destroy_hwnds.extend(approved);
-            }
-            let mut perms = std::mem::take(&mut state.pending_dismiss_permission_prompts);
-            perms.append(&mut state.pending_permission_prompts);
-            let mut cbs = std::mem::take(&mut state.pending_approve_before_unload);
-            cbs.extend(
-                state
-                    .pending_before_unload_callbacks
-                    .drain()
-                    .map(|(_, cb)| cb),
-            );
-            let mut js_dlgs = std::mem::take(&mut state.pending_cancel_js_dialogs);
-            js_dlgs.extend(state.pending_js_dialogs.drain().map(|(_, d)| d));
-            let mut all_browsers = std::mem::take(&mut state.pending_detached_browsers);
-            all_browsers.extend(state.browsers.values().cloned());
-            (all_browsers, cbs, js_dlgs, perms, ctx_menus, regs, dl_cbs)
-        };
-        drop(stale_regs);
-        for cb in stale_downloads {
-            cef::ImplDownloadItemCallback::cancel(&cb);
-        }
-        let (in_flight_fav_reqs, in_flight_suggest_reqs) = {
-            let mut res = self
-                .runtime
-                .ui_resources
-                .lock()
-                .expect("cef ui resources lock");
-            let favs: Vec<Urlrequest> = res
-                .active_favicon_requests
-                .drain()
-                .map(|(_, (_, req))| req)
-                .collect();
-            let suggests: Vec<Urlrequest> = res
-                .active_suggest_requests
-                .drain()
-                .map(|(_, (_, _, req))| req)
-                .collect();
-            (favs, suggests)
-        };
-        for req in in_flight_fav_reqs {
-            req.cancel();
-        }
-        for req in in_flight_suggest_reqs {
-            req.cancel();
-        }
-        for perm in stale_perms {
-            handlers::permission::dismiss_pending_permission_callback(perm);
-        }
-        for menu in stale_ctx_menus {
-            menu.callback.cancel();
-        }
-        for dlg in stale_js_dlgs {
-            dlg.callback.cont(0, None);
-        }
-        for cb in stale_cbs {
-            cb.cont(1, None);
-        }
-        for browser in browsers {
-            if let Some(host) = browser.host() {
-                host.close_browser(1);
-            }
-        }
+        self.runtime.drain_and_close_for_shutdown();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
         while std::time::Instant::now() < deadline {
             self.runtime.flush_pending_destroys();

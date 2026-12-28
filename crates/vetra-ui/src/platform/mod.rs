@@ -60,17 +60,11 @@ pub(crate) use window::{
 };
 
 pub(crate) fn is_background_test_mode() -> bool {
-    matches!(
-        std::env::var("VETRA_TEST_BACKGROUND").as_deref(),
-        Ok("1" | "true" | "TRUE" | "yes")
-    )
+    vetra_core::is_env_flag_enabled("VETRA_TEST_BACKGROUND")
 }
 
 pub(crate) fn is_persist_window_test_mode() -> bool {
-    matches!(
-        std::env::var("VETRA_TEST_PERSIST_WINDOW").as_deref(),
-        Ok("1" | "true" | "TRUE" | "yes")
-    )
+    vetra_core::is_env_flag_enabled("VETRA_TEST_PERSIST_WINDOW")
 }
 
 pub(crate) fn should_persist_window_bounds() -> bool {
