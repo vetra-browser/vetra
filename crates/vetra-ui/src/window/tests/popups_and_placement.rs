@@ -18,7 +18,7 @@ fn popup_noactivate_hook_sets_exstyle_and_returns_ma_noactivate_without_eating_c
         lparam: LPARAM,
     ) -> LRESULT {
         if msg == WM_MOUSEACTIVATE {
-            return MA_ACTIVATE as LRESULT;
+            return vetra_core::num::u32_to_isize(MA_ACTIVATE);
         }
         if msg == WM_LBUTTONDOWN {
             CLICKS.fetch_add(1, Ordering::SeqCst);
@@ -49,11 +49,11 @@ fn popup_noactivate_hook_sets_exstyle_and_returns_ma_noactivate_without_eating_c
         assert!(!hwnd.is_null(), "expected test popup HWND");
         let fn_ptr: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
             fake_gpui_wndproc;
-        let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, fn_ptr as usize as isize);
+        let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (fn_ptr as usize).cast_signed());
 
         // Calling twice must be idempotent (never self-recursing on `GWLP_WNDPROC`).
-        super::super::ensure_noactivate_popup_hwnd(hwnd);
-        super::super::ensure_noactivate_popup_hwnd(hwnd);
+        crate::platform::ensure_noactivate_popup_hwnd(hwnd);
+        crate::platform::ensure_noactivate_popup_hwnd(hwnd);
 
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let ma_res = SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0);
@@ -61,12 +61,13 @@ fn popup_noactivate_hook_sets_exstyle_and_returns_ma_noactivate_without_eating_c
         let _ = DestroyWindow(hwnd);
 
         assert_ne!(
-            ex_style & (WS_EX_NOACTIVATE as isize),
+            ex_style & vetra_core::num::u32_to_isize(WS_EX_NOACTIVATE),
             0,
             "expected WS_EX_NOACTIVATE on fullscreen toast HWND"
         );
         assert_eq!(
-            ma_res, MA_NOACTIVATE as LRESULT,
+            ma_res,
+            vetra_core::num::u32_to_isize(MA_NOACTIVATE),
             "expected WM_MOUSEACTIVATE to return MA_NOACTIVATE instead of MA_ACTIVATE"
         );
         assert_eq!(
@@ -106,7 +107,7 @@ fn quiesce_removed_gpui_hwnd_absorbs_late_paint_resize_and_hittest_while_forward
             }
             WM_NCHITTEST => {
                 LATE_CALLBACKS.fetch_add(1, Ordering::SeqCst);
-                HTCLIENT as LRESULT
+                vetra_core::num::u32_to_isize(HTCLIENT)
             }
             WM_DESTROY => {
                 DESTROYS.fetch_add(1, Ordering::SeqCst);
@@ -144,15 +145,15 @@ fn quiesce_removed_gpui_hwnd_absorbs_late_paint_resize_and_hittest_while_forward
         assert!(!hwnd.is_null(), "expected test popup HWND");
         let fn_ptr: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
             fake_gpui_wndproc;
-        let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, fn_ptr as usize as isize);
+        let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (fn_ptr as usize).cast_signed());
 
         // Chain over `ensure_noactivate_popup_hwnd` and ensure double-call AND late post-removal
         // subclass attempts (`sync_fullscreen_toast_hwnd` / `make_popup_hwnd_clickthrough`) stay
         // acyclic and never overwrite `ORIG_WNDPROC_PROP` into a `CallWindowProcW` loop.
-        super::super::ensure_noactivate_popup_hwnd(hwnd);
+        crate::platform::ensure_noactivate_popup_hwnd(hwnd);
         super::super::quiesce_removed_gpui_hwnd(hwnd as usize);
         super::super::quiesce_removed_gpui_hwnd(hwnd as usize);
-        super::super::ensure_noactivate_popup_hwnd(hwnd);
+        crate::platform::ensure_noactivate_popup_hwnd(hwnd);
         super::super::make_popup_hwnd_clickthrough(hwnd as usize);
 
         let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -162,11 +163,11 @@ fn quiesce_removed_gpui_hwnd_absorbs_late_paint_resize_and_hittest_while_forward
             0,
             "WM_PAINT on quiesced HWND must validate update region so Windows does not spin"
         );
-        let _ = SendMessageW(hwnd, WM_SIZE, 0, (40 << 16) | 120);
+        let _ = SendMessageW(hwnd, WM_SIZE, 0, (0x28 << 16) | 0x78);
         let _ = SendMessageW(hwnd, WM_MOVE, 0, 0);
         let _ = SendMessageW(hwnd, WM_MOUSEMOVE, 0, 0);
         let ht = SendMessageW(hwnd, WM_NCHITTEST, 0, 0);
-        assert_eq!(ht, HTNOWHERE as LRESULT);
+        assert_eq!(ht, vetra_core::num::u32_to_isize(HTNOWHERE));
         assert_eq!(
             LATE_CALLBACKS.load(Ordering::SeqCst),
             0,
@@ -307,7 +308,7 @@ fn hidden_popup_configure_resizes_frameless_offscreen_before_show() {
             right: 0,
             bottom: 0,
         };
-        assert_ne!(GetClientRect(hwnd, &mut client), 0);
+        assert_ne!(GetClientRect(hwnd, &raw mut client), 0);
         assert_eq!(
             (client.right - client.left, client.bottom - client.top),
             (252, 310)
@@ -322,10 +323,8 @@ fn hidden_popup_configure_resizes_frameless_offscreen_before_show() {
 
 #[test]
 fn resolve_initial_window_placement_handles_multimonitor_dpi_taskbar_and_unplugged_display() {
-    use super::super::{
-        DisplayLayoutSnapshot, SavedWindowPlacement, WindowBounds, bounds, point, px,
-        resolve_initial_window_placement, size,
-    };
+    use super::super::{SavedWindowPlacement, WindowBounds, bounds, point, px, size};
+    use crate::window_placement::{DisplayLayoutSnapshot, resolve_initial_window_placement};
     use gpui::DisplayId;
 
     let primary_id = DisplayId::new(1);
@@ -436,7 +435,8 @@ fn resolve_initial_window_placement_handles_multimonitor_dpi_taskbar_and_unplugg
 
 #[test]
 fn tracked_window_placement_preserves_pre_fullscreen_and_pre_minimize_states() {
-    use super::super::{SampledWindowState, SavedWindowPlacement, next_tracked_window_placement};
+    use super::super::{SavedWindowPlacement, next_tracked_window_placement};
+    use crate::window_placement::SampledWindowState;
 
     let windowed =
         SavedWindowPlacement::new(220.0, 140.0, 1360.0, 860.0, false, Some("m1".to_string()))

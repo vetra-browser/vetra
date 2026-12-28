@@ -41,6 +41,10 @@ pub struct SearchEngineFieldBinding {
     pub on_clear: Option<ClickHandler>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat search engine editor state and action-availability flags"
+)]
 pub struct SearchEngineEditorSpec {
     pub is_adding: bool,
     pub header_title: SharedString,
@@ -85,6 +89,7 @@ pub struct SearchEngineListRowSpec {
 }
 
 #[derive(IntoElement)]
+#[must_use]
 pub struct SearchEngineListCard {
     id: ElementId,
     title: SharedString,
@@ -104,7 +109,10 @@ pub struct SearchEngineListCard {
 }
 
 impl SearchEngineListCard {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "search engine list card receives flat engine data, palette, and row callbacks"
+    )]
     pub fn new(
         id: impl Into<ElementId>,
         title: impl Into<SharedString>,
@@ -172,11 +180,12 @@ impl SearchEngineListCard {
     }
 }
 
+/// Pixel dimensions for a search-engine favicon tile.
 #[derive(Clone, Copy)]
 struct FaviconTileMetrics {
-    tile_px: f32,
-    icon_px: f32,
-    globe_px: f32,
+    tile: f32,
+    icon: f32,
+    globe: f32,
 }
 
 fn render_search_engine_favicon_tile(
@@ -188,9 +197,9 @@ fn render_search_engine_favicon_tile(
     hover_t: f32,
 ) -> AnyElement {
     let FaviconTileMetrics {
-        tile_px,
-        icon_px,
-        globe_px,
+        tile: tile_px,
+        icon: icon_px,
+        globe: globe_px,
     } = metrics;
     let tile_base_bg = lerp_hsla(palette.window_bg, palette.control_bg, 0.45);
     let tile_hover_bg = lerp_hsla(tile_base_bg, palette.control_hover_bg, 0.45);
@@ -319,33 +328,122 @@ fn render_default_radio_button(
         .into_any_element()
 }
 
-fn render_search_engine_row(spec: SearchEngineListRowSpec, palette: &UiPalette) -> AnyElement {
-    let palette = *palette;
-    let row_key = spec.id;
-    let collapse_id = SharedString::from(format!("search-engine-collapse-{row_key}"));
-    let motion_id: ElementId =
-        SharedString::from(format!("setting-search-engine-{row_key}")).into();
-    let title = spec.title;
-    let keyword = spec.keyword;
-    let favicon = spec.favicon;
-    let favicon_opacity = spec.favicon_opacity;
-    let inspected = spec.inspected;
-    let is_default = spec.is_default;
-    let visible = spec.visible;
-    let transition_phase = spec.transition_phase;
-    let on_inspect: Option<SharedClickHandler> = spec.on_inspect.map(Rc::from);
-    let on_set_default: Option<SharedClickHandler> = spec.on_set_default.map(Rc::from);
+struct SearchEngineRowRenderContext {
+    row_id: ElementId,
+    row_key: SharedString,
+    title: SharedString,
+    keyword: SharedString,
+    favicon: Option<Arc<gpui::RenderImage>>,
+    favicon_opacity: f32,
+    inspected: bool,
+    is_default: bool,
+    palette: UiPalette,
+    on_inspect: Option<SharedClickHandler>,
+    on_set_default: Option<SharedClickHandler>,
+}
 
-    let build_inner = move || {
-        let row_id = motion_id.clone();
-        let rk = row_key.clone();
-        let row_title = title.clone();
-        let row_kw = keyword.clone();
-        let fav = favicon.clone();
-        let inspect_cb = on_inspect.clone();
-        let default_cb = on_set_default.clone();
+impl SearchEngineRowRenderContext {
+    fn render_left_group(
+        &self,
+        active_t: f32,
+        hover_t: f32,
+        title_fg: gpui::Hsla,
+    ) -> impl IntoElement {
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .child(render_search_engine_favicon_tile(
+                self.favicon.clone(),
+                self.favicon_opacity,
+                FaviconTileMetrics {
+                    tile: 28.0,
+                    icon: 18.0,
+                    globe: 14.0,
+                },
+                &self.palette,
+                active_t,
+                hover_t,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(15.0))
+                    .line_height(px(20.0))
+                    .font_weight(if self.is_default {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(title_fg)
+                    .truncate()
+                    .child(UiLabel::new(self.title.clone())),
+            )
+    }
 
-        let interactive = InteractiveMotion::new(row_id.clone(), move |frame| {
+    fn render_right_group(
+        &self,
+        active_t: f32,
+        hover_t: f32,
+        kw_fg: gpui::Hsla,
+    ) -> impl IntoElement {
+        let palette = self.palette;
+        let mut right_group = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0));
+
+        if !self.keyword.is_empty() {
+            let kw_pill_bg = lerp_hsla(
+                palette.window_bg.opacity(0.45),
+                palette.control_bg.opacity(0.75),
+                active_t.max(hover_t * 0.5),
+            );
+            let kw_pill_border = lerp_hsla(
+                palette.divider,
+                palette.control_border,
+                active_t.max(hover_t * 0.5),
+            );
+            right_group = right_group.child(
+                div()
+                    .min_w(px(26.0))
+                    .max_w(px(96.0))
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(kw_pill_bg)
+                    .border_1()
+                    .border_color(kw_pill_border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(13.5))
+                    .line_height(px(17.0))
+                    .text_color(kw_fg)
+                    .truncate()
+                    .child(UiLabel::new(self.keyword.clone())),
+            );
+        }
+
+        right_group.child(render_default_radio_button(
+            &self.row_key,
+            self.is_default,
+            self.on_set_default.clone(),
+            &palette,
+        ))
+    }
+
+    fn build_interactive(self) -> impl IntoElement {
+        let row_id = self.row_id.clone();
+        let inspected = self.inspected;
+        InteractiveMotion::new(row_id, move |frame| {
+            let palette = self.palette;
             let active_t = frame.active.clamp(0.0, 1.0);
             let hover_t = frame.hover.clamp(0.0, 1.0);
 
@@ -361,7 +459,7 @@ fn render_search_engine_row(spec: SearchEngineListRowSpec, palette: &UiPalette) 
             let title_fg = lerp_hsla(
                 lerp_hsla(palette.text_primary, palette.text_strong, hover_t),
                 palette.text_strong,
-                active_t.max(if is_default { 0.85 } else { 0.0 }),
+                active_t.max(if self.is_default { 0.85 } else { 0.0 }),
             );
             let kw_fg = lerp_hsla(
                 palette.text_muted,
@@ -371,7 +469,7 @@ fn render_search_engine_row(spec: SearchEngineListRowSpec, palette: &UiPalette) 
             let indicator_color = lerp_hsla(palette.link, palette.text_strong, 0.35);
 
             let mut row = div()
-                .id(row_id.clone())
+                .id(self.row_id.clone())
                 .relative()
                 .w_full()
                 .h(px(SEARCH_ENGINE_ROW_HEIGHT_PX))
@@ -389,7 +487,6 @@ fn render_search_engine_row(spec: SearchEngineListRowSpec, palette: &UiPalette) 
             if let Some(bg_c) = row_bg {
                 row = row.bg(bg_c);
             }
-
             if active_t > 0.01 {
                 row = row.child(
                     div()
@@ -402,97 +499,44 @@ fn render_search_engine_row(spec: SearchEngineListRowSpec, palette: &UiPalette) 
                 );
             }
 
-            let left_group = div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .child(render_search_engine_favicon_tile(
-                    fav.clone(),
-                    favicon_opacity,
-                    FaviconTileMetrics {
-                        tile_px: 28.0,
-                        icon_px: 18.0,
-                        globe_px: 14.0,
-                    },
-                    &palette,
-                    active_t,
-                    hover_t,
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(15.0))
-                        .line_height(px(20.0))
-                        .font_weight(if is_default {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(title_fg)
-                        .truncate()
-                        .child(UiLabel::new(row_title.clone())),
-                );
-
-            let mut right_group = div()
-                .flex_shrink_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0));
-
-            if !row_kw.is_empty() {
-                let kw_pill_bg = lerp_hsla(
-                    palette.window_bg.opacity(0.45),
-                    palette.control_bg.opacity(0.75),
-                    active_t.max(hover_t * 0.5),
-                );
-                let kw_pill_border = lerp_hsla(
-                    palette.divider,
-                    palette.control_border,
-                    active_t.max(hover_t * 0.5),
-                );
-                right_group = right_group.child(
-                    div()
-                        .min_w(px(26.0))
-                        .max_w(px(96.0))
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
-                        .bg(kw_pill_bg)
-                        .border_1()
-                        .border_color(kw_pill_border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(13.5))
-                        .line_height(px(17.0))
-                        .text_color(kw_fg)
-                        .truncate()
-                        .child(UiLabel::new(row_kw.clone())),
-                );
-            }
-
-            right_group = right_group.child(render_default_radio_button(
-                &rk,
-                is_default,
-                default_cb.clone(),
-                &palette,
-            ));
-
-            row = row.child(left_group).child(right_group);
-            if let Some(ref cb) = inspect_cb {
+            row = row
+                .child(self.render_left_group(active_t, hover_t, title_fg))
+                .child(self.render_right_group(active_t, hover_t, kw_fg));
+            if let Some(ref cb) = self.on_inspect {
                 let handler = cb.clone();
                 row = row.on_click(move |ev, window, cx| handler(ev, window, cx));
             }
             row
         })
         .active(inspected)
-        .pressable(false);
+        .pressable(false)
+    }
+}
 
+fn render_search_engine_row(spec: SearchEngineListRowSpec, palette: &UiPalette) -> AnyElement {
+    let palette = *palette;
+    let row_key = spec.id;
+    let collapse_id = SharedString::from(format!("search-engine-collapse-{row_key}"));
+    let motion_id: ElementId =
+        SharedString::from(format!("setting-search-engine-{row_key}")).into();
+    let visible = spec.visible;
+    let transition_phase = spec.transition_phase;
+    let ctx = SearchEngineRowRenderContext {
+        row_id: motion_id,
+        row_key,
+        title: spec.title,
+        keyword: spec.keyword,
+        favicon: spec.favicon,
+        favicon_opacity: spec.favicon_opacity,
+        inspected: spec.inspected,
+        is_default: spec.is_default,
+        palette,
+        on_inspect: spec.on_inspect.map(Rc::from),
+        on_set_default: spec.on_set_default.map(Rc::from),
+    };
+
+    let build_inner = move || {
+        let interactive = ctx.build_interactive();
         if let Some(phase) = transition_phase {
             let t = phase.clamp(0.0, 1.0);
             let slot_h = (SEARCH_ENGINE_ROW_HEIGHT_PX + SEARCH_ENGINE_ROW_GAP_PX) * t;
@@ -546,39 +590,155 @@ fn build_bound_text_field(
     field
 }
 
-fn render_editor_pane(editor: SearchEngineEditorSpec, p: &UiPalette) -> AnyElement {
-    let p = *p;
-    let SearchEngineEditorSpec {
-        is_adding,
-        header_title,
-        preview_favicon,
-        preview_favicon_opacity,
-        is_default,
-        default_badge_label,
-        set_default_label,
-        name_label,
-        name_field,
-        keyword_label,
-        keyword_field,
-        url_label,
-        url_field,
-        helper_text,
-        helper_is_error,
-        delete_label,
-        can_delete,
-        cancel_label,
-        can_cancel,
-        save_label,
-        can_save,
-        on_set_default,
-        on_delete,
-        on_cancel,
-        on_save,
-    } = editor;
+fn render_editor_labeled_field(
+    label: SharedString,
+    field_id: &'static str,
+    binding: SearchEngineFieldBinding,
+    fixed_width_px: Option<f32>,
+    p: &UiPalette,
+) -> gpui::Div {
+    let mut col = div().flex().flex_col().gap(px(6.0));
+    col = if let Some(w) = fixed_width_px {
+        col.w(px(w)).flex_shrink_0()
+    } else {
+        col.flex_1().min_w(px(0.0))
+    };
+    let mut label_el = div()
+        .text_size(px(14.0))
+        .line_height(px(19.0))
+        .text_color(p.text_secondary);
+    if fixed_width_px.is_some() {
+        label_el = label_el.truncate();
+    }
+    col.child(label_el.child(label))
+        .child(build_bound_text_field(field_id, binding, p))
+}
 
-    let badge_bg = lerp_hsla(p.card_bg, p.accent_bg, 0.42);
-    let badge_border = lerp_hsla(p.card_border, p.accent_border, 0.55);
+fn render_editor_default_control(
+    is_default: bool,
+    default_badge_label: SharedString,
+    set_default_label: SharedString,
+    on_set_default: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    p: &UiPalette,
+) -> AnyElement {
+    if is_default {
+        let badge_bg = lerp_hsla(p.card_bg, p.accent_bg, 0.42);
+        let badge_border = lerp_hsla(p.card_border, p.accent_border, 0.55);
+        div()
+            .flex_shrink_0()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(badge_bg)
+            .border_1()
+            .border_color(badge_border)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .text_size(px(14.0))
+            .line_height(px(18.0))
+            .text_color(p.text_strong)
+            .child(VectorIcon::new(IconGlyph::Check).size(12.0))
+            .child(UiLabel::new(default_badge_label))
+            .into_any_element()
+    } else {
+        div()
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Button::new("setting-search-engine-make-default", set_default_label)
+                    .size(ButtonSize::Md)
+                    .palette(*p)
+                    .on_click(on_set_default),
+            )
+            .into_any_element()
+    }
+}
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat editor footer mode and button-availability flags"
+)]
+struct EditorFooterSpec {
+    is_adding: bool,
+    delete_label: SharedString,
+    can_delete: bool,
+    cancel_label: SharedString,
+    can_cancel: bool,
+    save_label: SharedString,
+    can_save: bool,
+    on_delete: ClickHandler,
+    on_cancel: ClickHandler,
+    on_save: ClickHandler,
+}
+
+fn render_editor_footer(spec: EditorFooterSpec, p: &UiPalette) -> impl IntoElement {
+    let left_footer: AnyElement = if spec.is_adding {
+        div().into_any_element()
+    } else {
+        div()
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Button::new("setting-search-engine-delete", spec.delete_label)
+                    .size(ButtonSize::Md)
+                    .icon(IconGlyph::Trash2)
+                    .danger_on_hover()
+                    .disabled(!spec.can_delete)
+                    .palette(*p)
+                    .on_click(spec.on_delete),
+            )
+            .into_any_element()
+    };
+
+    let right_footer = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            Button::new("setting-search-engine-cancel", spec.cancel_label)
+                .size(ButtonSize::Md)
+                .disabled(!spec.can_cancel)
+                .palette(*p)
+                .on_click(spec.on_cancel),
+        )
+        .child(
+            Button::new("setting-search-engine-save", spec.save_label)
+                .primary()
+                .size(ButtonSize::Md)
+                .disabled(!spec.can_save)
+                .palette(*p)
+                .on_click(spec.on_save),
+        );
+
+    div()
+        .w_full()
+        .pt(px(2.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(left_footer)
+        .child(right_footer)
+}
+
+struct EditorHeaderSpec {
+    is_adding: bool,
+    header_title: SharedString,
+    preview_favicon: Option<Arc<RenderImage>>,
+    preview_favicon_opacity: f32,
+    is_default: bool,
+    default_badge_label: SharedString,
+    set_default_label: SharedString,
+    on_set_default: ClickHandler,
+}
+
+fn render_editor_header(spec: EditorHeaderSpec, p: &UiPalette) -> gpui::Div {
     let mut top_row = div()
         .w_full()
         .min_h(px(34.0))
@@ -596,15 +756,19 @@ fn render_editor_pane(editor: SearchEngineEditorSpec, p: &UiPalette) -> AnyEleme
                 .items_center()
                 .gap(px(12.0))
                 .child(render_search_engine_favicon_tile(
-                    preview_favicon,
-                    preview_favicon_opacity,
+                    spec.preview_favicon,
+                    spec.preview_favicon_opacity,
                     FaviconTileMetrics {
-                        tile_px: 32.0,
-                        icon_px: 20.0,
-                        globe_px: 16.0,
+                        tile: 32.0,
+                        icon: 20.0,
+                        globe: 16.0,
                     },
-                    &p,
-                    if is_default && !is_adding { 0.85 } else { 0.0 },
+                    p,
+                    if spec.is_default && !spec.is_adding {
+                        0.85
+                    } else {
+                        0.0
+                    },
                     0.0,
                 ))
                 .child(
@@ -616,176 +780,96 @@ fn render_editor_pane(editor: SearchEngineEditorSpec, p: &UiPalette) -> AnyEleme
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_strong)
                         .truncate()
-                        .child(UiLabel::new(header_title)),
+                        .child(UiLabel::new(spec.header_title)),
                 ),
         );
 
-    if !is_adding {
-        let trailing: AnyElement = if is_default {
-            div()
-                .flex_shrink_0()
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(6.0))
-                .bg(badge_bg)
-                .border_1()
-                .border_color(badge_border)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .text_size(px(14.0))
-                .line_height(px(18.0))
-                .text_color(p.text_strong)
-                .child(VectorIcon::new(IconGlyph::Check).size(12.0))
-                .child(UiLabel::new(default_badge_label))
-                .into_any_element()
-        } else {
-            div()
-                .flex_shrink_0()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    Button::new("setting-search-engine-make-default", set_default_label)
-                        .size(ButtonSize::Md)
-                        .palette(p)
-                        .on_click(on_set_default),
-                )
-                .into_any_element()
-        };
-        top_row = top_row.child(trailing);
+    if !spec.is_adding {
+        top_row = top_row.child(render_editor_default_control(
+            spec.is_default,
+            spec.default_badge_label,
+            spec.set_default_label,
+            spec.on_set_default,
+            p,
+        ));
     }
+    top_row
+}
 
-    let name_col = div()
-        .flex_1()
-        .min_w(px(0.0))
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            div()
-                .text_size(px(14.0))
-                .line_height(px(19.0))
-                .text_color(p.text_secondary)
-                .child(name_label),
-        )
-        .child(build_bound_text_field(
-            "setting-search-engine-name-input",
-            name_field,
-            &p,
-        ));
+fn render_editor_pane(editor: SearchEngineEditorSpec, p: &UiPalette) -> AnyElement {
+    let top_row = render_editor_header(
+        EditorHeaderSpec {
+            is_adding: editor.is_adding,
+            header_title: editor.header_title,
+            preview_favicon: editor.preview_favicon,
+            preview_favicon_opacity: editor.preview_favicon_opacity,
+            is_default: editor.is_default,
+            default_badge_label: editor.default_badge_label,
+            set_default_label: editor.set_default_label,
+            on_set_default: editor.on_set_default,
+        },
+        p,
+    );
 
-    let keyword_col = div()
-        .w(px(SEARCH_ENGINE_KEYWORD_INPUT_WIDTH_PX))
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            div()
-                .text_size(px(14.0))
-                .line_height(px(19.0))
-                .text_color(p.text_secondary)
-                .truncate()
-                .child(keyword_label),
-        )
-        .child(build_bound_text_field(
-            "setting-search-engine-keyword-input",
-            keyword_field,
-            &p,
-        ));
+    let name_col = render_editor_labeled_field(
+        editor.name_label,
+        "setting-search-engine-name-input",
+        editor.name_field,
+        None,
+        p,
+    );
+    let keyword_col = render_editor_labeled_field(
+        editor.keyword_label,
+        "setting-search-engine-keyword-input",
+        editor.keyword_field,
+        Some(SEARCH_ENGINE_KEYWORD_INPUT_WIDTH_PX),
+        p,
+    );
 
-    let helper_fg = if helper_is_error {
+    let helper_fg = if editor.helper_is_error {
         lerp_hsla(p.danger_border, p.text_strong, 0.32)
     } else {
         p.text_muted
     };
-
-    let url_col = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            div()
-                .text_size(px(14.0))
-                .line_height(px(19.0))
-                .text_color(p.text_secondary)
-                .child(url_label),
-        )
-        .child(build_bound_text_field(
-            "setting-search-engine-url-input",
-            url_field,
-            &p,
-        ))
-        .child(
-            div()
-                .pt(px(1.0))
-                .text_size(px(14.0))
-                .line_height(px(19.0))
-                .text_color(helper_fg)
-                .child(helper_text),
-        );
-
-    let left_footer: AnyElement = if is_adding {
-        div().into_any_element()
-    } else {
+    let url_col = render_editor_labeled_field(
+        editor.url_label,
+        "setting-search-engine-url-input",
+        editor.url_field,
+        None,
+        p,
+    )
+    .w_full()
+    .child(
         div()
-            .flex_shrink_0()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                Button::new("setting-search-engine-delete", delete_label)
-                    .size(ButtonSize::Md)
-                    .icon(IconGlyph::Trash2)
-                    .danger_on_hover()
-                    .disabled(!can_delete)
-                    .palette(p)
-                    .on_click(on_delete),
-            )
-            .into_any_element()
-    };
+            .pt(px(1.0))
+            .text_size(px(14.0))
+            .line_height(px(19.0))
+            .text_color(helper_fg)
+            .child(editor.helper_text),
+    );
 
-    let right_footer = div()
-        .flex_shrink_0()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(10.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            Button::new("setting-search-engine-cancel", cancel_label)
-                .size(ButtonSize::Md)
-                .disabled(!can_cancel)
-                .palette(p)
-                .on_click(on_cancel),
-        )
-        .child(
-            Button::new("setting-search-engine-save", save_label)
-                .primary()
-                .size(ButtonSize::Md)
-                .disabled(!can_save)
-                .palette(p)
-                .on_click(on_save),
-        );
-
-    let footer_row = div()
-        .w_full()
-        .pt(px(2.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(left_footer)
-        .child(right_footer);
-
-    let editor_bg = lerp_hsla(p.window_bg, p.card_bg, 0.72);
+    let footer_row = render_editor_footer(
+        EditorFooterSpec {
+            is_adding: editor.is_adding,
+            delete_label: editor.delete_label,
+            can_delete: editor.can_delete,
+            cancel_label: editor.cancel_label,
+            can_cancel: editor.can_cancel,
+            save_label: editor.save_label,
+            can_save: editor.can_save,
+            on_delete: editor.on_delete,
+            on_cancel: editor.on_cancel,
+            on_save: editor.on_save,
+        },
+        p,
+    );
 
     div()
         .w_full()
         .px(px(16.0))
         .py(px(18.0))
         .rounded_b(px(9.0))
-        .bg(editor_bg)
+        .bg(lerp_hsla(p.window_bg, p.card_bg, 0.72))
         .flex()
         .flex_col()
         .gap(px(14.0))
@@ -805,8 +889,80 @@ fn render_editor_pane(editor: SearchEngineEditorSpec, p: &UiPalette) -> AnyEleme
         .into_any_element()
 }
 
+impl SearchEngineListCard {
+    fn take_header_row(&mut self) -> impl IntoElement + use<> {
+        let p = self.palette;
+        let mut title_col = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .text_size(px(16.0))
+                    .line_height(px(22.0))
+                    .text_color(p.text_strong)
+                    .child(self.title.clone()),
+            );
+        if let Some(desc) = self.description.take() {
+            title_col = title_col.child(
+                div()
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
+                    .text_color(p.text_secondary)
+                    .child(desc),
+            );
+        }
+
+        let mut restore_btn =
+            Button::new("setting-search-engine-restore", self.restore_label.clone())
+                .size(ButtonSize::Md)
+                .icon(IconGlyph::RotateCw)
+                .danger_on_hover()
+                .disabled(!self.can_restore_defaults)
+                .palette(p);
+        if let Some(cb) = self.on_restore_defaults.take() {
+            restore_btn = restore_btn.on_click(cb);
+        }
+
+        let mut add_btn = Button::new("setting-search-engine-add", self.add_label.clone())
+            .size(ButtonSize::Md)
+            .icon(IconGlyph::Plus)
+            .disabled(self.is_adding)
+            .palette(p);
+        if let Some(cb) = self.on_start_add.take() {
+            add_btn = add_btn.on_click(cb);
+        }
+
+        div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(14.0))
+            .border_b_1()
+            .border_color(p.divider)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(16.0))
+            .child(title_col)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(restore_btn)
+                    .child(add_btn),
+            )
+    }
+}
+
 impl RenderOnce for SearchEngineListCard {
-    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let p = self.palette;
         let has_fading_favicon = (self.editor.preview_favicon.is_some()
             && self.editor.preview_favicon_opacity < 0.999)
@@ -836,72 +992,7 @@ impl RenderOnce for SearchEngineListCard {
             SEARCH_ENGINE_LIST_SIDE_PADDING_PX
         };
 
-        let mut title_col = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .text_size(px(16.0))
-                    .line_height(px(22.0))
-                    .text_color(p.text_strong)
-                    .child(self.title),
-            );
-        if let Some(desc) = self.description {
-            title_col = title_col.child(
-                div()
-                    .text_size(px(14.0))
-                    .line_height(px(20.0))
-                    .text_color(p.text_secondary)
-                    .child(desc),
-            );
-        }
-
-        let mut restore_btn = Button::new("setting-search-engine-restore", self.restore_label)
-            .size(ButtonSize::Md)
-            .icon(IconGlyph::RotateCw)
-            .danger_on_hover()
-            .disabled(!self.can_restore_defaults)
-            .palette(p);
-        if let Some(cb) = self.on_restore_defaults {
-            restore_btn = restore_btn.on_click(cb);
-        }
-
-        let mut add_btn = Button::new("setting-search-engine-add", self.add_label)
-            .size(ButtonSize::Md)
-            .icon(IconGlyph::Plus)
-            .disabled(self.is_adding)
-            .palette(p);
-        if let Some(cb) = self.on_start_add {
-            add_btn = add_btn.on_click(cb);
-        }
-
-        let header_row = div()
-            .w_full()
-            .px(px(16.0))
-            .py(px(14.0))
-            .border_b_1()
-            .border_color(p.divider)
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(16.0))
-            .child(title_col)
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(restore_btn)
-                    .child(add_btn),
-            );
-
+        let header_row = self.take_header_row();
         let row_elements: Vec<AnyElement> = self
             .rows
             .into_iter()

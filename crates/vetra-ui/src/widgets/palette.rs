@@ -42,75 +42,79 @@ impl Default for UiPalette {
 }
 
 impl UiPalette {
+    #[must_use]
     pub fn dark() -> Self {
         Self {
-            window_bg: rgba(0x14171fff).into(),
-            popup_bg: rgba(0x1b1f2aff).into(),
-            popup_border: rgba(0x32394dff).into(),
-            popup_item_hover_bg: rgba(0x2a3142ff).into(),
-            card_bg: rgba(0x1f2431ff).into(),
-            card_hover_bg: rgba(0x262c3cff).into(),
-            card_border: rgba(0x2d3447ff).into(),
-            card_hover_border: rgba(0x3d465eff).into(),
-            control_bg: rgba(0x252b3aff).into(),
-            control_hover_bg: rgba(0x31394eff).into(),
-            control_border: rgba(0x384158ff).into(),
-            accent_bg: rgba(0x3b82f6ff).into(),
-            accent_hover_bg: rgba(0x2563ebff).into(),
-            accent_border: rgba(0x60a5faff).into(),
-            danger_bg: rgba(0x7f1d1dff).into(),
-            danger_hover_bg: rgba(0x991b1bff).into(),
-            danger_border: rgba(0xdc2626ff).into(),
-            danger_text: rgba(0xfca5a5ff).into(),
-            divider: rgba(0x2b3245ff).into(),
-            text_strong: rgba(0xffffffff).into(),
-            text_primary: rgba(0xe6e9f2ff).into(),
-            text_secondary: rgba(0x9ca6baff).into(),
-            text_muted: rgba(0x8892a8ff).into(),
-            text_subtle: rgba(0x737d92ff).into(),
-            link: rgba(0x60a5faff).into(),
-            link_hover: rgba(0x93c5fdff).into(),
+            window_bg: rgba(0x14_17_1f_ff).into(),
+            popup_bg: rgba(0x1b_1f_2a_ff).into(),
+            popup_border: rgba(0x32_39_4d_ff).into(),
+            popup_item_hover_bg: rgba(0x2a_31_42_ff).into(),
+            card_bg: rgba(0x1f_24_31_ff).into(),
+            card_hover_bg: rgba(0x26_2c_3c_ff).into(),
+            card_border: rgba(0x2d_34_47_ff).into(),
+            card_hover_border: rgba(0x3d_46_5e_ff).into(),
+            control_bg: rgba(0x25_2b_3a_ff).into(),
+            control_hover_bg: rgba(0x31_39_4e_ff).into(),
+            control_border: rgba(0x38_41_58_ff).into(),
+            accent_bg: rgba(0x3b_82_f6_ff).into(),
+            accent_hover_bg: rgba(0x25_63_eb_ff).into(),
+            accent_border: rgba(0x60_a5_fa_ff).into(),
+            danger_bg: rgba(0x7f_1d_1d_ff).into(),
+            danger_hover_bg: rgba(0x99_1b_1b_ff).into(),
+            danger_border: rgba(0xdc_26_26_ff).into(),
+            danger_text: rgba(0xfc_a5_a5_ff).into(),
+            divider: rgba(0x2b_32_45_ff).into(),
+            text_strong: rgba(0xff_ff_ff_ff).into(),
+            text_primary: rgba(0xe6_e9_f2_ff).into(),
+            text_secondary: rgba(0x9c_a6_ba_ff).into(),
+            text_muted: rgba(0x88_92_a8_ff).into(),
+            text_subtle: rgba(0x73_7d_92_ff).into(),
+            link: rgba(0x60_a5_fa_ff).into(),
+            link_hover: rgba(0x93_c5_fd_ff).into(),
         }
     }
 
+    #[must_use]
     pub fn anonymous_dark() -> Self {
         Self {
-            window_bg: rgba(0x171320ff).into(),
-            popup_bg: rgba(0x211932ff).into(),
-            popup_border: rgba(0x413060ff).into(),
-            popup_item_hover_bg: rgba(0x34264dff).into(),
-            card_bg: rgba(0x251c37ff).into(),
-            card_hover_bg: rgba(0x312448ff).into(),
-            card_border: rgba(0x3c2c58ff).into(),
-            card_hover_border: rgba(0x523c77ff).into(),
-            control_bg: rgba(0x2b2040ff).into(),
-            control_hover_bg: rgba(0x3b2c57ff).into(),
-            control_border: rgba(0x463566ff).into(),
-            accent_bg: rgba(0x7c4dffff).into(),
-            accent_hover_bg: rgba(0x6938e8ff).into(),
-            accent_border: rgba(0xa78bfaff).into(),
-            danger_bg: rgba(0x7f1d1dff).into(),
-            danger_hover_bg: rgba(0x991b1bff).into(),
-            danger_border: rgba(0xdc2626ff).into(),
-            danger_text: rgba(0xfca5a5ff).into(),
-            divider: rgba(0x3a2b54ff).into(),
-            text_strong: rgba(0xffffffff).into(),
-            text_primary: rgba(0xede8f7ff).into(),
-            text_secondary: rgba(0xb4a7ccff).into(),
-            text_muted: rgba(0x9c8eb7ff).into(),
-            text_subtle: rgba(0x82739eff).into(),
-            link: rgba(0xc084fcff).into(),
-            link_hover: rgba(0xd8b4feff).into(),
+            window_bg: rgba(0x17_13_20_ff).into(),
+            popup_bg: rgba(0x21_19_32_ff).into(),
+            popup_border: rgba(0x41_30_60_ff).into(),
+            popup_item_hover_bg: rgba(0x34_26_4d_ff).into(),
+            card_bg: rgba(0x25_1c_37_ff).into(),
+            card_hover_bg: rgba(0x31_24_48_ff).into(),
+            card_border: rgba(0x3c_2c_58_ff).into(),
+            card_hover_border: rgba(0x52_3c_77_ff).into(),
+            control_bg: rgba(0x2b_20_40_ff).into(),
+            control_hover_bg: rgba(0x3b_2c_57_ff).into(),
+            control_border: rgba(0x46_35_66_ff).into(),
+            accent_bg: rgba(0x7c_4d_ff_ff).into(),
+            accent_hover_bg: rgba(0x69_38_e8_ff).into(),
+            accent_border: rgba(0xa7_8b_fa_ff).into(),
+            danger_bg: rgba(0x7f_1d_1d_ff).into(),
+            danger_hover_bg: rgba(0x99_1b_1b_ff).into(),
+            danger_border: rgba(0xdc_26_26_ff).into(),
+            danger_text: rgba(0xfc_a5_a5_ff).into(),
+            divider: rgba(0x3a_2b_54_ff).into(),
+            text_strong: rgba(0xff_ff_ff_ff).into(),
+            text_primary: rgba(0xed_e8_f7_ff).into(),
+            text_secondary: rgba(0xb4_a7_cc_ff).into(),
+            text_muted: rgba(0x9c_8e_b7_ff).into(),
+            text_subtle: rgba(0x82_73_9e_ff).into(),
+            link: rgba(0xc0_84_fc_ff).into(),
+            link_hover: rgba(0xd8_b4_fe_ff).into(),
         }
     }
 
     /// Adapts widget tokens to solid colors defined in the user's `theme.css`,
     /// falling back to `UiPalette::dark()` defaults for unspecified or gradient tokens.
+    #[must_use]
     pub fn from_stylesheet(sheet: &StyleSheet) -> Self {
         Self::from_stylesheet_for_mode(sheet, false)
     }
 
     /// Same as `from_stylesheet`, resolving `.anonymous` overrides when `is_anonymous` is true.
+    #[must_use]
     pub fn from_stylesheet_for_mode(sheet: &StyleSheet, is_anonymous: bool) -> Self {
         let mut p = if is_anonymous {
             Self::anonymous_dark()
@@ -188,9 +192,9 @@ impl UiPalette {
         }
 
         if p.window_bg.l > 0.55 {
-            p.link = rgba(0x2563ebff).into();
-            p.link_hover = rgba(0x1d4ed8ff).into();
-            p.danger_text = rgba(0xb91c1cff).into();
+            p.link = rgba(0x25_63_eb_ff).into();
+            p.link_hover = rgba(0x1d_4e_d8_ff).into();
+            p.danger_text = rgba(0xb9_1c_1c_ff).into();
         }
 
         p

@@ -70,17 +70,15 @@ fn unloaded_tabs_use_unloaded_css_class_have_no_snowflake_glyph_and_hydrate_cach
 }
 
 #[test]
-fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
+fn tab_context_menu_flags_cover_all_tab_states() {
     use crate::dialogs::{
-        TAB_CONTEXT_MENU_WIDTH, TabContextMenuFlags, clamp_context_menu_origin,
-        resolve_tab_context_menu_flags, tab_context_menu_height,
+        TabContextMenuFlags, resolve_tab_context_menu_flags, tab_context_menu_height,
     };
     use crate::widgets::menu_popup_height;
 
     let mut state = BrowserState::default();
     let t1 = state.open_tab("https://one.test", true);
 
-    // Silent tab: mute item hidden, height fits 15 items (including Move and New anonymous window) + 4 dividers.
     assert_eq!(tab_context_menu_height(false), menu_popup_height(15, 4));
     assert_eq!(tab_context_menu_height(true), menu_popup_height(16, 4));
 
@@ -108,8 +106,6 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
     single_with_other_win.has_other_windows = true;
     assert!(single_with_other_win.can_move());
 
-    // Audible tab shows Mute item; muting checks it while keeping it visible during playback,
-    // including when the in-page player itself is muted / set to volume 0 while still playing.
     state.set_tab_media_state(t1, true, true);
     state.set_tab_audio_muted(t1, true);
     assert_eq!(
@@ -121,7 +117,6 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
         resolve_tab_context_menu_flags(&state, t1).map(|f| (f.show_mute_tab, f.is_audio_muted)),
         Some((true, true))
     );
-    // When playback stops, Mute item hides even though session mute stays remembered.
     state.set_tab_media_state(t1, false, false);
     assert_eq!(
         resolve_tab_context_menu_flags(&state, t1).map(|f| f.show_mute_tab),
@@ -131,9 +126,10 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
     let t2_unloaded = state.open_tab("https://two.test", false);
     let t3_settings = state.open_tab("vetra://settings", false);
 
+    let t2_flags = resolve_tab_context_menu_flags(&state, t2_unloaded).expect("t2 flags");
     assert_eq!(
-        resolve_tab_context_menu_flags(&state, t2_unloaded),
-        Some(TabContextMenuFlags {
+        t2_flags,
+        TabContextMenuFlags {
             show_mute_tab: false,
             is_audio_muted: false,
             can_reload: true,
@@ -147,13 +143,9 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
             can_close_others: true,
             can_close_right: true,
             can_reopen_closed: false,
-        })
+        }
     );
-    assert!(
-        resolve_tab_context_menu_flags(&state, t2_unloaded)
-            .expect("t2 flags")
-            .can_move()
-    );
+    assert!(t2_flags.can_move());
 
     assert_eq!(
         resolve_tab_context_menu_flags(&state, t3_settings),
@@ -179,6 +171,13 @@ fn tab_context_menu_flags_and_popup_clamping_cover_all_tab_states_and_edges() {
         resolve_tab_context_menu_flags(&state, t3_settings).map(|f| f.can_reopen_closed),
         Some(true)
     );
+}
+
+#[test]
+fn tab_context_menu_origin_clamps_to_viewport_edges() {
+    use crate::dialogs::{
+        TAB_CONTEXT_MENU_WIDTH, clamp_context_menu_origin, tab_context_menu_height,
+    };
 
     let h_silent = tab_context_menu_height(false);
     assert_eq!(
@@ -390,11 +389,11 @@ fn icon_swap_cross_morphs_cleanly_in_both_directions() {
     assert!(start.in_rotation_rad < -1.5);
 
     let mid_cw = sample_icon_swap(0.35, true);
-    let mid_ccw = sample_icon_swap(0.35, false);
+    let mid_counter_cw = sample_icon_swap(0.35, false);
     assert!(mid_cw.out_rotation_rad > 0.0);
-    assert!(mid_ccw.out_rotation_rad < 0.0);
+    assert!(mid_counter_cw.out_rotation_rad < 0.0);
     assert!(mid_cw.in_rotation_rad < 0.0);
-    assert!(mid_ccw.in_rotation_rad > 0.0);
+    assert!(mid_counter_cw.in_rotation_rad > 0.0);
 
     let end = sample_icon_swap(1.0, true);
     assert!(end.out_opacity.abs() < 1e-5);

@@ -756,6 +756,9 @@ impl WebEngine for CefEngine {
     }
 
     fn tick(&self) {
+        const MAX_CEF_WORK_DRAIN_ITERS: usize = 32;
+        const MAX_CEF_WORK_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
+
         if !self.runtime.initialized.load(Ordering::Acquire) {
             return;
         }
@@ -767,8 +770,6 @@ impl WebEngine for CefEngine {
             reconcile_main_thread_claimed_focus(&focus_hosts);
             return;
         }
-        const MAX_CEF_WORK_DRAIN_ITERS: usize = 32;
-        const MAX_CEF_WORK_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
 
         let wake_sigs: Vec<Arc<PumpWakeSignal>> = self
             .runtime
@@ -838,8 +839,7 @@ impl WebEngine for CefEngine {
         let mut events = state
             .hosts
             .get_mut(&host_id)
-            .map(|h| std::mem::take(&mut h.events))
-            .unwrap_or_default();
+            .map_or_default(|h| std::mem::take(&mut h.events));
         if !state.events.is_empty() {
             events.extend(std::mem::take(&mut state.events));
         }

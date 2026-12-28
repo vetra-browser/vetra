@@ -170,9 +170,7 @@ mod tests {
         assert_eq!(active_tab.border, default_active.border);
     }
 
-    #[test]
-    fn migrates_untouched_and_edited_legacy_seeded_themes_without_staying_stuck_on_old_defaults() {
-        let legacy_v3_crlf = "\
+    const LEGACY_V3_CRLF: &str = "\
 /* Vetra default theme — edit live with hot-reload */\r\n\
 \r\n\
 #root {\r\n\
@@ -260,7 +258,9 @@ mod tests {
     border: 1px solid #4c5a82;\r\n\
 }\r\n";
 
-        let migrated_clean = migrate_or_seed_user_theme_css(Some(legacy_v3_crlf))
+    #[test]
+    fn migrates_untouched_and_edited_legacy_seeded_themes_without_staying_stuck_on_old_defaults() {
+        let migrated_clean = migrate_or_seed_user_theme_css(Some(LEGACY_V3_CRLF))
             .expect("legacy untouched copy must migrate");
         assert_eq!(migrated_clean, default_user_theme_template());
         assert_eq!(
@@ -271,7 +271,7 @@ mod tests {
 
         let edited_legacy = format!(
             "{}\n#nav-back {{\n    border-radius: 12px;\n}}\n",
-            legacy_v3_crlf
+            LEGACY_V3_CRLF
                 .replace("background: #14161c;", "background: #0b0d12;")
                 .replace("color: #b4bccd;", "color: #ffe082;")
         );

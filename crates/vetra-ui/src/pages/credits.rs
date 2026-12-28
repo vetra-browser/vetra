@@ -30,64 +30,18 @@ pub struct CreditsPageActions {
     pub on_toggle_section: ToggleSectionHandler,
 }
 
-fn render_featured_component_card(
-    spec: FeaturedComponentSpec,
+fn render_license_toggle_button(
+    toggle_btn_id: SharedString,
+    toggle_key: String,
     expanded: bool,
     show_license_label: &'static str,
     palette: &UiPalette,
-    on_open_url: &OpenUrlHandler,
     on_toggle_section: &ToggleSectionHandler,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let palette = *palette;
-    let toggle_key = format!("featured-{}", spec.id);
-    let toggle_btn_id = SharedString::from(format!("credits-toggle-{}", spec.id));
-    let reveal_anim_id = SharedString::from(format!("credits-reveal-{}", spec.id));
-
-    let mut links_row = div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_x(px(16.0))
-        .gap_y(px(6.0))
-        .text_size(px(14.0))
-        .line_height(px(20.0));
-
-    for link in spec.links {
-        let target_url = link.target_url;
-        let open_cb = on_open_url.clone();
-        let link_el = TextLink::new(link.id, link.label)
-            .palette(palette)
-            .on_link_click(move |&disp, window, cx| {
-                open_cb(&(target_url.clone(), disp), window, cx);
-            });
-
-        if let Some(prefix) = link.prefix {
-            links_row = links_row.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(palette.text_muted)
-                            .child(prefix),
-                    )
-                    .child(link_el),
-            );
-        } else {
-            links_row = links_row.child(link_el);
-        }
-    }
-
     let toggle_cb = on_toggle_section.clone();
-    let toggle_key_for_click = toggle_key;
     let toggle_btn_id_inner = toggle_btn_id.clone();
-    let license_toggle = InteractiveMotion::new(toggle_btn_id, move |frame| {
+    InteractiveMotion::new(toggle_btn_id, move |frame| {
         let cur_bg = apply_press_tint(
             lerp_hsla(palette.control_bg, palette.control_hover_bg, frame.hover),
             frame.press,
@@ -97,7 +51,7 @@ fn render_featured_component_card(
             palette.card_hover_border,
             frame.hover.max(frame.active * 0.5),
         );
-        let cur_fg = lerp_hsla(palette.text_secondary, palette.text_strong, frame.hover);
+        let label_color = lerp_hsla(palette.text_secondary, palette.text_strong, frame.hover);
         let chevron_angle = frame.active * std::f32::consts::PI;
 
         div()
@@ -115,56 +69,142 @@ fn render_featured_component_card(
             .border_color(cur_border)
             .text_size(px(14.0))
             .line_height(px(20.0))
-            .text_color(cur_fg)
+            .text_color(label_color)
             .child(show_license_label)
             .child(
                 VectorIcon::new(IconGlyph::ChevronDown)
                     .size(14.0)
-                    .color(cur_fg)
+                    .color(label_color)
                     .rotate(chevron_angle),
             )
-            .on_click(move |_, window, cx| toggle_cb(&toggle_key_for_click, window, cx))
+            .on_click(move |_, window, cx| toggle_cb(&toggle_key, window, cx))
     })
     .active(expanded)
-    .active_spring(Some(spatial_fast_spring()));
+    .active_spring(Some(spatial_fast_spring()))
+}
+
+fn render_featured_card_header(
+    title: impl IntoElement,
+    license_badge: impl IntoElement,
+    palette: &UiPalette,
+) -> gpui::Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(16.0))
+                .line_height(px(22.0))
+                .text_color(palette.text_strong)
+                .child(title),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(9.0))
+                .py(px(2.0))
+                .rounded(px(6.0))
+                .bg(palette.control_bg)
+                .border_1()
+                .border_color(palette.control_border)
+                .text_size(px(14.0))
+                .line_height(px(20.0))
+                .text_color(palette.text_secondary)
+                .child(license_badge),
+        )
+}
+
+fn render_prefixed_link(
+    prefix: impl IntoElement,
+    link_el: impl IntoElement,
+    palette: &UiPalette,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(palette.text_muted)
+                .child(prefix),
+        )
+        .child(link_el)
+}
+
+fn render_component_links_row(
+    links: Vec<crate::credits_data::FeaturedLinkSpec>,
+    palette: &UiPalette,
+    on_open_url: &OpenUrlHandler,
+) -> impl IntoElement + use<> {
+    let mut links_row = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(16.0))
+        .gap_y(px(6.0))
+        .text_size(px(14.0))
+        .line_height(px(20.0));
+
+    for link in links {
+        let target_url = link.target_url;
+        let open_cb = on_open_url.clone();
+        let link_el = TextLink::new(link.id, link.label)
+            .palette(*palette)
+            .on_link_click(move |&disp, window, cx| {
+                open_cb(&(target_url.clone(), disp), window, cx);
+            });
+        if let Some(prefix) = link.prefix {
+            links_row = links_row.child(render_prefixed_link(prefix, link_el, palette));
+        } else {
+            links_row = links_row.child(link_el);
+        }
+    }
+    links_row
+}
+
+fn render_featured_component_card(
+    spec: FeaturedComponentSpec,
+    expanded: bool,
+    show_license_label: &'static str,
+    palette: &UiPalette,
+    on_open_url: &OpenUrlHandler,
+    on_toggle_section: &ToggleSectionHandler,
+) -> impl IntoElement {
+    let palette = *palette;
+    let toggle_key = format!("featured-{}", spec.id);
+    let toggle_btn_id = SharedString::from(format!("credits-toggle-{}", spec.id));
+    let reveal_anim_id = SharedString::from(format!("credits-reveal-{}", spec.id));
+    let links_row = render_component_links_row(spec.links, &palette, on_open_url);
+    let license_toggle = render_license_toggle_button(
+        toggle_btn_id,
+        toggle_key,
+        expanded,
+        show_license_label,
+        &palette,
+        on_toggle_section,
+    );
 
     let mut upper = div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(16.0))
-                        .line_height(px(22.0))
-                        .text_color(palette.text_strong)
-                        .child(spec.title),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(9.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
-                        .bg(palette.control_bg)
-                        .border_1()
-                        .border_color(palette.control_border)
-                        .text_size(px(14.0))
-                        .line_height(px(20.0))
-                        .text_color(palette.text_secondary)
-                        .child(spec.license_badge),
-                ),
-        )
+        .child(render_featured_card_header(
+            spec.title,
+            spec.license_badge,
+            &palette,
+        ))
         .child(
             div()
                 .w_full()
@@ -187,7 +227,6 @@ fn render_featured_component_card(
                 .child(note),
         );
     }
-
     upper = upper.child(div().w_full().flex().flex_row().child(license_toggle));
 
     let lic_text = spec.license_text;
@@ -214,118 +253,85 @@ fn render_featured_component_card(
         )
 }
 
-pub fn render_credits_page(data: CreditsPageData, actions: CreditsPageActions) -> impl IntoElement {
-    let CreditsPageData {
-        palette,
-        language,
-        scroll_handle,
-        smooth_scroll,
-        overlay_scrollbars,
-        engine_display,
-        engine_source_label,
-        engine_source_url,
-        has_live_cef_pages,
-        expanded_ids,
-    } = data;
-    let CreditsPageActions {
-        on_open_url,
-        on_toggle_section,
-    } = actions;
-    let s = language.strings();
-
-    let featured = build_featured_components(
-        language,
-        &engine_display,
-        engine_source_label.as_deref(),
-        engine_source_url.as_deref(),
-        has_live_cef_pages,
-    );
-
-    let mut featured_col = div().w_full().flex().flex_col().gap(px(12.0));
-    for spec in featured {
-        let is_open = expanded_ids.contains(&format!("featured-{}", spec.id));
-        featured_col = featured_col.child(render_featured_component_card(
-            spec,
-            is_open,
-            s.credits_show_license,
-            &palette,
-            &on_open_url,
-            &on_toggle_section,
-        ));
-    }
-
-    let all_crates_open = expanded_ids.contains("spoiler-all-crates");
-    let toggle_crates_cb = on_toggle_section.clone();
-    let open_url_crates = on_open_url.clone();
+fn render_all_crates_disclosure(
+    expanded: bool,
+    title: &'static str,
+    palette: &UiPalette,
+    on_open_url: OpenUrlHandler,
+    on_toggle_section: ToggleSectionHandler,
+) -> impl IntoElement + use<> {
+    let palette = *palette;
     let all_crates_badge = THIRD_PARTY_CRATES.len().to_string();
-    let all_crates_card = DisclosureCard::new(
-        "credits-spoiler-all-crates",
-        s.credits_all_rust_crates_prefix,
-        all_crates_open,
-    )
-    .badge(all_crates_badge)
-    .palette(palette)
-    .on_toggle(move |_, window, cx| toggle_crates_cb("spoiler-all-crates", window, cx))
-    .body_fn(move || {
-        let mut crates_list = div().w_full().flex().flex_col().gap(px(10.0));
-        for (idx, pkg) in THIRD_PARTY_CRATES.iter().enumerate() {
-            if idx > 0 {
-                crates_list = crates_list.child(Divider::dialog().palette(palette));
-            }
-            let open_cb = open_url_crates.clone();
-            let pkg_url = pkg.url;
-            let link_id = SharedString::from(format!("crate-link-{idx}"));
-            let label = format!("{} {}", pkg.name, pkg.version);
+    DisclosureCard::new("credits-spoiler-all-crates", title, expanded)
+        .badge(all_crates_badge)
+        .palette(palette)
+        .on_toggle(move |_, window, cx| on_toggle_section("spoiler-all-crates", window, cx))
+        .body_fn(move || {
+            let mut crates_list = div().w_full().flex().flex_col().gap(px(10.0));
+            for (idx, pkg) in THIRD_PARTY_CRATES.iter().enumerate() {
+                if idx > 0 {
+                    crates_list = crates_list.child(Divider::dialog().palette(palette));
+                }
+                let open_cb = on_open_url.clone();
+                let pkg_url = pkg.url;
+                let link_id = SharedString::from(format!("crate-link-{idx}"));
+                let label = format!("{} {}", pkg.name, pkg.version);
 
-            let mut item = div().w_full().flex().flex_col().gap(px(4.0)).child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .text_size(px(14.0))
-                    .line_height(px(20.0))
-                    .child(
-                        TextLink::new(link_id, label)
-                            .palette(palette)
-                            .on_link_click(move |&disp, window, cx| {
-                                open_cb(&(pkg_url.to_string(), disp), window, cx);
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(palette.text_secondary)
-                            .child(pkg.license),
-                    ),
-            );
-
-            if !pkg.notice.is_empty() {
-                item = item.child(
+                let mut item = div().w_full().flex().flex_col().gap(px(4.0)).child(
                     div()
                         .w_full()
-                        .min_w(px(0.0))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
                         .text_size(px(14.0))
                         .line_height(px(20.0))
-                        .text_color(palette.text_muted)
-                        .child(pkg.notice),
+                        .child(
+                            TextLink::new(link_id, label)
+                                .palette(palette)
+                                .on_link_click(move |&disp, window, cx| {
+                                    open_cb(&(pkg_url.to_string(), disp), window, cx);
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(palette.text_secondary)
+                                .child(pkg.license),
+                        ),
                 );
-            }
-            crates_list = crates_list.child(item);
-        }
-        crates_list
-    });
 
+                if !pkg.notice.is_empty() {
+                    item = item.child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .text_size(px(14.0))
+                            .line_height(px(20.0))
+                            .text_color(palette.text_muted)
+                            .child(pkg.notice),
+                    );
+                }
+                crates_list = crates_list.child(item);
+            }
+            crates_list
+        })
+}
+
+fn render_standard_licenses_disclosure(
+    expanded_ids: HashSet<String>,
+    title: &'static str,
+    palette: &UiPalette,
+    on_toggle_section: ToggleSectionHandler,
+) -> impl IntoElement + use<> {
+    let palette = *palette;
     let std_licenses_open = expanded_ids.contains("spoiler-standard-licenses");
     let toggle_std_cb = on_toggle_section.clone();
-    let toggle_sub_root = on_toggle_section.clone();
-    let expanded_sub = expanded_ids.clone();
-    let std_licenses_card = DisclosureCard::new(
+    DisclosureCard::new(
         "credits-spoiler-standard-licenses",
-        s.credits_standard_licenses_title,
+        title,
         std_licenses_open,
     )
     .badge(STANDARD_LICENSE_TEXTS.len().to_string())
@@ -335,8 +341,8 @@ pub fn render_credits_page(data: CreditsPageData, actions: CreditsPageActions) -
         let mut std_col = div().w_full().flex().flex_col().gap(px(10.0));
         for lic in STANDARD_LICENSE_TEXTS {
             let section_key = format!("std-lic-{}", lic.id);
-            let sub_open = expanded_sub.contains(&section_key);
-            let sub_toggle = toggle_sub_root.clone();
+            let sub_open = expanded_ids.contains(&section_key);
+            let sub_toggle = on_toggle_section.clone();
             let card_id = SharedString::from(format!("credits-std-lic-{}", lic.id));
             let lic_text = lic.text;
             let sub_card = DisclosureCard::new(card_id, lic.title, sub_open)
@@ -346,34 +352,85 @@ pub fn render_credits_page(data: CreditsPageData, actions: CreditsPageActions) -
             std_col = std_col.child(sub_card);
         }
         std_col
-    });
+    })
+}
+
+fn render_credits_header(
+    title: &'static str,
+    subtitle: &'static str,
+    palette: &UiPalette,
+) -> impl IntoElement + use<> {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(28.0))
+                .line_height(px(36.0))
+                .text_color(palette.text_strong)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(15.0))
+                .line_height(px(22.0))
+                .text_color(palette.text_secondary)
+                .child(subtitle),
+        )
+}
+
+pub fn render_credits_page(data: CreditsPageData, actions: CreditsPageActions) -> impl IntoElement {
+    let palette = data.palette;
+    let language = data.language;
+    let s = language.strings();
+
+    let featured = build_featured_components(
+        language,
+        &data.engine_display,
+        data.engine_source_label.as_deref(),
+        data.engine_source_url.as_deref(),
+        data.has_live_cef_pages,
+    );
+
+    let mut featured_col = div().w_full().flex().flex_col().gap(px(12.0));
+    for spec in featured {
+        let is_open = data.expanded_ids.contains(&format!("featured-{}", spec.id));
+        featured_col = featured_col.child(render_featured_component_card(
+            spec,
+            is_open,
+            s.credits_show_license,
+            &palette,
+            &actions.on_open_url,
+            &actions.on_toggle_section,
+        ));
+    }
+
+    let all_crates_card = render_all_crates_disclosure(
+        data.expanded_ids.contains("spoiler-all-crates"),
+        s.credits_all_rust_crates_prefix,
+        &palette,
+        actions.on_open_url,
+        actions.on_toggle_section.clone(),
+    );
+    let std_licenses_card = render_standard_licenses_disclosure(
+        data.expanded_ids,
+        s.credits_standard_licenses_title,
+        &palette,
+        actions.on_toggle_section,
+    );
 
     let body = div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(16.0))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_size(px(28.0))
-                        .line_height(px(36.0))
-                        .text_color(palette.text_strong)
-                        .child(s.credits_title),
-                )
-                .child(
-                    div()
-                        .text_size(px(15.0))
-                        .line_height(px(22.0))
-                        .text_color(palette.text_secondary)
-                        .child(s.credits_subtitle),
-                ),
-        )
+        .child(render_credits_header(
+            s.credits_title,
+            s.credits_subtitle,
+            &palette,
+        ))
         .child(Divider::dialog().palette(palette))
         .child(SectionHeader::new(s.credits_section_core).palette(palette))
         .child(featured_col)
@@ -385,9 +442,9 @@ pub fn render_credits_page(data: CreditsPageData, actions: CreditsPageActions) -
         PageShellConfig {
             scroll_id: "page-scroll-credits",
             scrollbar_id: "page-scrollbar-credits",
-            scroll_handle,
-            smooth_scroll,
-            overlay_scrollbars,
+            scroll_handle: data.scroll_handle,
+            smooth_scroll: data.smooth_scroll,
+            overlay_scrollbars: data.overlay_scrollbars,
             anim_id: "page-enter-credits",
             palette,
         },

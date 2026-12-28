@@ -32,6 +32,7 @@ impl Default for TabMinWidth {
 }
 
 impl TabMinWidth {
+    #[must_use]
     pub fn resolve_px(self, theme_floor_px: u16, max_width_px: u16) -> u16 {
         let floor = theme_floor_px.clamp(TAB_MIN_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX);
         let upper = max_width_px.clamp(floor, TAB_MIN_WIDTH_UPPER_PX.max(floor));
@@ -81,10 +82,12 @@ impl ToolbarItem {
         Self::Spacer,
     ];
 
+    #[must_use]
     pub const fn is_repeatable(self) -> bool {
         matches!(self, Self::Spacer)
     }
 
+    #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::TabStrip => "tab_strip",
@@ -99,6 +102,7 @@ impl ToolbarItem {
         }
     }
 
+    #[must_use]
     pub fn from_config_key(key: &str) -> Option<Self> {
         match key.trim().to_ascii_lowercase().as_str() {
             "tab_strip" | "tab-strip" | "tabs" => Some(Self::TabStrip),
@@ -114,10 +118,12 @@ impl ToolbarItem {
         }
     }
 
+    #[must_use]
     pub fn default_tab_bar_order() -> Vec<Self> {
         Self::DEFAULT_TAB_BAR_ORDER.to_vec()
     }
 
+    #[must_use]
     pub fn default_order() -> Vec<Self> {
         Self::DEFAULT_ORDER.to_vec()
     }
@@ -128,6 +134,7 @@ impl ToolbarItem {
 
     /// Parses a comma-separated order list, deduplicating entries and appending
     /// any missing default url-bar items so no control can become permanently unreachable.
+    #[must_use]
     pub fn parse_order(raw: &str) -> Vec<Self> {
         let mut items = Vec::with_capacity(Self::DEFAULT_ORDER.len());
         for item in Self::parse_raw_list(raw) {
@@ -172,6 +179,7 @@ impl ToolbarItem {
         });
     }
 
+    #[must_use]
     pub fn format_order(items: &[Self]) -> String {
         items
             .iter()
@@ -189,6 +197,7 @@ pub enum WindowControlsSide {
 }
 
 impl WindowControlsSide {
+    #[must_use]
     pub fn config_key(self) -> &'static str {
         match self {
             Self::Right => "right",
@@ -196,6 +205,7 @@ impl WindowControlsSide {
         }
     }
 
+    #[must_use]
     pub fn parse_config_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "right" => Some(Self::Right),
@@ -215,6 +225,7 @@ pub enum TabAudioIconPosition {
 impl TabAudioIconPosition {
     pub const ALL: [Self; 2] = [Self::LeftOfCloseButton, Self::RightOfSiteIcon];
 
+    #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::LeftOfCloseButton => "left_of_close",
@@ -222,6 +233,7 @@ impl TabAudioIconPosition {
         }
     }
 
+    #[must_use]
     pub fn parse_config_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "left_of_close" | "left-of-close" | "before_close" | "before-close" => {
@@ -252,6 +264,7 @@ impl MenuButtonIcon {
         Self::Logo,
     ];
 
+    #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::Bars => "bars",
@@ -261,6 +274,7 @@ impl MenuButtonIcon {
         }
     }
 
+    #[must_use]
     pub fn parse_config_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "bars" | "hamburger" | "lines" | "menu" => Some(Self::Bars),
@@ -275,6 +289,10 @@ impl MenuButtonIcon {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat bag of independent user-configurable browser settings"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub language: Language,
@@ -358,252 +376,213 @@ impl Default for AppSettings {
     }
 }
 
-impl AppSettings {
-    pub fn load_from_file(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(content) => Self::parse(&content),
-            Err(_) => Self::default(),
+#[derive(Default)]
+struct AppSettingsParser {
+    settings: AppSettings,
+    explicit_link_opens: Vec<(crate::LinkOpenAction, Vec<crate::LinkClickGesture>)>,
+    legacy_link_gestures: Vec<(crate::LinkClickGesture, Option<crate::LinkOpenAction>)>,
+    explicit_shortcuts: Vec<(ShortcutAction, Vec<String>)>,
+    raw_default_search_engine: Option<String>,
+    explicit_search_items: Vec<SearchEngineEntry>,
+    saw_tab_bar_items: bool,
+    saw_url_bar_items: bool,
+    saw_hide_downloads_when_empty: bool,
+}
+
+impl AppSettingsParser {
+    fn apply_entry(&mut self, key: &str, value: &str) {
+        if self.apply_bool_entry(key, value) || self.apply_value_entry(key, value) {
+            return;
+        }
+        if let Some(action_key) = key.strip_prefix("link_open.")
+            && let Some(action) = crate::LinkOpenAction::parse_config_key(action_key)
+        {
+            self.apply_link_open_override(action, value);
+        } else if let Some(gesture) = crate::LinkClickGesture::parse_config_key(key)
+            && let Some(opt_action) = crate::LinkOpenAction::parse_optional_config_key(value)
+        {
+            self.legacy_link_gestures.push((gesture, opt_action));
+        } else if let Some(action_key) = key.strip_prefix("shortcut.")
+            && let Some(action) = ShortcutAction::from_config_key(action_key)
+        {
+            self.apply_shortcut_override(action, value);
         }
     }
 
-    pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
-        write_atomic(path, self.serialize(), "settings.cfg.tmp")
-    }
-
-    /// Returns `true` when any setting that only takes effect on launch differs from `startup`.
-    pub fn requires_restart_vs(&self, startup: &Self) -> bool {
-        self.system_window_frame != startup.system_window_frame
-    }
-
-    pub fn parse(content: &str) -> Self {
-        let mut settings = Self::default();
-        let mut explicit_link_opens: Vec<(crate::LinkOpenAction, Vec<crate::LinkClickGesture>)> =
-            Vec::new();
-        let mut legacy_link_gestures: Vec<(
-            crate::LinkClickGesture,
-            Option<crate::LinkOpenAction>,
-        )> = Vec::new();
-        let mut explicit_shortcuts: Vec<(ShortcutAction, Vec<String>)> = Vec::new();
-        let mut raw_default_search_engine: Option<String> = None;
-        let mut explicit_search_items: Vec<SearchEngineEntry> = Vec::new();
-        let mut saw_tab_bar_items = false;
-        let mut saw_url_bar_items = false;
-        let mut saw_hide_downloads_when_empty = false;
-        for raw_line in content.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+    fn apply_bool_entry(&mut self, key: &str, value: &str) -> bool {
+        let Ok(parsed) = parse_bool(value) else {
+            return false;
+        };
+        let target = match key {
+            "address_bar_history_suggestions" => &mut self.settings.address_bar_history_suggestions,
+            "address_bar_inline_autocomplete" => &mut self.settings.address_bar_inline_autocomplete,
+            "address_bar_search_suggestions" => &mut self.settings.address_bar_search_suggestions,
+            "address_bar_search_suggestions_in_anonymous" => {
+                &mut self.settings.address_bar_search_suggestions_in_anonymous
             }
-            if let Some((key, value)) = line.split_once('=') {
-                let key = key.trim();
-                let value = value.trim();
-                if key == "language" {
-                    if let Some(lang) = Language::parse(value) {
-                        settings.language = lang;
-                    }
-                } else if key == "search_engine" {
-                    if !value.is_empty() {
-                        raw_default_search_engine = Some(value.to_string());
-                    }
-                } else if key == "search_engine.item" {
-                    if let Some(entry) = SearchEngineCatalog::parse_item_line(value) {
-                        explicit_search_items.push(entry);
-                    }
-                } else if key == "address_bar_history_suggestions"
-                    && let Ok(parsed) = parse_bool(value)
+            "animations" => &mut self.settings.animations,
+            "system_window_frame" => &mut self.settings.system_window_frame,
+            "auto_hide_tabs" => &mut self.settings.auto_hide_tabs,
+            "restore_previous_tabs" => &mut self.settings.restore_previous_tabs,
+            "unload_background_tabs_on_startup" => {
+                &mut self.settings.unload_background_tabs_on_startup
+            }
+            "defer_background_tab_media" => &mut self.settings.defer_background_tab_media,
+            "auto_load_unloaded_tabs" => &mut self.settings.auto_load_unloaded_tabs,
+            "alt_click_toggle_tab_load" => &mut self.settings.alt_click_toggle_tab_load,
+            "middle_click_close_tab" => &mut self.settings.middle_click_close_tab,
+            "tab_drag_reorder" => &mut self.settings.tab_drag_reorder,
+            "tab_bar_wheel_scroll" => &mut self.settings.tab_bar_wheel_scroll,
+            "hide_back_when_empty" => &mut self.settings.hide_back_when_empty,
+            "hide_forward_when_empty" => &mut self.settings.hide_forward_when_empty,
+            "hide_downloads_when_empty" => {
+                self.saw_hide_downloads_when_empty = true;
+                &mut self.settings.hide_downloads_when_empty
+            }
+            "ask_where_to_save_downloads" => &mut self.settings.ask_where_to_save_downloads,
+            "tab_bar_above_url_bar" => &mut self.settings.tab_bar_above_url_bar,
+            "menu_button_logo_color" => &mut self.settings.menu_button_logo_color,
+            "menu_button_logo_chevron" => &mut self.settings.menu_button_logo_chevron,
+            _ => return false,
+        };
+        *target = parsed;
+        true
+    }
+
+    fn apply_value_entry(&mut self, key: &str, value: &str) -> bool {
+        match key {
+            "language" => {
+                if let Some(lang) = Language::parse(value) {
+                    self.settings.language = lang;
+                }
+            }
+            "search_engine" => {
+                if !value.is_empty() {
+                    self.raw_default_search_engine = Some(value.to_string());
+                }
+            }
+            "search_engine.item" => {
+                if let Some(entry) = SearchEngineCatalog::parse_item_line(value) {
+                    self.explicit_search_items.push(entry);
+                }
+            }
+            "history_retention" => {
+                if let Some(parsed) = HistoryRetention::parse_config_key(value) {
+                    self.settings.history_retention = parsed;
+                }
+            }
+            "idle_unload_timeout" => {
+                if let Some(parsed) = IdleUnloadTimeout::parse_config_key(value) {
+                    self.settings.idle_unload_timeout = parsed;
+                }
+            }
+            "downloads_dir" => {
+                let trimmed = value.trim();
+                self.settings.downloads_dir =
+                    (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed));
+            }
+            "tab_bar_items" => {
+                self.settings.tab_bar_items = ToolbarItem::parse_raw_list(value);
+                self.saw_tab_bar_items = true;
+            }
+            "url_bar_items" => {
+                self.settings.url_bar_items = ToolbarItem::parse_raw_list(value);
+                self.saw_url_bar_items = true;
+            }
+            "window_controls_side" => {
+                if let Some(parsed) = WindowControlsSide::parse_config_key(value) {
+                    self.settings.window_controls_side = parsed;
+                }
+            }
+            "tab_min_width" => self.parse_tab_min_width(value),
+            "tab_max_width" => {
+                if let Ok(parsed) = value.parse::<i32>() {
+                    self.settings.tab_max_width_px = crate::num::i32_to_u16(parsed.clamp(
+                        i32::from(TAB_MAX_WIDTH_LOWER_PX),
+                        i32::from(TAB_MAX_WIDTH_UPPER_PX),
+                    ));
+                }
+            }
+            "tab_audio_icon_position" => {
+                if let Some(parsed) = TabAudioIconPosition::parse_config_key(value) {
+                    self.settings.tab_audio_icon_position = parsed;
+                }
+            }
+            "menu_button_icon" => {
+                if let Some(parsed) = MenuButtonIcon::parse_config_key(value) {
+                    self.settings.menu_button_icon = parsed;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn parse_tab_min_width(&mut self, value: &str) {
+        if value.eq_ignore_ascii_case("auto") {
+            self.settings.tab_min_width = TabMinWidth::Auto;
+        } else if value.eq_ignore_ascii_case("fixed")
+            || value.eq_ignore_ascii_case("max")
+            || value.eq_ignore_ascii_case("no_shrink")
+        {
+            self.settings.tab_min_width = TabMinWidth::Fixed;
+        } else if let Ok(parsed) = value.parse::<i32>() {
+            self.settings.tab_min_width = if parsed <= 0 {
+                TabMinWidth::Auto
+            } else {
+                TabMinWidth::Px(crate::num::i32_to_u16(parsed.clamp(
+                    i32::from(TAB_MIN_WIDTH_LOWER_PX),
+                    i32::from(TAB_MIN_WIDTH_UPPER_PX),
+                )))
+            };
+        }
+    }
+
+    fn apply_link_open_override(&mut self, action: crate::LinkOpenAction, value: &str) {
+        let mut parsed_list = Vec::new();
+        let trimmed_val = value.trim();
+        if !trimmed_val.is_empty() && !trimmed_val.eq_ignore_ascii_case("none") {
+            for part in trimmed_val.split('|') {
+                if let Some(gesture) = crate::LinkClickGesture::parse_token(part)
+                    && !parsed_list.contains(&gesture)
                 {
-                    settings.address_bar_history_suggestions = parsed;
-                } else if key == "address_bar_inline_autocomplete"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.address_bar_inline_autocomplete = parsed;
-                } else if key == "address_bar_search_suggestions"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.address_bar_search_suggestions = parsed;
-                } else if key == "address_bar_search_suggestions_in_anonymous"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.address_bar_search_suggestions_in_anonymous = parsed;
-                } else if key == "animations"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.animations = parsed;
-                } else if key == "system_window_frame"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.system_window_frame = parsed;
-                } else if key == "auto_hide_tabs"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.auto_hide_tabs = parsed;
-                } else if key == "restore_previous_tabs"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.restore_previous_tabs = parsed;
-                } else if key == "unload_background_tabs_on_startup"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.unload_background_tabs_on_startup = parsed;
-                } else if key == "defer_background_tab_media"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.defer_background_tab_media = parsed;
-                } else if key == "history_retention"
-                    && let Some(parsed) = HistoryRetention::parse_config_key(value)
-                {
-                    settings.history_retention = parsed;
-                } else if key == "auto_load_unloaded_tabs"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.auto_load_unloaded_tabs = parsed;
-                } else if key == "idle_unload_timeout"
-                    && let Some(parsed) = IdleUnloadTimeout::parse_config_key(value)
-                {
-                    settings.idle_unload_timeout = parsed;
-                } else if key == "alt_click_toggle_tab_load"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.alt_click_toggle_tab_load = parsed;
-                } else if key == "middle_click_close_tab"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.middle_click_close_tab = parsed;
-                } else if key == "tab_drag_reorder"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.tab_drag_reorder = parsed;
-                } else if key == "tab_bar_wheel_scroll"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.tab_bar_wheel_scroll = parsed;
-                } else if key == "hide_back_when_empty"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.hide_back_when_empty = parsed;
-                } else if key == "hide_forward_when_empty"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.hide_forward_when_empty = parsed;
-                } else if key == "hide_downloads_when_empty"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.hide_downloads_when_empty = parsed;
-                    saw_hide_downloads_when_empty = true;
-                } else if key == "downloads_dir" {
-                    let trimmed = value.trim();
-                    settings.downloads_dir = if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(std::path::PathBuf::from(trimmed))
-                    };
-                } else if key == "ask_where_to_save_downloads"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.ask_where_to_save_downloads = parsed;
-                } else if key == "tab_bar_items" {
-                    settings.tab_bar_items = ToolbarItem::parse_raw_list(value);
-                    saw_tab_bar_items = true;
-                } else if key == "url_bar_items" {
-                    settings.url_bar_items = ToolbarItem::parse_raw_list(value);
-                    saw_url_bar_items = true;
-                } else if key == "tab_bar_above_url_bar"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.tab_bar_above_url_bar = parsed;
-                } else if key == "window_controls_side"
-                    && let Some(parsed) = WindowControlsSide::parse_config_key(value)
-                {
-                    settings.window_controls_side = parsed;
-                } else if key == "tab_min_width" {
-                    if value.eq_ignore_ascii_case("auto") {
-                        settings.tab_min_width = TabMinWidth::Auto;
-                    } else if value.eq_ignore_ascii_case("fixed")
-                        || value.eq_ignore_ascii_case("max")
-                        || value.eq_ignore_ascii_case("no_shrink")
-                    {
-                        settings.tab_min_width = TabMinWidth::Fixed;
-                    } else if let Ok(parsed) = value.parse::<i32>() {
-                        settings.tab_min_width =
-                            if parsed <= 0 {
-                                TabMinWidth::Auto
-                            } else {
-                                TabMinWidth::Px(parsed.clamp(
-                                    TAB_MIN_WIDTH_LOWER_PX as i32,
-                                    TAB_MIN_WIDTH_UPPER_PX as i32,
-                                ) as u16)
-                            };
-                    }
-                } else if key == "tab_max_width"
-                    && let Ok(parsed) = value.parse::<i32>()
-                {
-                    settings.tab_max_width_px = parsed
-                        .clamp(TAB_MAX_WIDTH_LOWER_PX as i32, TAB_MAX_WIDTH_UPPER_PX as i32)
-                        as u16;
-                } else if key == "tab_audio_icon_position"
-                    && let Some(parsed) = TabAudioIconPosition::parse_config_key(value)
-                {
-                    settings.tab_audio_icon_position = parsed;
-                } else if key == "menu_button_icon"
-                    && let Some(parsed) = MenuButtonIcon::parse_config_key(value)
-                {
-                    settings.menu_button_icon = parsed;
-                } else if key == "menu_button_logo_color"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.menu_button_logo_color = parsed;
-                } else if key == "menu_button_logo_chevron"
-                    && let Ok(parsed) = parse_bool(value)
-                {
-                    settings.menu_button_logo_chevron = parsed;
-                } else if let Some(action_key) = key.strip_prefix("link_open.")
-                    && let Some(action) = crate::LinkOpenAction::parse_config_key(action_key)
-                {
-                    let mut parsed_list = Vec::new();
-                    let trimmed_val = value.trim();
-                    if !trimmed_val.is_empty() && !trimmed_val.eq_ignore_ascii_case("none") {
-                        for part in trimmed_val.split('|') {
-                            if let Some(gesture) = crate::LinkClickGesture::parse_token(part)
-                                && !parsed_list.contains(&gesture)
-                            {
-                                parsed_list.push(gesture);
-                            }
-                        }
-                    }
-                    if let Some((_, existing)) =
-                        explicit_link_opens.iter_mut().find(|(a, _)| *a == action)
-                    {
-                        *existing = parsed_list;
-                    } else {
-                        explicit_link_opens.push((action, parsed_list));
-                    }
-                } else if let Some(gesture) = crate::LinkClickGesture::parse_config_key(key)
-                    && let Some(opt_action) =
-                        crate::LinkOpenAction::parse_optional_config_key(value)
-                {
-                    legacy_link_gestures.push((gesture, opt_action));
-                } else if let Some(action_key) = key.strip_prefix("shortcut.")
-                    && let Some(action) = ShortcutAction::from_config_key(action_key)
-                {
-                    let mut parsed_list = Vec::new();
-                    for part in split_shortcut_list(value) {
-                        if let Some(canonical) = parse_browser_shortcut(part)
-                            && !parsed_list.contains(&canonical)
-                        {
-                            parsed_list.push(canonical);
-                        }
-                    }
-                    if let Some((_, existing)) =
-                        explicit_shortcuts.iter_mut().find(|(a, _)| *a == action)
-                    {
-                        *existing = parsed_list;
-                    } else {
-                        explicit_shortcuts.push((action, parsed_list));
-                    }
+                    parsed_list.push(gesture);
                 }
             }
         }
-        if saw_tab_bar_items || saw_url_bar_items {
+        if let Some((_, existing)) = self
+            .explicit_link_opens
+            .iter_mut()
+            .find(|(a, _)| *a == action)
+        {
+            *existing = parsed_list;
+        } else {
+            self.explicit_link_opens.push((action, parsed_list));
+        }
+    }
+
+    fn apply_shortcut_override(&mut self, action: ShortcutAction, value: &str) {
+        let mut parsed_list = Vec::new();
+        for part in split_shortcut_list(value) {
+            if let Some(canonical) = parse_browser_shortcut(part)
+                && !parsed_list.contains(&canonical)
+            {
+                parsed_list.push(canonical);
+            }
+        }
+        if let Some((_, existing)) = self
+            .explicit_shortcuts
+            .iter_mut()
+            .find(|(a, _)| *a == action)
+        {
+            *existing = parsed_list;
+        } else {
+            self.explicit_shortcuts.push((action, parsed_list));
+        }
+    }
+
+    fn finish(mut self) -> AppSettings {
+        if self.saw_tab_bar_items || self.saw_url_bar_items {
             const LEGACY_DEFAULT_URL_BAR: [ToolbarItem; 6] = [
                 ToolbarItem::Back,
                 ToolbarItem::Forward,
@@ -612,44 +591,94 @@ impl AppSettings {
                 ToolbarItem::Menu,
                 ToolbarItem::Spacer,
             ];
-            if !saw_hide_downloads_when_empty
-                && settings.url_bar_items == LEGACY_DEFAULT_URL_BAR
-                && !settings.tab_bar_items.contains(&ToolbarItem::Downloads)
+            if !self.saw_hide_downloads_when_empty
+                && self.settings.url_bar_items == LEGACY_DEFAULT_URL_BAR
+                && !self
+                    .settings
+                    .tab_bar_items
+                    .contains(&ToolbarItem::Downloads)
             {
-                settings.url_bar_items = ToolbarItem::default_order();
+                self.settings.url_bar_items = ToolbarItem::default_order();
             }
-            ToolbarItem::reconcile_panels(&mut settings.tab_bar_items, &mut settings.url_bar_items);
-        }
-        if let TabMinWidth::Px(min_px) = settings.tab_min_width
-            && settings.tab_max_width_px < min_px
-        {
-            settings.tab_max_width_px = min_px;
-        }
-        if !explicit_link_opens.is_empty() {
-            settings.link_clicks =
-                crate::LinkClickBindings::from_explicit_overrides(&explicit_link_opens);
-        } else if !legacy_link_gestures.is_empty() {
-            for (gesture, opt_action) in legacy_link_gestures {
-                settings.link_clicks.set_action(gesture, opt_action);
-            }
-        }
-        if !explicit_shortcuts.is_empty() {
-            settings.shortcuts = ShortcutBindings::from_explicit_overrides(&explicit_shortcuts);
-        }
-        if !explicit_search_items.is_empty() {
-            settings.search_engines = SearchEngineCatalog::from_serialized_items(
-                explicit_search_items,
-                raw_default_search_engine.as_deref(),
+            ToolbarItem::reconcile_panels(
+                &mut self.settings.tab_bar_items,
+                &mut self.settings.url_bar_items,
             );
-        } else if let Some(ref raw_key) = raw_default_search_engine
+        }
+        if let TabMinWidth::Px(min_px) = self.settings.tab_min_width
+            && self.settings.tab_max_width_px < min_px
+        {
+            self.settings.tab_max_width_px = min_px;
+        }
+        if !self.explicit_link_opens.is_empty() {
+            self.settings.link_clicks =
+                crate::LinkClickBindings::from_explicit_overrides(&self.explicit_link_opens);
+        } else if !self.legacy_link_gestures.is_empty() {
+            for (gesture, opt_action) in self.legacy_link_gestures {
+                self.settings.link_clicks.set_action(gesture, opt_action);
+            }
+        }
+        if !self.explicit_shortcuts.is_empty() {
+            self.settings.shortcuts =
+                ShortcutBindings::from_explicit_overrides(&self.explicit_shortcuts);
+        }
+        if !self.explicit_search_items.is_empty() {
+            self.settings.search_engines = SearchEngineCatalog::from_serialized_items(
+                self.explicit_search_items,
+                self.raw_default_search_engine.as_deref(),
+            );
+        } else if let Some(ref raw_key) = self.raw_default_search_engine
             && let Some(preset) = SearchEngine::parse_config_key(raw_key)
         {
-            settings.search_engines = SearchEngineCatalog::with_builtin_default(preset);
+            self.settings.search_engines = SearchEngineCatalog::with_builtin_default(preset);
         }
-        settings
+        self.settings
+    }
+}
+
+impl AppSettings {
+    #[must_use]
+    pub fn load_from_file(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(content) => Self::parse(&content),
+            Err(_) => Self::default(),
+        }
     }
 
+    /// Persists the application settings atomically to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing the settings file to `path` fails.
+    pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
+        write_atomic(path, self.serialize(), "settings.cfg.tmp")
+    }
+
+    /// Returns `true` when any setting that only takes effect on launch differs from `startup`.
+    #[must_use]
+    pub fn requires_restart_vs(&self, startup: &Self) -> bool {
+        self.system_window_frame != startup.system_window_frame
+    }
+
+    #[must_use]
+    pub fn parse(content: &str) -> Self {
+        let mut parser = AppSettingsParser::default();
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((key, value)) = line.split_once('=') {
+                parser.apply_entry(key.trim(), value.trim());
+            }
+        }
+        parser.finish()
+    }
+
+    #[must_use]
     pub fn serialize(&self) -> String {
+        use std::fmt::Write as _;
+
         let min_str = match self.tab_min_width {
             TabMinWidth::Auto => "auto".to_string(),
             TabMinWidth::Fixed => "fixed".to_string(),
@@ -658,8 +687,7 @@ impl AppSettings {
         let downloads_dir_str = self
             .downloads_dir
             .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|p| p.to_string_lossy().into_owned());
         let mut out = format!(
             "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
             self.language.code(),
@@ -697,7 +725,6 @@ impl AppSettings {
             self.menu_button_logo_color,
             self.menu_button_logo_chevron,
         );
-        use std::fmt::Write as _;
         for entry in self.search_engines.entries() {
             let _ = writeln!(
                 out,
@@ -984,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_settings_text() {
+    fn round_trips_english_enabled_settings_text() {
         let en_enabled = AppSettings {
             language: Language::English,
             search_engines: super::SearchEngineCatalog::with_builtin_default(
@@ -1034,7 +1061,10 @@ mod tests {
         assert!(en_text.contains("hide_back_when_empty = true\n"));
         assert!(en_text.contains("hide_forward_when_empty = false\n"));
         assert_eq!(AppSettings::parse(&en_text), en_enabled);
+    }
 
+    #[test]
+    fn round_trips_russian_disabled_settings_text() {
         let ru_disabled = AppSettings {
             language: Language::Russian,
             search_engines: super::SearchEngineCatalog::with_builtin_default(
@@ -1309,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_bindings_support_multi_keys_conflict_guard_steal_reset_and_comma_serialization() {
+    fn shortcut_bindings_support_defaults_conflict_guard_steal_and_reset() {
         use super::{ShortcutAction, ShortcutBindings};
 
         let mut bindings = ShortcutBindings::default();
@@ -1383,7 +1413,13 @@ mod tests {
             bindings.shortcuts_for(ShortcutAction::DuplicateTab),
             [] as [String; 0]
         );
+    }
 
+    #[test]
+    fn shortcut_bindings_support_force_steal_and_action_reset() {
+        use super::{ShortcutAction, ShortcutBindings};
+
+        let mut bindings = ShortcutBindings::default();
         // Confirming replacement (force_steal = true) moves Ctrl+T from NewTab to DuplicateTab.
         assert_eq!(
             bindings.assign_shortcut(ShortcutAction::DuplicateTab, None, "Ctrl+T", true),
@@ -1400,7 +1436,7 @@ mod tests {
         assert!(!bindings.is_action_default(ShortcutAction::NewTab));
         assert!(!bindings.is_all_default());
 
-        // Appending a second shortcut to DuplicateTab works; replacing index 0 updates in place.
+        // Appending a second shortcut to DuplicateTab works; resetting NewTab detects conflict unless force_steal.
         assert_eq!(
             bindings.assign_shortcut(ShortcutAction::DuplicateTab, None, "Ctrl+Shift+D", false),
             Ok(())
@@ -1409,8 +1445,6 @@ mod tests {
             bindings.shortcuts_for(ShortcutAction::DuplicateTab),
             &["ctrl+t".to_string(), "ctrl+shift+d".to_string()]
         );
-
-        // Resetting NewTab detects conflict with DuplicateTab unless force_steal is true.
         assert_eq!(
             bindings.reset_action(ShortcutAction::NewTab, false),
             Err(("ctrl+t".to_string(), ShortcutAction::DuplicateTab))
@@ -1425,8 +1459,19 @@ mod tests {
             &["ctrl+shift+d".to_string()]
         );
 
-        // Removing a chip and round-tripping through settings.cfg preserves empty bindings
-        // as well as comma keys (`Ctrl+,`) and multi-key bindings (`Ctrl+R | F5`).
+        bindings.reset_all();
+        assert!(bindings.is_all_default());
+    }
+
+    #[test]
+    fn shortcut_bindings_round_trip_empty_multi_key_and_comma_serialization() {
+        use super::{ShortcutAction, ShortcutBindings};
+
+        let mut bindings = ShortcutBindings::default();
+        assert_eq!(
+            bindings.assign_shortcut(ShortcutAction::DuplicateTab, None, "Ctrl+Shift+D", false),
+            Ok(())
+        );
         assert!(bindings.remove_shortcut_at(ShortcutAction::CloseTab, 0));
         assert_eq!(
             bindings.shortcuts_for(ShortcutAction::CloseTab),
@@ -1439,7 +1484,7 @@ mod tests {
         );
 
         let settings = AppSettings {
-            shortcuts: bindings.clone(),
+            shortcuts: bindings,
             ..AppSettings::default()
         };
         let text = settings.serialize();
@@ -1455,8 +1500,7 @@ mod tests {
             text.contains("shortcut.reload_tab_ignore_cache = Ctrl+Shift+R | Ctrl+F5\n"),
             "serialized text:\n{text}"
         );
-        let reparsed = AppSettings::parse(&text);
-        assert_eq!(reparsed, settings);
+        assert_eq!(AppSettings::parse(&text), settings);
 
         // Hand-edited comma-separated multi-shortcuts alongside `Ctrl+,` parse cleanly too,
         // and claiming a default shortcut on another action steals it from the untouched default.
@@ -1482,23 +1526,22 @@ mod tests {
                 .is_empty(),
             "explicitly claiming Ctrl+T in settings.cfg must unbind it from untouched NewTab default"
         );
-
-        bindings.reset_all();
-        assert!(bindings.is_all_default());
     }
 
     #[test]
     fn shortcut_actions_group_cleanly_into_tabs_pages_navigation_and_window() {
-        use crate::i18n::Language;
         use crate::shortcuts::{ShortcutAction, ShortcutGroup};
 
-        let tabs: Vec<ShortcutAction> = ShortcutAction::ALL
-            .iter()
-            .copied()
-            .filter(|a| a.group() == ShortcutGroup::Tabs)
-            .collect();
+        let in_group = |group: ShortcutGroup| -> Vec<ShortcutAction> {
+            ShortcutAction::ALL
+                .iter()
+                .copied()
+                .filter(|a| a.group() == group)
+                .collect()
+        };
+
         assert_eq!(
-            tabs,
+            in_group(ShortcutGroup::Tabs),
             vec![
                 ShortcutAction::NewTab,
                 ShortcutAction::NewTabLeft,
@@ -1521,14 +1564,8 @@ mod tests {
                 ShortcutAction::CloseTabsToRight,
             ]
         );
-
-        let pages: Vec<ShortcutAction> = ShortcutAction::ALL
-            .iter()
-            .copied()
-            .filter(|a| a.group() == ShortcutGroup::Pages)
-            .collect();
         assert_eq!(
-            pages,
+            in_group(ShortcutGroup::Pages),
             vec![
                 ShortcutAction::ReloadTab,
                 ShortcutAction::ReloadTabIgnoreCache,
@@ -1538,14 +1575,8 @@ mod tests {
                 ShortcutAction::ResetZoom,
             ]
         );
-
-        let nav: Vec<ShortcutAction> = ShortcutAction::ALL
-            .iter()
-            .copied()
-            .filter(|a| a.group() == ShortcutGroup::Navigation)
-            .collect();
         assert_eq!(
-            nav,
+            in_group(ShortcutGroup::Navigation),
             vec![
                 ShortcutAction::GoBack,
                 ShortcutAction::GoForward,
@@ -1556,14 +1587,8 @@ mod tests {
                 ShortcutAction::OpenSettings,
             ]
         );
-
-        let win: Vec<ShortcutAction> = ShortcutAction::ALL
-            .iter()
-            .copied()
-            .filter(|a| a.group() == ShortcutGroup::Window)
-            .collect();
         assert_eq!(
-            win,
+            in_group(ShortcutGroup::Window),
             vec![
                 ShortcutAction::ToggleFullscreen,
                 ShortcutAction::NewWindow,
@@ -1573,12 +1598,7 @@ mod tests {
                 ShortcutAction::ExitApp,
             ]
         );
-
-        let numbered: Vec<ShortcutAction> = ShortcutAction::ALL
-            .iter()
-            .copied()
-            .filter(|a| a.group() == ShortcutGroup::NumberedTabs)
-            .collect();
+        let numbered = in_group(ShortcutGroup::NumberedTabs);
         assert_eq!(numbered.len(), 9);
         assert_eq!(numbered[0], ShortcutAction::SelectTab1);
         assert_eq!(numbered[8], ShortcutAction::SelectLastTab);
@@ -1604,6 +1624,11 @@ mod tests {
                 ShortcutGroup::Window,
             ]
         );
+    }
+
+    #[test]
+    fn shortcut_group_and_zoom_wheel_labels_are_localized() {
+        use crate::i18n::Language;
 
         let en = Language::English.strings();
         let ru = Language::Russian.strings();

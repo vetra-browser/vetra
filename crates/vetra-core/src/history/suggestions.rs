@@ -54,6 +54,7 @@ pub(super) fn canonical_dedup_key(url: &str) -> String {
     trimmed.to_string()
 }
 
+#[must_use]
 pub fn format_suggestion_display_url(url: &str) -> String {
     let trimmed = url.trim();
     let (scheme, rest) = strip_scheme(trimmed);
@@ -146,6 +147,8 @@ impl BrowsingHistory {
         raw_query: &str,
         max_results: usize,
     ) -> Vec<HistorySuggestion> {
+        type SuggestionRankKey = (u8, u8, u32, i64, usize);
+
         if max_results == 0 {
             return Vec::new();
         }
@@ -180,7 +183,6 @@ impl BrowsingHistory {
                 });
         }
 
-        type SuggestionRankKey = (u8, u8, u32, i64, usize);
         let mut ranked: Vec<(SuggestionRankKey, HistorySuggestion)> = aggregated
             .into_values()
             .map(|agg| {
@@ -222,10 +224,7 @@ fn suffix_after_case_insensitive_prefix<'a>(candidate: &'a str, typed: &str) -> 
             return None;
         }
     }
-    let next_byte = cand_chars
-        .next()
-        .map(|(idx, _)| idx)
-        .unwrap_or(candidate.len());
+    let next_byte = cand_chars.next().map_or(candidate.len(), |(idx, _)| idx);
     Some(&candidate[next_byte..])
 }
 

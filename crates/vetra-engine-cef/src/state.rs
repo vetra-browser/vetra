@@ -187,6 +187,10 @@ pub(crate) enum EngineOp {
     },
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "tracks independent CEF main-frame loading and navigation capability flags"
+)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TabLoadTracker {
     pub(crate) pending_main_commit: bool,
@@ -204,7 +208,7 @@ impl TabLoadTracker {
 
 /// Duration to keep an outgoing live tab's child HWND visible underneath the newly
 /// activated `HWND_TOP` tab while Chromium's GPU process (`viz`) processes `WasShown`
-/// and commits the incoming tab's DirectComposition visual.
+/// and commits the incoming tab's `DirectComposition` visual.
 pub(crate) const TAB_SWITCH_HIDE_GRACE: std::time::Duration = std::time::Duration::from_millis(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,6 +328,10 @@ pub(crate) fn trigger_ui_work(sched: Option<UiWorkScheduler>) {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "central CEF runtime state holding independent lifecycle and preference flags"
+)]
 pub(crate) struct SharedState {
     pub(crate) shutting_down: bool,
     pub(crate) ui_work_scheduler: Option<UiWorkScheduler>,

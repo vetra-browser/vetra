@@ -1,17 +1,90 @@
 #[cfg(all(feature = "cef", target_os = "windows"))]
-#[test]
-fn downloads_file_persists_history_and_opens_downloads_page_in_cef() {
-    use crate::common::{
-        LocalHttpServer, SmokeWorkDir, VetraSession, assert_no_fatal_logs,
-        find_cef_widget_child_hwnd, find_live_gpui_window_hwnd, lock_live_smoke, pump_window_paint,
-        read_window_title,
-    };
-    use std::time::{Duration, Instant};
-    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+use crate::common::{
+    LocalHttpServer, SmokeWorkDir, VetraSession, assert_no_fatal_logs, find_all_gpui_window_hwnds,
+    find_cef_widget_child_hwnd, find_live_gpui_window_hwnd, is_closing_or_removed_gpui_hwnd,
+    lock_live_smoke, post_left_click, pump_window_paint, read_window_title,
+};
+#[cfg(all(feature = "cef", target_os = "windows"))]
+use std::io::{Read, Write};
+#[cfg(all(feature = "cef", target_os = "windows"))]
+use std::net::{Shutdown, TcpListener, TcpStream};
+#[cfg(all(feature = "cef", target_os = "windows"))]
+use std::path::{Path, PathBuf};
+#[cfg(all(feature = "cef", target_os = "windows"))]
+use std::sync::Arc;
+#[cfg(all(feature = "cef", target_os = "windows"))]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(all(feature = "cef", target_os = "windows"))]
+use std::time::{Duration, Instant};
+#[cfg(all(feature = "cef", target_os = "windows"))]
+use windows_sys::Win32::Foundation::{HWND, RECT};
+#[cfg(all(feature = "cef", target_os = "windows"))]
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindowVisible};
 
-    let _live_guard = lock_live_smoke();
-    let payload = b"vetra-download-smoke-payload-42";
-    let server = LocalHttpServer::start_with_request(move |target, _req| {
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn wait_initial_cef_window(session: &mut VetraSession, timeout: Duration) -> (HWND, HWND) {
+    let pid = session.pid();
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        assert!(
+            session.is_running(),
+            "vetra exited prematurely before CEF child HWND appeared"
+        );
+        if session.stdout().contains("GPUI window opened") {
+            let parent = find_live_gpui_window_hwnd(pid);
+            let child = find_cef_widget_child_hwnd(parent);
+            if !child.is_null() {
+                return (parent, child);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    (std::ptr::null_mut(), std::ptr::null_mut())
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn wait_file_bytes_equal(
+    gpui_hwnd: HWND,
+    path: &Path,
+    expected: &[u8],
+    timeout: Duration,
+) -> Vec<u8> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        pump_window_paint(gpui_hwnd);
+        if let Ok(bytes) = std::fs::read(path)
+            && bytes == expected
+        {
+            return bytes;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    Vec::new()
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn wait_downloads_cfg_entry(
+    gpui_hwnd: HWND,
+    work_dir: &SmokeWorkDir,
+    filename: &str,
+    state: &str,
+    timeout: Duration,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        pump_window_paint(gpui_hwnd);
+        let raw = work_dir.read_profile("downloads.cfg");
+        if raw.contains(filename) && raw.contains(state) {
+            return raw;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    String::new()
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn start_single_download_server(payload: &'static [u8]) -> LocalHttpServer {
+    LocalHttpServer::start_with_request(move |target, _req| {
         if target == "/download/smoke-report.txt" {
             (
                 "200 OK",
@@ -30,7 +103,31 @@ fn downloads_file_persists_history_and_opens_downloads_page_in_cef() {
                 b"<!doctype html><title>Download Host</title><p>Ready</p>".to_vec(),
             )
         }
-    });
+    })
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn wait_downloads_page_ready(gpui_hwnd: HWND, cef_hwnd: HWND, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        pump_window_paint(gpui_hwnd);
+        if read_window_title(gpui_hwnd).contains("Downloads")
+            && unsafe { IsWindowVisible(cef_hwnd) == 0 }
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn downloads_file_persists_history_and_opens_downloads_page_in_cef() {
+    const PAYLOAD: &[u8] = b"vetra-download-smoke-payload-42";
+
+    let _live_guard = lock_live_smoke();
+    let server = start_single_download_server(PAYLOAD);
 
     let work_dir = SmokeWorkDir::new("downloads-cef");
     let downloads_dir = work_dir.root().join("downloads");
@@ -49,33 +146,12 @@ fn downloads_file_persists_history_and_opens_downloads_page_in_cef() {
         &[],
         &[("VETRA_TEST_AUTO_SAVE_DIR", downloads_dir_str.as_str())],
     );
-    let pid = session.pid();
-
-    let ready_deadline = Instant::now() + Duration::from_secs(12);
-    let mut gpui_hwnd = std::ptr::null_mut();
-    let mut cef_hwnd = std::ptr::null_mut();
-    while Instant::now() < ready_deadline {
-        assert!(
-            session.is_running(),
-            "vetra exited prematurely before CEF child HWND appeared"
-        );
-        if session.stdout().contains("GPUI window opened") {
-            let parent = find_live_gpui_window_hwnd(pid);
-            let child = find_cef_widget_child_hwnd(parent);
-            if !child.is_null() {
-                gpui_hwnd = parent;
-                cef_hwnd = child;
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(80));
-    }
+    let (gpui_hwnd, cef_hwnd) = wait_initial_cef_window(&mut session, Duration::from_secs(12));
     assert!(
         !gpui_hwnd.is_null() && !cef_hwnd.is_null(),
         "expected initial GPUI window and live CEF child HWND"
     );
 
-    // 1. Trigger a real CEF attachment download from our local HTTP server.
     let download_url = server.url("/download/smoke-report.txt");
     work_dir.write_profile(
         "init.js",
@@ -88,34 +164,20 @@ fn downloads_file_persists_history_and_opens_downloads_page_in_cef() {
         "expected init.js to trigger download navigation"
     );
 
-    let downloaded_file = downloads_dir.join("smoke-report.txt");
-    let file_deadline = Instant::now() + Duration::from_secs(10);
-    let mut downloaded_bytes = Vec::new();
-    while Instant::now() < file_deadline {
-        pump_window_paint(gpui_hwnd);
-        if let Ok(bytes) = std::fs::read(&downloaded_file)
-            && bytes == payload
-        {
-            downloaded_bytes = bytes;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(80));
-    }
+    let downloaded_bytes = wait_file_bytes_equal(
+        gpui_hwnd,
+        &downloads_dir.join("smoke-report.txt"),
+        PAYLOAD,
+        Duration::from_secs(10),
+    );
+    let downloads_cfg = wait_downloads_cfg_entry(
+        gpui_hwnd,
+        &work_dir,
+        "smoke-report.txt",
+        "completed",
+        Duration::from_secs(5),
+    );
 
-    // 2. Wait for downloads.cfg to persist the completed download record.
-    let cfg_deadline = Instant::now() + Duration::from_secs(5);
-    let mut downloads_cfg = String::new();
-    while Instant::now() < cfg_deadline {
-        pump_window_paint(gpui_hwnd);
-        let raw = work_dir.read_profile("downloads.cfg");
-        if raw.contains("smoke-report.txt") && raw.contains("completed") {
-            downloads_cfg = raw;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(80));
-    }
-
-    // 3. Open `vetra://downloads` and verify CEF child HWND hides and title updates.
     work_dir.write_profile(
         "init.js",
         "vetra.tabs.open(\"vetra://downloads\");\nvetra.log(\"smoke-opened-downloads-page\");\n",
@@ -124,24 +186,12 @@ fn downloads_file_persists_history_and_opens_downloads_page_in_cef() {
         session.wait_for_log("smoke-opened-downloads-page", Duration::from_secs(4)),
         "expected init.js to open vetra://downloads"
     );
-
-    let page_deadline = Instant::now() + Duration::from_secs(4);
-    let mut downloads_page_ready = false;
-    while Instant::now() < page_deadline {
-        pump_window_paint(gpui_hwnd);
-        let title = read_window_title(gpui_hwnd);
-        let cef_hidden = unsafe { IsWindowVisible(cef_hwnd) == 0 };
-        if title.contains("Downloads") && cef_hidden {
-            downloads_page_ready = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let downloads_page_ready =
+        wait_downloads_page_ready(gpui_hwnd, cef_hwnd, Duration::from_secs(4));
 
     let (stdout, stderr) = session.finish_and_read_logs();
-
     assert_eq!(
-        downloaded_bytes, payload,
+        downloaded_bytes, PAYLOAD,
         "expected CEF to save smoke-report.txt with exact payload\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
@@ -156,269 +206,273 @@ fn downloads_file_persists_history_and_opens_downloads_page_in_cef() {
 }
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
-#[test]
-fn downloads_pause_resume_cancel_retry_and_interrupted_resume_in_cef() {
-    use crate::common::{
-        SmokeWorkDir, VetraSession, assert_no_fatal_logs, find_all_gpui_window_hwnds,
-        find_cef_widget_child_hwnd, find_live_gpui_window_hwnd, is_closing_or_removed_gpui_hwnd,
-        lock_live_smoke, post_left_click, pump_window_paint,
-    };
-    use std::io::{Read, Write};
-    use std::net::{Shutdown, TcpListener};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
-    use windows_sys::Win32::Foundation::{HWND, RECT};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindowVisible};
+fn deterministic_bytes(seed: u8, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| {
+            seed.wrapping_add(u8::try_from((i.wrapping_mul(31) ^ (i >> 5)) & 0xFF).unwrap_or(0))
+        })
+        .collect()
+}
 
-    let _live_guard = lock_live_smoke();
-
-    fn deterministic_bytes(seed: u8, len: usize) -> Vec<u8> {
-        (0..len)
-            .map(|i| seed.wrapping_add((i.wrapping_mul(31) ^ (i >> 5)) as u8))
-            .collect()
-    }
-
-    fn parse_range_start(req: &str) -> Option<usize> {
-        for line in req.lines() {
-            if let Some((name, val)) = line.split_once(':')
-                && name.trim().eq_ignore_ascii_case("range")
-                && let Some(spec) = val.trim().strip_prefix("bytes=")
-                && let Some((start_str, _)) = spec.split_once('-')
-                && let Ok(start) = start_str.trim().parse::<usize>()
-            {
-                return Some(start);
-            }
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn parse_range_start(req: &str) -> Option<usize> {
+    for line in req.lines() {
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("range")
+            && let Some(spec) = val.trim().strip_prefix("bytes=")
+            && let Some((start_str, _)) = spec.split_once('-')
+            && let Ok(start) = start_str.trim().parse::<usize>()
+        {
+            return Some(start);
         }
-        None
     }
+    None
+}
 
-    let slow_payload = Arc::new(deterministic_bytes(0x11, 512 * 1024));
-    let cancel_payload = Arc::new(deterministic_bytes(0x42, 128 * 1024));
-    let interrupt_payload = Arc::new(deterministic_bytes(0x7A, 256 * 1024));
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[derive(Clone)]
+struct StreamServerState {
+    slow_payload: Arc<Vec<u8>>,
+    cancel_payload: Arc<Vec<u8>>,
+    interrupt_payload: Arc<Vec<u8>>,
+    slow_release: Arc<AtomicBool>,
+    cancel_attempts: Arc<AtomicUsize>,
+    interrupt_attempts: Arc<AtomicUsize>,
+    interrupt_allow_resume: Arc<AtomicBool>,
+    interrupt_saw_range: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
 
-    let slow_release = Arc::new(AtomicBool::new(false));
-    let cancel_attempts = Arc::new(AtomicUsize::new(0));
-    let interrupt_attempts = Arc::new(AtomicUsize::new(0));
-    let interrupt_allow_resume = Arc::new(AtomicBool::new(false));
-    let interrupt_saw_range = Arc::new(AtomicBool::new(false));
-    let server_stop = Arc::new(AtomicBool::new(false));
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn serve_slow_resume(
+    stream: &mut TcpStream,
+    state: &StreamServerState,
+    range_start: Option<usize>,
+) {
+    let total = state.slow_payload.len();
+    let start = range_start.unwrap_or(0).min(total);
+    let remaining = total - start;
+    let header = if start > 0 {
+        format!(
+            "HTTP/1.1 206 Partial Content\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=\"slow-resume.bin\"\r\n\
+             Accept-Ranges: bytes\r\n\
+             ETag: \"slow-resume-v1\"\r\n\
+             Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
+             Content-Range: bytes {start}-{}/{total}\r\n\
+             Content-Length: {remaining}\r\n\
+             Connection: close\r\n\r\n",
+            total - 1
+        )
+    } else {
+        format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=\"slow-resume.bin\"\r\n\
+             Accept-Ranges: bytes\r\n\
+             ETag: \"slow-resume-v1\"\r\n\
+             Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
+             Content-Length: {total}\r\n\
+             Connection: close\r\n\r\n"
+        )
+    };
+    if stream.write_all(header.as_bytes()).is_err() {
+        return;
+    }
+    let mut pos = start;
+    let initial_end = (pos + 64 * 1024).min(total);
+    if stream
+        .write_all(&state.slow_payload[pos..initial_end])
+        .is_err()
+    {
+        return;
+    }
+    let _ = stream.flush();
+    pos = initial_end;
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind streaming download server");
-    listener
-        .set_nonblocking(true)
-        .expect("set listener nonblocking");
-    let port = listener.local_addr().expect("local_addr").port();
+    while pos < total && !state.stop.load(Ordering::Relaxed) {
+        if state.slow_release.load(Ordering::Acquire) {
+            let _ = stream.write_all(&state.slow_payload[pos..]);
+            let _ = stream.flush();
+            break;
+        }
+        let next = (pos + 4096).min(total);
+        if stream.write_all(&state.slow_payload[pos..next]).is_err() {
+            break;
+        }
+        let _ = stream.flush();
+        pos = next;
+        std::thread::sleep(Duration::from_millis(80));
+    }
+}
 
-    let server_thread = {
-        let stop = server_stop.clone();
-        let slow_payload = slow_payload.clone();
-        let cancel_payload = cancel_payload.clone();
-        let interrupt_payload = interrupt_payload.clone();
-        let slow_release = slow_release.clone();
-        let cancel_attempts = cancel_attempts.clone();
-        let interrupt_attempts = interrupt_attempts.clone();
-        let interrupt_allow_resume = interrupt_allow_resume.clone();
-        let interrupt_saw_range = interrupt_saw_range.clone();
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn serve_cancel_retry(stream: &mut TcpStream, state: &StreamServerState) {
+    let attempt = state.cancel_attempts.fetch_add(1, Ordering::AcqRel) + 1;
+    let total = state.cancel_payload.len();
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Content-Disposition: attachment; filename=\"cancel-retry.bin\"\r\n\
+         Content-Length: {total}\r\n\
+         Connection: close\r\n\r\n"
+    );
+    if stream.write_all(header.as_bytes()).is_err() {
+        return;
+    }
+    if attempt == 1 {
+        let initial = 16 * 1024;
+        if stream.write_all(&state.cancel_payload[..initial]).is_err() {
+            return;
+        }
+        let _ = stream.flush();
+        let mut pos = initial;
+        while pos < total && !state.stop.load(Ordering::Relaxed) {
+            let next = (pos + 1024).min(total);
+            if stream.write_all(&state.cancel_payload[pos..next]).is_err() {
+                break;
+            }
+            let _ = stream.flush();
+            pos = next;
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    } else {
+        let _ = stream.write_all(&state.cancel_payload);
+        let _ = stream.flush();
+    }
+}
 
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn serve_interrupt_resume(
+    stream: &mut TcpStream,
+    state: &StreamServerState,
+    range_start: Option<usize>,
+) {
+    let attempt = state.interrupt_attempts.fetch_add(1, Ordering::AcqRel) + 1;
+    let total = state.interrupt_payload.len();
+    if !state.interrupt_allow_resume.load(Ordering::Acquire) {
+        if attempt == 1 {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: application/octet-stream\r\n\
+                 Content-Disposition: attachment; filename=\"interrupt-resume.bin\"\r\n\
+                 Accept-Ranges: bytes\r\n\
+                 ETag: \"interrupt-resume-v1\"\r\n\
+                 Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
+                 Content-Length: {total}\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&state.interrupt_payload[..64 * 1024]);
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let _ = stream.shutdown(Shutdown::Both);
+    } else if let Some(start) = range_start.filter(|&s| s > 0 && s < total) {
+        state.interrupt_saw_range.store(true, Ordering::Release);
+        let remaining = total - start;
+        let header = format!(
+            "HTTP/1.1 206 Partial Content\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=\"interrupt-resume.bin\"\r\n\
+             Accept-Ranges: bytes\r\n\
+             ETag: \"interrupt-resume-v1\"\r\n\
+             Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
+             Content-Range: bytes {start}-{}/{total}\r\n\
+             Content-Length: {remaining}\r\n\
+             Connection: close\r\n\r\n",
+            total - 1
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(&state.interrupt_payload[start..]);
+        let _ = stream.flush();
+    } else {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=\"interrupt-resume.bin\"\r\n\
+             Accept-Ranges: bytes\r\n\
+             ETag: \"interrupt-resume-v1\"\r\n\
+             Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
+             Content-Length: {total}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(&state.interrupt_payload);
+        let _ = stream.flush();
+    }
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn handle_stream_connection(mut stream: TcpStream, state: &StreamServerState) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
+    let mut buf = [0u8; 4096];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    if n == 0 {
+        return;
+    }
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let target = req
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("/");
+    let range_start = parse_range_start(&req);
+
+    match target {
+        "/slow-resume.bin" => serve_slow_resume(&mut stream, state, range_start),
+        "/cancel-retry.bin" => serve_cancel_retry(&mut stream, state),
+        "/interrupt-resume.bin" => serve_interrupt_resume(&mut stream, state, range_start),
+        _ => {
+            let body = b"<!doctype html><title>Stream Host</title>";
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        }
+    }
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+struct StreamingDownloadServer {
+    port: u16,
+    state: StreamServerState,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+impl StreamingDownloadServer {
+    fn start() -> Self {
+        let state = StreamServerState {
+            slow_payload: Arc::new(deterministic_bytes(0x11, 512 * 1024)),
+            cancel_payload: Arc::new(deterministic_bytes(0x42, 128 * 1024)),
+            interrupt_payload: Arc::new(deterministic_bytes(0x7A, 256 * 1024)),
+            slow_release: Arc::new(AtomicBool::new(false)),
+            cancel_attempts: Arc::new(AtomicUsize::new(0)),
+            interrupt_attempts: Arc::new(AtomicUsize::new(0)),
+            interrupt_allow_resume: Arc::new(AtomicBool::new(false)),
+            interrupt_saw_range: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind streaming download server");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+        let port = listener.local_addr().expect("local_addr").port();
+        let bg_state = state.clone();
+
+        let thread = std::thread::spawn(move || {
+            while !bg_state.stop.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let stop = stop.clone();
-                        let slow_payload = slow_payload.clone();
-                        let cancel_payload = cancel_payload.clone();
-                        let interrupt_payload = interrupt_payload.clone();
-                        let slow_release = slow_release.clone();
-                        let cancel_attempts = cancel_attempts.clone();
-                        let interrupt_attempts = interrupt_attempts.clone();
-                        let interrupt_allow_resume = interrupt_allow_resume.clone();
-                        let interrupt_saw_range = interrupt_saw_range.clone();
-
-                        std::thread::spawn(move || {
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
-                            let mut buf = [0u8; 4096];
-                            let n = stream.read(&mut buf).unwrap_or(0);
-                            if n == 0 {
-                                return;
-                            }
-                            let req = String::from_utf8_lossy(&buf[..n]);
-                            let target = req
-                                .lines()
-                                .next()
-                                .and_then(|l| l.split_whitespace().nth(1))
-                                .unwrap_or("/");
-                            let range_start = parse_range_start(&req);
-
-                            match target {
-                                "/slow-resume.bin" => {
-                                    let total = slow_payload.len();
-                                    let start = range_start.unwrap_or(0).min(total);
-                                    let remaining = total - start;
-                                    let header = if start > 0 {
-                                        format!(
-                                            "HTTP/1.1 206 Partial Content\r\n\
-                                             Content-Type: application/octet-stream\r\n\
-                                             Content-Disposition: attachment; filename=\"slow-resume.bin\"\r\n\
-                                             Accept-Ranges: bytes\r\n\
-                                             ETag: \"slow-resume-v1\"\r\n\
-                                             Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
-                                             Content-Range: bytes {start}-{}/{total}\r\n\
-                                             Content-Length: {remaining}\r\n\
-                                             Connection: close\r\n\r\n",
-                                            total - 1
-                                        )
-                                    } else {
-                                        format!(
-                                            "HTTP/1.1 200 OK\r\n\
-                                             Content-Type: application/octet-stream\r\n\
-                                             Content-Disposition: attachment; filename=\"slow-resume.bin\"\r\n\
-                                             Accept-Ranges: bytes\r\n\
-                                             ETag: \"slow-resume-v1\"\r\n\
-                                             Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
-                                             Content-Length: {total}\r\n\
-                                             Connection: close\r\n\r\n"
-                                        )
-                                    };
-                                    if stream.write_all(header.as_bytes()).is_err() {
-                                        return;
-                                    }
-                                    let mut pos = start;
-                                    // Send first 64 KiB immediately so progress/popup appears fast.
-                                    let initial_end = (pos + 64 * 1024).min(total);
-                                    if stream.write_all(&slow_payload[pos..initial_end]).is_err() {
-                                        return;
-                                    }
-                                    let _ = stream.flush();
-                                    pos = initial_end;
-
-                                    while pos < total && !stop.load(Ordering::Relaxed) {
-                                        if slow_release.load(Ordering::Acquire) {
-                                            let _ = stream.write_all(&slow_payload[pos..]);
-                                            let _ = stream.flush();
-                                            break;
-                                        }
-                                        let next = (pos + 4096).min(total);
-                                        if stream.write_all(&slow_payload[pos..next]).is_err() {
-                                            break;
-                                        }
-                                        let _ = stream.flush();
-                                        pos = next;
-                                        std::thread::sleep(Duration::from_millis(80));
-                                    }
-                                }
-                                "/cancel-retry.bin" => {
-                                    let attempt =
-                                        cancel_attempts.fetch_add(1, Ordering::AcqRel) + 1;
-                                    let total = cancel_payload.len();
-                                    let header = format!(
-                                        "HTTP/1.1 200 OK\r\n\
-                                         Content-Type: application/octet-stream\r\n\
-                                         Content-Disposition: attachment; filename=\"cancel-retry.bin\"\r\n\
-                                         Content-Length: {total}\r\n\
-                                         Connection: close\r\n\r\n"
-                                    );
-                                    if stream.write_all(header.as_bytes()).is_err() {
-                                        return;
-                                    }
-                                    if attempt == 1 {
-                                        // Trickle slowly so the test has time to click Cancel.
-                                        let initial = 16 * 1024;
-                                        if stream.write_all(&cancel_payload[..initial]).is_err() {
-                                            return;
-                                        }
-                                        let _ = stream.flush();
-                                        let mut pos = initial;
-                                        while pos < total && !stop.load(Ordering::Relaxed) {
-                                            let next = (pos + 1024).min(total);
-                                            if stream.write_all(&cancel_payload[pos..next]).is_err()
-                                            {
-                                                break;
-                                            }
-                                            let _ = stream.flush();
-                                            pos = next;
-                                            std::thread::sleep(Duration::from_millis(120));
-                                        }
-                                    } else {
-                                        let _ = stream.write_all(&cancel_payload);
-                                        let _ = stream.flush();
-                                    }
-                                }
-                                "/interrupt-resume.bin" => {
-                                    let attempt =
-                                        interrupt_attempts.fetch_add(1, Ordering::AcqRel) + 1;
-                                    let total = interrupt_payload.len();
-                                    if !interrupt_allow_resume.load(Ordering::Acquire) {
-                                        if attempt == 1 {
-                                            // Send 64 KiB of a 256 KiB file, then forcibly cut TCP!
-                                            let header = format!(
-                                                "HTTP/1.1 200 OK\r\n\
-                                                 Content-Type: application/octet-stream\r\n\
-                                                 Content-Disposition: attachment; filename=\"interrupt-resume.bin\"\r\n\
-                                                 Accept-Ranges: bytes\r\n\
-                                                 ETag: \"interrupt-resume-v1\"\r\n\
-                                                 Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
-                                                 Content-Length: {total}\r\n\
-                                                 Connection: close\r\n\r\n"
-                                            );
-                                            let _ = stream.write_all(header.as_bytes());
-                                            let _ =
-                                                stream.write_all(&interrupt_payload[..64 * 1024]);
-                                            let _ = stream.flush();
-                                            std::thread::sleep(Duration::from_millis(60));
-                                        }
-                                        // Drop TCP on any Chromium auto-retry while "network is down"
-                                        // so the download genuinely reaches DownloadState::Interrupted.
-                                        let _ = stream.shutdown(Shutdown::Both);
-                                    } else if let Some(start) =
-                                        range_start.filter(|&s| s > 0 && s < total)
-                                    {
-                                        interrupt_saw_range.store(true, Ordering::Release);
-                                        let remaining = total - start;
-                                        let header = format!(
-                                            "HTTP/1.1 206 Partial Content\r\n\
-                                             Content-Type: application/octet-stream\r\n\
-                                             Content-Disposition: attachment; filename=\"interrupt-resume.bin\"\r\n\
-                                             Accept-Ranges: bytes\r\n\
-                                             ETag: \"interrupt-resume-v1\"\r\n\
-                                             Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
-                                             Content-Range: bytes {start}-{}/{total}\r\n\
-                                             Content-Length: {remaining}\r\n\
-                                             Connection: close\r\n\r\n",
-                                            total - 1
-                                        );
-                                        let _ = stream.write_all(header.as_bytes());
-                                        let _ = stream.write_all(&interrupt_payload[start..]);
-                                        let _ = stream.flush();
-                                    } else {
-                                        let header = format!(
-                                            "HTTP/1.1 200 OK\r\n\
-                                             Content-Type: application/octet-stream\r\n\
-                                             Content-Disposition: attachment; filename=\"interrupt-resume.bin\"\r\n\
-                                             Accept-Ranges: bytes\r\n\
-                                             ETag: \"interrupt-resume-v1\"\r\n\
-                                             Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
-                                             Content-Length: {total}\r\n\
-                                             Connection: close\r\n\r\n"
-                                        );
-                                        let _ = stream.write_all(header.as_bytes());
-                                        let _ = stream.write_all(&interrupt_payload);
-                                        let _ = stream.flush();
-                                    }
-                                }
-                                _ => {
-                                    let body = b"<!doctype html><title>Stream Host</title>";
-                                    let header = format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                        body.len()
-                                    );
-                                    let _ = stream.write_all(header.as_bytes());
-                                    let _ = stream.write_all(body);
-                                    let _ = stream.flush();
-                                }
-                            }
-                        });
+                    Ok((stream, _)) => {
+                        let conn_state = bg_state.clone();
+                        std::thread::spawn(move || handle_stream_connection(stream, &conn_state));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(15));
@@ -426,10 +480,285 @@ fn downloads_pause_resume_cancel_retry_and_interrupted_resume_in_cef() {
                     Err(_) => break,
                 }
             }
-        })
-    };
+        });
 
-    let url_for = |path: &str| format!("http://127.0.0.1:{port}{path}");
+        Self {
+            port,
+            state,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    fn stop(mut self) {
+        self.state.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+struct DownloadControlsHarness<'a> {
+    work_dir: &'a SmokeWorkDir,
+    downloads_dir: PathBuf,
+    session: VetraSession,
+    pid: u32,
+    gpui_hwnd: HWND,
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+impl DownloadControlsHarness<'_> {
+    // Logical button centers for row 0 in DownloadsPopupView (368px wide):
+    // primary action (Pause / Resume / Retry) is 2nd from right (x=310),
+    // secondary action (Cancel / Remove) is rightmost (x=338), row center y=81.
+    const ROW0_PRIMARY_X: f32 = 310.0;
+    const ROW0_SECONDARY_X: f32 = 338.0;
+    const ROW0_Y: f32 = 81.0;
+
+    fn find_downloads_popup(&mut self, timeout: Duration) -> HWND {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            assert!(
+                self.session.is_running(),
+                "vetra exited while waiting for downloads popup"
+            );
+            pump_window_paint(self.gpui_hwnd);
+            if let Some(hwnd) = find_all_gpui_window_hwnds(self.pid).into_iter().find(|&h| {
+                h != self.gpui_hwnd
+                    && !is_closing_or_removed_gpui_hwnd(h)
+                    && unsafe { IsWindowVisible(h) != 0 }
+            }) {
+                return hwnd;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::ptr::null_mut()
+    }
+
+    fn click_popup_logical(&self, popup_hwnd: HWND, logical_x: f32, logical_y: f32) {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            let _ = GetClientRect(popup_hwnd, &raw mut rect);
+        }
+        let width_px = vetra_core::num::i32_to_f32((rect.right - rect.left).max(1));
+        let scale = width_px / 368.0;
+        let x_px = vetra_core::num::f32_to_i32((logical_x * scale).round());
+        let y_px = vetra_core::num::f32_to_i32((logical_y * scale).round());
+        pump_window_paint(popup_hwnd);
+        post_left_click(popup_hwnd, x_px, y_px);
+        pump_window_paint(popup_hwnd);
+        pump_window_paint(self.gpui_hwnd);
+    }
+
+    fn trigger_download(&mut self, url: &str, marker: &str) {
+        self.work_dir.write_profile(
+            "init.js",
+            format!("vetra.tabs.navigate({url:?});\nvetra.log({marker:?});\n"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut matched = false;
+        while Instant::now() < deadline {
+            pump_window_paint(self.gpui_hwnd);
+            if self.session.stdout().contains(marker) {
+                matched = true;
+                break;
+            }
+            if !self.session.is_running() {
+                matched = self.session.stdout().contains(marker);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(matched, "expected init.js to trigger {marker}");
+    }
+
+    fn wait_download_state(
+        &mut self,
+        filename: Option<&str>,
+        state: &str,
+        timeout: Duration,
+    ) -> bool {
+        let matches = |out: &str| {
+            out.lines().any(|line| {
+                line.contains("CEF download updated")
+                    && filename.is_none_or(|f| line.contains(f))
+                    && line.contains(state)
+            })
+        };
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            pump_window_paint(self.gpui_hwnd);
+            if matches(&self.session.stdout()) {
+                return true;
+            }
+            if !self.session.is_running() {
+                return matches(&self.session.stdout());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        matches(&self.session.stdout())
+    }
+
+    fn wait_downloads_cfg_state(&self, filename: &str, state_key: &str, timeout: Duration) -> bool {
+        let needle_file = format!("filename = {filename}");
+        let needle_state = format!("state = {state_key}");
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            pump_window_paint(self.gpui_hwnd);
+            let raw = self.work_dir.read_profile("downloads.cfg");
+            if raw
+                .split("[download]")
+                .any(|block| block.contains(&needle_file) && block.contains(&needle_state))
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    fn verify_pause_and_resume(&mut self, srv: &StreamingDownloadServer) {
+        self.trigger_download(&srv.url("/slow-resume.bin"), "smoke-dl-slow");
+        assert!(
+            self.wait_download_state(
+                Some("slow-resume.bin"),
+                "InProgress",
+                Duration::from_secs(6)
+            ),
+            "expected CEF to start slow-resume.bin download"
+        );
+
+        let popup_hwnd = self.find_downloads_popup(Duration::from_secs(5));
+        assert!(
+            !popup_hwnd.is_null(),
+            "expected downloads popup window to open automatically on new download"
+        );
+        std::thread::sleep(Duration::from_millis(120));
+
+        self.click_popup_logical(popup_hwnd, Self::ROW0_PRIMARY_X, Self::ROW0_Y);
+        assert!(
+            self.wait_download_state(Some("slow-resume.bin"), "Paused", Duration::from_secs(6)),
+            "expected clicking Pause to transition slow-resume.bin to Paused\nSTDOUT:\n{}",
+            self.session.stdout()
+        );
+
+        srv.state.slow_release.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(100));
+        self.click_popup_logical(popup_hwnd, Self::ROW0_PRIMARY_X, Self::ROW0_Y);
+        let bytes = wait_file_bytes_equal(
+            self.gpui_hwnd,
+            &self.downloads_dir.join("slow-resume.bin"),
+            &srv.state.slow_payload,
+            Duration::from_secs(10),
+        );
+        assert!(
+            !bytes.is_empty(),
+            "expected resumed slow-resume.bin to complete with exact 512 KiB payload\nSTDOUT:\n{}",
+            self.session.stdout()
+        );
+    }
+
+    fn verify_cancel_and_retry(&mut self, srv: &StreamingDownloadServer) {
+        self.trigger_download(&srv.url("/cancel-retry.bin"), "smoke-dl-cancel");
+        assert!(
+            self.wait_download_state(
+                Some("cancel-retry.bin"),
+                "InProgress",
+                Duration::from_secs(6)
+            ),
+            "expected CEF to start cancel-retry.bin download"
+        );
+        let popup_hwnd = self.find_downloads_popup(Duration::from_secs(5));
+        assert!(!popup_hwnd.is_null(), "expected downloads popup visible");
+        std::thread::sleep(Duration::from_millis(120));
+
+        self.click_popup_logical(popup_hwnd, Self::ROW0_SECONDARY_X, Self::ROW0_Y);
+        assert!(
+            self.wait_download_state(None, "Canceled", Duration::from_secs(6))
+                && self.wait_downloads_cfg_state(
+                    "cancel-retry.bin",
+                    "canceled",
+                    Duration::from_secs(4)
+                ),
+            "expected clicking Cancel to transition cancel-retry.bin to Canceled\nSTDOUT:\n{}",
+            self.session.stdout()
+        );
+
+        std::thread::sleep(Duration::from_millis(120));
+        self.click_popup_logical(popup_hwnd, Self::ROW0_PRIMARY_X, Self::ROW0_Y);
+        let bytes = wait_file_bytes_equal(
+            self.gpui_hwnd,
+            &self.downloads_dir.join("cancel-retry.bin"),
+            &srv.state.cancel_payload,
+            Duration::from_secs(10),
+        );
+        assert!(
+            !bytes.is_empty(),
+            "expected retried cancel-retry.bin to complete with exact 128 KiB payload\nSTDOUT:\n{}",
+            self.session.stdout()
+        );
+        assert!(
+            srv.state.cancel_attempts.load(Ordering::Acquire) >= 2,
+            "expected server to receive a 2nd request after Retry"
+        );
+    }
+
+    fn verify_interrupted_range_resume(&mut self, srv: &StreamingDownloadServer) -> String {
+        self.trigger_download(&srv.url("/interrupt-resume.bin"), "smoke-dl-interrupt");
+        assert!(
+            self.wait_download_state(None, "Interrupted", Duration::from_secs(8))
+                && self.wait_downloads_cfg_state(
+                    "interrupt-resume.bin",
+                    "interrupted",
+                    Duration::from_secs(4)
+                ),
+            "expected mid-stream TCP drop to transition interrupt-resume.bin to Interrupted\nSTDOUT:\n{}",
+            self.session.stdout()
+        );
+
+        let popup_hwnd = self.find_downloads_popup(Duration::from_secs(5));
+        assert!(!popup_hwnd.is_null(), "expected downloads popup visible");
+        srv.state
+            .interrupt_allow_resume
+            .store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(120));
+        self.click_popup_logical(popup_hwnd, Self::ROW0_PRIMARY_X, Self::ROW0_Y);
+        let bytes = wait_file_bytes_equal(
+            self.gpui_hwnd,
+            &self.downloads_dir.join("interrupt-resume.bin"),
+            &srv.state.interrupt_payload,
+            Duration::from_secs(10),
+        );
+        assert!(
+            !bytes.is_empty(),
+            "expected resumed interrupt-resume.bin to complete with exact 256 KiB payload\nSTDOUT:\n{}",
+            self.session.stdout()
+        );
+
+        wait_downloads_cfg_entry(
+            self.gpui_hwnd,
+            self.work_dir,
+            "interrupt-resume.bin",
+            "completed",
+            Duration::from_secs(4),
+        )
+    }
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn downloads_pause_resume_cancel_retry_and_interrupted_resume_in_cef() {
+    let _live_guard = lock_live_smoke();
+    let srv = StreamingDownloadServer::start();
 
     let work_dir = SmokeWorkDir::new("downloads-controls-cef");
     let downloads_dir = work_dir.root().join("downloads");
@@ -449,322 +778,39 @@ fn downloads_pause_resume_cancel_retry_and_interrupted_resume_in_cef() {
         &[("VETRA_TEST_AUTO_SAVE_DIR", downloads_dir_str.as_str())],
     );
     let pid = session.pid();
-
-    let ready_deadline = Instant::now() + Duration::from_secs(12);
-    let mut gpui_hwnd: HWND = std::ptr::null_mut();
-    let mut cef_hwnd: HWND = std::ptr::null_mut();
-    while Instant::now() < ready_deadline {
-        assert!(
-            session.is_running(),
-            "vetra exited prematurely before CEF child HWND appeared"
-        );
-        if session.stdout().contains("GPUI window opened") {
-            let parent = find_live_gpui_window_hwnd(pid);
-            let child = find_cef_widget_child_hwnd(parent);
-            if !child.is_null() {
-                gpui_hwnd = parent;
-                cef_hwnd = child;
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(80));
-    }
+    let (gpui_hwnd, cef_hwnd) = wait_initial_cef_window(&mut session, Duration::from_secs(12));
     assert!(
         !gpui_hwnd.is_null() && !cef_hwnd.is_null(),
         "expected initial GPUI window and live CEF child HWND"
     );
 
-    let find_downloads_popup = |session: &mut VetraSession, timeout: Duration| -> HWND {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            assert!(
-                session.is_running(),
-                "vetra exited while waiting for downloads popup"
-            );
-            pump_window_paint(gpui_hwnd);
-            if let Some(hwnd) = find_all_gpui_window_hwnds(pid).into_iter().find(|&h| {
-                h != gpui_hwnd
-                    && !is_closing_or_removed_gpui_hwnd(h)
-                    && unsafe { IsWindowVisible(h) != 0 }
-            }) {
-                return hwnd;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        std::ptr::null_mut()
+    let mut harness = DownloadControlsHarness {
+        work_dir: &work_dir,
+        downloads_dir: downloads_dir.clone(),
+        session,
+        pid,
+        gpui_hwnd,
     };
 
-    let click_popup_logical = |popup_hwnd: HWND, logical_x: f32, logical_y: f32| {
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        unsafe {
-            let _ = GetClientRect(popup_hwnd, &mut rect);
-        }
-        let width_px = (rect.right - rect.left).max(1) as f32;
-        let scale = width_px / 368.0;
-        let x_px = (logical_x * scale).round() as i32;
-        let y_px = (logical_y * scale).round() as i32;
-        pump_window_paint(popup_hwnd);
-        post_left_click(popup_hwnd, x_px, y_px);
-        pump_window_paint(popup_hwnd);
-        pump_window_paint(gpui_hwnd);
-    };
+    harness.verify_pause_and_resume(&srv);
+    harness.verify_cancel_and_retry(&srv);
+    let downloads_cfg = harness.verify_interrupted_range_resume(&srv);
 
-    let wait_stdout_contains = |session: &mut VetraSession, needle: &str, timeout: Duration| {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            pump_window_paint(gpui_hwnd);
-            if session.stdout().contains(needle) {
-                return true;
-            }
-            if !session.is_running() {
-                return session.stdout().contains(needle);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        session.stdout().contains(needle)
-    };
-
-    let wait_download_state =
-        |session: &mut VetraSession, filename: Option<&str>, state: &str, timeout: Duration| {
-            let matches = |out: &str| {
-                out.lines().any(|line| {
-                    line.contains("CEF download updated")
-                        && filename.is_none_or(|f| line.contains(f))
-                        && line.contains(state)
-                })
-            };
-            let deadline = Instant::now() + timeout;
-            while Instant::now() < deadline {
-                pump_window_paint(gpui_hwnd);
-                let out = session.stdout();
-                if matches(&out) {
-                    return true;
-                }
-                if !session.is_running() {
-                    return matches(&session.stdout());
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            matches(&session.stdout())
-        };
-
-    let wait_downloads_cfg = |filename: &str, state_key: &str, timeout: Duration| -> bool {
-        let needle_file = format!("filename = {filename}");
-        let needle_state = format!("state = {state_key}");
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            pump_window_paint(gpui_hwnd);
-            let raw = work_dir.read_profile("downloads.cfg");
-            if raw
-                .split("[download]")
-                .any(|block| block.contains(&needle_file) && block.contains(&needle_state))
-            {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        false
-    };
-
-    let wait_file_equals = |path: &std::path::Path, expected: &[u8], timeout: Duration| -> bool {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            pump_window_paint(gpui_hwnd);
-            if let Ok(bytes) = std::fs::read(path)
-                && bytes == expected
-            {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(60));
-        }
-        false
-    };
-
-    // Logical button centers for row 0 in DownloadsPopupView (368px wide):
-    // primary action (Pause / Resume / Retry) is 2nd from right (x=310),
-    // secondary action (Cancel / Remove) is rightmost (x=338), row center y=81.
-    const ROW0_PRIMARY_X: f32 = 310.0;
-    const ROW0_SECONDARY_X: f32 = 338.0;
-    const ROW0_Y: f32 = 81.0;
-
-    // -------------------------------------------------------------------------
-    // 1. Pause -> Resume a slow streaming download
-    // -------------------------------------------------------------------------
-    let slow_url = url_for("/slow-resume.bin");
-    work_dir.write_profile(
-        "init.js",
-        format!("vetra.tabs.navigate({slow_url:?});\nvetra.log(\"smoke-dl-slow\");\n"),
-    );
-    assert!(
-        wait_stdout_contains(&mut session, "smoke-dl-slow", Duration::from_secs(4)),
-        "expected init.js to trigger slow-resume.bin"
-    );
-    assert!(
-        wait_download_state(
-            &mut session,
-            Some("slow-resume.bin"),
-            "InProgress",
-            Duration::from_secs(6),
-        ),
-        "expected CEF to start slow-resume.bin download"
-    );
-
-    let popup_hwnd = find_downloads_popup(&mut session, Duration::from_secs(5));
-    assert!(
-        !popup_hwnd.is_null(),
-        "expected downloads popup window to open automatically on new download"
-    );
-    std::thread::sleep(Duration::from_millis(120));
-
-    // Click Pause on row 0.
-    click_popup_logical(popup_hwnd, ROW0_PRIMARY_X, ROW0_Y);
-    assert!(
-        wait_download_state(
-            &mut session,
-            Some("slow-resume.bin"),
-            "Paused",
-            Duration::from_secs(6),
-        ),
-        "expected clicking Pause to transition slow-resume.bin to Paused\nSTDOUT:\n{}",
-        session.stdout()
-    );
-
-    // Release server throttle and click Resume on row 0.
-    slow_release.store(true, Ordering::Release);
-    std::thread::sleep(Duration::from_millis(100));
-    click_popup_logical(popup_hwnd, ROW0_PRIMARY_X, ROW0_Y);
-    assert!(
-        wait_file_equals(
-            &downloads_dir.join("slow-resume.bin"),
-            &slow_payload,
-            Duration::from_secs(10),
-        ),
-        "expected resumed slow-resume.bin to complete with exact 512 KiB payload\nSTDOUT:\n{}",
-        session.stdout()
-    );
-
-    // -------------------------------------------------------------------------
-    // 2. Cancel -> Retry a download
-    // -------------------------------------------------------------------------
-    let cancel_url = url_for("/cancel-retry.bin");
-    work_dir.write_profile(
-        "init.js",
-        format!("vetra.tabs.navigate({cancel_url:?});\nvetra.log(\"smoke-dl-cancel\");\n"),
-    );
-    assert!(
-        wait_stdout_contains(&mut session, "smoke-dl-cancel", Duration::from_secs(4)),
-        "expected init.js to trigger cancel-retry.bin"
-    );
-    assert!(
-        wait_download_state(
-            &mut session,
-            Some("cancel-retry.bin"),
-            "InProgress",
-            Duration::from_secs(6),
-        ),
-        "expected CEF to start cancel-retry.bin download"
-    );
-    let popup_hwnd = find_downloads_popup(&mut session, Duration::from_secs(5));
-    assert!(!popup_hwnd.is_null(), "expected downloads popup visible");
-    std::thread::sleep(Duration::from_millis(120));
-
-    // Click Cancel on row 0.
-    click_popup_logical(popup_hwnd, ROW0_SECONDARY_X, ROW0_Y);
-    assert!(
-        wait_download_state(&mut session, None, "Canceled", Duration::from_secs(6))
-            && wait_downloads_cfg("cancel-retry.bin", "canceled", Duration::from_secs(4)),
-        "expected clicking Cancel to transition cancel-retry.bin to Canceled\nSTDOUT:\n{}",
-        session.stdout()
-    );
-
-    // Click Retry on row 0.
-    std::thread::sleep(Duration::from_millis(120));
-    click_popup_logical(popup_hwnd, ROW0_PRIMARY_X, ROW0_Y);
-    assert!(
-        wait_file_equals(
-            &downloads_dir.join("cancel-retry.bin"),
-            &cancel_payload,
-            Duration::from_secs(10),
-        ),
-        "expected retried cancel-retry.bin to complete with exact 128 KiB payload\nSTDOUT:\n{}",
-        session.stdout()
-    );
-    assert!(
-        cancel_attempts.load(Ordering::Acquire) >= 2,
-        "expected server to receive a 2nd request after Retry"
-    );
-
-    // -------------------------------------------------------------------------
-    // 3. Interrupted (TCP drop mid-stream) -> Resume in-place (HTTP 206 Range)
-    // -------------------------------------------------------------------------
-    let interrupt_url = url_for("/interrupt-resume.bin");
-    work_dir.write_profile(
-        "init.js",
-        format!("vetra.tabs.navigate({interrupt_url:?});\nvetra.log(\"smoke-dl-interrupt\");\n"),
-    );
-    assert!(
-        wait_stdout_contains(&mut session, "smoke-dl-interrupt", Duration::from_secs(4)),
-        "expected init.js to trigger interrupt-resume.bin"
-    );
-    assert!(
-        wait_download_state(&mut session, None, "Interrupted", Duration::from_secs(8))
-            && wait_downloads_cfg(
-                "interrupt-resume.bin",
-                "interrupted",
-                Duration::from_secs(4)
-            ),
-        "expected mid-stream TCP drop to transition interrupt-resume.bin to Interrupted\nSTDOUT:\n{}",
-        session.stdout()
-    );
-
-    let popup_hwnd = find_downloads_popup(&mut session, Duration::from_secs(5));
-    assert!(!popup_hwnd.is_null(), "expected downloads popup visible");
-    // "Restore network" and click Resume on row 0 (same primary button slot).
-    interrupt_allow_resume.store(true, Ordering::Release);
-    std::thread::sleep(Duration::from_millis(120));
-    click_popup_logical(popup_hwnd, ROW0_PRIMARY_X, ROW0_Y);
-    assert!(
-        wait_file_equals(
-            &downloads_dir.join("interrupt-resume.bin"),
-            &interrupt_payload,
-            Duration::from_secs(10),
-        ),
-        "expected resumed interrupt-resume.bin to complete with exact 256 KiB payload\nSTDOUT:\n{}",
-        session.stdout()
-    );
-
-    // Wait briefly for downloads.cfg persistence of the completed resumed download.
-    let cfg_deadline = Instant::now() + Duration::from_secs(4);
-    let mut downloads_cfg = String::new();
-    while Instant::now() < cfg_deadline {
-        pump_window_paint(gpui_hwnd);
-        let raw = work_dir.read_profile("downloads.cfg");
-        if raw.contains("interrupt-resume.bin") && raw.contains("completed") {
-            downloads_cfg = raw;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(60));
-    }
-
-    let (stdout, stderr) = session.finish_and_read_logs();
-    server_stop.store(true, Ordering::Release);
-    let _ = server_thread.join();
+    let interrupt_attempts = srv.state.interrupt_attempts.load(Ordering::Acquire);
+    let interrupt_saw_range = srv.state.interrupt_saw_range.load(Ordering::Acquire);
+    let (stdout, stderr) = harness.session.finish_and_read_logs();
+    srv.stop();
 
     assert!(
         !downloads_dir.join("interrupt-resume (1).bin").exists(),
         "expected interrupted resume to continue in-place without creating a duplicate file"
     );
     assert!(
-        interrupt_attempts.load(Ordering::Acquire) >= 2,
+        interrupt_attempts >= 2,
         "expected server to receive a 2nd request when resuming interrupted download"
     );
     assert!(
-        interrupt_saw_range.load(Ordering::Acquire),
+        interrupt_saw_range,
         "expected Chromium/CEF to send HTTP Range header to resume interrupted download from partial bytes\nSTDOUT:\n{stdout}"
     );
     assert!(

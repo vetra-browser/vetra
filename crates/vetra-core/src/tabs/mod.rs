@@ -27,6 +27,10 @@ pub enum TabLifecycle {
     Unloaded,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent tab navigation, pinning, loading, and media state flags"
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tab {
     pub id: TabId,
@@ -103,10 +107,12 @@ impl Tab {
         }
     }
 
+    #[must_use]
     pub fn internal_page(&self) -> Option<InternalPage> {
         InternalPage::parse(&self.url)
     }
 
+    #[must_use]
     pub fn is_internal(&self) -> bool {
         self.internal_page().is_some()
     }
@@ -116,6 +122,7 @@ impl Tab {
     /// - loaded web tabs actively emitting sound (`is_audible`), OR
     /// - loaded web tabs with active playback (`is_playing_media`) whose tab audio is muted
     ///   (`is_audio_muted`), even when the in-page player's own volume is `0` / muted.
+    #[must_use]
     pub fn shows_audio_indicator(&self) -> bool {
         !self.is_internal()
             && self.lifecycle != TabLifecycle::Unloaded
@@ -179,6 +186,7 @@ impl Default for BrowserState {
 }
 
 impl BrowserState {
+    #[must_use]
     pub fn new(unload_policy: UnloadPolicy) -> Self {
         Self {
             next_tab_id: 1,
@@ -459,6 +467,7 @@ impl BrowserState {
         });
     }
 
+    #[must_use]
     pub fn can_reopen_closed_tab(&self) -> bool {
         !self.closed_tabs.is_empty()
     }
@@ -473,10 +482,10 @@ impl BrowserState {
         tab.favicon_png = closed.favicon_png;
         tab.parent = closed.parent;
         tab.is_audio_muted = !is_internal && closed.is_audio_muted;
-        if !closed.nav_entries.is_empty() {
-            tab.restore_nav_history(closed.nav_entries, closed.nav_index, self.language);
-        } else {
+        if closed.nav_entries.is_empty() {
             tab.sync_nav_flags();
+        } else {
+            tab.restore_nav_history(closed.nav_entries, closed.nav_index, self.language);
         }
         tab.last_active_awake = self.awake_elapsed;
         if activate {
@@ -569,6 +578,7 @@ impl BrowserState {
         closed
     }
 
+    #[must_use]
     pub fn active_tab(&self) -> Option<&Tab> {
         let id = self.active_tab?;
         self.tabs.iter().find(|t| t.id == id)
@@ -603,6 +613,7 @@ impl BrowserState {
         }
     }
 
+    #[must_use]
     pub fn is_panel_visible(&self, panel: &str) -> bool {
         !self.hidden_panels.contains(panel)
     }
@@ -627,6 +638,7 @@ impl BrowserState {
         }
     }
 
+    #[must_use]
     pub fn live_tab_count(&self) -> usize {
         self.tabs
             .iter()
@@ -634,6 +646,7 @@ impl BrowserState {
             .count()
     }
 
+    #[must_use]
     pub fn adjacent_tab_id(&self, step: isize) -> Option<TabId> {
         if self.tabs.len() <= 1 || step == 0 {
             return None;
@@ -642,11 +655,14 @@ impl BrowserState {
             .active_tab
             .and_then(|active| self.tabs.iter().position(|t| t.id == active))
             .unwrap_or(0);
-        let next_idx = (cur_idx as isize + step).rem_euclid(self.tabs.len() as isize) as usize;
+        let next_idx = (cur_idx.cast_signed() + step)
+            .rem_euclid(self.tabs.len().cast_signed())
+            .cast_unsigned();
         let candidate = self.tabs[next_idx].id;
         (Some(candidate) != self.active_tab).then_some(candidate)
     }
 
+    #[must_use]
     pub fn tab_id_for_position(&self, zero_based_or_last: Option<usize>) -> Option<TabId> {
         match zero_based_or_last {
             Some(idx) => self.tabs.get(idx).map(|t| t.id),

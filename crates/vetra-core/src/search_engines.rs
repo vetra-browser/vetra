@@ -200,6 +200,7 @@ fn parse_custom_seq(id: &str) -> Option<u32> {
 }
 
 impl SearchEngineEntry {
+    #[must_use]
     pub fn from_builtin(engine: SearchEngine) -> Self {
         Self {
             id: engine.config_key().to_string(),
@@ -210,16 +211,19 @@ impl SearchEngineEntry {
         }
     }
 
+    #[must_use]
     pub fn builtin_kind(&self) -> Option<SearchEngine> {
         SearchEngine::ALL
             .into_iter()
             .find(|b| b.config_key() == self.id)
     }
 
+    #[must_use]
     pub fn is_builtin(&self) -> bool {
         self.builtin_kind().is_some()
     }
 
+    #[must_use]
     pub fn matches_builtin_default(&self, builtin: SearchEngine) -> bool {
         let name_matches = if builtin == SearchEngine::Yandex {
             self.name == "Yandex" || self.name == "Яндекс"
@@ -233,6 +237,7 @@ impl SearchEngineEntry {
             && self.suggest_url_template.as_deref() == Some(builtin.default_suggest_url_template())
     }
 
+    #[must_use]
     pub fn display_name(&self, language: Language) -> &str {
         if self.builtin_kind() == Some(SearchEngine::Yandex)
             && (self.name.eq_ignore_ascii_case("yandex") || self.name == "Яндекс")
@@ -242,6 +247,7 @@ impl SearchEngineEntry {
         &self.name
     }
 
+    #[must_use]
     pub fn host_label(&self) -> String {
         if let Some(origin) = url_origin_key(&self.url_template)
             && let Some((_, authority)) = origin.split_once("://")
@@ -254,10 +260,12 @@ impl SearchEngineEntry {
         self.url_template.clone()
     }
 
+    #[must_use]
     pub fn origin_url(&self) -> Option<String> {
         url_origin_key(&self.url_template).map(|origin| format!("{origin}/"))
     }
 
+    #[must_use]
     pub fn favicon_candidate_urls(&self) -> Vec<String> {
         let Some(origin_key) = url_origin_key(&self.url_template) else {
             return Vec::new();
@@ -303,6 +311,7 @@ impl SearchEngineEntry {
         urls
     }
 
+    #[must_use]
     pub fn search_url(&self, raw_query: &str) -> String {
         substitute_query_template(&self.url_template, raw_query)
     }
@@ -316,6 +325,7 @@ impl SearchEngineEntry {
         Some(substitute_query_template(template, raw_query))
     }
 
+    #[must_use]
     pub fn selection_search_url(&self, selection_text: &str) -> Option<String> {
         let capped: String = selection_text.trim().chars().take(1024).collect();
         (!capped.is_empty()).then(|| self.search_url(&capped))
@@ -432,23 +442,28 @@ impl SearchEngineCatalog {
         }
     }
 
+    #[must_use]
     pub fn entries(&self) -> &[SearchEngineEntry] {
         &self.entries
     }
 
+    #[must_use]
     pub fn default_id(&self) -> &str {
         &self.default_id
     }
 
+    #[must_use]
     pub fn default_engine(&self) -> &SearchEngineEntry {
         self.get(&self.default_id)
             .unwrap_or_else(|| &self.entries[0])
     }
 
+    #[must_use]
     pub fn get(&self, id: &str) -> Option<&SearchEngineEntry> {
         self.entries.iter().find(|e| e.id == id)
     }
 
+    #[must_use]
     pub fn find_by_keyword(&self, keyword: &str) -> Option<&SearchEngineEntry> {
         let kw = keyword.trim();
         if kw.is_empty() {
@@ -467,10 +482,18 @@ impl SearchEngineCatalog {
         true
     }
 
+    #[must_use]
     pub fn can_remove(&self) -> bool {
         self.entries.len() > 1
     }
 
+    /// Validates and normalizes a [`SearchEngineDraft`] before inserting or updating an entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchEngineValidationError`] if the name is empty, the keyword contains
+    /// whitespace or control characters, the keyword duplicates another entry, or the URL
+    /// template is invalid.
     pub fn validate_draft(
         &self,
         editing_id: Option<&str>,
@@ -503,6 +526,11 @@ impl SearchEngineCatalog {
         })
     }
 
+    /// Validates `draft`, adds it as a new custom search engine, and returns its assigned ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchEngineValidationError`] if `draft` fails validation.
     pub fn add_custom(
         &mut self,
         draft: &SearchEngineDraft,
@@ -528,6 +556,12 @@ impl SearchEngineCatalog {
         Ok(id)
     }
 
+    /// Validates `draft` and updates the search engine with `id`, returning `Ok(true)` if any
+    /// field changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchEngineValidationError`] if `draft` fails validation.
     pub fn update_entry(
         &mut self,
         id: &str,
@@ -566,6 +600,7 @@ impl SearchEngineCatalog {
         Some(idx)
     }
 
+    #[must_use]
     pub fn fallback_default_after_removing(&self, id: &str) -> Option<&SearchEngineEntry> {
         if self.entries.len() <= 1 || self.default_id != id || self.get(id).is_none() {
             return None;
@@ -573,6 +608,7 @@ impl SearchEngineCatalog {
         self.entries.iter().find(|e| e.id != id)
     }
 
+    #[must_use]
     pub fn has_modified_or_missing_builtins(&self) -> bool {
         for builtin in SearchEngine::ALL {
             let Some(entry) = self.get(builtin.config_key()) else {
@@ -824,10 +860,9 @@ mod tests {
     }
 
     #[test]
-    fn validates_edits_deletes_and_restores_builtins_preserving_custom_engines() {
-        let mut catalog = SearchEngineCatalog::default();
+    fn rejects_invalid_search_engine_drafts() {
+        let catalog = SearchEngineCatalog::default();
 
-        // Reject unsafe schemes, missing %s, whitespace in keyword, and duplicate keywords.
         assert_eq!(
             catalog.validate_draft(
                 None,
@@ -891,8 +926,12 @@ mod tests {
                 conflicting_name: "Google".to_string(),
             })
         );
+    }
 
-        // Editing an entry's own keyword to itself succeeds.
+    #[test]
+    fn edits_deletes_and_restores_builtins_preserving_custom_engines() {
+        let mut catalog = SearchEngineCatalog::default();
+
         let changed = catalog
             .update_entry(
                 "google",
@@ -907,7 +946,6 @@ mod tests {
         assert!(changed);
         assert!(catalog.has_modified_or_missing_builtins());
 
-        // Preview fallback default before deleting current default ("google").
         assert_eq!(catalog.fallback_default_after_removing("bing"), None);
         assert_eq!(
             catalog
@@ -916,11 +954,9 @@ mod tests {
             Some("duckduckgo")
         );
 
-        // Delete default ("google") -> default moves to first remaining ("duckduckgo").
         assert_eq!(catalog.remove_entry("google"), Some(0));
         assert_eq!(catalog.default_id(), "duckduckgo");
 
-        // Add custom engine claiming "g" while Google is deleted, and make custom engine default.
         let custom_id = catalog
             .add_custom(
                 &SearchEngineDraft {
@@ -934,8 +970,6 @@ mod tests {
         assert!(catalog.set_default(&custom_id));
         assert_eq!(catalog.default_id(), custom_id);
 
-        // Restore built-ins: Google returns with keyword "g", custom engine stays (and stays default!),
-        // with its colliding "g" cleared so keywords remain unique.
         assert!(catalog.restore_builtin_engines());
         assert!(!catalog.has_modified_or_missing_builtins());
         assert_eq!(catalog.entries().len(), 8);
@@ -946,7 +980,6 @@ mod tests {
         assert_eq!(kept_custom.keyword, "");
         assert_eq!(catalog.default_id(), custom_id);
 
-        // Cannot delete down to 0 engines.
         let ids: Vec<String> = catalog.entries().iter().map(|e| e.id.clone()).collect();
         for id in &ids[..ids.len() - 1] {
             assert!(catalog.remove_entry(id).is_some());

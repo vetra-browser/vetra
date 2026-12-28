@@ -146,7 +146,7 @@ fn format_declaration_lines(d: &StyleDeclaration) -> Vec<String> {
 
 fn format_num(v: f32) -> String {
     if (v - v.round()).abs() < 1e-4 {
-        format!("{}", v.round() as i32)
+        format!("{}", crate::num::f32_to_i32(v.round()))
     } else {
         format!("{v}")
     }

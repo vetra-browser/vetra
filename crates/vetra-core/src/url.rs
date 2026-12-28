@@ -22,6 +22,7 @@ impl SettingsSection {
         Self::Shortcuts,
     ];
 
+    #[must_use]
     pub const fn index(self) -> usize {
         match self {
             Self::General => 0,
@@ -33,6 +34,7 @@ impl SettingsSection {
         }
     }
 
+    #[must_use]
     pub const fn slug(self) -> &'static str {
         match self {
             Self::General => "general",
@@ -44,10 +46,12 @@ impl SettingsSection {
         }
     }
 
+    #[must_use]
     pub const fn id_suffix(self) -> &'static str {
         self.slug()
     }
 
+    #[must_use]
     pub fn parse_slug(raw: &str) -> Option<Self> {
         let s = raw.trim().trim_matches('/');
         if s.eq_ignore_ascii_case("general") {
@@ -67,6 +71,7 @@ impl SettingsSection {
         }
     }
 
+    #[must_use]
     pub const fn url(self) -> &'static str {
         match self {
             Self::General => "vetra://settings/general",
@@ -78,6 +83,7 @@ impl SettingsSection {
         }
     }
 
+    #[must_use]
     pub const fn title(self, language: Language) -> &'static str {
         let s = language.strings();
         match self {
@@ -104,10 +110,12 @@ pub enum InternalPage {
 impl InternalPage {
     pub const SETTINGS_DEFAULT: Self = Self::Settings(SettingsSection::General);
 
+    #[must_use]
     pub const fn is_settings(self) -> bool {
         matches!(self, Self::Settings(_))
     }
 
+    #[must_use]
     pub const fn settings_section(self) -> Option<SettingsSection> {
         match self {
             Self::Settings(section) => Some(section),
@@ -115,6 +123,7 @@ impl InternalPage {
         }
     }
 
+    #[must_use]
     pub fn parse(url: &str) -> Option<Self> {
         let trimmed = url.trim().trim_end_matches('/');
         if trimmed.eq_ignore_ascii_case("vetra://newtab") {
@@ -143,6 +152,7 @@ impl InternalPage {
         }
     }
 
+    #[must_use]
     pub const fn url(self) -> &'static str {
         match self {
             Self::NewTab => "vetra://newtab",
@@ -154,10 +164,12 @@ impl InternalPage {
         }
     }
 
+    #[must_use]
     pub fn title(self) -> String {
         self.title_in(Language::English)
     }
 
+    #[must_use]
     pub fn title_in(self, language: Language) -> String {
         let s = language.strings();
         match self {
@@ -173,9 +185,10 @@ impl InternalPage {
     }
 }
 
+#[must_use]
 pub fn strip_view_source_prefix(url: &str) -> Option<&str> {
-    let trimmed = url.trim();
     const PREFIX: &str = "view-source:";
+    let trimmed = url.trim();
     trimmed
         .get(..PREFIX.len())
         .filter(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
@@ -205,6 +218,7 @@ impl SearchEngine {
         Self::Ecosia,
     ];
 
+    #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::Google => "google",
@@ -217,6 +231,7 @@ impl SearchEngine {
         }
     }
 
+    #[must_use]
     pub fn parse_config_key(raw: &str) -> Option<Self> {
         let normalized = raw.trim().trim_matches(['"', '\'']).to_lowercase();
         match normalized.as_str() {
@@ -231,6 +246,7 @@ impl SearchEngine {
         }
     }
 
+    #[must_use]
     pub const fn display_name(self, language: Language) -> &'static str {
         match self {
             Self::Google => "Google",
@@ -246,6 +262,7 @@ impl SearchEngine {
         }
     }
 
+    #[must_use]
     pub const fn locative_name_ru(self) -> &'static str {
         match self {
             Self::Yandex => "Яндексе",
@@ -253,6 +270,7 @@ impl SearchEngine {
         }
     }
 
+    #[must_use]
     pub const fn host_label(self) -> &'static str {
         match self {
             Self::Google => "google.com",
@@ -265,6 +283,7 @@ impl SearchEngine {
         }
     }
 
+    #[must_use]
     pub const fn origin_url(self) -> &'static str {
         match self {
             Self::Google => "https://www.google.com/",
@@ -277,6 +296,7 @@ impl SearchEngine {
         }
     }
 
+    #[must_use]
     pub const fn favicon_candidate_urls(self) -> &'static [&'static str] {
         match self {
             Self::Google => &[
@@ -295,6 +315,7 @@ impl SearchEngine {
         }
     }
 
+    #[must_use]
     pub const fn default_keyword(self) -> &'static str {
         match self {
             Self::Google => "g",
@@ -307,6 +328,7 @@ impl SearchEngine {
         }
     }
 
+    #[must_use]
     pub const fn default_url_template(self) -> &'static str {
         match self {
             Self::Google => "https://www.google.com/search?q=%s",
@@ -319,6 +341,7 @@ impl SearchEngine {
         }
     }
 
+    #[must_use]
     pub const fn default_suggest_url_template(self) -> &'static str {
         match self {
             Self::Google => "https://suggestqueries.google.com/complete/search?client=firefox&q=%s",
@@ -331,6 +354,7 @@ impl SearchEngine {
         }
     }
 
+    #[must_use]
     pub fn search_url(self, raw_query: &str) -> String {
         let encoded = encode_search_query(raw_query);
         match self {
@@ -344,12 +368,14 @@ impl SearchEngine {
         }
     }
 
+    #[must_use]
     pub fn selection_search_url(self, selection_text: &str) -> Option<String> {
         let capped: String = selection_text.trim().chars().take(1024).collect();
         (!capped.is_empty()).then(|| self.search_url(&capped))
     }
 }
 
+#[must_use]
 pub fn encode_search_query(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -448,10 +474,12 @@ pub(crate) fn normalize_navigation_target(trimmed: &str) -> Option<String> {
     None
 }
 
+#[must_use]
 pub fn normalize_url(input: &str) -> String {
     normalize_url_with_search_engine(input, SearchEngine::default())
 }
 
+#[must_use]
 pub fn normalize_url_with_search_engine(input: &str, search_engine: SearchEngine) -> String {
     let trimmed = input.trim();
     normalize_navigation_target(trimmed).unwrap_or_else(|| search_engine.search_url(trimmed))
@@ -460,6 +488,7 @@ pub fn normalize_url_with_search_engine(input: &str, search_engine: SearchEngine
 /// Extracts a normalized `scheme://authority` key for `http://` and `https://` URLs so
 /// same-site SPA / fragment navigations preserve the tab's favicon while cross-origin
 /// or internal (`vetra://`, `about:`, `data:`) navigations clear stale favicons.
+#[must_use]
 pub fn url_origin_key(url: &str) -> Option<String> {
     let trimmed = url.trim();
     let (scheme, rest) = trimmed.split_once("://")?;
@@ -484,6 +513,7 @@ pub fn url_origin_key(url: &str) -> Option<String> {
 
 /// Normalizes an HTTP(S) URL for favicon lookup by lowercasing `scheme://authority` and
 /// stripping any `#fragment` while preserving the path and query string.
+#[must_use]
 pub fn normalize_favicon_url_key(url: &str) -> Option<String> {
     let trimmed = url.trim();
     let without_frag = trimmed.split('#').next()?.trim();
@@ -499,6 +529,7 @@ pub fn normalize_favicon_url_key(url: &str) -> Option<String> {
 /// Sanitizes text pasted into the address bar by stripping leading `javascript:`
 /// schemes (including whitespace/control-character obfuscation and repeated prefixes)
 /// to mitigate Self-XSS attacks, matching Chrome/Firefox/Edge behavior.
+#[must_use]
 pub fn sanitize_address_bar_paste(raw: &str) -> String {
     let mut s = raw.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
     loop {
@@ -599,6 +630,7 @@ fn is_safe_unicode_host(unicode_host: &str) -> bool {
 /// Formats an HTTP(S) URL for safe display in the address bar, forcing suspicious
 /// mixed-script or confusable IDN hostnames (such as Cyrillic homographs under `.com`)
 /// to Punycode (`xn--...`) while preserving legitimate single-script domains (e.g. `.рф`).
+#[must_use]
 pub fn format_url_for_display(url: &str) -> String {
     let trimmed = url.trim();
     if let Some(inner) = strip_view_source_prefix(trimmed) {
@@ -622,7 +654,7 @@ pub fn format_url_for_display(url: &str) -> String {
     }
 
     let (userinfo_prefix, host_port) = match authority.rsplit_once('@') {
-        Some((user, hp)) => (&authority[..user.len() + 1], hp),
+        Some((user, hp)) => (&authority[..=user.len()], hp),
         None => ("", authority),
     };
     if host_port.starts_with('[') {
@@ -653,6 +685,7 @@ pub fn format_url_for_display(url: &str) -> String {
     format!("{scheme}://{userinfo_prefix}{display_host}{port_suffix}{suffix}")
 }
 
+#[must_use]
 pub fn is_recordable_history_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty()

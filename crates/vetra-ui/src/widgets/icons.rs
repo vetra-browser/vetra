@@ -126,6 +126,7 @@ impl IconGlyph {
         Self::BrushCleaning,
     ];
 
+    #[must_use]
     pub const fn cache_key(self) -> &'static str {
         match self {
             Self::ArrowLeft => "vetra://icons/arrow-left.svg",
@@ -186,6 +187,7 @@ impl IconGlyph {
         }
     }
 
+    #[must_use]
     pub const fn svg_bytes(self) -> &'static [u8] {
         match self {
             Self::ArrowLeft => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>"##,
@@ -248,6 +250,7 @@ impl IconGlyph {
 }
 
 #[derive(IntoElement)]
+#[must_use]
 pub struct VectorIcon {
     glyph: IconGlyph,
     size_px: f32,
@@ -352,10 +355,12 @@ pub struct AppIcon {
 }
 
 impl AppIcon {
+    #[must_use]
     pub const fn new(size_px: f32) -> Self {
         Self { size_px }
     }
 
+    #[must_use]
     pub const fn size_px(&self) -> f32 {
         self.size_px
     }
@@ -375,7 +380,8 @@ impl AppIcon {
         } else {
             1.0
         };
-        let device_px = (self.size_px * safe_scale).round().clamp(1.0, 2048.0) as i32;
+        let device_px =
+            vetra_core::num::f32_to_i32((self.size_px * safe_scale).round().clamp(1.0, 2048.0));
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
         if let Ok(guard) = cache.lock()
@@ -418,6 +424,7 @@ impl RenderOnce for AppIcon {
 }
 
 /// Builds a physical-pixel 2D rotation + uniform scale matrix around `center` for `Window::paint_svg`.
+#[must_use]
 pub fn icon_transform_matrix(
     center: Point<Pixels>,
     scale_factor: f32,
@@ -430,18 +437,21 @@ pub fn icon_transform_matrix(
     let (sin_a, cos_a) = angle_rad.sin_cos();
     let rs = scale * cos_a;
     let ss = scale * sin_a;
-    let cx_phys = f32::from(center.x) * scale_factor;
-    let cy_phys = f32::from(center.y) * scale_factor;
+    let center_phys = (
+        f32::from(center.x) * scale_factor,
+        f32::from(center.y) * scale_factor,
+    );
     TransformationMatrix {
         rotation_scale: [[rs, -ss], [ss, rs]],
         translation: [
-            cx_phys * (1.0 - rs) + cy_phys * ss,
-            cy_phys * (1.0 - rs) - cx_phys * ss,
+            center_phys.0 * (1.0 - rs) + center_phys.1 * ss,
+            center_phys.1 * (1.0 - rs) - center_phys.0 * ss,
         ],
     }
 }
 
 /// Builds a physical-pixel 2D rotation matrix around `center` for `Window::paint_svg`.
+#[must_use]
 pub fn icon_rotation_matrix(
     center: Point<Pixels>,
     scale_factor: f32,
@@ -453,6 +463,7 @@ pub fn icon_rotation_matrix(
 /// Computes the vertical offset (`delta_y`) needed so GPUI's `ShapedLine::paint` aligns a
 /// single-line UI control label's optical glyph height (weighted `2:1` between `cap_height`
 /// and `x_height`) with the geometric vertical center of its line box.
+#[must_use]
 pub fn optical_baseline_delta(
     ascent: Pixels,
     descent: Pixels,
@@ -472,6 +483,7 @@ pub fn optical_baseline_delta(
 
 /// Resolves `cap_height` and `x_height` for a shaped line's primary font (or the active
 /// `window.text_style()` fallback) and returns [`optical_baseline_delta`].
+#[must_use]
 pub fn resolve_optical_baseline_delta(
     ascent: Pixels,
     descent: Pixels,
@@ -503,6 +515,7 @@ impl UiLabel {
         Self { text: text.into() }
     }
 
+    #[must_use]
     pub fn shift_bounds(bounds: Bounds<Pixels>, delta_y: Pixels) -> Bounds<Pixels> {
         Bounds::new(
             point(bounds.origin.x, bounds.origin.y + delta_y),
@@ -544,7 +557,7 @@ impl Element for UiLabel {
     ) -> Self::PrepaintState {
         let delta_y = text_layout
             .line_layout_for_index(0)
-            .map(|line| {
+            .map_or(px(0.0), |line| {
                 resolve_optical_baseline_delta(
                     line.ascent(),
                     line.descent(),
@@ -552,8 +565,7 @@ impl Element for UiLabel {
                     line.runs().first().map(|run| run.font_id),
                     window,
                 )
-            })
-            .unwrap_or(px(0.0));
+            });
         let shifted = Self::shift_bounds(bounds, delta_y);
         <SharedString as Element>::prepaint(
             &mut self.text,

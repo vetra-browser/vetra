@@ -50,6 +50,7 @@ fn is_function_key(key: &str) -> bool {
 
 /// Maps a key token (from GPUI `Keystroke::key`, Win32/CEF key names, or user `init.js`)
 /// to a canonical lowercased US-QWERTY key identifier.
+#[must_use]
 pub fn map_key_to_us_qwerty(raw_key: &str) -> Option<String> {
     let trimmed = raw_key.trim();
     if trimmed.is_empty() {
@@ -119,6 +120,7 @@ fn normalize_shifted_oem_key(shift: bool, canonical_key: String) -> (bool, Strin
 
 /// Formats a keyboard event into a canonical lowercased shortcut (e.g. `"ctrl+shift+b"`, `"f9"`).
 /// Returns `None` for unmodified non-function keys so ordinary typing is never treated as a hotkey.
+#[must_use]
 pub fn format_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<String> {
     let raw_canonical = map_key_to_us_qwerty(key)?;
     let (shift, canonical_key) = normalize_shifted_oem_key(shift, raw_canonical);
@@ -129,15 +131,6 @@ pub fn format_shortcut(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<
 }
 
 fn parse_shortcut_parts(raw: &str) -> Option<(bool, bool, bool, String)> {
-    let mut rest = raw.trim();
-    if rest.is_empty() {
-        return None;
-    }
-
-    let mut ctrl = false;
-    let mut shift = false;
-    let mut alt = false;
-
     const MODIFIER_PREFIXES: &[(&str, u8)] = &[
         ("control", 1),
         ("ctrl", 1),
@@ -151,6 +144,15 @@ fn parse_shortcut_parts(raw: &str) -> Option<(bool, bool, bool, String)> {
         ("option", 3),
         ("opt", 3),
     ];
+
+    let mut rest = raw.trim();
+    if rest.is_empty() {
+        return None;
+    }
+
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
 
     'outer: loop {
         let trimmed = rest.trim_start();
@@ -189,6 +191,7 @@ fn parse_shortcut_parts(raw: &str) -> Option<(bool, bool, bool, String)> {
 
 /// Parses a human-written or engine-emitted shortcut string (supporting `+` or `-` separators,
 /// arbitrary modifier order, and Cyrillic layout keys) into canonical `"ctrl+shift+alt+<key>"`.
+#[must_use]
 pub fn normalize_shortcut(raw: &str) -> Option<String> {
     let (ctrl, shift, alt, canonical_key) = parse_shortcut_parts(raw)?;
     Some(compose_canonical_shortcut(ctrl, shift, alt, &canonical_key))
@@ -197,6 +200,7 @@ pub fn normalize_shortcut(raw: &str) -> Option<String> {
 /// Parses a shortcut intended as a browser-level hotkey, rejecting unmodified typing keys
 /// (such as bare `"t"` or `"Shift+T"`) while allowing `Ctrl`/`Alt` chords, `F1`–`F24`,
 /// and `Shift+Delete` / `Shift+Backspace` / `Shift+Insert`.
+#[must_use]
 pub fn parse_browser_shortcut(raw: &str) -> Option<String> {
     let (ctrl, shift, alt, canonical_key) = parse_shortcut_parts(raw)?;
     if !is_valid_browser_shortcut_chord(ctrl, shift, alt, &canonical_key) {
@@ -207,6 +211,7 @@ pub fn parse_browser_shortcut(raw: &str) -> Option<String> {
 
 /// Formats a shortcut string into human-readable display casing (e.g. `"Ctrl+Shift+Tab"`,
 /// `"Alt+Left"`, `"Ctrl+,"`, `"F11"`).
+#[must_use]
 pub fn format_shortcut_display(raw: &str) -> Option<String> {
     let (ctrl, shift, alt, canonical_key) = parse_shortcut_parts(raw)?;
     let mut parts: Vec<String> = Vec::with_capacity(4);
@@ -357,6 +362,7 @@ impl ShortcutAction {
         Self::ExitApp,
     ];
 
+    #[must_use]
     pub const fn group(self) -> ShortcutGroup {
         match self {
             Self::NewTab
@@ -409,6 +415,7 @@ impl ShortcutAction {
         }
     }
 
+    #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::NewTab => "new_tab",
@@ -461,6 +468,7 @@ impl ShortcutAction {
         }
     }
 
+    #[must_use]
     pub fn from_config_key(key: &str) -> Option<Self> {
         let trimmed = key.trim();
         Self::ALL
@@ -469,6 +477,7 @@ impl ShortcutAction {
             .find(|action| action.config_key().eq_ignore_ascii_case(trimmed))
     }
 
+    #[must_use]
     pub const fn default_shortcuts(self) -> &'static [&'static str] {
         match self {
             Self::NewTab => &["ctrl+t"],
@@ -521,10 +530,12 @@ impl ShortcutAction {
         }
     }
 
+    #[must_use]
     pub const fn intercept_in_web_pages(self) -> bool {
         !matches!(self, Self::FindInPage | Self::DeleteAddressSuggestion)
     }
 
+    #[must_use]
     pub const fn title(self, language: Language) -> &'static str {
         let s = language.strings();
         match self {
@@ -679,14 +690,15 @@ impl ShortcutBindings {
         &mut self.entries.last_mut().expect("pushed entry").1
     }
 
+    #[must_use]
     pub fn shortcuts_for(&self, action: ShortcutAction) -> &[String] {
         self.entries
             .iter()
             .find(|(a, _)| *a == action)
-            .map(|(_, list)| list.as_slice())
-            .unwrap_or(&[])
+            .map_or(&[], |(_, list)| list.as_slice())
     }
 
+    #[must_use]
     pub fn action_for_shortcut(&self, shortcut: &str) -> Option<ShortcutAction> {
         let canonical = parse_browser_shortcut(shortcut)?;
         self.entries
@@ -695,6 +707,7 @@ impl ShortcutBindings {
             .map(|(action, _)| *action)
     }
 
+    #[must_use]
     pub fn all_canonical_shortcuts(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (_, list) in &self.entries {
@@ -707,6 +720,7 @@ impl ShortcutBindings {
         out
     }
 
+    #[must_use]
     pub fn all_intercepted_canonical_shortcuts(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (action, list) in &self.entries {
@@ -722,18 +736,21 @@ impl ShortcutBindings {
         out
     }
 
+    #[must_use]
     pub fn primary_display(&self, action: ShortcutAction) -> Option<String> {
         self.shortcuts_for(action)
             .first()
             .and_then(|sc| format_shortcut_display(sc))
     }
 
+    #[must_use]
     pub fn is_action_default(&self, action: ShortcutAction) -> bool {
         let current = self.shortcuts_for(action);
         let defaults = action.default_shortcuts();
         current.len() == defaults.len() && current.iter().zip(defaults).all(|(a, b)| a == b)
     }
 
+    #[must_use]
     pub fn is_all_default(&self) -> bool {
         ShortcutAction::ALL
             .iter()
@@ -741,6 +758,7 @@ impl ShortcutBindings {
             .all(|action| self.is_action_default(action))
     }
 
+    #[must_use]
     pub fn find_conflict(
         &self,
         target_action: ShortcutAction,
@@ -755,6 +773,12 @@ impl ShortcutBindings {
             .map(|(action, _)| *action)
     }
 
+    /// Assigns `shortcut` to `action`, optionally replacing an existing slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(conflicting)` when the normalized shortcut is already bound to another
+    /// [`ShortcutAction`] and `force_steal` is `false`.
     pub fn assign_shortcut(
         &mut self,
         action: ShortcutAction,
@@ -801,6 +825,7 @@ impl ShortcutBindings {
         }
     }
 
+    #[must_use]
     pub fn find_reset_conflict(&self, action: ShortcutAction) -> Option<(String, ShortcutAction)> {
         for &default_sc in action.default_shortcuts() {
             if let Some(other) = self.find_conflict(action, default_sc) {
@@ -810,6 +835,12 @@ impl ShortcutBindings {
         None
     }
 
+    /// Restores `action` to its default shortcuts.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err((shortcut, conflicting))` when one of `action`'s default shortcuts is
+    /// currently bound to another [`ShortcutAction`] and `force_steal` is `false`.
     pub fn reset_action(
         &mut self,
         action: ShortcutAction,
@@ -913,84 +944,42 @@ mod tests {
 
     #[test]
     fn tab_movement_and_context_actions_expose_expected_defaults_keys_and_interception() {
-        assert_eq!(ShortcutAction::NewTabLeft.config_key(), "new_tab_left");
-        assert_eq!(
-            ShortcutAction::NewTabLeft.default_shortcuts(),
-            &[] as &[&str]
-        );
-        assert_eq!(ShortcutAction::NewTabLeft.group(), ShortcutGroup::Tabs);
-        assert!(ShortcutAction::NewTabLeft.intercept_in_web_pages());
-
-        assert_eq!(ShortcutAction::NewTabRight.config_key(), "new_tab_right");
-        assert_eq!(
-            ShortcutAction::NewTabRight.default_shortcuts(),
-            &[] as &[&str]
-        );
-        assert_eq!(ShortcutAction::NewTabRight.group(), ShortcutGroup::Tabs);
-        assert!(ShortcutAction::NewTabRight.intercept_in_web_pages());
-
-        assert_eq!(ShortcutAction::MoveTabLeft.config_key(), "move_tab_left");
-        assert_eq!(
-            ShortcutAction::MoveTabLeft.default_shortcuts(),
-            &["ctrl+shift+pageup"]
-        );
-        assert_eq!(ShortcutAction::MoveTabLeft.group(), ShortcutGroup::Tabs);
-        assert!(ShortcutAction::MoveTabLeft.intercept_in_web_pages());
-
-        assert_eq!(ShortcutAction::MoveTabRight.config_key(), "move_tab_right");
-        assert_eq!(
-            ShortcutAction::MoveTabRight.default_shortcuts(),
-            &["ctrl+shift+pagedown"]
-        );
-        assert_eq!(ShortcutAction::MoveTabRight.group(), ShortcutGroup::Tabs);
-        assert!(ShortcutAction::MoveTabRight.intercept_in_web_pages());
-
-        assert_eq!(
-            ShortcutAction::MoveTabToBeginning.config_key(),
-            "move_tab_to_beginning"
-        );
-        assert_eq!(
-            ShortcutAction::MoveTabToBeginning.default_shortcuts(),
-            &[] as &[&str]
-        );
-        assert_eq!(
-            ShortcutAction::MoveTabToBeginning.group(),
-            ShortcutGroup::Tabs
-        );
-        assert!(ShortcutAction::MoveTabToBeginning.intercept_in_web_pages());
-
-        assert_eq!(ShortcutAction::MoveTabToEnd.config_key(), "move_tab_to_end");
-        assert_eq!(
-            ShortcutAction::MoveTabToEnd.default_shortcuts(),
-            &[] as &[&str]
-        );
-        assert_eq!(ShortcutAction::MoveTabToEnd.group(), ShortcutGroup::Tabs);
-        assert!(ShortcutAction::MoveTabToEnd.intercept_in_web_pages());
-
-        assert_eq!(
-            ShortcutAction::MoveTabToNewWindow.config_key(),
-            "move_tab_to_new_window"
-        );
-        assert_eq!(
-            ShortcutAction::MoveTabToNewWindow.default_shortcuts(),
-            &[] as &[&str]
-        );
-        assert_eq!(
-            ShortcutAction::MoveTabToNewWindow.group(),
-            ShortcutGroup::Tabs
-        );
-        assert!(ShortcutAction::MoveTabToNewWindow.intercept_in_web_pages());
-
-        assert_eq!(
-            ShortcutAction::CopyTabAddress.config_key(),
-            "copy_tab_address"
-        );
-        assert_eq!(
-            ShortcutAction::CopyTabAddress.default_shortcuts(),
-            &["ctrl+shift+c"]
-        );
-        assert_eq!(ShortcutAction::CopyTabAddress.group(), ShortcutGroup::Tabs);
-        assert!(ShortcutAction::CopyTabAddress.intercept_in_web_pages());
+        let cases: &[(ShortcutAction, &str, &[&str])] = &[
+            (ShortcutAction::NewTabLeft, "new_tab_left", &[]),
+            (ShortcutAction::NewTabRight, "new_tab_right", &[]),
+            (
+                ShortcutAction::MoveTabLeft,
+                "move_tab_left",
+                &["ctrl+shift+pageup"],
+            ),
+            (
+                ShortcutAction::MoveTabRight,
+                "move_tab_right",
+                &["ctrl+shift+pagedown"],
+            ),
+            (
+                ShortcutAction::MoveTabToBeginning,
+                "move_tab_to_beginning",
+                &[],
+            ),
+            (ShortcutAction::MoveTabToEnd, "move_tab_to_end", &[]),
+            (
+                ShortcutAction::MoveTabToNewWindow,
+                "move_tab_to_new_window",
+                &[],
+            ),
+            (
+                ShortcutAction::CopyTabAddress,
+                "copy_tab_address",
+                &["ctrl+shift+c"],
+            ),
+        ];
+        for &(action, key, expected_defaults) in cases {
+            assert_eq!(action.config_key(), key);
+            assert_eq!(action.default_shortcuts(), expected_defaults);
+            assert_eq!(action.group(), ShortcutGroup::Tabs);
+            assert!(action.intercept_in_web_pages());
+        }
 
         let defaults = ShortcutBindings::default();
         assert_eq!(

@@ -213,7 +213,7 @@ impl VetraWindow {
     }
 
     pub(super) fn advance_startup_load_queue(&mut self, now: Instant) {
-        if !*self.host_attached.borrow() || self.active_close_batch.is_some() {
+        if !*self.host_attached.borrow() || self.close_confirm.active_close_batch.is_some() {
             return;
         }
         {

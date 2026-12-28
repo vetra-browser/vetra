@@ -30,6 +30,7 @@ impl TabFaviconOpacityState {
         }
     }
 
+    #[must_use]
     pub fn new_settled(is_unloaded: bool, now: Instant) -> Self {
         let target = Self::opacity_for(is_unloaded);
         Self {
@@ -43,6 +44,7 @@ impl TabFaviconOpacityState {
         }
     }
 
+    #[must_use]
     pub fn new_entering(is_unloaded: bool, now: Instant, reduce_motion: bool) -> Self {
         let target = Self::opacity_for(is_unloaded);
         let initial = if reduce_motion { target } else { 0.0 };
@@ -57,6 +59,7 @@ impl TabFaviconOpacityState {
         }
     }
 
+    #[must_use]
     pub fn current_opacity(&self) -> f32 {
         self.spring.position.clamp(0.0, 1.0)
     }
@@ -132,6 +135,7 @@ pub struct ModalMotionState {
 }
 
 impl ModalMotionState {
+    #[must_use]
     pub fn new(now: Instant, reduce_motion: bool) -> Self {
         let initial = if reduce_motion { 1.0 } else { 0.0 };
         Self {
@@ -146,10 +150,12 @@ impl ModalMotionState {
         }
     }
 
+    #[must_use]
     pub fn is_closing(&self) -> bool {
         !self.target_open
     }
 
+    #[must_use]
     pub fn current_phase(&self) -> f32 {
         self.spring.position.clamp(0.0, 1.0)
     }
@@ -289,6 +295,10 @@ impl ModalMotionState {
 
 /// Spring-driven slide & hold controller for the fullscreen exit banner, supporting automatic
 /// enter hold, top-center cursor pinning, mid-flight reversal, and `reduce_motion`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent toast visibility, pinning, dismissal, and spring-settle flags"
+)]
 #[derive(Clone, Debug)]
 pub struct FullscreenToastMotion {
     target_visible: bool,
@@ -301,6 +311,7 @@ pub struct FullscreenToastMotion {
 }
 
 impl FullscreenToastMotion {
+    #[must_use]
     pub fn new(opened_by_cursor: bool, now: Instant, reduce_motion: bool) -> Self {
         let auto_hide_at = if opened_by_cursor {
             None
@@ -321,6 +332,7 @@ impl FullscreenToastMotion {
         }
     }
 
+    #[must_use]
     pub fn auto_hide_deadline(&self) -> Option<Instant> {
         if self.pinned_by_cursor || !self.target_visible {
             None
@@ -444,6 +456,7 @@ pub struct TabBarSlideState {
 }
 
 impl TabBarSlideState {
+    #[must_use]
     pub fn new(initial_visible: bool, now: Instant) -> Self {
         Self {
             target_visible: initial_visible,
@@ -456,14 +469,17 @@ impl TabBarSlideState {
         }
     }
 
+    #[must_use]
     pub fn target_visible(&self) -> bool {
         self.target_visible
     }
 
+    #[must_use]
     pub fn phase(&self) -> f32 {
         self.spring.position.clamp(0.0, 1.0)
     }
 
+    #[must_use]
     pub fn is_settled(&self) -> bool {
         self.settled
     }
@@ -519,6 +535,7 @@ impl TabBarSlideState {
     }
 
     /// Whether the GPUI `#tab-bar` node should remain mounted in the layout tree.
+    #[must_use]
     pub fn should_render_panel(&self) -> bool {
         self.target_visible || !self.settled || self.spring.position > SPRING_SETTLE_EPSILON
     }
@@ -529,6 +546,7 @@ impl TabBarSlideState {
     ///   never clips the sliding-down GPUI `#tab-bar`.
     /// - Holds the expanded offset while hiding (`!settled`) so CEF never clips the sliding-up
     ///   `#tab-bar`, then collapses in a single `SetWindowPos` once settled at `0.0`.
+    #[must_use]
     pub fn cef_reserves_tab_bar(&self) -> bool {
         self.target_visible || self.should_render_panel()
     }
@@ -546,6 +564,7 @@ pub struct ClosingTabGhost {
 }
 
 impl ClosingTabGhost {
+    #[must_use]
     pub fn progress(&self, now: Instant, reduce_motion: bool) -> f32 {
         if reduce_motion {
             return 1.0;
@@ -555,6 +574,7 @@ impl ClosingTabGhost {
         m3_emphasized_accelerate(raw)
     }
 
+    #[must_use]
     pub fn is_finished(&self, now: Instant, reduce_motion: bool) -> bool {
         if reduce_motion {
             return true;
@@ -563,6 +583,7 @@ impl ClosingTabGhost {
     }
 
     /// Returns `(current_width_px, right_margin_compensation_px, opacity)`.
+    #[must_use]
     pub fn metrics(&self, now: Instant, reduce_motion: bool) -> (f32, f32, f32) {
         let p = self.progress(now, reduce_motion);
         let remain = (1.0 - p).clamp(0.0, 1.0);
@@ -599,6 +620,10 @@ enum CollapseDynamicsKind {
 /// sweep across the visible viewport, and critically damped landing with extent-adaptive open/close
 /// durations, upward-to-resting content glide, and front-loaded legibility fade), while inline
 /// horizontal buttons keep a crisp direct critically damped spring.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent collapse target, kick, settle, and animation-tracking flags"
+)]
 #[derive(Clone, Debug)]
 pub struct CollapseMotionState {
     kind: CollapseDynamicsKind,
@@ -613,14 +638,17 @@ pub struct CollapseMotionState {
 }
 
 impl CollapseMotionState {
+    #[must_use]
     pub fn new(initial_open: bool, now: Instant) -> Self {
         Self::with_kind(CollapseDynamicsKind::VerticalSpoiler, initial_open, now)
     }
 
+    #[must_use]
     pub fn new_inline(initial_open: bool, now: Instant) -> Self {
         Self::with_kind(CollapseDynamicsKind::InlineHorizontal, initial_open, now)
     }
 
+    #[must_use]
     pub fn new_fast(initial_open: bool, now: Instant) -> Self {
         Self::with_kind(CollapseDynamicsKind::FastFilter, initial_open, now)
     }
@@ -643,8 +671,115 @@ impl CollapseMotionState {
         }
     }
 
+    #[must_use]
     pub fn measured_extent_px(&self) -> Option<f32> {
         self.measured_extent_px
+    }
+
+    fn snap_reduced_motion(&mut self, open: bool, target: f32, now: Instant) -> CollapseFrame {
+        self.target_open = open;
+        self.lead_target = target;
+        self.pending_kick = false;
+        self.spring = SpringState {
+            position: target,
+            velocity: 0.0,
+        };
+        self.settled = true;
+        self.was_animating = false;
+        self.updated_at = now;
+        CollapseFrame {
+            phase: target,
+            content_opacity: target,
+            slide_offset_px: 0.0,
+            settled: true,
+            should_render: open,
+            explicit_extent_px: if open { None } else { Some(0.0) },
+        }
+    }
+
+    fn advance_collapse_spring(&mut self, target: f32, dt: f32, settle_eps: f32) {
+        match self.kind {
+            CollapseDynamicsKind::InlineHorizontal | CollapseDynamicsKind::FastFilter => {
+                self.pending_kick = false;
+                self.lead_target = target;
+                let cfg = match self.kind {
+                    CollapseDynamicsKind::InlineHorizontal => {
+                        spring_for_duration_ms(190, 1.0).unwrap_or_else(effects_standard_spring)
+                    }
+                    _ => spring_for_duration_ms(135, 1.0).unwrap_or_else(effects_fast_spring),
+                };
+                self.spring = cfg.step(self.spring, target, dt);
+                if cfg.is_settled(self.spring, target, settle_eps) {
+                    self.spring = SpringState {
+                        position: target,
+                        velocity: 0.0,
+                    };
+                    self.settled = true;
+                }
+            }
+            CollapseDynamicsKind::VerticalSpoiler => {
+                let ext = self.measured_extent_px.unwrap_or(240.0).max(1.0);
+                if self.pending_kick {
+                    self.pending_kick = false;
+                    let kick = (28.0 / ext).clamp(0.010, 0.075);
+                    if self.target_open {
+                        self.lead_target = (self.lead_target + kick).min(1.0);
+                    } else {
+                        self.lead_target = (self.lead_target - kick).max(0.0);
+                    }
+                }
+                let scale_ln = (ext / 150.0).max(1.0).ln();
+                let (ramp_s, follow_ms) = if self.target_open {
+                    ((0.220 + 0.065 * scale_ln).clamp(0.220, 0.420), 143)
+                } else {
+                    ((0.145 + 0.032 * scale_ln).clamp(0.145, 0.240), 135)
+                };
+                let cfg =
+                    spring_for_duration_ms(follow_ms, 1.0).unwrap_or_else(effects_standard_spring);
+                let substeps = vetra_core::num::f32_to_u32((dt / 0.004).ceil()).clamp(1, 16);
+                let sub_dt = dt / vetra_core::num::u32_to_f32(substeps);
+                let max_lead_delta = sub_dt / ramp_s;
+                for _ in 0..substeps {
+                    let diff = target - self.lead_target;
+                    if diff.abs() <= max_lead_delta {
+                        self.lead_target = target;
+                    } else {
+                        self.lead_target += diff.signum() * max_lead_delta;
+                    }
+                    self.spring = cfg.step(self.spring, self.lead_target, sub_dt);
+                }
+                if (self.lead_target - target).abs() <= 1e-6
+                    && cfg.is_settled(self.spring, target, settle_eps)
+                {
+                    self.lead_target = target;
+                    self.spring = SpringState {
+                        position: target,
+                        velocity: 0.0,
+                    };
+                    self.settled = true;
+                }
+            }
+        }
+    }
+
+    fn content_opacity_and_slide(&self, phase: f32, should_render: bool) -> (f32, f32) {
+        if !should_render {
+            return (0.0, 0.0);
+        }
+        if self.settled && self.target_open {
+            return (1.0, 0.0);
+        }
+        match (self.kind, self.measured_extent_px) {
+            (CollapseDynamicsKind::VerticalSpoiler, Some(ext)) if ext > 0.5 => {
+                let current_px = (ext * phase).max(0.0);
+                let fade_span_px = ext.clamp(1.0, 160.0);
+                let opacity = (current_px / fade_span_px).clamp(0.0, 1.0);
+                let max_slide_px = ((ext - 4.0).max(0.0) * 0.28).clamp(0.0, 22.0);
+                let slide_px = (max_slide_px * (1.0 - phase)).max(0.0);
+                (opacity, slide_px)
+            }
+            _ => (phase, 0.0),
+        }
     }
 
     pub fn step(
@@ -662,24 +797,7 @@ impl CollapseMotionState {
 
         let target = if open { 1.0 } else { 0.0 };
         if reduce_motion {
-            self.target_open = open;
-            self.lead_target = target;
-            self.pending_kick = false;
-            self.spring = SpringState {
-                position: target,
-                velocity: 0.0,
-            };
-            self.settled = true;
-            self.was_animating = false;
-            self.updated_at = now;
-            return CollapseFrame {
-                phase: target,
-                content_opacity: target,
-                slide_offset_px: 0.0,
-                settled: true,
-                should_render: open,
-                explicit_extent_px: if open { None } else { Some(0.0) },
-            };
+            return self.snap_reduced_motion(open, target, now);
         }
 
         if self.target_open != open {
@@ -694,17 +812,15 @@ impl CollapseMotionState {
             .saturating_duration_since(self.updated_at)
             .as_secs_f32()
             .min(0.05);
-        let dt = if !self.settled {
-            if self.was_animating {
-                raw_dt
-            } else if self.measured_extent_px.is_some() {
-                raw_dt.min(1.0 / 60.0)
-            } else {
-                // First-ever expand frame mounts at 0px so `prepaint` measures the exact natural
-                // extent without guessing or flashing, then begins moving on the very next frame.
-                0.0
-            }
+        let dt = if self.settled {
+            0.0
+        } else if self.was_animating {
+            raw_dt
+        } else if self.measured_extent_px.is_some() {
+            raw_dt.min(1.0 / 60.0)
         } else {
+            // First-ever expand frame mounts at 0px so `prepaint` measures the exact natural
+            // extent without guessing or flashing, then begins moving on the very next frame.
             0.0
         };
         self.updated_at = now;
@@ -715,80 +831,7 @@ impl CollapseMotionState {
         };
 
         if !self.settled && dt > 0.0 {
-            match self.kind {
-                CollapseDynamicsKind::InlineHorizontal => {
-                    self.pending_kick = false;
-                    self.lead_target = target;
-                    let cfg =
-                        spring_for_duration_ms(190, 1.0).unwrap_or_else(effects_standard_spring);
-                    self.spring = cfg.step(self.spring, target, dt);
-                    if cfg.is_settled(self.spring, target, settle_eps) {
-                        self.spring = SpringState {
-                            position: target,
-                            velocity: 0.0,
-                        };
-                        self.settled = true;
-                    }
-                }
-                CollapseDynamicsKind::FastFilter => {
-                    self.pending_kick = false;
-                    self.lead_target = target;
-                    let cfg = spring_for_duration_ms(135, 1.0).unwrap_or_else(effects_fast_spring);
-                    self.spring = cfg.step(self.spring, target, dt);
-                    if cfg.is_settled(self.spring, target, settle_eps) {
-                        self.spring = SpringState {
-                            position: target,
-                            velocity: 0.0,
-                        };
-                        self.settled = true;
-                    }
-                }
-                CollapseDynamicsKind::VerticalSpoiler => {
-                    let ext = self.measured_extent_px.unwrap_or(240.0).max(1.0);
-                    if self.pending_kick {
-                        self.pending_kick = false;
-                        let kick = (28.0 / ext).clamp(0.010, 0.075);
-                        if self.target_open {
-                            self.lead_target = (self.lead_target + kick).min(1.0);
-                        } else {
-                            self.lead_target = (self.lead_target - kick).max(0.0);
-                        }
-                    }
-
-                    let scale_ln = (ext / 150.0).max(1.0).ln();
-                    let (ramp_s, follow_ms) = if self.target_open {
-                        ((0.220 + 0.065 * scale_ln).clamp(0.220, 0.420), 143)
-                    } else {
-                        ((0.145 + 0.032 * scale_ln).clamp(0.145, 0.240), 135)
-                    };
-                    let cfg = spring_for_duration_ms(follow_ms, 1.0)
-                        .unwrap_or_else(effects_standard_spring);
-
-                    let substeps = ((dt / 0.004).ceil() as u32).clamp(1, 16);
-                    let sub_dt = dt / substeps as f32;
-                    let max_lead_delta = sub_dt / ramp_s;
-                    for _ in 0..substeps {
-                        let diff = target - self.lead_target;
-                        if diff.abs() <= max_lead_delta {
-                            self.lead_target = target;
-                        } else {
-                            self.lead_target += diff.signum() * max_lead_delta;
-                        }
-                        self.spring = cfg.step(self.spring, self.lead_target, sub_dt);
-                    }
-
-                    if (self.lead_target - target).abs() <= 1e-6
-                        && cfg.is_settled(self.spring, target, settle_eps)
-                    {
-                        self.lead_target = target;
-                        self.spring = SpringState {
-                            position: target,
-                            velocity: 0.0,
-                        };
-                        self.settled = true;
-                    }
-                }
-            }
+            self.advance_collapse_spring(target, dt, settle_eps);
         }
         self.was_animating = !self.settled && dt > 0.0;
 
@@ -801,24 +844,8 @@ impl CollapseMotionState {
         } else {
             Some((self.measured_extent_px.unwrap_or(0.0) * phase).max(0.0))
         };
-
-        let (content_opacity, slide_offset_px) = if !should_render {
-            (0.0, 0.0)
-        } else if self.settled && self.target_open {
-            (1.0, 0.0)
-        } else {
-            match (self.kind, self.measured_extent_px) {
-                (CollapseDynamicsKind::VerticalSpoiler, Some(ext)) if ext > 0.5 => {
-                    let current_px = (ext * phase).max(0.0);
-                    let fade_span_px = ext.clamp(1.0, 160.0);
-                    let opacity = (current_px / fade_span_px).clamp(0.0, 1.0);
-                    let max_slide_px = ((ext - 4.0).max(0.0) * 0.28).clamp(0.0, 22.0);
-                    let slide_px = (max_slide_px * (1.0 - phase)).max(0.0);
-                    (opacity, slide_px)
-                }
-                _ => (phase, 0.0),
-            }
-        };
+        let (content_opacity, slide_offset_px) =
+            self.content_opacity_and_slide(phase, should_render);
 
         CollapseFrame {
             phase,
@@ -847,6 +874,7 @@ pub struct AutoHeightSpringState {
 }
 
 impl AutoHeightSpringState {
+    #[must_use]
     pub fn new(now: Instant) -> Self {
         Self {
             target_height_px: None,
@@ -857,10 +885,12 @@ impl AutoHeightSpringState {
         }
     }
 
+    #[must_use]
     pub fn target_height_px(&self) -> Option<f32> {
         self.target_height_px
     }
 
+    #[must_use]
     pub fn needs_reframe(
         active_target_height_px: Option<f32>,
         measured_height_px: Option<f32>,
@@ -972,6 +1002,10 @@ const SCROLL_BTN_DISABLED_OPACITY: f32 = 0.38;
 
 /// Coordinates smooth entrance/exit of the `#tab-bar` overflow scroll buttons (`‹` / `›`)
 /// and smooth opacity transitions (`0.38 <-> 1.0`) when reaching or leaving scroll bounds.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent reveal and per-side scroll-button settle flags"
+)]
 #[derive(Clone, Debug)]
 pub struct TabScrollButtonsState {
     target_visible: bool,
@@ -988,6 +1022,7 @@ pub struct TabScrollButtonsState {
 }
 
 impl TabScrollButtonsState {
+    #[must_use]
     pub fn new(now: Instant) -> Self {
         Self {
             target_visible: false,
@@ -1004,6 +1039,7 @@ impl TabScrollButtonsState {
         }
     }
 
+    #[must_use]
     pub fn reveal_phase(&self) -> f32 {
         if self.reveal_settled && !self.target_visible {
             0.0
@@ -1012,12 +1048,14 @@ impl TabScrollButtonsState {
         }
     }
 
+    #[must_use]
     pub fn should_render(&self) -> bool {
         self.target_visible
             || !self.reveal_settled
             || self.reveal_spring.position > SPRING_SETTLE_EPSILON
     }
 
+    #[must_use]
     pub fn is_settled(&self) -> bool {
         self.reveal_settled && self.left_settled && self.right_settled
     }
@@ -1080,7 +1118,9 @@ impl TabScrollButtonsState {
 
     /// Updates visibility target (`wants_scroll_buttons`) and advances the reveal spring (`0.0..=1.0`).
     pub fn step_reveal(&mut self, visible: bool, now: Instant, reduce_motion: bool) -> f32 {
-        if self.target_visible != visible {
+        if self.target_visible == visible {
+            self.advance_reveal_only(now, reduce_motion);
+        } else {
             self.advance_reveal_only(now, reduce_motion);
             self.target_visible = visible;
             self.reveal_last_step = now;
@@ -1093,8 +1133,6 @@ impl TabScrollButtonsState {
             } else {
                 self.reveal_settled = false;
             }
-        } else {
-            self.advance_reveal_only(now, reduce_motion);
         }
 
         if !self.should_render() {
@@ -1210,6 +1248,7 @@ impl Default for InlineWidthSpringState {
 }
 
 impl InlineWidthSpringState {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             target_width_px: None,
@@ -1313,6 +1352,10 @@ pub struct PopupMotionFrame {
 /// Caps the first rendered frame's `dt` (`<= 1/120s`) and per-frame `dt` (`<= 1/30s`) so synchronous
 /// Win32/DXGI swapchain setup or sibling `open_window` stalls never skip the initial fade-in or
 /// fade-out frames.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent popup animation lifecycle and frame-tracking flags"
+)]
 #[derive(Clone, Debug)]
 pub struct PopupMotionState {
     animations_enabled: bool,
@@ -1327,6 +1370,7 @@ pub struct PopupMotionState {
 }
 
 impl PopupMotionState {
+    #[must_use]
     pub fn new(animations_enabled: bool) -> Self {
         Self {
             animations_enabled,
@@ -1341,18 +1385,22 @@ impl PopupMotionState {
         }
     }
 
+    #[must_use]
     pub fn animations_enabled(&self) -> bool {
         self.animations_enabled
     }
 
+    #[must_use]
     pub fn is_entered(&self) -> bool {
         self.entered
     }
 
+    #[must_use]
     pub fn is_closing(&self) -> bool {
         self.closing
     }
 
+    #[must_use]
     pub fn opacity(&self) -> f32 {
         if self.entered || self.closing {
             self.phase.clamp(0.0, 1.0)

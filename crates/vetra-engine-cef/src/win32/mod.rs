@@ -89,8 +89,12 @@ fn browser_child_hwnd(browser: &Browser) -> Option<HWND> {
 fn strip_clip_siblings_style(hwnd: HWND) -> bool {
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        if (style & (WS_CLIPSIBLINGS as isize)) != 0 {
-            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_CLIPSIBLINGS as isize));
+        if (style & vetra_core::num::u32_to_isize(WS_CLIPSIBLINGS)) != 0 {
+            let _ = SetWindowLongPtrW(
+                hwnd,
+                GWL_STYLE,
+                style & !vetra_core::num::u32_to_isize(WS_CLIPSIBLINGS),
+            );
             true
         } else {
             false
@@ -128,7 +132,7 @@ pub(crate) fn is_hwnd_self_visible(raw: usize) -> bool {
             return false;
         }
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
-        (style & (WS_VISIBLE as isize)) != 0
+        (style & vetra_core::num::u32_to_isize(WS_VISIBLE)) != 0
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -214,8 +218,8 @@ pub(crate) fn is_raw_parent_window_active(
         let tid = unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
         if tid != 0 {
             let mut gui: GUITHREADINFO = unsafe { std::mem::zeroed() };
-            gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-            if unsafe { GetGUIThreadInfo(tid, &mut gui) } != 0 {
+            gui.cbSize = vetra_core::num::usize_to_u32(std::mem::size_of::<GUITHREADINFO>());
+            if unsafe { GetGUIThreadInfo(tid, &raw mut gui) } != 0 {
                 return gui.hwndActive == hwnd;
             }
         }
@@ -263,12 +267,12 @@ pub(crate) fn show_browser_window_top(browser: &Browser, rect: ViewportRect) {
                 HWND_TOP,
                 rect.x,
                 rect.y,
-                rect.width.max(1) as i32,
-                rect.height.max(1) as i32,
+                rect.width.max(1).cast_signed(),
+                rect.height.max(1).cast_signed(),
                 flags,
             );
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            if (style & (WS_VISIBLE as isize)) == 0 {
+            if (style & vetra_core::num::u32_to_isize(WS_VISIBLE)) == 0 {
                 ShowWindow(hwnd, SW_SHOWNA);
             }
         }
@@ -298,8 +302,8 @@ pub(crate) fn keep_hwnd_underneath(raw: usize, rect: ViewportRect, viewport_chan
                     HWND_TOP,
                     rect.x,
                     rect.y,
-                    rect.width.max(1) as i32,
-                    rect.height.max(1) as i32,
+                    rect.width.max(1).cast_signed(),
+                    rect.height.max(1).cast_signed(),
                     flags,
                 );
             }
@@ -348,7 +352,7 @@ pub(crate) fn hide_hwnd(raw: usize) {
                 }
             }
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            if (style & (WS_VISIBLE as isize)) != 0 {
+            if (style & vetra_core::num::u32_to_isize(WS_VISIBLE)) != 0 {
                 ShowWindow(hwnd, SW_HIDE);
             }
             let _ = EnableWindow(hwnd, 0);
@@ -404,12 +408,12 @@ pub(crate) fn reparent_browser_window(
                 HWND_TOP,
                 rect.x,
                 rect.y,
-                rect.width.max(1) as i32,
-                rect.height.max(1) as i32,
+                rect.width.max(1).cast_signed(),
+                rect.height.max(1).cast_signed(),
                 flags,
             );
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            let is_vis = (style & (WS_VISIBLE as isize)) != 0;
+            let is_vis = (style & vetra_core::num::u32_to_isize(WS_VISIBLE)) != 0;
             if show_active {
                 if !is_vis {
                     ShowWindow(hwnd, SW_SHOWNA);
@@ -432,9 +436,9 @@ pub(crate) fn pump_main_thread_messages_once() {
     };
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
-        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        while PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&raw const msg);
+            DispatchMessageW(&raw const msg);
         }
     }
 }
@@ -495,7 +499,7 @@ pub(crate) fn reconcile_win32_host_focus(
                         let fg = GetForegroundWindow();
                         let mut fg_pid = 0u32;
                         if !fg.is_null() {
-                            let _ = GetWindowThreadProcessId(fg, &mut fg_pid);
+                            let _ = GetWindowThreadProcessId(fg, &raw mut fg_pid);
                         }
                         !fg.is_null() && fg_pid == std::process::id()
                     } else {

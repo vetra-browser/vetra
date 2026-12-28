@@ -323,16 +323,24 @@ pub const STANDARD_LICENSE_TEXTS: &[StandardLicenseText] = &[
     },
 ];
 
-pub fn build_featured_components(
+fn featured_link(id: &'static str, label: &str, target_url: &str) -> FeaturedLinkSpec {
+    FeaturedLinkSpec {
+        id,
+        prefix: None,
+        label: label.to_string(),
+        target_url: target_url.to_string(),
+    }
+}
+
+fn build_cef_component(
     language: Language,
     engine_display: &str,
     engine_source_label: Option<&str>,
     engine_source_url: Option<&str>,
     has_live_cef_pages: bool,
-) -> Vec<FeaturedComponentSpec> {
+) -> FeaturedComponentSpec {
     let s = language.strings();
     let is_ru = language == Language::Russian;
-
     let cef_title = if engine_display.starts_with("CEF") {
         engine_display.to_string()
     } else {
@@ -358,185 +366,190 @@ pub fn build_featured_components(
         target_url: "https://github.com/chromiumembedded/cef".to_string(),
     });
     if has_live_cef_pages {
-        cef_links.push(FeaturedLinkSpec {
-            id: "credits-link-cef-license",
-            prefix: None,
-            label: s.credits_cef_license_link.to_string(),
-            target_url: "chrome://license".to_string(),
-        });
-        cef_links.push(FeaturedLinkSpec {
-            id: "credits-link-chromium-credits",
-            prefix: None,
-            label: s.credits_chromium_credits_link.to_string(),
-            target_url: "chrome://credits".to_string(),
-        });
+        cef_links.push(featured_link(
+            "credits-link-cef-license",
+            s.credits_cef_license_link,
+            "chrome://license",
+        ));
+        cef_links.push(featured_link(
+            "credits-link-chromium-credits",
+            s.credits_chromium_credits_link,
+            "chrome://credits",
+        ));
     }
 
-    vec![
-        FeaturedComponentSpec {
-            id: "cef",
-            title: cef_title,
-            license_badge: "BSD-3-Clause",
-            description: if is_ru {
-                "Веб-движок рендеринга страниц, движок JavaScript V8 и воспроизведение медиа"
-            } else {
-                "Web page rendering engine, V8 JavaScript engine, and media playback"
-            },
-            note: Some(s.credits_chromium_note),
-            links: cef_links,
-            license_text: CEF_BSD_LICENSE_TEXT,
+    FeaturedComponentSpec {
+        id: "cef",
+        title: cef_title,
+        license_badge: "BSD-3-Clause",
+        description: if is_ru {
+            "Веб-движок рендеринга страниц, движок JavaScript V8 и воспроизведение медиа"
+        } else {
+            "Web page rendering engine, V8 JavaScript engine, and media playback"
         },
-        FeaturedComponentSpec {
-            id: "lucide",
-            title: "Lucide Icons & Feather Icons".to_string(),
-            license_badge: "ISC / MIT",
+        note: Some(s.credits_chromium_note),
+        links: cef_links,
+        license_text: CEF_BSD_LICENSE_TEXT,
+    }
+}
+
+struct StaticComponentDef {
+    id: &'static str,
+    title: &'static str,
+    license_badge: &'static str,
+    description_ru: &'static str,
+    description_en: &'static str,
+    links: &'static [(&'static str, &'static str, &'static str)],
+    license_text: &'static str,
+}
+
+const STATIC_FEATURED_COMPONENTS: &[StaticComponentDef] = &[
+    StaticComponentDef {
+        id: "lucide",
+        title: "Lucide Icons & Feather Icons",
+        license_badge: "ISC / MIT",
+        description_ru: "Векторные иконки панелей, вкладок, меню и элементов управления",
+        description_en: "Vector icons for toolbars, tabs, menus, and interface controls",
+        links: &[
+            ("credits-link-lucide", "lucide.dev", "https://lucide.dev"),
+            (
+                "credits-link-feather",
+                "feathericons.com",
+                "https://feathericons.com",
+            ),
+        ],
+        license_text: LUCIDE_FEATHER_LICENSE_TEXT,
+    },
+    StaticComponentDef {
+        id: "gpui",
+        title: "GPUI",
+        license_badge: "Apache-2.0",
+        description_ru: "Аппаратно-ускоренный фреймворк нативного интерфейса от Zed Industries",
+        description_en: "GPU-accelerated native user interface framework by Zed Industries",
+        links: &[(
+            "credits-link-gpui",
+            "github.com/zed-industries/zed",
+            "https://github.com/zed-industries/zed",
+        )],
+        license_text: GPUI_LICENSE_TEXT,
+    },
+    StaticComponentDef {
+        id: "quickjs",
+        title: "QuickJS & rquickjs",
+        license_badge: "MIT",
+        description_ru: "Встроенный движок JavaScript и обёртка Rust для пользовательских скриптов и горячих клавиш",
+        description_en: "Embedded JavaScript engine and Rust bindings for user scripts and keyboard shortcuts",
+        links: &[
+            (
+                "credits-link-quickjs",
+                "bellard.org/quickjs",
+                "https://bellard.org/quickjs/",
+            ),
+            (
+                "credits-link-rquickjs",
+                "github.com/DelSkayn/rquickjs",
+                "https://github.com/DelSkayn/rquickjs",
+            ),
+        ],
+        license_text: QUICKJS_LICENSE_TEXT,
+    },
+    StaticComponentDef {
+        id: "cssparser",
+        title: "Servo cssparser",
+        license_badge: "MPL-2.0",
+        description_ru: "Парсер таблиц стилей CSS для пользовательской темы оформления",
+        description_en: "CSS stylesheet parser for user interface themes",
+        links: &[(
+            "credits-link-cssparser",
+            "github.com/servo/rust-cssparser",
+            "https://github.com/servo/rust-cssparser",
+        )],
+        license_text: CSSPARSER_LICENSE_TEXT,
+    },
+    StaticComponentDef {
+        id: "resvg",
+        title: "resvg & tiny-skia",
+        license_badge: "Apache-2.0 OR MIT / BSD-3-Clause",
+        description_ru: "Векторный рендеринг SVG и растеризация иконки приложения",
+        description_en: "SVG vector rendering and application icon rasterization",
+        links: &[
+            (
+                "credits-link-resvg",
+                "github.com/linebender/resvg",
+                "https://github.com/linebender/resvg",
+            ),
+            (
+                "credits-link-tiny-skia",
+                "github.com/linebender/tiny-skia",
+                "https://github.com/linebender/tiny-skia",
+            ),
+        ],
+        license_text: RESVG_TINY_SKIA_LICENSE_TEXT,
+    },
+    StaticComponentDef {
+        id: "cef-rs",
+        title: "cef-rs",
+        license_badge: "Apache-2.0 OR MIT",
+        description_ru: "Привязки Rust к Chromium Embedded Framework от проекта Tauri",
+        description_en: "Rust bindings for Chromium Embedded Framework by the Tauri project",
+        links: &[(
+            "credits-link-cef-rs",
+            "github.com/tauri-apps/cef-rs",
+            "https://github.com/tauri-apps/cef-rs",
+        )],
+        license_text: CEF_RS_LICENSE_TEXT,
+    },
+    StaticComponentDef {
+        id: "icu4x",
+        title: "ICU4X",
+        license_badge: "Unicode-3.0",
+        description_ru: "Обработка текста Unicode, локалей и интернационализации",
+        description_en: "Unicode text processing, locales, and internationalization",
+        links: &[(
+            "credits-link-icu4x",
+            "github.com/unicode-org/icu4x",
+            "https://github.com/unicode-org/icu4x",
+        )],
+        license_text: UNICODE_V3_LICENSE_TEXT,
+    },
+];
+
+pub fn build_featured_components(
+    language: Language,
+    engine_display: &str,
+    engine_source_label: Option<&str>,
+    engine_source_url: Option<&str>,
+    has_live_cef_pages: bool,
+) -> Vec<FeaturedComponentSpec> {
+    let is_ru = language == Language::Russian;
+    let mut specs = Vec::with_capacity(1 + STATIC_FEATURED_COMPONENTS.len());
+    specs.push(build_cef_component(
+        language,
+        engine_display,
+        engine_source_label,
+        engine_source_url,
+        has_live_cef_pages,
+    ));
+    for def in STATIC_FEATURED_COMPONENTS {
+        specs.push(FeaturedComponentSpec {
+            id: def.id,
+            title: def.title.to_string(),
+            license_badge: def.license_badge,
             description: if is_ru {
-                "Векторные иконки панелей, вкладок, меню и элементов управления"
+                def.description_ru
             } else {
-                "Vector icons for toolbars, tabs, menus, and interface controls"
+                def.description_en
             },
             note: None,
-            links: vec![
-                FeaturedLinkSpec {
-                    id: "credits-link-lucide",
-                    prefix: None,
-                    label: "lucide.dev".to_string(),
-                    target_url: "https://lucide.dev".to_string(),
-                },
-                FeaturedLinkSpec {
-                    id: "credits-link-feather",
-                    prefix: None,
-                    label: "feathericons.com".to_string(),
-                    target_url: "https://feathericons.com".to_string(),
-                },
-            ],
-            license_text: LUCIDE_FEATHER_LICENSE_TEXT,
-        },
-        FeaturedComponentSpec {
-            id: "gpui",
-            title: "GPUI".to_string(),
-            license_badge: "Apache-2.0",
-            description: if is_ru {
-                "Аппаратно-ускоренный фреймворк нативного интерфейса от Zed Industries"
-            } else {
-                "GPU-accelerated native user interface framework by Zed Industries"
-            },
-            note: None,
-            links: vec![FeaturedLinkSpec {
-                id: "credits-link-gpui",
-                prefix: None,
-                label: "github.com/zed-industries/zed".to_string(),
-                target_url: "https://github.com/zed-industries/zed".to_string(),
-            }],
-            license_text: GPUI_LICENSE_TEXT,
-        },
-        FeaturedComponentSpec {
-            id: "quickjs",
-            title: "QuickJS & rquickjs".to_string(),
-            license_badge: "MIT",
-            description: if is_ru {
-                "Встроенный движок JavaScript и обёртка Rust для пользовательских скриптов и горячих клавиш"
-            } else {
-                "Embedded JavaScript engine and Rust bindings for user scripts and keyboard shortcuts"
-            },
-            note: None,
-            links: vec![
-                FeaturedLinkSpec {
-                    id: "credits-link-quickjs",
-                    prefix: None,
-                    label: "bellard.org/quickjs".to_string(),
-                    target_url: "https://bellard.org/quickjs/".to_string(),
-                },
-                FeaturedLinkSpec {
-                    id: "credits-link-rquickjs",
-                    prefix: None,
-                    label: "github.com/DelSkayn/rquickjs".to_string(),
-                    target_url: "https://github.com/DelSkayn/rquickjs".to_string(),
-                },
-            ],
-            license_text: QUICKJS_LICENSE_TEXT,
-        },
-        FeaturedComponentSpec {
-            id: "cssparser",
-            title: "Servo cssparser".to_string(),
-            license_badge: "MPL-2.0",
-            description: if is_ru {
-                "Парсер таблиц стилей CSS для пользовательской темы оформления"
-            } else {
-                "CSS stylesheet parser for user interface themes"
-            },
-            note: None,
-            links: vec![FeaturedLinkSpec {
-                id: "credits-link-cssparser",
-                prefix: None,
-                label: "github.com/servo/rust-cssparser".to_string(),
-                target_url: "https://github.com/servo/rust-cssparser".to_string(),
-            }],
-            license_text: CSSPARSER_LICENSE_TEXT,
-        },
-        FeaturedComponentSpec {
-            id: "resvg",
-            title: "resvg & tiny-skia".to_string(),
-            license_badge: "Apache-2.0 OR MIT / BSD-3-Clause",
-            description: if is_ru {
-                "Векторный рендеринг SVG и растеризация иконки приложения"
-            } else {
-                "SVG vector rendering and application icon rasterization"
-            },
-            note: None,
-            links: vec![
-                FeaturedLinkSpec {
-                    id: "credits-link-resvg",
-                    prefix: None,
-                    label: "github.com/linebender/resvg".to_string(),
-                    target_url: "https://github.com/linebender/resvg".to_string(),
-                },
-                FeaturedLinkSpec {
-                    id: "credits-link-tiny-skia",
-                    prefix: None,
-                    label: "github.com/linebender/tiny-skia".to_string(),
-                    target_url: "https://github.com/linebender/tiny-skia".to_string(),
-                },
-            ],
-            license_text: RESVG_TINY_SKIA_LICENSE_TEXT,
-        },
-        FeaturedComponentSpec {
-            id: "cef-rs",
-            title: "cef-rs".to_string(),
-            license_badge: "Apache-2.0 OR MIT",
-            description: if is_ru {
-                "Привязки Rust к Chromium Embedded Framework от проекта Tauri"
-            } else {
-                "Rust bindings for Chromium Embedded Framework by the Tauri project"
-            },
-            note: None,
-            links: vec![FeaturedLinkSpec {
-                id: "credits-link-cef-rs",
-                prefix: None,
-                label: "github.com/tauri-apps/cef-rs".to_string(),
-                target_url: "https://github.com/tauri-apps/cef-rs".to_string(),
-            }],
-            license_text: CEF_RS_LICENSE_TEXT,
-        },
-        FeaturedComponentSpec {
-            id: "icu4x",
-            title: "ICU4X".to_string(),
-            license_badge: "Unicode-3.0",
-            description: if is_ru {
-                "Обработка текста Unicode, локалей и интернационализации"
-            } else {
-                "Unicode text processing, locales, and internationalization"
-            },
-            note: None,
-            links: vec![FeaturedLinkSpec {
-                id: "credits-link-icu4x",
-                prefix: None,
-                label: "github.com/unicode-org/icu4x".to_string(),
-                target_url: "https://github.com/unicode-org/icu4x".to_string(),
-            }],
-            license_text: UNICODE_V3_LICENSE_TEXT,
-        },
-    ]
+            links: def
+                .links
+                .iter()
+                .map(|&(id, label, url)| featured_link(id, label, url))
+                .collect(),
+            license_text: def.license_text,
+        });
+    }
+    specs
 }
 
 #[cfg(test)]

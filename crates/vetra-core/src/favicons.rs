@@ -33,10 +33,12 @@ pub struct FaviconCache {
 }
 
 impl FaviconCache {
+    #[must_use]
     pub fn new() -> Self {
         Self::with_limits(MAX_URL_ENTRIES, MAX_ORIGIN_ENTRIES)
     }
 
+    #[must_use]
     pub fn with_limits(max_url_entries: usize, max_origin_entries: usize) -> Self {
         Self {
             blobs: HashMap::new(),
@@ -54,12 +56,14 @@ impl FaviconCache {
         s
     }
 
+    #[must_use]
     pub fn blob_count(&self) -> usize {
         self.blobs.len()
     }
 
     /// Looks up a cached PNG favicon and its content hash for `url`
     /// (exact normalized URL first, then HTTP(S) origin fallback).
+    #[must_use]
     pub fn get_with_hash(&self, url: &str) -> Option<(u128, Arc<[u8]>)> {
         if let Some(url_key) = normalize_favicon_url_key(url)
             && let Some(&(hash, _)) = self.by_url.get(&url_key)
@@ -73,6 +77,7 @@ impl FaviconCache {
     }
 
     /// Looks up a cached PNG favicon for `url` (exact normalized URL first, then HTTP(S) origin fallback).
+    #[must_use]
     pub fn get(&self, url: &str) -> Option<Arc<[u8]>> {
         self.get_with_hash(url).map(|(_, bytes)| bytes)
     }
@@ -102,32 +107,26 @@ impl FaviconCache {
             changed = true;
         }
 
-        match self.by_url.get_mut(&url_key) {
-            Some((prev_hash, prev_seq)) => {
-                if *prev_hash != hash {
-                    *prev_hash = hash;
-                    changed = true;
-                }
-                *prev_seq = seq;
-            }
-            None => {
-                self.by_url.insert(url_key, (hash, seq));
+        if let Some((prev_hash, prev_seq)) = self.by_url.get_mut(&url_key) {
+            if *prev_hash != hash {
+                *prev_hash = hash;
                 changed = true;
             }
+            *prev_seq = seq;
+        } else {
+            self.by_url.insert(url_key, (hash, seq));
+            changed = true;
         }
 
-        match self.by_origin.get_mut(&origin_key) {
-            Some((prev_hash, prev_seq)) => {
-                if *prev_hash != hash {
-                    *prev_hash = hash;
-                    changed = true;
-                }
-                *prev_seq = seq;
-            }
-            None => {
-                self.by_origin.insert(origin_key, (hash, seq));
+        if let Some((prev_hash, prev_seq)) = self.by_origin.get_mut(&origin_key) {
+            if *prev_hash != hash {
+                *prev_hash = hash;
                 changed = true;
             }
+            *prev_seq = seq;
+        } else {
+            self.by_origin.insert(origin_key, (hash, seq));
+            changed = true;
         }
 
         if changed {
@@ -171,20 +170,26 @@ impl FaviconCache {
         Self::deserialize(&bytes).unwrap_or_else(Self::new)
     }
 
+    /// Persists the favicon cache atomically to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing the cache file to `path` fails.
     pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
         write_atomic(path, self.serialize(), "favicons.cache.tmp")
     }
 
+    #[must_use]
     pub fn serialize(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 + self.blobs.len() * 1024);
         out.extend_from_slice(CACHE_MAGIC);
 
         let mut blob_entries: Vec<(&u128, &Arc<[u8]>)> = self.blobs.iter().collect();
         blob_entries.sort_by_key(|&(&h, _)| h);
-        out.extend_from_slice(&(blob_entries.len() as u32).to_le_bytes());
+        out.extend_from_slice(&crate::num::usize_to_u32(blob_entries.len()).to_le_bytes());
         for (&hash, png) in blob_entries {
             out.extend_from_slice(&hash.to_le_bytes());
-            out.extend_from_slice(&(png.len() as u32).to_le_bytes());
+            out.extend_from_slice(&crate::num::usize_to_u32(png.len()).to_le_bytes());
             out.extend_from_slice(png);
         }
 
@@ -196,19 +201,20 @@ impl FaviconCache {
     fn write_mapping_section(out: &mut Vec<u8>, map: &HashMap<String, (u128, u64)>) {
         let mut ordered: Vec<(&String, u128, u64)> = map
             .iter()
-            .filter(|(k, _)| k.len() <= u16::MAX as usize)
+            .filter(|(k, _)| u16::try_from(k.len()).is_ok())
             .map(|(k, &(hash, seq))| (k, hash, seq))
             .collect();
         ordered.sort_by_key(|&(_, _, seq)| seq);
 
-        out.extend_from_slice(&(ordered.len() as u32).to_le_bytes());
+        out.extend_from_slice(&crate::num::usize_to_u32(ordered.len()).to_le_bytes());
         for (key, hash, _) in ordered {
-            out.extend_from_slice(&(key.len() as u16).to_le_bytes());
+            out.extend_from_slice(&crate::num::usize_to_u16(key.len()).to_le_bytes());
             out.extend_from_slice(key.as_bytes());
             out.extend_from_slice(&hash.to_le_bytes());
         }
     }
 
+    #[must_use]
     pub fn deserialize(data: &[u8]) -> Option<Self> {
         if data.len() < CACHE_MAGIC.len() + 12 || &data[..CACHE_MAGIC.len()] != CACHE_MAGIC {
             return None;

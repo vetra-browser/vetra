@@ -16,6 +16,7 @@ mod render_viewport;
 mod search_engines;
 mod settings;
 mod startup;
+mod state;
 mod tab_drag;
 mod tabs;
 #[cfg(test)]
@@ -26,8 +27,11 @@ mod zoom;
 use address_suggestions::AddressSuggestionsState;
 use downloads::{SharedDownloadsStore, downloads_file_path, flush_shared_downloads_slot};
 use drag::CustomizeParentGeometryKey;
-use hub::*;
 pub use hub::{AppConfig, run_app};
+use hub::{
+    ExitAllBatch, OpenBrowserWindowSpec, RecentlyClosedEntry, WindowHub, cascade_window_placement,
+    open_browser_window, should_stage_periodic_session_snapshot,
+};
 use js_dialogs::{JsDialogUiState, PendingTabJsDialog};
 use menus::{PopupCloseDisposition, advance_popup_close_slots};
 use page_menu::PageContextMenuState;
@@ -38,17 +42,80 @@ use popup_host::{
 };
 use search_engines::SearchEngineEditorState;
 use settings::{PendingSettingsLeaveAction, SettingsTabState};
-use startup::*;
-use tab_drag::DetachedTabDragState;
+use startup::{StartupLoadQueue, ordered_tabs_for_window_close};
+use state::{
+    ChromeMetricsState, CloseConfirmState, DownloadsPopupState, FaviconUiState, FullscreenUiState,
+    InternalPagesUiState, MainMenuPopupState, NavHistoryMenuState, SessionPersistenceState,
+    TabContextMenuState, TabStripUiState, ToolbarCustomizeState,
+};
 use tabs::should_reload_button_click_ignore_cache;
 use tooltip::ChromeTooltipState;
 use zoom::PageZoomPopupUiState;
 
-use crate::platform::*;
-use crate::tab_layout::*;
+use crate::platform::{
+    CUSTOMIZE_SCRIM_ALPHA, ClientCursorPoll, DimmingScrimInput, HighResTimerGuard,
+    MODAL_SCRIM_ALPHA, ModalScrimGeometry, SavePageDialogStrings, activate_browser_window,
+    align_popup_hwnd_origin_for_anchor, align_popup_hwnd_origin_for_cursor, any_mouse_button_down,
+    apply_anonymous_window_privacy, apply_background_test_window_fullscreen,
+    apply_hidden_test_window_bounds, apply_window_z_order, bring_restarted_window_to_front,
+    capture_cursor_screen_pos, client_point_to_screen_px, compute_customize_scrim_geometry,
+    configure_drag_ghost_hwnd, configure_frameless_popup_menu_hwnd_hidden,
+    configure_owned_floating_panel_hwnd, configure_owned_floating_panel_hwnd_hidden,
+    configure_owned_modal_dialog_hwnd, destroy_dimming_scrim_hwnd, ensure_dimming_scrim_hwnd,
+    ensure_initial_window_maximized, ensure_initial_window_minimized,
+    ensure_window_controls_diag_hook, escape_key_down, finalize_win32_fullscreen_transition,
+    find_visible_dock_target_hwnd, flush_window_paint_now, focus_owned_modal_dialog_hwnd,
+    focus_owner_from_modal_popup_hwnd, get_window_client_origin_offset_px,
+    get_window_outer_rect_px, hide_drag_ghost_hwnd, hide_window_immediately_for_exit,
+    is_app_foreground_on_current_thread, is_background_test_mode, is_hwnd_minimized,
+    is_persist_window_test_mode, is_point_inside_hwnd_rect, left_mouse_button_down,
+    local_utc_offset_minutes_for_unix_ms, make_popup_hwnd_clickthrough, move_drag_ghost_hwnd,
+    move_window_pos_no_resize, notify_windows_taskbar_fullscreen, open_path_in_os,
+    poll_client_cursor_logical, prepare_modal_exit_hwnds, prepare_tab_modal_exit_hwnds,
+    present_dimming_scrim_hwnd, present_dimming_scrim_hwnd_with_factor, query_modal_scrim_geometry,
+    quiesce_removed_gpui_hwnd, raise_window_below, raw_window_hwnd_usize,
+    remove_gpui_window_cleanly, request_system_window_move, resize_popup_hwnd,
+    restore_interactive_popup_hwnd_raw, restore_maximized_window_for_drag,
+    screen_point_to_client_logical, set_dimming_scrim_blocking, set_dimming_scrim_opacity_factor,
+    set_window_cloaked, set_window_enabled, should_persist_window_bounds,
+    show_and_focus_owned_modal_dialog_hwnd, show_file_in_os_folder, show_initial_window_at_z_order,
+    show_noactivate_popup_hwnd, show_owned_tab_modal_dialog_hwnd, show_pick_folder_dialog_blocking,
+    show_save_page_dialog_blocking, show_window_in_background_test_mode, sort_hwnds_by_z_order,
+    spawn_detached_restart, sync_popup_hwnd_rect, update_non_minimized_windows,
+    update_window_controls_hit_rect, was_menu_recently_closed, window_controls_rect_contains_point,
+    write_image_to_clipboard,
+};
+use crate::tab_layout::{
+    DetachedDragHoverRaise, TabBarLayout, TabBarLayoutInput, TabDragState, TabSwitchCtx,
+    compute_detached_tab_grab_x, compute_reveal_tab_scroll_target_for_widths,
+    compute_tab_bar_layout_with_floors, compute_tab_dock_insert_index,
+    compute_tab_drag_autoscroll_delta, compute_tab_drag_visual_dx, compute_tab_strip_sync_deltas,
+    configure_tab_motion, estimate_snapped_control_outer_width, exceeds_tab_drag_threshold,
+    gpui_round_half_toward_zero, gpui_round_to_device_px, is_point_in_tab_strip_dock_zone,
+    is_tab_already_active, nav_icon_slot, predict_tab_slot_lefts, render_static_tab_leading_visual,
+    resolve_tab_bar_fade_color, resolve_tab_compact_chrome_with_extra, sanitize_scale_factor,
+    should_detach_tab_from_strip, snap_to_device_px, step_tab_drag_reorder,
+    sync_active_tab_to_engine, tab_icon_slot,
+};
 use crate::text_input::{TextInputController, TextInputKeyOutcome};
-use crate::toolbar_drag::*;
-use crate::window_placement::*;
+use crate::toolbar_drag::{
+    ChromeBarDragState, ChromePanel, CrossfadeGhost, PaletteDragState, TOOLBAR_CROSSFADE_DURATION,
+    TOOLBAR_DRAG_THRESHOLD_PX, ToolbarDragState, ToolbarFadeGhost, ToolbarItemKey,
+    ToolbarSlideOffset, WindowControlsDragState, available_palette_items,
+    compute_toolbar_insert_index_by_key, compute_toolbar_reorder_by_key,
+    compute_toolbar_sync_slide_deltas, compute_window_controls_drag_dx,
+    detect_single_moved_strip_item, detect_single_moved_toolbar_item, global_panel_keys_for,
+    is_toolbar_layout_default, predict_toolbar_panel_sync_lefts, predict_toolbar_slot_lefts_by_key,
+    resolve_tab_bar_vertical_padding, resolve_toolbar_item_resting_x, toolbar_crossfade_progress,
+    toolbar_customize_pulse,
+};
+use crate::window_placement::{
+    BrowserWindowOptionsSpec, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, PreFullscreenGeometry,
+    ResolvedInitialWindow, ViewportTransitionGuard, browser_window_options,
+    next_tracked_window_placement, popup_overlay_window_options, resolve_initial_window_for_app,
+    sample_window_placement_state, wait_for_next_pump_turn, window_monitor_physical_size,
+    window_physical_size,
+};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Hsla,
@@ -58,7 +125,6 @@ use gpui::{
     prelude::*, px, rgba, size,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use raw_window_handle::HasWindowHandle;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -70,19 +136,18 @@ use tracing::{debug, error, info, trace, warn};
 #[cfg(test)]
 use vetra_core::TextInputState;
 use vetra_core::{
-    AppSettings, AwakeClock, BrowserCommand, BrowserEvent, BrowserState, BrowsingHistory,
-    ClosedTab, FaviconCache, HistoryClearRange, HistoryEntryId, HistoryRetention,
-    IdleUnloadTimeout, InternalPage, Language, MAX_CLOSED_TABS, SavedSession, SavedWindowPlacement,
-    SavedWindowSession, ScriptEngine, ScriptLogLevel, ShortcutAction, ShortcutBindings,
-    SitePermissions, StyleSheet, Tab, TabAudioIconPosition, TabHistoryDeltaPlan, TabHistoryItem,
-    TabId, TabLifecycle, TabUrlNavPlan, ToolbarItem, UnloadPolicy, WindowControlsSide,
-    civil_datetime_from_unix_ms, format_shortcut, format_wall_time, format_zoom_percent,
-    is_recordable_history_url, map_key_to_us_qwerty, normalize_url,
-    normalize_url_with_search_engines, parse_stylesheet,
+    AppSettings, BrowserCommand, BrowserEvent, BrowserState, BrowsingHistory, ClosedTab,
+    FaviconCache, HistoryEntryId, HistoryRetention, IdleUnloadTimeout, InternalPage, Language,
+    MAX_CLOSED_TABS, SavedSession, SavedWindowPlacement, SavedWindowSession, ScriptEngine,
+    ScriptLogLevel, ShortcutAction, ShortcutBindings, SitePermissions, StyleSheet, Tab,
+    TabAudioIconPosition, TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan,
+    ToolbarItem, UnloadPolicy, WindowControlsSide, civil_datetime_from_unix_ms, format_shortcut,
+    format_wall_time, format_zoom_percent, is_recordable_history_url, map_key_to_us_qwerty,
+    normalize_url, normalize_url_with_search_engines, parse_stylesheet,
 };
 use vetra_engine::{
-    EngineEvent, EngineHostId, HostEngine, NavigationHistoryEntry, OpenTabDisposition,
-    PumpWakeSignal, ViewportRect, WebEngine,
+    EngineEvent, EngineHostId, HostEngine, OpenTabDisposition, PumpWakeSignal, ViewportRect,
+    WebEngine,
 };
 
 use crate::dialogs::{
@@ -110,15 +175,14 @@ use crate::dialogs::{
 };
 use crate::fullscreen_anim;
 use crate::fullscreen_anim::{
-    DwmFullscreenAnimator, DwmTransitionRequest, DwmTransitionStyle, query_window_visual_geometry,
+    DwmTransitionRequest, DwmTransitionStyle, query_window_visual_geometry,
 };
 use crate::motion::{
     ClosingTabGhost, CollapseMotionState, FULLSCREEN_TOAST_TOP_OFFSET_PX, ICON_SPIN_DURATION,
     ICON_SWAP_DURATION, InlineWidthSpringState, InteractiveMotion, TAB_UNLOADED_FAVICON_OPACITY,
-    TabBarSlideState, TabFaviconOpacityState, TabScrollButtonsState, apply_press_tint,
-    caret_blink_alpha, fullscreen_chrome_reveal_phase, is_fullscreen_toast_keep_zone,
-    is_fullscreen_top_center_trigger, lerp_hsla, lerp_optional_hsla, m3_emphasized_decelerate,
-    m3_standard, sample_icon_swap,
+    TabFaviconOpacityState, apply_press_tint, caret_blink_alpha, fullscreen_chrome_reveal_phase,
+    is_fullscreen_toast_keep_zone, is_fullscreen_top_center_trigger, lerp_hsla, lerp_optional_hsla,
+    m3_emphasized_decelerate, m3_standard, sample_icon_swap,
 };
 use crate::pages::{
     APP_AUTHOR_LABEL, APP_AUTHOR_URL, AboutPageActions, AboutPageData, CreditsPageActions,
@@ -148,8 +212,7 @@ const HISTORY_PAGE_LOAD_MORE_STEP: usize = 200;
 fn current_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+        .map_or(0, |d| vetra_core::num::u128_to_i64(d.as_millis()))
 }
 
 struct SharedHistoryStore {
@@ -949,6 +1012,10 @@ pub(super) struct CloseBatch {
     pub(super) restore_active_tab: Option<TabId>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "root browser window holds independent mode, frame, and pending-action flags"
+)]
 struct VetraWindow {
     state: BrowserState,
     stylesheet: StyleSheet,
@@ -964,114 +1031,24 @@ struct VetraWindow {
     last_script_source: String,
     settings_dirty: Arc<AtomicBool>,
     _watcher: Option<RecommendedWatcher>,
-    pointer_near_top: bool,
-    expanded_chrome_bottom_y: Rc<RefCell<f32>>,
-    measured_tab_bar_height: Rc<Cell<f32>>,
-    measured_url_bar_height: Rc<Cell<f32>>,
-    tab_bar_width_sample: Rc<Cell<(f32, f32)>>,
-    measured_new_tab_btn_width: Rc<Cell<f32>>,
     startup_system_window_frame: bool,
     restart_requested: Arc<AtomicBool>,
-    tab_bar_scroll: ScrollHandle,
-    tab_bar_smooth_scroll: SmoothScrollHandle,
-    tab_scroll_buttons: RefCell<TabScrollButtonsState>,
-    pending_reveal_tab: Cell<Option<TabId>>,
-    tab_scroll_hold_task: Rc<RefCell<Option<gpui::Task<()>>>>,
-    settings_slider_dragging: bool,
-    tab_bar_slide: TabBarSlideState,
-    tab_widths: Rc<RefCell<HashMap<TabId, f32>>>,
-    tab_bounds: Rc<RefCell<HashMap<TabId, Bounds<Pixels>>>>,
-    tab_strip_bar_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    tab_strip_viewport_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
-    tab_drag: Option<TabDragState>,
-    tab_drag_generation: u64,
-    detached_tab_drag: Option<DetachedTabDragState>,
-    detached_tab_drag_generation: u64,
-    tab_slide_offsets: HashMap<TabId, ToolbarSlideOffset>,
-    tab_strip_extra_width: ToolbarSlideOffset,
-    tab_slide_last_step: Option<Instant>,
-    tab_fade_ghosts: Vec<TabFadeGhost>,
-    tab_item_fade_in: HashMap<TabId, Instant>,
-    opening_tabs: HashMap<TabId, Option<Instant>>,
-    closing_tabs: Vec<ClosingTabVisual>,
-    reload_spin_nonce: u64,
-    reload_btn_was_stop: Cell<bool>,
-    reload_btn_swap_nonce: Cell<u64>,
-    reload_last_anim: Cell<ReloadIconAnim>,
     window_hwnd: Arc<AtomicUsize>,
     window_scale_bits: Arc<AtomicU32>,
     pending_paint_flush: Arc<AtomicBool>,
     last_observed_bounds_state: ((u32, u32), bool, bool),
     settings: AppSettings,
-    settings_tabs: HashMap<TabId, SettingsTabState>,
-    history_search: TextInputController,
-    history_scroll: ScrollHandle,
-    history_smooth_scroll: SmoothScrollHandle,
-    history_clear_range: HistoryClearRange,
-    history_selected_ids: HashSet<HistoryEntryId>,
-    history_selection_anchor: Option<HistoryEntryId>,
-    downloads_search: TextInputController,
-    downloads_scroll: ScrollHandle,
-    downloads_smooth_scroll: SmoothScrollHandle,
-    downloads_filter: vetra_core::DownloadFilter,
-    history_visible_limit: usize,
     shared_history: Arc<Mutex<SharedHistoryStore>>,
     history_path: PathBuf,
     observed_history_revision: u64,
-    tab_active_visit: HashMap<TabId, (usize, HistoryEntryId, bool)>,
     prefers_overlay_scrollbars: bool,
     select_state: SelectState,
     pending_focus_address_bar: bool,
     pending_close_window: bool,
-    about_scroll: ScrollHandle,
-    about_smooth_scroll: SmoothScrollHandle,
-    credits_scroll: ScrollHandle,
-    credits_smooth_scroll: SmoothScrollHandle,
-    credits_expanded: HashSet<String>,
-    menu_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
-    menu_popup_opening: bool,
-    menu_popup_open_gen: u64,
-    menu_window: Option<WindowHandle<MenuPopupView>>,
-    closing_menu_window: Option<WindowHandle<MenuPopupView>>,
-    menu_popup_hwnd: usize,
-    closing_menu_hwnd: usize,
-    menu_popup_closed_at: Option<Instant>,
-    downloads_popup_opening: bool,
-    downloads_popup_open_gen: u64,
-    downloads_window: Option<WindowHandle<crate::dialogs::DownloadsPopupView>>,
-    closing_downloads_window: Option<WindowHandle<crate::dialogs::DownloadsPopupView>>,
-    downloads_popup_hwnd: usize,
-    closing_downloads_hwnd: usize,
-    downloads_popup_closed_at: Option<Instant>,
-    close_confirm_opening: bool,
-    close_confirm_window: Option<WindowHandle<CloseConfirmDialogView>>,
-    close_confirm_hwnd: usize,
-    close_confirm_scrim_hwnd: usize,
-    closing_confirm_window: Option<WindowHandle<CloseConfirmDialogView>>,
-    closing_confirm_hwnd: usize,
-    closing_confirm_scrim_cell: Option<Rc<Cell<usize>>>,
-    active_before_unload_tab: Option<TabId>,
-    active_close_batch: Option<CloseBatch>,
-    exit_approved_tabs: Vec<TabId>,
-    confirmed_single_window_close: bool,
-    popup_dismiss_watcher_gen: u64,
-    active_popup_hwnds: Vec<usize>,
-    right_pressed_tab: Option<TabId>,
-    middle_pressed_tab: Option<TabId>,
-    tab_context_menu_opening: bool,
-    tab_context_menu_open_gen: u64,
-    tab_context_menu_window: Option<WindowHandle<TabContextMenuView>>,
-    closing_tab_context_menu_window: Option<WindowHandle<TabContextMenuView>>,
-    tab_context_menu_hwnd: usize,
-    closing_tab_context_menu_hwnd: usize,
-    tab_context_menu_rect_px: Option<(i32, i32, i32, i32, f32)>,
-    tab_context_menu_area_px: Option<(i32, i32, i32, i32)>,
-    tab_context_menu_target: Option<(TabId, TabContextMenuFlags)>,
-    tab_submenu_opening: bool,
-    tab_submenu_window: Option<WindowHandle<SubmenuPopupView>>,
-    closing_tab_submenu_window: Option<WindowHandle<SubmenuPopupView>>,
-    tab_submenu_hwnd: usize,
-    tab_submenu_timer_gen: u64,
+    main_menu: MainMenuPopupState,
+    downloads_popup: DownloadsPopupState,
+    close_confirm: CloseConfirmState,
+    tab_context_menu: TabContextMenuState,
     page_context_menu: PageContextMenuState,
     address_suggestions: AddressSuggestionsState,
     permission_prompt: PermissionPromptUiState,
@@ -1082,92 +1059,19 @@ struct VetraWindow {
     pending_adopt_transfer_tab: Rc<Cell<Option<TabId>>>,
     startup_load_queue: Rc<RefCell<StartupLoadQueue>>,
     is_popup_window: bool,
-    nav_back_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
-    nav_fwd_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
-    right_pressed_nav: Option<NavHistoryDirection>,
-    nav_press_state: Option<NavButtonPressState>,
-    nav_press_generation: u64,
-    nav_hold_task: Rc<RefCell<Option<gpui::Task<()>>>>,
-    nav_history_menu_opening: bool,
-    nav_history_menu_open_gen: u64,
-    nav_history_menu_window: Option<WindowHandle<NavHistoryMenuView>>,
-    closing_nav_history_menu_window: Option<WindowHandle<NavHistoryMenuView>>,
-    nav_history_menu_hwnd: usize,
-    closing_nav_history_menu_hwnd: usize,
-    nav_history_menu_context: Option<(Option<TabId>, NavHistoryDirection)>,
-    nav_history_menu_closed_at: Option<(NavHistoryDirection, Instant)>,
-    nav_history_cache: HashMap<TabId, (Vec<NavigationHistoryEntry>, Vec<NavigationHistoryEntry>)>,
-    customize_toolbar_active: bool,
-    customize_toolbar_started_at: Option<Instant>,
-    customize_toolbar_snapshot: Option<drag::CustomizeToolbarSnapshot>,
-    toolbar_drag: Option<ToolbarDragState>,
-    toolbar_drag_generation: u64,
-    palette_drag: Option<PaletteDragState>,
-    palette_drag_generation: u64,
-    window_controls_drag: Option<WindowControlsDragState>,
-    chrome_bar_drag: Option<ChromeBarDragState>,
-    toolbar_item_bounds: HashMap<ToolbarItemKey, Rc<RefCell<Option<Bounds<Pixels>>>>>,
-    toolbar_slide_offsets: HashMap<ToolbarItemKey, ToolbarSlideOffset>,
-    toolbar_slide_last_step: Option<Instant>,
-    toolbar_fade_ghosts: Vec<ToolbarFadeGhost>,
-    toolbar_item_fade_in: HashMap<ToolbarItemKey, Instant>,
-    toolbar_context_menu_opening: bool,
-    toolbar_context_menu_open_gen: u64,
-    toolbar_context_menu_window: Option<WindowHandle<ToolbarContextMenuView>>,
-    closing_toolbar_context_menu_window: Option<WindowHandle<ToolbarContextMenuView>>,
-    toolbar_context_menu_hwnd: usize,
-    closing_toolbar_context_menu_hwnd: usize,
+    nav_history: NavHistoryMenuState,
+    toolbar: ToolbarCustomizeState,
     widget_popover: WidgetPopoverState,
-    customize_toolbar_bar_opening: bool,
-    customize_toolbar_bar_window: Option<WindowHandle<CustomizeToolbarBarView>>,
-    customize_toolbar_bar_hwnd: usize,
-    customize_toolbar_bar_last_anchor: Option<(i32, i32, i32, i32, f32)>,
-    customize_toolbar_last_parent_geom: Option<drag::CustomizeParentGeometryKey>,
-    customize_toolbar_scrim_hwnd: usize,
-    customize_toolbar_scrim_last_rect: Option<ModalScrimGeometry>,
-    drag_ghost_opening: bool,
-    drag_ghost_window: Option<WindowHandle<ToolbarDragGhostView>>,
-    drag_ghost_hwnd: usize,
-    drag_ghost_item: Option<ToolbarItem>,
-    drag_ghost_last_screen_pos: Option<(i32, i32, f32)>,
-    right_pressed_toolbar: bool,
-    fullscreen_toast_opening: bool,
-    fullscreen_toast_dismissed_in_trigger: bool,
-    fullscreen_toast_width_px: f32,
-    fullscreen_toast_window: Option<WindowHandle<FullscreenToastView>>,
-    fullscreen_dwm_animator: DwmFullscreenAnimator,
-    fullscreen_transition_pending_apply: Option<bool>,
-    fullscreen_transition_generation: u64,
-    fullscreen_viewport_pretargeted: bool,
-    saved_pre_fullscreen_geometry: Option<PreFullscreenGeometry>,
-    chrome_reveal_started_at: Option<Instant>,
-    tab_favicons: HashMap<TabId, Arc<RenderImage>>,
-    tab_favicon_opacity: RefCell<HashMap<TabId, TabFaviconOpacityState>>,
-    site_favicons: HashMap<String, Arc<RenderImage>>,
-    site_favicon_fade_in: HashMap<String, Instant>,
-    in_flight_standalone_favicons: HashSet<String>,
-    failed_standalone_favicons: HashMap<String, Instant>,
-    tab_audio_reveal: RefCell<HashMap<TabId, CollapseMotionState>>,
-    favicon_cache: FaviconCache,
-    decoded_favicon_cache: RefCell<DecodedFaviconCache<Arc<RenderImage>>>,
-    history_query_cache: Option<HistoryQueryCache>,
-    favicons_dirty_since: Option<Instant>,
-    unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
-    fullscreen: FullscreenState,
-    applied_window_fullscreen: bool,
-    applied_fullscreen_was_html5: bool,
+    fullscreen_ui: FullscreenUiState,
+    favicons: FaviconUiState,
+    tab_strip: TabStripUiState,
+    chrome_metrics: ChromeMetricsState,
+    internal_pages: InternalPagesUiState,
     viewport_guard: Rc<RefCell<ViewportTransitionGuard>>,
-    background_test_saved_window: Arc<Mutex<Option<SavedWin32Placement>>>,
-    tracked_window_placement: Option<SavedWindowPlacement>,
-    last_saved_session: SavedSession,
-    pending_session: SavedSession,
-    session_dirty_since: Option<Instant>,
-    last_periodic_session_stage_at: Option<Instant>,
+    session: SessionPersistenceState,
     window_hub: Rc<RefCell<WindowHub>>,
     host_id: EngineHostId,
     is_anonymous: bool,
-    awake_clock: AwakeClock,
-    last_sweep_awake: Duration,
     last_window_title: String,
 }
 
@@ -1203,8 +1107,9 @@ impl VetraWindow {
         url: &str,
         cx: &App,
     ) -> Option<Arc<RenderImage>> {
-        let (hash, bytes) = self.favicon_cache.get_with_hash(url)?;
-        self.decoded_favicon_cache
+        let (hash, bytes) = self.favicons.cache.get_with_hash(url)?;
+        self.favicons
+            .decoded_cache
             .borrow_mut()
             .get_or_insert_with(hash, || decode_favicon_render_image(&bytes, cx))
     }
@@ -1243,7 +1148,10 @@ impl VetraWindow {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "VetraWindow constructor wires hub handles, profile state, and engine bindings"
+    )]
     fn new(
         window_hub: Rc<RefCell<WindowHub>>,
         host_id: EngineHostId,
@@ -1260,427 +1168,56 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let stylesheet = load_stylesheet_file(&config.theme_path);
-        let settings = AppSettings::load_from_file(&config.settings_path);
-        let startup_system_window_frame = settings.system_window_frame;
-        cx.set_reduce_motion(should_reduce_motion(&settings));
-        let mut state = BrowserState::with_tab_id_allocator(
-            resolve_effective_unload_policy(settings.idle_unload_timeout),
-            tab_id_allocator,
+        let now = Instant::now();
+        let init = init_window_bootstrap(
+            WindowBootstrapArgs {
+                tab_id_allocator,
+                restored_window,
+                adopted_tab,
+                is_anonymous,
+                engine_rc: &engine_rc,
+                unsaved_favicons,
+                config: &config,
+                now,
+            },
+            window,
+            cx,
         );
-        state.set_language(settings.language);
-        let existing_disk_session =
-            SavedSession::load_from_file(&config.session_path).unwrap_or_default();
-        let initial_window_hint = restored_window
-            .as_ref()
-            .and_then(|w| w.window.clone())
-            .or_else(|| existing_disk_session.window.clone());
-        let initial_tracked_window_placement = if initial_window_hint.is_some()
-            || !should_persist_window_bounds()
-            || is_background_test_mode()
-        {
-            initial_window_hint
-        } else {
-            let sampled = sample_window_placement_state(window, false);
-            let display_uuid = window
-                .display(cx)
-                .and_then(|d| d.uuid().ok())
-                .map(|u| u.to_string());
-            next_tracked_window_placement(None, sampled, display_uuid.as_deref())
-        };
-        let favicons_path = favicons_cache_path(&config.session_path);
-        let history_path = history_file_path(&config.session_path);
-        let (favicon_cache, pending_adopt_transfer_tab_id) =
-            if let Some((tab, live_in_engine)) = adopted_tab {
-                let adopted_id = tab.id;
-                let needs_transfer =
-                    live_in_engine && !tab.is_internal() && tab.lifecycle != TabLifecycle::Unloaded;
-                state.tabs.push(tab);
-                state.active_tab = Some(adopted_id);
-                let cache = if is_anonymous {
-                    FaviconCache::default()
-                } else {
-                    FaviconCache::load_from_file(&favicons_path)
-                };
-                (cache, needs_transfer.then_some(adopted_id))
-            } else if is_anonymous {
-                let mut cache = FaviconCache::default();
-                if let Some(restored) = restored_window.as_ref()
-                    && !restored.tabs.is_empty()
-                {
-                    let mut active_id = None;
-                    for (idx, saved) in restored.tabs.iter().enumerate() {
-                        let is_active = idx == restored.active_index;
-                        let id = state.open_tab(saved.url.clone(), is_active);
-                        if let Some(tab) = state.tab_mut(id) {
-                            if !saved.title.trim().is_empty() {
-                                tab.title.clone_from(&saved.title);
-                            }
-                            tab.restore_nav_history(
-                                saved.history.clone(),
-                                saved.history_index,
-                                settings.language,
-                            );
-                            if !is_active && !tab.is_internal() {
-                                tab.lifecycle = TabLifecycle::Unloaded;
-                            }
-                        }
-                        if is_active {
-                            active_id = Some(id);
-                        }
-                    }
-                    if let Some(id) = active_id {
-                        state.active_tab = Some(id);
-                    }
-                } else {
-                    let urls = if config.initial_urls.is_empty() {
-                        vec![InternalPage::NewTab.url().to_string()]
-                    } else {
-                        config.initial_urls.clone()
-                    };
-                    for (idx, url) in urls.into_iter().enumerate() {
-                        state.open_tab(url, idx == 0);
-                    }
-                }
-                let _ = &mut cache;
-                (cache, None)
-            } else {
-                let cache = populate_initial_tabs_from_window(
-                    &mut state,
-                    &settings,
-                    &config.session_path,
-                    &config.initial_urls,
-                    restored_window,
-                );
-                (cache, None)
-            };
-        let active_id_init = state.active_tab;
-        let startup_queued_ids: Vec<TabId> = state
-            .tabs
-            .iter()
-            .filter(|t| {
-                !t.is_internal()
-                    && !t.url.trim().is_empty()
-                    && t.lifecycle != TabLifecycle::Unloaded
-                    && Some(t.id) != active_id_init
-                    && Some(t.id) != pending_adopt_transfer_tab_id
-            })
-            .map(|t| t.id)
-            .collect();
-        if let Some(active_id) = active_id_init
-            && Some(active_id) != pending_adopt_transfer_tab_id
-            && let Some(active_tab) = state.tab_mut(active_id)
-            && !active_tab.is_internal()
-            && !active_tab.url.trim().is_empty()
-            && active_tab.lifecycle != TabLifecycle::Unloaded
-        {
-            active_tab.begin_engine_session();
-        }
-        let startup_load_queue = Rc::new(RefCell::new(StartupLoadQueue::new(startup_queued_ids)));
-        let observed_history_revision = shared_history.lock().map(|g| g.revision).unwrap_or(1);
-        let now_init = Instant::now();
-        let mut initial_tab_favicons = HashMap::new();
-        let mut initial_favicon_opacity = HashMap::new();
-        for tab in &state.tabs {
-            if let Some(ref png) = tab.favicon_png
-                && let Some(render_img) = decode_favicon_render_image(png, cx)
-            {
-                let is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
-                initial_tab_favicons.insert(tab.id, render_img);
-                initial_favicon_opacity.insert(
-                    tab.id,
-                    TabFaviconOpacityState::new_settled(is_unloaded, now_init),
-                );
-            }
-        }
-        let initial_session = SavedSession::from_windows(vec![build_persisted_window_session(
-            &state,
-            initial_tracked_window_placement.clone(),
-            &settings,
-        )]);
-        let session_dirty_since = if !is_anonymous && initial_session != existing_disk_session {
-            Some(Instant::now())
-        } else {
-            None
-        };
-
-        let initial_addr = state
-            .active_tab()
-            .map(address_bar_text_for_tab)
-            .unwrap_or_default();
-        let initial_focus_address_bar = state
-            .active_tab()
-            .is_some_and(|t| t.internal_page() == Some(InternalPage::NewTab));
-
-        apply_initial_auto_hide(&mut state, &settings);
-        let mut script_engine = match ScriptEngine::new() {
-            Ok(se) => Some(se),
-            Err(err) => {
-                warn!(%err, "Failed to initialize QuickJS");
-                None
-            }
-        };
-
-        let mut last_script_source = String::new();
-        if let Some(ref mut se) = script_engine
-            && let Ok(src) = std::fs::read_to_string(&config.script_path)
-        {
-            match se.load_script(&src) {
-                Ok(cmds) => {
-                    for cmd in cmds {
-                        if let BrowserCommand::Log { level, message } = cmd {
-                            emit_script_log(level, &message);
-                        }
-                    }
-                }
-                Err(err) => {
-                    warn!(%err, "Failed to execute init.js");
-                }
-            }
-            last_script_source = src;
-        }
-
-        let initial_shortcuts =
-            collect_intercepted_shortcuts(&settings.shortcuts, script_engine.as_ref());
-        let _ = engine_rc.set_intercepted_shortcuts(&initial_shortcuts);
-        engine_rc.set_defer_background_tab_media(settings.defer_background_tab_media);
-
-        let theme_dirty = Arc::new(AtomicBool::new(false));
-        let script_dirty = Arc::new(AtomicBool::new(false));
-        let settings_dirty = Arc::new(AtomicBool::new(false));
-        let watcher = start_file_watcher(
-            &config.theme_path,
-            &config.script_path,
-            &config.settings_path,
-            theme_dirty.clone(),
-            script_dirty.clone(),
-            settings_dirty.clone(),
-        );
-
-        let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-
-        cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                if this.address.focused {
-                    this.focus_handle.focus(window, cx);
-                    let _ = this.engine.focus_host();
-                }
-                this.stage_unsaved_session_snapshot(Instant::now());
-            } else {
-                let mut changed = this.select_state.dismiss();
-                if this.is_any_popup_menu_open(cx) {
-                    this.dismiss_all_popup_menus(cx);
-                    changed = true;
-                }
-                if changed {
-                    cx.notify();
-                }
-            }
-        })
-        .detach();
-
-        cx.observe_window_bounds(window, |this, window, cx| {
-            this.window_scale_bits
-                .store(window.scale_factor().to_bits(), Ordering::Relaxed);
-            this.refresh_tracked_window_placement(window, cx);
-            this.stage_unsaved_session_snapshot(Instant::now());
-            let win_phys = window_physical_size(window);
-            let hwnd_raw = this.window_hwnd.load(Ordering::Relaxed);
-            let next_bounds_state = (win_phys, is_hwnd_minimized(hwnd_raw), window.is_maximized());
-            if this.is_any_popup_menu_open(cx) {
-                this.close_all_popup_menus(cx);
-            }
-            if this.is_permission_prompt_open(cx) {
-                this.close_permission_prompt_popup(true, cx);
-            }
-            this.sync_js_dialog_for_active_tab(window, cx);
-            if this.last_observed_bounds_state != next_bounds_state {
-                this.last_observed_bounds_state = next_bounds_state;
-                if !next_bounds_state.1 {
-                    this.pending_paint_flush.store(true, Ordering::Release);
-                }
-                cx.notify();
-            }
-            if *this.host_attached.borrow() && this.is_fullscreen() {
-                let candidate = ViewportRect {
-                    x: 0,
-                    y: 0,
-                    width: win_phys.0,
-                    height: win_phys.1,
-                };
-                if let Some(rect) = this.viewport_guard.borrow_mut().filter_canvas_viewport(
-                    win_phys,
-                    candidate,
-                    Instant::now(),
-                ) && *this.last_viewport.borrow() != rect
-                {
-                    *this.last_viewport.borrow_mut() = rect;
-                    let _ = this.engine.set_viewport(rect);
-                }
-            }
-        })
-        .detach();
-
-        let weak_for_close = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            weak_for_close
-                .update(cx, |this, cx| {
-                    this.handle_window_close_requested(window, cx)
-                })
-                .unwrap_or(true)
-        });
-
-        let initial_window_title = if is_anonymous {
-            format_anonymous_window_title(settings.language)
-        } else {
-            format_window_title(state.active_tab().map(|t| t.title.as_str()))
-        };
-        window.set_window_title(&initial_window_title);
-
-        let host_attached = Rc::new(RefCell::new(false));
-        let last_viewport = Rc::new(RefCell::new(ViewportRect::default()));
-        let viewport_guard = Rc::new(RefCell::new(ViewportTransitionGuard::default()));
-        let window_hwnd = Arc::new(AtomicUsize::new(raw_window_hwnd_usize(window)));
-        if !startup_system_window_frame {
-            ensure_window_controls_diag_hook(window_hwnd.load(Ordering::Relaxed));
-        }
-        let window_scale_bits = Arc::new(AtomicU32::new(window.scale_factor().to_bits()));
-        let pending_paint_flush = Arc::new(AtomicBool::new(true));
-        let initial_bounds_state = (
-            window_physical_size(window),
-            is_hwnd_minimized(window_hwnd.load(Ordering::Relaxed)),
-            window.is_maximized(),
-        );
-
-        let initial_now = Instant::now();
-        let initial_tab_bar_visible = state.is_panel_visible("tab-bar");
-        let initial_active_tab = state.active_tab;
 
         Self {
-            state,
-            stylesheet,
-            script_engine,
+            state: init.state,
+            stylesheet: init.stylesheet,
+            script_engine: init.script_engine,
             engine: engine_rc,
-            host_attached,
-            last_viewport,
-            config,
-            address: TextInputController::new(initial_addr, initial_now)
+            host_attached: Rc::new(RefCell::new(false)),
+            last_viewport: Rc::new(RefCell::new(ViewportRect::default())),
+            address: TextInputController::new(init.initial_addr, now)
                 .with_paste_sanitizer(vetra_core::sanitize_address_bar_paste),
-            focus_handle,
-            theme_dirty,
-            script_dirty,
-            last_script_source,
-            settings_dirty,
-            _watcher: watcher,
-            pointer_near_top: false,
-            expanded_chrome_bottom_y: Rc::new(RefCell::new(DEFAULT_EXPANDED_CHROME_BOTTOM_Y)),
-            measured_tab_bar_height: Rc::new(Cell::new(DEFAULT_TAB_BAR_HEIGHT_PX)),
-            measured_url_bar_height: Rc::new(Cell::new(DEFAULT_URL_BAR_HEIGHT_PX)),
-            tab_bar_width_sample: Rc::new(Cell::new((0.0, 0.0))),
-            measured_new_tab_btn_width: Rc::new(Cell::new(0.0)),
-            startup_system_window_frame,
+            focus_handle: init.focus_handle,
+            theme_dirty: init.theme_dirty,
+            script_dirty: init.script_dirty,
+            last_script_source: init.last_script_source,
+            settings_dirty: init.settings_dirty,
+            _watcher: init.watcher,
+            startup_system_window_frame: init.startup_system_window_frame,
             restart_requested,
-            tab_bar_scroll: ScrollHandle::new(),
-            tab_bar_smooth_scroll: new_smooth_scroll_handle(),
-            tab_scroll_buttons: RefCell::new(TabScrollButtonsState::new(initial_now)),
-            pending_reveal_tab: Cell::new(initial_active_tab),
-            tab_scroll_hold_task: Rc::new(RefCell::new(None)),
-            settings_slider_dragging: false,
-            tab_bar_slide: TabBarSlideState::new(initial_tab_bar_visible, initial_now),
-            tab_widths: Rc::new(RefCell::new(HashMap::new())),
-            tab_bounds: Rc::new(RefCell::new(HashMap::new())),
-            tab_strip_bar_bounds: Rc::new(Cell::new(None)),
-            tab_strip_viewport_bounds: Rc::new(RefCell::new(None)),
-            tab_drag: None,
-            tab_drag_generation: 0,
-            detached_tab_drag: None,
-            detached_tab_drag_generation: 0,
-            tab_slide_offsets: HashMap::new(),
-            tab_strip_extra_width: ToolbarSlideOffset::default(),
-            tab_slide_last_step: None,
-            tab_fade_ghosts: Vec::new(),
-            tab_item_fade_in: HashMap::new(),
-            opening_tabs: HashMap::new(),
-            closing_tabs: Vec::new(),
-            reload_spin_nonce: 0,
-            reload_btn_was_stop: Cell::new(false),
-            reload_btn_swap_nonce: Cell::new(0),
-            reload_last_anim: Cell::new(ReloadIconAnim::None),
-            window_hwnd,
-            window_scale_bits,
-            pending_paint_flush,
-            last_observed_bounds_state: initial_bounds_state,
-            settings,
-            settings_tabs: HashMap::new(),
-            history_search: TextInputController::new("", initial_now),
-            history_scroll: ScrollHandle::new(),
-            history_smooth_scroll: new_smooth_scroll_handle(),
-            history_clear_range: HistoryClearRange::default(),
-            history_selected_ids: HashSet::new(),
-            history_selection_anchor: None,
-            downloads_search: TextInputController::new("", initial_now),
-            downloads_scroll: ScrollHandle::new(),
-            downloads_smooth_scroll: new_smooth_scroll_handle(),
-            downloads_filter: vetra_core::DownloadFilter::All,
-            history_visible_limit: HISTORY_PAGE_INITIAL_LIMIT,
+            window_hwnd: init.window_hwnd,
+            window_scale_bits: init.window_scale_bits,
+            pending_paint_flush: Arc::new(AtomicBool::new(true)),
+            last_observed_bounds_state: init.last_observed_bounds_state,
+            settings: init.settings,
+            observed_history_revision: shared_history.lock().map_or(1, |g| g.revision),
             shared_history,
-            history_path,
-            observed_history_revision,
-            tab_active_visit: HashMap::new(),
+            history_path: history_file_path(&config.session_path),
+            config,
             prefers_overlay_scrollbars: system_prefers_overlay_scrollbars(),
             select_state: SelectState::new(),
-            pending_focus_address_bar: initial_focus_address_bar,
+            pending_focus_address_bar: init.pending_focus_address_bar,
             pending_close_window: false,
-            about_scroll: ScrollHandle::new(),
-            about_smooth_scroll: new_smooth_scroll_handle(),
-            credits_scroll: ScrollHandle::new(),
-            credits_smooth_scroll: new_smooth_scroll_handle(),
-            credits_expanded: HashSet::new(),
-            menu_btn_bounds: Rc::new(RefCell::new(None)),
-            menu_popup_opening: false,
-            menu_popup_open_gen: 0,
-            menu_window: None,
-            closing_menu_window: None,
-            menu_popup_hwnd: 0,
-            closing_menu_hwnd: 0,
-            menu_popup_closed_at: None,
-            downloads_popup_opening: false,
-            downloads_popup_open_gen: 0,
-            downloads_window: None,
-            closing_downloads_window: None,
-            downloads_popup_hwnd: 0,
-            closing_downloads_hwnd: 0,
-            downloads_popup_closed_at: None,
-            close_confirm_opening: false,
-            close_confirm_window: None,
-            close_confirm_hwnd: 0,
-            close_confirm_scrim_hwnd: 0,
-            closing_confirm_window: None,
-            closing_confirm_hwnd: 0,
-            closing_confirm_scrim_cell: None,
-            active_before_unload_tab: None,
-            active_close_batch: None,
-            exit_approved_tabs: Vec::new(),
-            confirmed_single_window_close: false,
-            popup_dismiss_watcher_gen: 0,
-            active_popup_hwnds: Vec::new(),
-            right_pressed_tab: None,
-            middle_pressed_tab: None,
-            tab_context_menu_opening: false,
-            tab_context_menu_open_gen: 0,
-            tab_context_menu_window: None,
-            closing_tab_context_menu_window: None,
-            tab_context_menu_hwnd: 0,
-            closing_tab_context_menu_hwnd: 0,
-            tab_context_menu_rect_px: None,
-            tab_context_menu_area_px: None,
-            tab_context_menu_target: None,
-            tab_submenu_opening: false,
-            tab_submenu_window: None,
-            closing_tab_submenu_window: None,
-            tab_submenu_hwnd: 0,
-            tab_submenu_timer_gen: 0,
+            main_menu: MainMenuPopupState::default(),
+            downloads_popup: DownloadsPopupState::default(),
+            close_confirm: CloseConfirmState::default(),
+            tab_context_menu: TabContextMenuState::default(),
             page_context_menu: PageContextMenuState::default(),
             address_suggestions: AddressSuggestionsState::default(),
             permission_prompt: PermissionPromptUiState::default(),
@@ -1688,104 +1225,506 @@ impl VetraWindow {
             blocked_popups: BlockedPopupsUiState::default(),
             page_zoom: PageZoomPopupUiState::default(),
             chrome_tooltip: ChromeTooltipState::default(),
-            pending_adopt_transfer_tab: Rc::new(Cell::new(pending_adopt_transfer_tab_id)),
-            startup_load_queue,
+            pending_adopt_transfer_tab: Rc::new(Cell::new(init.pending_adopt_id)),
+            startup_load_queue: init.startup_load_queue,
             is_popup_window,
-            nav_back_btn_bounds: Rc::new(RefCell::new(None)),
-            nav_fwd_btn_bounds: Rc::new(RefCell::new(None)),
-            right_pressed_nav: None,
-            nav_press_state: None,
-            nav_press_generation: 0,
-            nav_hold_task: Rc::new(RefCell::new(None)),
-            nav_history_menu_opening: false,
-            nav_history_menu_open_gen: 0,
-            nav_history_menu_window: None,
-            closing_nav_history_menu_window: None,
-            nav_history_menu_hwnd: 0,
-            closing_nav_history_menu_hwnd: 0,
-            nav_history_menu_context: None,
-            nav_history_menu_closed_at: None,
-            nav_history_cache: HashMap::new(),
-            customize_toolbar_active: false,
-            customize_toolbar_started_at: None,
-            customize_toolbar_snapshot: None,
-            toolbar_drag: None,
-            toolbar_drag_generation: 0,
-            palette_drag: None,
-            palette_drag_generation: 0,
-            window_controls_drag: None,
-            chrome_bar_drag: None,
-            toolbar_item_bounds: HashMap::new(),
-            toolbar_slide_offsets: HashMap::new(),
-            toolbar_slide_last_step: None,
-            toolbar_fade_ghosts: Vec::new(),
-            toolbar_item_fade_in: HashMap::new(),
-            toolbar_context_menu_opening: false,
-            toolbar_context_menu_open_gen: 0,
-            toolbar_context_menu_window: None,
-            closing_toolbar_context_menu_window: None,
-            toolbar_context_menu_hwnd: 0,
-            closing_toolbar_context_menu_hwnd: 0,
+            nav_history: NavHistoryMenuState::default(),
+            toolbar: ToolbarCustomizeState::default(),
             widget_popover: WidgetPopoverState::default(),
-            customize_toolbar_bar_opening: false,
-            customize_toolbar_bar_window: None,
-            customize_toolbar_bar_hwnd: 0,
-            customize_toolbar_bar_last_anchor: None,
-            customize_toolbar_last_parent_geom: None,
-            customize_toolbar_scrim_hwnd: 0,
-            customize_toolbar_scrim_last_rect: None,
-            drag_ghost_opening: false,
-            drag_ghost_window: None,
-            drag_ghost_hwnd: 0,
-            drag_ghost_item: None,
-            drag_ghost_last_screen_pos: None,
-            right_pressed_toolbar: false,
-            fullscreen_toast_opening: false,
-            fullscreen_toast_dismissed_in_trigger: false,
-            fullscreen_toast_width_px: 280.0,
-            fullscreen_toast_window: None,
-            fullscreen_dwm_animator: DwmFullscreenAnimator::new(!is_background_test_mode()),
-            fullscreen_transition_pending_apply: None,
-            fullscreen_transition_generation: 0,
-            fullscreen_viewport_pretargeted: false,
-            saved_pre_fullscreen_geometry: None,
-            chrome_reveal_started_at: None,
-            tab_favicons: initial_tab_favicons,
-            tab_favicon_opacity: RefCell::new(initial_favicon_opacity),
-            site_favicons: HashMap::new(),
-            site_favicon_fade_in: HashMap::new(),
-            in_flight_standalone_favicons: HashSet::new(),
-            failed_standalone_favicons: HashMap::new(),
-            tab_audio_reveal: RefCell::new(HashMap::new()),
-            favicon_cache,
-            decoded_favicon_cache: RefCell::new(DecodedFaviconCache::default()),
-            history_query_cache: None,
-            favicons_dirty_since: None,
-            unsaved_favicons,
-            fullscreen: FullscreenState::default(),
-            applied_window_fullscreen: false,
-            applied_fullscreen_was_html5: false,
-            viewport_guard,
-            background_test_saved_window: Arc::new(Mutex::new(None)),
-            tracked_window_placement: initial_tracked_window_placement,
-            last_saved_session: existing_disk_session,
-            pending_session: initial_session,
-            session_dirty_since,
-            last_periodic_session_stage_at: Some(initial_now),
+            fullscreen_ui: FullscreenUiState::new(!is_background_test_mode()),
+            favicons: init.favicons,
+            tab_strip: init.tab_strip,
+            chrome_metrics: ChromeMetricsState::default(),
+            internal_pages: InternalPagesUiState::new(now),
+            viewport_guard: Rc::new(RefCell::new(ViewportTransitionGuard::default())),
+            session: init.session,
             window_hub,
             host_id,
             is_anonymous,
-            awake_clock: AwakeClock::new(initial_now),
-            last_sweep_awake: Duration::ZERO,
-            last_window_title: initial_window_title,
+            last_window_title: init.window_title,
         }
     }
 }
 
+struct WindowBootstrapArgs<'a> {
+    tab_id_allocator: Arc<AtomicU64>,
+    restored_window: Option<&'a SavedWindowSession>,
+    adopted_tab: Option<(Tab, bool)>,
+    is_anonymous: bool,
+    engine_rc: &'a Rc<dyn WebEngine>,
+    unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
+    config: &'a AppConfig,
+    now: Instant,
+}
+
+struct WindowBootstrapResult {
+    stylesheet: StyleSheet,
+    settings: AppSettings,
+    startup_system_window_frame: bool,
+    state: BrowserState,
+    pending_adopt_id: Option<TabId>,
+    startup_load_queue: Rc<RefCell<StartupLoadQueue>>,
+    favicons: FaviconUiState,
+    session: SessionPersistenceState,
+    tab_strip: TabStripUiState,
+    initial_addr: String,
+    pending_focus_address_bar: bool,
+    window_title: String,
+    script_engine: Option<ScriptEngine>,
+    last_script_source: String,
+    theme_dirty: Arc<AtomicBool>,
+    script_dirty: Arc<AtomicBool>,
+    settings_dirty: Arc<AtomicBool>,
+    watcher: Option<RecommendedWatcher>,
+    focus_handle: FocusHandle,
+    window_hwnd: Arc<AtomicUsize>,
+    window_scale_bits: Arc<AtomicU32>,
+    last_observed_bounds_state: ((u32, u32), bool, bool),
+}
+
+fn init_window_bootstrap(
+    args: WindowBootstrapArgs<'_>,
+    window: &mut Window,
+    cx: &mut Context<VetraWindow>,
+) -> WindowBootstrapResult {
+    let stylesheet = load_stylesheet_file(&args.config.theme_path);
+    let settings = AppSettings::load_from_file(&args.config.settings_path);
+    let startup_system_window_frame = settings.system_window_frame;
+    cx.set_reduce_motion(should_reduce_motion(&settings));
+    let browser = init_window_browser_state(
+        &settings,
+        args.config,
+        args.tab_id_allocator,
+        args.restored_window,
+        args.adopted_tab,
+        args.is_anonymous,
+        args.now,
+    );
+    let favicons = FaviconUiState::from_tabs(
+        &browser.state.tabs,
+        browser.favicon_cache,
+        args.unsaved_favicons,
+        args.now,
+        cx,
+    );
+    let session = SessionPersistenceState::load_and_init(
+        &browser.state,
+        &settings,
+        &args.config.session_path,
+        args.restored_window,
+        args.is_anonymous,
+        window,
+        cx,
+    );
+    let (script_engine, last_script_source) =
+        init_window_script_engine(args.config, &settings, args.engine_rc);
+    let (theme_dirty, script_dirty, settings_dirty, watcher) = init_window_watchers(args.config);
+    let host = init_window_host_and_observers(
+        window,
+        &browser.window_title,
+        startup_system_window_frame,
+        cx,
+    );
+    WindowBootstrapResult {
+        stylesheet,
+        settings,
+        startup_system_window_frame,
+        state: browser.state,
+        pending_adopt_id: browser.pending_adopt_id,
+        startup_load_queue: browser.startup_load_queue,
+        favicons,
+        session,
+        tab_strip: browser.tab_strip,
+        initial_addr: browser.initial_addr,
+        pending_focus_address_bar: browser.pending_focus_address_bar,
+        window_title: browser.window_title,
+        script_engine,
+        last_script_source,
+        theme_dirty,
+        script_dirty,
+        settings_dirty,
+        watcher,
+        focus_handle: host.focus_handle,
+        window_hwnd: host.window_hwnd,
+        window_scale_bits: host.window_scale_bits,
+        last_observed_bounds_state: host.last_observed_bounds_state,
+    }
+}
+
+struct InitialWindowBrowserState {
+    state: BrowserState,
+    favicon_cache: FaviconCache,
+    pending_adopt_id: Option<TabId>,
+    startup_load_queue: Rc<RefCell<StartupLoadQueue>>,
+    tab_strip: TabStripUiState,
+    initial_addr: String,
+    pending_focus_address_bar: bool,
+    window_title: String,
+}
+
+fn init_window_browser_state(
+    settings: &AppSettings,
+    config: &AppConfig,
+    tab_id_allocator: Arc<AtomicU64>,
+    restored_window: Option<&SavedWindowSession>,
+    adopted_tab: Option<(Tab, bool)>,
+    is_anonymous: bool,
+    now: Instant,
+) -> InitialWindowBrowserState {
+    let mut state = BrowserState::with_tab_id_allocator(
+        resolve_effective_unload_policy(settings.idle_unload_timeout),
+        tab_id_allocator,
+    );
+    state.set_language(settings.language);
+    let (favicon_cache, pending_adopt_id) = populate_window_initial_tabs(
+        &mut state,
+        settings,
+        config,
+        restored_window,
+        adopted_tab,
+        is_anonymous,
+    );
+    let startup_load_queue = build_startup_load_queue(&mut state, pending_adopt_id);
+    apply_initial_auto_hide(&mut state, settings);
+    let tab_strip = TabStripUiState::new(state.is_panel_visible("tab-bar"), state.active_tab, now);
+    let initial_addr = state.active_tab().map_or_default(address_bar_text_for_tab);
+    let pending_focus_address_bar = state
+        .active_tab()
+        .is_some_and(|t| t.internal_page() == Some(InternalPage::NewTab));
+    let window_title = if is_anonymous {
+        format_anonymous_window_title(settings.language)
+    } else {
+        format_window_title(state.active_tab().map(|t| t.title.as_str()))
+    };
+    InitialWindowBrowserState {
+        state,
+        favicon_cache,
+        pending_adopt_id,
+        startup_load_queue,
+        tab_strip,
+        initial_addr,
+        pending_focus_address_bar,
+        window_title,
+    }
+}
+
+fn init_window_watchers(
+    config: &AppConfig,
+) -> (
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+    Option<RecommendedWatcher>,
+) {
+    let theme_dirty = Arc::new(AtomicBool::new(false));
+    let script_dirty = Arc::new(AtomicBool::new(false));
+    let settings_dirty = Arc::new(AtomicBool::new(false));
+    let watcher = start_file_watcher(
+        &config.theme_path,
+        &config.script_path,
+        &config.settings_path,
+        theme_dirty.clone(),
+        script_dirty.clone(),
+        settings_dirty.clone(),
+    );
+    (theme_dirty, script_dirty, settings_dirty, watcher)
+}
+
+struct WindowHostBootstrap {
+    focus_handle: FocusHandle,
+    window_hwnd: Arc<AtomicUsize>,
+    window_scale_bits: Arc<AtomicU32>,
+    last_observed_bounds_state: ((u32, u32), bool, bool),
+}
+
+fn init_window_host_and_observers(
+    window: &mut Window,
+    window_title: &str,
+    startup_system_window_frame: bool,
+    cx: &mut Context<VetraWindow>,
+) -> WindowHostBootstrap {
+    let focus_handle = cx.focus_handle();
+    focus_handle.focus(window, cx);
+    install_window_observers(window, cx);
+    window.set_window_title(window_title);
+    let hwnd_raw = raw_window_hwnd_usize(window);
+    if !startup_system_window_frame {
+        ensure_window_controls_diag_hook(hwnd_raw);
+    }
+    let last_observed_bounds_state = (
+        window_physical_size(window),
+        is_hwnd_minimized(hwnd_raw),
+        window.is_maximized(),
+    );
+    WindowHostBootstrap {
+        focus_handle,
+        window_hwnd: Arc::new(AtomicUsize::new(hwnd_raw)),
+        window_scale_bits: Arc::new(AtomicU32::new(window.scale_factor().to_bits())),
+        last_observed_bounds_state,
+    }
+}
+
+fn resolve_initial_tracked_window_placement(
+    restored_window: Option<&SavedWindowSession>,
+    existing_disk_session: &SavedSession,
+    window: &Window,
+    cx: &App,
+) -> Option<SavedWindowPlacement> {
+    let initial_window_hint = restored_window
+        .and_then(|w| w.window.clone())
+        .or_else(|| existing_disk_session.window.clone());
+    if initial_window_hint.is_some() || !should_persist_window_bounds() || is_background_test_mode()
+    {
+        return initial_window_hint;
+    }
+    let sampled = sample_window_placement_state(window, false);
+    let display_uuid = window
+        .display(cx)
+        .and_then(|d| d.uuid().ok())
+        .map(|u| u.to_string());
+    next_tracked_window_placement(None, sampled, display_uuid.as_deref())
+}
+
+fn populate_window_initial_tabs(
+    state: &mut BrowserState,
+    settings: &AppSettings,
+    config: &AppConfig,
+    restored_window: Option<&SavedWindowSession>,
+    adopted_tab: Option<(Tab, bool)>,
+    is_anonymous: bool,
+) -> (FaviconCache, Option<TabId>) {
+    let favicons_path = favicons_cache_path(&config.session_path);
+    if let Some((tab, live_in_engine)) = adopted_tab {
+        let adopted_id = tab.id;
+        let needs_transfer =
+            live_in_engine && !tab.is_internal() && tab.lifecycle != TabLifecycle::Unloaded;
+        state.tabs.push(tab);
+        state.active_tab = Some(adopted_id);
+        let cache = if is_anonymous {
+            FaviconCache::default()
+        } else {
+            FaviconCache::load_from_file(&favicons_path)
+        };
+        return (cache, needs_transfer.then_some(adopted_id));
+    }
+    if is_anonymous {
+        if let Some(restored) = restored_window
+            && !restored.tabs.is_empty()
+        {
+            let mut active_id = None;
+            for (idx, saved) in restored.tabs.iter().enumerate() {
+                let is_active = idx == restored.active_index;
+                let id = state.open_tab(saved.url.clone(), is_active);
+                if let Some(tab) = state.tab_mut(id) {
+                    if !saved.title.trim().is_empty() {
+                        tab.title.clone_from(&saved.title);
+                    }
+                    tab.restore_nav_history(
+                        saved.history.clone(),
+                        saved.history_index,
+                        settings.language,
+                    );
+                    if !is_active && !tab.is_internal() {
+                        tab.lifecycle = TabLifecycle::Unloaded;
+                    }
+                }
+                if is_active {
+                    active_id = Some(id);
+                }
+            }
+            if let Some(id) = active_id {
+                state.active_tab = Some(id);
+            }
+        } else {
+            let urls = if config.initial_urls.is_empty() {
+                vec![InternalPage::NewTab.url().to_string()]
+            } else {
+                config.initial_urls.clone()
+            };
+            for (idx, url) in urls.into_iter().enumerate() {
+                state.open_tab(url, idx == 0);
+            }
+        }
+        return (FaviconCache::default(), None);
+    }
+    let cache = populate_initial_tabs_from_window(
+        state,
+        settings,
+        &config.session_path,
+        &config.initial_urls,
+        restored_window,
+    );
+    (cache, None)
+}
+
+fn build_startup_load_queue(
+    state: &mut BrowserState,
+    pending_adopt_transfer_tab_id: Option<TabId>,
+) -> Rc<RefCell<StartupLoadQueue>> {
+    let active_id_init = state.active_tab;
+    let startup_queued_ids: Vec<TabId> = state
+        .tabs
+        .iter()
+        .filter(|t| {
+            !t.is_internal()
+                && !t.url.trim().is_empty()
+                && t.lifecycle != TabLifecycle::Unloaded
+                && Some(t.id) != active_id_init
+                && Some(t.id) != pending_adopt_transfer_tab_id
+        })
+        .map(|t| t.id)
+        .collect();
+    if let Some(active_id) = active_id_init
+        && Some(active_id) != pending_adopt_transfer_tab_id
+        && let Some(active_tab) = state.tab_mut(active_id)
+        && !active_tab.is_internal()
+        && !active_tab.url.trim().is_empty()
+        && active_tab.lifecycle != TabLifecycle::Unloaded
+    {
+        active_tab.begin_engine_session();
+    }
+    Rc::new(RefCell::new(StartupLoadQueue::new(startup_queued_ids)))
+}
+
+fn decode_initial_tab_favicons(
+    tabs: &[Tab],
+    now: Instant,
+    cx: &App,
+) -> (
+    HashMap<TabId, Arc<RenderImage>>,
+    HashMap<TabId, TabFaviconOpacityState>,
+) {
+    let mut initial_tab_favicons = HashMap::new();
+    let mut initial_favicon_opacity = HashMap::new();
+    for tab in tabs {
+        if let Some(ref png) = tab.favicon_png
+            && let Some(render_img) = decode_favicon_render_image(png, cx)
+        {
+            let is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
+            initial_tab_favicons.insert(tab.id, render_img);
+            initial_favicon_opacity.insert(
+                tab.id,
+                TabFaviconOpacityState::new_settled(is_unloaded, now),
+            );
+        }
+    }
+    (initial_tab_favicons, initial_favicon_opacity)
+}
+
+fn init_window_script_engine(
+    config: &AppConfig,
+    settings: &AppSettings,
+    engine_rc: &Rc<dyn WebEngine>,
+) -> (Option<ScriptEngine>, String) {
+    let mut script_engine = match ScriptEngine::new() {
+        Ok(se) => Some(se),
+        Err(err) => {
+            warn!(%err, "Failed to initialize QuickJS");
+            None
+        }
+    };
+    let mut last_script_source = String::new();
+    if let Some(ref mut se) = script_engine
+        && let Ok(src) = std::fs::read_to_string(&config.script_path)
+    {
+        match se.load_script(&src) {
+            Ok(cmds) => {
+                for cmd in cmds {
+                    if let BrowserCommand::Log { level, message } = cmd {
+                        emit_script_log(level, &message);
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(%err, "Failed to execute init.js");
+            }
+        }
+        last_script_source = src;
+    }
+    let initial_shortcuts =
+        collect_intercepted_shortcuts(&settings.shortcuts, script_engine.as_ref());
+    let _ = engine_rc.set_intercepted_shortcuts(&initial_shortcuts);
+    engine_rc.set_defer_background_tab_media(settings.defer_background_tab_media);
+    (script_engine, last_script_source)
+}
+
+fn install_window_observers(window: &mut Window, cx: &mut Context<VetraWindow>) {
+    cx.observe_window_activation(window, |this, window, cx| {
+        if window.is_window_active() {
+            if this.address.focused {
+                this.focus_handle.focus(window, cx);
+                let _ = this.engine.focus_host();
+            }
+            this.stage_unsaved_session_snapshot(Instant::now());
+        } else {
+            let mut changed = this.select_state.dismiss();
+            if this.is_any_popup_menu_open(cx) {
+                this.dismiss_all_popup_menus(cx);
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+        }
+    })
+    .detach();
+
+    cx.observe_window_bounds(window, |this, window, cx| {
+        this.window_scale_bits
+            .store(window.scale_factor().to_bits(), Ordering::Relaxed);
+        this.refresh_tracked_window_placement(window, cx);
+        this.stage_unsaved_session_snapshot(Instant::now());
+        let win_phys = window_physical_size(window);
+        let hwnd_raw = this.window_hwnd.load(Ordering::Relaxed);
+        let next_bounds_state = (win_phys, is_hwnd_minimized(hwnd_raw), window.is_maximized());
+        if this.is_any_popup_menu_open(cx) {
+            this.close_all_popup_menus(cx);
+        }
+        if this.is_permission_prompt_open(cx) {
+            this.close_permission_prompt_popup(true, cx);
+        }
+        this.sync_js_dialog_for_active_tab(window, cx);
+        if this.last_observed_bounds_state != next_bounds_state {
+            this.last_observed_bounds_state = next_bounds_state;
+            if !next_bounds_state.1 {
+                this.pending_paint_flush.store(true, Ordering::Release);
+            }
+            cx.notify();
+        }
+        if *this.host_attached.borrow() && this.is_fullscreen() {
+            let candidate = ViewportRect {
+                x: 0,
+                y: 0,
+                width: win_phys.0,
+                height: win_phys.1,
+            };
+            if let Some(rect) = this.viewport_guard.borrow_mut().filter_canvas_viewport(
+                win_phys,
+                candidate,
+                Instant::now(),
+            ) && *this.last_viewport.borrow() != rect
+            {
+                *this.last_viewport.borrow_mut() = rect;
+                let _ = this.engine.set_viewport(rect);
+            }
+        }
+    })
+    .detach();
+
+    let weak_for_close = cx.entity().downgrade();
+    window.on_window_should_close(cx, move |window, cx| {
+        weak_for_close
+            .update(cx, |this, cx| {
+                this.handle_window_close_requested(window, cx)
+            })
+            .unwrap_or(true)
+    });
+}
+
 impl Drop for VetraWindow {
     fn drop(&mut self) {
-        if self.settings_slider_dragging {
-            self.settings_slider_dragging = false;
+        if self.internal_pages.settings_slider_dragging {
+            self.internal_pages.settings_slider_dragging = false;
             let persistence = self.window_hub.borrow().settings_persistence.clone();
             persistence.flush_now(Some(self.settings.clone()));
         }
@@ -1795,11 +1734,11 @@ impl Drop for VetraWindow {
 }
 
 fn style_border_widths(decl: &vetra_core::style::StyleDeclaration) -> (f32, f32, f32, f32) {
-    let base = decl.border.map(|b| b.width.max(0.0)).unwrap_or(0.0);
-    let top = decl.border_top.map(|b| b.width.max(0.0)).unwrap_or(base);
-    let right = decl.border_right.map(|b| b.width.max(0.0)).unwrap_or(base);
-    let bottom = decl.border_bottom.map(|b| b.width.max(0.0)).unwrap_or(base);
-    let left = decl.border_left.map(|b| b.width.max(0.0)).unwrap_or(base);
+    let base = decl.border.map_or(0.0, |b| b.width.max(0.0));
+    let top = decl.border_top.map_or(base, |b| b.width.max(0.0));
+    let right = decl.border_right.map_or(base, |b| b.width.max(0.0));
+    let bottom = decl.border_bottom.map_or(base, |b| b.width.max(0.0));
+    let left = decl.border_left.map_or(base, |b| b.width.max(0.0));
     (top, right, bottom, left)
 }
 
@@ -1862,18 +1801,15 @@ fn customize_settings_badge_overlay(
 fn style_horizontal_pad_and_border(decl: &vetra_core::style::StyleDeclaration) -> f32 {
     let pad_x = decl
         .padding
-        .map(|p| p.left.max(0.0) + p.right.max(0.0))
-        .unwrap_or(0.0);
+        .map_or(0.0, |p| p.left.max(0.0) + p.right.max(0.0));
     let border_l = decl
         .border_left
         .or(decl.border)
-        .map(|b| b.width.max(0.0))
-        .unwrap_or(0.0);
+        .map_or(0.0, |b| b.width.max(0.0));
     let border_r = decl
         .border_right
         .or(decl.border)
-        .map(|b| b.width.max(0.0))
-        .unwrap_or(0.0);
+        .map_or(0.0, |b| b.width.max(0.0));
     pad_x + border_l + border_r
 }
 
@@ -1883,8 +1819,7 @@ fn style_horizontal_pad_and_max_border(style: &ResolvedInteractiveStyle) -> f32 
         let pad_x = style
             .base
             .padding
-            .map(|p| p.left.max(0.0) + p.right.max(0.0))
-            .unwrap_or(0.0);
+            .map_or(0.0, |p| p.left.max(0.0) + p.right.max(0.0));
         base_pad_border.max(pad_x + 2.0 * hover_b.width.max(0.0))
     } else {
         base_pad_border
@@ -1898,7 +1833,7 @@ fn resolve_theme_min_tab_width_px(stylesheet: &StyleSheet) -> u16 {
         &["tab", "unloaded"],
         &["tab", "unloaded", "active"],
     ];
-    let mut required_px = vetra_core::TAB_MIN_WIDTH_LOWER_PX as f32;
+    let mut required_px = f32::from(vetra_core::TAB_MIN_WIDTH_LOWER_PX);
     for classes in variants {
         let resolved = resolve_interactive_style(stylesheet, None, classes);
         let pad_border_x = style_horizontal_pad_and_max_border(&resolved);
@@ -1916,14 +1851,14 @@ fn resolve_theme_min_tab_width_px(stylesheet: &StyleSheet) -> u16 {
         }
         required_px = required_px.max(state_min);
     }
-    (required_px.ceil() as u16).clamp(
+    vetra_core::num::f32_to_u16(required_px.ceil()).clamp(
         vetra_core::TAB_MIN_WIDTH_LOWER_PX,
         vetra_core::TAB_MAX_WIDTH_UPPER_PX,
     )
 }
 
 fn style_horizontal_margin(decl: &vetra_core::style::StyleDeclaration) -> f32 {
-    decl.margin.map(|m| m.left + m.right).unwrap_or(0.0)
+    decl.margin.map_or(0.0, |m| m.left + m.right)
 }
 
 fn style_horizontal_outer_insets(decl: &vetra_core::style::StyleDeclaration) -> f32 {

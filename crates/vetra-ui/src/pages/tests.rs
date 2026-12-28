@@ -39,9 +39,9 @@ fn about_page_header_includes_app_icon_matched_to_heading_block() {
                 profile_dir: "C:\\Vetra\\profile".to_string(),
             },
             AboutPageActions {
-                on_open_author_url: Box::new(|_, _, _| {}),
-                on_open_profile_dir: Box::new(|_, _, _| {}),
-                on_open_credits: Box::new(|_, _, _| {}),
+                author_url: Box::new(|_, _, _| {}),
+                profile_dir: Box::new(|_, _, _| {}),
+                credits: Box::new(|_, _, _| {}),
             },
         )
         .into_any_element();
@@ -191,6 +191,192 @@ fn unloaded_tab_placeholder_pairs_favicon_with_site_title_without_redundant_head
     }
 }
 
+fn sample_search_engine_items(
+    catalog: &vetra_core::SearchEngineCatalog,
+    lang: Language,
+) -> Vec<crate::pages::SearchEngineItemView> {
+    catalog
+        .entries()
+        .iter()
+        .map(|entry| crate::pages::SearchEngineItemView {
+            id: entry.id.clone(),
+            title: entry.display_name(lang).to_string(),
+            keyword: entry.keyword.clone(),
+            favicon: None,
+            favicon_opacity: 1.0,
+            transition_phase: None,
+            is_closing_ghost: false,
+        })
+        .collect()
+}
+
+fn sample_search_engine_editor(is_adding: bool) -> crate::pages::SearchEngineEditorView {
+    crate::pages::SearchEngineEditorView {
+        inspected_id: "google".to_string(),
+        is_adding,
+        is_dirty: false,
+        submit_attempted: false,
+        preview_favicon: None,
+        preview_favicon_opacity: 1.0,
+        name: crate::pages::SearchEngineFieldView::empty(Instant::now()),
+        keyword: crate::pages::SearchEngineFieldView::empty(Instant::now()),
+        url: crate::pages::SearchEngineFieldView::empty(Instant::now()),
+    }
+}
+
+fn sample_settings_page_data(
+    lang: Language,
+    section: SettingsSection,
+    is_adding: bool,
+    link_clicks: vetra_core::LinkClickBindings,
+    link_click_edit: crate::pages::LinkClickEditState,
+    shortcuts: ShortcutBindings,
+    shortcut_edit: ShortcutEditState,
+) -> SettingsPageData {
+    let search_engines = vetra_core::SearchEngineCatalog::default();
+    let search_engine_items = sample_search_engine_items(&search_engines, lang);
+    SettingsPageData {
+        palette: UiPalette::dark(),
+        language: lang,
+        active_section: section,
+        scroll_handle: ScrollHandle::new(),
+        smooth_scroll: new_smooth_scroll_handle(),
+        overlay_scrollbars: false,
+        language_select_open: false,
+        history_retention_select_open: false,
+        idle_unload_select_open: false,
+        search_engines,
+        search_engine_list_scroll: ScrollHandle::new(),
+        search_engine_list_smooth_scroll: new_smooth_scroll_handle(),
+        search_engine_items,
+        search_engine_editor: sample_search_engine_editor(is_adding),
+        address_bar_history_suggestions: true,
+        address_bar_inline_autocomplete: false,
+        address_bar_search_suggestions: true,
+        address_bar_search_suggestions_in_anonymous: false,
+        animations: true,
+        system_window_frame: false,
+        restore_previous_tabs: true,
+        unload_background_tabs_on_startup: false,
+        defer_background_tab_media: true,
+        history_retention: HistoryRetention::Forever,
+        downloads_dir_display: "C:\\Users\\test\\Downloads".to_string(),
+        downloads_dir_is_custom: false,
+        ask_where_to_save_downloads: true,
+        auto_load_unloaded_tabs: true,
+        idle_unload_timeout: IdleUnloadTimeout::Minutes30,
+        alt_click_toggle_tab_load: true,
+        middle_click_close_tab: true,
+        tab_drag_reorder: true,
+        tab_bar_wheel_scroll: true,
+        link_clicks,
+        link_click_edit,
+        shortcuts,
+        shortcut_edit,
+        numbered_shortcuts_expanded: false,
+        restart_required: section == SettingsSection::General,
+        settings_path: "D:\\Projects\\Vetra\\profile\\settings.cfg".to_string(),
+        search_query: String::new(),
+        search_focused: false,
+        search_cursor: 0,
+        search_selection: 0..0,
+        search_caret_active_at: Instant::now(),
+        search_text_line: Rc::new(RefCell::new(None)),
+        search_text_origin_x: Rc::new(RefCell::new(0.0)),
+        is_anonymous: false,
+        site_permissions: vetra_core::SitePermissions::default(),
+        site_favicons: std::collections::HashMap::new(),
+        site_add_input: SiteAddInputView::empty(Instant::now()),
+        added_empty_sites: Vec::new(),
+        expanded_site_origins: std::collections::HashSet::new(),
+        expanded_default_groups: std::collections::HashSet::new(),
+        entering_site_origins: std::collections::HashSet::new(),
+        closing_sites: std::collections::HashMap::new(),
+        settled_closed_sites: Rc::new(RefCell::new(Vec::new())),
+        entering_site_perms: std::collections::HashSet::new(),
+        closing_site_perms: std::collections::HashMap::new(),
+        settled_closed_site_perms: Rc::new(RefCell::new(Vec::new())),
+        entering_site_zoom: std::collections::HashSet::new(),
+        closing_site_zoom: std::collections::HashMap::new(),
+        settled_closed_site_zoom: Rc::new(RefCell::new(Vec::new())),
+        select_state: crate::widgets::SelectState::new(),
+    }
+}
+
+fn noop_settings_page_actions() -> SettingsPageActions {
+    SettingsPageActions {
+        select_section: Rc::new(|_, _, _| {}),
+        search_mouse_down: Box::new(|_, _, _| {}),
+        clear_search: Box::new(|_, _, _| {}),
+        toggle_language_select: Box::new(|_, _, _| {}),
+        dismiss_language_select: Box::new(|_, _, _| {}),
+        select_language: Rc::new(|_, _, _| {}),
+        inspect_search_engine: Rc::new(|_, _, _| {}),
+        set_default_search_engine: Rc::new(|_, _, _| {}),
+        start_add_search_engine: Box::new(|_, _, _| {}),
+        restore_default_search_engines: Box::new(|_, _, _| {}),
+        search_engine_field_mouse_down: Rc::new(|_, _, _| {}),
+        clear_search_engine_field: Rc::new(|_, _, _| {}),
+        delete_search_engine: Box::new(|_, _, _| {}),
+        cancel_search_engine_edit: Box::new(|_, _, _| {}),
+        save_search_engine_edit: Box::new(|_, _, _| {}),
+        toggle_address_bar_history_suggestions: Box::new(|_, _, _| {}),
+        toggle_address_bar_inline_autocomplete: Box::new(|_, _, _| {}),
+        toggle_address_bar_search_suggestions: Box::new(|_, _, _| {}),
+        toggle_address_bar_search_suggestions_anonymous: Box::new(|_, _, _| {}),
+        toggle_animations: Box::new(|_, _, _| {}),
+        toggle_system_window_frame: Box::new(|_, _, _| {}),
+        toggle_restore_tabs: Box::new(|_, _, _| {}),
+        toggle_unload_bg_tabs_on_startup: Box::new(|_, _, _| {}),
+        toggle_defer_bg_tab_media: Box::new(|_, _, _| {}),
+        toggle_history_retention_select: Box::new(|_, _, _| {}),
+        dismiss_history_retention_select: Box::new(|_, _, _| {}),
+        select_history_retention: Rc::new(|_, _, _| {}),
+        choose_downloads_dir: Box::new(|_, _, _| {}),
+        reset_downloads_dir: Box::new(|_, _, _| {}),
+        toggle_ask_where_to_save_downloads: Box::new(|_, _, _| {}),
+        toggle_auto_load_unloaded: Box::new(|_, _, _| {}),
+        toggle_idle_unload_select: Box::new(|_, _, _| {}),
+        dismiss_idle_unload_select: Box::new(|_, _, _| {}),
+        select_idle_unload_timeout: Rc::new(|_, _, _| {}),
+        toggle_alt_click_toggle_tab_load: Box::new(|_, _, _| {}),
+        toggle_middle_click_close_tab: Box::new(|_, _, _| {}),
+        toggle_tab_drag_reorder: Box::new(|_, _, _| {}),
+        toggle_tab_bar_wheel_scroll: Box::new(|_, _, _| {}),
+        toggle_link_click_picker: Rc::new(|_, _, _| {}),
+        dismiss_link_click_picker: Rc::new(|_, _, _| {}),
+        select_link_click_gesture: Rc::new(|_, _, _| {}),
+        remove_link_click_gesture: Rc::new(|_, _, _| {}),
+        reset_link_click_action: Rc::new(|_, _, _| {}),
+        confirm_link_click_conflict: Box::new(|_, _, _| {}),
+        cancel_link_click_edit: Box::new(|_, _, _| {}),
+        start_record_shortcut: Rc::new(|_, _, _| {}),
+        remove_shortcut: Rc::new(|_, _, _| {}),
+        reset_shortcut_action: Rc::new(|_, _, _| {}),
+        reset_all_shortcuts: Box::new(|_, _, _| {}),
+        confirm_shortcut_conflict: Box::new(|_, _, _| {}),
+        cancel_shortcut_edit: Box::new(|_, _, _| {}),
+        toggle_numbered_shortcuts: Box::new(|_, _, _| {}),
+        restart_app: Box::new(|_, _, _| {}),
+        open_settings_file: Box::new(|_, _, _| {}),
+        toggle_site_select: Rc::new(|_, _, _| {}),
+        dismiss_site_select: Rc::new(|_, _, _| {}),
+        set_site_permission: Rc::new(|_, _, _| {}),
+        set_site_zoom: Rc::new(|_, _, _| {}),
+        remove_site_permissions: Rc::new(|_, _, _| {}),
+        request_clear_all_site_permissions: Rc::new(|_, _, _| {}),
+        set_default_permission: Rc::new(|_, _, _| {}),
+        set_default_zoom: Rc::new(|_, _, _| {}),
+        reset_default_permissions: Rc::new(|_, _, _| {}),
+        toggle_add_site_form: Box::new(|_, _, _| {}),
+        add_site_mouse_down: Box::new(|_, _, _| {}),
+        clear_add_site: Box::new(|_, _, _| {}),
+        submit_add_site: Box::new(|_, _, _| {}),
+        toggle_site_expanded: Rc::new(|_, _, _| {}),
+        toggle_default_group_expanded: Rc::new(|_, _, _| {}),
+    }
+}
+
 #[test]
 fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_languages() {
     let mut custom = ShortcutBindings::default();
@@ -242,175 +428,85 @@ fn settings_page_renders_shortcuts_recording_and_conflict_states_across_all_lang
         for &section in SettingsSection::ALL {
             for (idx, state) in edit_states.iter().enumerate() {
                 let link_edit = link_edit_states[idx % link_edit_states.len()].clone();
-                let _el = render_settings_page(
-                    SettingsPageData {
-                        palette: UiPalette::dark(),
-                        language: *lang,
-                        active_section: section,
-                        scroll_handle: ScrollHandle::new(),
-                        smooth_scroll: new_smooth_scroll_handle(),
-                        overlay_scrollbars: false,
-                        language_select_open: false,
-                        history_retention_select_open: false,
-                        idle_unload_select_open: false,
-                        search_engines: vetra_core::SearchEngineCatalog::default(),
-                        search_engine_list_scroll: ScrollHandle::new(),
-                        search_engine_list_smooth_scroll: new_smooth_scroll_handle(),
-                        search_engine_items: vetra_core::SearchEngineCatalog::default()
-                            .entries()
-                            .iter()
-                            .map(|entry| crate::pages::SearchEngineItemView {
-                                id: entry.id.clone(),
-                                title: entry.display_name(*lang).to_string(),
-                                keyword: entry.keyword.clone(),
-                                favicon: None,
-                                favicon_opacity: 1.0,
-                                transition_phase: None,
-                                is_closing_ghost: false,
-                            })
-                            .collect(),
-                        search_engine_editor: crate::pages::SearchEngineEditorView {
-                            inspected_id: "google".to_string(),
-                            is_adding: idx % 2 == 1,
-                            is_dirty: false,
-                            submit_attempted: false,
-                            preview_favicon: None,
-                            preview_favicon_opacity: 1.0,
-                            name: crate::pages::SearchEngineFieldView::empty(Instant::now()),
-                            keyword: crate::pages::SearchEngineFieldView::empty(Instant::now()),
-                            url: crate::pages::SearchEngineFieldView::empty(Instant::now()),
-                        },
-                        address_bar_history_suggestions: true,
-                        address_bar_inline_autocomplete: false,
-                        address_bar_search_suggestions: true,
-                        address_bar_search_suggestions_in_anonymous: false,
-                        animations: true,
-                        system_window_frame: false,
-                        restore_previous_tabs: true,
-                        unload_background_tabs_on_startup: false,
-                        defer_background_tab_media: true,
-                        history_retention: HistoryRetention::Forever,
-                        downloads_dir_display: "C:\\Users\\test\\Downloads".to_string(),
-                        downloads_dir_is_custom: false,
-                        ask_where_to_save_downloads: true,
-                        auto_load_unloaded_tabs: true,
-                        idle_unload_timeout: IdleUnloadTimeout::Minutes30,
-                        alt_click_toggle_tab_load: true,
-                        middle_click_close_tab: true,
-                        tab_drag_reorder: true,
-                        tab_bar_wheel_scroll: true,
-                        link_clicks: custom_links.clone(),
-                        link_click_edit: link_edit,
-                        shortcuts: custom.clone(),
-                        shortcut_edit: state.clone(),
-                        numbered_shortcuts_expanded: false,
-                        restart_required: section == SettingsSection::General,
-                        settings_path: "D:\\Projects\\Vetra\\profile\\settings.cfg".to_string(),
-                        search_query: String::new(),
-                        search_focused: false,
-                        search_cursor: 0,
-                        search_selection: 0..0,
-                        search_caret_active_at: Instant::now(),
-                        search_text_line: Rc::new(RefCell::new(None)),
-                        search_text_origin_x: Rc::new(RefCell::new(0.0)),
-                        is_anonymous: false,
-                        site_permissions: vetra_core::SitePermissions::default(),
-                        site_favicons: std::collections::HashMap::new(),
-                        site_add_input: SiteAddInputView::empty(Instant::now()),
-                        added_empty_sites: Vec::new(),
-                        expanded_site_origins: std::collections::HashSet::new(),
-                        expanded_default_groups: std::collections::HashSet::new(),
-                        entering_site_origins: std::collections::HashSet::new(),
-                        closing_sites: std::collections::HashMap::new(),
-                        settled_closed_sites: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
-                        entering_site_perms: std::collections::HashSet::new(),
-                        closing_site_perms: std::collections::HashMap::new(),
-                        settled_closed_site_perms: std::rc::Rc::new(std::cell::RefCell::new(
-                            Vec::new(),
-                        )),
-                        entering_site_zoom: std::collections::HashSet::new(),
-                        closing_site_zoom: std::collections::HashMap::new(),
-                        settled_closed_site_zoom: std::rc::Rc::new(std::cell::RefCell::new(
-                            Vec::new(),
-                        )),
-                        select_state: crate::widgets::SelectState::new(),
-                    },
-                    SettingsPageActions {
-                        on_select_section: Rc::new(|_, _, _| {}),
-                        on_search_mouse_down: Box::new(|_, _, _| {}),
-                        on_clear_search: Box::new(|_, _, _| {}),
-                        on_toggle_language_select: Box::new(|_, _, _| {}),
-                        on_dismiss_language_select: Box::new(|_, _, _| {}),
-                        on_select_language: Rc::new(|_, _, _| {}),
-                        on_inspect_search_engine: Rc::new(|_, _, _| {}),
-                        on_set_default_search_engine: Rc::new(|_, _, _| {}),
-                        on_start_add_search_engine: Box::new(|_, _, _| {}),
-                        on_restore_default_search_engines: Box::new(|_, _, _| {}),
-                        on_search_engine_field_mouse_down: Rc::new(|_, _, _| {}),
-                        on_clear_search_engine_field: Rc::new(|_, _, _| {}),
-                        on_delete_search_engine: Box::new(|_, _, _| {}),
-                        on_cancel_search_engine_edit: Box::new(|_, _, _| {}),
-                        on_save_search_engine_edit: Box::new(|_, _, _| {}),
-                        on_toggle_address_bar_history_suggestions: Box::new(|_, _, _| {}),
-                        on_toggle_address_bar_inline_autocomplete: Box::new(|_, _, _| {}),
-                        on_toggle_address_bar_search_suggestions: Box::new(|_, _, _| {}),
-                        on_toggle_address_bar_search_suggestions_anonymous: Box::new(|_, _, _| {}),
-                        on_toggle_animations: Box::new(|_, _, _| {}),
-                        on_toggle_system_window_frame: Box::new(|_, _, _| {}),
-                        on_toggle_restore_tabs: Box::new(|_, _, _| {}),
-                        on_toggle_unload_bg_tabs_on_startup: Box::new(|_, _, _| {}),
-                        on_toggle_defer_bg_tab_media: Box::new(|_, _, _| {}),
-                        on_toggle_history_retention_select: Box::new(|_, _, _| {}),
-                        on_dismiss_history_retention_select: Box::new(|_, _, _| {}),
-                        on_select_history_retention: Rc::new(|_, _, _| {}),
-                        on_choose_downloads_dir: Box::new(|_, _, _| {}),
-                        on_reset_downloads_dir: Box::new(|_, _, _| {}),
-                        on_toggle_ask_where_to_save_downloads: Box::new(|_, _, _| {}),
-                        on_toggle_auto_load_unloaded: Box::new(|_, _, _| {}),
-                        on_toggle_idle_unload_select: Box::new(|_, _, _| {}),
-                        on_dismiss_idle_unload_select: Box::new(|_, _, _| {}),
-                        on_select_idle_unload_timeout: Rc::new(|_, _, _| {}),
-                        on_toggle_alt_click_toggle_tab_load: Box::new(|_, _, _| {}),
-                        on_toggle_middle_click_close_tab: Box::new(|_, _, _| {}),
-                        on_toggle_tab_drag_reorder: Box::new(|_, _, _| {}),
-                        on_toggle_tab_bar_wheel_scroll: Box::new(|_, _, _| {}),
-                        on_toggle_link_click_picker: Rc::new(|_, _, _| {}),
-                        on_dismiss_link_click_picker: Rc::new(|_, _, _| {}),
-                        on_select_link_click_gesture: Rc::new(|_, _, _| {}),
-                        on_remove_link_click_gesture: Rc::new(|_, _, _| {}),
-                        on_reset_link_click_action: Rc::new(|_, _, _| {}),
-                        on_confirm_link_click_conflict: Box::new(|_, _, _| {}),
-                        on_cancel_link_click_edit: Box::new(|_, _, _| {}),
-                        on_start_record_shortcut: Rc::new(|_, _, _| {}),
-                        on_remove_shortcut: Rc::new(|_, _, _| {}),
-                        on_reset_shortcut_action: Rc::new(|_, _, _| {}),
-                        on_reset_all_shortcuts: Box::new(|_, _, _| {}),
-                        on_confirm_shortcut_conflict: Box::new(|_, _, _| {}),
-                        on_cancel_shortcut_edit: Box::new(|_, _, _| {}),
-                        on_toggle_numbered_shortcuts: Box::new(|_, _, _| {}),
-                        on_restart_app: Box::new(|_, _, _| {}),
-                        on_open_settings_file: Box::new(|_, _, _| {}),
-                        on_toggle_site_select: Rc::new(|_, _, _| {}),
-                        on_dismiss_site_select: Rc::new(|_, _, _| {}),
-                        on_set_site_permission: Rc::new(|_, _, _| {}),
-                        on_set_site_zoom: Rc::new(|_, _, _| {}),
-                        on_remove_site_permissions: Rc::new(|_, _, _| {}),
-                        on_request_clear_all_site_permissions: Rc::new(|_, _, _| {}),
-                        on_set_default_permission: Rc::new(|_, _, _| {}),
-                        on_set_default_zoom: Rc::new(|_, _, _| {}),
-                        on_reset_default_permissions: Rc::new(|_, _, _| {}),
-                        on_toggle_add_site_form: Box::new(|_, _, _| {}),
-                        on_add_site_mouse_down: Box::new(|_, _, _| {}),
-                        on_clear_add_site: Box::new(|_, _, _| {}),
-                        on_submit_add_site: Box::new(|_, _, _| {}),
-                        on_toggle_site_expanded: Rc::new(|_, _, _| {}),
-                        on_toggle_default_group_expanded: Rc::new(|_, _, _| {}),
-                    },
-                )
-                .into_any_element();
+                let data = sample_settings_page_data(
+                    *lang,
+                    section,
+                    idx % 2 == 1,
+                    custom_links.clone(),
+                    link_edit,
+                    custom.clone(),
+                    state.clone(),
+                );
+                let _el =
+                    render_settings_page(data, noop_settings_page_actions()).into_any_element();
             }
         }
     }
+}
+
+fn assert_tabs_and_search_engine_matches(bindings: &ShortcutBindings) {
+    let startup_ru =
+        collect_settings_search_matches("при запуске", Language::Russian, "settings.cfg", bindings);
+    assert!(
+        startup_ru.has_tabs() && !startup_ru.has_general(),
+        "startup tab restore/unload settings belong to Tabs, not General"
+    );
+
+    let defer_media_ru = collect_settings_search_matches(
+        "видео и звук в фоновых",
+        Language::Russian,
+        "settings.cfg",
+        bindings,
+    );
+    assert!(
+        defer_media_ru.has_tabs()
+            && defer_media_ru.tabs_defer_bg_media
+            && !defer_media_ru.has_general()
+    );
+
+    let defer_media_en = collect_settings_search_matches(
+        "video and audio in background",
+        Language::English,
+        "settings.cfg",
+        bindings,
+    );
+    assert!(defer_media_en.has_tabs() && defer_media_en.tabs_defer_bg_media);
+
+    let tabs_ru =
+        collect_settings_search_matches("вкладки", Language::Russian, "settings.cfg", bindings);
+    assert!(
+        tabs_ru.tabs_restore_on_startup
+            && tabs_ru.tabs_unload_bg_on_startup
+            && tabs_ru.tabs_idle_unload
+            && tabs_ru.tabs_auto_load
+    );
+
+    let mute_shortcut_ru =
+        collect_settings_search_matches("ctrl+m", Language::Russian, "settings.cfg", bindings);
+    assert!(
+        mute_shortcut_ru
+            .shortcut_actions
+            .contains(&ShortcutAction::MuteTab)
+    );
+
+    let search_ddg_en =
+        collect_settings_search_matches("duckduckgo", Language::English, "settings.cfg", bindings);
+    assert!(search_ddg_en.has_search());
+    assert_eq!(search_ddg_en.search_engine_ids, vec!["duckduckgo"]);
+
+    let search_alias_ru =
+        collect_settings_search_matches("поисковик", Language::Russian, "settings.cfg", bindings);
+    assert!(search_alias_ru.has_search());
+    assert_eq!(search_alias_ru.search_engine_ids.len(), 7);
+
+    let search_yandex_ru =
+        collect_settings_search_matches("яндекс", Language::Russian, "settings.cfg", bindings);
+    assert!(search_yandex_ru.has_search());
+    assert_eq!(search_yandex_ru.search_engine_ids, vec!["yandex"]);
+
+    let search_domain_ru =
+        collect_settings_search_matches("ya.ru", Language::Russian, "settings.cfg", bindings);
+    assert_eq!(search_domain_ru.search_engine_ids, vec!["yandex"]);
 }
 
 #[test]
@@ -484,72 +580,7 @@ fn settings_search_normalizes_case_yo_and_matches_across_titles_and_shortcuts() 
             .contains(&vetra_core::LinkOpenAction::NewWindow)
     );
 
-    let startup_ru = collect_settings_search_matches(
-        "при запуске",
-        Language::Russian,
-        "settings.cfg",
-        &bindings,
-    );
-    assert!(
-        startup_ru.has_tabs() && !startup_ru.has_general(),
-        "startup tab restore/unload settings belong to Tabs, not General"
-    );
-
-    let defer_media_ru = collect_settings_search_matches(
-        "видео и звук в фоновых",
-        Language::Russian,
-        "settings.cfg",
-        &bindings,
-    );
-    assert!(
-        defer_media_ru.has_tabs()
-            && defer_media_ru.tabs_defer_bg_media
-            && !defer_media_ru.has_general()
-    );
-
-    let defer_media_en = collect_settings_search_matches(
-        "video and audio in background",
-        Language::English,
-        "settings.cfg",
-        &bindings,
-    );
-    assert!(defer_media_en.has_tabs() && defer_media_en.tabs_defer_bg_media);
-
-    let tabs_ru =
-        collect_settings_search_matches("вкладки", Language::Russian, "settings.cfg", &bindings);
-    assert!(
-        tabs_ru.tabs_restore_on_startup
-            && tabs_ru.tabs_unload_bg_on_startup
-            && tabs_ru.tabs_idle_unload
-            && tabs_ru.tabs_auto_load
-    );
-
-    let mute_shortcut_ru =
-        collect_settings_search_matches("ctrl+m", Language::Russian, "settings.cfg", &bindings);
-    assert!(
-        mute_shortcut_ru
-            .shortcut_actions
-            .contains(&ShortcutAction::MuteTab)
-    );
-
-    let search_ddg_en =
-        collect_settings_search_matches("duckduckgo", Language::English, "settings.cfg", &bindings);
-    assert!(search_ddg_en.has_search());
-    assert_eq!(search_ddg_en.search_engine_ids, vec!["duckduckgo"]);
-
-    let search_alias_ru =
-        collect_settings_search_matches("поисковик", Language::Russian, "settings.cfg", &bindings);
-    assert!(search_alias_ru.has_search());
-    assert_eq!(search_alias_ru.search_engine_ids.len(), 7);
-
-    let search_yandex_ru =
-        collect_settings_search_matches("яндекс", Language::Russian, "settings.cfg", &bindings);
-    assert!(search_yandex_ru.has_search());
-    assert_eq!(search_yandex_ru.search_engine_ids, vec!["yandex"]);
-
-    let search_domain_ru =
-        collect_settings_search_matches("ya.ru", Language::Russian, "settings.cfg", &bindings);
-    assert_eq!(search_domain_ru.search_engine_ids, vec!["yandex"]);
+    assert_tabs_and_search_engine_matches(&bindings);
 }
 
 #[test]
@@ -626,19 +657,19 @@ fn history_page_renders_empty_and_grouped_states_in_all_languages() {
                     search_text_origin_x: Rc::new(RefCell::new(0.0)),
                 },
                 HistoryPageActions {
-                    on_search_mouse_down: Box::new(|_, _, _| {}),
-                    on_clear_search: Box::new(|_, _, _| {}),
-                    on_toggle_clear_range_select: Box::new(|_, _, _| {}),
-                    on_dismiss_clear_range_select: Box::new(|_, _, _| {}),
-                    on_select_clear_range: Rc::new(|_, _, _| {}),
-                    on_request_clear_range: Box::new(|_, _, _| {}),
-                    on_open_settings: Box::new(|_, _, _| {}),
-                    on_open_entry: Rc::new(|_, _, _| {}),
-                    on_toggle_entry: Rc::new(|_, _, _| {}),
-                    on_toggle_day_group: Rc::new(|_, _, _| {}),
-                    on_delete_selected: Box::new(|_, _, _| {}),
-                    on_clear_selection: Box::new(|_, _, _| {}),
-                    on_show_more: Box::new(|_, _, _| {}),
+                    search_mouse_down: Box::new(|_, _, _| {}),
+                    clear_search: Box::new(|_, _, _| {}),
+                    toggle_clear_range_select: Box::new(|_, _, _| {}),
+                    dismiss_clear_range_select: Box::new(|_, _, _| {}),
+                    select_clear_range: Rc::new(|_, _, _| {}),
+                    request_clear_range: Box::new(|_, _, _| {}),
+                    open_settings: Box::new(|_, _, _| {}),
+                    open_entry: Rc::new(|_, _, _| {}),
+                    toggle_entry: Rc::new(|_, _, _| {}),
+                    toggle_day_group: Rc::new(|_, _, _| {}),
+                    delete_selected: Box::new(|_, _, _| {}),
+                    clear_selection: Box::new(|_, _, _| {}),
+                    show_more: Box::new(|_, _, _| {}),
                 },
             )
             .into_any_element();
@@ -683,19 +714,19 @@ fn history_page_renders_empty_and_grouped_states_in_all_languages() {
                     search_text_origin_x: Rc::new(RefCell::new(0.0)),
                 },
                 HistoryPageActions {
-                    on_search_mouse_down: Box::new(|_, _, _| {}),
-                    on_clear_search: Box::new(|_, _, _| {}),
-                    on_toggle_clear_range_select: Box::new(|_, _, _| {}),
-                    on_dismiss_clear_range_select: Box::new(|_, _, _| {}),
-                    on_select_clear_range: Rc::new(|_, _, _| {}),
-                    on_request_clear_range: Box::new(|_, _, _| {}),
-                    on_open_settings: Box::new(|_, _, _| {}),
-                    on_open_entry: Rc::new(|_, _, _| {}),
-                    on_toggle_entry: Rc::new(|_, _, _| {}),
-                    on_toggle_day_group: Rc::new(|_, _, _| {}),
-                    on_delete_selected: Box::new(|_, _, _| {}),
-                    on_clear_selection: Box::new(|_, _, _| {}),
-                    on_show_more: Box::new(|_, _, _| {}),
+                    search_mouse_down: Box::new(|_, _, _| {}),
+                    clear_search: Box::new(|_, _, _| {}),
+                    toggle_clear_range_select: Box::new(|_, _, _| {}),
+                    dismiss_clear_range_select: Box::new(|_, _, _| {}),
+                    select_clear_range: Rc::new(|_, _, _| {}),
+                    request_clear_range: Box::new(|_, _, _| {}),
+                    open_settings: Box::new(|_, _, _| {}),
+                    open_entry: Rc::new(|_, _, _| {}),
+                    toggle_entry: Rc::new(|_, _, _| {}),
+                    toggle_day_group: Rc::new(|_, _, _| {}),
+                    delete_selected: Box::new(|_, _, _| {}),
+                    clear_selection: Box::new(|_, _, _| {}),
+                    show_more: Box::new(|_, _, _| {}),
                 },
             )
             .into_any_element();
@@ -880,7 +911,8 @@ fn settings_and_search_engine_card_geometry_keeps_compact_column_and_full_width_
     assert_eq!(settings_max_w, 760.0);
     assert!((170.0..=220.0).contains(&keyword_w));
 
-    let builtin_count = SearchEngineCatalog::default().entries().len() as f32;
+    let builtin_count =
+        vetra_core::num::usize_to_f32(SearchEngineCatalog::default().entries().len());
     let row_slot = SEARCH_ENGINE_ROW_HEIGHT_PX + SEARCH_ENGINE_ROW_GAP_PX;
     let builtin_list_h = 2.0 * SEARCH_ENGINE_LIST_PADDING_PX + builtin_count * row_slot;
     assert!(
@@ -947,107 +979,99 @@ fn settings_search_finds_address_bar_section_and_autocomplete_toggles() {
     assert!(en_section.address_bar_inline_autocomplete);
 }
 
+#[derive(Default, Clone)]
+struct DownloadsPageActionLog {
+    opened_folder: Rc<std::cell::Cell<usize>>,
+    cleared: Rc<std::cell::Cell<usize>>,
+    selected_filters: Rc<RefCell<Vec<vetra_core::DownloadFilter>>>,
+    paused: Rc<RefCell<Vec<vetra_core::DownloadId>>>,
+    resumed: Rc<RefCell<Vec<vetra_core::DownloadId>>>,
+    canceled: Rc<RefCell<Vec<vetra_core::DownloadId>>>,
+    retried: Rc<RefCell<Vec<vetra_core::DownloadId>>>,
+    copied: Rc<RefCell<Vec<vetra_core::DownloadId>>>,
+    removed: Rc<RefCell<Vec<vetra_core::DownloadId>>>,
+}
+
+struct DownloadsPageHarness {
+    filter: vetra_core::DownloadFilter,
+    entries: Vec<vetra_core::DownloadRecord>,
+    log: DownloadsPageActionLog,
+    scroll_handle: ScrollHandle,
+    smooth_scroll: crate::widgets::SmoothScrollHandle,
+    search_text_line: Rc<RefCell<Option<gpui::ShapedLine>>>,
+    search_text_origin_x: Rc<RefCell<f32>>,
+}
+
+impl gpui::Render for DownloadsPageHarness {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl IntoElement {
+        let log = self.log.clone();
+        let opened_folder = log.opened_folder.clone();
+        let cleared = log.cleared.clone();
+        let selected_filters = log.selected_filters.clone();
+        let paused = log.paused.clone();
+        let resumed = log.resumed.clone();
+        let canceled = log.canceled.clone();
+        let retried = log.retried.clone();
+        let copied = log.copied.clone();
+        let removed = log.removed.clone();
+        render_downloads_page(
+            DownloadsPageData {
+                palette: UiPalette::dark(),
+                language: Language::English,
+                scroll_handle: self.scroll_handle.clone(),
+                smooth_scroll: self.smooth_scroll.clone(),
+                overlay_scrollbars: false,
+                is_anonymous: false,
+                filter: self.filter,
+                entries: self.entries.clone(),
+                has_finished: true,
+                search_query: String::new(),
+                search_focused: false,
+                search_cursor: 0,
+                search_selection: 0..0,
+                search_caret_active_at: Instant::now(),
+                search_text_line: self.search_text_line.clone(),
+                search_text_origin_x: self.search_text_origin_x.clone(),
+            },
+            DownloadsPageActions {
+                search_mouse_down: Box::new(|_, _, _| {}),
+                clear_search: Box::new(|_, _, _| {}),
+                select_filter: Rc::new(move |f, _, _| {
+                    selected_filters.borrow_mut().push(*f);
+                }),
+                open_downloads_folder: Box::new(move |_, _, _| {
+                    opened_folder.set(opened_folder.get() + 1);
+                }),
+                clear_finished: Box::new(move |_, _, _| {
+                    cleared.set(cleared.get() + 1);
+                }),
+                open_file: Rc::new(|_, _, _| {}),
+                show_in_folder: Rc::new(|_, _, _| {}),
+                pause: Rc::new(move |id, _, _| paused.borrow_mut().push(*id)),
+                resume: Rc::new(move |id, _, _| resumed.borrow_mut().push(*id)),
+                cancel: Rc::new(move |id, _, _| canceled.borrow_mut().push(*id)),
+                retry: Rc::new(move |id, _, _| retried.borrow_mut().push(*id)),
+                copy_link: Rc::new(move |id, _, _| copied.borrow_mut().push(*id)),
+                remove: Rc::new(move |id, _, _| removed.borrow_mut().push(*id)),
+            },
+        )
+    }
+}
+
 #[gpui::test]
 fn downloads_page_renders_and_dispatches_filter_header_and_card_actions(
     cx: &mut gpui::TestAppContext,
 ) {
     use crate::test_support::{click_selector, sample_download_record as make_record};
-    use gpui::{Context, Render, Window, px, size};
-    use std::cell::Cell;
-    use vetra_core::{DownloadFilter, DownloadId, DownloadRecord, DownloadState};
+    use gpui::{px, size};
+    use vetra_core::{DownloadFilter, DownloadId, DownloadState};
 
-    struct DownloadsPageHarness {
-        filter: DownloadFilter,
-        entries: Vec<DownloadRecord>,
-        opened_folder: Rc<Cell<usize>>,
-        cleared: Rc<Cell<usize>>,
-        selected_filters: Rc<RefCell<Vec<DownloadFilter>>>,
-        paused: Rc<RefCell<Vec<DownloadId>>>,
-        resumed: Rc<RefCell<Vec<DownloadId>>>,
-        canceled: Rc<RefCell<Vec<DownloadId>>>,
-        retried: Rc<RefCell<Vec<DownloadId>>>,
-        copied: Rc<RefCell<Vec<DownloadId>>>,
-        removed: Rc<RefCell<Vec<DownloadId>>>,
-        scroll_handle: ScrollHandle,
-        smooth_scroll: crate::widgets::SmoothScrollHandle,
-        search_text_line: Rc<RefCell<Option<gpui::ShapedLine>>>,
-        search_text_origin_x: Rc<RefCell<f32>>,
-    }
-
-    impl Render for DownloadsPageHarness {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            let opened_folder = self.opened_folder.clone();
-            let cleared = self.cleared.clone();
-            let selected_filters = self.selected_filters.clone();
-            let paused = self.paused.clone();
-            let resumed = self.resumed.clone();
-            let canceled = self.canceled.clone();
-            let retried = self.retried.clone();
-            let copied = self.copied.clone();
-            let removed = self.removed.clone();
-            render_downloads_page(
-                DownloadsPageData {
-                    palette: UiPalette::dark(),
-                    language: Language::English,
-                    scroll_handle: self.scroll_handle.clone(),
-                    smooth_scroll: self.smooth_scroll.clone(),
-                    overlay_scrollbars: false,
-                    is_anonymous: false,
-                    filter: self.filter,
-                    entries: self.entries.clone(),
-                    has_finished: true,
-                    search_query: String::new(),
-                    search_focused: false,
-                    search_cursor: 0,
-                    search_selection: 0..0,
-                    search_caret_active_at: Instant::now(),
-                    search_text_line: self.search_text_line.clone(),
-                    search_text_origin_x: self.search_text_origin_x.clone(),
-                },
-                DownloadsPageActions {
-                    on_search_mouse_down: Box::new(|_, _, _| {}),
-                    on_clear_search: Box::new(|_, _, _| {}),
-                    on_select_filter: Rc::new(move |f, _, _| {
-                        selected_filters.borrow_mut().push(*f);
-                    }),
-                    on_open_downloads_folder: Box::new(move |_, _, _| {
-                        opened_folder.set(opened_folder.get() + 1);
-                    }),
-                    on_clear_finished: Box::new(move |_, _, _| {
-                        cleared.set(cleared.get() + 1);
-                    }),
-                    on_open_file: Rc::new(|_, _, _| {}),
-                    on_show_in_folder: Rc::new(|_, _, _| {}),
-                    on_pause: Rc::new(move |id, _, _| paused.borrow_mut().push(*id)),
-                    on_resume: Rc::new(move |id, _, _| resumed.borrow_mut().push(*id)),
-                    on_cancel: Rc::new(move |id, _, _| canceled.borrow_mut().push(*id)),
-                    on_retry: Rc::new(move |id, _, _| retried.borrow_mut().push(*id)),
-                    on_copy_link: Rc::new(move |id, _, _| copied.borrow_mut().push(*id)),
-                    on_remove: Rc::new(move |id, _, _| removed.borrow_mut().push(*id)),
-                },
-            )
-        }
-    }
-
-    let opened_folder = Rc::new(Cell::new(0usize));
-    let cleared = Rc::new(Cell::new(0usize));
-    let selected_filters = Rc::new(RefCell::new(Vec::new()));
-    let paused = Rc::new(RefCell::new(Vec::new()));
-    let resumed = Rc::new(RefCell::new(Vec::new()));
-    let canceled = Rc::new(RefCell::new(Vec::new()));
-    let retried = Rc::new(RefCell::new(Vec::new()));
-    let copied = Rc::new(RefCell::new(Vec::new()));
-    let removed = Rc::new(RefCell::new(Vec::new()));
-
-    let of = opened_folder.clone();
-    let cl = cleared.clone();
-    let sf = selected_filters.clone();
-    let pa = paused.clone();
-    let re = resumed.clone();
-    let ca = canceled.clone();
-    let rt = retried.clone();
-    let cp = copied.clone();
-    let rm = removed.clone();
+    let log = DownloadsPageActionLog::default();
+    let harness_log = log.clone();
 
     let mut interrupted_resumable =
         make_record(5, "interrupted-live.tar", DownloadState::Interrupted);
@@ -1064,15 +1088,7 @@ fn downloads_page_renders_and_dispatches_filter_header_and_card_actions(
             interrupted_resumable,
             interrupted_persisted,
         ],
-        opened_folder: of,
-        cleared: cl,
-        selected_filters: sf,
-        paused: pa,
-        resumed: re,
-        canceled: ca,
-        retried: rt,
-        copied: cp,
-        removed: rm,
+        log: harness_log,
         scroll_handle: ScrollHandle::new(),
         smooth_scroll: new_smooth_scroll_handle(),
         search_text_line: Rc::new(RefCell::new(None)),
@@ -1101,16 +1117,16 @@ fn downloads_page_renders_and_dispatches_filter_header_and_card_actions(
         click_selector(vcx, sel);
     }
 
-    assert_eq!(opened_folder.get(), 1);
-    assert_eq!(cleared.get(), 1);
+    assert_eq!(log.opened_folder.get(), 1);
+    assert_eq!(log.cleared.get(), 1);
     assert_eq!(
-        *selected_filters.borrow(),
+        *log.selected_filters.borrow(),
         vec![DownloadFilter::Active, DownloadFilter::Completed]
     );
-    assert_eq!(*paused.borrow(), vec![DownloadId(1)]);
-    assert_eq!(*canceled.borrow(), vec![DownloadId(1)]);
-    assert_eq!(*resumed.borrow(), vec![DownloadId(2), DownloadId(5)]);
-    assert_eq!(*retried.borrow(), vec![DownloadId(3), DownloadId(6)]);
-    assert_eq!(*copied.borrow(), vec![DownloadId(4)]);
-    assert_eq!(*removed.borrow(), vec![DownloadId(4)]);
+    assert_eq!(*log.paused.borrow(), vec![DownloadId(1)]);
+    assert_eq!(*log.canceled.borrow(), vec![DownloadId(1)]);
+    assert_eq!(*log.resumed.borrow(), vec![DownloadId(2), DownloadId(5)]);
+    assert_eq!(*log.retried.borrow(), vec![DownloadId(3), DownloadId(6)]);
+    assert_eq!(*log.copied.borrow(), vec![DownloadId(4)]);
+    assert_eq!(*log.removed.borrow(), vec![DownloadId(4)]);
 }

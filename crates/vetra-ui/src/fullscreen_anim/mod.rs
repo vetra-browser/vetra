@@ -79,15 +79,21 @@ impl PhysicalRect {
 
     pub fn lerp(self, to: Self, t: f32) -> Self {
         let t = t.clamp(0.0, 1.0);
-        let l = self.left as f32 + (to.left - self.left) as f32 * t;
-        let top = self.top as f32 + (to.top - self.top) as f32 * t;
-        let w = (self.width as f32 + (to.width - self.width) as f32 * t).max(1.0);
-        let h = (self.height as f32 + (to.height - self.height) as f32 * t).max(1.0);
+        let l = vetra_core::num::i32_to_f32(self.left)
+            + vetra_core::num::i32_to_f32(to.left - self.left) * t;
+        let top = vetra_core::num::i32_to_f32(self.top)
+            + vetra_core::num::i32_to_f32(to.top - self.top) * t;
+        let w = (vetra_core::num::i32_to_f32(self.width)
+            + vetra_core::num::i32_to_f32(to.width - self.width) * t)
+            .max(1.0);
+        let h = (vetra_core::num::i32_to_f32(self.height)
+            + vetra_core::num::i32_to_f32(to.height - self.height) * t)
+            .max(1.0);
         Self {
-            left: l.round() as i32,
-            top: top.round() as i32,
-            width: w.round() as i32,
-            height: h.round() as i32,
+            left: vetra_core::num::f32_to_i32(l.round()),
+            top: vetra_core::num::f32_to_i32(top.round()),
+            width: vetra_core::num::f32_to_i32(w.round()),
+            height: vetra_core::num::f32_to_i32(h.round()),
         }
     }
 }
@@ -96,11 +102,11 @@ impl PhysicalRect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowVisualGeometry {
     /// Visible window rectangle in physical screen coordinates (intersected with its monitor).
-    pub visible_rect: PhysicalRect,
+    pub visible: PhysicalRect,
     /// Corresponding source sub-rectangle inside `GetWindowRect(hwnd)` for `DWM_TNP_RECTSOURCE`.
-    pub source_rect: Option<PhysicalRect>,
+    pub source: Option<PhysicalRect>,
     /// Monitor bounds in physical screen coordinates.
-    pub monitor_rect: PhysicalRect,
+    pub monitor: PhysicalRect,
 }
 
 /// Request sent from the GPUI UI thread to the dedicated DWM animation thread.
@@ -254,12 +260,12 @@ pub fn sample_scrim_alpha(elapsed: Duration, duration: Duration, fade_in: bool) 
     } else {
         1.0 - cubic_bezier(0.4, 0.0, 0.2, 1.0, raw)
     };
-    (eased * 255.0).round().clamp(0.0, 255.0) as u8
+    vetra_core::num::f32_to_u8((eased * 255.0).round().clamp(0.0, 255.0))
 }
 
 /// Converts `(r, g, b)` to Win32 `COLORREF` (`0x00BBGGRR`).
 pub fn rgb_to_colorref(rgb: (u8, u8, u8)) -> u32 {
-    ((rgb.2 as u32) << 16) | ((rgb.1 as u32) << 8) | (rgb.0 as u32)
+    (u32::from(rgb.2) << 16) | (u32::from(rgb.1) << 8) | u32::from(rgb.0)
 }
 
 /// Fast separable multi-pass box blur on a tightly packed 32-bit BGRA buffer.
@@ -282,7 +288,7 @@ pub fn box_blur_bgra_in_place(
     }
     let pixels = &mut pixels[..expected_len];
     let mut temp = vec![0u8; expected_len];
-    let window = (radius * 2 + 1) as u32;
+    let window = vetra_core::num::usize_to_u32(radius * 2 + 1);
     let half = window / 2;
 
     for _ in 0..passes {
@@ -292,29 +298,31 @@ pub fn box_blur_bgra_in_place(
             let mut sum_b = 0u32;
             let mut sum_g = 0u32;
             let mut sum_r = 0u32;
-            for k in -(radius as isize)..=(radius as isize) {
-                let sx = k.clamp(0, (width - 1) as isize) as usize;
+            for k in -radius.cast_signed()..=radius.cast_signed() {
+                let sx = k.clamp(0, (width - 1).cast_signed()).cast_unsigned();
                 let idx = row + sx * 4;
-                sum_b += pixels[idx] as u32;
-                sum_g += pixels[idx + 1] as u32;
-                sum_r += pixels[idx + 2] as u32;
+                sum_b += u32::from(pixels[idx]);
+                sum_g += u32::from(pixels[idx + 1]);
+                sum_r += u32::from(pixels[idx + 2]);
             }
             for x in 0..width {
                 let dst = row + x * 4;
-                temp[dst] = ((sum_b + half) / window) as u8;
-                temp[dst + 1] = ((sum_g + half) / window) as u8;
-                temp[dst + 2] = ((sum_r + half) / window) as u8;
+                temp[dst] = vetra_core::num::u32_to_u8((sum_b + half) / window);
+                temp[dst + 1] = vetra_core::num::u32_to_u8((sum_g + half) / window);
+                temp[dst + 2] = vetra_core::num::u32_to_u8((sum_r + half) / window);
                 temp[dst + 3] = 255;
 
-                let remove_x =
-                    (x as isize - radius as isize).clamp(0, (width - 1) as isize) as usize;
-                let add_x =
-                    (x as isize + radius as isize + 1).clamp(0, (width - 1) as isize) as usize;
+                let remove_x = (x.cast_signed() - radius.cast_signed())
+                    .clamp(0, (width - 1).cast_signed())
+                    .cast_unsigned();
+                let add_x = (x.cast_signed() + radius.cast_signed() + 1)
+                    .clamp(0, (width - 1).cast_signed())
+                    .cast_unsigned();
                 let rem_idx = row + remove_x * 4;
                 let add_idx = row + add_x * 4;
-                sum_b = sum_b + pixels[add_idx] as u32 - pixels[rem_idx] as u32;
-                sum_g = sum_g + pixels[add_idx + 1] as u32 - pixels[rem_idx + 1] as u32;
-                sum_r = sum_r + pixels[add_idx + 2] as u32 - pixels[rem_idx + 2] as u32;
+                sum_b = sum_b + u32::from(pixels[add_idx]) - u32::from(pixels[rem_idx]);
+                sum_g = sum_g + u32::from(pixels[add_idx + 1]) - u32::from(pixels[rem_idx + 1]);
+                sum_r = sum_r + u32::from(pixels[add_idx + 2]) - u32::from(pixels[rem_idx + 2]);
             }
         }
 
@@ -323,29 +331,31 @@ pub fn box_blur_bgra_in_place(
             let mut sum_b = 0u32;
             let mut sum_g = 0u32;
             let mut sum_r = 0u32;
-            for k in -(radius as isize)..=(radius as isize) {
-                let sy = k.clamp(0, (height - 1) as isize) as usize;
+            for k in -radius.cast_signed()..=radius.cast_signed() {
+                let sy = k.clamp(0, (height - 1).cast_signed()).cast_unsigned();
                 let idx = (sy * width + x) * 4;
-                sum_b += temp[idx] as u32;
-                sum_g += temp[idx + 1] as u32;
-                sum_r += temp[idx + 2] as u32;
+                sum_b += u32::from(temp[idx]);
+                sum_g += u32::from(temp[idx + 1]);
+                sum_r += u32::from(temp[idx + 2]);
             }
             for y in 0..height {
                 let dst = (y * width + x) * 4;
-                pixels[dst] = ((sum_b + half) / window) as u8;
-                pixels[dst + 1] = ((sum_g + half) / window) as u8;
-                pixels[dst + 2] = ((sum_r + half) / window) as u8;
+                pixels[dst] = vetra_core::num::u32_to_u8((sum_b + half) / window);
+                pixels[dst + 1] = vetra_core::num::u32_to_u8((sum_g + half) / window);
+                pixels[dst + 2] = vetra_core::num::u32_to_u8((sum_r + half) / window);
                 pixels[dst + 3] = 255;
 
-                let remove_y =
-                    (y as isize - radius as isize).clamp(0, (height - 1) as isize) as usize;
-                let add_y =
-                    (y as isize + radius as isize + 1).clamp(0, (height - 1) as isize) as usize;
+                let remove_y = (y.cast_signed() - radius.cast_signed())
+                    .clamp(0, (height - 1).cast_signed())
+                    .cast_unsigned();
+                let add_y = (y.cast_signed() + radius.cast_signed() + 1)
+                    .clamp(0, (height - 1).cast_signed())
+                    .cast_unsigned();
                 let rem_idx = (remove_y * width + x) * 4;
                 let add_idx = (add_y * width + x) * 4;
-                sum_b = sum_b + temp[add_idx] as u32 - temp[rem_idx] as u32;
-                sum_g = sum_g + temp[add_idx + 1] as u32 - temp[rem_idx + 1] as u32;
-                sum_r = sum_r + temp[add_idx + 2] as u32 - temp[rem_idx + 2] as u32;
+                sum_b = sum_b + u32::from(temp[add_idx]) - u32::from(temp[rem_idx]);
+                sum_g = sum_g + u32::from(temp[add_idx + 1]) - u32::from(temp[rem_idx + 1]);
+                sum_r = sum_r + u32::from(temp[add_idx + 2]) - u32::from(temp[rem_idx + 2]);
             }
         }
     }
@@ -366,7 +376,7 @@ pub fn query_window_visual_geometry(hwnd_raw: usize) -> Option<WindowVisualGeome
 }
 
 /// Picks the deepest D3D11 mip level whose cropped dimensions remain at least `(dst_w, dst_h)` so
-/// GPU `GenerateMips` performs 99%+ of the downsampling in VRAM and PCIe staging readback stays
+/// GPU `GenerateMips` performs 99%+ of the downsampling in VRAM and `PCIe` staging readback stays
 /// within ~60–150 KB instead of 15–33 MB full-monitor frames.
 fn select_gpu_mip_level(
     crop_w: usize,

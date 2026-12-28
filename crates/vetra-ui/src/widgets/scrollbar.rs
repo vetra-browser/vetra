@@ -44,6 +44,7 @@ const TAB_STRIP_EDGE_FADE_WIDTH_PX: f32 = 16.0;
 
 pub type SmoothScrollHandle = Rc<RefCell<SmoothScrollState>>;
 
+#[must_use]
 pub fn new_smooth_scroll_handle() -> SmoothScrollHandle {
     Rc::new(RefCell::new(SmoothScrollState::default()))
 }
@@ -96,6 +97,7 @@ pub struct FluentScrollbarVisuals {
     pub down_arrow_size_px: f32,
 }
 
+#[must_use]
 pub fn resolve_fluent_scrollbar_visuals(
     palette: UiPalette,
     overlay: bool,
@@ -160,6 +162,7 @@ pub fn resolve_fluent_scrollbar_visuals(
     }
 }
 
+#[must_use]
 pub fn parse_overlay_scrollbar_override(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" => Some(true),
@@ -171,6 +174,7 @@ pub fn parse_overlay_scrollbar_override(raw: &str) -> Option<bool> {
 /// Returns whether scrollable GPUI views should use floating overlay scrollbars.
 /// Defaults to `false` (permanent Vivaldi/Chromium-matched Fluent scrollbar) unless explicitly
 /// overridden in tests via `VETRA_TEST_OVERLAY_SCROLLBARS=1`.
+#[must_use]
 pub fn system_prefers_overlay_scrollbars() -> bool {
     std::env::var("VETRA_TEST_OVERLAY_SCROLLBARS")
         .ok()
@@ -178,6 +182,7 @@ pub fn system_prefers_overlay_scrollbars() -> bool {
         .unwrap_or(false)
 }
 
+#[must_use]
 pub fn compute_fluent_scrollbar_layout(
     viewport_height_px: f32,
     max_scroll_px: f32,
@@ -196,6 +201,7 @@ pub fn compute_fluent_scrollbar_layout(
     )
 }
 
+#[must_use]
 pub fn compute_fluent_scrollbar_layout_with_press(
     viewport_height_px: f32,
     max_scroll_px: f32,
@@ -264,6 +270,7 @@ pub fn compute_fluent_scrollbar_layout_with_press(
     })
 }
 
+#[must_use]
 pub fn hit_test_fluent_scrollbar(local_y: f32, layout: &FluentScrollbarLayout) -> ScrollbarPart {
     if layout.button_height_px > 0.0 {
         if local_y < layout.button_height_px {
@@ -283,6 +290,7 @@ pub fn hit_test_fluent_scrollbar(local_y: f32, layout: &FluentScrollbarLayout) -
     }
 }
 
+#[must_use]
 pub fn step_scroll_for_scrollbar_part(
     part: ScrollbarPart,
     current_scroll_top_px: f32,
@@ -452,6 +460,7 @@ impl SmoothScrollState {
     }
 }
 
+#[must_use]
 pub fn keyboard_scroll_target_top(
     key_canonical: &str,
     shift: bool,
@@ -470,7 +479,7 @@ pub fn keyboard_scroll_target_top(
     let next = match (key_canonical, shift) {
         ("down", false) => (cur + FLUENT_SCROLLBAR_ARROW_STEP_PX).min(max_s),
         ("up", false) => (cur - FLUENT_SCROLLBAR_ARROW_STEP_PX).max(0.0),
-        ("pagedown", false) | ("space", false) => (cur + page_step).min(max_s),
+        ("pagedown" | "space", false) => (cur + page_step).min(max_s),
         ("pageup", false) | ("space", true) => (cur - page_step).max(0.0),
         ("home", false) => 0.0,
         ("end", false) => max_s,
@@ -587,6 +596,7 @@ impl Element for SelectMenuScrollHost {
     }
 }
 
+#[must_use]
 pub fn compute_scrollbar_thumb(
     viewport_height_px: f32,
     max_scroll_px: f32,
@@ -673,6 +683,132 @@ struct ScrollbarPrepaintState {
     max_scroll_px: f32,
 }
 
+fn step_scrollbar_spring_channel(
+    sp: &mut SpringState,
+    target: f32,
+    cfg: gpui::SpringConfig,
+    dt: f32,
+    snap: bool,
+) -> bool {
+    if snap {
+        *sp = SpringState {
+            position: target,
+            velocity: 0.0,
+        };
+        return true;
+    }
+    if dt > 0.0 {
+        *sp = cfg.step(*sp, target, dt);
+    }
+    if cfg.is_settled(*sp, target, SPRING_SETTLE_EPSILON) {
+        *sp = SpringState {
+            position: target,
+            velocity: 0.0,
+        };
+        true
+    } else {
+        false
+    }
+}
+
+impl ScrollbarElementState {
+    fn new(smooth_scroll: SmoothScrollHandle, now: Instant) -> Self {
+        Self {
+            flags: Rc::new(Cell::new(ScrollbarInteractionFlags::default())),
+            smooth_scroll,
+            last_observed_top_px: None,
+            reveal_until: None,
+            armed_fade_until: Rc::new(Cell::new(None)),
+            fade_timer_task: Rc::new(RefCell::new(None)),
+            repeat_timer_task: Rc::new(RefCell::new(None)),
+            visibility_spring: SpringState::default(),
+            expand_spring: SpringState::default(),
+            thumb_hover_spring: SpringState::default(),
+            thumb_press_spring: SpringState::default(),
+            up_hover_spring: SpringState::default(),
+            up_press_spring: SpringState::default(),
+            down_hover_spring: SpringState::default(),
+            down_press_spring: SpringState::default(),
+            was_animating: false,
+            updated_at: now,
+        }
+    }
+
+    fn step_springs(
+        &mut self,
+        flags: ScrollbarInteractionFlags,
+        overlay_targets: (f32, f32),
+        overlay: bool,
+        dt: f32,
+        reduce_motion: bool,
+    ) -> bool {
+        let (vis_target, expand_target) = overlay_targets;
+        let snap_overlay = reduce_motion || !overlay;
+        let vis_settled = step_scrollbar_spring_channel(
+            &mut self.visibility_spring,
+            vis_target,
+            effects_fast_spring(),
+            dt,
+            snap_overlay,
+        );
+        let expand_settled = step_scrollbar_spring_channel(
+            &mut self.expand_spring,
+            expand_target,
+            spatial_fast_spring(),
+            dt,
+            snap_overlay,
+        );
+
+        let thumb_pressed =
+            flags.pressed_part == Some(ScrollbarPart::Thumb) || flags.drag_anchor.is_some();
+        let thumb_hovered = thumb_pressed || flags.hovered_part == Some(ScrollbarPart::Thumb);
+        let up_pressed = flags.pressed_part == Some(ScrollbarPart::UpButton);
+        let down_pressed = flags.pressed_part == Some(ScrollbarPart::DownButton);
+        let up_hovered = up_pressed || flags.hovered_part == Some(ScrollbarPart::UpButton);
+        let down_hovered = down_pressed || flags.hovered_part == Some(ScrollbarPart::DownButton);
+
+        let part_channels = [
+            (&mut self.thumb_hover_spring, thumb_hovered),
+            (&mut self.thumb_press_spring, thumb_pressed),
+            (&mut self.up_hover_spring, up_hovered),
+            (&mut self.up_press_spring, up_pressed),
+            (&mut self.down_hover_spring, down_hovered),
+            (&mut self.down_press_spring, down_pressed),
+        ];
+        let mut parts_settled = true;
+        for (spring, active) in part_channels {
+            let settled = step_scrollbar_spring_channel(
+                spring,
+                if active { 1.0 } else { 0.0 },
+                effects_fast_spring(),
+                dt,
+                reduce_motion,
+            );
+            parts_settled &= settled;
+        }
+        vis_settled && expand_settled && parts_settled
+    }
+
+    fn to_layout_state(&self) -> ScrollbarLayoutState {
+        ScrollbarLayoutState {
+            flags: self.flags.clone(),
+            smooth_scroll: self.smooth_scroll.clone(),
+            reveal_until: self.reveal_until,
+            armed_fade_until: self.armed_fade_until.clone(),
+            fade_timer_task: self.fade_timer_task.clone(),
+            repeat_timer_task: self.repeat_timer_task.clone(),
+            visibility: self.visibility_spring.position.clamp(0.0, 1.0),
+            expand: self.expand_spring.position.clamp(0.0, 1.0),
+            thumb_hover: self.thumb_hover_spring.position.clamp(0.0, 1.0),
+            thumb_press: self.thumb_press_spring.position.clamp(0.0, 1.0),
+            up_hover: self.up_hover_spring.position.clamp(0.0, 1.0),
+            up_press: self.up_press_spring.position.clamp(0.0, 1.0),
+            down_hover: self.down_hover_spring.position.clamp(0.0, 1.0),
+            down_press: self.down_press_spring.position.clamp(0.0, 1.0),
+        }
+    }
+}
+
 impl Element for VerticalScrollbarTrack {
     type RequestLayoutState = ScrollbarLayoutState;
     type PrepaintState = ScrollbarPrepaintState;
@@ -701,26 +837,13 @@ impl Element for VerticalScrollbarTrack {
             global_id.expect("VerticalScrollbarTrack has ElementId"),
             |state, window| {
                 let now = Instant::now();
-                let mut state = state.unwrap_or_else(|| ScrollbarElementState {
-                    flags: Rc::new(Cell::new(ScrollbarInteractionFlags::default())),
-                    smooth_scroll: external_smooth
-                        .clone()
-                        .unwrap_or_else(new_smooth_scroll_handle),
-                    last_observed_top_px: None,
-                    reveal_until: None,
-                    armed_fade_until: Rc::new(Cell::new(None)),
-                    fade_timer_task: Rc::new(RefCell::new(None)),
-                    repeat_timer_task: Rc::new(RefCell::new(None)),
-                    visibility_spring: SpringState::default(),
-                    expand_spring: SpringState::default(),
-                    thumb_hover_spring: SpringState::default(),
-                    thumb_press_spring: SpringState::default(),
-                    up_hover_spring: SpringState::default(),
-                    up_press_spring: SpringState::default(),
-                    down_hover_spring: SpringState::default(),
-                    down_press_spring: SpringState::default(),
-                    was_animating: false,
-                    updated_at: now,
+                let mut state = state.unwrap_or_else(|| {
+                    ScrollbarElementState::new(
+                        external_smooth
+                            .clone()
+                            .unwrap_or_else(new_smooth_scroll_handle),
+                        now,
+                    )
                 });
                 if let Some(ext) = external_smooth {
                     state.smooth_scroll = ext;
@@ -753,16 +876,13 @@ impl Element for VerticalScrollbarTrack {
                 let cur_top = (-f32::from(scroll_handle.offset().y)).max(0.0);
                 let mut flags = state.flags.get();
                 match state.last_observed_top_px {
-                    None => {
-                        state.last_observed_top_px = Some(cur_top);
-                    }
+                    None => state.last_observed_top_px = Some(cur_top),
                     Some(prev) if (cur_top - prev).abs() > 0.25 => {
                         state.last_observed_top_px = Some(cur_top);
                         flags.reveal_requested = true;
                     }
                     _ => {}
                 }
-
                 if flags.reveal_requested {
                     flags.reveal_requested = false;
                     state.flags.set(flags);
@@ -778,7 +898,7 @@ impl Element for VerticalScrollbarTrack {
                     state.reveal_until = Some(now + FLUENT_SCROLLBAR_FADE_DELAY);
                 }
 
-                let (vis_target, expand_target) = if overlay {
+                let overlay_targets = if overlay {
                     let revealed = interacting
                         || smooth_active
                         || state.reveal_until.is_some_and(|until| now < until);
@@ -791,102 +911,9 @@ impl Element for VerticalScrollbarTrack {
                     (1.0, 1.0)
                 };
 
-                let step_channel = |sp: &mut SpringState,
-                                    target: f32,
-                                    cfg: gpui::SpringConfig,
-                                    snap: bool|
-                 -> bool {
-                    if snap {
-                        *sp = SpringState {
-                            position: target,
-                            velocity: 0.0,
-                        };
-                        return true;
-                    }
-                    if dt > 0.0 {
-                        *sp = cfg.step(*sp, target, dt);
-                    }
-                    if cfg.is_settled(*sp, target, SPRING_SETTLE_EPSILON) {
-                        *sp = SpringState {
-                            position: target,
-                            velocity: 0.0,
-                        };
-                        true
-                    } else {
-                        false
-                    }
-                };
-
-                let snap_overlay = reduce_motion || !overlay;
-                let vis_settled = step_channel(
-                    &mut state.visibility_spring,
-                    vis_target,
-                    effects_fast_spring(),
-                    snap_overlay,
-                );
-                let expand_settled = step_channel(
-                    &mut state.expand_spring,
-                    expand_target,
-                    spatial_fast_spring(),
-                    snap_overlay,
-                );
-
-                let thumb_pressed =
-                    flags.pressed_part == Some(ScrollbarPart::Thumb) || flags.drag_anchor.is_some();
-                let thumb_hovered =
-                    thumb_pressed || flags.hovered_part == Some(ScrollbarPart::Thumb);
-                let up_pressed = flags.pressed_part == Some(ScrollbarPart::UpButton);
-                let down_pressed = flags.pressed_part == Some(ScrollbarPart::DownButton);
-                let up_hovered = up_pressed || flags.hovered_part == Some(ScrollbarPart::UpButton);
-                let down_hovered =
-                    down_pressed || flags.hovered_part == Some(ScrollbarPart::DownButton);
-
-                let thumb_hover_settled = step_channel(
-                    &mut state.thumb_hover_spring,
-                    if thumb_hovered { 1.0 } else { 0.0 },
-                    effects_fast_spring(),
-                    reduce_motion,
-                );
-                let thumb_press_settled = step_channel(
-                    &mut state.thumb_press_spring,
-                    if thumb_pressed { 1.0 } else { 0.0 },
-                    effects_fast_spring(),
-                    reduce_motion,
-                );
-                let up_hover_settled = step_channel(
-                    &mut state.up_hover_spring,
-                    if up_hovered { 1.0 } else { 0.0 },
-                    effects_fast_spring(),
-                    reduce_motion,
-                );
-                let up_press_settled = step_channel(
-                    &mut state.up_press_spring,
-                    if up_pressed { 1.0 } else { 0.0 },
-                    effects_fast_spring(),
-                    reduce_motion,
-                );
-                let down_hover_settled = step_channel(
-                    &mut state.down_hover_spring,
-                    if down_hovered { 1.0 } else { 0.0 },
-                    effects_fast_spring(),
-                    reduce_motion,
-                );
-                let down_press_settled = step_channel(
-                    &mut state.down_press_spring,
-                    if down_pressed { 1.0 } else { 0.0 },
-                    effects_fast_spring(),
-                    reduce_motion,
-                );
-
-                let still_animating = !vis_settled
-                    || !expand_settled
-                    || !thumb_hover_settled
-                    || !thumb_press_settled
-                    || !up_hover_settled
-                    || !up_press_settled
-                    || !down_hover_settled
-                    || !down_press_settled
-                    || smooth_active;
+                let springs_settled =
+                    state.step_springs(flags, overlay_targets, overlay, dt, reduce_motion);
+                let still_animating = !springs_settled || smooth_active;
                 state.was_animating = still_animating;
                 if still_animating {
                     window.request_animation_frame();
@@ -900,28 +927,8 @@ impl Element for VerticalScrollbarTrack {
                     ..Default::default()
                 };
                 let layout_id = window.request_layout(style, [], cx);
-                (
-                    (
-                        layout_id,
-                        ScrollbarLayoutState {
-                            flags: state.flags.clone(),
-                            smooth_scroll: state.smooth_scroll.clone(),
-                            reveal_until: state.reveal_until,
-                            armed_fade_until: state.armed_fade_until.clone(),
-                            fade_timer_task: state.fade_timer_task.clone(),
-                            repeat_timer_task: state.repeat_timer_task.clone(),
-                            visibility: state.visibility_spring.position.clamp(0.0, 1.0),
-                            expand: state.expand_spring.position.clamp(0.0, 1.0),
-                            thumb_hover: state.thumb_hover_spring.position.clamp(0.0, 1.0),
-                            thumb_press: state.thumb_press_spring.position.clamp(0.0, 1.0),
-                            up_hover: state.up_hover_spring.position.clamp(0.0, 1.0),
-                            up_press: state.up_press_spring.position.clamp(0.0, 1.0),
-                            down_hover: state.down_hover_spring.position.clamp(0.0, 1.0),
-                            down_press: state.down_press_spring.position.clamp(0.0, 1.0),
-                        },
-                    ),
-                    state,
-                )
+                let layout_state = state.to_layout_state();
+                ((layout_id, layout_state), state)
             },
         )
     }
@@ -999,177 +1006,241 @@ impl Element for VerticalScrollbarTrack {
             prepaint.strip_hitbox.clone(),
             prepaint.layout,
         ) else {
-            let mut cur = layout_state.flags.get();
-            if cur.strip_hovered
-                || cur.viewport_hovered
-                || cur.drag_anchor.is_some()
-                || cur.pressed_part.is_some()
-            {
-                cur = ScrollbarInteractionFlags::default();
-                layout_state.flags.set(cur);
-            }
-            layout_state.armed_fade_until.set(None);
-            *layout_state.fade_timer_task.borrow_mut() = None;
-            *layout_state.repeat_timer_task.borrow_mut() = None;
+            clear_inactive_scrollbar_state(layout_state);
             return;
         };
 
         let current_view = window.current_view();
-        let now = Instant::now();
-        let cur_flags = layout_state.flags.get();
-        let interacting = cur_flags.strip_hovered
-            || cur_flags.drag_anchor.is_some()
-            || cur_flags.pressed_part.is_some();
+        sync_overlay_fade_timer(self.overlay, layout_state, current_view, cx);
 
-        if self.overlay
-            && !interacting
-            && let Some(until) = layout_state.reveal_until
-            && until > now
-        {
-            let needs_arm = layout_state
-                .armed_fade_until
-                .get()
-                .is_none_or(|armed| until > armed + Duration::from_millis(20));
-            if needs_arm {
-                layout_state.armed_fade_until.set(Some(until));
-                let armed_cell = layout_state.armed_fade_until.clone();
-                let wait = until.saturating_duration_since(now) + Duration::from_millis(12);
-                let timer = cx.background_executor().timer(wait);
-                *layout_state.fade_timer_task.borrow_mut() = Some(cx.spawn(async move |cx| {
-                    timer.await;
-                    armed_cell.set(None);
-                    cx.update(|app| app.notify(current_view));
-                }));
-            }
-        } else if !self.overlay || interacting {
-            layout_state.armed_fade_until.set(None);
-            *layout_state.fade_timer_task.borrow_mut() = None;
+        let paint_ctx = ScrollbarPaintContext {
+            scroll_handle: &self.scroll_handle,
+            palette: self.palette,
+            overlay: self.overlay,
+            bounds,
+            max_scroll_px: prepaint.max_scroll_px,
+            layout,
+            current_view,
+            reduce_motion: cx.reduce_motion(),
+        };
+        paint_ctx.paint_visuals(layout_state, window, cx);
+        paint_ctx.register_wheel_listener(viewport_hitbox.clone(), layout_state, window);
+        paint_ctx.register_move_listener(
+            viewport_hitbox,
+            strip_hitbox.clone(),
+            layout_state,
+            window,
+        );
+        paint_ctx.register_mouse_down_listener(strip_hitbox.clone(), layout_state, window);
+        paint_ctx.register_mouse_up_listener(strip_hitbox, layout_state, window);
+    }
+}
+
+fn clear_inactive_scrollbar_state(layout_state: &ScrollbarLayoutState) {
+    let mut cur = layout_state.flags.get();
+    if cur.strip_hovered
+        || cur.viewport_hovered
+        || cur.drag_anchor.is_some()
+        || cur.pressed_part.is_some()
+    {
+        cur = ScrollbarInteractionFlags::default();
+        layout_state.flags.set(cur);
+    }
+    layout_state.armed_fade_until.set(None);
+    *layout_state.fade_timer_task.borrow_mut() = None;
+    *layout_state.repeat_timer_task.borrow_mut() = None;
+}
+
+fn sync_overlay_fade_timer(
+    overlay: bool,
+    layout_state: &ScrollbarLayoutState,
+    current_view: gpui::EntityId,
+    cx: &mut App,
+) {
+    let now = Instant::now();
+    let cur_flags = layout_state.flags.get();
+    let interacting = cur_flags.strip_hovered
+        || cur_flags.drag_anchor.is_some()
+        || cur_flags.pressed_part.is_some();
+
+    if overlay
+        && !interacting
+        && let Some(until) = layout_state.reveal_until
+        && until > now
+    {
+        let needs_arm = layout_state
+            .armed_fade_until
+            .get()
+            .is_none_or(|armed| until > armed + Duration::from_millis(20));
+        if needs_arm {
+            layout_state.armed_fade_until.set(Some(until));
+            let armed_cell = layout_state.armed_fade_until.clone();
+            let wait = until.saturating_duration_since(now) + Duration::from_millis(12);
+            let timer = cx.background_executor().timer(wait);
+            *layout_state.fade_timer_task.borrow_mut() = Some(cx.spawn(async move |cx| {
+                timer.await;
+                armed_cell.set(None);
+                cx.update(|app| app.notify(current_view));
+            }));
         }
+    } else if !overlay || interacting {
+        layout_state.armed_fade_until.set(None);
+        *layout_state.fade_timer_task.borrow_mut() = None;
+    }
+}
 
-        let p = self.palette;
+struct ScrollbarPaintContext<'a> {
+    scroll_handle: &'a ScrollHandle,
+    palette: UiPalette,
+    overlay: bool,
+    bounds: Bounds<Pixels>,
+    max_scroll_px: f32,
+    layout: FluentScrollbarLayout,
+    current_view: gpui::EntityId,
+    reduce_motion: bool,
+}
+
+impl ScrollbarPaintContext<'_> {
+    fn paint_track_capsule(
+        &self,
+        visuals: &FluentScrollbarVisuals,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let origin_x = f32::from(self.bounds.origin.x);
+        let origin_y = f32::from(self.bounds.origin.y);
+        let view_w = f32::from(self.bounds.size.width);
+        let view_h = f32::from(self.bounds.size.height);
+        let right_x = origin_x + view_w;
+        let layout = self.layout;
+
+        let cap_x = right_x - layout.capsule_inset_px - layout.capsule_width_px;
+        let cap_y = origin_y + layout.capsule_inset_px;
+        let cap_h = (view_h - 2.0 * layout.capsule_inset_px).max(1.0);
+        let cap_radius = if self.overlay {
+            layout.capsule_width_px * 0.5
+        } else {
+            0.0
+        };
+        let cap_bounds = bounds_from_xywh(cap_x, cap_y, layout.capsule_width_px, cap_h);
+        let mut track_quad =
+            fill(cap_bounds, visuals.track_color).corner_radii(Corners::all(px(cap_radius)));
+        if visuals.track_has_border {
+            track_quad = track_quad
+                .border_widths(gpui::Edges::all(px(1.0)))
+                .border_color(visuals.track_border_color);
+        }
+        window.paint_quad(track_quad);
+
+        if layout.button_height_px <= 0.0 {
+            return;
+        }
+        let btn_h = (layout.button_height_px - layout.capsule_inset_px).max(1.0);
+        let arrows = [
+            (
+                cap_y,
+                true,
+                IconGlyph::ScrollbarCaretUp,
+                visuals.up_arrow_size_px,
+                visuals.up_arrow_color,
+            ),
+            (
+                origin_y + view_h - layout.button_height_px,
+                false,
+                IconGlyph::ScrollbarCaretDown,
+                visuals.down_arrow_size_px,
+                visuals.down_arrow_color,
+            ),
+        ];
+        for (btn_y, is_up, glyph, icon_side, fg_color) in arrows {
+            let icon_x = cap_x + (layout.capsule_width_px - icon_side) * 0.5;
+            let nudge_y =
+                (if is_up { -0.5 } else { 0.5 }) * (icon_side / FLUENT_SCROLLBAR_ARROW_SIZE_PX);
+            let icon_y = btn_y + (btn_h - icon_side) * 0.5 + nudge_y;
+            let _ = window.paint_svg(
+                bounds_from_xywh(icon_x, icon_y, icon_side, icon_side),
+                SharedString::from(glyph.cache_key()),
+                Some(glyph.svg_bytes()),
+                TransformationMatrix::unit(),
+                fg_color,
+                cx,
+            );
+        }
+    }
+
+    fn paint_visuals(
+        &self,
+        layout_state: &ScrollbarLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let vis = if self.overlay {
             layout_state.visibility
         } else {
             1.0
         };
+        if vis <= 0.004 {
+            return;
+        }
         let expand = if self.overlay {
             layout_state.expand
         } else {
             1.0
         };
-        let origin_x = f32::from(bounds.origin.x);
-        let origin_y = f32::from(bounds.origin.y);
-        let view_w = f32::from(bounds.size.width);
-        let view_h = f32::from(bounds.size.height);
-        let right_x = origin_x + view_w;
-        let max_scroll_px = prepaint.max_scroll_px;
-
-        if vis > 0.004 {
-            let visuals = resolve_fluent_scrollbar_visuals(
-                p,
-                self.overlay,
-                FluentScrollbarMotion {
-                    visibility: vis,
-                    expand,
-                    thumb_hover: layout_state.thumb_hover,
-                    thumb_press: layout_state.thumb_press,
-                    up_hover: layout_state.up_hover,
-                    up_press: layout_state.up_press,
-                    down_hover: layout_state.down_hover,
-                    down_press: layout_state.down_press,
-                },
-            );
-            let cap_alpha = vis * expand;
-            if cap_alpha > 0.004 {
-                let cap_x = right_x - layout.capsule_inset_px - layout.capsule_width_px;
-                let cap_y = origin_y + layout.capsule_inset_px;
-                let cap_h = (view_h - 2.0 * layout.capsule_inset_px).max(1.0);
-                let cap_radius = if self.overlay {
-                    layout.capsule_width_px * 0.5
-                } else {
-                    0.0
-                };
-                let cap_bounds = bounds_from_xywh(cap_x, cap_y, layout.capsule_width_px, cap_h);
-                let mut track_quad = fill(cap_bounds, visuals.track_color)
-                    .corner_radii(Corners::all(px(cap_radius)));
-                if visuals.track_has_border {
-                    track_quad = track_quad
-                        .border_widths(gpui::Edges::all(px(1.0)))
-                        .border_color(visuals.track_border_color);
-                }
-                window.paint_quad(track_quad);
-
-                if layout.button_height_px > 0.0 {
-                    let btn_h = (layout.button_height_px - layout.capsule_inset_px).max(1.0);
-                    let paint_arrow_btn =
-                        |window: &mut Window,
-                         cx: &mut App,
-                         btn_y: f32,
-                         is_up: bool,
-                         glyph: IconGlyph,
-                         icon_side: f32,
-                         fg_color: Hsla| {
-                            let icon_x = cap_x + (layout.capsule_width_px - icon_side) * 0.5;
-                            let nudge_y = (if is_up { -0.5 } else { 0.5 })
-                                * (icon_side / FLUENT_SCROLLBAR_ARROW_SIZE_PX);
-                            let icon_y = btn_y + (btn_h - icon_side) * 0.5 + nudge_y;
-                            let _ = window.paint_svg(
-                                bounds_from_xywh(icon_x, icon_y, icon_side, icon_side),
-                                SharedString::from(glyph.cache_key()),
-                                Some(glyph.svg_bytes()),
-                                TransformationMatrix::unit(),
-                                fg_color,
-                                cx,
-                            );
-                        };
-
-                    paint_arrow_btn(
-                        window,
-                        cx,
-                        cap_y,
-                        true,
-                        IconGlyph::ScrollbarCaretUp,
-                        visuals.up_arrow_size_px,
-                        visuals.up_arrow_color,
-                    );
-                    paint_arrow_btn(
-                        window,
-                        cx,
-                        origin_y + view_h - layout.button_height_px,
-                        false,
-                        IconGlyph::ScrollbarCaretDown,
-                        visuals.down_arrow_size_px,
-                        visuals.down_arrow_color,
-                    );
-                }
-            }
-
-            let thumb_x = right_x - layout.thumb_right_offset_px - layout.thumb_width_px;
-            let thumb_y = origin_y + layout.thumb_top_px;
-            let thumb_bounds = bounds_from_xywh(
-                thumb_x,
-                thumb_y,
-                layout.thumb_width_px,
-                layout.thumb_height_px,
-            );
-            window.paint_quad(
-                fill(thumb_bounds, visuals.thumb_color)
-                    .corner_radii(Corners::all(px(layout.thumb_width_px * 0.5))),
-            );
+        let visuals = resolve_fluent_scrollbar_visuals(
+            self.palette,
+            self.overlay,
+            FluentScrollbarMotion {
+                visibility: vis,
+                expand,
+                thumb_hover: layout_state.thumb_hover,
+                thumb_press: layout_state.thumb_press,
+                up_hover: layout_state.up_hover,
+                up_press: layout_state.up_press,
+                down_hover: layout_state.down_hover,
+                down_press: layout_state.down_press,
+            },
+        );
+        if vis * expand > 0.004 {
+            self.paint_track_capsule(&visuals, window, cx);
         }
 
-        let reduce_motion = cx.reduce_motion();
+        let right_x = f32::from(self.bounds.origin.x) + f32::from(self.bounds.size.width);
+        let origin_y = f32::from(self.bounds.origin.y);
+        let layout = self.layout;
+        let thumb_x = right_x - layout.thumb_right_offset_px - layout.thumb_width_px;
+        let thumb_y = origin_y + layout.thumb_top_px;
+        let thumb_bounds = bounds_from_xywh(
+            thumb_x,
+            thumb_y,
+            layout.thumb_width_px,
+            layout.thumb_height_px,
+        );
+        window.paint_quad(
+            fill(thumb_bounds, visuals.thumb_color)
+                .corner_radii(Corners::all(px(layout.thumb_width_px * 0.5))),
+        );
+    }
 
+    fn register_wheel_listener(
+        &self,
+        viewport_hitbox: Hitbox,
+        layout_state: &ScrollbarLayoutState,
+        window: &mut Window,
+    ) {
         // Smooth mouse-wheel & precision trackpad listener. Running in `Capture` phase intercepts
         // wheel notches before GPUI's instantaneous `Bubble`-phase `div` jump AND lets nested
         // scrollable lists (painted inside an outer scrollable page before the outer scrollbar)
         // capture wheel input first while `.occlude()` overlays still block hitboxes below.
-        let vp_scroll = viewport_hitbox.clone();
         let flags_scroll = layout_state.flags.clone();
         let handle_scroll = self.scroll_handle.clone();
         let smooth_scroll = layout_state.smooth_scroll.clone();
+        let max_scroll_px = self.max_scroll_px;
+        let reduce_motion = self.reduce_motion;
+        let current_view = self.current_view;
+
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase == DispatchPhase::Capture && vp_scroll.should_handle_scroll(window) {
+            if phase == DispatchPhase::Capture && viewport_hitbox.should_handle_scroll(window) {
                 let actual_top = (-f32::from(handle_scroll.offset().y)).clamp(0.0, max_scroll_px);
                 match event.delta {
                     ScrollDelta::Lines(lines) if lines.y.abs() > f32::EPSILON => {
@@ -1205,194 +1276,178 @@ impl Element for VerticalScrollbarTrack {
                 }
             }
         });
+    }
 
-        let vp_move = viewport_hitbox;
-        let strip_move = strip_hitbox.clone();
+    fn register_move_listener(
+        &self,
+        viewport_hitbox: Hitbox,
+        strip_hitbox: Hitbox,
+        layout_state: &ScrollbarLayoutState,
+        window: &mut Window,
+    ) {
         let flags_move = layout_state.flags.clone();
         let handle_move = self.scroll_handle.clone();
         let smooth_move = layout_state.smooth_scroll.clone();
+        let origin_y = f32::from(self.bounds.origin.y);
+        let view_h = f32::from(self.bounds.size.height);
+        let max_scroll_px = self.max_scroll_px;
+        let layout = self.layout;
+        let current_view = self.current_view;
+
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-            if phase == DispatchPhase::Capture {
-                let vp_hovered = vp_move.is_hovered(window);
-                let strip_hovered = strip_move.is_hovered(window);
-                let local_y = (f32::from(event.position.y) - origin_y).clamp(0.0, view_h);
-                let hovered_part =
-                    strip_hovered.then(|| hit_test_fluent_scrollbar(local_y, &layout));
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let vp_hovered = viewport_hitbox.is_hovered(window);
+            let strip_hovered = strip_hitbox.is_hovered(window);
+            let local_y = (f32::from(event.position.y) - origin_y).clamp(0.0, view_h);
+            let hovered_part = strip_hovered.then(|| hit_test_fluent_scrollbar(local_y, &layout));
 
-                let mut cur = flags_move.get();
-                let mut changed = false;
+            let mut cur = flags_move.get();
+            let mut changed = false;
+            if cur.viewport_hovered != vp_hovered {
+                if vp_hovered && !cur.viewport_hovered {
+                    cur.reveal_requested = true;
+                }
+                cur.viewport_hovered = vp_hovered;
+                changed = true;
+            }
+            if cur.strip_hovered != strip_hovered || cur.hovered_part != hovered_part {
+                cur.strip_hovered = strip_hovered;
+                cur.hovered_part = hovered_part;
+                changed = true;
+            }
+            cur.cursor_local_y = local_y;
 
-                if cur.viewport_hovered != vp_hovered {
-                    if vp_hovered && !cur.viewport_hovered {
-                        cur.reveal_requested = true;
-                    }
-                    cur.viewport_hovered = vp_hovered;
-                    changed = true;
-                }
-                if cur.strip_hovered != strip_hovered || cur.hovered_part != hovered_part {
-                    cur.strip_hovered = strip_hovered;
-                    cur.hovered_part = hovered_part;
-                    changed = true;
-                }
-                cur.cursor_local_y = local_y;
-
-                if let Some((grab_y, start_scroll)) = cur.drag_anchor
-                    && layout.travel_px > 0.0
-                {
-                    let delta_y = f32::from(event.position.y) - grab_y;
-                    let next_scroll = (start_scroll + (delta_y / layout.travel_px) * max_scroll_px)
-                        .clamp(0.0, max_scroll_px);
-                    smooth_move.borrow_mut().sync_direct(next_scroll);
-                    handle_move.set_offset(point(px(0.0), px(-next_scroll)));
-                    changed = true;
-                }
-                flags_move.set(cur);
-                if changed {
-                    cx.notify(current_view);
-                }
+            if let Some((grab_y, start_scroll)) = cur.drag_anchor
+                && layout.travel_px > 0.0
+            {
+                let delta_y = f32::from(event.position.y) - grab_y;
+                let next_scroll = (start_scroll + (delta_y / layout.travel_px) * max_scroll_px)
+                    .clamp(0.0, max_scroll_px);
+                smooth_move.borrow_mut().sync_direct(next_scroll);
+                handle_move.set_offset(point(px(0.0), px(-next_scroll)));
+                changed = true;
+            }
+            flags_move.set(cur);
+            if changed {
+                cx.notify(current_view);
             }
         });
+    }
 
-        let strip_down = strip_hitbox.clone();
+    fn register_mouse_down_listener(
+        &self,
+        strip_hitbox: Hitbox,
+        layout_state: &ScrollbarLayoutState,
+        window: &mut Window,
+    ) {
         let flags_down = layout_state.flags.clone();
         let handle_down = self.scroll_handle.clone();
         let smooth_down = layout_state.smooth_scroll.clone();
         let repeat_slot_down = layout_state.repeat_timer_task.clone();
+        let origin_y = f32::from(self.bounds.origin.y);
+        let view_h = f32::from(self.bounds.size.height);
+        let max_scroll_px = self.max_scroll_px;
+        let layout = self.layout;
         let overlay_mode = self.overlay;
+        let reduce_motion = self.reduce_motion;
+        let current_view = self.current_view;
+
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble
-                && event.button == MouseButton::Left
-                && strip_down.is_hovered(window)
+            if phase != DispatchPhase::Bubble
+                || event.button != MouseButton::Left
+                || !strip_hitbox.is_hovered(window)
             {
-                cx.stop_propagation();
-                let mouse_y = f32::from(event.position.y);
-                let local_y = (mouse_y - origin_y).clamp(0.0, view_h);
-                let part = hit_test_fluent_scrollbar(local_y, &layout);
-                let actual_top = (-f32::from(handle_down.offset().y)).clamp(0.0, max_scroll_px);
+                return;
+            }
+            cx.stop_propagation();
+            let mouse_y = f32::from(event.position.y);
+            let local_y = (mouse_y - origin_y).clamp(0.0, view_h);
+            let part = hit_test_fluent_scrollbar(local_y, &layout);
+            let actual_top = (-f32::from(handle_down.offset().y)).clamp(0.0, max_scroll_px);
 
-                let mut cur = flags_down.get();
-                cur.strip_hovered = true;
-                cur.hovered_part = Some(part);
-                cur.pressed_part = Some(part);
-                cur.cursor_local_y = local_y;
-                *repeat_slot_down.borrow_mut() = None;
+            let mut cur = flags_down.get();
+            cur.strip_hovered = true;
+            cur.hovered_part = Some(part);
+            cur.pressed_part = Some(part);
+            cur.cursor_local_y = local_y;
+            *repeat_slot_down.borrow_mut() = None;
 
-                if part == ScrollbarPart::Thumb {
-                    smooth_down.borrow_mut().sync_direct(actual_top);
-                    cur.drag_anchor = Some((mouse_y, actual_top));
-                    flags_down.set(cur);
-                } else {
-                    cur.drag_anchor = None;
-                    flags_down.set(cur);
-                    let base_top = {
-                        let s = smooth_down.borrow();
-                        if s.active {
-                            s.target_top_px
-                        } else {
-                            actual_top
-                        }
-                    };
-                    let shift_jump = event.modifiers.shift;
-                    if let Some(target) = step_scroll_for_scrollbar_part(
-                        part,
-                        base_top,
-                        max_scroll_px,
-                        view_h,
-                        Some(local_y),
-                        &layout,
-                        shift_jump,
-                    ) {
-                        let snap = reduce_motion || shift_jump;
-                        let out = smooth_down.borrow_mut().animate_to_target(
-                            target,
-                            actual_top,
-                            max_scroll_px,
-                            snap,
-                        );
-                        if snap {
-                            handle_down.set_offset(point(px(0.0), px(-out)));
-                        }
+            if part == ScrollbarPart::Thumb {
+                smooth_down.borrow_mut().sync_direct(actual_top);
+                cur.drag_anchor = Some((mouse_y, actual_top));
+                flags_down.set(cur);
+            } else {
+                cur.drag_anchor = None;
+                flags_down.set(cur);
+                let base_top = {
+                    let s = smooth_down.borrow();
+                    if s.active {
+                        s.target_top_px
+                    } else {
+                        actual_top
                     }
-
-                    if !shift_jump {
-                        let flags_rep = flags_down.clone();
-                        let handle_rep = handle_down.clone();
-                        let smooth_rep = smooth_down.clone();
-                        let exec = cx.background_executor().clone();
-                        *repeat_slot_down.borrow_mut() = Some(cx.spawn(async move |cx| {
-                            exec.timer(FLUENT_SCROLLBAR_HOLD_INITIAL_DELAY).await;
-                            loop {
-                                let should_continue = cx.update(|app| {
-                                    let f = flags_rep.get();
-                                    if f.pressed_part != Some(part) {
-                                        return false;
-                                    }
-                                    let is_arrow = matches!(
-                                        part,
-                                        ScrollbarPart::UpButton | ScrollbarPart::DownButton
-                                    );
-                                    if is_arrow && f.hovered_part != Some(part) {
-                                        return true;
-                                    }
-                                    let max_s = f32::from(handle_rep.max_offset().y).max(0.0);
-                                    let cur_offset_y = f32::from(handle_rep.offset().y);
-                                    let cur_actual = (-cur_offset_y).clamp(0.0, max_s);
-                                    let base = {
-                                        let s = smooth_rep.borrow();
-                                        if s.active {
-                                            s.target_top_px
-                                        } else {
-                                            cur_actual
-                                        }
-                                    };
-                                    if let Some(live_layout) = compute_fluent_scrollbar_layout(
-                                        view_h,
-                                        max_s,
-                                        -base,
-                                        overlay_mode,
-                                        1.0,
-                                        false,
-                                    ) && let Some(next_target) = step_scroll_for_scrollbar_part(
-                                        part,
-                                        base,
-                                        max_s,
-                                        view_h,
-                                        Some(f.cursor_local_y),
-                                        &live_layout,
-                                        false,
-                                    ) {
-                                        let out = smooth_rep.borrow_mut().animate_to_target(
-                                            next_target,
-                                            cur_actual,
-                                            max_s,
-                                            reduce_motion,
-                                        );
-                                        if reduce_motion {
-                                            handle_rep.set_offset(point(px(0.0), px(-out)));
-                                        }
-                                        app.notify(current_view);
-                                    }
-                                    true
-                                });
-                                if !should_continue {
-                                    break;
-                                }
-                                exec.timer(FLUENT_SCROLLBAR_HOLD_REPEAT_INTERVAL).await;
-                            }
-                        }));
+                };
+                let shift_jump = event.modifiers.shift;
+                if let Some(target) = step_scroll_for_scrollbar_part(
+                    part,
+                    base_top,
+                    max_scroll_px,
+                    view_h,
+                    Some(local_y),
+                    &layout,
+                    shift_jump,
+                ) {
+                    let snap = reduce_motion || shift_jump;
+                    let out = smooth_down.borrow_mut().animate_to_target(
+                        target,
+                        actual_top,
+                        max_scroll_px,
+                        snap,
+                    );
+                    if snap {
+                        handle_down.set_offset(point(px(0.0), px(-out)));
                     }
                 }
-                cx.notify(current_view);
+                if !shift_jump {
+                    let task = spawn_scrollbar_hold_repeat(
+                        ScrollbarHoldRepeatParams {
+                            part,
+                            view_h,
+                            overlay_mode,
+                            reduce_motion,
+                            current_view,
+                            flags: flags_down.clone(),
+                            handle: handle_down.clone(),
+                            smooth: smooth_down.clone(),
+                        },
+                        cx,
+                    );
+                    *repeat_slot_down.borrow_mut() = Some(task);
+                }
             }
+            cx.notify(current_view);
         });
+    }
 
-        let strip_up = strip_hitbox;
+    fn register_mouse_up_listener(
+        &self,
+        strip_hitbox: Hitbox,
+        layout_state: &ScrollbarLayoutState,
+        window: &mut Window,
+    ) {
         let flags_up = layout_state.flags.clone();
         let repeat_slot_up = layout_state.repeat_timer_task.clone();
+        let origin_y = f32::from(self.bounds.origin.y);
+        let view_h = f32::from(self.bounds.size.height);
+        let layout = self.layout;
+        let current_view = self.current_view;
+
         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
                 *repeat_slot_up.borrow_mut() = None;
-                let strip_hovered = strip_up.is_hovered(window);
+                let strip_hovered = strip_hitbox.is_hovered(window);
                 let local_y = (f32::from(event.position.y) - origin_y).clamp(0.0, view_h);
                 let hovered_part =
                     strip_hovered.then(|| hit_test_fluent_scrollbar(local_y, &layout));
@@ -1414,12 +1469,89 @@ impl Element for VerticalScrollbarTrack {
     }
 }
 
+struct ScrollbarHoldRepeatParams {
+    part: ScrollbarPart,
+    view_h: f32,
+    overlay_mode: bool,
+    reduce_motion: bool,
+    current_view: gpui::EntityId,
+    flags: Rc<Cell<ScrollbarInteractionFlags>>,
+    handle: ScrollHandle,
+    smooth: SmoothScrollHandle,
+}
+
+fn spawn_scrollbar_hold_repeat(params: ScrollbarHoldRepeatParams, cx: &mut App) -> Task<()> {
+    let exec = cx.background_executor().clone();
+    cx.spawn(async move |cx| {
+        exec.timer(FLUENT_SCROLLBAR_HOLD_INITIAL_DELAY).await;
+        loop {
+            let should_continue = cx.update(|app| {
+                let f = params.flags.get();
+                if f.pressed_part != Some(params.part) {
+                    return false;
+                }
+                let is_arrow = matches!(
+                    params.part,
+                    ScrollbarPart::UpButton | ScrollbarPart::DownButton
+                );
+                if is_arrow && f.hovered_part != Some(params.part) {
+                    return true;
+                }
+                let max_s = f32::from(params.handle.max_offset().y).max(0.0);
+                let cur_offset_y = f32::from(params.handle.offset().y);
+                let cur_actual = (-cur_offset_y).clamp(0.0, max_s);
+                let base = {
+                    let s = params.smooth.borrow();
+                    if s.active {
+                        s.target_top_px
+                    } else {
+                        cur_actual
+                    }
+                };
+                if let Some(live_layout) = compute_fluent_scrollbar_layout(
+                    params.view_h,
+                    max_s,
+                    -base,
+                    params.overlay_mode,
+                    1.0,
+                    false,
+                ) && let Some(next_target) = step_scroll_for_scrollbar_part(
+                    params.part,
+                    base,
+                    max_s,
+                    params.view_h,
+                    Some(f.cursor_local_y),
+                    &live_layout,
+                    false,
+                ) {
+                    let out = params.smooth.borrow_mut().animate_to_target(
+                        next_target,
+                        cur_actual,
+                        max_s,
+                        params.reduce_motion,
+                    );
+                    if params.reduce_motion {
+                        params.handle.set_offset(point(px(0.0), px(-out)));
+                    }
+                    app.notify(params.current_view);
+                }
+                true
+            });
+            if !should_continue {
+                break;
+            }
+            exec.timer(FLUENT_SCROLLBAR_HOLD_REPEAT_INTERVAL).await;
+        }
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HorizontalWheelGesture {
     Lines(f32),
     Pixels(f32),
 }
 
+#[must_use]
 pub fn resolve_horizontal_wheel_gesture(delta: ScrollDelta) -> Option<HorizontalWheelGesture> {
     match delta {
         ScrollDelta::Lines(lines) => {
@@ -1487,22 +1619,26 @@ impl TabStripScrollOverlay {
         }
     }
 
+    #[must_use]
     pub fn scrollable(mut self, scrollable: bool) -> Self {
         self.scrollable = scrollable;
         self
     }
 
+    #[must_use]
     pub fn wheel_enabled(mut self, enabled: bool) -> Self {
         self.wheel_enabled = enabled;
         self
     }
 
+    #[must_use]
     pub fn max_scroll(mut self, live_max_px: f32, settled_max_px: f32) -> Self {
         self.live_max_scroll_px = live_max_px.max(0.0);
         self.target_max_scroll_px = settled_max_px.max(self.live_max_scroll_px);
         self
     }
 
+    #[must_use]
     pub fn fade_color(mut self, color: Hsla) -> Self {
         self.fade_color = color;
         self
@@ -1716,6 +1852,7 @@ pub(super) fn bounds_from_xywh(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels>
 }
 
 #[derive(IntoElement)]
+#[must_use]
 pub struct VerticalScrollbar {
     id: ElementId,
     scroll_handle: ScrollHandle,

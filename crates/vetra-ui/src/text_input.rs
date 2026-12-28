@@ -223,98 +223,9 @@ impl TextInputController {
 
         self.caret_active_at = Instant::now();
         let outcome = if ctrl && !alt {
-            match key_canonical {
-                "a" if !shift => {
-                    self.input.select_all();
-                    TextInputKeyOutcome::Handled
-                }
-                "c" if !shift => {
-                    if self.input.has_selection() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            self.input.selected_text().to_string(),
-                        ));
-                    }
-                    TextInputKeyOutcome::Handled
-                }
-                "x" if !shift => {
-                    if let Some(cut) = self.input.cut_selected() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(cut));
-                        TextInputKeyOutcome::TextChanged
-                    } else {
-                        TextInputKeyOutcome::Handled
-                    }
-                }
-                "v" if !shift => {
-                    if let Some(item) = cx.read_from_clipboard()
-                        && let Some(text) = item.text()
-                    {
-                        let sanitized = match self.paste_sanitizer {
-                            Some(f) => f(&text),
-                            None => text,
-                        };
-                        self.input.insert_str(&sanitized);
-                        TextInputKeyOutcome::TextChanged
-                    } else {
-                        TextInputKeyOutcome::Handled
-                    }
-                }
-                "left" => {
-                    self.input.move_left(shift, true);
-                    TextInputKeyOutcome::Handled
-                }
-                "right" => {
-                    self.input.move_right(shift, true);
-                    TextInputKeyOutcome::Handled
-                }
-                "backspace" => {
-                    self.input.backspace(true);
-                    TextInputKeyOutcome::TextChanged
-                }
-                "delete" => {
-                    self.input.delete(true);
-                    TextInputKeyOutcome::TextChanged
-                }
-                _ => TextInputKeyOutcome::Ignored,
-            }
+            self.handle_ctrl_key_down(key_canonical, shift, cx)
         } else if !ctrl && !alt {
-            match key_canonical {
-                "enter" => TextInputKeyOutcome::Submitted,
-                "escape" => TextInputKeyOutcome::Escaped,
-                "left" => {
-                    self.input.move_left(shift, false);
-                    TextInputKeyOutcome::Handled
-                }
-                "right" => {
-                    self.input.move_right(shift, false);
-                    TextInputKeyOutcome::Handled
-                }
-                "home" => {
-                    self.input.move_home(shift);
-                    TextInputKeyOutcome::Handled
-                }
-                "end" => {
-                    self.input.move_end(shift);
-                    TextInputKeyOutcome::Handled
-                }
-                "backspace" => {
-                    self.input.backspace(false);
-                    TextInputKeyOutcome::TextChanged
-                }
-                "delete" => {
-                    self.input.delete(false);
-                    TextInputKeyOutcome::TextChanged
-                }
-                _ => {
-                    if let Some(ref ch) = ks.key_char
-                        && !ch.chars().any(char::is_control)
-                    {
-                        self.input.insert_str(ch);
-                        TextInputKeyOutcome::TextChanged
-                    } else {
-                        TextInputKeyOutcome::Ignored
-                    }
-                }
-            }
+            self.handle_plain_key_down(key_canonical, shift, ks.key_char.as_deref())
         } else {
             TextInputKeyOutcome::Ignored
         };
@@ -322,6 +233,113 @@ impl TextInputController {
             self.stop_dragging();
         }
         outcome
+    }
+
+    fn handle_ctrl_key_down(
+        &mut self,
+        key_canonical: &str,
+        shift: bool,
+        cx: &mut App,
+    ) -> TextInputKeyOutcome {
+        match key_canonical {
+            "a" if !shift => {
+                self.input.select_all();
+                TextInputKeyOutcome::Handled
+            }
+            "c" if !shift => {
+                if self.input.has_selection() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        self.input.selected_text().to_string(),
+                    ));
+                }
+                TextInputKeyOutcome::Handled
+            }
+            "x" if !shift => {
+                if let Some(cut) = self.input.cut_selected() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                    TextInputKeyOutcome::TextChanged
+                } else {
+                    TextInputKeyOutcome::Handled
+                }
+            }
+            "v" if !shift => {
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                {
+                    let sanitized = match self.paste_sanitizer {
+                        Some(f) => f(&text),
+                        None => text,
+                    };
+                    self.input.insert_str(&sanitized);
+                    TextInputKeyOutcome::TextChanged
+                } else {
+                    TextInputKeyOutcome::Handled
+                }
+            }
+            "left" => {
+                self.input.move_left(shift, true);
+                TextInputKeyOutcome::Handled
+            }
+            "right" => {
+                self.input.move_right(shift, true);
+                TextInputKeyOutcome::Handled
+            }
+            "backspace" => {
+                self.input.backspace(true);
+                TextInputKeyOutcome::TextChanged
+            }
+            "delete" => {
+                self.input.delete(true);
+                TextInputKeyOutcome::TextChanged
+            }
+            _ => TextInputKeyOutcome::Ignored,
+        }
+    }
+
+    fn handle_plain_key_down(
+        &mut self,
+        key_canonical: &str,
+        shift: bool,
+        key_char: Option<&str>,
+    ) -> TextInputKeyOutcome {
+        match key_canonical {
+            "enter" => TextInputKeyOutcome::Submitted,
+            "escape" => TextInputKeyOutcome::Escaped,
+            "left" => {
+                self.input.move_left(shift, false);
+                TextInputKeyOutcome::Handled
+            }
+            "right" => {
+                self.input.move_right(shift, false);
+                TextInputKeyOutcome::Handled
+            }
+            "home" => {
+                self.input.move_home(shift);
+                TextInputKeyOutcome::Handled
+            }
+            "end" => {
+                self.input.move_end(shift);
+                TextInputKeyOutcome::Handled
+            }
+            "backspace" => {
+                self.input.backspace(false);
+                TextInputKeyOutcome::TextChanged
+            }
+            "delete" => {
+                self.input.delete(false);
+                TextInputKeyOutcome::TextChanged
+            }
+            _ => {
+                if let Some(ch) = key_char
+                    && !ch.chars().any(char::is_control)
+                {
+                    self.input.insert_str(ch);
+                    TextInputKeyOutcome::TextChanged
+                } else {
+                    TextInputKeyOutcome::Ignored
+                }
+            }
+        }
     }
 }
 
@@ -360,7 +378,7 @@ mod tests {
     }
 
     fn x_at_char(origin_x: f32, char_w: f32, char_idx: usize, frac_within_char: f32) -> f32 {
-        origin_x + (char_idx as f32 + frac_within_char) * char_w
+        origin_x + (vetra_core::num::usize_to_f32(char_idx) + frac_within_char) * char_w
     }
 
     #[test]

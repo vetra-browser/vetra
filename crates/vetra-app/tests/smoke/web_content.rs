@@ -1,7 +1,8 @@
 #[cfg(all(feature = "cef", target_os = "windows"))]
 use crate::common::{
-    LocalHttpServer, SmokeWorkDir, VetraSession, assert_no_fatal_logs, find_live_gpui_window_hwnd,
-    lock_live_smoke,
+    LocalHttpServer, SmokeWorkDir, VetraSession, assert_no_fatal_logs, client_dims,
+    find_all_gpui_window_hwnds, find_cef_widget_child_hwnd, find_live_gpui_window_hwnd,
+    lock_live_smoke, pack_lparam, read_window_title,
 };
 #[cfg(all(feature = "cef", target_os = "windows"))]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,19 +10,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(all(feature = "cef", target_os = "windows"))]
 use std::time::{Duration, Instant};
+#[cfg(all(feature = "cef", target_os = "windows"))]
+use windows_sys::Win32::Foundation::HWND;
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
-#[test]
-fn downloads_and_renders_raster_and_svg_favicons_with_404_fallback_in_cef() {
-    let _live_guard = lock_live_smoke();
-
+fn start_favicon_test_server(late_iframe_served: Arc<AtomicBool>) -> LocalHttpServer {
     const REAL_ICO_BYTES: &[u8] = include_bytes!("../../../../assets/icon.ico");
     const SAMPLE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="5" fill="#3b82f6"/></svg>"##;
 
-    let late_iframe_served = Arc::new(AtomicBool::new(false));
-    let late_iframe_served_for_server = late_iframe_served.clone();
-
-    let mut server = LocalHttpServer::start(move |path| {
+    LocalHttpServer::start(move |path| {
         match path {
         "/raster" => (
             "200 OK",
@@ -30,10 +27,6 @@ fn downloads_and_renders_raster_and_svg_favicons_with_404_fallback_in_cef() {
         ),
         "/good.ico" => ("200 OK", "image/x-icon", REAL_ICO_BYTES.to_vec()),
         "/svg" => {
-            // Hold response briefly so GPUI renders multiple live frames of the
-            // animated tab loading spinner before transitioning to the SVG favicon,
-            // then mount a post-onload dynamic `<iframe>` (like Twitch SPA) to verify
-            // subframe navigations do not flash the tab loading spinner again.
             std::thread::sleep(Duration::from_millis(240));
             (
                 "200 OK",
@@ -43,7 +36,7 @@ fn downloads_and_renders_raster_and_svg_favicons_with_404_fallback_in_cef() {
         }
         "/late-iframe" => {
             std::thread::sleep(Duration::from_millis(140));
-            late_iframe_served_for_server.store(true, Ordering::Release);
+            late_iframe_served.store(true, Ordering::Release);
             (
                 "200 OK",
                 "text/html; charset=utf-8",
@@ -53,7 +46,15 @@ fn downloads_and_renders_raster_and_svg_favicons_with_404_fallback_in_cef() {
         "/icon.svg" => ("200 OK", "image/svg+xml", SAMPLE_SVG.to_vec()),
         _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
     }
-    });
+    })
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn downloads_and_renders_raster_and_svg_favicons_with_404_fallback_in_cef() {
+    let _live_guard = lock_live_smoke();
+    let late_iframe_served = Arc::new(AtomicBool::new(false));
+    let mut server = start_favicon_test_server(late_iframe_served.clone());
 
     let work_dir = SmokeWorkDir::new("favicons");
     let raster_url = server.url("/raster");
@@ -70,10 +71,7 @@ fn downloads_and_renders_raster_and_svg_favicons_with_404_fallback_in_cef() {
     work_dir.write_profile(
         "init.js",
         format!(
-            r#"
-vetra.tabs.navigate("{raster_url}");
-vetra.log("smoke-favicon-raster-nav");
-"#
+            "vetra.tabs.navigate(\"{raster_url}\");\nvetra.log(\"smoke-favicon-raster-nav\");\n"
         ),
     );
 
@@ -92,24 +90,17 @@ vetra.log("smoke-favicon-raster-nav");
         std::thread::sleep(Duration::from_millis(80));
     }
 
-    // Open second tab with SVG favicon and unload inactive tab 0 to exercise unloaded favicon rendering.
+    // 2. Open second tab with SVG favicon and unload inactive tab 0.
     work_dir.write_profile(
         "init.js",
         format!(
-            r#"
-vetra.tabs.open("{svg_url}");
-vetra.tabs.unloadInactive();
-vetra.log("smoke-favicon-svg-opened");
-"#
+            "vetra.tabs.open(\"{svg_url}\");\nvetra.tabs.unloadInactive();\nvetra.log(\"smoke-favicon-svg-opened\");\n"
         ),
     );
 
     let mut second_favicon_loaded = false;
     let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline {
-        if !session.is_running() {
-            break;
-        }
+    while Instant::now() < deadline && session.is_running() {
         let log = session.stdout();
         if log.contains("smoke-favicon-svg-opened")
             && log.matches("Updated tab favicon").count() >= 2
@@ -151,11 +142,7 @@ vetra.log("smoke-favicon-svg-opened");
 }
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
-#[test]
-fn supports_proprietary_media_codecs_for_twitch_playback_in_cef() {
-    let _live_guard = lock_live_smoke();
-
-    const CODEC_PROBE_HTML: &[u8] = br#"<!doctype html>
+const CODEC_PROBE_HTML: &[u8] = br#"<!doctype html>
 <html><head><title>Codec Probe</title></head><body>
 <video id="v" muted playsinline></video>
 <script>
@@ -222,23 +209,61 @@ fn supports_proprietary_media_codecs_for_twitch_playback_in_cef() {
 </script>
 </body></html>"#;
 
-    let captured_query: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let captured_for_server = captured_query.clone();
+#[cfg(all(feature = "cef", target_os = "windows"))]
+const SCROLLBAR_PROBE_HTML: &[u8] = br#"<!doctype html>
+<html><head><title>Scrollbar Probe</title>
+<style>html, body { margin: 0; padding: 0; height: 3200px; overflow-y: scroll; }</style>
+</head><body>
+<div style="height: 3200px;">Tall content</div>
+<script>
+window.addEventListener('load', () => {
+  requestAnimationFrame(() => {
+    const gutter = window.innerWidth - document.documentElement.clientWidth;
+    fetch('/report?gutter=' + encodeURIComponent(String(gutter)));
+  });
+});
+</script>
+</body></html>"#;
 
-    let mut server = LocalHttpServer::start(move |target| {
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn start_query_report_server(
+    route: &'static str,
+    html: &'static [u8],
+    captured: Arc<Mutex<Option<String>>>,
+) -> LocalHttpServer {
+    LocalHttpServer::start(move |target| {
         if let Some(query) = target.strip_prefix("/report?") {
-            *captured_for_server.lock().expect("query lock") = Some(query.to_string());
+            *captured.lock().expect("query lock") = Some(query.to_string());
             ("200 OK", "text/plain", b"ok".to_vec())
-        } else if target == "/codecs" {
-            (
-                "200 OK",
-                "text/html; charset=utf-8",
-                CODEC_PROBE_HTML.to_vec(),
-            )
+        } else if target == route {
+            ("200 OK", "text/html; charset=utf-8", html.to_vec())
         } else {
             ("404 Not Found", "text/plain", b"not found".to_vec())
         }
-    });
+    })
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn wait_captured_query(
+    session: &mut VetraSession,
+    captured: &Mutex<Option<String>>,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline && session.is_running() {
+        if captured.lock().expect("query lock").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn supports_proprietary_media_codecs_for_twitch_playback_in_cef() {
+    let _live_guard = lock_live_smoke();
+    let captured_query: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let mut server = start_query_report_server("/codecs", CODEC_PROBE_HTML, captured_query.clone());
 
     let work_dir = SmokeWorkDir::new("codecs");
     let mut session = VetraSession::spawn(&work_dir, "cef");
@@ -253,17 +278,7 @@ fn supports_proprietary_media_codecs_for_twitch_playback_in_cef() {
         "init.js",
         format!("vetra.tabs.navigate(\"{probe_url}\");\n"),
     );
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if !session.is_running() {
-            break;
-        }
-        if captured_query.lock().expect("query lock").is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(60));
-    }
+    wait_captured_query(&mut session, &captured_query, Duration::from_secs(10));
 
     server.stop();
     let (stdout, stderr) = session.finish_and_read_logs();
@@ -296,43 +311,56 @@ fn supports_proprietary_media_codecs_for_twitch_playback_in_cef() {
     assert_no_fatal_logs("CEF codec smoke test", &stdout, &stderr);
 }
 
+#[cfg(all(target_os = "windows", feature = "cef"))]
+fn exercise_credits_page_scroll(work_dir: &SmokeWorkDir, hwnd: HWND) {
+    const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
+    const WM_KEYDOWN_MSG: u32 = 0x0100;
+    const WM_KEYUP_MSG: u32 = 0x0101;
+    const VK_NEXT_KEY: usize = 0x22;
+    const VK_END_KEY: usize = 0x23;
+    const VK_HOME_KEY: usize = 0x24;
+
+    work_dir.write_profile("init.js", "vetra.tabs.navigate(\"vetra://credits\");\n");
+    std::thread::sleep(Duration::from_millis(250));
+    if hwnd.is_null() {
+        return;
+    }
+    let wheel_down_wparam = (usize::from((-120i16).cast_unsigned()) << 16) & 0xFFFF_0000;
+    let wheel_lparam: isize = pack_lparam(300, 300);
+    unsafe {
+        for _ in 0..2 {
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                WM_MOUSEWHEEL_MSG,
+                wheel_down_wparam,
+                wheel_lparam,
+            );
+        }
+        for vk in [VK_NEXT_KEY, VK_END_KEY, VK_HOME_KEY] {
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                WM_KEYDOWN_MSG,
+                vk,
+                0,
+            );
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                WM_KEYUP_MSG,
+                vk,
+                0,
+            );
+        }
+    }
+    std::thread::sleep(Duration::from_millis(920));
+}
+
 #[test]
 #[cfg(all(target_os = "windows", feature = "cef"))]
 fn cef_scrollbars_use_permanent_fluent_scrollbar_by_default() {
     let _live_guard = lock_live_smoke();
-
-    const SCROLLBAR_PROBE_HTML: &[u8] = br#"<!doctype html>
-<html><head><title>Scrollbar Probe</title>
-<style>html, body { margin: 0; padding: 0; height: 3200px; overflow-y: scroll; }</style>
-</head><body>
-<div style="height: 3200px;">Tall content</div>
-<script>
-window.addEventListener('load', () => {
-  requestAnimationFrame(() => {
-    const gutter = window.innerWidth - document.documentElement.clientWidth;
-    fetch('/report?gutter=' + encodeURIComponent(String(gutter)));
-  });
-});
-</script>
-</body></html>"#;
-
     let captured_query: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let captured_for_server = captured_query.clone();
-
-    let mut server = LocalHttpServer::start(move |target| {
-        if let Some(query) = target.strip_prefix("/report?") {
-            *captured_for_server.lock().expect("query lock") = Some(query.to_string());
-            ("200 OK", "text/plain", b"ok".to_vec())
-        } else if target == "/scrollbar" {
-            (
-                "200 OK",
-                "text/html; charset=utf-8",
-                SCROLLBAR_PROBE_HTML.to_vec(),
-            )
-        } else {
-            ("404 Not Found", "text/plain", b"not found".to_vec())
-        }
-    });
+    let mut server =
+        start_query_report_server("/scrollbar", SCROLLBAR_PROBE_HTML, captured_query.clone());
 
     let work_dir = SmokeWorkDir::new("cef-scrollbar");
     let mut session = VetraSession::spawn(&work_dir, "cef");
@@ -347,66 +375,11 @@ window.addEventListener('load', () => {
         "init.js",
         format!("vetra.tabs.navigate(\"{probe_url}\");\n"),
     );
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if !session.is_running() {
-            break;
-        }
-        if captured_query.lock().expect("query lock").is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(60));
-    }
-
+    wait_captured_query(&mut session, &captured_query, Duration::from_secs(10));
     server.stop();
 
     let hwnd = find_live_gpui_window_hwnd(session.pid());
-    // Also exercise `vetra://credits` smooth wheel + keyboard scrolling + overlay fade timer on the
-    // live GPUI window before closing so any RefCell or animation-frame regression fails here.
-    work_dir.write_profile("init.js", "vetra.tabs.navigate(\"vetra://credits\");\n");
-    std::thread::sleep(Duration::from_millis(250));
-    if !hwnd.is_null() {
-        const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
-        const WM_KEYDOWN_MSG: u32 = 0x0100;
-        const WM_KEYUP_MSG: u32 = 0x0101;
-        const VK_NEXT_KEY: usize = 0x22;
-        const VK_END_KEY: usize = 0x23;
-        const VK_HOME_KEY: usize = 0x24;
-        // Two wheel notches down (`-120` each in high word) at client `(300, 300)`, then PageDown/End/Home.
-        let wheel_down_wparam = ((-120i16 as u16 as usize) << 16) & 0xFFFF_0000;
-        let wheel_lparam: isize = (300 << 16) | 300;
-        unsafe {
-            let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                hwnd,
-                WM_MOUSEWHEEL_MSG,
-                wheel_down_wparam,
-                wheel_lparam,
-            );
-            let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                hwnd,
-                WM_MOUSEWHEEL_MSG,
-                wheel_down_wparam,
-                wheel_lparam,
-            );
-            for vk in [VK_NEXT_KEY, VK_END_KEY, VK_HOME_KEY] {
-                let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    hwnd,
-                    WM_KEYDOWN_MSG,
-                    vk,
-                    0,
-                );
-                let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    hwnd,
-                    WM_KEYUP_MSG,
-                    vk,
-                    0,
-                );
-            }
-        }
-        // Wait past the 750ms overlay fade delay to exercise timer wakeup + fade-out completion.
-        std::thread::sleep(Duration::from_millis(920));
-    }
+    exercise_credits_page_scroll(&work_dir, hwnd);
 
     let clean = session.close_gracefully(hwnd, Duration::from_secs(6));
     let (stdout, stderr) = session.finish_and_read_logs();
@@ -436,6 +409,10 @@ window.addEventListener('load', () => {
 #[cfg(all(feature = "cef", target_os = "windows"))]
 #[test]
 fn cef_runs_with_os_sandbox_and_intercepts_popups_without_breaking_exit() {
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const MK_LBUTTON: usize = 0x0001;
+
     let _guard = lock_live_smoke();
 
     let blank_written_with_opener = Arc::new(AtomicBool::new(false));
@@ -480,14 +457,10 @@ fn cef_runs_with_os_sandbox_and_intercepts_popups_without_breaking_exit() {
     std::thread::sleep(Duration::from_millis(200));
 
     let main_hwnd = find_live_gpui_window_hwnd(session.pid());
-    let cef_hwnd = crate::common::find_cef_widget_child_hwnd(main_hwnd);
+    let cef_hwnd = find_cef_widget_child_hwnd(main_hwnd);
     assert!(!cef_hwnd.is_null(), "expected live CEF child HWND");
 
-    // Click inside the CEF page to trigger a user-gesture blank popup window with document.write + opener.
-    const WM_LBUTTONDOWN: u32 = 0x0201;
-    const WM_LBUTTONUP: u32 = 0x0202;
-    const MK_LBUTTON: usize = 0x0001;
-    let lparam: isize = (160 << 16) | 160;
+    let lparam: isize = pack_lparam(160, 160);
     unsafe {
         let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
             cef_hwnd,
@@ -546,18 +519,12 @@ fn cef_runs_with_os_sandbox_and_intercepts_popups_without_breaking_exit() {
 }
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
-#[test]
-fn middle_click_on_links_opens_background_tabs_in_click_order_without_navigating_source_tab() {
-    let _guard = lock_live_smoke();
-
-    let bg_one_hit = Arc::new(AtomicBool::new(false));
-    let bg_one_srv = bg_one_hit.clone();
-    let bg_two_hit = Arc::new(AtomicBool::new(false));
-    let bg_two_srv = bg_two_hit.clone();
-    let bg_three_hit = Arc::new(AtomicBool::new(false));
-    let bg_three_srv = bg_three_hit.clone();
-
-    let mut server = LocalHttpServer::start(move |path| match path {
+fn start_middle_click_links_server(
+    bg_one: Arc<AtomicBool>,
+    bg_two: Arc<AtomicBool>,
+    bg_three: Arc<AtomicBool>,
+) -> LocalHttpServer {
+    LocalHttpServer::start(move |path| match path {
         "/links" => {
             let html = br#"<!doctype html><html><head><title>Source Links</title></head>
 <body style="margin:0;padding:0;overflow:hidden;">
@@ -568,7 +535,7 @@ fn middle_click_on_links_opens_background_tabs_in_click_order_without_navigating
             ("200 OK", "text/html; charset=utf-8", html.to_vec())
         }
         "/bg-one" => {
-            bg_one_srv.store(true, Ordering::Release);
+            bg_one.store(true, Ordering::Release);
             (
                 "200 OK",
                 "text/html; charset=utf-8",
@@ -577,7 +544,7 @@ fn middle_click_on_links_opens_background_tabs_in_click_order_without_navigating
             )
         }
         "/bg-two" => {
-            bg_two_srv.store(true, Ordering::Release);
+            bg_two.store(true, Ordering::Release);
             (
                 "200 OK",
                 "text/html; charset=utf-8",
@@ -586,7 +553,7 @@ fn middle_click_on_links_opens_background_tabs_in_click_order_without_navigating
             )
         }
         "/bg-three" => {
-            bg_three_srv.store(true, Ordering::Release);
+            bg_three.store(true, Ordering::Release);
             (
                 "200 OK",
                 "text/html; charset=utf-8",
@@ -595,7 +562,39 @@ fn middle_click_on_links_opens_background_tabs_in_click_order_without_navigating
             )
         }
         _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
-    });
+    })
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn middle_click_three_stacked_links(cef_hwnd: HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_MBUTTONDOWN, WM_MBUTTONUP};
+    const MK_MBUTTON: usize = 0x0010;
+
+    let (cw, ch) = client_dims(cef_hwnd);
+    let x = cw.max(60) / 2;
+    let ch = ch.max(60);
+    for y in [ch / 6, ch / 2, (ch * 5) / 6] {
+        let lparam: isize = ((y as isize) << 16) | ((x as isize) & 0xFFFF);
+        unsafe {
+            let _ = PostMessageW(cef_hwnd, WM_MBUTTONDOWN, MK_MBUTTON, lparam);
+            let _ = PostMessageW(cef_hwnd, WM_MBUTTONUP, 0, lparam);
+        }
+        std::thread::sleep(Duration::from_millis(90));
+    }
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+#[test]
+fn middle_click_on_links_opens_background_tabs_in_click_order_without_navigating_source_tab() {
+    let _guard = lock_live_smoke();
+    let bg_one_hit = Arc::new(AtomicBool::new(false));
+    let bg_two_hit = Arc::new(AtomicBool::new(false));
+    let bg_three_hit = Arc::new(AtomicBool::new(false));
+    let mut server = start_middle_click_links_server(
+        bg_one_hit.clone(),
+        bg_two_hit.clone(),
+        bg_three_hit.clone(),
+    );
 
     let work_dir = SmokeWorkDir::new("cef-middle-click-links");
     let mut session = VetraSession::spawn(&work_dir, "cef");
@@ -621,44 +620,9 @@ fn middle_click_on_links_opens_background_tabs_in_click_order_without_navigating
     std::thread::sleep(Duration::from_millis(220));
 
     let main_hwnd = find_live_gpui_window_hwnd(session.pid());
-    let cef_hwnd = crate::common::find_cef_widget_child_hwnd(main_hwnd);
+    let cef_hwnd = find_cef_widget_child_hwnd(main_hwnd);
     assert!(!cef_hwnd.is_null(), "expected live CEF child HWND");
-
-    let (client_w, client_h) = unsafe {
-        let mut rc = windows_sys::Win32::Foundation::RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        let ok = windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(cef_hwnd, &mut rc);
-        assert!(ok != 0, "GetClientRect failed on CEF child HWND");
-        ((rc.right - rc.left).max(60), (rc.bottom - rc.top).max(60))
-    };
-
-    // Middle-click all three stacked links in order (plain <a>, <a target="_blank">, plain <a>).
-    const WM_MBUTTONDOWN: u32 = 0x0207;
-    const WM_MBUTTONUP: u32 = 0x0208;
-    const MK_MBUTTON: usize = 0x0010;
-    let x = client_w / 2;
-    for y in [client_h / 6, client_h / 2, (client_h * 5) / 6] {
-        let lparam: isize = ((y as isize) << 16) | ((x as isize) & 0xFFFF);
-        unsafe {
-            let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                cef_hwnd,
-                WM_MBUTTONDOWN,
-                MK_MBUTTON,
-                lparam,
-            );
-            let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                cef_hwnd,
-                WM_MBUTTONUP,
-                0,
-                lparam,
-            );
-        }
-        std::thread::sleep(Duration::from_millis(90));
-    }
+    middle_click_three_stacked_links(cef_hwnd);
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
@@ -670,7 +634,6 @@ fn middle_click_on_links_opens_background_tabs_in_click_order_without_navigating
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    // Allow title/URL updates to flush into session state before closing.
     std::thread::sleep(Duration::from_millis(250));
 
     let clean = session.close_gracefully(main_hwnd, Duration::from_secs(6));
@@ -683,24 +646,19 @@ fn middle_click_on_links_opens_background_tabs_in_click_order_without_navigating
         clean,
         "expected clean exit after middle-clicking links\nLOG:\n{log}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
-    let saved_urls: Vec<String> =
-        vetra_core::SavedSession::load_from_file(&work_dir.profile_dir().join("session.cfg"))
-            .map(|s| s.tabs.iter().map(|t| t.url.clone()).collect())
-            .unwrap_or_default();
-    assert!(
-        bg_one_hit.load(Ordering::Acquire)
-            && bg_two_hit.load(Ordering::Acquire)
-            && bg_three_hit.load(Ordering::Acquire),
-        "expected all three middle-clicked links to load immediately in the background (hits=({}, {}, {}), saved_urls={saved_urls:?})\nLOG:\n{log}",
-        bg_one_hit.load(Ordering::Acquire),
-        bg_two_hit.load(Ordering::Acquire),
-        bg_three_hit.load(Ordering::Acquire),
-    );
-
     let saved =
         vetra_core::SavedSession::load_from_file(&work_dir.profile_dir().join("session.cfg"))
             .expect("expected persisted session.cfg after clean exit");
     let urls: Vec<String> = saved.tabs.iter().map(|t| t.url.clone()).collect();
+    assert!(
+        bg_one_hit.load(Ordering::Acquire)
+            && bg_two_hit.load(Ordering::Acquire)
+            && bg_three_hit.load(Ordering::Acquire),
+        "expected all three middle-clicked links to load immediately in the background (hits=({}, {}, {}), saved_urls={urls:?})\nLOG:\n{log}",
+        bg_one_hit.load(Ordering::Acquire),
+        bg_two_hit.load(Ordering::Acquire),
+        bg_three_hit.load(Ordering::Acquire),
+    );
     assert_eq!(
         saved.active_index, 0,
         "source tab must stay active when middle-clicking links in background, got tabs={urls:?}"
@@ -712,145 +670,111 @@ fn middle_click_on_links_opens_background_tabs_in_click_order_without_navigating
     );
 }
 
-/// Verifies two end-to-end link-click contracts in live CEF:
-/// 1. Under default Chrome bindings (`Shift + Click -> New window`), `Shift + Left-click` on an
-///    `<a target="_blank">` link opens a full regular browser window (matching plain `<a href>`),
-///    leaving the source window on its original tab.
-/// 2. Live-updating `link_shift_click = foreground_tab` in `settings.cfg` (Vivaldi-style mapping)
-///    immediately remaps `Shift + Left-click` on both plain `<a href>` and `<a target="_blank">`
-///    to open active foreground tabs in the current window instead of spawning a new window.
-#[test]
 #[cfg(all(feature = "cef", target_os = "windows"))]
-fn shift_click_opens_target_blank_in_new_window_by_default_and_hot_reloads_custom_link_bindings() {
-    use crate::common::{
-        LocalHttpServer, client_dims, find_all_gpui_window_hwnds, find_cef_widget_child_hwnd,
-        read_window_title,
-    };
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IsWindow, PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT,
-    };
+#[derive(Default)]
+struct ShiftClickFlags {
+    blank_default: Arc<AtomicBool>,
+    plain: Arc<AtomicBool>,
+    blank_custom: Arc<AtomicBool>,
+    unbound: Arc<AtomicBool>,
+}
 
+#[cfg(all(feature = "cef", target_os = "windows"))]
+impl ShiftClickFlags {
+    fn start_server(&self) -> LocalHttpServer {
+        let blank_default = self.blank_default.clone();
+        let plain = self.plain.clone();
+        let blank_custom = self.blank_custom.clone();
+        let unbound = self.unbound.clone();
+
+        LocalHttpServer::start(move |path| {
+            match path {
+            "/links" => (
+                "200 OK",
+                "text/html; charset=utf-8",
+                b"<!doctype html><html><head><title>Links Hub</title><style>html,body{margin:0;padding:0;height:100vh;}a{display:block;width:100vw;height:50vh;line-height:50vh;text-align:center;font-size:28px;}</style></head><body>\
+                  <a id=\"l_plain\" href=\"/plain\">Plain Link</a>\
+                  <a id=\"l_blank\" href=\"/blank-default\" target=\"_blank\">Blank Default</a>\
+                  </body></html>"
+                    .to_vec(),
+            ),
+            "/blank-default" => {
+                blank_default.store(true, Ordering::Release);
+                (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    b"<!doctype html><html><head><title>Blank Default</title></head><body>default window</body></html>"
+                        .to_vec(),
+                )
+            }
+            "/plain" => {
+                plain.store(true, Ordering::Release);
+                (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    b"<!doctype html><html><head><title>Plain Target</title><style>html,body{margin:0;padding:0;height:100vh;}a{display:block;width:100vw;height:100vh;line-height:100vh;text-align:center;font-size:28px;}</style></head><body>\
+                      <a id=\"l_blank_custom\" href=\"/blank-custom\" target=\"_blank\">Blank Custom</a>\
+                      </body></html>"
+                        .to_vec(),
+                )
+            }
+            "/blank-custom" => {
+                blank_custom.store(true, Ordering::Release);
+                (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    b"<!doctype html><html><head><title>Blank Custom</title><style>html,body{margin:0;padding:0;height:100vh;}a{display:block;width:100vw;height:100vh;line-height:100vh;text-align:center;font-size:28px;}</style></head><body>\
+                      <a id=\"l_unbound\" href=\"/unbound-ignored\">Unbound Target</a>\
+                      </body></html>"
+                        .to_vec(),
+                )
+            }
+            "/unbound-ignored" => {
+                unbound.store(true, Ordering::Release);
+                (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    b"<!doctype html><html><head><title>Unbound Should Not Open</title></head><body>unexpected</body></html>"
+                        .to_vec(),
+                )
+            }
+            _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+        }
+        })
+    }
+}
+
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn post_shift_left_click(hwnd: HWND, x: i32, y: i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
     const MK_LBUTTON: usize = 0x0001;
     const MK_SHIFT: usize = 0x0004;
-
-    let blank_default_hit = Arc::new(AtomicBool::new(false));
-    let plain_hit = Arc::new(AtomicBool::new(false));
-    let blank_custom_hit = Arc::new(AtomicBool::new(false));
-    let unbound_hit = Arc::new(AtomicBool::new(false));
-
-    let blank_default_srv = blank_default_hit.clone();
-    let plain_srv = plain_hit.clone();
-    let blank_custom_srv = blank_custom_hit.clone();
-    let unbound_srv = unbound_hit.clone();
-
-    let mut server = LocalHttpServer::start(move |path| {
-        match path {
-        "/links" => (
-            "200 OK",
-            "text/html; charset=utf-8",
-            b"<!doctype html><html><head><title>Links Hub</title><style>html,body{margin:0;padding:0;height:100vh;}a{display:block;width:100vw;height:50vh;line-height:50vh;text-align:center;font-size:28px;}</style></head><body>\
-              <a id=\"l_plain\" href=\"/plain\">Plain Link</a>\
-              <a id=\"l_blank\" href=\"/blank-default\" target=\"_blank\">Blank Default</a>\
-              </body></html>"
-                .to_vec(),
-        ),
-        "/blank-default" => {
-            blank_default_srv.store(true, Ordering::Release);
-            (
-                "200 OK",
-                "text/html; charset=utf-8",
-                b"<!doctype html><html><head><title>Blank Default</title></head><body>default window</body></html>"
-                    .to_vec(),
-            )
-        }
-        "/plain" => {
-            plain_srv.store(true, Ordering::Release);
-            (
-                "200 OK",
-                "text/html; charset=utf-8",
-                b"<!doctype html><html><head><title>Plain Target</title><style>html,body{margin:0;padding:0;height:100vh;}a{display:block;width:100vw;height:100vh;line-height:100vh;text-align:center;font-size:28px;}</style></head><body>\
-                  <a id=\"l_blank_custom\" href=\"/blank-custom\" target=\"_blank\">Blank Custom</a>\
-                  </body></html>"
-                    .to_vec(),
-            )
-        }
-        "/blank-custom" => {
-            blank_custom_srv.store(true, Ordering::Release);
-            (
-                "200 OK",
-                "text/html; charset=utf-8",
-                b"<!doctype html><html><head><title>Blank Custom</title><style>html,body{margin:0;padding:0;height:100vh;}a{display:block;width:100vw;height:100vh;line-height:100vh;text-align:center;font-size:28px;}</style></head><body>\
-                  <a id=\"l_unbound\" href=\"/unbound-ignored\">Unbound Target</a>\
-                  </body></html>"
-                    .to_vec(),
-            )
-        }
-        "/unbound-ignored" => {
-            unbound_srv.store(true, Ordering::Release);
-            (
-                "200 OK",
-                "text/html; charset=utf-8",
-                b"<!doctype html><html><head><title>Unbound Should Not Open</title></head><body>unexpected</body></html>"
-                    .to_vec(),
-            )
-        }
-        _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+    let lparam: isize = ((y as isize) << 16) | ((x as isize) & 0xFFFF);
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON | MK_SHIFT, lparam);
+        let _ = PostMessageW(hwnd, WM_LBUTTONUP, MK_SHIFT, lparam);
     }
-    });
+}
 
-    let work_dir = SmokeWorkDir::new("cef-shift-click-and-custom-link-bindings");
-    let mut session = VetraSession::spawn(&work_dir, "cef");
-    assert!(
-        session.wait_for_log("GPUI window opened", Duration::from_secs(12)),
-        "vetra exited prematurely or did not open GPUI window"
-    );
-
-    let links_url = server.url("/links");
-    let plain_url = server.url("/plain");
-    let blank_custom_url = server.url("/blank-custom");
-
-    work_dir.write_profile(
-        "init.js",
-        format!("vetra.tabs.navigate(\"{links_url}\");\n"),
-    );
-    assert!(
-        session.wait_for_log("Tab TabId(1) loading=false", Duration::from_secs(10)),
-        "links page did not finish loading\nLOG:\n{}",
-        work_dir.read_profile("vetra.log")
-    );
-    std::thread::sleep(Duration::from_millis(220));
-
-    let pid = session.pid();
-    let win1_hwnd = find_live_gpui_window_hwnd(pid);
-    let cef1_hwnd = find_cef_widget_child_hwnd(win1_hwnd);
-    assert!(
-        !cef1_hwnd.is_null(),
-        "expected live CEF child HWND in Window 1"
-    );
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn verify_default_shift_click_opens_and_closes_new_window(
+    work_dir: &SmokeWorkDir,
+    pid: u32,
+    win1_hwnd: HWND,
+    cef1_hwnd: HWND,
+    blank_default_hit: &AtomicBool,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindow, PostMessageW, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_PAINT,
+    };
+    const MK_MBUTTON: usize = 0x0010;
 
     let (cw1, ch1) = client_dims(cef1_hwnd);
-    let cw1 = cw1.max(60);
-    let ch1 = ch1.max(60);
+    post_shift_left_click(cef1_hwnd, cw1.max(60) / 2, (ch1.max(60) * 3) / 4);
 
-    // 1. Default Chrome binding: Shift + Left-click on <a target="_blank"> (bottom 50vh) must open
-    //    a second full regular browser window while keeping Window 1 on "Links Hub • Vetra".
-    let x = cw1 / 2;
-    let y_bottom = (ch1 * 3) / 4;
-    let lparam_bottom: isize = ((y_bottom as isize) << 16) | ((x as isize) & 0xFFFF);
-    unsafe {
-        let _ = PostMessageW(
-            cef1_hwnd,
-            WM_LBUTTONDOWN,
-            MK_LBUTTON | MK_SHIFT,
-            lparam_bottom,
-        );
-        let _ = PostMessageW(cef1_hwnd, WM_LBUTTONUP, MK_SHIFT, lparam_bottom);
-    }
-
-    let mut win2_hwnd: windows_sys::Win32::Foundation::HWND = std::ptr::null_mut();
-    let win2_deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < win2_deadline {
+    let mut win2_hwnd: HWND = std::ptr::null_mut();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
         unsafe {
             let _ = PostMessageW(win1_hwnd, WM_PAINT, 0, 0);
         }
@@ -885,22 +809,18 @@ fn shift_click_opens_target_blank_in_new_window_by_default_and_hot_reloads_custo
         work_dir.read_profile("vetra.log")
     );
 
-    // Close Window 2 by middle-clicking its sole tab in `#tab-bar` (`WM_CLOSE` on one of two
-    // regular windows intentionally opens the multi-window close confirmation modal).
+    // Close Window 2 by middle-clicking its sole tab in `#tab-bar`.
     unsafe {
         let _ = PostMessageW(win2_hwnd, WM_PAINT, 0, 0);
     }
     std::thread::sleep(Duration::from_millis(60));
-    const WM_MBUTTONDOWN: u32 = 0x0207;
-    const WM_MBUTTONUP: u32 = 0x0208;
-    const MK_MBUTTON: usize = 0x0010;
-    let tab0_lparam: isize = (18isize << 16) | 96isize;
+    let tab0_lparam: isize = pack_lparam(96, 18);
     unsafe {
         let _ = PostMessageW(win2_hwnd, WM_MBUTTONDOWN, MK_MBUTTON, tab0_lparam);
         let _ = PostMessageW(win2_hwnd, WM_MBUTTONUP, 0, tab0_lparam);
     }
-    let close_w2_deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < close_w2_deadline && unsafe { IsWindow(win2_hwnd) } != 0 {
+    let close_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < close_deadline && unsafe { IsWindow(win2_hwnd) } != 0 {
         unsafe {
             let _ = PostMessageW(win2_hwnd, WM_PAINT, 0, 0);
         }
@@ -911,10 +831,18 @@ fn shift_click_opens_target_blank_in_new_window_by_default_and_hot_reloads_custo
         0,
         "expected secondary window to close cleanly when its sole tab is middle-clicked"
     );
+}
 
-    // 2. Steal Shift+Click onto ForegroundTab (action-oriented link_open.foreground_tab) in
-    //    settings.cfg and verify live hot-reload across both plain <a href="/plain"> and
-    //    <a href="/blank-custom" target="_blank">.
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn verify_remapped_shift_click_foreground_tabs(
+    work_dir: &SmokeWorkDir,
+    pid: u32,
+    win1_hwnd: HWND,
+    cef1_hwnd: HWND,
+    flags: &ShiftClickFlags,
+) -> vetra_core::AppSettings {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_PAINT};
+
     let settings_path = work_dir.profile_dir().join("settings.cfg");
     let mut custom_settings = vetra_core::AppSettings::load_from_file(&settings_path);
     let _ = custom_settings.link_clicks.assign_gesture(
@@ -931,19 +859,14 @@ fn shift_click_opens_target_blank_in_new_window_by_default_and_hot_reloads_custo
         let _ = PostMessageW(win1_hwnd, WM_PAINT, 0, 0);
     }
 
-    let y_top = ch1 / 4;
-    let lparam_top: isize = ((y_top as isize) << 16) | ((x as isize) & 0xFFFF);
-    unsafe {
-        let _ = PostMessageW(cef1_hwnd, WM_LBUTTONDOWN, MK_LBUTTON | MK_SHIFT, lparam_top);
-        let _ = PostMessageW(cef1_hwnd, WM_LBUTTONUP, MK_SHIFT, lparam_top);
-    }
-
+    let (cw1, ch1) = client_dims(cef1_hwnd);
+    post_shift_left_click(cef1_hwnd, cw1.max(60) / 2, ch1.max(60) / 4);
     let plain_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < plain_deadline {
         unsafe {
             let _ = PostMessageW(win1_hwnd, WM_PAINT, 0, 0);
         }
-        if plain_hit.load(Ordering::Acquire)
+        if flags.plain.load(Ordering::Acquire)
             && read_window_title(win1_hwnd) == "Plain Target • Vetra"
         {
             break;
@@ -961,33 +884,25 @@ fn shift_click_opens_target_blank_in_new_window_by_default_and_hot_reloads_custo
         "remapped Shift+Click must not spawn a second window"
     );
 
-    // Wait past TAB_SWITCH_HIDE_GRACE (120ms) so `find_cef_widget_child_hwnd` resolves the
-    // newly active `/plain` tab, then Shift+Click its `<a target="_blank" href="/blank-custom">`.
     std::thread::sleep(Duration::from_millis(220));
     let cef_plain_hwnd = find_cef_widget_child_hwnd(win1_hwnd);
     assert!(
         !cef_plain_hwnd.is_null(),
         "expected visible CEF child HWND for /plain"
     );
-    let (cw_p, ch_p) = client_dims(cef_plain_hwnd);
-    let lparam_mid: isize =
-        (((ch_p.max(60) / 2) as isize) << 16) | (((cw_p.max(60) / 2) as isize) & 0xFFFF);
-    unsafe {
-        let _ = PostMessageW(
-            cef_plain_hwnd,
-            WM_LBUTTONDOWN,
-            MK_LBUTTON | MK_SHIFT,
-            lparam_mid,
-        );
-        let _ = PostMessageW(cef_plain_hwnd, WM_LBUTTONUP, MK_SHIFT, lparam_mid);
-    }
+    let (plain_width, plain_height) = client_dims(cef_plain_hwnd);
+    post_shift_left_click(
+        cef_plain_hwnd,
+        plain_width.max(60) / 2,
+        plain_height.max(60) / 2,
+    );
 
     let custom_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < custom_deadline {
         unsafe {
             let _ = PostMessageW(win1_hwnd, WM_PAINT, 0, 0);
         }
-        if blank_custom_hit.load(Ordering::Acquire)
+        if flags.blank_custom.load(Ordering::Acquire)
             && read_window_title(win1_hwnd) == "Blank Custom • Vetra"
         {
             break;
@@ -1004,9 +919,19 @@ fn shift_click_opens_target_blank_in_new_window_by_default_and_hot_reloads_custo
         1,
         "remapped Shift+Click on <a target=\"_blank\"> must not spawn a second window"
     );
+    custom_settings
+}
 
-    // 3. Unbind Shift+Click completely (as when clicking `×` on its chip in settings) and
-    //    verify Shift+Click on `/blank-custom`'s link is ignored without opening a tab/window.
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn verify_unbound_shift_click_ignored(
+    work_dir: &SmokeWorkDir,
+    pid: u32,
+    win1_hwnd: HWND,
+    custom_settings: &mut vetra_core::AppSettings,
+    unbound_hit: &AtomicBool,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_PAINT};
+
     assert!(
         custom_settings
             .link_clicks
@@ -1027,7 +952,7 @@ fn shift_click_opens_target_blank_in_new_window_by_default_and_hot_reloads_custo
         );
     }
     custom_settings
-        .save_to_file(&settings_path)
+        .save_to_file(&work_dir.profile_dir().join("settings.cfg"))
         .expect("write unbound Shift+Click settings.cfg");
     std::thread::sleep(Duration::from_millis(320));
     unsafe {
@@ -1038,18 +963,13 @@ fn shift_click_opens_target_blank_in_new_window_by_default_and_hot_reloads_custo
         !cef_blank_hwnd.is_null(),
         "expected visible CEF child HWND for /blank-custom"
     );
-    let (cw_b, ch_b) = client_dims(cef_blank_hwnd);
-    let lparam_blank: isize =
-        (((ch_b.max(60) / 2) as isize) << 16) | (((cw_b.max(60) / 2) as isize) & 0xFFFF);
-    unsafe {
-        let _ = PostMessageW(
-            cef_blank_hwnd,
-            WM_LBUTTONDOWN,
-            MK_LBUTTON | MK_SHIFT,
-            lparam_blank,
-        );
-        let _ = PostMessageW(cef_blank_hwnd, WM_LBUTTONUP, MK_SHIFT, lparam_blank);
-    }
+    let (blank_width, blank_height) = client_dims(cef_blank_hwnd);
+    post_shift_left_click(
+        cef_blank_hwnd,
+        blank_width.max(60) / 2,
+        blank_height.max(60) / 2,
+    );
+
     let ignore_until = Instant::now() + Duration::from_millis(550);
     while Instant::now() < ignore_until {
         unsafe {
@@ -1070,6 +990,73 @@ fn shift_click_opens_target_blank_in_new_window_by_default_and_hot_reloads_custo
         find_all_gpui_window_hwnds(pid).len(),
         1,
         "unbound Shift+Click must not spawn a second window"
+    );
+}
+
+/// Verifies two end-to-end link-click contracts in live CEF:
+/// 1. Under default Chrome bindings (`Shift + Click -> New window`), `Shift + Left-click` on an
+///    `<a target="_blank">` link opens a full regular browser window (matching plain `<a href>`),
+///    leaving the source window on its original tab.
+/// 2. Live-updating `link_shift_click = foreground_tab` in `settings.cfg` (Vivaldi-style mapping)
+///    immediately remaps `Shift + Left-click` on both plain `<a href>` and `<a target="_blank">`
+///    to open active foreground tabs in the current window instead of spawning a new window.
+#[test]
+#[cfg(all(feature = "cef", target_os = "windows"))]
+fn shift_click_opens_target_blank_in_new_window_by_default_and_hot_reloads_custom_link_bindings() {
+    let _guard = lock_live_smoke();
+    let flags = ShiftClickFlags::default();
+    let mut server = flags.start_server();
+
+    let work_dir = SmokeWorkDir::new("cef-shift-click-and-custom-link-bindings");
+    let mut session = VetraSession::spawn(&work_dir, "cef");
+    assert!(
+        session.wait_for_log("GPUI window opened", Duration::from_secs(12)),
+        "vetra exited prematurely or did not open GPUI window"
+    );
+
+    let links_url = server.url("/links");
+    let plain_url = server.url("/plain");
+    let blank_custom_url = server.url("/blank-custom");
+
+    work_dir.write_profile(
+        "init.js",
+        format!("vetra.tabs.navigate(\"{links_url}\");\n"),
+    );
+    assert!(
+        session.wait_for_log("Tab TabId(1) loading=false", Duration::from_secs(10)),
+        "links page did not finish loading\nLOG:\n{}",
+        work_dir.read_profile("vetra.log")
+    );
+    std::thread::sleep(Duration::from_millis(220));
+
+    let pid = session.pid();
+    let win1_hwnd = find_live_gpui_window_hwnd(pid);
+    let cef1_hwnd = find_cef_widget_child_hwnd(win1_hwnd);
+    assert!(
+        !cef1_hwnd.is_null(),
+        "expected live CEF child HWND in Window 1"
+    );
+
+    // 1. Default Chrome binding: Shift+Click on <a target="_blank"> opens Window 2.
+    verify_default_shift_click_opens_and_closes_new_window(
+        &work_dir,
+        pid,
+        win1_hwnd,
+        cef1_hwnd,
+        &flags.blank_default,
+    );
+
+    // 2. Remap Shift+Click to ForegroundTab and verify live hot-reload.
+    let mut custom_settings =
+        verify_remapped_shift_click_foreground_tabs(&work_dir, pid, win1_hwnd, cef1_hwnd, &flags);
+
+    // 3. Unbind Shift+Click completely and verify it is ignored.
+    verify_unbound_shift_click_ignored(
+        &work_dir,
+        pid,
+        win1_hwnd,
+        &mut custom_settings,
+        &flags.unbound,
     );
 
     std::thread::sleep(Duration::from_millis(250));

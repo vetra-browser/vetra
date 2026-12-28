@@ -98,24 +98,28 @@ pub const SELECT_TRIGGER_HEIGHT_PX: f32 = 34.0;
 pub const SELECT_MAX_VISIBLE_ITEMS: usize = 8;
 
 /// Exact outer pixel height for a `PopupShell` containing `items` menu rows and `dividers`.
+#[must_use]
 pub const fn menu_popup_height(items: usize, dividers: usize) -> f32 {
     2.0 * MENU_POPUP_BORDER_PX
         + 2.0 * MENU_POPUP_PADDING_PX
-        + (items as f32) * MENU_ITEM_HEIGHT_PX
-        + (dividers as f32) * (2.0 * MENU_DIVIDER_MARGIN_Y_PX + MENU_DIVIDER_HEIGHT_PX)
+        + vetra_core::num::usize_to_f32(items) * MENU_ITEM_HEIGHT_PX
+        + vetra_core::num::usize_to_f32(dividers)
+            * (2.0 * MENU_DIVIDER_MARGIN_Y_PX + MENU_DIVIDER_HEIGHT_PX)
 }
 
 /// Exact outer pixel height for a `PopupShell` mixing 1-line and 2-line `MenuItem` rows.
+#[must_use]
 pub const fn menu_popup_height_with_two_line(
     one_line_items: usize,
     two_line_items: usize,
     dividers: usize,
 ) -> f32 {
     menu_popup_height(one_line_items, dividers)
-        + (two_line_items as f32) * MENU_TWO_LINE_ITEM_HEIGHT_PX
+        + vetra_core::num::usize_to_f32(two_line_items) * MENU_TWO_LINE_ITEM_HEIGHT_PX
 }
 
 /// Exact outer pixel height for a `Select` dropdown menu capped at `SELECT_MAX_VISIBLE_ITEMS`.
+#[must_use]
 pub const fn select_popup_height(items: usize) -> f32 {
     let visible = if items > SELECT_MAX_VISIBLE_ITEMS {
         SELECT_MAX_VISIBLE_ITEMS

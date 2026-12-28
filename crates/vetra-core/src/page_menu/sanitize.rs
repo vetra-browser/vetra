@@ -9,6 +9,7 @@ pub enum PageSaveFormat {
 }
 
 impl PageSaveFormat {
+    #[must_use]
     pub const fn extension(self) -> &'static str {
         match self {
             Self::Mhtml => "mhtml",
@@ -18,6 +19,7 @@ impl PageSaveFormat {
     }
 
     /// Maps 1-based OS file-dialog filter indices (`1 = MHTML`, `2 = HTML`, `3 = PDF`).
+    #[must_use]
     pub const fn from_filter_index(index: u32) -> Self {
         match index {
             2 => Self::HtmlOnly,
@@ -26,6 +28,7 @@ impl PageSaveFormat {
         }
     }
 
+    #[must_use]
     pub fn matches_extension(self, ext: &str) -> bool {
         match self {
             Self::Mhtml => ext.eq_ignore_ascii_case("mhtml") || ext.eq_ignore_ascii_case("mht"),
@@ -34,6 +37,7 @@ impl PageSaveFormat {
         }
     }
 
+    #[must_use]
     pub fn ensure_path_extension(self, path: &Path) -> PathBuf {
         if path
             .extension()
@@ -119,6 +123,7 @@ fn clean_page_title_stem(raw: &str) -> String {
         .to_string()
 }
 
+#[must_use]
 pub fn sanitize_download_filename(
     raw: &str,
     fallback_stem: &str,
@@ -193,9 +198,7 @@ fn sanitize_filename_inner(
 
 fn extract_url_host_stem(url: &str) -> String {
     let trimmed = url.trim();
-    let inner = strip_view_source_prefix(trimmed)
-        .map(str::trim)
-        .unwrap_or(trimmed);
+    let inner = strip_view_source_prefix(trimmed).map_or(trimmed, str::trim);
     let Some((_, rest)) = inner.split_once("://") else {
         return "page".to_string();
     };
@@ -214,6 +217,7 @@ fn extract_url_host_stem(url: &str) -> String {
     }
 }
 
+#[must_use]
 pub fn suggest_page_save_filename(title: &str, url: &str, format: PageSaveFormat) -> String {
     let fallback = extract_url_host_stem(url);
     let source = if title.trim().is_empty() {

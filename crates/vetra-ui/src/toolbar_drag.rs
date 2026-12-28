@@ -52,6 +52,10 @@ pub(crate) fn build_panel_item_keys(items: &[ToolbarItem]) -> Vec<ToolbarItemKey
 
 pub(crate) const TOOLBAR_DRAG_THRESHOLD_PX: f32 = 5.0;
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent toolbar drag lifecycle and drop-target flags"
+)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ToolbarDragState {
     pub(crate) panel: ChromePanel,
@@ -115,16 +119,16 @@ pub(crate) fn resolve_tab_bar_vertical_padding(
     url_bar_padding: Option<vetra_core::style::Edges>,
     tab_bar_above_url_bar: bool,
 ) -> (f32, f32) {
-    let tab_pt = tab_bar_padding.map(|p| p.top.max(0.0)).unwrap_or(0.0);
-    let tab_pb = tab_bar_padding.map(|p| p.bottom.max(0.0)).unwrap_or(0.0);
+    let tab_pad_top = tab_bar_padding.map_or(0.0, |p| p.top.max(0.0));
+    let tab_pad_bottom = tab_bar_padding.map_or(0.0, |p| p.bottom.max(0.0));
     if tab_bar_above_url_bar {
-        (tab_pt, tab_pb)
+        (tab_pad_top, tab_pad_bottom)
     } else {
         // When `#url-bar` is on top and `#tab-bar` is below it, keep `#url-bar`'s symmetric
         // vertical padding (so its controls stay centered with `#window-controls`) and move
         // `#tab-bar`'s bottom gap to sit between `#tab-bar` and the web page instead of
         // stacking `url_bar.pb + tab_bar.pt` in the middle and leaving `0px` at the bottom.
-        let url_pb = url_bar_padding.map(|p| p.bottom.max(0.0)).unwrap_or(6.0);
+        let url_pb = url_bar_padding.map_or(6.0, |p| p.bottom.max(0.0));
         (0.0, url_pb)
     }
 }
@@ -416,7 +420,7 @@ pub(crate) fn predict_toolbar_panel_sync_lefts(
         .rposition(|k| is_flex_toolbar_item(k.item));
     let mut predicted = Vec::new();
 
-    let left_end = first_flex.map(|idx| idx + 1).unwrap_or(visible_next.len());
+    let left_end = first_flex.map_or(visible_next.len(), |idx| idx + 1);
     let mut cursor = start_x;
     for (idx, &key) in visible_next[..left_end].iter().enumerate() {
         if idx > 0 {

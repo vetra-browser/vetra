@@ -9,6 +9,7 @@ pub enum ProfileHostOs {
 }
 
 impl ProfileHostOs {
+    #[must_use]
     pub const fn current() -> Self {
         if cfg!(target_os = "windows") {
             Self::Windows
@@ -35,6 +36,7 @@ fn non_empty_os_path(raw: Option<&OsStr>) -> Option<PathBuf> {
     Some(PathBuf::from(os_str))
 }
 
+#[must_use]
 pub fn resolve_profile_dir_from_env(
     os: ProfileHostOs,
     vetra_profile_dir: Option<&OsStr>,
@@ -86,6 +88,7 @@ pub fn resolve_profile_dir_from_env(
     fallback_cwd.join("profile")
 }
 
+#[must_use]
 pub fn default_profile_dir() -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));

@@ -57,6 +57,7 @@ pub struct ButtonSizeMetrics {
     pub radius_px: f32,
 }
 
+#[must_use]
 pub const fn button_size_metrics(size: ButtonSize) -> ButtonSizeMetrics {
     match size {
         ButtonSize::Sm => ButtonSizeMetrics {
@@ -93,6 +94,7 @@ pub const fn button_size_metrics(size: ButtonSize) -> ButtonSizeMetrics {
 }
 
 #[derive(IntoElement)]
+#[must_use]
 pub struct Button {
     id: ElementId,
     label: SharedString,
@@ -181,62 +183,78 @@ impl Button {
     }
 }
 
+struct ButtonColors {
+    bg: Option<Hsla>,
+    hover_bg: Hsla,
+    border: Option<Hsla>,
+    hover_border: Option<Hsla>,
+    fg: Hsla,
+    hover_fg: Hsla,
+}
+
+fn resolve_button_colors(
+    variant: ButtonVariant,
+    danger_hover: bool,
+    p: &UiPalette,
+) -> ButtonColors {
+    match variant {
+        ButtonVariant::Secondary if danger_hover => ButtonColors {
+            bg: Some(p.control_bg),
+            hover_bg: p.danger_bg.opacity(0.85),
+            border: Some(p.control_border),
+            hover_border: Some(p.danger_border.opacity(0.85)),
+            fg: p.text_primary,
+            hover_fg: p.text_strong,
+        },
+        ButtonVariant::Secondary => ButtonColors {
+            bg: Some(p.control_bg),
+            hover_bg: p.control_hover_bg,
+            border: Some(p.control_border),
+            hover_border: Some(p.card_hover_border),
+            fg: p.text_primary,
+            hover_fg: p.text_strong,
+        },
+        ButtonVariant::Primary => ButtonColors {
+            bg: Some(p.accent_bg),
+            hover_bg: p.accent_hover_bg,
+            border: Some(p.accent_border),
+            hover_border: Some(p.accent_border),
+            fg: p.text_strong,
+            hover_fg: p.text_strong,
+        },
+        ButtonVariant::Ghost if danger_hover => ButtonColors {
+            bg: None,
+            hover_bg: p.danger_bg.opacity(0.85),
+            border: None,
+            hover_border: None,
+            fg: p.text_primary,
+            hover_fg: p.text_strong,
+        },
+        ButtonVariant::Ghost => ButtonColors {
+            bg: None,
+            hover_bg: p.control_hover_bg,
+            border: None,
+            hover_border: None,
+            fg: p.text_primary,
+            hover_fg: p.text_strong,
+        },
+        ButtonVariant::Danger => ButtonColors {
+            bg: Some(p.danger_bg),
+            hover_bg: p.danger_hover_bg,
+            border: Some(p.danger_border),
+            hover_border: Some(p.danger_border),
+            fg: p.text_strong,
+            hover_fg: p.text_strong,
+        },
+    }
+}
+
 impl RenderOnce for Button {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let p = self.palette;
         let m = button_size_metrics(self.size);
         let radius_px = m.radius_px;
-
-        let (bg, hover_bg, border, hover_border, fg, hover_fg) = match self.variant {
-            ButtonVariant::Secondary if self.danger_hover => (
-                Some(p.control_bg),
-                p.danger_bg.opacity(0.85),
-                Some(p.control_border),
-                Some(p.danger_border.opacity(0.85)),
-                p.text_primary,
-                p.text_strong,
-            ),
-            ButtonVariant::Secondary => (
-                Some(p.control_bg),
-                p.control_hover_bg,
-                Some(p.control_border),
-                Some(p.card_hover_border),
-                p.text_primary,
-                p.text_strong,
-            ),
-            ButtonVariant::Primary => (
-                Some(p.accent_bg),
-                p.accent_hover_bg,
-                Some(p.accent_border),
-                Some(p.accent_border),
-                p.text_strong,
-                p.text_strong,
-            ),
-            ButtonVariant::Ghost if self.danger_hover => (
-                None,
-                p.danger_bg.opacity(0.85),
-                None,
-                None,
-                p.text_primary,
-                p.text_strong,
-            ),
-            ButtonVariant::Ghost => (
-                None,
-                p.control_hover_bg,
-                None,
-                None,
-                p.text_primary,
-                p.text_strong,
-            ),
-            ButtonVariant::Danger => (
-                Some(p.danger_bg),
-                p.danger_hover_bg,
-                Some(p.danger_border),
-                Some(p.danger_border),
-                p.text_strong,
-                p.text_strong,
-            ),
-        };
+        let colors = resolve_button_colors(self.variant, self.danger_hover, &p);
 
         let id = self.id;
         let icon = self.icon;
@@ -247,10 +265,10 @@ impl RenderOnce for Button {
         let on_click = self.on_click;
 
         let inner = InteractiveMotion::new(id.clone(), move |frame| {
-            let cur_fg = lerp_hsla(fg, hover_fg, frame.hover);
-            let cur_bg = lerp_optional_hsla(bg, Some(hover_bg), frame.hover)
+            let text_color = lerp_hsla(colors.fg, colors.hover_fg, frame.hover);
+            let bg_fill = lerp_optional_hsla(colors.bg, Some(colors.hover_bg), frame.hover)
                 .map(|c| apply_press_tint(c, frame.press));
-            let cur_border = lerp_optional_hsla(border, hover_border, frame.hover);
+            let cur_border = lerp_optional_hsla(colors.border, colors.hover_border, frame.hover);
 
             #[cfg(test)]
             let debug_sel = element_id_debug_selector(&id);
@@ -266,7 +284,7 @@ impl RenderOnce for Button {
                 .rounded(px(radius_px))
                 .text_size(px(m.text_px))
                 .line_height(px(m.line_height_px))
-                .text_color(cur_fg);
+                .text_color(text_color);
             #[cfg(test)]
             {
                 el = el.debug_selector(move || debug_sel.clone());
@@ -276,7 +294,7 @@ impl RenderOnce for Button {
                 None => el.py(px(m.py_val)),
             };
 
-            if let Some(bg_color) = cur_bg {
+            if let Some(bg_color) = bg_fill {
                 el = el.bg(bg_color);
             }
             if let Some(border_color) = cur_border {
@@ -372,7 +390,12 @@ pub(crate) fn make_icon_tooltip(
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent icon button visual and interaction flags"
+)]
 #[derive(IntoElement)]
+#[must_use]
 pub struct IconButton {
     id: ElementId,
     glyph: IconGlyph,
@@ -475,9 +498,9 @@ impl RenderOnce for IconButton {
             } else {
                 p.control_hover_bg
             };
-            let cur_bg = lerp_optional_hsla(base_bg, Some(target_hover_bg), emph)
+            let bg_fill = lerp_optional_hsla(base_bg, Some(target_hover_bg), emph)
                 .map(|c| apply_press_tint(c, frame.press));
-            let cur_fg = lerp_hsla(p.text_primary, p.text_strong, emph);
+            let text_color = lerp_hsla(p.text_primary, p.text_strong, emph);
 
             #[cfg(test)]
             let debug_sel = element_id_debug_selector(&id);
@@ -491,14 +514,14 @@ impl RenderOnce for IconButton {
                 .justify_center()
                 .rounded(px(6.0))
                 .cursor_default()
-                .text_color(cur_fg)
+                .text_color(text_color)
                 .child(VectorIcon::new(glyph).size(icon_size_px));
             #[cfg(test)]
             {
                 el = el.debug_selector(move || debug_sel.clone());
             }
 
-            if let Some(bg_color) = cur_bg {
+            if let Some(bg_color) = bg_fill {
                 el = el.bg(bg_color);
             }
             if !ghost {
@@ -529,7 +552,12 @@ impl RenderOnce for IconButton {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent checkbox value, focus, and disabled flags"
+)]
 #[derive(IntoElement)]
+#[must_use]
 pub struct Checkbox {
     id: ElementId,
     checked: bool,
@@ -669,6 +697,7 @@ impl RenderOnce for Checkbox {
 }
 
 #[derive(IntoElement)]
+#[must_use]
 pub struct Switch {
     id: ElementId,
     checked: bool,
@@ -775,6 +804,7 @@ pub enum ToggleKind {
 }
 
 #[derive(IntoElement)]
+#[must_use]
 pub struct SettingToggleRow {
     id: ElementId,
     title: SharedString,
@@ -925,6 +955,7 @@ pub struct SelectState {
 }
 
 impl SelectState {
+    #[must_use]
     pub fn new() -> Self {
         Self { open_id: None }
     }
@@ -934,6 +965,7 @@ impl SelectState {
         self.open_id.as_ref() == Some(&id)
     }
 
+    #[must_use]
     pub fn has_open(&self) -> bool {
         self.open_id.is_some()
     }
@@ -956,6 +988,7 @@ impl SelectState {
     }
 }
 
+#[must_use]
 pub struct SelectOption {
     id: ElementId,
     label: SharedString,
@@ -990,6 +1023,7 @@ impl SelectOption {
 }
 
 #[derive(IntoElement)]
+#[must_use]
 pub struct Select {
     id: ElementId,
     placeholder: SharedString,
@@ -1058,12 +1092,12 @@ impl Select {
         self
     }
 
+    #[must_use]
     pub fn selected_label(&self) -> SharedString {
         self.options
             .iter()
             .find(|opt| opt.selected)
-            .map(|opt| opt.label.clone())
-            .unwrap_or_else(|| self.placeholder.clone())
+            .map_or_else(|| self.placeholder.clone(), |opt| opt.label.clone())
     }
 }
 
@@ -1085,7 +1119,7 @@ impl RenderOnce for Select {
             );
             let closed_border = lerp_hsla(p.control_border, p.card_hover_border, frame.hover);
             let trigger_border = lerp_hsla(closed_border, p.accent_border, frame.active);
-            let trigger_fg = lerp_hsla(p.text_primary, p.text_strong, emph);
+            let trigger_text = lerp_hsla(p.text_primary, p.text_strong, emph);
             let chevron_color = lerp_hsla(p.text_secondary, p.text_primary, emph);
             let chevron_angle = frame.active * std::f32::consts::PI;
 
@@ -1106,7 +1140,7 @@ impl RenderOnce for Select {
                 .border_color(trigger_border)
                 .text_size(px(14.0))
                 .line_height(px(20.0))
-                .text_color(trigger_fg)
+                .text_color(trigger_text)
                 .child(
                     div()
                         .flex_1()
@@ -1152,6 +1186,77 @@ impl RenderOnce for Select {
     }
 }
 
+fn render_select_option_row(opt: SelectOption, p: &UiPalette) -> AnyElement {
+    let row_fg = if opt.selected {
+        p.text_strong
+    } else {
+        p.text_primary
+    };
+    let hover_bg = p.popup_item_hover_bg;
+    let hover_text = p.text_strong;
+    let opt_id = opt.id;
+    let opt_label = opt.label;
+    let opt_selected = opt.selected;
+    let opt_disabled = opt.disabled;
+    let opt_click = opt.on_click;
+    let link_color = p.link;
+
+    InteractiveMotion::new(opt_id.clone(), move |frame| {
+        let check_slot: AnyElement = if opt_selected {
+            VectorIcon::new(IconGlyph::Check)
+                .size(14.0)
+                .color(link_color)
+                .into_any_element()
+        } else {
+            div()
+                .w(px(14.0))
+                .h(px(14.0))
+                .flex_shrink_0()
+                .into_any_element()
+        };
+
+        let text_color = lerp_hsla(row_fg, hover_text, frame.hover);
+        let bg_fill = lerp_optional_hsla(None, Some(hover_bg), frame.hover)
+            .map(|c| apply_press_tint(c, frame.press));
+
+        let mut r = div()
+            .id(opt_id)
+            .w_full()
+            .h(px(MENU_ITEM_HEIGHT_PX))
+            .px(px(8.0))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .rounded(px(5.0))
+            .text_size(px(14.0))
+            .line_height(px(20.0))
+            .text_color(text_color)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(UiLabel::new(opt_label)),
+            )
+            .child(check_slot);
+
+        if let Some(bg_c) = bg_fill {
+            r = r.bg(bg_c);
+        }
+        if opt_disabled {
+            r = r.opacity(0.45);
+        } else if let Some(handler) = opt_click {
+            r = r.on_click(handler);
+        }
+        r
+    })
+    .disabled(opt_disabled)
+    .into_any_element()
+}
+
 pub(crate) fn build_anchored_select_menu(
     base_id: &ElementId,
     width_px: f32,
@@ -1177,78 +1282,10 @@ pub(crate) fn build_anchored_select_menu(
     let needs_scroll = options.len() > SELECT_MAX_VISIBLE_ITEMS;
     let overlay = system_prefers_overlay_scrollbars();
 
-    let mut rows = Vec::with_capacity(options.len());
-    for opt in options {
-        let row_fg = if opt.selected {
-            p.text_strong
-        } else {
-            p.text_primary
-        };
-        let hover_bg = p.popup_item_hover_bg;
-        let hover_fg = p.text_strong;
-        let opt_id = opt.id;
-        let opt_label = opt.label;
-        let opt_selected = opt.selected;
-        let opt_disabled = opt.disabled;
-        let opt_click = opt.on_click;
-        let link_color = p.link;
-
-        let row = InteractiveMotion::new(opt_id.clone(), move |frame| {
-            let check_slot: AnyElement = if opt_selected {
-                VectorIcon::new(IconGlyph::Check)
-                    .size(14.0)
-                    .color(link_color)
-                    .into_any_element()
-            } else {
-                div()
-                    .w(px(14.0))
-                    .h(px(14.0))
-                    .flex_shrink_0()
-                    .into_any_element()
-            };
-
-            let cur_fg = lerp_hsla(row_fg, hover_fg, frame.hover);
-            let cur_bg = lerp_optional_hsla(None, Some(hover_bg), frame.hover)
-                .map(|c| apply_press_tint(c, frame.press));
-
-            let mut r = div()
-                .id(opt_id)
-                .w_full()
-                .h(px(MENU_ITEM_HEIGHT_PX))
-                .px(px(8.0))
-                .flex_shrink_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .rounded(px(5.0))
-                .text_size(px(14.0))
-                .line_height(px(20.0))
-                .text_color(cur_fg)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .child(UiLabel::new(opt_label)),
-                )
-                .child(check_slot);
-
-            if let Some(bg_c) = cur_bg {
-                r = r.bg(bg_c);
-            }
-            if opt_disabled {
-                r = r.opacity(0.45);
-            } else if let Some(handler) = opt_click {
-                r = r.on_click(handler);
-            }
-            r
-        })
-        .disabled(opt_disabled);
-
-        rows.push(row.into_any_element());
-    }
+    let rows: Vec<AnyElement> = options
+        .into_iter()
+        .map(|opt| render_select_option_row(opt, &p))
+        .collect();
 
     let mut menu_panel = div()
         .id(menu_id)
@@ -1305,6 +1342,7 @@ pub(crate) fn build_anchored_select_menu(
 }
 
 #[derive(IntoElement)]
+#[must_use]
 pub struct SettingRow {
     id: ElementId,
     title: SharedString,
@@ -1398,6 +1436,7 @@ pub struct Divider {
 }
 
 impl Divider {
+    #[must_use]
     pub fn dialog() -> Self {
         Self {
             scope: DividerScope::Dialog,
@@ -1405,6 +1444,7 @@ impl Divider {
         }
     }
 
+    #[must_use]
     pub fn menu() -> Self {
         Self {
             scope: DividerScope::Menu,
@@ -1412,6 +1452,7 @@ impl Divider {
         }
     }
 
+    #[must_use]
     pub fn palette(mut self, palette: UiPalette) -> Self {
         self.palette = palette;
         self
@@ -1450,6 +1491,7 @@ impl SectionHeader {
         }
     }
 
+    #[must_use]
     pub fn palette(mut self, palette: UiPalette) -> Self {
         self.palette = palette;
         self
@@ -1480,6 +1522,7 @@ impl CaptionText {
         }
     }
 
+    #[must_use]
     pub fn palette(mut self, palette: UiPalette) -> Self {
         self.palette = palette;
         self
@@ -1511,6 +1554,7 @@ impl LicenseNoticeBox {
         }
     }
 
+    #[must_use]
     pub fn palette(mut self, palette: UiPalette) -> Self {
         self.palette = palette;
         self
@@ -1558,6 +1602,7 @@ enum SidebarNavActivation {
 }
 
 #[derive(IntoElement)]
+#[must_use]
 pub struct SidebarNavItem {
     id: ElementId,
     label: SharedString,
@@ -1628,10 +1673,10 @@ pub(super) fn resolve_sidebar_nav_item_visuals(
     let idle_bg = lerp_optional_hsla(None, Some(p.card_hover_bg), hover_t);
     let bg = lerp_optional_hsla(idle_bg, Some(active_rest_bg), active_t);
     let border = lerp_optional_hsla(None, Some(active_border), active_t);
-    let idle_fg = lerp_hsla(p.text_secondary, p.text_strong, hover_t);
-    let text_color = lerp_hsla(idle_fg, p.text_strong, active_t);
+    let idle_text = lerp_hsla(p.text_secondary, p.text_strong, hover_t);
+    let text_color = lerp_hsla(idle_text, p.text_strong, active_t);
     let icon_active_fg = lerp_hsla(p.link, p.text_strong, 0.45);
-    let icon_color = lerp_hsla(idle_fg, icon_active_fg, active_t);
+    let icon_color = lerp_hsla(idle_text, icon_active_fg, active_t);
 
     SidebarNavItemVisuals {
         bg,
@@ -1741,6 +1786,7 @@ pub type TextInputMouseDownHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &m
 /// Single-line native text input with optional leading icon, horizontal caret auto-scroll,
 /// animated focus/validation border, blinking caret, selection highlight, and optional clear button.
 #[derive(IntoElement)]
+#[must_use]
 pub struct TextField {
     id: ElementId,
     value: SharedString,
@@ -1852,39 +1898,21 @@ impl TextField {
         self.on_clear = Some(Box::new(handler));
         self
     }
-}
+    fn build_text_canvas(
+        &self,
+        display_text: SharedString,
+        is_empty: bool,
+    ) -> impl IntoElement + use<> {
+        let palette = self.palette;
+        let focused = self.focused;
+        let cursor_clamped = self.cursor.min(display_text.len());
+        let sel_start = self.selection.start.min(display_text.len());
+        let sel_end = self.selection.end.min(display_text.len());
+        let caret_active_at = self.caret_active_at;
+        let text_line = self.text_line.clone();
+        let text_origin_x = self.text_origin_x.clone();
 
-impl RenderOnce for TextField {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let TextField {
-            id,
-            value,
-            placeholder,
-            leading_icon,
-            surface_control,
-            invalid,
-            focused,
-            cursor,
-            selection,
-            caret_active_at,
-            text_line,
-            text_origin_x,
-            palette,
-            on_mouse_down,
-            on_clear,
-        } = self;
-
-        let is_empty = value.is_empty();
-        let display_text: SharedString = if is_empty { placeholder } else { value };
-        let show_clear = !is_empty && on_clear.is_some();
-        let clear_id = ElementId::Name(SharedString::from(format!("{id:?}-clear")));
-        let clear_reveal_id = ElementId::Name(SharedString::from(format!("{id:?}-clear-reveal")));
-
-        let cursor_clamped = cursor.min(display_text.len());
-        let sel_start = selection.start.min(display_text.len());
-        let sel_end = selection.end.min(display_text.len());
-
-        let text_canvas = canvas(
+        canvas(
             |_bounds, _window, _cx| {},
             move |bounds, (), window, cx| {
                 let font_size = px(14.0);
@@ -1921,10 +1949,9 @@ impl RenderOnce for TextField {
                 } else {
                     line.x_for_index(cursor_clamped)
                 };
-                let caret_local_x = f32::from(caret_x);
                 let scroll_x = if focused && !is_empty && line_w > (avail_w - 4.0).max(1.0) {
                     let max_scroll = (line_w - avail_w + 6.0).max(0.0);
-                    (caret_local_x - (avail_w - 8.0).max(0.0)).clamp(0.0, max_scroll)
+                    (f32::from(caret_x) - (avail_w - 8.0).max(0.0)).clamp(0.0, max_scroll)
                 } else {
                     0.0
                 };
@@ -1966,16 +1993,71 @@ impl RenderOnce for TextField {
                 }
 
                 if let Some(ref line_cell) = text_line {
-                    if is_empty {
-                        *line_cell.borrow_mut() = None;
-                    } else {
-                        *line_cell.borrow_mut() = Some(line);
-                    }
+                    *line_cell.borrow_mut() = (!is_empty).then_some(line);
                 }
             },
         )
         .w_full()
-        .h(px(22.0));
+        .h(px(22.0))
+    }
+}
+
+fn resolve_text_field_colors(
+    surface_control: bool,
+    invalid: bool,
+    palette: &UiPalette,
+) -> (Hsla, Hsla, Hsla, Hsla) {
+    let (bg_rest, bg_hover, base_border_rest) = if surface_control {
+        (
+            lerp_hsla(palette.window_bg, palette.control_bg, 0.72),
+            lerp_hsla(palette.control_bg, palette.control_hover_bg, 0.55),
+            palette.control_border,
+        )
+    } else {
+        (
+            palette.card_bg,
+            lerp_hsla(palette.card_bg, palette.card_hover_bg, 0.55),
+            palette.card_border,
+        )
+    };
+    let border_rest = if invalid {
+        lerp_hsla(base_border_rest, palette.danger_border, 0.75)
+    } else {
+        base_border_rest
+    };
+    let border_focus = if invalid {
+        palette.danger_border
+    } else {
+        palette.accent_border
+    };
+    (bg_rest, bg_hover, border_rest, border_focus)
+}
+
+impl RenderOnce for TextField {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let is_empty = self.value.is_empty();
+        let display_text: SharedString = if is_empty {
+            self.placeholder.clone()
+        } else {
+            self.value.clone()
+        };
+        let text_canvas = self.build_text_canvas(display_text, is_empty);
+
+        let TextField {
+            id,
+            leading_icon,
+            surface_control,
+            invalid,
+            focused,
+            palette,
+            on_mouse_down,
+            on_clear,
+            ..
+        } = self;
+
+        let show_clear = !is_empty && on_clear.is_some();
+        let clear_id = ElementId::Name(SharedString::from(format!("{id:?}-clear")));
+        let clear_reveal_id = ElementId::Name(SharedString::from(format!("{id:?}-clear-reveal")));
 
         let clear_wrap = AnimatedHorizontalReveal::new(clear_reveal_id, show_clear, move || {
             let mut btn = IconButton::new(clear_id, IconGlyph::Close)
@@ -1994,29 +2076,8 @@ impl RenderOnce for TextField {
         })
         .leading_gap_px(4.0);
 
-        let (bg_rest, bg_hover, base_border_rest) = if surface_control {
-            (
-                lerp_hsla(palette.window_bg, palette.control_bg, 0.72),
-                lerp_hsla(palette.control_bg, palette.control_hover_bg, 0.55),
-                palette.control_border,
-            )
-        } else {
-            (
-                palette.card_bg,
-                lerp_hsla(palette.card_bg, palette.card_hover_bg, 0.55),
-                palette.card_border,
-            )
-        };
-        let border_rest = if invalid {
-            lerp_hsla(base_border_rest, palette.danger_border, 0.75)
-        } else {
-            base_border_rest
-        };
-        let border_focus = if invalid {
-            palette.danger_border
-        } else {
-            palette.accent_border
-        };
+        let (bg_rest, bg_hover, border_rest, border_focus) =
+            resolve_text_field_colors(surface_control, invalid, &palette);
 
         InteractiveMotion::new(id.clone(), move |frame: MotionFrame| {
             let bg = lerp_hsla(bg_rest, bg_hover, frame.hover.max(frame.active * 0.4));
@@ -2076,6 +2137,7 @@ impl RenderOnce for TextField {
 /// Single-line native search input with leading search icon, animated focus border,
 /// blinking caret, selection highlight, and animated clear button.
 #[derive(IntoElement)]
+#[must_use]
 pub struct SearchInput {
     inner: TextField,
 }

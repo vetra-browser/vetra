@@ -110,11 +110,11 @@ fn palette_inherits_solid_colors_from_stylesheet_and_keeps_accent_for_gradients(
     let sheet = parse_stylesheet(css).expect("valid stylesheet");
     let palette = UiPalette::from_stylesheet(&sheet);
 
-    assert_eq!(palette.window_bg, Hsla::from(rgba(0x101218ff)));
-    assert_eq!(palette.text_primary, Hsla::from(rgba(0xeef2ffff)));
-    assert_eq!(palette.control_bg, Hsla::from(rgba(0x222836ff)));
-    assert_eq!(palette.control_border, Hsla::from(rgba(0x333c52ff)));
-    assert_eq!(palette.control_hover_bg, Hsla::from(rgba(0x2f384dff)));
+    assert_eq!(palette.window_bg, Hsla::from(rgba(0x10_12_18_ff)));
+    assert_eq!(palette.text_primary, Hsla::from(rgba(0xee_f2_ff_ff)));
+    assert_eq!(palette.control_bg, Hsla::from(rgba(0x22_28_36_ff)));
+    assert_eq!(palette.control_border, Hsla::from(rgba(0x33_3c_52_ff)));
+    assert_eq!(palette.control_hover_bg, Hsla::from(rgba(0x2f_38_4d_ff)));
     // Gradient active tab keeps crisp blue accent for checkboxes/primary buttons
     assert_eq!(palette.accent_bg, UiPalette::dark().accent_bg);
     assert_eq!(palette.link, UiPalette::dark().link);
@@ -122,8 +122,8 @@ fn palette_inherits_solid_colors_from_stylesheet_and_keeps_accent_for_gradients(
     let light_sheet =
         parse_stylesheet("#root { background: #f8fafc; color: #0f172a; }").expect("light css");
     let light_palette = UiPalette::from_stylesheet(&light_sheet);
-    assert_eq!(light_palette.link, Hsla::from(rgba(0x2563ebff)));
-    assert_eq!(light_palette.link_hover, Hsla::from(rgba(0x1d4ed8ff)));
+    assert_eq!(light_palette.link, Hsla::from(rgba(0x25_63_eb_ff)));
+    assert_eq!(light_palette.link_hover, Hsla::from(rgba(0x1d_4e_d8_ff)));
 }
 
 #[test]
@@ -225,19 +225,20 @@ fn rotation_matrix_keeps_icon_center_stationary_and_rotates_quadrants() {
         let center = point(px(24.0), px(15.0));
         let m = icon_rotation_matrix(center, scale, std::f32::consts::FRAC_PI_2);
 
-        let cx_phys = 24.0 * scale;
-        let cy_phys = 15.0 * scale;
-        let (rx, ry) = apply(m, cx_phys, cy_phys);
+        let center_phys = (24.0 * scale, 15.0 * scale);
+        let (rx, ry) = apply(m, center_phys.0, center_phys.1);
         assert!(
-            (rx - cx_phys).abs() < 1e-3 && (ry - cy_phys).abs() < 1e-3,
-            "expected center ({cx_phys}, {cy_phys}) to stay fixed at scale {scale}, got ({rx}, {ry})"
+            (rx - center_phys.0).abs() < 1e-3 && (ry - center_phys.1).abs() < 1e-3,
+            "expected center ({}, {}) to stay fixed at scale {scale}, got ({rx}, {ry})",
+            center_phys.0,
+            center_phys.1
         );
 
         // 90 deg clockwise turns (cx + r, cy) -> (cx, cy + r).
         let r = 6.0 * scale;
-        let (qx, qy) = apply(m, cx_phys + r, cy_phys);
+        let (qx, qy) = apply(m, center_phys.0 + r, center_phys.1);
         assert!(
-            (qx - cx_phys).abs() < 1e-3 && (qy - (cy_phys + r)).abs() < 1e-3,
+            (qx - center_phys.0).abs() < 1e-3 && (qy - (center_phys.1 + r)).abs() < 1e-3,
             "expected right edge to rotate clockwise to bottom edge at scale {scale}, got ({qx}, {qy})"
         );
     }
@@ -250,17 +251,17 @@ fn app_icon_rasterizes_full_color_frameless_gradient_at_exact_dpi_and_caches_fra
     assert_eq!(icon.size_px(), 64.0);
 
     for (scale, expected_phys) in [(1.0_f32, 64_i32), (1.25, 80), (1.5, 96), (2.0, 128)] {
-        let rendered = icon
+        let frame_image = icon
             .rasterize(scale, &renderer)
             .unwrap_or_else(|| panic!("expected AppIcon frame at scale {scale}"));
-        let frame_size = rendered.size(0);
+        let frame_size = frame_image.size(0);
         assert_eq!(
             (i32::from(frame_size.width), i32::from(frame_size.height)),
             (expected_phys, expected_phys),
             "expected exact {expected_phys}x{expected_phys} physical pixels at scale {scale}"
         );
 
-        let bytes = rendered
+        let bytes = frame_image
             .as_bytes(0)
             .expect("expected BGRA pixel buffer for AppIcon");
         // Top-left corner of the frameless icon must remain transparent.
@@ -286,7 +287,7 @@ fn app_icon_rasterizes_full_color_frameless_gradient_at_exact_dpi_and_caches_fra
             .rasterize(scale, &renderer)
             .expect("expected cached AppIcon frame");
         assert!(
-            Arc::ptr_eq(&rendered, &cached),
+            Arc::ptr_eq(&frame_image, &cached),
             "expected repeated rasterize at scale {scale} to reuse cached RenderImage"
         );
     }
@@ -568,10 +569,10 @@ fn fluent_scrollbar_carets_span_full_9px_thumb_width_with_crisp_base() {
         let parsed = renderer
             .parse_svg(glyph.svg_bytes())
             .unwrap_or_else(|err| panic!("failed to parse {glyph:?}: {err}"));
-        let rendered = renderer
+        let frame_image = renderer
             .render_parsed(&parsed, target)
             .unwrap_or_else(|err| panic!("failed to render 9x9 {glyph:?}: {err}"));
-        let bytes = rendered
+        let bytes = frame_image
             .as_bytes(0)
             .unwrap_or_else(|| panic!("missing BGRA bytes for {glyph:?}"));
         let alpha_at = |x: usize, y: usize| -> u8 { bytes[(y * 9 + x) * 4 + 3] };
@@ -1162,30 +1163,32 @@ fn large_button_size_matches_select_trigger_height_radius_and_typography() {
     assert_eq!(lg.icon_px, 15.0);
 }
 
+fn make_test_mouse_click(
+    down_btn: gpui::MouseButton,
+    up_btn: gpui::MouseButton,
+    modifiers: gpui::Modifiers,
+) -> gpui::ClickEvent {
+    gpui::ClickEvent::Mouse(gpui::MouseClickEvent {
+        down: gpui::MouseDownEvent {
+            button: down_btn,
+            position: point(px(12.0), px(8.0)),
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        },
+        up: gpui::MouseUpEvent {
+            button: up_btn,
+            position: point(px(12.0), px(8.0)),
+            modifiers,
+            click_count: 1,
+        },
+    })
+}
+
 #[test]
 fn link_click_disposition_maps_primary_and_middle_clicks_and_rejects_non_middle_aux() {
-    use gpui::{
-        Bounds, ClickEvent, KeyboardButton, KeyboardClickEvent, Modifiers, MouseButton,
-        MouseClickEvent, MouseDownEvent, MouseUpEvent,
-    };
-
-    let make_mouse_click = |down_btn: MouseButton, up_btn: MouseButton, modifiers: Modifiers| {
-        ClickEvent::Mouse(MouseClickEvent {
-            down: MouseDownEvent {
-                button: down_btn,
-                position: point(px(12.0), px(8.0)),
-                modifiers,
-                click_count: 1,
-                first_mouse: false,
-            },
-            up: MouseUpEvent {
-                button: up_btn,
-                position: point(px(12.0), px(8.0)),
-                modifiers,
-                click_count: 1,
-            },
-        })
-    };
+    use gpui::{Bounds, ClickEvent, KeyboardButton, KeyboardClickEvent, Modifiers, MouseButton};
+    use vetra_core::LinkClickGesture;
 
     let plain = Modifiers::default();
     let ctrl = Modifiers {
@@ -1211,14 +1214,18 @@ fn link_click_disposition_maps_primary_and_middle_clicks_and_rejects_non_middle_
         ..plain
     };
 
-    assert_eq!(
-        LinkClickDisposition::from_primary_click(&make_mouse_click(
+    let primary = |mods| {
+        LinkClickDisposition::from_primary_click(&make_test_mouse_click(
             MouseButton::Left,
             MouseButton::Left,
-            plain
-        )),
-        LinkClickDisposition::Default
-    );
+            mods,
+        ))
+    };
+    let aux = |down, up, mods| {
+        LinkClickDisposition::from_aux_click(&make_test_mouse_click(down, up, mods))
+    };
+
+    assert_eq!(primary(plain), LinkClickDisposition::Default);
     assert_eq!(
         LinkClickDisposition::from_primary_click(&ClickEvent::Keyboard(KeyboardClickEvent {
             button: KeyboardButton::Enter,
@@ -1227,68 +1234,45 @@ fn link_click_disposition_maps_primary_and_middle_clicks_and_rejects_non_middle_
         LinkClickDisposition::Default
     );
     assert_eq!(
-        LinkClickDisposition::from_primary_click(&make_mouse_click(
-            MouseButton::Left,
-            MouseButton::Left,
-            ctrl
-        )),
-        LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::CtrlClick)
+        primary(ctrl),
+        LinkClickDisposition::Gesture(LinkClickGesture::CtrlClick)
     );
     assert_eq!(
-        LinkClickDisposition::from_primary_click(&make_mouse_click(
-            MouseButton::Left,
-            MouseButton::Left,
-            cmd
-        )),
-        LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::CtrlClick)
+        primary(cmd),
+        LinkClickDisposition::Gesture(LinkClickGesture::CtrlClick)
     );
     assert_eq!(
-        LinkClickDisposition::from_primary_click(&make_mouse_click(
-            MouseButton::Left,
-            MouseButton::Left,
-            ctrl_shift
-        )),
-        LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::CtrlShiftClick)
+        primary(ctrl_shift),
+        LinkClickDisposition::Gesture(LinkClickGesture::CtrlShiftClick)
     );
     assert_eq!(
-        LinkClickDisposition::from_primary_click(&make_mouse_click(
-            MouseButton::Left,
-            MouseButton::Left,
-            cmd_shift
-        )),
-        LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::CtrlShiftClick)
+        primary(cmd_shift),
+        LinkClickDisposition::Gesture(LinkClickGesture::CtrlShiftClick)
     );
     assert_eq!(
-        LinkClickDisposition::from_primary_click(&make_mouse_click(
-            MouseButton::Left,
-            MouseButton::Left,
-            shift
-        )),
-        LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::ShiftClick)
+        primary(shift),
+        LinkClickDisposition::Gesture(LinkClickGesture::ShiftClick)
     );
 
     // Middle-click -> MiddleClick; Shift + Middle-click -> ShiftMiddleClick.
     assert_eq!(
-        LinkClickDisposition::from_aux_click(&make_mouse_click(
-            MouseButton::Middle,
-            MouseButton::Middle,
-            plain
-        )),
-        Some(LinkClickDisposition::Gesture(
-            vetra_core::LinkClickGesture::MiddleClick
-        ))
+        aux(MouseButton::Middle, MouseButton::Middle, plain),
+        Some(LinkClickDisposition::Gesture(LinkClickGesture::MiddleClick))
     );
     assert_eq!(
-        LinkClickDisposition::from_aux_click(&make_mouse_click(
-            MouseButton::Middle,
-            MouseButton::Middle,
-            shift
-        )),
+        aux(MouseButton::Middle, MouseButton::Middle, shift),
         Some(LinkClickDisposition::Gesture(
-            vetra_core::LinkClickGesture::ShiftMiddleClick
+            LinkClickGesture::ShiftMiddleClick
         ))
     );
 
+    // Right-click or mismatched down/up buttons must be ignored.
+    assert_eq!(aux(MouseButton::Right, MouseButton::Right, plain), None);
+    assert_eq!(aux(MouseButton::Middle, MouseButton::Right, plain), None);
+}
+
+#[test]
+fn link_click_disposition_resolves_default_custom_and_unbound_bindings() {
     let defaults = vetra_core::LinkClickBindings::default();
     assert_eq!(
         LinkClickDisposition::Default.resolve_link_click(&defaults, None),
@@ -1318,24 +1302,6 @@ fn link_click_disposition_maps_primary_and_middle_clicks_and_rejects_non_middle_
         LinkClickDisposition::Gesture(vetra_core::LinkClickGesture::CtrlShiftClick)
             .resolve_link_click(&vivaldi, None),
         super::ResolvedLinkClick::Open(vetra_engine::OpenTabDisposition::NewWindow)
-    );
-
-    // Right-click or mismatched down/up buttons must be ignored.
-    assert_eq!(
-        LinkClickDisposition::from_aux_click(&make_mouse_click(
-            MouseButton::Right,
-            MouseButton::Right,
-            plain
-        )),
-        None
-    );
-    assert_eq!(
-        LinkClickDisposition::from_aux_click(&make_mouse_click(
-            MouseButton::Middle,
-            MouseButton::Right,
-            plain
-        )),
-        None
     );
 
     // Unbinding a modified gesture must resolve to `ResolvedLinkClick::Ignored` (never falling

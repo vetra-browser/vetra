@@ -17,6 +17,7 @@ pub struct ProfileShutdownGuard {
 }
 
 impl ProfileShutdownGuard {
+    #[must_use]
     pub fn acquire(profile_dir: &Path) -> Option<Self> {
         let _ = ensure_private_dir(profile_dir);
         let path = profile_dir.join(SHUTDOWN_LOCK_FILENAME);
@@ -49,6 +50,7 @@ impl Drop for ProfileShutdownGuard {
 /// Waits up to `timeout` if an exiting Vetra process currently holds [`ProfileShutdownGuard`] on
 /// `profile_dir`. Returns `true` when an in-progress shutdown was detected and waited on until it
 /// released, or `false` when no shutdown lock was active (or when `timeout` elapsed).
+#[must_use]
 pub fn wait_for_profile_shutdown(profile_dir: &Path, timeout: Duration) -> bool {
     let path = profile_dir.join(SHUTDOWN_LOCK_FILENAME);
     let Ok(file) = std::fs::OpenOptions::new().read(true).open(&path) else {
@@ -76,13 +78,17 @@ pub fn wait_for_profile_shutdown(profile_dir: &Path, timeout: Duration) -> bool 
                 let _ = file.unlock();
                 return true;
             }
-            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::WouldBlock) => {}
             Err(std::fs::TryLockError::Error(_)) => return true,
         }
     }
 }
 
 /// Ensures `dir` exists and restricts its permissions to owner-only (`0700`) on Unix.
+///
+/// # Errors
+///
+/// Returns an error if creating `dir` (or any missing parent directory) fails.
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -94,6 +100,10 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Restricts `path` permissions to owner read/write only (`0600`) on Unix.
+///
+/// # Errors
+///
+/// Returns an error on Unix if updating the file permissions on `path` fails.
 pub fn restrict_file_permissions(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -245,9 +255,9 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(80));
         drop(guard);
-        let (waited, elapsed) = waiter.join().expect("waiter join");
+        let (did_wait, elapsed) = waiter.join().expect("waiter join");
         assert!(
-            waited,
+            did_wait,
             "expected waiter to detect and wait for active shutdown guard"
         );
         assert!(

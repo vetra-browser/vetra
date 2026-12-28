@@ -152,7 +152,7 @@ fn m3_cubic_bezier_curves_are_monotonic_and_asymmetric() {
 
     let mut prev = 0.0;
     for i in 1..=20 {
-        let t = i as f32 / 20.0;
+        let t = vetra_core::num::i32_to_f32(i) / 20.0;
         let y = m3_emphasized_decelerate(t);
         assert!(y >= prev - 1e-4, "non-monotonic at t={t}: {y} < {prev}");
         prev = y;
@@ -161,7 +161,7 @@ fn m3_cubic_bezier_curves_are_monotonic_and_asymmetric() {
 
 #[test]
 fn transparent_to_solid_and_solid_to_gradient_interpolation_avoid_dark_halos_and_pops() {
-    let hover_bg: gpui::Hsla = rgba(0x3b82f6ff).into();
+    let hover_bg: gpui::Hsla = rgba(0x3b_82_f6_ff).into();
     let mid = lerp_optional_hsla(None, Some(hover_bg), 0.5).expect("interpolated color");
     assert!(
         (mid.a - 0.5).abs() < 0.02,
@@ -435,7 +435,7 @@ fn fullscreen_top_center_trigger_is_centered_and_strictly_inside_keep_zone() {
 
     // Every trigger point must be inside keep-zone so toast can never oscillate open/close.
     for x_step in 0..=192 {
-        let x = x_step as f32 * 10.0;
+        let x = vetra_core::num::i32_to_f32(x_step) * 10.0;
         for y in [-2.0_f32, 0.0, 3.0, 6.0] {
             if is_fullscreen_top_center_trigger(x, y, w, h, toast_w) {
                 assert!(

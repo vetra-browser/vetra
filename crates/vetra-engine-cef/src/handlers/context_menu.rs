@@ -97,10 +97,10 @@ fn resolve_subframe_state(
         return (false, String::new());
     }
     let trimmed_params = params_frame_url.trim();
-    let url = if !trimmed_params.is_empty() {
-        trimmed_params.to_string()
-    } else {
+    let url = if trimmed_params.is_empty() {
         cef_frame_url.trim().to_string()
+    } else {
+        trimmed_params.to_string()
     };
     (true, url)
 }
@@ -147,14 +147,12 @@ wrap_context_menu_handler! {
 
             let frame_id = frame
                 .as_ref()
-                .map(|f| CefString::from(&f.identifier()).to_string())
-                .unwrap_or_default();
+                .map_or_default(|f| CefString::from(&f.identifier()).to_string());
             let frame_is_main = frame.as_ref().map(|f| f.is_main() != 0);
             let cef_frame_url = frame
                 .as_ref()
                 .filter(|f| f.is_main() == 0)
-                .map(|f| CefString::from(&f.url()).to_string())
-                .unwrap_or_default();
+                .map_or_default(|f| CefString::from(&f.url()).to_string());
 
             let media_kind = match params.media_type() {
                 ContextMenuMediaType::IMAGE => PageContextMediaKind::Image,
@@ -272,14 +270,12 @@ wrap_context_menu_handler! {
                         .last_context_link_text
                         .remove(&self.tab_id)
                         .unwrap_or_default();
-                    let link_text = if !link_url.trim().is_empty() {
-                        if !captured_link_text.trim().is_empty() {
-                            captured_link_text
-                        } else {
-                            title_fallback
-                        }
-                    } else {
+                    let link_text = if link_url.trim().is_empty() {
                         String::new()
+                    } else if captured_link_text.trim().is_empty() {
+                        title_fallback
+                    } else {
+                        captured_link_text
                     };
                     let menu_id = state.alloc_context_menu_id();
                     let request = PageContextMenuRequest {

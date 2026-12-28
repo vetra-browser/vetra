@@ -516,6 +516,7 @@ fn truncate_confirm_label(raw: &str, max_chars: usize) -> String {
 impl Language {
     pub const ALL: &'static [Self] = &[Self::English, Self::Russian];
 
+    #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
             Self::English => "en",
@@ -523,6 +524,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub const fn autonym(self) -> &'static str {
         match self {
             Self::English => "English",
@@ -530,6 +532,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
         if trimmed.is_empty() {
@@ -542,6 +545,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub const fn strings(self) -> &'static UiStrings {
         match self {
             Self::English => &en::EN_STRINGS,
@@ -549,6 +553,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_history_date(self, day: u8, month: u8, year: i32, same_year: bool) -> String {
         let m_idx = usize::from(month.clamp(1, 12) - 1);
         let month_name = self.strings().history_months[m_idx];
@@ -570,6 +575,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_shortcut_conflict(self, shortcut_display: &str, action_title: &str) -> String {
         match self {
             Self::English => {
@@ -581,6 +587,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_fullscreen_key_prefix(self, key_display: Option<&str>) -> String {
         let s = self.strings();
         match key_display {
@@ -592,6 +599,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_history_selected_count(self, count: usize) -> String {
         match self {
             Self::English => format!("Selected: {count}"),
@@ -599,6 +607,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_window_with_tabs(self, count: usize) -> String {
         match self {
             Self::English => {
@@ -624,6 +633,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_history_entries_count(self, count: usize) -> String {
         match self {
             Self::English => {
@@ -640,6 +650,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_history_show_more(self, remaining: usize) -> String {
         match self {
             Self::English => format!("Show more ({remaining} left)"),
@@ -647,6 +658,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_js_dialog_host_title(self, host: &str) -> String {
         match self {
             Self::English => format!("{host} says"),
@@ -654,6 +666,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_page_menu_search_web(self, engine: crate::SearchEngine, snippet: &str) -> String {
         match self {
             Self::English => {
@@ -666,6 +679,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_page_menu_search_web_entry(
         self,
         entry: &crate::SearchEngineEntry,
@@ -685,6 +699,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_search_engine_duplicate_keyword(
         self,
         keyword: &str,
@@ -700,6 +715,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_search_engine_delete_confirm_message(
         self,
         engine_name: &str,
@@ -727,6 +743,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_page_menu_go_to_url(self, snippet: &str) -> String {
         match self {
             Self::English => format!("Go to {snippet}"),
@@ -734,6 +751,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_history_clear_confirm_message(self, range_label: &str, count: usize) -> String {
         match self {
             Self::English => {
@@ -747,6 +765,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_history_delete_selected_confirm_message(self, count: usize) -> String {
         match self {
             Self::English => {
@@ -760,6 +779,7 @@ impl Language {
         }
     }
 
+    #[must_use]
     pub fn format_history_retention_confirm_message(self, is_never: bool, count: usize) -> String {
         match self {
             Self::English => {
@@ -904,10 +924,22 @@ mod tests {
         }
     }
 
+    fn assert_no_cyrillic(fields: &[&str]) {
+        for &field in fields {
+            assert_ne!(field, "");
+            assert!(
+                !field
+                    .chars()
+                    .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
+                "unexpected Cyrillic in English string: {field:?}"
+            );
+        }
+    }
+
     #[test]
-    fn english_strings_contain_no_cyrillic() {
+    fn english_chrome_and_settings_strings_contain_no_cyrillic() {
         let s = Language::English.strings();
-        let fields = [
+        assert_no_cyrillic(&[
             s.new_tab,
             s.address_placeholder,
             s.menu_new_window,
@@ -962,6 +994,41 @@ mod tests {
             s.settings_shortcut_recording,
             s.settings_shortcut_replace,
             s.settings_shortcut_cancel,
+            s.fullscreen_exit_click_prefix,
+            s.settings_file_label,
+            s.about_subtitle,
+            s.about_version_label,
+            s.about_author_label,
+            s.about_engine_label,
+            s.about_license_label,
+            s.about_profile_label,
+            s.about_credits_link,
+            s.credits_tab_title,
+            s.credits_title,
+            s.credits_subtitle,
+            s.credits_section_core,
+            s.credits_section_all_libraries,
+            s.credits_show_license,
+            s.credits_cef_source_prefix,
+            s.credits_cef_upstream_prefix,
+            s.credits_cef_license_link,
+            s.credits_chromium_credits_link,
+            s.credits_chromium_note,
+            s.credits_all_rust_crates_prefix,
+            s.credits_standard_licenses_title,
+            s.stub_viewport_hint,
+            s.fullscreen_exit_f11_prefix,
+            s.fullscreen_exit_esc_prefix,
+            s.fullscreen_exit_action,
+            s.fullscreen_exit_suffix,
+        ]);
+        assert_no_cyrillic(&s.history_months);
+    }
+
+    #[test]
+    fn english_shortcuts_and_tab_menu_strings_contain_no_cyrillic() {
+        let s = Language::English.strings();
+        assert_no_cyrillic(&[
             s.shortcut_new_tab,
             s.shortcut_new_tab_left,
             s.shortcut_new_tab_right,
@@ -1003,33 +1070,6 @@ mod tests {
             s.shortcut_select_tab_7,
             s.shortcut_select_tab_8,
             s.shortcut_select_last_tab,
-            s.fullscreen_exit_click_prefix,
-            s.settings_file_label,
-            s.about_subtitle,
-            s.about_version_label,
-            s.about_author_label,
-            s.about_engine_label,
-            s.about_license_label,
-            s.about_profile_label,
-            s.about_credits_link,
-            s.credits_tab_title,
-            s.credits_title,
-            s.credits_subtitle,
-            s.credits_section_core,
-            s.credits_section_all_libraries,
-            s.credits_show_license,
-            s.credits_cef_source_prefix,
-            s.credits_cef_upstream_prefix,
-            s.credits_cef_license_link,
-            s.credits_chromium_credits_link,
-            s.credits_chromium_note,
-            s.credits_all_rust_crates_prefix,
-            s.credits_standard_licenses_title,
-            s.stub_viewport_hint,
-            s.fullscreen_exit_f11_prefix,
-            s.fullscreen_exit_esc_prefix,
-            s.fullscreen_exit_action,
-            s.fullscreen_exit_suffix,
             s.settings_auto_load_unloaded_tabs_title,
             s.settings_auto_load_unloaded_tabs_description,
             s.settings_idle_unload_title,
@@ -1073,25 +1113,13 @@ mod tests {
             s.builtin_key_escape_badge,
             s.builtin_key_scroll_title,
             s.builtin_key_scroll_badge,
-            s.tab_menu_new_tab_right,
-            s.tab_menu_reload,
-            s.toolbar_menu_reload_ignore_cache,
-            s.tab_menu_duplicate,
-            s.tab_menu_copy_url,
-            s.tab_menu_move,
-            s.tab_menu_move_left,
-            s.tab_menu_move_right,
-            s.tab_menu_move_to_beginning,
-            s.tab_menu_move_to_end,
-            s.tab_menu_move_to_new_window,
-            s.tab_menu_unload,
-            s.tab_menu_unload_others,
-            s.tab_menu_close,
-            s.tab_menu_close_others,
-            s.tab_menu_close_right,
-            s.tab_menu_reopen_closed,
-            s.unloaded_tab_description,
-            s.unloaded_tab_load_button,
+        ]);
+    }
+
+    #[test]
+    fn english_search_and_history_strings_contain_no_cyrillic() {
+        let s = Language::English.strings();
+        assert_no_cyrillic(&[
             s.settings_history_retention_title,
             s.settings_history_retention_description,
             s.settings_section_search,
@@ -1161,6 +1189,32 @@ mod tests {
             s.history_delete_confirm_title,
             s.history_clear_selection,
             s.history_show_more,
+        ]);
+    }
+
+    #[test]
+    fn english_page_menu_and_zoom_strings_contain_no_cyrillic() {
+        let s = Language::English.strings();
+        assert_no_cyrillic(&[
+            s.tab_menu_new_tab_right,
+            s.tab_menu_reload,
+            s.toolbar_menu_reload_ignore_cache,
+            s.tab_menu_duplicate,
+            s.tab_menu_copy_url,
+            s.tab_menu_move,
+            s.tab_menu_move_left,
+            s.tab_menu_move_right,
+            s.tab_menu_move_to_beginning,
+            s.tab_menu_move_to_end,
+            s.tab_menu_move_to_new_window,
+            s.tab_menu_unload,
+            s.tab_menu_unload_others,
+            s.tab_menu_close,
+            s.tab_menu_close_others,
+            s.tab_menu_close_right,
+            s.tab_menu_reopen_closed,
+            s.unloaded_tab_description,
+            s.unloaded_tab_load_button,
             s.page_menu_back,
             s.page_menu_forward,
             s.page_menu_reload,
@@ -1224,16 +1278,7 @@ mod tests {
             s.sites_default_zoom_title,
             s.sites_default_zoom_description,
             s.sites_page_zoom_label,
-        ];
-        for field in fields.into_iter().chain(s.history_months) {
-            assert_ne!(field, "");
-            assert!(
-                !field
-                    .chars()
-                    .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
-                "unexpected Cyrillic in English string: {field:?}"
-            );
-        }
+        ]);
     }
 
     #[test]

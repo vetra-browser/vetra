@@ -138,7 +138,10 @@ pub struct PageContextMenuView {
 }
 
 impl PageContextMenuView {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "popup view constructor receives flat menu entries, palette, and callbacks"
+    )]
     pub fn new(
         palette: &UiPalette,
         entries: Vec<PageMenuEntrySpec>,

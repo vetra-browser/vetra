@@ -26,16 +26,16 @@ unsafe extern "system" fn dimming_scrim_wndproc(
     };
 
     match msg {
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+        WM_MOUSEACTIVATE => vetra_core::num::u32_to_isize(MA_NOACTIVATE),
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
-            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
             if !hdc.is_null() {
                 let brush = unsafe { GetStockObject(BLACK_BRUSH) };
                 unsafe {
-                    FillRect(hdc, &ps.rcPaint, brush);
-                    EndPaint(hwnd, &ps);
+                    FillRect(hdc, &raw const ps.rcPaint, brush);
+                    EndPaint(hwnd, &raw const ps);
                 }
             }
             0
@@ -73,7 +73,7 @@ pub(crate) fn ensure_dimming_scrim_hwnd(
             let class_name: Vec<u16> = "VetraDimmingScrim\0".encode_utf16().collect();
             let arrow_cursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
             let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                cbSize: vetra_core::num::usize_to_u32(std::mem::size_of::<WNDCLASSEXW>()),
                 style: 0,
                 lpfnWndProc: Some(dimming_scrim_wndproc),
                 cbClsExtra: 0,
@@ -86,7 +86,7 @@ pub(crate) fn ensure_dimming_scrim_hwnd(
                 lpszClassName: class_name.as_ptr(),
                 hIconSm: std::ptr::null_mut(),
             };
-            let _ = RegisterClassExW(&wc);
+            let _ = RegisterClassExW(&raw const wc);
             let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
             if input == DimmingScrimInput::PassThrough {
                 ex_style |= WS_EX_TRANSPARENT;
@@ -113,21 +113,21 @@ pub(crate) fn ensure_dimming_scrim_hwnd(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE as u32,
                 (&raw const corner_pref).cast(),
-                std::mem::size_of::<u32>() as u32,
+                vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
             );
             let nc_policy = DWMNCRP_DISABLED as u32;
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_NCRENDERING_POLICY as u32,
                 (&raw const nc_policy).cast(),
-                std::mem::size_of::<u32>() as u32,
+                vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
             );
             let border_none = DWMWA_COLOR_NONE;
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR as u32,
                 (&raw const border_none).cast(),
-                std::mem::size_of::<u32>() as u32,
+                vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
             );
             hwnd as usize
         }
@@ -215,9 +215,9 @@ pub(crate) fn compute_modal_scrim_geometry(
             .max((ext.left + ext.width) - (client_rect.left + client_rect.width))
             .max((ext.top + ext.height) - (client_rect.top + client_rect.height));
         let border_px = if inferred_border > 0 {
-            inferred_border.min((4.0 * s).ceil() as i32)
+            inferred_border.min(vetra_core::num::f32_to_i32((4.0 * s).ceil()))
         } else {
-            s.round().max(1.0) as i32
+            vetra_core::num::f32_to_i32(s.round().max(1.0))
         };
         let left = client_rect.left.max(ext.left + border_px);
         let top = client_rect.top.max(ext.top + border_px);
@@ -225,7 +225,7 @@ pub(crate) fn compute_modal_scrim_geometry(
         let bottom = (client_rect.top + client_rect.height).min(ext.top + ext.height - border_px);
         let rect = fullscreen_anim::PhysicalRect::from_ltrb(left, top, right, bottom)
             .unwrap_or(client_rect);
-        let inner_radius = (outer_radius - border_px as f32).max(0.0);
+        let inner_radius = (outer_radius - vetra_core::num::i32_to_f32(border_px)).max(0.0);
         ModalScrimGeometry {
             rect,
             top_radius_px: if system_window_frame {
@@ -236,7 +236,7 @@ pub(crate) fn compute_modal_scrim_geometry(
             bottom_radius_px: inner_radius,
         }
     } else {
-        let border_px = s.round().max(1.0) as i32;
+        let border_px = vetra_core::num::f32_to_i32(s.round().max(1.0));
         let top = if system_window_frame {
             client_rect.top
         } else {
@@ -249,7 +249,7 @@ pub(crate) fn compute_modal_scrim_geometry(
             client_rect.top + client_rect.height,
         )
         .unwrap_or(client_rect);
-        let inner_radius = (outer_radius - border_px as f32).max(0.0);
+        let inner_radius = (outer_radius - vetra_core::num::i32_to_f32(border_px)).max(0.0);
         ModalScrimGeometry {
             rect,
             top_radius_px: if system_window_frame {
@@ -275,8 +275,8 @@ pub(crate) fn fill_rounded_scrim_premultiplied_bgra(
         return;
     }
     let buf = &mut buf[..total];
-    let solid = (alpha as u32) << 24;
-    let max_r = 0.5 * (width.min(height) as f32);
+    let solid = u32::from(alpha) << 24;
+    let max_r = 0.5 * vetra_core::num::usize_to_f32(width.min(height));
     let r_top = top_radius_px.clamp(0.0, max_r);
     let r_bot = bottom_radius_px.clamp(0.0, max_r);
     if r_top <= 0.01 && r_bot <= 0.01 {
@@ -289,34 +289,36 @@ pub(crate) fn fill_rounded_scrim_premultiplied_bgra(
         if r <= 0.01 || dist_y >= r {
             return;
         }
-        let cols = (r.ceil() as usize).min(width / 2 + 1).min(width);
+        let cols = vetra_core::num::f32_to_usize(r.ceil())
+            .min(width / 2 + 1)
+            .min(width);
         let dy = r - dist_y;
         for i in 0..cols {
-            let dist_x = i as f32 + 0.5;
+            let dist_x = vetra_core::num::usize_to_f32(i) + 0.5;
             if dist_x < r {
                 let d = (r - dist_x).hypot(dy);
                 let cov = (r + 0.5 - d).clamp(0.0, 1.0);
-                let a = (alpha as f32 * cov).round() as u8;
-                let px_val = (a as u32) << 24;
+                let a = vetra_core::num::f32_to_u8((f32::from(alpha) * cov).round());
+                let px_val = u32::from(a) << 24;
                 row[i] = px_val;
                 row[width - 1 - i] = px_val;
             }
         }
     };
 
-    let top_rows = (r_top.ceil() as usize).min(height);
-    let bot_rows = (r_bot.ceil() as usize).min(height.saturating_sub(top_rows));
+    let top_rows = vetra_core::num::f32_to_usize(r_top.ceil()).min(height);
+    let bot_rows = vetra_core::num::f32_to_usize(r_bot.ceil()).min(height.saturating_sub(top_rows));
     let mid_end = height - bot_rows;
     if top_rows < mid_end {
         buf[top_rows * width..mid_end * width].fill(solid);
     }
     for y in 0..top_rows {
         let row = &mut buf[y * width..(y + 1) * width];
-        paint_corner_row(row, y as f32 + 0.5, r_top);
+        paint_corner_row(row, vetra_core::num::usize_to_f32(y) + 0.5, r_top);
     }
     for y in mid_end..height {
         let row = &mut buf[y * width..(y + 1) * width];
-        let dist_from_bottom = (height - 1 - y) as f32 + 0.5;
+        let dist_from_bottom = vetra_core::num::usize_to_f32(height - 1 - y) + 0.5;
         paint_corner_row(row, dist_from_bottom, r_bot);
     }
 }
@@ -348,7 +350,7 @@ pub(crate) fn query_modal_scrim_geometry(
                         right: 0,
                         bottom: 0,
                     };
-                    let client_rect = if GetClientRect(hwnd, &mut rc) != 0 {
+                    let client_rect = if GetClientRect(hwnd, &raw mut rc) != 0 {
                         let mut tl = POINT {
                             x: rc.left,
                             y: rc.top,
@@ -357,7 +359,8 @@ pub(crate) fn query_modal_scrim_geometry(
                             x: rc.right,
                             y: rc.bottom,
                         };
-                        if ClientToScreen(hwnd, &mut tl) != 0 && ClientToScreen(hwnd, &mut br) != 0
+                        if ClientToScreen(hwnd, &raw mut tl) != 0
+                            && ClientToScreen(hwnd, &raw mut br) != 0
                         {
                             fullscreen_anim::PhysicalRect::from_ltrb(tl.x, tl.y, br.x, br.y)
                                 .unwrap_or(fallback_rect)
@@ -378,7 +381,7 @@ pub(crate) fn query_modal_scrim_geometry(
                         hwnd,
                         DWMWA_EXTENDED_FRAME_BOUNDS as u32,
                         (&raw mut ext_rc).cast(),
-                        std::mem::size_of::<RECT>() as u32,
+                        vetra_core::num::usize_to_u32(std::mem::size_of::<RECT>()),
                     ) == 0
                     {
                         fullscreen_anim::PhysicalRect::from_ltrb(
@@ -425,6 +428,99 @@ pub(crate) fn present_dimming_scrim_hwnd(
     present_dimming_scrim_hwnd_with_factor(scrim_hwnd_raw, geom, alpha, 255, background_test);
 }
 
+#[cfg(target_os = "windows")]
+unsafe fn render_scrim_dib_and_present(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    screen_dc: windows_sys::Win32::Graphics::Gdi::HDC,
+    mem_dc: windows_sys::Win32::Graphics::Gdi::HDC,
+    geom: ModalScrimGeometry,
+    alpha: u8,
+    factor_alpha: u8,
+) {
+    use windows_sys::Win32::Foundation::{POINT, SIZE};
+    use windows_sys::Win32::Graphics::Gdi::{
+        AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+        CreateDIBSection, DIB_RGB_COLORS, DeleteObject, SelectObject,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ULW_ALPHA,
+        UpdateLayeredWindow,
+    };
+
+    unsafe {
+        let w = geom.rect.width.max(1);
+        let h = geom.rect.height.max(1);
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize =
+            vetra_core::num::usize_to_u32(std::mem::size_of::<BITMAPINFOHEADER>());
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h; // top-down DIB
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(
+            screen_dc,
+            &raw const bmi,
+            DIB_RGB_COLORS,
+            &raw mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if dib.is_null() {
+            return;
+        }
+        if !bits.is_null() {
+            let old_obj = SelectObject(mem_dc, dib.cast());
+            let pixel_len =
+                vetra_core::num::i32_to_usize(w).saturating_mul(vetra_core::num::i32_to_usize(h));
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixel_len);
+            fill_rounded_scrim_premultiplied_bgra(
+                pixels,
+                vetra_core::num::i32_to_usize(w),
+                vetra_core::num::i32_to_usize(h),
+                geom.top_radius_px,
+                geom.bottom_radius_px,
+                alpha,
+            );
+            let pt_dst = POINT {
+                x: geom.rect.left,
+                y: geom.rect.top,
+            };
+            let size = SIZE { cx: w, cy: h };
+            let pt_src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: vetra_core::num::u32_to_u8(AC_SRC_OVER),
+                BlendFlags: 0,
+                SourceConstantAlpha: factor_alpha,
+                AlphaFormat: vetra_core::num::u32_to_u8(AC_SRC_ALPHA),
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                &raw const pt_dst,
+                &raw const size,
+                mem_dc,
+                &raw const pt_src,
+                0,
+                &raw const blend,
+                ULW_ALPHA,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SelectObject(mem_dc, old_obj);
+        }
+        let _ = DeleteObject(dib.cast());
+    }
+}
+
 pub(crate) fn present_dimming_scrim_hwnd_with_factor(
     scrim_hwnd_raw: usize,
     geom: ModalScrimGeometry,
@@ -434,15 +530,10 @@ pub(crate) fn present_dimming_scrim_hwnd_with_factor(
 ) {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
-        use windows_sys::Win32::Graphics::Gdi::{
-            AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-            CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-            ReleaseDC, SelectObject,
-        };
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            HWND_BOTTOM, HWND_TOP, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_SHOWWINDOW, SetWindowPos, ULW_ALPHA, UpdateLayeredWindow,
+            HWND_BOTTOM, IsWindow, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
         };
 
         if scrim_hwnd_raw == 0 {
@@ -466,75 +557,15 @@ pub(crate) fn present_dimming_scrim_hwnd_with_factor(
                 return;
             }
 
-            let w = geom.rect.width.max(1);
-            let h = geom.rect.height.max(1);
             let screen_dc = GetDC(std::ptr::null_mut());
             if screen_dc.is_null() {
                 return;
             }
             let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
-                return;
+            if !mem_dc.is_null() {
+                render_scrim_dib_and_present(hwnd, screen_dc, mem_dc, geom, alpha, factor_alpha);
+                let _ = DeleteDC(mem_dc);
             }
-            let mut bmi: BITMAPINFO = std::mem::zeroed();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = w;
-            bmi.bmiHeader.biHeight = -h; // top-down DIB
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let dib = CreateDIBSection(
-                screen_dc,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits,
-                std::ptr::null_mut(),
-                0,
-            );
-            if !dib.is_null() && !bits.is_null() {
-                let old_obj = SelectObject(mem_dc, dib.cast());
-                let pixel_len = (w as usize).saturating_mul(h as usize);
-                let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixel_len);
-                fill_rounded_scrim_premultiplied_bgra(
-                    pixels,
-                    w as usize,
-                    h as usize,
-                    geom.top_radius_px,
-                    geom.bottom_radius_px,
-                    alpha,
-                );
-                let pt_dst = POINT {
-                    x: geom.rect.left,
-                    y: geom.rect.top,
-                };
-                let size = SIZE { cx: w, cy: h };
-                let pt_src = POINT { x: 0, y: 0 };
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: factor_alpha,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                let _ = UpdateLayeredWindow(
-                    hwnd, screen_dc, &pt_dst, &size, mem_dc, &pt_src, 0, &blend, ULW_ALPHA,
-                );
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_TOP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
-                let _ = SelectObject(mem_dc, old_obj);
-                let _ = DeleteObject(dib.cast());
-            } else if !dib.is_null() {
-                let _ = DeleteObject(dib.cast());
-            }
-            let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
         }
     }
@@ -564,10 +595,10 @@ pub(crate) fn set_dimming_scrim_opacity_factor(
                 return false;
             }
             let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
+                BlendOp: vetra_core::num::u32_to_u8(AC_SRC_OVER),
                 BlendFlags: 0,
                 SourceConstantAlpha: factor_alpha,
-                AlphaFormat: AC_SRC_ALPHA as u8,
+                AlphaFormat: vetra_core::num::u32_to_u8(AC_SRC_ALPHA),
             };
             UpdateLayeredWindow(
                 hwnd,
@@ -577,7 +608,7 @@ pub(crate) fn set_dimming_scrim_opacity_factor(
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 0,
-                &blend,
+                &raw const blend,
                 ULW_ALPHA,
             ) != 0
         }
@@ -601,7 +632,7 @@ pub(crate) fn set_dimming_scrim_passthrough(scrim_hwnd_raw: usize) {
         unsafe {
             if IsWindow(hwnd) != 0 {
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let next = ex | (WS_EX_TRANSPARENT as isize);
+                let next = ex | vetra_core::num::u32_to_isize(WS_EX_TRANSPARENT);
                 if next != ex {
                     let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
                 }
@@ -624,7 +655,7 @@ pub(crate) fn set_dimming_scrim_blocking(scrim_hwnd_raw: usize) {
         unsafe {
             if IsWindow(hwnd) != 0 {
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let next = ex & !(WS_EX_TRANSPARENT as isize);
+                let next = ex & !vetra_core::num::u32_to_isize(WS_EX_TRANSPARENT);
                 if next != ex {
                     let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
                 }

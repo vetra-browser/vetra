@@ -96,7 +96,10 @@ pub struct FullscreenToastView {
 }
 
 impl FullscreenToastView {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "toast view constructor receives flat copy, geometry, palette, and callbacks"
+    )]
     pub fn new(
         palette: &UiPalette,
         language: Language,
@@ -279,14 +282,7 @@ impl FullscreenToastView {
             (self.on_exit_fullscreen)(cx);
         }
     }
-}
-
-impl Render for FullscreenToastView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        sync_window_hover_state(window, cx);
-        if !self.focus_handle.is_focused(window) {
-            self.focus_handle.focus(window, cx);
-        }
+    fn step_toast_motion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
         let reduce_motion = cx.reduce_motion();
         let pinned = self.cursor_in_keep_zone || window.is_window_hovered();
@@ -306,44 +302,55 @@ impl Render for FullscreenToastView {
                 })
                 .detach();
             }
-        } else {
-            let phase_q = (phase * 2000.0).round() as i32;
-            if self.last_applied_phase_q != Some(phase_q) {
-                self.last_applied_phase_q = Some(phase_q);
-                let toast_hwnd = self.toast_hwnd_raw;
-                let parent_hwnd = self.parent_hwnd_raw;
-                let width_px = self.width_logical_px;
-                let scale = self.scale_factor;
-                cx.foreground_executor()
-                    .spawn(async move {
-                        sync_fullscreen_toast_hwnd(
-                            toast_hwnd,
-                            parent_hwnd,
-                            width_px,
-                            FULLSCREEN_TOAST_HEIGHT,
-                            phase,
-                            FULLSCREEN_TOAST_TOP_OFFSET_PX,
-                            scale,
-                            false,
-                        );
-                    })
-                    .detach();
-            }
-
-            if animating {
-                window.request_animation_frame();
-            } else if let Some(deadline) = self.motion.auto_hide_deadline()
-                && self.hold_wake_deadline != Some(deadline)
-            {
-                self.hold_wake_deadline = Some(deadline);
-                let wait = deadline.saturating_duration_since(now) + Duration::from_millis(8);
-                let timer = cx.background_executor().timer(wait);
-                self.hold_timer = Some(cx.spawn(async move |this, cx| {
-                    timer.await;
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                }));
-            }
+            return;
         }
+
+        let phase_q = vetra_core::num::f32_to_i32((phase * 2000.0).round());
+        if self.last_applied_phase_q != Some(phase_q) {
+            self.last_applied_phase_q = Some(phase_q);
+            let toast_hwnd = self.toast_hwnd_raw;
+            let parent_hwnd = self.parent_hwnd_raw;
+            let width_px = self.width_logical_px;
+            let scale = self.scale_factor;
+            cx.foreground_executor()
+                .spawn(async move {
+                    sync_fullscreen_toast_hwnd(
+                        toast_hwnd,
+                        parent_hwnd,
+                        width_px,
+                        FULLSCREEN_TOAST_HEIGHT,
+                        phase,
+                        FULLSCREEN_TOAST_TOP_OFFSET_PX,
+                        scale,
+                        false,
+                    );
+                })
+                .detach();
+        }
+
+        if animating {
+            window.request_animation_frame();
+        } else if let Some(deadline) = self.motion.auto_hide_deadline()
+            && self.hold_wake_deadline != Some(deadline)
+        {
+            self.hold_wake_deadline = Some(deadline);
+            let wait = deadline.saturating_duration_since(now) + Duration::from_millis(8);
+            let timer = cx.background_executor().timer(wait);
+            self.hold_timer = Some(cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }));
+        }
+    }
+}
+
+impl Render for FullscreenToastView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
+        if !self.focus_handle.is_focused(window) {
+            self.focus_handle.focus(window, cx);
+        }
+        self.step_toast_motion(window, cx);
 
         let p = self.palette;
         let copy = fullscreen_toast_copy(

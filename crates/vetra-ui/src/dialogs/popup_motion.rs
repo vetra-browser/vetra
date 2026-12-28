@@ -67,14 +67,14 @@ impl PopupWindowMotion {
 
     pub(super) fn set_anchor_and_size(
         &mut self,
-        target_x_px: i32,
-        target_y_px: i32,
+        target_left_px: i32,
+        target_top_px: i32,
         width_logical: f32,
         height_logical: f32,
         scale_factor: f32,
     ) {
-        self.target_x_px = target_x_px;
-        self.target_y_px = target_y_px;
+        self.target_x_px = target_left_px;
+        self.target_y_px = target_top_px;
         self.width_logical = width_logical;
         self.height_logical = height_logical;
         if scale_factor.is_finite() && scale_factor > 0.01 {
@@ -86,29 +86,31 @@ impl PopupWindowMotion {
     fn current_rect_px(&self) -> (i32, i32, i32, i32) {
         let phase = self.state.opacity();
         let slide_px = if self.state.animations_enabled() {
-            -((1.0 - phase) * self.slide_offset_px * self.scale_factor).round() as i32
+            -vetra_core::num::f32_to_i32(
+                ((1.0 - phase) * self.slide_offset_px * self.scale_factor).round(),
+            )
         } else {
             0
         };
         (
             self.target_x_px,
             self.target_y_px + slide_px,
-            (self.width_logical * self.scale_factor).round().max(1.0) as i32,
-            (self.height_logical * self.scale_factor).round().max(1.0) as i32,
+            vetra_core::num::f32_to_i32((self.width_logical * self.scale_factor).round().max(1.0)),
+            vetra_core::num::f32_to_i32((self.height_logical * self.scale_factor).round().max(1.0)),
         )
     }
 
     pub(super) fn begin_enter<V: 'static>(
         &mut self,
         popup_hwnd: usize,
-        target_x_px: i32,
-        target_y_px: i32,
+        target_left_px: i32,
+        target_top_px: i32,
         scale_factor: f32,
         cx: &mut Context<V>,
     ) {
         self.popup_hwnd = popup_hwnd;
-        self.target_x_px = target_x_px;
-        self.target_y_px = target_y_px;
+        self.target_x_px = target_left_px;
+        self.target_y_px = target_top_px;
         self.scale_factor = if scale_factor.is_finite() && scale_factor > 0.01 {
             scale_factor
         } else {

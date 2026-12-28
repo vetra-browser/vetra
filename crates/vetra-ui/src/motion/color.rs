@@ -5,6 +5,7 @@ use crate::style_bridge::{to_gpui_bg, to_hsla};
 
 /// Interpolates two `Hsla` colors in RGBA space while preserving visible RGB channels when
 /// transitioning from/to fully transparent colors (eliminating dark halos on ghost controls).
+#[must_use]
 pub fn lerp_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
     let t = t.clamp(0.0, 1.0);
     if from == to || t <= 0.0 {
@@ -48,6 +49,7 @@ pub fn lerp_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
 }
 
 /// Interpolates optional `Hsla` values, fading alpha cleanly when one side is `None` (transparent).
+#[must_use]
 pub fn lerp_optional_hsla(from: Option<Hsla>, to: Option<Hsla>, t: f32) -> Option<Hsla> {
     let t = t.clamp(0.0, 1.0);
     match (from, to) {
@@ -71,6 +73,7 @@ pub fn lerp_optional_hsla(from: Option<Hsla>, to: Option<Hsla>, t: f32) -> Optio
 }
 
 /// Applies a subtle tactile press-state lightness/alpha shift (`press_t` in `0.0..=1.0`).
+#[must_use]
 pub fn apply_press_tint(color: Hsla, press_t: f32) -> Hsla {
     let p = press_t.clamp(0.0, 1.0);
     if p <= 1e-3 {
@@ -87,16 +90,14 @@ pub fn apply_press_tint(color: Hsla, press_t: f32) -> Hsla {
 }
 
 fn gradient_endpoints(grad: &LinearGradient) -> ((Hsla, f32), (Hsla, f32)) {
-    let first = grad
-        .stops
-        .first()
-        .map(|s| (to_hsla(s.color), s.position))
-        .unwrap_or_else(|| (to_hsla(Color::rgb(32, 36, 48)), 0.0));
-    let last = grad
-        .stops
-        .last()
-        .map(|s| (to_hsla(s.color), s.position))
-        .unwrap_or_else(|| (to_hsla(Color::rgb(24, 28, 38)), 1.0));
+    let first = grad.stops.first().map_or_else(
+        || (to_hsla(Color::rgb(32, 36, 48)), 0.0),
+        |s| (to_hsla(s.color), s.position),
+    );
+    let last = grad.stops.last().map_or_else(
+        || (to_hsla(Color::rgb(24, 28, 38)), 1.0),
+        |s| (to_hsla(s.color), s.position),
+    );
     (first, last)
 }
 

@@ -11,7 +11,7 @@ use vetra_core::{
 };
 
 /// Platform- and engine-agnostic contract between Vetra UI/core and any
-/// rendering backend (CEF/Blink, Servo, WebView2, etc.).
+/// rendering backend (CEF/Blink, Servo, `WebView2`, etc.).
 ///
 /// Methods take `&self` (interior mutability) so re-entrant Win32/OS callbacks
 /// fired during `tick()` or window positioning never conflict with a UI-side
@@ -28,6 +28,10 @@ pub trait WebEngine {
     }
 
     /// Attaches the engine to the host window (e.g. Win32 HWND on Windows).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot attach to the host window.
     fn attach_host(
         &self,
         handle: RawWindowHandle,
@@ -35,6 +39,10 @@ pub trait WebEngine {
     ) -> Result<(), EngineError>;
 
     /// Attaches a specific host window (`host_id`) for multi-window engines.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot attach to `host_id`.
     fn attach_host_for(
         &self,
         host_id: EngineHostId,
@@ -47,6 +55,10 @@ pub trait WebEngine {
 
     /// Detaches a host window and closes all live web views owned by it without shutting down
     /// the shared engine process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend fails to detach `host_id` or close its web views.
     fn detach_host(&self, host_id: EngineHostId) -> Result<(), EngineError> {
         let _ = host_id;
         Ok(())
@@ -59,9 +71,18 @@ pub trait WebEngine {
     }
 
     /// Ensures a live web view exists for `tab_id` and navigates it if newly created.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot create or navigate the web view for `tab_id`.
     fn ensure_tab_loaded(&self, tab_id: TabId, initial_url: &str) -> Result<(), EngineError>;
 
     /// Ensures a live web view exists for `tab_id` attached to `host_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot create or attach the web view for `tab_id` on
+    /// `host_id`.
     fn ensure_tab_loaded_for(
         &self,
         host_id: EngineHostId,
@@ -74,9 +95,17 @@ pub trait WebEngine {
 
     /// Shows `tab_id` in the host viewport and hides other live tabs.
     /// Passing `None` hides all web views (e.g. when a native internal tab is active).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend fails to update tab visibility.
     fn set_active_tab(&self, tab_id: Option<TabId>) -> Result<(), EngineError>;
 
     /// Shows `tab_id` in `host_id`'s viewport and hides other live tabs in that host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend fails to update tab visibility in `host_id`.
     fn set_active_tab_for(
         &self,
         host_id: EngineHostId,
@@ -87,9 +116,18 @@ pub trait WebEngine {
     }
 
     /// Updates the viewport rectangle of the active web view inside the host window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend fails to resize or reposition the active web view.
     fn set_viewport(&self, rect: ViewportRect) -> Result<(), EngineError>;
 
     /// Updates the viewport rectangle for `host_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend fails to resize or reposition the viewport for
+    /// `host_id`.
     fn set_viewport_for(
         &self,
         host_id: EngineHostId,
@@ -99,17 +137,48 @@ pub trait WebEngine {
         self.set_viewport(rect)
     }
 
+    /// Navigates `tab_id` to `url`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot navigate `tab_id`.
     fn navigate(&self, tab_id: TabId, url: &str) -> Result<(), EngineError>;
+
+    /// Navigates `tab_id` back one entry in session history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot dispatch the back navigation.
     fn go_back(&self, tab_id: TabId) -> Result<(), EngineError>;
+
+    /// Navigates `tab_id` forward one entry in session history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot dispatch the forward navigation.
     fn go_forward(&self, tab_id: TabId) -> Result<(), EngineError>;
+
+    /// Reloads the current page in `tab_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot reload `tab_id`.
     fn reload(&self, tab_id: TabId) -> Result<(), EngineError>;
 
     /// Reloads `tab_id` bypassing the local HTTP cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot reload `tab_id`.
     fn reload_ignore_cache(&self, tab_id: TabId) -> Result<(), EngineError> {
         self.reload(tab_id)
     }
 
     /// Stops any in-progress load for `tab_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot stop the active load.
     fn stop_load(&self, tab_id: TabId) -> Result<(), EngineError> {
         let _ = tab_id;
         Ok(())
@@ -117,12 +186,20 @@ pub trait WebEngine {
 
     /// Requests back/forward session history entries for `tab_id`.
     /// Results arrive via `EngineEvent::HistoryEntriesReceived`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot query session history for `tab_id`.
     fn request_history(&self, tab_id: TabId) -> Result<(), EngineError> {
         let _ = tab_id;
         Ok(())
     }
 
     /// Navigates `tab_id` relative to the current history entry (`-1` = back, `+1` = forward).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot navigate `tab_id` by `delta`.
     fn go_to_history_delta(&self, tab_id: TabId, delta: isize) -> Result<(), EngineError> {
         match delta {
             -1 => self.go_back(tab_id),
@@ -133,9 +210,17 @@ pub trait WebEngine {
 
     /// Destroys the underlying web view / renderer process resources for `tab_id`.
     /// Metadata stays in `vetra-core`, so the tab can be seamlessly recreated later.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend fails to tear down `tab_id`.
     fn unload_tab(&self, tab_id: TabId) -> Result<(), EngineError>;
 
     /// Transfers an existing tab (preserving its live web view if loaded) to `target_host`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot reparent `tab_id` into `target_host`.
     fn transfer_tab(&self, tab_id: TabId, target_host: EngineHostId) -> Result<(), EngineError> {
         let _ = (tab_id, target_host);
         Ok(())
@@ -144,18 +229,30 @@ pub trait WebEngine {
     /// Requests closing `tab_id` while allowing JavaScript `beforeunload` handlers to prompt.
     /// Backends that support `beforeunload` emit `BeforeUnloadRequested` if the page asks to
     /// stay, and `TabCloseApproved` once closing is allowed to proceed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend fails to initiate closing `tab_id`.
     fn request_close_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
         self.unload_tab(tab_id)
     }
 
     /// Responds to a pending `BeforeUnloadRequested` prompt (`proceed = true` to leave/reload,
     /// `false` to stay on the page).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot deliver the `beforeunload` response.
     fn respond_before_unload(&self, tab_id: TabId, proceed: bool) -> Result<(), EngineError> {
         let _ = (tab_id, proceed);
         Ok(())
     }
 
     /// Responds to a pending `JsDialogRequested` prompt (`alert`, `confirm`, or `prompt`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot deliver the JavaScript dialog response.
     fn respond_js_dialog(
         &self,
         tab_id: TabId,
@@ -173,11 +270,19 @@ pub trait WebEngine {
     }
 
     /// Returns native keyboard focus from the embedded webview back to the host UI window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot return focus to the host window.
     fn focus_host(&self) -> Result<(), EngineError> {
         Ok(())
     }
 
     /// Returns native keyboard focus back to `host_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot return focus to `host_id`.
     fn focus_host_for(&self, host_id: EngineHostId) -> Result<(), EngineError> {
         let _ = host_id;
         self.focus_host()
@@ -197,12 +302,20 @@ pub trait WebEngine {
     }
 
     /// Mutes or unmutes audio output for `tab_id` without pausing media playback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot update the mute state for `tab_id`.
     fn set_tab_audio_muted(&self, tab_id: TabId, muted: bool) -> Result<(), EngineError> {
         let _ = (tab_id, muted);
         Ok(())
     }
 
     /// Sets the page zoom percentage (e.g. `100` for `100%`) on `tab_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot apply the zoom level to `tab_id`.
     fn set_tab_zoom(&self, tab_id: TabId, zoom_percent: u16) -> Result<(), EngineError> {
         let _ = (tab_id, zoom_percent);
         Ok(())
@@ -216,12 +329,20 @@ pub trait WebEngine {
 
     /// Requests the web view of `tab_id` to exit HTML5 content fullscreen.
     /// `will_cause_resize` tells the engine whether exiting fullscreen will resize the viewport.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot request exiting fullscreen for `tab_id`.
     fn exit_fullscreen(&self, tab_id: TabId, will_cause_resize: bool) -> Result<(), EngineError> {
         let _ = (tab_id, will_cause_resize);
         Ok(())
     }
 
     /// Executes an action chosen from a previously emitted `ContextMenuRequested` event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot execute the context-menu command.
     fn execute_context_menu_command(
         &self,
         tab_id: TabId,
@@ -238,6 +359,10 @@ pub trait WebEngine {
     }
 
     /// Responds to a pending `PermissionPromptRequested` event (`Allow`, `Deny`, or `Dismiss`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot deliver the permission prompt response.
     fn respond_permission_prompt(
         &self,
         tab_id: TabId,
@@ -268,6 +393,10 @@ pub trait WebEngine {
 
     /// Saves the current document of `tab_id` to `path` in the requested `format`
     /// (`.mhtml` single-file snapshot, `.html` document source, or `.pdf`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot start saving the page for `tab_id`.
     fn save_page(
         &self,
         tab_id: TabId,
@@ -299,6 +428,10 @@ pub trait WebEngine {
     }
 
     /// Starts downloading `url` using `tab_id`'s live browser host (e.g. for retrying a download).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot start downloading `url` for `tab_id`.
     fn start_download(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
         let _ = (tab_id, url);
         Ok(())
@@ -307,6 +440,10 @@ pub trait WebEngine {
     /// Asynchronously downloads a standalone site favicon (trying `candidate_urls` in order)
     /// without opening a tab, respecting `host_id`'s regular vs. anonymous request context,
     /// and emits [`EngineEvent::StandaloneFaviconFetched`] keyed by `cache_url`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot dispatch the favicon request for `host_id`.
     fn fetch_standalone_favicon_for(
         &self,
         host_id: EngineHostId,
@@ -318,6 +455,10 @@ pub trait WebEngine {
     }
 
     /// Convenience wrapper on [`crate::HostEngine`] forwarding the host's own [`EngineHostId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if [`Self::fetch_standalone_favicon_for`] fails.
     fn fetch_standalone_favicon(
         &self,
         cache_url: &str,
@@ -329,6 +470,10 @@ pub trait WebEngine {
     /// Asynchronously fetches search engine autocomplete suggestions for `host_id`,
     /// cancelling any previous in-flight suggestion request for that host and emitting
     /// [`EngineEvent::SearchSuggestionsFetched`] keyed by `request_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot dispatch the suggestion request for `host_id`.
     fn fetch_search_suggestions_for(
         &self,
         host_id: EngineHostId,
@@ -340,6 +485,10 @@ pub trait WebEngine {
     }
 
     /// Convenience wrapper on [`crate::HostEngine`] forwarding the host's own [`EngineHostId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if [`Self::fetch_search_suggestions_for`] fails.
     fn fetch_search_suggestions(&self, request_id: u64, url: &str) -> Result<(), EngineError> {
         self.fetch_search_suggestions_for(EngineHostId(0), request_id, url)
     }
@@ -356,6 +505,10 @@ pub trait WebEngine {
 
     /// Updates the set of browser-level shortcuts (canonical lowercased form, e.g. `"ctrl+b"`)
     /// that the engine must intercept before the web page and report via `HotkeyIntercepted`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot update its intercepted shortcut set.
     fn set_intercepted_shortcuts(&self, shortcuts: &[String]) -> Result<(), EngineError> {
         let _ = shortcuts;
         Ok(())

@@ -3,7 +3,10 @@ use std::time::Instant;
 use super::is_background_test_mode;
 use crate::NAV_HISTORY_TOGGLE_DEBOUNCE;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Win32 popup positioning takes explicit anchor, cursor, size, and monitor bounds"
+)]
 pub(crate) fn align_popup_hwnd_origin_for_cursor(
     cursor_x: i32,
     cursor_y: i32,
@@ -35,7 +38,10 @@ pub(crate) fn was_menu_recently_closed(closed_at: Option<Instant>, now: Instant)
     closed_at.is_some_and(|at| now.saturating_duration_since(at) <= NAV_HISTORY_TOGGLE_DEBOUNCE)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Win32 popup positioning takes explicit anchor, cursor, size, and monitor bounds"
+)]
 pub(crate) fn align_popup_hwnd_origin_for_anchor(
     anchor_x: i32,
     anchor_y: i32,
@@ -72,75 +78,74 @@ enum PopupHwndKind {
 }
 
 #[cfg(target_os = "windows")]
-#[allow(clippy::too_many_arguments)]
-fn configure_popup_hwnd_common(
-    hwnd_raw: usize,
-    kind: PopupHwndKind,
+struct PopupPlacement {
     target_x_px: i32,
     target_y_px: i32,
-    width_logical: f32,
-    height_logical: f32,
+    w_px: i32,
+    h_px: i32,
     scale_factor: f32,
     background_test: bool,
     show_window: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn compute_popup_ex_style(ex_style: isize, kind: PopupHwndKind) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    };
+
+    let clear_app = !vetra_core::num::u32_to_isize(WS_EX_APPWINDOW);
+    let clear_topmost = !vetra_core::num::u32_to_isize(WS_EX_TOPMOST);
+    let tool = vetra_core::num::u32_to_isize(WS_EX_TOOLWINDOW);
+    let noactivate = vetra_core::num::u32_to_isize(WS_EX_NOACTIVATE);
+
+    match kind {
+        PopupHwndKind::FramelessMenu => (ex_style & clear_app) | tool | noactivate,
+        PopupHwndKind::OwnedFloatingPanel { .. } => {
+            (ex_style & clear_app & clear_topmost) | tool | noactivate
+        }
+        PopupHwndKind::OwnedModalDialog { .. } => {
+            (ex_style & clear_app & clear_topmost & !noactivate) | tool
+        }
+        PopupHwndKind::DragGhost { .. } => {
+            (ex_style
+                & clear_app
+                & clear_topmost
+                & !vetra_core::num::u32_to_isize(WS_EX_TRANSPARENT))
+                | tool
+                | noactivate
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn apply_popup_window_styles(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    kind: PopupHwndKind,
 ) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, HWND_BOTTOM, HWND_NOTOPMOST,
-        HWND_TOP, HWND_TOPMOST, IsWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_BORDER, WS_CAPTION, WS_EX_APPWINDOW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX,
-        WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, HWND_NOTOPMOST, IsWindow,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_BORDER,
+        WS_CAPTION, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+        WS_THICKFRAME,
     };
 
-    if hwnd_raw == 0 {
-        return;
-    }
-    let hwnd = hwnd_raw as HWND;
     unsafe {
-        if IsWindow(hwnd) == 0 {
-            return;
-        }
-        let frame_bits =
-            (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
-                as isize;
+        let frame_bits = vetra_core::num::u32_to_isize(
+            WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+        );
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let new_style = (style & !frame_bits) | (WS_POPUP as isize);
+        let new_style = (style & !frame_bits) | vetra_core::num::u32_to_isize(WS_POPUP);
         if new_style != style {
             let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
         }
 
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let new_ex_style = match kind {
-            PopupHwndKind::FramelessMenu => {
-                (ex_style & !(WS_EX_APPWINDOW as isize))
-                    | (WS_EX_TOOLWINDOW as isize)
-                    | (WS_EX_NOACTIVATE as isize)
-            }
-            PopupHwndKind::OwnedFloatingPanel { .. } => {
-                (ex_style & !(WS_EX_APPWINDOW as isize) & !(WS_EX_TOPMOST as isize))
-                    | (WS_EX_TOOLWINDOW as isize)
-                    | (WS_EX_NOACTIVATE as isize)
-            }
-            PopupHwndKind::OwnedModalDialog { .. } => {
-                (ex_style
-                    & !(WS_EX_APPWINDOW as isize)
-                    & !(WS_EX_TOPMOST as isize)
-                    & !(WS_EX_NOACTIVATE as isize))
-                    | (WS_EX_TOOLWINDOW as isize)
-            }
-            PopupHwndKind::DragGhost { .. } => {
-                (ex_style
-                    & !(WS_EX_APPWINDOW as isize)
-                    & !(WS_EX_TOPMOST as isize)
-                    & !(WS_EX_TRANSPARENT as isize))
-                    | (WS_EX_TOOLWINDOW as isize)
-                    | (WS_EX_NOACTIVATE as isize)
-            }
-        };
+        let new_ex_style = compute_popup_ex_style(ex_style, kind);
         if new_ex_style != ex_style {
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
         }
@@ -153,11 +158,8 @@ fn configure_popup_hwnd_common(
         };
         if owner_hwnd_raw != 0 {
             let owner = owner_hwnd_raw as HWND;
-            if IsWindow(owner) != 0 {
-                let current_owner = GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT);
-                if current_owner != owner as isize {
-                    let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner as isize);
-                }
+            if IsWindow(owner) != 0 && GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != owner as isize {
+                let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner as isize);
             }
         }
 
@@ -172,7 +174,7 @@ fn configure_popup_hwnd_common(
         }
 
         if !matches!(kind, PopupHwndKind::FramelessMenu)
-            && (ex_style & (WS_EX_TOPMOST as isize)) != 0
+            && (ex_style & vetra_core::num::u32_to_isize(WS_EX_TOPMOST)) != 0
         {
             let _ = SetWindowPos(
                 hwnd,
@@ -194,40 +196,51 @@ fn configure_popup_hwnd_common(
             hwnd,
             DWMWA_BORDER_COLOR as u32,
             (&raw const border_none).cast(),
-            std::mem::size_of::<u32>() as u32,
+            vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
         );
+    }
+}
 
-        let s = if scale_factor.is_finite() && scale_factor > 0.01 {
-            scale_factor
-        } else {
-            1.0
-        };
-        let w_px = (width_logical * s).round().max(1.0) as i32;
-        let h_px = (height_logical * s).round().max(1.0) as i32;
+#[cfg(target_os = "windows")]
+unsafe fn position_popup_hwnd(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    hwnd_raw: usize,
+    kind: PopupHwndKind,
+    placement: &PopupPlacement,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        SetWindowPos,
+    };
 
-        if background_test {
+    unsafe {
+        if placement.background_test {
             let _ = SetWindowPos(
                 hwnd,
                 HWND_BOTTOM,
                 -30_500,
                 -30_500,
-                w_px,
-                h_px,
+                placement.w_px,
+                placement.h_px,
                 SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             );
             return;
         }
 
-        let show_flag = if show_window { SWP_SHOWWINDOW } else { 0 };
+        let show_flag = if placement.show_window {
+            SWP_SHOWWINDOW
+        } else {
+            0
+        };
         match kind {
             PopupHwndKind::FramelessMenu => {
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_TOPMOST,
-                    target_x_px,
-                    target_y_px,
-                    w_px,
-                    h_px,
+                    placement.target_x_px,
+                    placement.target_y_px,
+                    placement.w_px,
+                    placement.h_px,
                     SWP_NOACTIVATE | SWP_FRAMECHANGED | show_flag,
                 );
             }
@@ -235,10 +248,10 @@ fn configure_popup_hwnd_common(
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_TOP,
-                    target_x_px,
-                    target_y_px,
-                    w_px,
-                    h_px,
+                    placement.target_x_px,
+                    placement.target_y_px,
+                    placement.w_px,
+                    placement.h_px,
                     SWP_NOACTIVATE | SWP_FRAMECHANGED | show_flag,
                 );
             }
@@ -250,23 +263,23 @@ fn configure_popup_hwnd_common(
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_TOP,
-                    target_x_px,
-                    target_y_px,
-                    w_px,
-                    h_px,
+                    placement.target_x_px,
+                    placement.target_y_px,
+                    placement.w_px,
+                    placement.h_px,
                     SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
             }
             PopupHwndKind::DragGhost { owner_hwnd_raw } => {
-                let pos_x = target_x_px - w_px / 2;
-                let pos_y = target_y_px - h_px / 2;
+                let pos_x = placement.target_x_px - placement.w_px / 2;
+                let pos_y = placement.target_y_px - placement.h_px / 2;
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_TOP,
                     pos_x,
                     pos_y,
-                    w_px,
-                    h_px,
+                    placement.w_px,
+                    placement.h_px,
                     SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                 );
                 tracing::debug!(
@@ -274,9 +287,9 @@ fn configure_popup_hwnd_common(
                     owner = owner_hwnd_raw,
                     pos_x,
                     pos_y,
-                    w_px,
-                    h_px,
-                    scale_factor = s,
+                    w_px = placement.w_px,
+                    h_px = placement.h_px,
+                    scale_factor = placement.scale_factor,
                     "Configured drag ghost window"
                 );
             }
@@ -284,14 +297,59 @@ fn configure_popup_hwnd_common(
     }
 }
 
+#[cfg(target_os = "windows")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Win32 popup positioning takes explicit anchor, cursor, size, and monitor bounds"
+)]
+fn configure_popup_hwnd_common(
+    hwnd_raw: usize,
+    kind: PopupHwndKind,
+    target_left_px: i32,
+    target_top_px: i32,
+    width_logical: f32,
+    height_logical: f32,
+    scale_factor: f32,
+    background_test: bool,
+    show_window: bool,
+) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
+        apply_popup_window_styles(hwnd, kind);
+        let s = if scale_factor.is_finite() && scale_factor > 0.01 {
+            scale_factor
+        } else {
+            1.0
+        };
+        let placement = PopupPlacement {
+            target_x_px: target_left_px,
+            target_y_px: target_top_px,
+            w_px: vetra_core::num::f32_to_i32((width_logical * s).round().max(1.0)),
+            h_px: vetra_core::num::f32_to_i32((height_logical * s).round().max(1.0)),
+            scale_factor: s,
+            background_test,
+            show_window,
+        };
+        position_popup_hwnd(hwnd, hwnd_raw, kind, &placement);
+    }
+}
+
 /// Strips `WS_OVERLAPPED` frame bits and sizes/places a frameless `WS_POPUP` menu while keeping it
 /// hidden so GPUI's `WM_SIZE` DXGI swapchain resize completes off-screen before Frame 0 is staged
 /// and revealed via `show_noactivate_popup_hwnd`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn configure_frameless_popup_menu_hwnd_hidden(
     hwnd_raw: usize,
-    target_x_px: i32,
-    target_y_px: i32,
+    target_left_px: i32,
+    target_top_px: i32,
     width_logical: f32,
     height_logical: f32,
     scale_factor: f32,
@@ -301,8 +359,8 @@ pub(crate) fn configure_frameless_popup_menu_hwnd_hidden(
     configure_popup_hwnd_common(
         hwnd_raw,
         PopupHwndKind::FramelessMenu,
-        target_x_px,
-        target_y_px,
+        target_left_px,
+        target_top_px,
         width_logical,
         height_logical,
         scale_factor,
@@ -312,8 +370,8 @@ pub(crate) fn configure_frameless_popup_menu_hwnd_hidden(
     #[cfg(not(target_os = "windows"))]
     let _ = (
         hwnd_raw,
-        target_x_px,
-        target_y_px,
+        target_left_px,
+        target_top_px,
         width_logical,
         height_logical,
         scale_factor,
@@ -324,12 +382,15 @@ pub(crate) fn configure_frameless_popup_menu_hwnd_hidden(
 /// Configures a frameless `WS_POPUP` floating tool window owned by `owner_hwnd_raw`
 /// so it stays above the browser window and its CEF child `HWND`s without using
 /// `HWND_TOPMOST` (so switching to another application cleanly covers it).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Win32 popup positioning takes explicit anchor, cursor, size, and monitor bounds"
+)]
 pub(crate) fn configure_owned_floating_panel_hwnd(
     hwnd_raw: usize,
     owner_hwnd_raw: usize,
-    target_x_px: i32,
-    target_y_px: i32,
+    target_left_px: i32,
+    target_top_px: i32,
     width_logical: f32,
     height_logical: f32,
     scale_factor: f32,
@@ -339,8 +400,8 @@ pub(crate) fn configure_owned_floating_panel_hwnd(
     configure_popup_hwnd_common(
         hwnd_raw,
         PopupHwndKind::OwnedFloatingPanel { owner_hwnd_raw },
-        target_x_px,
-        target_y_px,
+        target_left_px,
+        target_top_px,
         width_logical,
         height_logical,
         scale_factor,
@@ -351,8 +412,8 @@ pub(crate) fn configure_owned_floating_panel_hwnd(
     let _ = (
         hwnd_raw,
         owner_hwnd_raw,
-        target_x_px,
-        target_y_px,
+        target_left_px,
+        target_top_px,
         width_logical,
         height_logical,
         scale_factor,
@@ -363,12 +424,15 @@ pub(crate) fn configure_owned_floating_panel_hwnd(
 /// Strips `WS_OVERLAPPED` frame bits and sizes/places an owned floating tool panel while keeping
 /// it hidden so GPUI's `WM_SIZE` DXGI swapchain resize finishes off-screen before `begin_enter`
 /// stages Frame 0 and `show_noactivate_popup_hwnd` reveals it.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Win32 popup positioning takes explicit anchor, cursor, size, and monitor bounds"
+)]
 pub(crate) fn configure_owned_floating_panel_hwnd_hidden(
     hwnd_raw: usize,
     owner_hwnd_raw: usize,
-    target_x_px: i32,
-    target_y_px: i32,
+    target_left_px: i32,
+    target_top_px: i32,
     width_logical: f32,
     height_logical: f32,
     scale_factor: f32,
@@ -378,8 +442,8 @@ pub(crate) fn configure_owned_floating_panel_hwnd_hidden(
     configure_popup_hwnd_common(
         hwnd_raw,
         PopupHwndKind::OwnedFloatingPanel { owner_hwnd_raw },
-        target_x_px,
-        target_y_px,
+        target_left_px,
+        target_top_px,
         width_logical,
         height_logical,
         scale_factor,
@@ -390,8 +454,8 @@ pub(crate) fn configure_owned_floating_panel_hwnd_hidden(
     let _ = (
         hwnd_raw,
         owner_hwnd_raw,
-        target_x_px,
-        target_y_px,
+        target_left_px,
+        target_top_px,
         width_logical,
         height_logical,
         scale_factor,
@@ -432,12 +496,15 @@ pub(crate) fn show_noactivate_popup_hwnd(hwnd_raw: usize, topmost: bool, backgro
     let _ = (hwnd_raw, topmost, background_test);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Win32 popup positioning takes explicit anchor, cursor, size, and monitor bounds"
+)]
 pub(crate) fn configure_owned_modal_dialog_hwnd(
     hwnd_raw: usize,
     owner_hwnd_raw: usize,
-    target_x_px: i32,
-    target_y_px: i32,
+    target_left_px: i32,
+    target_top_px: i32,
     width_logical: f32,
     height_logical: f32,
     scale_factor: f32,
@@ -447,8 +514,8 @@ pub(crate) fn configure_owned_modal_dialog_hwnd(
     configure_popup_hwnd_common(
         hwnd_raw,
         PopupHwndKind::OwnedModalDialog { owner_hwnd_raw },
-        target_x_px,
-        target_y_px,
+        target_left_px,
+        target_top_px,
         width_logical,
         height_logical,
         scale_factor,
@@ -459,8 +526,8 @@ pub(crate) fn configure_owned_modal_dialog_hwnd(
     let _ = (
         hwnd_raw,
         owner_hwnd_raw,
-        target_x_px,
-        target_y_px,
+        target_left_px,
+        target_top_px,
         width_logical,
         height_logical,
         scale_factor,
@@ -528,12 +595,15 @@ pub(crate) fn focus_owned_modal_dialog_hwnd(hwnd_raw: usize, background_test: bo
 
 /// Configures a click-through `WS_POPUP` drag ghost owned by `owner_hwnd_raw` and centered
 /// under `(center_x_px, center_y_px)` without `HWND_TOPMOST`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Win32 popup positioning takes explicit anchor, cursor, size, and monitor bounds"
+)]
 pub(crate) fn configure_drag_ghost_hwnd(
     hwnd_raw: usize,
     owner_hwnd_raw: usize,
-    center_x_px: i32,
-    center_y_px: i32,
+    center_x: i32,
+    center_y: i32,
     width_logical: f32,
     height_logical: f32,
     scale_factor: f32,
@@ -543,8 +613,8 @@ pub(crate) fn configure_drag_ghost_hwnd(
     configure_popup_hwnd_common(
         hwnd_raw,
         PopupHwndKind::DragGhost { owner_hwnd_raw },
-        center_x_px,
-        center_y_px,
+        center_x,
+        center_y,
         width_logical,
         height_logical,
         scale_factor,
@@ -555,8 +625,8 @@ pub(crate) fn configure_drag_ghost_hwnd(
     let _ = (
         hwnd_raw,
         owner_hwnd_raw,
-        center_x_px,
-        center_y_px,
+        center_x,
+        center_y,
         width_logical,
         height_logical,
         scale_factor,
@@ -566,8 +636,8 @@ pub(crate) fn configure_drag_ghost_hwnd(
 
 pub(crate) fn move_drag_ghost_hwnd(
     hwnd_raw: usize,
-    center_x_px: i32,
-    center_y_px: i32,
+    center_x: i32,
+    center_y: i32,
     width_logical: f32,
     height_logical: f32,
     scale_factor: f32,
@@ -592,12 +662,12 @@ pub(crate) fn move_drag_ghost_hwnd(
             } else {
                 1.0
             };
-            let w_px = (width_logical * s).round().max(1.0) as i32;
-            let h_px = (height_logical * s).round().max(1.0) as i32;
+            let w_px = vetra_core::num::f32_to_i32((width_logical * s).round().max(1.0));
+            let h_px = vetra_core::num::f32_to_i32((height_logical * s).round().max(1.0));
             let (pos_x, pos_y) = if background_test {
                 (-30_500, -30_500)
             } else {
-                (center_x_px - w_px / 2, center_y_px - h_px / 2)
+                (center_x - w_px / 2, center_y - h_px / 2)
             };
             let started = Instant::now();
             let _ = SetWindowPos(
@@ -618,8 +688,8 @@ pub(crate) fn move_drag_ghost_hwnd(
     #[cfg(not(target_os = "windows"))]
     let _ = (
         hwnd_raw,
-        center_x_px,
-        center_y_px,
+        center_x,
+        center_y,
         width_logical,
         height_logical,
         scale_factor,
@@ -672,8 +742,8 @@ pub(crate) fn resize_popup_hwnd(
             } else {
                 1.0
             };
-            let w = (width_logical * s).round().max(1.0) as i32;
-            let h = (height_logical * s).round().max(1.0) as i32;
+            let w = vetra_core::num::f32_to_i32((width_logical * s).round().max(1.0));
+            let h = vetra_core::num::f32_to_i32((height_logical * s).round().max(1.0));
             let _ = SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
@@ -770,7 +840,7 @@ unsafe extern "system" fn noactivate_popup_wndproc(
     };
 
     if msg == WM_MOUSEACTIVATE {
-        return MA_NOACTIVATE as _;
+        return vetra_core::num::u32_to_isize(MA_NOACTIVATE);
     }
     let orig = unsafe { GetPropW(hwnd, NOACTIVATE_ORIG_WNDPROC_PROP.as_ptr()) };
     if msg == WM_NCDESTROY && !orig.is_null() {
@@ -778,7 +848,9 @@ unsafe extern "system" fn noactivate_popup_wndproc(
             let _ = RemovePropW(hwnd, NOACTIVATE_ORIG_WNDPROC_PROP.as_ptr());
         }
     }
-    if !orig.is_null() {
+    if orig.is_null() {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    } else {
         let orig_fn: unsafe extern "system" fn(
             windows_sys::Win32::Foundation::HWND,
             u32,
@@ -786,8 +858,6 @@ unsafe extern "system" fn noactivate_popup_wndproc(
             windows_sys::Win32::Foundation::LPARAM,
         ) -> windows_sys::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
         unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) }
-    } else {
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 }
 
@@ -825,7 +895,7 @@ unsafe extern "system" fn clickthrough_popup_wndproc(
     };
 
     if msg == WM_MOUSEACTIVATE {
-        return MA_NOACTIVATE as _;
+        return vetra_core::num::u32_to_isize(MA_NOACTIVATE);
     }
     if msg == WM_NCHITTEST {
         return HTTRANSPARENT as _;
@@ -836,7 +906,9 @@ unsafe extern "system" fn clickthrough_popup_wndproc(
             let _ = RemovePropW(hwnd, CLICKTHROUGH_ORIG_WNDPROC_PROP.as_ptr());
         }
     }
-    if !orig.is_null() {
+    if orig.is_null() {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    } else {
         let orig_fn: unsafe extern "system" fn(
             windows_sys::Win32::Foundation::HWND,
             u32,
@@ -844,8 +916,6 @@ unsafe extern "system" fn clickthrough_popup_wndproc(
             windows_sys::Win32::Foundation::LPARAM,
         ) -> windows_sys::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
         unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) }
-    } else {
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 }
 
@@ -884,7 +954,7 @@ pub(crate) fn ensure_clickthrough_popup_hwnd(hwnd: windows_sys::Win32::Foundatio
             windows_sys::Win32::Foundation::WPARAM,
             windows_sys::Win32::Foundation::LPARAM,
         ) -> windows_sys::Win32::Foundation::LRESULT = clickthrough_popup_wndproc;
-        let hook_addr = hook_fn as usize as isize;
+        let hook_addr = (hook_fn as usize).cast_signed();
         let cur_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
         if cur_proc != 0
             && cur_proc != hook_addr
@@ -932,7 +1002,7 @@ pub(crate) fn restore_interactive_popup_hwnd_raw(hwnd_raw: usize) {
                 windows_sys::Win32::Foundation::LPARAM,
             )
                 -> windows_sys::Win32::Foundation::LRESULT = clickthrough_popup_wndproc;
-            if GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == hook_fn as usize as isize {
+            if GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == (hook_fn as usize).cast_signed() {
                 let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig as isize);
             }
             let _ = RemovePropW(hwnd, CLICKTHROUGH_ORIG_WNDPROC_PROP.as_ptr());
@@ -983,8 +1053,8 @@ unsafe extern "system" fn removed_gpui_wndproc(
             return 0;
         }
         WM_ERASEBKGND => return 1,
-        WM_MOUSEACTIVATE => return MA_NOACTIVATE as _,
-        WM_NCHITTEST => return HTNOWHERE as _,
+        WM_MOUSEACTIVATE => return vetra_core::num::u32_to_isize(MA_NOACTIVATE),
+        WM_NCHITTEST => return vetra_core::num::u32_to_isize(HTNOWHERE),
         WM_NCCALCSIZE if wparam != 0 => return 0,
         WM_DESTROY | WM_NCDESTROY => {
             let orig = unsafe { GetPropW(hwnd, REMOVED_ORIG_WNDPROC_PROP.as_ptr()) };
@@ -1038,7 +1108,7 @@ pub(crate) fn quiesce_removed_gpui_hwnd(hwnd_raw: usize) {
                 windows_sys::Win32::Foundation::LPARAM,
             )
                 -> windows_sys::Win32::Foundation::LRESULT = removed_gpui_wndproc;
-            let hook_addr = hook_fn as usize as isize;
+            let hook_addr = (hook_fn as usize).cast_signed();
             let cur_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
             if cur_proc != 0
                 && cur_proc != hook_addr
@@ -1077,7 +1147,7 @@ pub(crate) fn ensure_noactivate_popup_hwnd(toast_hwnd: windows_sys::Win32::Found
             return;
         }
         let ex_style = GetWindowLongPtrW(toast_hwnd, GWL_EXSTYLE);
-        let noactivate_bit = WS_EX_NOACTIVATE as isize;
+        let noactivate_bit = vetra_core::num::u32_to_isize(WS_EX_NOACTIVATE);
         if (ex_style & noactivate_bit) == 0 {
             let _ = SetWindowLongPtrW(toast_hwnd, GWL_EXSTYLE, ex_style | noactivate_bit);
         }
@@ -1091,7 +1161,7 @@ pub(crate) fn ensure_noactivate_popup_hwnd(toast_hwnd: windows_sys::Win32::Found
             windows_sys::Win32::Foundation::WPARAM,
             windows_sys::Win32::Foundation::LPARAM,
         ) -> windows_sys::Win32::Foundation::LRESULT = noactivate_popup_wndproc;
-        let hook_addr = hook_fn as usize as isize;
+        let hook_addr = (hook_fn as usize).cast_signed();
         let cur_proc = GetWindowLongPtrW(toast_hwnd, GWLP_WNDPROC);
         if cur_proc != 0
             && cur_proc != hook_addr
@@ -1106,7 +1176,148 @@ pub(crate) fn ensure_noactivate_popup_hwnd(toast_hwnd: windows_sys::Win32::Found
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg(target_os = "windows")]
+struct FullscreenToastMetrics {
+    monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR,
+    monitor_rc: windows_sys::Win32::Foundation::RECT,
+    cur_win_w: i32,
+    cur_win_h: i32,
+    border_w: i32,
+    border_h: i32,
+}
+
+#[cfg(target_os = "windows")]
+struct FullscreenToastLayout {
+    width_logical_px: f32,
+    height_logical_px: f32,
+    phase: f32,
+    top_offset_logical_px: f32,
+    scale_factor: f32,
+}
+
+#[cfg(target_os = "windows")]
+struct FullscreenToastPlacement {
+    phys_x: i32,
+    phys_y: i32,
+    win_w: i32,
+    win_h: i32,
+    size_unchanged: bool,
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn query_fullscreen_toast_metrics(
+    toast_hwnd: windows_sys::Win32::Foundation::HWND,
+    parent_hwnd_raw: usize,
+) -> Option<FullscreenToastMetrics> {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsWindow};
+
+    unsafe {
+        let ref_hwnd = if parent_hwnd_raw != 0 && IsWindow(parent_hwnd_raw as HWND) != 0 {
+            parent_hwnd_raw as HWND
+        } else {
+            toast_hwnd
+        };
+        let monitor = MonitorFromWindow(ref_hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = vetra_core::num::usize_to_u32(std::mem::size_of::<MONITORINFO>());
+        if GetMonitorInfoW(monitor, &raw mut info) == 0 {
+            return None;
+        }
+        let mut toast_rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let mut client_rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(toast_hwnd, &raw mut toast_rc) == 0
+            || GetClientRect(toast_hwnd, &raw mut client_rc) == 0
+        {
+            return None;
+        }
+        let cur_win_w = (toast_rc.right - toast_rc.left).max(0);
+        let cur_win_h = (toast_rc.bottom - toast_rc.top).max(0);
+        let cur_client_w = (client_rc.right - client_rc.left).max(0);
+        let cur_client_h = (client_rc.bottom - client_rc.top).max(0);
+        Some(FullscreenToastMetrics {
+            monitor,
+            monitor_rc: info.rcMonitor,
+            cur_win_w,
+            cur_win_h,
+            border_w: (cur_win_w - cur_client_w).max(0),
+            border_h: (cur_win_h - cur_client_h).max(0),
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn compute_fullscreen_toast_placement(
+    metrics: &FullscreenToastMetrics,
+    layout: &FullscreenToastLayout,
+) -> FullscreenToastPlacement {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+
+    let s = if layout.scale_factor.is_finite() && layout.scale_factor > 0.01 {
+        layout.scale_factor
+    } else {
+        1.0
+    };
+    let target_client_w =
+        vetra_core::num::f32_to_i32((layout.width_logical_px * s).round().max(1.0));
+    let target_client_h =
+        vetra_core::num::f32_to_i32((layout.height_logical_px * s).round().max(1.0));
+    let win_w = target_client_w + metrics.border_w;
+    let win_h = target_client_h + metrics.border_h;
+
+    let rc = metrics.monitor_rc;
+    let monitor_w = (rc.right - rc.left).max(1);
+    let client_x = rc.left + (monitor_w - target_client_w) / 2;
+
+    let above_pt = POINT {
+        x: rc.left + monitor_w / 2,
+        y: rc.top - 4,
+    };
+    let monitor_above = unsafe { MonitorFromPoint(above_pt, MONITOR_DEFAULTTONULL) };
+    let has_monitor_above = (monitor_above as usize) != 0 && monitor_above != metrics.monitor;
+
+    let visible_client_y =
+        rc.top + vetra_core::num::f32_to_i32((layout.top_offset_logical_px * s).round());
+    let shadow_pad = vetra_core::num::f32_to_i32((10.0 * s).round());
+    let hidden_client_y = if has_monitor_above {
+        rc.top
+    } else {
+        rc.top - target_client_h - shadow_pad
+    };
+    let clamped = layout.phase.clamp(0.0, 1.0);
+    let client_y = vetra_core::num::f32_to_i32(
+        (vetra_core::num::i32_to_f32(hidden_client_y)
+            + vetra_core::num::i32_to_f32(visible_client_y - hidden_client_y) * clamped)
+            .round(),
+    );
+
+    FullscreenToastPlacement {
+        phys_x: client_x - metrics.border_w / 2,
+        phys_y: client_y - metrics.border_h / 2,
+        win_w,
+        win_h,
+        size_unchanged: metrics.cur_win_w == win_w && metrics.cur_win_h == win_h,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Win32 popup positioning takes explicit anchor, cursor, size, and monitor bounds"
+)]
 pub(crate) fn sync_fullscreen_toast_hwnd(
     toast_hwnd_raw: usize,
     parent_hwnd_raw: usize,
@@ -1119,14 +1330,9 @@ pub(crate) fn sync_fullscreen_toast_hwnd(
 ) {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-        use windows_sys::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
-            MonitorFromPoint, MonitorFromWindow,
-        };
+        use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetClientRect, GetWindowRect, HWND_TOPMOST, IsWindow, SWP_NOACTIVATE, SWP_NOSIZE,
-            SWP_SHOWWINDOW, SetWindowPos,
+            HWND_TOPMOST, IsWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
         };
 
         if toast_hwnd_raw == 0 {
@@ -1138,82 +1344,19 @@ pub(crate) fn sync_fullscreen_toast_hwnd(
                 return;
             }
             ensure_noactivate_popup_hwnd(toast_hwnd);
-            let ref_hwnd = if parent_hwnd_raw != 0 && IsWindow(parent_hwnd_raw as HWND) != 0 {
-                parent_hwnd_raw as HWND
-            } else {
-                toast_hwnd
-            };
-            let monitor = MonitorFromWindow(ref_hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut info: MONITORINFO = std::mem::zeroed();
-            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if GetMonitorInfoW(monitor, &mut info) == 0 {
+            let Some(metrics) = query_fullscreen_toast_metrics(toast_hwnd, parent_hwnd_raw) else {
                 return;
-            }
-            let mut toast_rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
             };
-            let mut client_rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
+            let layout = FullscreenToastLayout {
+                width_logical_px,
+                height_logical_px,
+                phase,
+                top_offset_logical_px,
+                scale_factor,
             };
-            if GetWindowRect(toast_hwnd, &mut toast_rc) == 0
-                || GetClientRect(toast_hwnd, &mut client_rc) == 0
-            {
-                return;
-            }
-
-            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
-                scale_factor
-            } else {
-                1.0
-            };
-            let cur_win_w = (toast_rc.right - toast_rc.left).max(0);
-            let cur_win_h = (toast_rc.bottom - toast_rc.top).max(0);
-            let cur_client_w = (client_rc.right - client_rc.left).max(0);
-            let cur_client_h = (client_rc.bottom - client_rc.top).max(0);
-            let border_w = (cur_win_w - cur_client_w).max(0);
-            let border_h = (cur_win_h - cur_client_h).max(0);
-            let left_offset = border_w / 2;
-            let top_offset = border_h / 2;
-
-            let target_client_w = (width_logical_px * s).round().max(1.0) as i32;
-            let target_client_h = (height_logical_px * s).round().max(1.0) as i32;
-            let target_win_w = target_client_w + border_w;
-            let target_win_h = target_client_h + border_h;
-
-            let rc = info.rcMonitor;
-            let monitor_w = (rc.right - rc.left).max(1);
-            let client_x = rc.left + (monitor_w - target_client_w) / 2;
-
-            let above_pt = POINT {
-                x: rc.left + monitor_w / 2,
-                y: rc.top - 4,
-            };
-            let monitor_above = MonitorFromPoint(above_pt, MONITOR_DEFAULTTONULL);
-            let has_monitor_above = (monitor_above as usize) != 0 && monitor_above != monitor;
-
-            let visible_client_y = rc.top + (top_offset_logical_px * s).round() as i32;
-            let shadow_pad = (10.0 * s).round() as i32;
-            let hidden_client_y = if has_monitor_above {
-                rc.top
-            } else {
-                rc.top - target_client_h - shadow_pad
-            };
-            let clamped = phase.clamp(0.0, 1.0);
-            let client_y = ((hidden_client_y as f32)
-                + ((visible_client_y - hidden_client_y) as f32) * clamped)
-                .round() as i32;
-
-            let phys_x = client_x - left_offset;
-            let phys_y = client_y - top_offset;
-
+            let placement = compute_fullscreen_toast_placement(&metrics, &layout);
             let mut flags = SWP_NOACTIVATE;
-            if cur_win_w == target_win_w && cur_win_h == target_win_h {
+            if placement.size_unchanged {
                 flags |= SWP_NOSIZE;
             }
             if show && !is_background_test_mode() {
@@ -1222,10 +1365,10 @@ pub(crate) fn sync_fullscreen_toast_hwnd(
             let _ = SetWindowPos(
                 toast_hwnd,
                 HWND_TOPMOST,
-                phys_x,
-                phys_y,
-                target_win_w,
-                target_win_h,
+                placement.phys_x,
+                placement.phys_y,
+                placement.win_w,
+                placement.win_h,
                 flags,
             );
         }

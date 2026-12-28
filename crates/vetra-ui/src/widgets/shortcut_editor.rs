@@ -44,6 +44,10 @@ struct ChipWidthSignature {
     has_remove_action: bool,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent chip-width measurement and spring-settle flags"
+)]
 #[derive(Clone, Debug)]
 pub(crate) struct ChipWidthSpringState {
     last_sig: Option<ChipWidthSignature>,
@@ -70,6 +74,104 @@ impl ChipWidthSpringState {
         }
     }
 
+    fn snap_to_signature(
+        &mut self,
+        sig: ChipWidthSignature,
+        measured_label_w: Option<f32>,
+        now: Instant,
+    ) -> (Option<f32>, bool) {
+        let recording = sig.recording;
+        let has_remove_action = sig.has_remove_action;
+        self.last_sig = Some(sig);
+        self.waiting_for_measure = false;
+        if let Some(lw) = measured_label_w
+            && lw > 0.5
+        {
+            let tw = shortcut_chip_target_outer_width(lw, recording, has_remove_action);
+            self.target_outer_w = Some(tw);
+            self.spring = SpringState {
+                position: tw,
+                velocity: 0.0,
+            };
+            self.initialized_spring = true;
+        }
+        self.settled = true;
+        self.was_animating = false;
+        self.updated_at = now;
+        (None, true)
+    }
+
+    fn handle_signature_change(
+        &mut self,
+        sig: ChipWidthSignature,
+        measured_label_w: Option<f32>,
+        now: Instant,
+    ) -> (Option<f32>, bool) {
+        if !self.initialized_spring
+            && let (Some(prev_sig), Some(prev_lw)) = (&self.last_sig, measured_label_w)
+            && prev_lw > 0.5
+        {
+            let prev_w = shortcut_chip_target_outer_width(
+                prev_lw,
+                prev_sig.recording,
+                prev_sig.has_remove_action,
+            );
+            self.spring = SpringState {
+                position: prev_w,
+                velocity: 0.0,
+            };
+            self.initialized_spring = true;
+        }
+        self.last_sig = Some(sig);
+        self.updated_at = now;
+        if self.initialized_spring {
+            self.waiting_for_measure = true;
+            self.settled = false;
+            self.was_animating = true;
+            (Some(self.spring.position.max(1.0)), false)
+        } else {
+            self.settled = true;
+            self.was_animating = false;
+            (None, true)
+        }
+    }
+
+    fn step_active_spring(&mut self, now: Instant) -> (Option<f32>, bool) {
+        let Some(target_w) = self.target_outer_w else {
+            self.settled = true;
+            self.was_animating = false;
+            self.updated_at = now;
+            return (None, true);
+        };
+        let raw_dt = now
+            .saturating_duration_since(self.updated_at)
+            .as_secs_f32()
+            .min(0.05);
+        let dt = if self.was_animating {
+            raw_dt
+        } else {
+            raw_dt.min(1.0 / 60.0)
+        };
+        self.updated_at = now;
+        let cfg = spring_for_duration_ms(190, 1.0).unwrap_or_else(effects_standard_spring);
+        if dt > 0.0 {
+            self.spring = cfg.step(self.spring, target_w, dt);
+        }
+        if (self.spring.position - target_w).abs() <= CHIP_WIDTH_SETTLE_POS_EPSILON_PX
+            && self.spring.velocity.abs() <= CHIP_WIDTH_SETTLE_VEL_EPSILON_PX
+        {
+            self.spring = SpringState {
+                position: target_w,
+                velocity: 0.0,
+            };
+            self.settled = true;
+            self.was_animating = false;
+            return (None, true);
+        }
+        self.was_animating = true;
+        (Some(self.spring.position.max(1.0)), false)
+    }
+
     pub fn step(
         &mut self,
         label: &SharedString,
@@ -85,74 +187,12 @@ impl ChipWidthSpringState {
             has_remove_action,
         };
 
-        if reduce_motion {
-            self.last_sig = Some(sig);
-            self.waiting_for_measure = false;
-            if let Some(lw) = measured_label_w
-                && lw > 0.5
-            {
-                let tw = shortcut_chip_target_outer_width(lw, recording, has_remove_action);
-                self.target_outer_w = Some(tw);
-                self.spring = SpringState {
-                    position: tw,
-                    velocity: 0.0,
-                };
-                self.initialized_spring = true;
-            }
-            self.settled = true;
-            self.was_animating = false;
-            self.updated_at = now;
-            return (None, true);
-        }
-
-        if self.last_sig.is_none() {
-            self.last_sig = Some(sig);
-            self.waiting_for_measure = false;
-            if let Some(lw) = measured_label_w
-                && lw > 0.5
-            {
-                let tw = shortcut_chip_target_outer_width(lw, recording, has_remove_action);
-                self.target_outer_w = Some(tw);
-                self.spring = SpringState {
-                    position: tw,
-                    velocity: 0.0,
-                };
-                self.initialized_spring = true;
-            }
-            self.settled = true;
-            self.was_animating = false;
-            self.updated_at = now;
-            return (None, true);
+        if reduce_motion || self.last_sig.is_none() {
+            return self.snap_to_signature(sig, measured_label_w, now);
         }
 
         if self.last_sig.as_ref() != Some(&sig) {
-            if !self.initialized_spring
-                && let (Some(prev_sig), Some(prev_lw)) = (&self.last_sig, measured_label_w)
-                && prev_lw > 0.5
-            {
-                let prev_w = shortcut_chip_target_outer_width(
-                    prev_lw,
-                    prev_sig.recording,
-                    prev_sig.has_remove_action,
-                );
-                self.spring = SpringState {
-                    position: prev_w,
-                    velocity: 0.0,
-                };
-                self.initialized_spring = true;
-            }
-            self.last_sig = Some(sig);
-            if self.initialized_spring {
-                self.waiting_for_measure = true;
-                self.settled = false;
-                self.was_animating = true;
-                self.updated_at = now;
-                return (Some(self.spring.position.max(1.0)), false);
-            }
-            self.settled = true;
-            self.was_animating = false;
-            self.updated_at = now;
-            return (None, true);
+            return self.handle_signature_change(sig, measured_label_w, now);
         }
 
         if let Some(lw) = measured_label_w
@@ -173,39 +213,7 @@ impl ChipWidthSpringState {
         self.waiting_for_measure = false;
 
         if !self.settled {
-            let Some(target_w) = self.target_outer_w else {
-                self.settled = true;
-                self.was_animating = false;
-                self.updated_at = now;
-                return (None, true);
-            };
-            let raw_dt = now
-                .saturating_duration_since(self.updated_at)
-                .as_secs_f32()
-                .min(0.05);
-            let dt = if self.was_animating {
-                raw_dt
-            } else {
-                raw_dt.min(1.0 / 60.0)
-            };
-            self.updated_at = now;
-            let cfg = spring_for_duration_ms(190, 1.0).unwrap_or_else(effects_standard_spring);
-            if dt > 0.0 {
-                self.spring = cfg.step(self.spring, target_w, dt);
-            }
-            if (self.spring.position - target_w).abs() <= CHIP_WIDTH_SETTLE_POS_EPSILON_PX
-                && self.spring.velocity.abs() <= CHIP_WIDTH_SETTLE_VEL_EPSILON_PX
-            {
-                self.spring = SpringState {
-                    position: target_w,
-                    velocity: 0.0,
-                };
-                self.settled = true;
-                self.was_animating = false;
-                return (None, true);
-            }
-            self.was_animating = true;
-            return (Some(self.spring.position.max(1.0)), false);
+            return self.step_active_spring(now);
         }
 
         self.updated_at = now;
@@ -221,6 +229,10 @@ pub(crate) enum ChipSlotKind {
     AppendRecording,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat chip slot frozen-snapshot and animation lifecycle flags"
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChipSlotRecord {
     pub uid: u64,
@@ -286,22 +298,102 @@ impl ShortcutChipSlotReconciler {
         }
     }
 
-    pub fn reconcile(&mut self, bindings: &[String], has_append_recording: bool) {
-        if !self.initialized {
-            self.initialized = true;
-            if bindings.is_empty() {
-                let s = self.new_slot(ChipSlotKind::Empty, false);
-                self.slots.push(s);
-            } else {
-                for b in bindings {
-                    let s = self.new_slot(ChipSlotKind::Binding(b.clone()), false);
-                    self.slots.push(s);
+    fn initialize_slots(&mut self, bindings: &[String], has_append_recording: bool) {
+        self.initialized = true;
+        if bindings.is_empty() {
+            let s = self.new_slot(ChipSlotKind::Empty, false);
+            self.slots.push(s);
+            return;
+        }
+        for b in bindings {
+            let s = self.new_slot(ChipSlotKind::Binding(b.clone()), false);
+            self.slots.push(s);
+        }
+        if has_append_recording {
+            let s = self.new_slot(ChipSlotKind::AppendRecording, false);
+            self.slots.push(s);
+        }
+    }
+
+    fn reconcile_empty_bindings(&mut self, live_indices: &[usize]) {
+        if let Some(&empty_idx) = live_indices
+            .iter()
+            .find(|&&i| self.slots[i].kind == ChipSlotKind::Empty)
+        {
+            for &i in live_indices {
+                if i != empty_idx {
+                    self.slots[i].closing = true;
                 }
-                if has_append_recording {
-                    let s = self.new_slot(ChipSlotKind::AppendRecording, false);
+            }
+        } else if let Some(&first_binding_idx) = live_indices
+            .iter()
+            .find(|&&i| matches!(self.slots[i].kind, ChipSlotKind::Binding(_)))
+        {
+            self.slots[first_binding_idx].kind = ChipSlotKind::Empty;
+            for &i in live_indices {
+                if i != first_binding_idx {
+                    self.slots[i].closing = true;
+                }
+            }
+        } else {
+            for &i in live_indices {
+                self.slots[i].closing = true;
+            }
+            let s = self.new_slot(ChipSlotKind::Empty, true);
+            self.slots.push(s);
+        }
+    }
+
+    fn reconcile_from_single_empty(
+        &mut self,
+        idx0: usize,
+        bindings: &[String],
+        has_append_recording: bool,
+    ) {
+        self.slots[idx0].kind = ChipSlotKind::Binding(bindings[0].clone());
+        for (insert_at, b) in (idx0 + 1..).zip(bindings.iter().skip(1)) {
+            let s = self.new_slot(ChipSlotKind::Binding(b.clone()), true);
+            self.slots.insert(insert_at, s);
+        }
+        if has_append_recording {
+            let s = self.new_slot(ChipSlotKind::AppendRecording, true);
+            self.slots.push(s);
+        }
+    }
+
+    fn reconcile_append_recording_slot(
+        &mut self,
+        has_append_recording: bool,
+        append_promoted: bool,
+    ) {
+        let current_live_append = if append_promoted {
+            None
+        } else {
+            self.slots
+                .iter()
+                .position(|s| !s.closing && s.kind == ChipSlotKind::AppendRecording)
+        };
+
+        if has_append_recording {
+            if current_live_append.is_none() {
+                if let Some(last) = self.slots.last_mut()
+                    && last.closing
+                    && last.kind == ChipSlotKind::AppendRecording
+                {
+                    last.closing = false;
+                } else {
+                    let s = self.new_slot(ChipSlotKind::AppendRecording, true);
                     self.slots.push(s);
                 }
             }
+        } else if let Some(app_idx) = current_live_append {
+            self.slots[app_idx].closing = true;
+        }
+    }
+
+    pub fn reconcile(&mut self, bindings: &[String], has_append_recording: bool) {
+        if !self.initialized {
+            self.initialize_slots(bindings, has_append_recording);
             return;
         }
 
@@ -313,46 +405,12 @@ impl ShortcutChipSlotReconciler {
             .collect();
 
         if bindings.is_empty() {
-            if let Some(&empty_idx) = live_indices
-                .iter()
-                .find(|&&i| self.slots[i].kind == ChipSlotKind::Empty)
-            {
-                for &i in &live_indices {
-                    if i != empty_idx {
-                        self.slots[i].closing = true;
-                    }
-                }
-            } else if let Some(&first_binding_idx) = live_indices
-                .iter()
-                .find(|&&i| matches!(self.slots[i].kind, ChipSlotKind::Binding(_)))
-            {
-                self.slots[first_binding_idx].kind = ChipSlotKind::Empty;
-                for &i in &live_indices {
-                    if i != first_binding_idx {
-                        self.slots[i].closing = true;
-                    }
-                }
-            } else {
-                for &i in &live_indices {
-                    self.slots[i].closing = true;
-                }
-                let s = self.new_slot(ChipSlotKind::Empty, true);
-                self.slots.push(s);
-            }
+            self.reconcile_empty_bindings(&live_indices);
             return;
         }
 
         if live_indices.len() == 1 && self.slots[live_indices[0]].kind == ChipSlotKind::Empty {
-            let idx0 = live_indices[0];
-            self.slots[idx0].kind = ChipSlotKind::Binding(bindings[0].clone());
-            for (insert_at, b) in (idx0 + 1..).zip(bindings.iter().skip(1)) {
-                let s = self.new_slot(ChipSlotKind::Binding(b.clone()), true);
-                self.slots.insert(insert_at, s);
-            }
-            if has_append_recording {
-                let s = self.new_slot(ChipSlotKind::AppendRecording, true);
-                self.slots.push(s);
-            }
+            self.reconcile_from_single_empty(live_indices[0], bindings, has_append_recording);
             return;
         }
 
@@ -434,29 +492,7 @@ impl ShortcutChipSlotReconciler {
             }
         }
 
-        let current_live_append = if append_promoted {
-            None
-        } else {
-            self.slots
-                .iter()
-                .position(|s| !s.closing && s.kind == ChipSlotKind::AppendRecording)
-        };
-
-        if has_append_recording {
-            if current_live_append.is_none() {
-                if let Some(last) = self.slots.last_mut()
-                    && last.closing
-                    && last.kind == ChipSlotKind::AppendRecording
-                {
-                    last.closing = false;
-                } else {
-                    let s = self.new_slot(ChipSlotKind::AppendRecording, true);
-                    self.slots.push(s);
-                }
-            }
-        } else if let Some(app_idx) = current_live_append {
-            self.slots[app_idx].closing = true;
-        }
+        self.reconcile_append_recording_slot(has_append_recording, append_promoted);
     }
 }
 
@@ -718,6 +754,7 @@ struct ShortcutChipElementState {
     label_w_cell: Rc<Cell<Option<f32>>>,
 }
 
+#[must_use]
 pub struct ShortcutChip {
     id: ElementId,
     label: SharedString,
@@ -788,6 +825,212 @@ impl ShortcutChip {
     }
 }
 
+fn build_chip_remove_button(
+    rem_id: ElementId,
+    rem_handler: ClickHandler,
+    remove_tooltip: Option<SharedString>,
+    vis: ShortcutChipVisuals,
+    p: &UiPalette,
+) -> impl IntoElement {
+    let p = *p;
+    let rem_btn = InteractiveMotion::new(rem_id.clone(), move |rframe| {
+        let bg = apply_press_tint(
+            lerp_hsla(p.control_bg, p.danger_bg.opacity(0.85), rframe.hover),
+            rframe.press,
+        );
+        let fg = lerp_hsla(p.text_muted, p.text_strong, rframe.hover);
+        let mut rem_el = div()
+            .id(rem_id)
+            .w(px(SHORTCUT_CHIP_REMOVE_WIDTH_PX))
+            .h(px(28.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_r(px(5.0))
+            .border_l_1()
+            .border_color(p.control_border.opacity(vis.remove_opacity))
+            .bg(bg)
+            .text_color(fg.opacity(vis.remove_opacity))
+            .child(VectorIcon::new(IconGlyph::Close).size(11.0))
+            .on_click(rem_handler);
+        if let Some(tip) = remove_tooltip {
+            rem_el = rem_el.tooltip(super::controls::make_icon_tooltip(tip, &p));
+        }
+        rem_el
+    });
+    div()
+        .w(px(vis.remove_width_px))
+        .h(px(28.0))
+        .flex_shrink_0()
+        .overflow_hidden()
+        .opacity(vis.remove_opacity)
+        .child(rem_btn)
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent shortcut chip visual and interaction flags"
+)]
+struct ShortcutChipMotionSpec {
+    main_id: ElementId,
+    label: SharedString,
+    palette: UiPalette,
+    muted: bool,
+    has_remove_action: bool,
+    keep_remove_when_active: bool,
+    active: bool,
+    pulse: f32,
+    explicit_outer_w: Option<f32>,
+    label_w_cell: Rc<Cell<Option<f32>>>,
+    on_click: Option<ClickHandler>,
+    on_remove: Option<(ElementId, ClickHandler)>,
+    remove_tooltip: Option<SharedString>,
+}
+
+struct ChipLabelButtonSpec {
+    main_id: ElementId,
+    label: SharedString,
+    right_pad: f32,
+    vis: ShortcutChipVisuals,
+    has_explicit_outer_w: bool,
+    show_rem_slot: bool,
+    label_w_cell: Rc<Cell<Option<f32>>>,
+    on_click: Option<ClickHandler>,
+}
+
+fn build_chip_label_button(spec: ChipLabelButtonSpec) -> gpui::Stateful<gpui::Div> {
+    let probed_label = BoundsProbe::new(
+        div().flex_shrink_0().child(UiLabel::new(spec.label)),
+        move |b| {
+            let w = f32::from(b.size.width);
+            if w > 0.5 {
+                spec.label_w_cell.set(Some(w));
+            }
+        },
+    );
+
+    let mut btn = div()
+        .id(spec.main_id)
+        .h(px(28.0))
+        .pl(px(10.0))
+        .pr(px(spec.right_pad))
+        .flex()
+        .flex_row()
+        .items_center()
+        .bg(spec.vis.bg)
+        .text_size(px(13.0))
+        .line_height(px(18.0))
+        .text_color(spec.vis.fg);
+
+    if spec.has_explicit_outer_w {
+        btn = btn.flex_1().min_w(px(0.0)).child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .overflow_hidden()
+                .child(probed_label),
+        );
+    } else {
+        btn = btn
+            .flex_shrink_0()
+            .child(div().flex().flex_row().items_center().child(probed_label));
+    }
+
+    btn = if spec.show_rem_slot {
+        btn.rounded_l(px(5.0))
+    } else {
+        btn.rounded(px(5.0))
+    };
+    if let Some(handler) = spec.on_click {
+        btn = btn.on_click(handler);
+    }
+    btn
+}
+
+impl ShortcutChipMotionSpec {
+    fn build(self) -> impl IntoElement {
+        let Self {
+            main_id,
+            label,
+            palette: p,
+            muted,
+            has_remove_action,
+            keep_remove_when_active,
+            active,
+            pulse,
+            explicit_outer_w,
+            label_w_cell,
+            on_click,
+            on_remove,
+            remove_tooltip,
+        } = self;
+
+        InteractiveMotion::new(main_id.clone(), move |frame| {
+            let vis = resolve_shortcut_chip_visuals_with_menu(
+                &p,
+                muted,
+                has_remove_action,
+                keep_remove_when_active,
+                frame,
+                pulse,
+            );
+            let show_rem_slot = vis.remove_width_px > 0.25 && on_remove.is_some();
+            let right_pad = if has_remove_action {
+                if keep_remove_when_active {
+                    7.0
+                } else {
+                    7.0 + 3.0 * frame.active.clamp(0.0, 1.0)
+                }
+            } else {
+                10.0
+            };
+
+            let btn = build_chip_label_button(ChipLabelButtonSpec {
+                main_id,
+                label,
+                right_pad,
+                vis,
+                has_explicit_outer_w: explicit_outer_w.is_some(),
+                show_rem_slot,
+                label_w_cell,
+                on_click,
+            });
+
+            let mut shell = div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(vis.outer_border)
+                .bg(vis.bg)
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(btn);
+
+            if let Some(w_px) = explicit_outer_w {
+                shell = shell.w(px(w_px));
+            }
+            if show_rem_slot && let Some((rem_id, rem_handler)) = on_remove {
+                shell = shell.child(build_chip_remove_button(
+                    rem_id,
+                    rem_handler,
+                    remove_tooltip,
+                    vis,
+                    &p,
+                ));
+            }
+            shell
+        })
+        .active(active)
+    }
+}
+
 impl Element for ShortcutChip {
     type RequestLayoutState = AnyElement;
     type PrepaintState = ();
@@ -809,7 +1052,7 @@ impl Element for ShortcutChip {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let p = self.palette;
         let id = self.id.clone();
-        let main_id = ElementId::NamedChild(Arc::new(id.clone()), SharedString::from("main"));
+        let main_id = ElementId::NamedChild(Arc::new(id), SharedString::from("main"));
         let label = self.label.clone();
         let recording = self.recording;
         let menu_open = self.menu_open;
@@ -843,137 +1086,22 @@ impl Element for ShortcutChip {
                     window.request_animation_frame();
                 }
 
-                let cell_probe = st.label_w_cell.clone();
-                let motion = InteractiveMotion::new(main_id.clone(), move |frame| {
-                    let vis = resolve_shortcut_chip_visuals_with_menu(
-                        &p,
-                        muted,
-                        has_remove_action,
-                        keep_remove_when_active,
-                        frame,
-                        pulse,
-                    );
-                    let show_rem_slot = vis.remove_width_px > 0.25 && on_remove.is_some();
-                    let right_pad = if has_remove_action {
-                        if keep_remove_when_active {
-                            7.0
-                        } else {
-                            7.0 + 3.0 * frame.active.clamp(0.0, 1.0)
-                        }
-                    } else {
-                        10.0
-                    };
-
-                    let probed_label = BoundsProbe::new(
-                        div().flex_shrink_0().child(UiLabel::new(label)),
-                        move |b| {
-                            let w = f32::from(b.size.width);
-                            if w > 0.5 {
-                                cell_probe.set(Some(w));
-                            }
-                        },
-                    );
-
-                    let mut btn = div()
-                        .id(main_id)
-                        .h(px(28.0))
-                        .pl(px(10.0))
-                        .pr(px(right_pad))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .bg(vis.bg)
-                        .text_size(px(13.0))
-                        .line_height(px(18.0))
-                        .text_color(vis.fg);
-
-                    if explicit_outer_w.is_some() {
-                        btn = btn.flex_1().min_w(px(0.0)).child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .overflow_hidden()
-                                .child(probed_label),
-                        );
-                    } else {
-                        btn = btn
-                            .flex_shrink_0()
-                            .child(div().flex().flex_row().items_center().child(probed_label));
-                    }
-
-                    if show_rem_slot {
-                        btn = btn.rounded_l(px(5.0));
-                    } else {
-                        btn = btn.rounded(px(5.0));
-                    }
-
-                    if let Some(handler) = on_click {
-                        btn = btn.on_click(handler);
-                    }
-
-                    let mut shell = div()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(vis.outer_border)
-                        .bg(vis.bg)
-                        .overflow_hidden()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(btn);
-
-                    if let Some(w_px) = explicit_outer_w {
-                        shell = shell.w(px(w_px));
-                    }
-
-                    if show_rem_slot && let Some((rem_id, rem_handler)) = on_remove {
-                        let rem_tip = remove_tooltip.clone();
-                        let rem_btn = InteractiveMotion::new(rem_id.clone(), move |rframe| {
-                            let bg = apply_press_tint(
-                                lerp_hsla(p.control_bg, p.danger_bg.opacity(0.85), rframe.hover),
-                                rframe.press,
-                            );
-                            let fg = lerp_hsla(p.text_muted, p.text_strong, rframe.hover);
-                            let mut rem_el = div()
-                                .id(rem_id)
-                                .w(px(SHORTCUT_CHIP_REMOVE_WIDTH_PX))
-                                .h(px(28.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_r(px(5.0))
-                                .border_l_1()
-                                .border_color(p.control_border.opacity(vis.remove_opacity))
-                                .bg(bg)
-                                .text_color(fg.opacity(vis.remove_opacity))
-                                .child(VectorIcon::new(IconGlyph::Close).size(11.0))
-                                .on_click(rem_handler);
-                            if let Some(tip) = rem_tip {
-                                rem_el =
-                                    rem_el.tooltip(super::controls::make_icon_tooltip(tip, &p));
-                            }
-                            rem_el
-                        });
-                        shell = shell.child(
-                            div()
-                                .w(px(vis.remove_width_px))
-                                .h(px(28.0))
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .opacity(vis.remove_opacity)
-                                .child(rem_btn),
-                        );
-                    }
-
-                    shell
-                })
-                .active(recording || menu_open);
+                let motion = ShortcutChipMotionSpec {
+                    main_id,
+                    label,
+                    palette: p,
+                    muted,
+                    has_remove_action,
+                    keep_remove_when_active,
+                    active: recording || menu_open,
+                    pulse,
+                    explicit_outer_w,
+                    label_w_cell: st.label_w_cell.clone(),
+                    on_click,
+                    on_remove,
+                    remove_tooltip,
+                }
+                .build();
 
                 let mut any = motion.into_any_element();
                 let layout_id = any.request_layout(window, cx);
@@ -1072,6 +1200,7 @@ pub struct ShortcutRowLayoutState {
     reduce_motion: bool,
 }
 
+#[must_use]
 pub struct ShortcutActionRow {
     id: ElementId,
     title: SharedString,
@@ -1219,6 +1348,287 @@ fn render_conflict_banner_box(
         )
 }
 
+fn wrap_chip_with_dropdown(
+    chip_id: &ElementId,
+    chip: ShortcutChip,
+    dropdown: Option<ShortcutDropdownSpec>,
+    p: &UiPalette,
+) -> AnyElement {
+    let Some(dd) = dropdown else {
+        return chip.into_any_element();
+    };
+    div()
+        .relative()
+        .flex_shrink_0()
+        .child(chip)
+        .child(super::build_anchored_select_menu(
+            chip_id,
+            dd.width_px,
+            p,
+            dd.options,
+            dd.on_dismiss,
+        ))
+        .into_any_element()
+}
+
+struct ShortcutRowSlotBuilder<'a> {
+    base_id: &'a ElementId,
+    palette: UiPalette,
+    remove_tooltip: Option<SharedString>,
+    binding_specs: Vec<Option<ShortcutBindingChipSpec>>,
+    empty_chip: Option<ShortcutEmptyChipSpec>,
+    append_chip: Option<ShortcutAppendChipSpec>,
+    reconciler: &'a mut ShortcutChipSlotReconciler,
+    settled_closed_uids: Rc<RefCell<Vec<u64>>>,
+}
+
+impl ShortcutRowSlotBuilder<'_> {
+    fn render_live_slot(
+        &mut self,
+        slot: &ChipSlotRecord,
+        chip_id: ElementId,
+        rem_id: ElementId,
+    ) -> Option<AnyElement> {
+        let p = self.palette;
+        let uid = slot.uid;
+        match &slot.kind {
+            ChipSlotKind::Binding(target_canonical) => {
+                let found = self.binding_specs.iter_mut().find_map(|opt| {
+                    if opt
+                        .as_ref()
+                        .is_some_and(|s| s.canonical == *target_canonical)
+                    {
+                        opt.take()
+                    } else {
+                        None
+                    }
+                });
+                found.map(|spec| {
+                    self.reconciler.update_frozen_visuals(
+                        uid,
+                        spec.label.clone(),
+                        true,
+                        false,
+                        spec.recording,
+                    );
+                    let mut chip = ShortcutChip::new(chip_id.clone(), spec.label)
+                        .recording(spec.recording)
+                        .menu_open(spec.dropdown.is_some())
+                        .palette(p)
+                        .on_click(spec.on_click)
+                        .on_remove(rem_id, spec.on_remove);
+                    if let Some(ref tip) = self.remove_tooltip {
+                        chip = chip.remove_tooltip(tip.clone());
+                    }
+                    wrap_chip_with_dropdown(&chip_id, chip, spec.dropdown, &p)
+                })
+            }
+            ChipSlotKind::Empty => self.empty_chip.take().map(|spec| {
+                self.reconciler.update_frozen_visuals(
+                    uid,
+                    spec.label.clone(),
+                    false,
+                    spec.muted,
+                    spec.recording,
+                );
+                let chip = ShortcutChip::new(chip_id.clone(), spec.label)
+                    .muted(spec.muted)
+                    .recording(spec.recording)
+                    .menu_open(spec.dropdown.is_some())
+                    .palette(p)
+                    .on_click(spec.on_click);
+                wrap_chip_with_dropdown(&chip_id, chip, spec.dropdown, &p)
+            }),
+            ChipSlotKind::AppendRecording => self.append_chip.take().map(|spec| {
+                self.reconciler
+                    .update_frozen_visuals(uid, spec.label.clone(), false, false, true);
+                ShortcutChip::new(chip_id, spec.label)
+                    .recording(true)
+                    .palette(p)
+                    .on_click(spec.on_click)
+                    .into_any_element()
+            }),
+        }
+    }
+
+    fn build_controls_row(mut self, trailing_controls: Vec<AnyElement>) -> gpui::Div {
+        let p = self.palette;
+        let mut controls_row = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap_y(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        let slot_snapshots: Vec<ChipSlotRecord> = self.reconciler.slots().to_vec();
+        for slot in slot_snapshots {
+            let uid = slot.uid;
+            let reveal_id = ElementId::NamedChild(
+                Arc::new(self.base_id.clone()),
+                SharedString::from(format!("slot-rev-{uid}")),
+            );
+            let chip_id = ElementId::NamedChild(
+                Arc::new(self.base_id.clone()),
+                SharedString::from(format!("slot-chip-{uid}")),
+            );
+            let rem_id = ElementId::NamedChild(
+                Arc::new(self.base_id.clone()),
+                SharedString::from(format!("slot-rem-{uid}")),
+            );
+
+            if slot.closing {
+                let closed_sink = self.settled_closed_uids.clone();
+                let frozen_label = slot.frozen_label;
+                let frozen_muted = slot.frozen_muted;
+                let frozen_recording = slot.frozen_recording;
+                let frozen_has_remove = slot.frozen_has_remove;
+                controls_row = controls_row.child(
+                    AnimatedHorizontalReveal::new(reveal_id, false, move || {
+                        let mut chip = ShortcutChip::new(chip_id, frozen_label)
+                            .muted(frozen_muted)
+                            .recording(frozen_recording)
+                            .palette(p);
+                        if frozen_has_remove {
+                            chip = chip.on_remove(rem_id, |_, _, _| {});
+                        }
+                        chip
+                    })
+                    .leading_gap_px(6.0)
+                    .on_settled_closed(move || {
+                        closed_sink.borrow_mut().push(uid);
+                    }),
+                );
+            } else if let Some(chip_el) = self.render_live_slot(&slot, chip_id, rem_id) {
+                controls_row = controls_row.child(
+                    AnimatedHorizontalReveal::new(reveal_id, true, move || chip_el)
+                        .leading_gap_px(6.0)
+                        .animate_on_mount(slot.animate_on_mount),
+                );
+            }
+        }
+
+        for ctrl in trailing_controls {
+            controls_row = controls_row.child(ctrl);
+        }
+        controls_row
+    }
+}
+
+struct ShortcutRowCardSpec {
+    base_id: ElementId,
+    title: SharedString,
+    palette: UiPalette,
+    border_color: Hsla,
+    explicit_controls_h: Option<f32>,
+    controls_height_cell: Rc<Cell<Option<f32>>>,
+    controls_row: gpui::Div,
+    end_controls: Vec<AnyElement>,
+    conflict: Option<ShortcutConflictBanner>,
+    has_conflict: bool,
+}
+
+fn build_shortcut_row_card(
+    spec: ShortcutRowCardSpec,
+    last_conflict: &mut Option<CachedConflictVisuals>,
+) -> AnyElement {
+    let p = spec.palette;
+    let height_probe_cell = spec.controls_height_cell;
+    let probed_controls = BoundsProbe::new(spec.controls_row, move |b| {
+        let h = f32::from(b.size.height);
+        if h > 0.5 {
+            height_probe_cell.set(Some(h));
+        }
+    });
+    let mut controls_viewport = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .child(probed_controls);
+    if let Some(h_px) = spec.explicit_controls_h {
+        controls_viewport = controls_viewport.h(px(h_px)).overflow_hidden();
+    }
+
+    let mut right_side = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(controls_viewport);
+    for ctrl in spec.end_controls {
+        right_side = right_side.child(ctrl);
+    }
+
+    let top_row = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(14.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .max_w(px(260.0))
+                .text_size(px(16.0))
+                .line_height(px(22.0))
+                .text_color(p.text_strong)
+                .child(spec.title),
+        )
+        .child(right_side);
+
+    let mut active_handlers: Option<(ClickHandler, ClickHandler)> = None;
+    if let Some(banner) = spec.conflict {
+        *last_conflict = Some(CachedConflictVisuals {
+            message: banner.message,
+            replace_id: banner.replace_id,
+            replace_label: banner.replace_label,
+            cancel_id: banner.cancel_id,
+            cancel_label: banner.cancel_label,
+        });
+        active_handlers = Some((banner.on_replace, banner.on_cancel));
+    }
+
+    let conflict_collapse_id = ElementId::NamedChild(
+        Arc::new(spec.base_id.clone()),
+        SharedString::from("conflict-collapse"),
+    );
+    let mut card = div()
+        .id(spec.base_id)
+        .w_full()
+        .px(px(16.0))
+        .py(px(12.0))
+        .flex()
+        .flex_col()
+        .rounded(px(10.0))
+        .bg(p.card_bg)
+        .border_1()
+        .border_color(spec.border_color)
+        .child(top_row);
+
+    if let Some(cached) = last_conflict.clone() {
+        card = card.child(
+            AnimatedCollapse::new(conflict_collapse_id, spec.has_conflict, move || {
+                let (on_rep, on_can) = match active_handlers {
+                    Some((r, c)) => (Some(r), Some(c)),
+                    None => (None, None),
+                };
+                render_conflict_banner_box(&p, cached, on_rep, on_can)
+            })
+            .top_gap_px(10.0),
+        );
+    }
+
+    card.into_any_element()
+}
+
 impl Element for ShortcutActionRow {
     type RequestLayoutState = ShortcutRowLayoutState;
     type PrepaintState = ();
@@ -1242,10 +1652,10 @@ impl Element for ShortcutActionRow {
         let base_id = self.id.clone();
         let title = self.title.clone();
         let recording_active = self.recording_active;
-        let mut empty_chip = self.empty_chip.take();
-        let mut binding_specs: Vec<Option<ShortcutBindingChipSpec>> =
+        let empty_chip = self.empty_chip.take();
+        let binding_specs: Vec<Option<ShortcutBindingChipSpec>> =
             self.binding_chips.drain(..).map(Some).collect();
-        let mut append_chip = self.append_chip.take();
+        let append_chip = self.append_chip.take();
         let trailing_controls: Vec<AnyElement> = std::mem::take(&mut self.trailing_controls);
         let end_controls: Vec<AnyElement> = std::mem::take(&mut self.end_controls);
         let conflict = self.conflict.take();
@@ -1293,255 +1703,33 @@ impl Element for ShortcutActionRow {
                 st.reconciler
                     .reconcile(&canonical_list, has_append_recording);
 
-                let mut controls_row = div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_end()
-                    .gap_y(px(6.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-                let slot_snapshots: Vec<ChipSlotRecord> = st.reconciler.slots().to_vec();
-                for slot in slot_snapshots {
-                    let uid = slot.uid;
-                    let reveal_id = ElementId::NamedChild(
-                        Arc::new(base_id.clone()),
-                        SharedString::from(format!("slot-rev-{uid}")),
-                    );
-                    let chip_id = ElementId::NamedChild(
-                        Arc::new(base_id.clone()),
-                        SharedString::from(format!("slot-chip-{uid}")),
-                    );
-                    let rem_id = ElementId::NamedChild(
-                        Arc::new(base_id.clone()),
-                        SharedString::from(format!("slot-rem-{uid}")),
-                    );
-
-                    if !slot.closing {
-                        let live_chip: Option<AnyElement> = match &slot.kind {
-                            ChipSlotKind::Binding(target_canonical) => {
-                                let found = binding_specs.iter_mut().find_map(|opt| {
-                                    if opt
-                                        .as_ref()
-                                        .is_some_and(|s| s.canonical == *target_canonical)
-                                    {
-                                        opt.take()
-                                    } else {
-                                        None
-                                    }
-                                });
-                                found.map(|spec| {
-                                    st.reconciler.update_frozen_visuals(
-                                        uid,
-                                        spec.label.clone(),
-                                        true,
-                                        false,
-                                        spec.recording,
-                                    );
-                                    let mut chip = ShortcutChip::new(chip_id.clone(), spec.label)
-                                        .recording(spec.recording)
-                                        .menu_open(spec.dropdown.is_some())
-                                        .palette(p)
-                                        .on_click(spec.on_click)
-                                        .on_remove(rem_id, spec.on_remove);
-                                    if let Some(ref tip) = remove_tooltip {
-                                        chip = chip.remove_tooltip(tip.clone());
-                                    }
-                                    if let Some(dd) = spec.dropdown {
-                                        div()
-                                            .relative()
-                                            .flex_shrink_0()
-                                            .child(chip)
-                                            .child(super::build_anchored_select_menu(
-                                                &chip_id,
-                                                dd.width_px,
-                                                &p,
-                                                dd.options,
-                                                dd.on_dismiss,
-                                            ))
-                                            .into_any_element()
-                                    } else {
-                                        chip.into_any_element()
-                                    }
-                                })
-                            }
-                            ChipSlotKind::Empty => empty_chip.take().map(|spec| {
-                                st.reconciler.update_frozen_visuals(
-                                    uid,
-                                    spec.label.clone(),
-                                    false,
-                                    spec.muted,
-                                    spec.recording,
-                                );
-                                let chip = ShortcutChip::new(chip_id.clone(), spec.label)
-                                    .muted(spec.muted)
-                                    .recording(spec.recording)
-                                    .menu_open(spec.dropdown.is_some())
-                                    .palette(p)
-                                    .on_click(spec.on_click);
-                                if let Some(dd) = spec.dropdown {
-                                    div()
-                                        .relative()
-                                        .flex_shrink_0()
-                                        .child(chip)
-                                        .child(super::build_anchored_select_menu(
-                                            &chip_id,
-                                            dd.width_px,
-                                            &p,
-                                            dd.options,
-                                            dd.on_dismiss,
-                                        ))
-                                        .into_any_element()
-                                } else {
-                                    chip.into_any_element()
-                                }
-                            }),
-                            ChipSlotKind::AppendRecording => append_chip.take().map(|spec| {
-                                st.reconciler.update_frozen_visuals(
-                                    uid,
-                                    spec.label.clone(),
-                                    false,
-                                    false,
-                                    true,
-                                );
-                                ShortcutChip::new(chip_id, spec.label)
-                                    .recording(true)
-                                    .palette(p)
-                                    .on_click(spec.on_click)
-                                    .into_any_element()
-                            }),
-                        };
-
-                        if let Some(chip_el) = live_chip {
-                            controls_row = controls_row.child(
-                                AnimatedHorizontalReveal::new(reveal_id, true, move || chip_el)
-                                    .leading_gap_px(6.0)
-                                    .animate_on_mount(slot.animate_on_mount),
-                            );
-                        }
-                    } else {
-                        let closed_sink = st.settled_closed_uids.clone();
-                        let frozen_label = slot.frozen_label;
-                        let frozen_muted = slot.frozen_muted;
-                        let frozen_rec = slot.frozen_recording;
-                        let frozen_rem = slot.frozen_has_remove;
-                        controls_row = controls_row.child(
-                            AnimatedHorizontalReveal::new(reveal_id, false, move || {
-                                let mut chip = ShortcutChip::new(chip_id, frozen_label)
-                                    .muted(frozen_muted)
-                                    .recording(frozen_rec)
-                                    .palette(p);
-                                if frozen_rem {
-                                    chip = chip.on_remove(rem_id, |_, _, _| {});
-                                }
-                                chip
-                            })
-                            .leading_gap_px(6.0)
-                            .on_settled_closed(move || {
-                                closed_sink.borrow_mut().push(uid);
-                            }),
-                        );
-                    }
+                let controls_row = ShortcutRowSlotBuilder {
+                    base_id: &base_id,
+                    palette: p,
+                    remove_tooltip,
+                    binding_specs,
+                    empty_chip,
+                    append_chip,
+                    reconciler: &mut st.reconciler,
+                    settled_closed_uids: st.settled_closed_uids.clone(),
                 }
+                .build_controls_row(trailing_controls);
 
-                for ctrl in trailing_controls {
-                    controls_row = controls_row.child(ctrl);
-                }
-
-                let height_probe_cell = st.controls_height_cell.clone();
-                let probed_controls = BoundsProbe::new(controls_row, move |b| {
-                    let h = f32::from(b.size.height);
-                    if h > 0.5 {
-                        height_probe_cell.set(Some(h));
-                    }
-                });
-                let mut controls_viewport = div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .child(probed_controls);
-                if let Some(h_px) = explicit_controls_h {
-                    controls_viewport = controls_viewport.h(px(h_px)).overflow_hidden();
-                }
-
-                let mut right_side = div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(controls_viewport);
-                for ctrl in end_controls {
-                    right_side = right_side.child(ctrl);
-                }
-
-                let top_row = div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(14.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .max_w(px(260.0))
-                            .text_size(px(16.0))
-                            .line_height(px(22.0))
-                            .text_color(p.text_strong)
-                            .child(title),
-                    )
-                    .child(right_side);
-
-                let mut active_handlers: Option<(ClickHandler, ClickHandler)> = None;
-                if let Some(banner) = conflict {
-                    st.last_conflict = Some(CachedConflictVisuals {
-                        message: banner.message,
-                        replace_id: banner.replace_id,
-                        replace_label: banner.replace_label,
-                        cancel_id: banner.cancel_id,
-                        cancel_label: banner.cancel_label,
-                    });
-                    active_handlers = Some((banner.on_replace, banner.on_cancel));
-                }
-
-                let conflict_collapse_id = ElementId::NamedChild(
-                    Arc::new(base_id.clone()),
-                    SharedString::from("conflict-collapse"),
+                let mut any = build_shortcut_row_card(
+                    ShortcutRowCardSpec {
+                        base_id,
+                        title,
+                        palette: p,
+                        border_color,
+                        explicit_controls_h,
+                        controls_height_cell: st.controls_height_cell.clone(),
+                        controls_row,
+                        end_controls,
+                        conflict,
+                        has_conflict,
+                    },
+                    &mut st.last_conflict,
                 );
-                let mut card = div()
-                    .id(base_id)
-                    .w_full()
-                    .px(px(16.0))
-                    .py(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .rounded(px(10.0))
-                    .bg(p.card_bg)
-                    .border_1()
-                    .border_color(border_color)
-                    .child(top_row);
-
-                if let Some(cached) = st.last_conflict.clone() {
-                    card = card.child(
-                        AnimatedCollapse::new(conflict_collapse_id, has_conflict, move || {
-                            let (on_rep, on_can) = match active_handlers {
-                                Some((r, c)) => (Some(r), Some(c)),
-                                None => (None, None),
-                            };
-                            render_conflict_banner_box(&p, cached, on_rep, on_can)
-                        })
-                        .top_gap_px(10.0),
-                    );
-                }
-
-                let mut any = card.into_any_element();
                 let layout_id = any.request_layout(window, cx);
                 let layout_state = ShortcutRowLayoutState {
                     child: any,

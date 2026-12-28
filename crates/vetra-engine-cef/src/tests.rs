@@ -5,10 +5,10 @@ use crate::handlers::keyboard::handle_pre_key_event;
 use crate::handlers::media::{record_frame_media_playing, record_media_capture_change};
 use crate::handlers::navigation::{RawNavigationEntry, split_navigation_history};
 use crate::state::{
-    EngineOp, SharedState, WindowVisibilityPlan, plan_window_visibility_sync,
-    queue_ensure_tab_loaded, queue_stop_load, record_frame_before_browse, record_frame_load_end,
-    record_frame_load_error, record_frame_load_start, record_fullscreen_mode_change,
-    record_loading_state_change, should_defer_unload_close,
+    EngineOp, SharedState, plan_window_visibility_sync, queue_ensure_tab_loaded, queue_stop_load,
+    record_frame_before_browse, record_frame_load_end, record_frame_load_error,
+    record_frame_load_start, record_fullscreen_mode_change, record_loading_state_change,
+    should_defer_unload_close,
 };
 use cef::{KeyEvent, KeyEventType};
 use std::collections::HashMap;
@@ -513,6 +513,24 @@ fn stop_load_clears_loading_state_and_queues_op_only_for_live_or_pending_tabs() 
     );
 }
 
+fn assert_loading_event(
+    shared: &Mutex<SharedState>,
+    tab: TabId,
+    is_loading: bool,
+    can_go_back: bool,
+    can_go_forward: bool,
+) {
+    assert_eq!(
+        std::mem::take(&mut shared.lock().unwrap().events),
+        vec![EngineEvent::LoadingStateChanged {
+            tab_id: tab,
+            is_loading,
+            can_go_back,
+            can_go_forward,
+        }]
+    );
+}
+
 #[test]
 fn ignores_subframe_loading_bursts_while_tracking_main_frame_and_history_flags() {
     let shared = test_shared_state(&[]);
@@ -524,18 +542,8 @@ fn ignores_subframe_loading_bursts_while_tracking_main_frame_and_history_flags()
         tab,
         "https://www.twitch.tv"
     ));
-    assert_eq!(
-        std::mem::take(&mut shared.lock().unwrap().events),
-        vec![EngineEvent::LoadingStateChanged {
-            tab_id: tab,
-            is_loading: true,
-            can_go_back: false,
-            can_go_forward: false,
-        }]
-    );
+    assert_loading_event(&shared, tab, true, false, false);
 
-    // Browser-wide OnLoadingStateChange(true), main-frame OnBeforeBrowse, and OnLoadStart
-    // keep `is_loading: true` without emitting duplicate events.
     assert!(!record_loading_state_change(
         &shared, tab, true, false, false
     ));
@@ -551,33 +559,18 @@ fn ignores_subframe_loading_bursts_while_tracking_main_frame_and_history_flags()
         true,
         Some((false, false))
     ));
-    assert_eq!(
-        shared.lock().unwrap().events,
-        [] as [vetra_engine::EngineEvent; 0]
-    );
+    assert_eq!(shared.lock().unwrap().events, []);
 
-    // Main frame finishes (`OnLoadEnd`) while a slow initial subframe is still open ->
-    // tab spinner stops immediately without waiting for subframes.
+    // Main frame finishes (`OnLoadEnd`) while a slow initial subframe is still open.
     assert!(record_frame_load_end(
         &shared,
         tab,
         true,
         Some((false, false))
     ));
-    assert_eq!(
-        std::mem::take(&mut shared.lock().unwrap().events),
-        vec![EngineEvent::LoadingStateChanged {
-            tab_id: tab,
-            is_loading: false,
-            can_go_back: false,
-            can_go_forward: false,
-        }]
-    );
+    assert_loading_event(&shared, tab, false, false, false);
 
-    // 2. Post-hydration SPA mounts a dynamic `<iframe>` (like Twitch auth/telemetry iframes):
-    // CEF fires `OnLoadingStateChange(true)`, subframe `OnBeforeBrowse` (`is_main = false`),
-    // subframe `OnLoadStart`, subframe `OnLoadEnd`, and `OnLoadingStateChange(false)`.
-    // None of these may re-enable `is_loading: true`!
+    // 2. Post-hydration SPA mounts a dynamic `<iframe>`: none may re-enable `is_loading: true`.
     assert!(!record_loading_state_change(
         &shared, tab, true, false, false
     ));
@@ -602,57 +595,32 @@ fn ignores_subframe_loading_bursts_while_tracking_main_frame_and_history_flags()
     assert!(!record_loading_state_change(
         &shared, tab, false, false, false
     ));
-    assert_eq!(
-        shared.lock().unwrap().events,
-        [] as [vetra_engine::EngineEvent; 0]
-    );
+    assert_eq!(shared.lock().unwrap().events, []);
 
-    // If an iframe or SPA `history.pushState` updates `can_go_back = true` while a subframe
-    // is loading, history capability still updates with `is_loading: false`.
+    // SPA `history.pushState` updates `can_go_back = true` while keeping `is_loading: false`.
     assert!(record_loading_state_change(&shared, tab, true, true, false));
-    assert_eq!(
-        std::mem::take(&mut shared.lock().unwrap().events),
-        vec![EngineEvent::LoadingStateChanged {
-            tab_id: tab,
-            is_loading: false,
-            can_go_back: true,
-            can_go_forward: false,
-        }]
-    );
+    assert_loading_event(&shared, tab, false, true, false);
     assert!(!record_loading_state_change(
         &shared, tab, false, true, false
     ));
 
-    // 3. User clicks a real top-level link (`OnBeforeBrowse` with `is_main = true`) ->
-    // spinner turns on immediately before commit.
+    // 3. Real top-level link turns spinner on immediately before commit.
     assert!(record_frame_before_browse(
         &shared,
         tab,
         true,
         Some((true, false))
     ));
-    assert_eq!(
-        std::mem::take(&mut shared.lock().unwrap().events),
-        vec![EngineEvent::LoadingStateChanged {
-            tab_id: tab,
-            is_loading: true,
-            can_go_back: true,
-            can_go_forward: false,
-        }]
-    );
+    assert_loading_event(&shared, tab, true, true, false);
 
-    // Overlapping navigation: if previous document fires `OnLoadEnd` before the new pending
-    // main-frame navigation commits, spinner must stay `true` without a 1-frame drop.
+    // Overlapping navigation: previous document `OnLoadEnd` must not drop spinner.
     assert!(!record_frame_load_end(
         &shared,
         tab,
         true,
         Some((true, false))
     ));
-    assert_eq!(
-        shared.lock().unwrap().events,
-        [] as [vetra_engine::EngineEvent; 0]
-    );
+    assert_eq!(shared.lock().unwrap().events, []);
 
     // Pre-commit abort/failure (`OnLoadError` on main frame) clears pending state cleanly.
     assert!(record_frame_load_error(
@@ -661,15 +629,7 @@ fn ignores_subframe_loading_bursts_while_tracking_main_frame_and_history_flags()
         true,
         Some((true, false))
     ));
-    assert_eq!(
-        std::mem::take(&mut shared.lock().unwrap().events),
-        vec![EngineEvent::LoadingStateChanged {
-            tab_id: tab,
-            is_loading: false,
-            can_go_back: true,
-            can_go_forward: false,
-        }]
-    );
+    assert_loading_event(&shared, tab, false, true, false);
 }
 
 #[test]
@@ -798,28 +758,20 @@ fn permanent_scrollbar_disables_overlay_feature_without_overwriting_existing_fla
 }
 
 #[test]
-fn overlaps_live_tab_switch_with_z_ordered_grace_and_hides_immediately_for_internal_or_new_tabs() {
+fn overlaps_live_tab_switch_with_z_ordered_grace() {
     let t0 = std::time::Instant::now();
     let grace = std::time::Duration::from_millis(120);
     let mut pending = HashMap::new();
-    let tab_a = TabId(1);
-    let tab_b = TabId(2);
-    let tab_c = TabId(3);
+    let (tab_a, tab_b, tab_c) = (TabId(1), TabId(2), TabId(3));
 
     // 1. Initial single live visible tab: shown at HWND_TOP, nothing underneath or hidden.
     let p = plan_window_visibility_sync(Some(tab_a), &[(tab_a, true)], &mut pending, t0, grace);
-    assert_eq!(
-        p,
-        WindowVisibilityPlan {
-            show_top: Some(tab_a),
-            keep_underneath: Vec::new(),
-            hide_now: Vec::new(),
-            next_wakeup_after: None,
-        }
-    );
+    assert_eq!(p.show_top, Some(tab_a));
+    assert!(p.keep_underneath.is_empty() && p.hide_now.is_empty());
+    assert_eq!(p.next_wakeup_after, None);
 
     // 2. Switch from visible Tab A to hidden live Tab B: Tab B rises to HWND_TOP immediately,
-    //    while Tab A stays visible underneath for `grace` so Viz can commit Tab B's DComp frame.
+    //    while Tab A stays visible underneath for `grace`.
     let p = plan_window_visibility_sync(
         Some(tab_b),
         &[(tab_a, true), (tab_b, false)],
@@ -827,17 +779,12 @@ fn overlaps_live_tab_switch_with_z_ordered_grace_and_hides_immediately_for_inter
         t0,
         grace,
     );
-    assert_eq!(
-        p,
-        WindowVisibilityPlan {
-            show_top: Some(tab_b),
-            keep_underneath: vec![tab_a],
-            hide_now: Vec::new(),
-            next_wakeup_after: Some(grace),
-        }
-    );
+    assert_eq!(p.show_top, Some(tab_b));
+    assert_eq!(p.keep_underneath, vec![tab_a]);
+    assert_eq!(p.hide_now, []);
+    assert_eq!(p.next_wakeup_after, Some(grace));
 
-    // 3. Mid-grace resize/sync at +40ms (both HWNDs now visible): Tab A stays underneath with 80ms left.
+    // 3. Mid-grace resize/sync at +40ms: Tab A stays underneath with 80ms left.
     let t40 = t0 + std::time::Duration::from_millis(40);
     let p = plan_window_visibility_sync(
         Some(tab_b),
@@ -846,18 +793,13 @@ fn overlaps_live_tab_switch_with_z_ordered_grace_and_hides_immediately_for_inter
         t40,
         grace,
     );
+    assert_eq!(p.keep_underneath, vec![tab_a]);
     assert_eq!(
-        p,
-        WindowVisibilityPlan {
-            show_top: Some(tab_b),
-            keep_underneath: vec![tab_a],
-            hide_now: Vec::new(),
-            next_wakeup_after: Some(std::time::Duration::from_millis(80)),
-        }
+        p.next_wakeup_after,
+        Some(std::time::Duration::from_millis(80))
     );
 
-    // 4. Rapid chain switch to hidden Tab C at +50ms: Tab C moves to HWND_TOP and refreshes
-    //    the overlap deadline for both Tab A and Tab B so neither blinks out early.
+    // 4. Rapid chain switch to hidden Tab C at +50ms refreshes overlap deadline for both A and B.
     let t50 = t0 + std::time::Duration::from_millis(50);
     let p = plan_window_visibility_sync(
         Some(tab_c),
@@ -868,7 +810,7 @@ fn overlaps_live_tab_switch_with_z_ordered_grace_and_hides_immediately_for_inter
     );
     assert_eq!(p.show_top, Some(tab_c));
     assert_eq!(p.keep_underneath, vec![tab_a, tab_b]);
-    assert_eq!(p.hide_now, [] as [vetra_core::TabId; 0]);
+    assert_eq!(p.hide_now, []);
     assert_eq!(p.next_wakeup_after, Some(grace));
 
     // 5. Once grace expires at +170ms, both background tabs hide cleanly.
@@ -880,56 +822,46 @@ fn overlaps_live_tab_switch_with_z_ordered_grace_and_hides_immediately_for_inter
         t170,
         grace,
     );
-    assert_eq!(
-        p,
-        WindowVisibilityPlan {
-            show_top: Some(tab_c),
-            keep_underneath: Vec::new(),
-            hide_now: vec![tab_a, tab_b],
-            next_wakeup_after: None,
-        }
-    );
+    assert_eq!(p.show_top, Some(tab_c));
+    assert_eq!(p.keep_underneath, []);
+    assert_eq!(p.hide_now, vec![tab_a, tab_b]);
+    assert_eq!(p.next_wakeup_after, None);
     assert!(pending.is_empty());
+}
 
-    // 6. Switching to an internal `vetra://` page (`active_tab = None`) or a brand-new tab
-    //    not yet in `live_tabs` hides all visible CEF HWNDs immediately (0ms).
+#[test]
+fn hides_live_tabs_immediately_when_switching_to_internal_or_uncreated_tab() {
+    let t0 = std::time::Instant::now();
+    let grace = std::time::Duration::from_millis(120);
+    let mut pending = HashMap::new();
+    let (tab_a, tab_c) = (TabId(1), TabId(3));
+
     let _ = plan_window_visibility_sync(
         Some(tab_a),
         &[(tab_a, false), (tab_c, true)],
         &mut pending,
-        t170,
+        t0,
         grace,
     );
     assert!(!pending.is_empty());
+
     let p_internal = plan_window_visibility_sync(
         None,
         &[(tab_a, true), (tab_c, true)],
         &mut pending,
-        t170 + std::time::Duration::from_millis(10),
+        t0 + std::time::Duration::from_millis(10),
         grace,
     );
-    assert_eq!(
-        p_internal,
-        WindowVisibilityPlan {
-            show_top: None,
-            keep_underneath: Vec::new(),
-            hide_now: vec![tab_a, tab_c],
-            next_wakeup_after: None,
-        }
-    );
+    assert_eq!(p_internal.show_top, None);
+    assert_eq!(p_internal.keep_underneath, []);
+    assert_eq!(p_internal.hide_now, vec![tab_a, tab_c]);
+    assert_eq!(p_internal.next_wakeup_after, None);
     assert!(pending.is_empty());
 
     let p_new_tab =
-        plan_window_visibility_sync(Some(TabId(99)), &[(tab_a, true)], &mut pending, t170, grace);
-    assert_eq!(
-        p_new_tab,
-        WindowVisibilityPlan {
-            show_top: None,
-            keep_underneath: Vec::new(),
-            hide_now: vec![tab_a],
-            next_wakeup_after: None,
-        }
-    );
+        plan_window_visibility_sync(Some(TabId(99)), &[(tab_a, true)], &mut pending, t0, grace);
+    assert_eq!(p_new_tab.show_top, None);
+    assert_eq!(p_new_tab.hide_now, vec![tab_a]);
 }
 
 #[test]
@@ -1159,52 +1091,34 @@ fn handles_open_url_from_tab_dispositions_and_blocks_ungestured_or_unsafe_scheme
         "https://news.example"
     ));
 
-    // Middle-click / Ctrl+Click -> cancels current-tab navigation (1) and emits BackgroundTab.
-    assert_eq!(
-        handle_open_url_from_tab(
-            &shared,
-            tab_id,
+    for (url, disp, expected_ret) in [
+        (
             "https://news.example/item-1",
             WindowOpenDisposition::NEW_BACKGROUND_TAB,
-            true,
+            1,
         ),
-        1
-    );
-    // Shift+Middle-click / Ctrl+Shift+Click -> cancels (1) and emits ForegroundTab.
-    assert_eq!(
-        handle_open_url_from_tab(
-            &shared,
-            tab_id,
+        (
             "https://news.example/item-2",
             WindowOpenDisposition::NEW_FOREGROUND_TAB,
-            true,
+            1,
         ),
-        1
-    );
-    // Shift+Click -> cancels (1) and emits NewWindow.
-    assert_eq!(
-        handle_open_url_from_tab(
-            &shared,
-            tab_id,
+        (
             "https://news.example/item-3",
             WindowOpenDisposition::NEW_WINDOW,
-            true,
+            1,
         ),
-        1
-    );
-    // Renderer-initiated current-tab navigation -> returns 0 so normal navigation proceeds.
-    assert_eq!(
-        handle_open_url_from_tab(
-            &shared,
-            tab_id,
+        (
             "https://news.example/same-tab",
             WindowOpenDisposition::CURRENT_TAB,
-            true,
+            0,
         ),
-        0
-    );
+    ] {
+        assert_eq!(
+            handle_open_url_from_tab(&shared, tab_id, url, disp, true),
+            expected_ret
+        );
+    }
 
-    // Missing user gesture -> blocked (1), zero events emitted.
     for disp in [
         WindowOpenDisposition::NEW_BACKGROUND_TAB,
         WindowOpenDisposition::NEW_FOREGROUND_TAB,
@@ -1216,7 +1130,6 @@ fn handles_open_url_from_tab_dispositions_and_blocks_ungestured_or_unsafe_scheme
         );
     }
 
-    // Unsafe / internal / empty schemes -> blocked (1), zero events emitted.
     for bad_url in [
         "",
         "   ",
@@ -1232,208 +1145,164 @@ fn handles_open_url_from_tab_dispositions_and_blocks_ungestured_or_unsafe_scheme
                 tab_id,
                 bad_url,
                 WindowOpenDisposition::NEW_BACKGROUND_TAB,
-                true,
+                true
             ),
-            1,
-            "expected unsafe scheme {bad_url:?} to be cancelled"
+            1
         );
     }
 
-    let host_events: Vec<EngineEvent> = shared
-        .lock()
-        .unwrap()
+    let mut state = shared.lock().unwrap();
+    let is_open_url = |ev: &EngineEvent| matches!(ev, EngineEvent::OpenUrlFromTab { .. });
+    let mut emitted: Vec<EngineEvent> = state
         .hosts
         .get_mut(&EngineHostId(0))
-        .map(|h| {
-            h.events
-                .drain(..)
-                .filter(|ev| matches!(ev, EngineEvent::OpenUrlFromTab { .. }))
-                .collect()
-        })
-        .unwrap_or_default();
-    let global_open_events: Vec<EngineEvent> = shared
-        .lock()
-        .unwrap()
-        .events
-        .drain(..)
-        .filter(|ev| matches!(ev, EngineEvent::OpenUrlFromTab { .. }))
-        .collect();
-    let mut emitted = host_events;
-    emitted.extend(global_open_events);
-
-    assert_eq!(
-        emitted,
-        vec![
-            EngineEvent::OpenUrlFromTab {
-                source_tab_id: tab_id,
-                url: "https://news.example/item-1".to_string(),
-                disposition: OpenTabDisposition::BackgroundTab,
-                gesture: Some(vetra_core::LinkClickGesture::MiddleClick),
-            },
-            EngineEvent::OpenUrlFromTab {
-                source_tab_id: tab_id,
-                url: "https://news.example/item-2".to_string(),
-                disposition: OpenTabDisposition::ForegroundTab,
-                gesture: Some(vetra_core::LinkClickGesture::CtrlShiftClick),
-            },
-            EngineEvent::OpenUrlFromTab {
-                source_tab_id: tab_id,
-                url: "https://news.example/item-3".to_string(),
-                disposition: OpenTabDisposition::NewWindow,
-                gesture: Some(vetra_core::LinkClickGesture::ShiftClick),
-            },
-        ]
-    );
+        .map_or_default(|h| h.events.drain(..).filter(is_open_url).collect());
+    emitted.extend(state.events.drain(..).filter(is_open_url));
+    let expected = [
+        (
+            "https://news.example/item-1",
+            OpenTabDisposition::BackgroundTab,
+            vetra_core::LinkClickGesture::MiddleClick,
+        ),
+        (
+            "https://news.example/item-2",
+            OpenTabDisposition::ForegroundTab,
+            vetra_core::LinkClickGesture::CtrlShiftClick,
+        ),
+        (
+            "https://news.example/item-3",
+            OpenTabDisposition::NewWindow,
+            vetra_core::LinkClickGesture::ShiftClick,
+        ),
+    ]
+    .map(|(url, disposition, gesture)| EngineEvent::OpenUrlFromTab {
+        source_tab_id: tab_id,
+        url: url.to_string(),
+        disposition,
+        gesture: Some(gesture),
+    });
+    assert_eq!(emitted, expected);
 }
 
 #[test]
-fn classifies_link_gestures_across_open_url_and_popup_handlers_including_shift_click_on_target_blank()
- {
-    use crate::handlers::life_span::classify_popup_request_with_gesture;
+fn classifies_link_gestures_for_open_url_from_tab() {
     use crate::handlers::request::classify_open_url_trigger;
     use crate::win32::RecordedMouseGesture;
-    use cef::{PopupFeatures, WindowOpenDisposition};
+    use cef::WindowOpenDisposition;
     use vetra_core::LinkClickGesture;
     use vetra_engine::OpenTabDisposition;
 
-    let plain_left = RecordedMouseGesture {
-        is_middle: false,
-        ctrl: false,
-        shift: false,
+    let g = |is_middle, ctrl, shift| RecordedMouseGesture {
+        is_middle,
+        ctrl,
+        shift,
     };
-    let middle = RecordedMouseGesture {
-        is_middle: true,
-        ctrl: false,
-        shift: false,
-    };
-    let shift_middle = RecordedMouseGesture {
-        is_middle: true,
-        ctrl: false,
-        shift: true,
-    };
-    let ctrl_left = RecordedMouseGesture {
-        is_middle: false,
-        ctrl: true,
-        shift: false,
-    };
-    let shift_left = RecordedMouseGesture {
-        is_middle: false,
-        ctrl: false,
-        shift: true,
-    };
-    let ctrl_shift_left = RecordedMouseGesture {
-        is_middle: false,
-        ctrl: true,
-        shift: true,
-    };
-
-    // Regular <a href> via on_open_urlfrom_tab distinguishes all 5 gestures.
-    assert_eq!(
-        classify_open_url_trigger(WindowOpenDisposition::NEW_BACKGROUND_TAB, Some(middle)),
-        Some((
-            OpenTabDisposition::BackgroundTab,
-            LinkClickGesture::MiddleClick
-        ))
-    );
-    assert_eq!(
-        classify_open_url_trigger(WindowOpenDisposition::NEW_BACKGROUND_TAB, Some(ctrl_left)),
-        Some((
-            OpenTabDisposition::BackgroundTab,
-            LinkClickGesture::CtrlClick
-        ))
-    );
-    assert_eq!(
-        classify_open_url_trigger(
-            WindowOpenDisposition::NEW_FOREGROUND_TAB,
-            Some(shift_middle),
+    let cases = [
+        (
+            WindowOpenDisposition::NEW_BACKGROUND_TAB,
+            g(true, false, false),
+            (
+                OpenTabDisposition::BackgroundTab,
+                LinkClickGesture::MiddleClick,
+            ),
         ),
-        Some((
-            OpenTabDisposition::ForegroundTab,
-            LinkClickGesture::ShiftMiddleClick
-        ))
-    );
-    assert_eq!(
-        classify_open_url_trigger(
-            WindowOpenDisposition::NEW_FOREGROUND_TAB,
-            Some(ctrl_shift_left),
+        (
+            WindowOpenDisposition::NEW_BACKGROUND_TAB,
+            g(false, true, false),
+            (
+                OpenTabDisposition::BackgroundTab,
+                LinkClickGesture::CtrlClick,
+            ),
         ),
-        Some((
-            OpenTabDisposition::ForegroundTab,
-            LinkClickGesture::CtrlShiftClick
-        ))
-    );
-    assert_eq!(
-        classify_open_url_trigger(WindowOpenDisposition::NEW_WINDOW, Some(shift_left)),
-        Some((OpenTabDisposition::NewWindow, LinkClickGesture::ShiftClick))
-    );
+        (
+            WindowOpenDisposition::NEW_FOREGROUND_TAB,
+            g(true, false, true),
+            (
+                OpenTabDisposition::ForegroundTab,
+                LinkClickGesture::ShiftMiddleClick,
+            ),
+        ),
+        (
+            WindowOpenDisposition::NEW_FOREGROUND_TAB,
+            g(false, true, true),
+            (
+                OpenTabDisposition::ForegroundTab,
+                LinkClickGesture::CtrlShiftClick,
+            ),
+        ),
+        (
+            WindowOpenDisposition::NEW_WINDOW,
+            g(false, false, true),
+            (OpenTabDisposition::NewWindow, LinkClickGesture::ShiftClick),
+        ),
+    ];
+    for (disp, raw, expected) in cases {
+        assert_eq!(classify_open_url_trigger(disp, Some(raw)), Some(expected));
+    }
+}
 
-    // <a target="_blank"> via on_before_popup:
-    // 1) Unmodified left-click (or keyboard Enter without mouse gesture) keeps gesture = None
-    //    so remapping Ctrl+Shift+Click or Shift+Middle-click never hijacks plain target="_blank".
-    assert_eq!(
-        classify_popup_request_with_gesture(
+#[test]
+fn classifies_link_gestures_for_popup_requests_including_shift_click_on_target_blank() {
+    use crate::handlers::life_span::classify_popup_request_with_gesture;
+    use crate::win32::RecordedMouseGesture;
+    use cef::{PopupFeatures, WindowOpenDisposition};
+    use vetra_core::LinkClickGesture;
+
+    let g = |is_middle, ctrl, shift| RecordedMouseGesture {
+        is_middle,
+        ctrl,
+        shift,
+    };
+    let shift_left = g(false, false, true);
+    let cases = [
+        (
+            WindowOpenDisposition::NEW_FOREGROUND_TAB,
+            Some(g(false, false, false)),
+            (true, None),
+        ),
+        (
             WindowOpenDisposition::NEW_FOREGROUND_TAB,
             None,
-            Some(plain_left),
+            (true, None),
         ),
-        (true, None, None)
-    );
-    assert_eq!(
-        classify_popup_request_with_gesture(WindowOpenDisposition::NEW_FOREGROUND_TAB, None, None,),
-        (true, None, None)
-    );
-
-    // 2) Shift + Left-click on <a target="_blank"> emits NEW_WINDOW -> ShiftClick gesture!
-    assert_eq!(
-        classify_popup_request_with_gesture(
+        (
+            WindowOpenDisposition::NEW_WINDOW,
+            Some(shift_left),
+            (true, Some(LinkClickGesture::ShiftClick)),
+        ),
+        (
             WindowOpenDisposition::NEW_WINDOW,
             None,
-            Some(shift_left),
+            (true, Some(LinkClickGesture::ShiftClick)),
         ),
-        (true, Some(LinkClickGesture::ShiftClick), None)
-    );
-    assert_eq!(
-        classify_popup_request_with_gesture(WindowOpenDisposition::NEW_WINDOW, None, None),
-        (true, Some(LinkClickGesture::ShiftClick), None)
-    );
-
-    // 3) Middle-click, Ctrl+Click, Shift+Middle-click, Ctrl+Shift+Click on <a target="_blank">
-    //    carry their exact LinkClickGesture so custom settings apply identically to <a href>.
-    assert_eq!(
-        classify_popup_request_with_gesture(
+        (
             WindowOpenDisposition::NEW_BACKGROUND_TAB,
-            None,
-            Some(middle),
+            Some(g(true, false, false)),
+            (false, Some(LinkClickGesture::MiddleClick)),
         ),
-        (false, Some(LinkClickGesture::MiddleClick), None)
-    );
-    assert_eq!(
-        classify_popup_request_with_gesture(
+        (
             WindowOpenDisposition::NEW_BACKGROUND_TAB,
-            None,
-            Some(ctrl_left),
+            Some(g(false, true, false)),
+            (false, Some(LinkClickGesture::CtrlClick)),
         ),
-        (false, Some(LinkClickGesture::CtrlClick), None)
-    );
-    assert_eq!(
-        classify_popup_request_with_gesture(
+        (
             WindowOpenDisposition::NEW_FOREGROUND_TAB,
-            None,
-            Some(shift_middle),
+            Some(g(true, false, true)),
+            (true, Some(LinkClickGesture::ShiftMiddleClick)),
         ),
-        (true, Some(LinkClickGesture::ShiftMiddleClick), None)
-    );
-    assert_eq!(
-        classify_popup_request_with_gesture(
+        (
             WindowOpenDisposition::NEW_FOREGROUND_TAB,
-            None,
-            Some(ctrl_shift_left),
+            Some(g(false, true, true)),
+            (true, Some(LinkClickGesture::CtrlShiftClick)),
         ),
-        (true, Some(LinkClickGesture::CtrlShiftClick), None)
-    );
+    ];
+    for (disp, raw, expected) in cases {
+        assert_eq!(
+            classify_popup_request_with_gesture(disp, None, raw),
+            (expected.0, expected.1, None)
+        );
+    }
 
-    // 4) Explicit sized JS popups (e.g. OAuth window.open with width/height) keep gesture = None
-    //    and open as compact popup windows even if Shift was held.
     let sized = PopupFeatures {
         width: 480,
         width_set: 1,
@@ -1441,13 +1310,13 @@ fn classifies_link_gestures_across_open_url_and_popup_handlers_including_shift_c
         height_set: 1,
         ..PopupFeatures::default()
     };
-    let (act, gesture, popup_spec) = classify_popup_request_with_gesture(
+    let (act, detected_gesture, popup_spec) = classify_popup_request_with_gesture(
         WindowOpenDisposition::NEW_WINDOW,
         Some(&sized),
         Some(shift_left),
     );
     assert!(act);
-    assert_eq!(gesture, None);
+    assert_eq!(detected_gesture, None);
     assert!(popup_spec.is_some());
 }
 

@@ -351,8 +351,8 @@ pub fn compute_customize_palette_height(
     _menu_icon: MenuButtonIconConfig,
 ) -> f32 {
     let rows = item_count.max(1).div_ceil(CUSTOMIZE_PALETTE_COLS);
-    let grid_h = rows as f32 * CUSTOMIZE_PALETTE_TILE_HEIGHT_PX
-        + rows.saturating_sub(1) as f32 * CUSTOMIZE_PALETTE_TILE_GAP_PX;
+    let grid_h = vetra_core::num::usize_to_f32(rows) * CUSTOMIZE_PALETTE_TILE_HEIGHT_PX
+        + vetra_core::num::usize_to_f32(rows.saturating_sub(1)) * CUSTOMIZE_PALETTE_TILE_GAP_PX;
     (CUSTOMIZE_PALETTE_CHROME_HEIGHT_PX + grid_h).max(CUSTOMIZE_TOOLBAR_PALETTE_MIN_HEIGHT)
 }
 
@@ -407,7 +407,10 @@ pub struct CustomizeToolbarBarView {
 }
 
 impl CustomizeToolbarBarView {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "popup view constructor receives flat UI state, palette, and callbacks"
+    )]
     pub fn new(
         palette: &UiPalette,
         language: Language,
@@ -481,47 +484,115 @@ impl CustomizeToolbarBarView {
         self.menu_icon = menu_icon;
         cx.notify();
     }
-}
+    fn render_palette_tile(
+        &self,
+        item: ToolbarItem,
+        drop_accent: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let label = toolbar_item_label(item, self.language);
+        let icon = toolbar_item_icon(item);
+        let is_repeatable = item.is_repeatable();
+        let badge_text = self.language.strings().toolbar_item_repeatable_badge;
+        let menu_icon = self.menu_icon;
+        let on_drag = self.on_start_drag.clone();
+        let tile_id = gpui::ElementId::Name(SharedString::from(format!(
+            "customize-palette-item-{}",
+            item.config_key()
+        )));
+        let on_mouse_down =
+            cx.listener(move |_this, _event: &gpui::MouseDownEvent, _window, cx| {
+                on_drag(item, cx);
+                cx.stop_propagation();
+            });
+        InteractiveMotion::new(tile_id.clone(), move |frame| {
+            let base_bg = lerp_hsla(p.popup_bg, p.text_strong, 0.075);
+            let bg = apply_press_tint(
+                lerp_hsla(base_bg, p.popup_item_hover_bg, frame.hover),
+                frame.press,
+            );
+            let base_border = lerp_hsla(p.popup_border, p.text_strong, 0.14);
+            let border_col = lerp_hsla(base_border, drop_accent, frame.hover * 0.75);
+            let fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
+            #[cfg(test)]
+            let tile_debug_sel = format!("customize-palette-item-{}", item.config_key());
+            let mut tile = div()
+                .id(tile_id)
+                .w(px(CUSTOMIZE_PALETTE_TILE_WIDTH_PX))
+                .h(px(CUSTOMIZE_PALETTE_TILE_HEIGHT_PX))
+                .px(px(6.0))
+                .py(px(8.0))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(4.0))
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(border_col)
+                .bg(bg)
+                .text_color(fg)
+                .cursor_default()
+                .on_mouse_down(MouseButton::Left, on_mouse_down)
+                .child(
+                    div()
+                        .min_w(px(28.0))
+                        .h(px(28.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .text_color(fg)
+                        .child(if item == ToolbarItem::Menu {
+                            render_menu_button_content(
+                                "customize-palette-tile-menu",
+                                menu_icon,
+                                17.0,
+                            )
+                            .into_any_element()
+                        } else {
+                            VectorIcon::new(icon).size(17.0).into_any_element()
+                        }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(12.0))
+                        .line_height(px(14.0))
+                        .text_color(fg)
+                        .text_center()
+                        .truncate()
+                        .child(UiLabel::new(label)),
+                );
+            #[cfg(test)]
+            {
+                tile = tile.debug_selector(move || tile_debug_sel.clone());
+            }
+            if is_repeatable {
+                tile = tile.child(
+                    div()
+                        .text_size(px(10.0))
+                        .line_height(px(11.0))
+                        .text_color(p.text_muted)
+                        .text_center()
+                        .truncate()
+                        .child(UiLabel::new(badge_text)),
+                );
+            }
+            tile
+        })
+    }
 
-impl Render for CustomizeToolbarBarView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        sync_window_hover_state(window, cx);
+    fn render_drop_zone(
+        &self,
+        drop_accent: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = self.palette;
         let strings = self.language.strings();
-        let on_reset = self.on_reset.clone();
-        let on_cancel = self.on_cancel.clone();
-        let on_done = self.on_done.clone();
-        let drop_accent: gpui::Hsla = gpui::rgba(0x60a5faff).into();
-
-        let mut reset_btn = Button::new("customize-toolbar-reset", strings.toolbar_customize_reset)
-            .palette(p)
-            .variant(ButtonVariant::Secondary)
-            .size(ButtonSize::Sm)
-            .danger_on_hover()
-            .disabled(self.is_default_order);
-        if !self.is_default_order {
-            reset_btn = reset_btn.on_click(cx.listener(move |_this, _, _window, cx| {
-                on_reset(cx);
-            }));
-        }
-
-        let on_cancel_key = on_cancel.clone();
-        let cancel_btn = Button::new("customize-toolbar-cancel", strings.toolbar_customize_cancel)
-            .palette(p)
-            .variant(ButtonVariant::Secondary)
-            .size(ButtonSize::Sm)
-            .on_click(cx.listener(move |_this, _, _window, cx| {
-                on_cancel(cx);
-            }));
-
-        let done_btn = Button::new("customize-toolbar-done", strings.toolbar_customize_done)
-            .palette(p)
-            .primary()
-            .size(ButtonSize::Sm)
-            .on_click(cx.listener(move |_this, _, _window, cx| {
-                on_done(cx);
-            }));
-
         let mut grid = div()
             .w_full()
             .flex()
@@ -529,99 +600,8 @@ impl Render for CustomizeToolbarBarView {
             .flex_wrap()
             .items_start()
             .gap(px(CUSTOMIZE_PALETTE_TILE_GAP_PX));
-
         for &item in &self.available_items {
-            let label = toolbar_item_label(item, self.language);
-            let icon = toolbar_item_icon(item);
-            let is_repeatable = item.is_repeatable();
-            let badge_text = strings.toolbar_item_repeatable_badge;
-            let menu_icon = self.menu_icon;
-            let on_drag = self.on_start_drag.clone();
-            let tile_id = gpui::ElementId::Name(SharedString::from(format!(
-                "customize-palette-item-{}",
-                item.config_key()
-            )));
-            let on_mouse_down =
-                cx.listener(move |_this, _event: &gpui::MouseDownEvent, _window, cx| {
-                    on_drag(item, cx);
-                    cx.stop_propagation();
-                });
-            grid = grid.child(InteractiveMotion::new(tile_id.clone(), move |frame| {
-                let base_bg = lerp_hsla(p.popup_bg, p.text_strong, 0.075);
-                let bg = lerp_hsla(base_bg, p.popup_item_hover_bg, frame.hover);
-                let bg = apply_press_tint(bg, frame.press);
-                let base_border = lerp_hsla(p.popup_border, p.text_strong, 0.14);
-                let border_col = lerp_hsla(base_border, drop_accent, frame.hover * 0.75);
-                let fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
-                #[cfg(test)]
-                let tile_debug_sel = format!("customize-palette-item-{}", item.config_key());
-                let mut tile = div()
-                    .id(tile_id)
-                    .w(px(CUSTOMIZE_PALETTE_TILE_WIDTH_PX))
-                    .h(px(CUSTOMIZE_PALETTE_TILE_HEIGHT_PX))
-                    .px(px(6.0))
-                    .py(px(8.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(4.0))
-                    .rounded(px(7.0))
-                    .border_1()
-                    .border_color(border_col)
-                    .bg(bg)
-                    .text_color(fg)
-                    .cursor_default()
-                    .on_mouse_down(MouseButton::Left, on_mouse_down)
-                    .child(
-                        div()
-                            .min_w(px(28.0))
-                            .h(px(28.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(6.0))
-                            .text_color(fg)
-                            .child(if item == ToolbarItem::Menu {
-                                render_menu_button_content(
-                                    "customize-palette-tile-menu",
-                                    menu_icon,
-                                    17.0,
-                                )
-                                .into_any_element()
-                            } else {
-                                VectorIcon::new(icon).size(17.0).into_any_element()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_size(px(12.0))
-                            .line_height(px(14.0))
-                            .text_color(fg)
-                            .text_center()
-                            .truncate()
-                            .child(UiLabel::new(label)),
-                    );
-                #[cfg(test)]
-                {
-                    tile = tile.debug_selector(move || tile_debug_sel.clone());
-                }
-                if is_repeatable {
-                    tile = tile.child(
-                        div()
-                            .text_size(px(10.0))
-                            .line_height(px(11.0))
-                            .text_color(p.text_muted)
-                            .text_center()
-                            .truncate()
-                            .child(UiLabel::new(badge_text)),
-                    );
-                }
-                tile
-            }));
+            grid = grid.child(self.render_palette_tile(item, drop_accent, cx));
         }
 
         let drop_zone_border = if self.drop_hover {
@@ -635,7 +615,7 @@ impl Render for CustomizeToolbarBarView {
             p.text_primary.opacity(0.03)
         };
 
-        let drop_zone = div()
+        div()
             .w_full()
             .flex_1()
             .min_h(px(CUSTOMIZE_PALETTE_TILE_HEIGHT_PX + 24.0))
@@ -661,7 +641,72 @@ impl Render for CustomizeToolbarBarView {
                         .text_center()
                         .child(UiLabel::new(strings.toolbar_customize_drop_hint)),
                 )
-            });
+            })
+    }
+
+    fn render_footer_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let strings = self.language.strings();
+        let on_reset = self.on_reset.clone();
+        let on_cancel = self.on_cancel.clone();
+        let on_done = self.on_done.clone();
+
+        let mut reset_btn = Button::new("customize-toolbar-reset", strings.toolbar_customize_reset)
+            .palette(p)
+            .variant(ButtonVariant::Secondary)
+            .size(ButtonSize::Sm)
+            .danger_on_hover()
+            .disabled(self.is_default_order);
+        if !self.is_default_order {
+            reset_btn = reset_btn.on_click(cx.listener(move |_this, _, _window, cx| {
+                on_reset(cx);
+            }));
+        }
+
+        let cancel_btn = Button::new("customize-toolbar-cancel", strings.toolbar_customize_cancel)
+            .palette(p)
+            .variant(ButtonVariant::Secondary)
+            .size(ButtonSize::Sm)
+            .on_click(cx.listener(move |_this, _, _window, cx| {
+                on_cancel(cx);
+            }));
+
+        let done_btn = Button::new("customize-toolbar-done", strings.toolbar_customize_done)
+            .palette(p)
+            .primary()
+            .size(ButtonSize::Sm)
+            .on_click(cx.listener(move |_this, _, _window, cx| {
+                on_done(cx);
+            }));
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(reset_btn)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(cancel_btn)
+                    .child(done_btn),
+            )
+    }
+}
+
+impl Render for CustomizeToolbarBarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
+        let p = self.palette;
+        let strings = self.language.strings();
+        let on_cancel_key = self.on_cancel.clone();
+        let drop_accent: gpui::Hsla = gpui::rgba(0x60_a5_fa_ff).into();
 
         div()
             .id("customize-toolbar-floating-bar")
@@ -711,27 +756,8 @@ impl Render for CustomizeToolbarBarView {
                             .child(UiLabel::new(strings.toolbar_customize_hint)),
                     ),
             )
-            .child(drop_zone)
-            .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(reset_btn)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(cancel_btn)
-                            .child(done_btn),
-                    ),
-            )
+            .child(self.render_drop_zone(drop_accent, cx))
+            .child(self.render_footer_buttons(cx))
     }
 }
 
@@ -846,7 +872,7 @@ impl Render for ToolbarDragGhostView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let icon = toolbar_item_icon(self.item);
-        let accent: gpui::Hsla = gpui::rgba(0x60a5faff).into();
+        let accent: gpui::Hsla = gpui::rgba(0x60_a5_fa_ff).into();
         let bg = lerp_hsla(p.popup_bg, p.text_strong, 0.085);
 
         match self.item {

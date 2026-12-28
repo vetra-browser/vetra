@@ -173,14 +173,15 @@ static DWM_DESKTOP_CAPTURE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::n
 #[cfg(target_os = "windows")]
 #[test]
 fn offscreen_blur_source_registers_valid_dwm_thumbnail() {
-    let _guard = DWM_DESKTOP_CAPTURE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     use windows_sys::Win32::Foundation::SIZE;
     use windows_sys::Win32::Graphics::Dwm::{
         DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    let _guard = DWM_DESKTOP_CAPTURE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let overlay = win32_impl::create_overlay_hwnd();
     let blur_src = win32_impl::create_blur_src_hwnd();
@@ -198,13 +199,13 @@ fn offscreen_blur_source_registers_valid_dwm_thumbnail() {
     assert!(uploaded, "capture_blur_and_upload should succeed");
     unsafe {
         let mut thumb: isize = 0;
-        let hr = DwmRegisterThumbnail(overlay, blur_src, &mut thumb);
+        let hr = DwmRegisterThumbnail(overlay, blur_src, &raw mut thumb);
         assert!(
             hr >= 0 && thumb != 0,
             "DwmRegisterThumbnail failed: hr={hr}"
         );
         let mut sz: SIZE = std::mem::zeroed();
-        let hr_sz = DwmQueryThumbnailSourceSize(thumb, &mut sz);
+        let hr_sz = DwmQueryThumbnailSourceSize(thumb, &raw mut sz);
         assert!(hr_sz >= 0, "DwmQueryThumbnailSourceSize failed: hr={hr_sz}");
         assert_eq!(sz.cx, win32_impl::SCRIM_BLUR_WIDTH);
         assert_eq!(sz.cy, win32_impl::SCRIM_BLUR_HEIGHT);
@@ -215,15 +216,15 @@ fn offscreen_blur_source_registers_valid_dwm_thumbnail() {
 }
 
 #[cfg(target_os = "windows")]
-#[test]
-fn d3d11_downsampler_filters_on_gpu_with_compact_staging_and_subrect_crop() {
+fn create_test_d3d11_device() -> (
+    windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+) {
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-        D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice,
-        ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+        ID3D11DeviceContext,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 
     let mut device: Option<ID3D11Device> = None;
     let mut context: Option<ID3D11DeviceContext> = None;
@@ -232,13 +233,13 @@ fn d3d11_downsampler_filters_on_gpu_with_compact_staging_and_subrect_crop() {
             D3D11CreateDevice(
                 None,
                 driver,
-                Default::default(),
+                windows::Win32::Foundation::HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
                 D3D11_SDK_VERSION,
-                Some(&mut device),
+                Some(&raw mut device),
                 None,
-                Some(&mut context),
+                Some(&raw mut context),
             )
             .is_ok()
         };
@@ -246,11 +247,24 @@ fn d3d11_downsampler_filters_on_gpu_with_compact_staging_and_subrect_crop() {
             break;
         }
     }
-    let device = device.expect("D3D11 device (hardware or WARP) should be available");
-    let context = context.expect("D3D11 immediate context should be available");
+    (
+        device.expect("D3D11 device (hardware or WARP) should be available"),
+        context.expect("D3D11 immediate context should be available"),
+    )
+}
 
-    let src_w = 1920usize;
-    let src_h = 1080usize;
+#[cfg(target_os = "windows")]
+fn create_quadrant_test_texture(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    src_w: usize,
+    src_h: usize,
+) -> windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT, ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
     let mut src_pixels = vec![0u8; src_w * src_h * 4];
     for y in 0..src_h {
         for x in 0..src_w {
@@ -276,8 +290,8 @@ fn d3d11_downsampler_filters_on_gpu_with_compact_staging_and_subrect_crop() {
     }
 
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: src_w as u32,
-        Height: src_h as u32,
+        Width: vetra_core::num::usize_to_u32(src_w),
+        Height: vetra_core::num::usize_to_u32(src_h),
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -292,21 +306,75 @@ fn d3d11_downsampler_filters_on_gpu_with_compact_staging_and_subrect_crop() {
     };
     let init = D3D11_SUBRESOURCE_DATA {
         pSysMem: src_pixels.as_ptr().cast(),
-        SysMemPitch: (src_w * 4) as u32,
+        SysMemPitch: vetra_core::num::usize_to_u32(src_w * 4),
         SysMemSlicePitch: 0,
     };
     let mut src_tex: Option<ID3D11Texture2D> = None;
     unsafe {
         device
-            .CreateTexture2D(&desc, Some(&init), Some(&mut src_tex))
+            .CreateTexture2D(
+                &raw const desc,
+                Some(&raw const init),
+                Some(&raw mut src_tex),
+            )
             .expect("source texture creation should succeed");
     }
-    let src_tex = src_tex.unwrap();
+    src_tex.unwrap()
+}
+
+#[cfg(target_os = "windows")]
+fn bgra_pixel_at(buf: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+    let off = (y * width + x) * 4;
+    [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+}
+
+#[cfg(target_os = "windows")]
+fn assert_quadrant_downsample_colors(dst: &[u8], dst_w: usize, dst_h: usize) {
+    let tl = bgra_pixel_at(dst, dst_w, dst_w / 4, dst_h / 4);
+    assert!(
+        tl[0] > 220 && tl[1] < 40 && tl[2] < 30,
+        "top-left blue: {tl:?}"
+    );
+
+    let tr = bgra_pixel_at(dst, dst_w, dst_w * 3 / 4, dst_h / 4);
+    assert!(
+        (110..=145).contains(&tr[0])
+            && (110..=145).contains(&tr[1])
+            && (110..=145).contains(&tr[2]),
+        "top-right 1px checkerboard should be GPU box-filtered to mid-gray (~127), got {tr:?}"
+    );
+
+    let bl = bgra_pixel_at(dst, dst_w, dst_w / 4, dst_h * 3 / 4);
+    assert!(
+        bl[1] > 210 && bl[0] < 35 && bl[2] < 45,
+        "bottom-left green: {bl:?}"
+    );
+
+    let br = bgra_pixel_at(dst, dst_w, dst_w * 3 / 4, dst_h * 3 / 4);
+    assert!(
+        br[2] > 215 && br[0] < 40 && br[1] < 50,
+        "bottom-right red: {br:?}"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn d3d11_downsampler_filters_on_gpu_with_compact_staging_and_subrect_crop() {
+    let (device, context) = create_test_d3d11_device();
+    let src_w = 1920usize;
+    let src_h = 1080usize;
+    let src_tex = create_quadrant_test_texture(&device, src_w, src_h);
 
     let dst_w = win32_impl::SCRIM_BLUR_WIDTH as usize;
     let dst_h = win32_impl::SCRIM_BLUR_HEIGHT as usize;
     let mut downsampler = win32_impl::GpuTextureDownsampler::new();
-    downsampler.preallocate(&device, src_w as u32, src_h as u32, dst_w, dst_h);
+    downsampler.preallocate(
+        &device,
+        vetra_core::num::usize_to_u32(src_w),
+        vetra_core::num::usize_to_u32(src_h),
+        dst_w,
+        dst_h,
+    );
     assert_eq!(
         downsampler.staging_dimensions(),
         Some((240, 135)),
@@ -326,8 +394,8 @@ fn d3d11_downsampler_filters_on_gpu_with_compact_staging_and_subrect_crop() {
             PhysicalRect {
                 left: 0,
                 top: 0,
-                width: src_w as i32,
-                height: src_h as i32,
+                width: vetra_core::num::usize_to_i32(src_w),
+                height: vetra_core::num::usize_to_i32(src_h),
             },
             || released_count += 1,
         )
@@ -341,36 +409,7 @@ fn d3d11_downsampler_filters_on_gpu_with_compact_staging_and_subrect_crop() {
         dst.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
         "all output BGRA pixels must be opaque"
     );
-
-    let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
-        let off = (y * dst_w + x) * 4;
-        [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
-    };
-    let tl = px_at(&dst, dst_w / 4, dst_h / 4);
-    assert!(
-        tl[0] > 220 && tl[1] < 40 && tl[2] < 30,
-        "top-left blue: {tl:?}"
-    );
-
-    let tr = px_at(&dst, dst_w * 3 / 4, dst_h / 4);
-    assert!(
-        (110..=145).contains(&tr[0])
-            && (110..=145).contains(&tr[1])
-            && (110..=145).contains(&tr[2]),
-        "top-right 1px checkerboard should be GPU box-filtered to mid-gray (~127), got {tr:?}"
-    );
-
-    let bl = px_at(&dst, dst_w / 4, dst_h * 3 / 4);
-    assert!(
-        bl[1] > 210 && bl[0] < 35 && bl[2] < 45,
-        "bottom-left green: {bl:?}"
-    );
-
-    let br = px_at(&dst, dst_w * 3 / 4, dst_h * 3 / 4);
-    assert!(
-        br[2] > 215 && br[0] < 40 && br[1] < 50,
-        "bottom-right red: {br:?}"
-    );
+    assert_quadrant_downsample_colors(&dst, dst_w, dst_h);
 
     // Sub-rectangle crop of only the bottom-right red quadrant must keep staging compact and
     // fill the entire 128x72 output with red.
@@ -384,21 +423,22 @@ fn d3d11_downsampler_filters_on_gpu_with_compact_staging_and_subrect_crop() {
             dst_w,
             dst_h,
             PhysicalRect {
-                left: (src_w / 2) as i32,
-                top: (src_h / 2) as i32,
-                width: (src_w / 2) as i32,
-                height: (src_h / 2) as i32,
+                left: vetra_core::num::usize_to_i32(src_w / 2),
+                top: vetra_core::num::usize_to_i32(src_h / 2),
+                width: vetra_core::num::usize_to_i32(src_w / 2),
+                height: vetra_core::num::usize_to_i32(src_h / 2),
             },
             || {},
         )
         .expect("cropped GPU mip downsampling should succeed");
-    let (crop_sw, crop_sh) = downsampler.staging_dimensions().unwrap();
+    let (crop_width, crop_height) = downsampler.staging_dimensions().unwrap();
     assert!(
-        crop_sw <= (dst_w * 2) as u32 && crop_sh <= (dst_h * 2) as u32,
-        "cropped capture staging must stay compact, got {crop_sw}x{crop_sh}"
+        crop_width <= vetra_core::num::usize_to_u32(dst_w * 2)
+            && crop_height <= vetra_core::num::usize_to_u32(dst_h * 2),
+        "cropped capture staging must stay compact, got {crop_width}x{crop_height}"
     );
     for &(cx, cy) in &[(4, 4), (dst_w / 2, dst_h / 2), (dst_w - 5, dst_h - 5)] {
-        let p = px_at(&crop_dst, cx, cy);
+        let p = bgra_pixel_at(&crop_dst, dst_w, cx, cy);
         assert!(
             p[2] > 215 && p[0] < 40 && p[1] < 50 && p[3] == 255,
             "cropped bottom-right pixel at ({cx}, {cy}) should be solid red, got {p:?}"
@@ -407,27 +447,17 @@ fn d3d11_downsampler_filters_on_gpu_with_compact_staging_and_subrect_crop() {
 }
 
 #[cfg(target_os = "windows")]
-#[test]
-fn dxgi_duplicator_captures_primary_monitor_when_desktop_is_available() {
-    let _guard = DWM_DESKTOP_CAPTURE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+fn query_primary_monitor_rect() -> PhysicalRect {
     use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::Graphics::Dwm::DwmFlush;
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, LWA_ALPHA, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes,
-        ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
-    };
 
-    let mon_rect = unsafe {
+    unsafe {
         let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        assert_ne!(GetMonitorInfoW(monitor, &mut info), 0);
+        info.cbSize = vetra_core::num::usize_to_u32(std::mem::size_of::<MONITORINFO>());
+        assert_ne!(GetMonitorInfoW(monitor, &raw mut info), 0);
         PhysicalRect::from_ltrb(
             info.rcMonitor.left,
             info.rcMonitor.top,
@@ -435,7 +465,82 @@ fn dxgi_duplicator_captures_primary_monitor_when_desktop_is_available() {
             info.rcMonitor.bottom,
         )
         .expect("primary monitor rect should be valid")
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn prime_duplicator_with_dwm_nudge(
+    dupl: &mut win32_impl::DxgiMonitorDuplicator,
+    mon_rect: PhysicalRect,
+    w: usize,
+    h: usize,
+) {
+    use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, LWA_ALPHA, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes,
+        ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
+
+    if dupl.prime(w, h) {
+        return;
+    }
+    // `IDXGIOutputDuplication` emits no frame while the desktop is completely motionless.
+    // Nudge DWM composition with a 1x1 alpha=1 click-through tool window so `prime()`
+    // deterministically receives a real frame even on an idle monitor.
+    let static_cls: [u16; 7] = [
+        u16::from(b'S'),
+        u16::from(b'T'),
+        u16::from(b'A'),
+        u16::from(b'T'),
+        u16::from(b'I'),
+        u16::from(b'C'),
+        0,
+    ];
+    let empty_title: [u16; 1] = [0];
+    let nudge_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            static_cls.as_ptr(),
+            empty_title.as_ptr(),
+            WS_POPUP,
+            mon_rect.left,
+            mon_rect.top,
+            1,
+            1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    if !nudge_hwnd.is_null() {
+        unsafe {
+            let _ = SetLayeredWindowAttributes(nudge_hwnd, 0, 1, LWA_ALPHA);
+            let _ = ShowWindow(nudge_hwnd, SW_SHOWNOACTIVATE);
+            let _ = DwmFlush();
+        }
+    }
+    let primed = dupl.prime(w, h);
+    if !nudge_hwnd.is_null() {
+        unsafe {
+            let _ = DestroyWindow(nudge_hwnd);
+            let _ = DwmFlush();
+        }
+    }
+    assert!(
+        primed,
+        "expected DXGI duplicator prime() to receive a frame after DWM composition nudge"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn dxgi_duplicator_captures_primary_monitor_when_desktop_is_available() {
+    let _guard = DWM_DESKTOP_CAPTURE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mon_rect = query_primary_monitor_rect();
 
     let Some(mut dupl) = win32_impl::DxgiMonitorDuplicator::open(mon_rect) else {
         // Headless/non-interactive CI sessions deny DXGI Desktop Duplication; GDI fallback
@@ -444,73 +549,23 @@ fn dxgi_duplicator_captures_primary_monitor_when_desktop_is_available() {
     };
     let w = win32_impl::SCRIM_BLUR_WIDTH as usize;
     let h = win32_impl::SCRIM_BLUR_HEIGHT as usize;
-    let (init_sw, init_sh) = dupl
+    let (init_width, init_height) = dupl
         .staging_dimensions()
         .expect("DxgiMonitorDuplicator::open should preallocate compact staging");
     assert!(
-        init_sw <= (w * 2) as u32 && init_sh <= (h * 2) as u32,
+        init_width <= vetra_core::num::usize_to_u32(w * 2)
+            && init_height <= vetra_core::num::usize_to_u32(h * 2),
         "DXGI staging buffer should be GPU-downsampled (<= {}x{}), got {}x{} for monitor {}x{}",
         w * 2,
         h * 2,
-        init_sw,
-        init_sh,
+        init_width,
+        init_height,
         mon_rect.width,
         mon_rect.height
     );
 
-    if !dupl.prime(w, h) {
-        // `IDXGIOutputDuplication` emits no frame while the desktop is completely motionless.
-        // Nudge DWM composition with a 1x1 alpha=1 click-through tool window so `prime()`
-        // deterministically receives a real frame even on an idle monitor.
-        let static_cls: [u16; 7] = [
-            b'S' as u16,
-            b'T' as u16,
-            b'A' as u16,
-            b'T' as u16,
-            b'I' as u16,
-            b'C' as u16,
-            0,
-        ];
-        let empty_title: [u16; 1] = [0];
-        let nudge_hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_LAYERED
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_TOPMOST,
-                static_cls.as_ptr(),
-                empty_title.as_ptr(),
-                WS_POPUP,
-                mon_rect.left,
-                mon_rect.top,
-                1,
-                1,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        if !nudge_hwnd.is_null() {
-            unsafe {
-                let _ = SetLayeredWindowAttributes(nudge_hwnd, 0, 1, LWA_ALPHA);
-                let _ = ShowWindow(nudge_hwnd, SW_SHOWNOACTIVATE);
-                let _ = DwmFlush();
-            }
-        }
-        let primed = dupl.prime(w, h);
-        if !nudge_hwnd.is_null() {
-            unsafe {
-                let _ = DestroyWindow(nudge_hwnd);
-                let _ = DwmFlush();
-            }
-        }
-        assert!(
-            primed,
-            "expected DXGI duplicator prime() to receive a frame after DWM composition nudge"
-        );
-    }
+    prime_duplicator_with_dwm_nudge(&mut dupl, mon_rect, w, h);
+
     let mut buf = vec![0u8; w * h * 4];
     let full = PhysicalRect {
         left: 0,
@@ -527,12 +582,13 @@ fn dxgi_duplicator_captures_primary_monitor_when_desktop_is_available() {
         buf.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
         "all captured BGRA pixels should be opaque"
     );
-    let (post_sw, post_sh) = dupl
+    let (post_width, post_height) = dupl
         .staging_dimensions()
         .expect("staging texture should remain allocated");
     assert!(
-        post_sw <= (w * 2) as u32 && post_sh <= (h * 2) as u32,
-        "DXGI staging buffer must stay compact after capture, got {post_sw}x{post_sh}"
+        post_width <= vetra_core::num::usize_to_u32(w * 2)
+            && post_height <= vetra_core::num::usize_to_u32(h * 2),
+        "DXGI staging buffer must stay compact after capture, got {post_width}x{post_height}"
     );
 
     // Consecutive 0 ms poll without forcing DWM composition verifies deterministic reuse of

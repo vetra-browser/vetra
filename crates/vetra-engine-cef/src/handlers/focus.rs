@@ -10,19 +10,25 @@ use tracing::{debug, trace};
 use vetra_core::TabId;
 use vetra_engine::EngineEvent;
 
-pub(crate) fn should_cancel_cef_set_focus(
-    is_active_tab_in_host: bool,
-    host_claims_focus: bool,
-    parent_window_active: bool,
-    is_navigation_focus: bool,
-) -> bool {
-    if !is_active_tab_in_host || host_claims_focus {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CefFocusOrigin {
+    Navigation,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CefSetFocusContext {
+    pub(crate) is_active_tab_in_host: bool,
+    pub(crate) host_claims_focus: bool,
+    pub(crate) parent_window_active: bool,
+    pub(crate) origin: CefFocusOrigin,
+}
+
+pub(crate) fn should_cancel_cef_set_focus(ctx: CefSetFocusContext) -> bool {
+    if !ctx.is_active_tab_in_host || ctx.host_claims_focus {
         return true;
     }
-    if is_navigation_focus && !parent_window_active {
-        return true;
-    }
-    false
+    ctx.origin == CefFocusOrigin::Navigation && !ctx.parent_window_active
 }
 
 wrap_focus_handler! {
@@ -78,12 +84,16 @@ wrap_focus_handler! {
             } else {
                 true
             };
-            let cancel = should_cancel_cef_set_focus(
-                is_valid_active_tab,
+            let cancel = should_cancel_cef_set_focus(CefSetFocusContext {
+                is_active_tab_in_host: is_valid_active_tab,
                 host_claims_focus,
-                parent_active,
-                is_nav,
-            );
+                parent_window_active: parent_active,
+                origin: if is_nav {
+                    CefFocusOrigin::Navigation
+                } else {
+                    CefFocusOrigin::Other
+                },
+            });
             if cancel {
                 trace!(
                     tab_id = self.tab_id.0,
@@ -165,31 +175,45 @@ pub(crate) fn new(
 
 #[cfg(test)]
 mod tests {
-    use super::should_cancel_cef_set_focus;
+    use super::{CefFocusOrigin, CefSetFocusContext, should_cancel_cef_set_focus};
+
+    fn check(
+        is_active_tab_in_host: bool,
+        host_claims_focus: bool,
+        parent_window_active: bool,
+        origin: CefFocusOrigin,
+    ) -> bool {
+        should_cancel_cef_set_focus(CefSetFocusContext {
+            is_active_tab_in_host,
+            host_claims_focus,
+            parent_window_active,
+            origin,
+        })
+    }
 
     #[test]
     fn suppresses_focus_steal_from_inactive_tabs_claimed_chrome_inputs_and_background_windows() {
         // Background web tab or internal page (`active_tab == None`, e.g. `vetra://newtab`) active:
         // neither navigation nor system focus on the hidden tab may steal focus from GPUI inputs.
-        assert!(should_cancel_cef_set_focus(false, false, true, true));
-        assert!(should_cancel_cef_set_focus(false, false, true, false));
-        assert!(should_cancel_cef_set_focus(false, true, true, true));
-        assert!(should_cancel_cef_set_focus(false, false, false, true));
+        assert!(check(false, false, true, CefFocusOrigin::Navigation));
+        assert!(check(false, false, true, CefFocusOrigin::Other));
+        assert!(check(false, true, true, CefFocusOrigin::Navigation));
+        assert!(check(false, false, false, CefFocusOrigin::Navigation));
 
         // Active web tab while GPUI chrome claims keyboard focus (e.g. focused address bar):
         // neither navigation nor programmatic focus may steal keyboard input from the address bar.
-        assert!(should_cancel_cef_set_focus(true, true, true, true));
-        assert!(should_cancel_cef_set_focus(true, true, true, false));
+        assert!(check(true, true, true, CefFocusOrigin::Navigation));
+        assert!(check(true, true, true, CefFocusOrigin::Other));
 
         // Active web tab inside a background browser window when chrome does not claim focus:
         // navigation commits must not call `SetFocus` (which activates and raises the background
-        // window in Win32), whereas explicit user/system focus (`is_navigation_focus == false`) is allowed.
-        assert!(should_cancel_cef_set_focus(true, false, false, true));
-        assert!(!should_cancel_cef_set_focus(true, false, false, false));
+        // window in Win32), whereas explicit user/system focus (`CefFocusOrigin::Other`) is allowed.
+        assert!(check(true, false, false, CefFocusOrigin::Navigation));
+        assert!(!check(true, false, false, CefFocusOrigin::Other));
 
         // Active web tab inside the active foreground browser window with unfocused chrome:
         // navigation and system focus both proceed normally.
-        assert!(!should_cancel_cef_set_focus(true, false, true, true));
-        assert!(!should_cancel_cef_set_focus(true, false, true, false));
+        assert!(!check(true, false, true, CefFocusOrigin::Navigation));
+        assert!(!check(true, false, true, CefFocusOrigin::Other));
     }
 }

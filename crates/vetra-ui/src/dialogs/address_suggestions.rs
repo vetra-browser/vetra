@@ -34,8 +34,9 @@ pub fn address_suggestions_popup_height(item_count: usize) -> f32 {
     if item_count == 0 {
         return 0.0;
     }
-    let rows_h = item_count as f32 * ADDRESS_SUGGESTION_ROW_HEIGHT_PX;
-    let gaps_h = item_count.saturating_sub(1) as f32 * ADDRESS_SUGGESTION_ROW_GAP_PX;
+    let rows_h = vetra_core::num::usize_to_f32(item_count) * ADDRESS_SUGGESTION_ROW_HEIGHT_PX;
+    let gaps_h =
+        vetra_core::num::usize_to_f32(item_count.saturating_sub(1)) * ADDRESS_SUGGESTION_ROW_GAP_PX;
     rows_h + gaps_h + ADDRESS_SUGGESTIONS_PADDING_PX * 2.0 + ADDRESS_SUGGESTIONS_BORDER_PX * 2.0
 }
 
@@ -110,7 +111,10 @@ pub struct AddressSuggestionsPopupView {
 }
 
 impl AddressSuggestionsPopupView {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "popup view constructor receives flat UI state, palette, and callbacks"
+    )]
     pub fn new(
         palette: &UiPalette,
         items: Vec<AddressSuggestionRow>,
@@ -187,15 +191,15 @@ impl AddressSuggestionsPopupView {
     pub fn begin_enter(
         &mut self,
         popup_hwnd: usize,
-        target_x_px: i32,
-        target_y_px: i32,
+        target_left_px: i32,
+        target_top_px: i32,
         width_logical: f32,
         scale_factor: f32,
         cx: &mut Context<Self>,
     ) {
         self.popup_hwnd = popup_hwnd;
-        self.target_x_px = target_x_px;
-        self.target_y_px = target_y_px;
+        self.target_x_px = target_left_px;
+        self.target_y_px = target_top_px;
         self.width_logical = width_logical.max(ADDRESS_SUGGESTIONS_MIN_WIDTH_PX);
         if scale_factor.is_finite() && scale_factor > 0.01 {
             self.scale_factor = scale_factor;
@@ -204,16 +208,22 @@ impl AddressSuggestionsPopupView {
             let now = Instant::now();
             self.last_motion_step = now;
             let initial_y_px = if self.animations_enabled {
-                target_y_px
-                    - (ADDRESS_SUGGESTIONS_SLIDE_OFFSET_PX * self.scale_factor).round() as i32
+                target_top_px
+                    - vetra_core::num::f32_to_i32(
+                        (ADDRESS_SUGGESTIONS_SLIDE_OFFSET_PX * self.scale_factor).round(),
+                    )
             } else {
-                target_y_px
+                target_top_px
             };
-            let w_px = (self.width_logical * self.scale_factor).round().max(1.0) as i32;
-            let h_px = (self.current_popup_height_logical() * self.scale_factor)
-                .round()
-                .max(1.0) as i32;
-            self.last_synced_rect_px = Some((target_x_px, initial_y_px, w_px, h_px));
+            let w_px = vetra_core::num::f32_to_i32(
+                (self.width_logical * self.scale_factor).round().max(1.0),
+            );
+            let h_px = vetra_core::num::f32_to_i32(
+                (self.current_popup_height_logical() * self.scale_factor)
+                    .round()
+                    .max(1.0),
+            );
+            self.last_synced_rect_px = Some((target_left_px, initial_y_px, w_px, h_px));
             self.phase_motion.begin_enter(now);
             cx.notify();
         }
@@ -254,36 +264,7 @@ impl AddressSuggestionsPopupView {
 
         let animate = self.animations_enabled && self.phase_motion.is_entered();
         if !animate {
-            self.collapsing_rows.clear();
-            let mut prev_ids: HashMap<String, VecDeque<u64>> = HashMap::new();
-            for row in self.rows.drain(..) {
-                prev_ids
-                    .entry(row.data.url)
-                    .or_default()
-                    .push_back(row.slot_id);
-            }
-            self.rows = items
-                .into_iter()
-                .map(|data| {
-                    let slot_id = prev_ids
-                        .get_mut(&data.url)
-                        .and_then(VecDeque::pop_front)
-                        .unwrap_or_else(|| {
-                            let id = self.next_slot_id;
-                            self.next_slot_id += 1;
-                            id
-                        });
-                    LiveSuggestionRow {
-                        slot_id,
-                        data,
-                        height_spring: SpringState {
-                            position: ROW_SLOT_HEIGHT_PX,
-                            velocity: 0.0,
-                        },
-                        settled: true,
-                    }
-                })
-                .collect();
+            self.reconcile_suggestions_instant(items);
             return;
         }
 
@@ -297,55 +278,10 @@ impl AddressSuggestionsPopupView {
         }
 
         let new_len = items.len();
-        let old_rows = std::mem::take(&mut self.rows);
-        let mut surviving_by_new_idx: HashMap<usize, LiveSuggestionRow> = HashMap::new();
-        let mut newly_collapsing: Vec<CollapsingSuggestionRow> = Vec::new();
-        let mut last_survivor_new_idx: Option<usize> = None;
-
-        for row in old_rows {
-            if let Some(new_idx) = new_index_by_url
-                .get_mut(&row.data.url)
-                .and_then(VecDeque::pop_front)
-            {
-                last_survivor_new_idx = Some(new_idx);
-                surviving_by_new_idx.insert(new_idx, row);
-            } else if row.height_spring.position > PIXEL_SETTLE_POS_EPSILON {
-                let insert_before = last_survivor_new_idx.map_or(0, |idx| (idx + 1).min(new_len));
-                newly_collapsing.push(CollapsingSuggestionRow {
-                    slot_id: row.slot_id,
-                    insert_before_index: insert_before,
-                    data: row.data,
-                    height_spring: row.height_spring,
-                    settled: false,
-                });
-            }
-        }
-
-        // Clamp any already-collapsing rows to the new list length, and revive any URL that
-        // re-entered the results mid-collapse.
-        let mut kept_collapsing: Vec<CollapsingSuggestionRow> = Vec::new();
-        let mut revived_by_new_idx: HashMap<usize, LiveSuggestionRow> = HashMap::new();
-        for mut collapsing in self.collapsing_rows.drain(..) {
-            if let Some(new_idx) = new_index_by_url
-                .get_mut(&collapsing.data.url)
-                .and_then(VecDeque::pop_front)
-            {
-                revived_by_new_idx.insert(
-                    new_idx,
-                    LiveSuggestionRow {
-                        slot_id: collapsing.slot_id,
-                        data: collapsing.data,
-                        height_spring: collapsing.height_spring,
-                        settled: false,
-                    },
-                );
-            } else if collapsing.height_spring.position > PIXEL_SETTLE_POS_EPSILON {
-                collapsing.insert_before_index = collapsing.insert_before_index.min(new_len);
-                kept_collapsing.push(collapsing);
-            }
-        }
-        kept_collapsing.extend(newly_collapsing);
-        self.collapsing_rows = kept_collapsing;
+        let (mut surviving_by_new_idx, newly_collapsing) =
+            self.partition_surviving_rows(&mut new_index_by_url, new_len);
+        let mut revived_by_new_idx =
+            self.reconcile_collapsing_rows(&mut new_index_by_url, newly_collapsing, new_len);
 
         let mut next_rows = Vec::with_capacity(new_len);
         for (idx, data) in items.into_iter().enumerate() {
@@ -377,6 +313,108 @@ impl AddressSuggestionsPopupView {
             }
         }
         self.rows = next_rows;
+    }
+
+    fn reconcile_suggestions_instant(&mut self, items: Vec<AddressSuggestionRow>) {
+        self.collapsing_rows.clear();
+        let mut prev_ids: HashMap<String, VecDeque<u64>> = HashMap::new();
+        for row in self.rows.drain(..) {
+            prev_ids
+                .entry(row.data.url)
+                .or_default()
+                .push_back(row.slot_id);
+        }
+        self.rows = items
+            .into_iter()
+            .map(|data| {
+                let slot_id = prev_ids
+                    .get_mut(&data.url)
+                    .and_then(VecDeque::pop_front)
+                    .unwrap_or_else(|| {
+                        let id = self.next_slot_id;
+                        self.next_slot_id += 1;
+                        id
+                    });
+                LiveSuggestionRow {
+                    slot_id,
+                    data,
+                    height_spring: SpringState {
+                        position: ROW_SLOT_HEIGHT_PX,
+                        velocity: 0.0,
+                    },
+                    settled: true,
+                }
+            })
+            .collect();
+    }
+
+    fn partition_surviving_rows(
+        &mut self,
+        new_index_by_url: &mut HashMap<String, VecDeque<usize>>,
+        new_len: usize,
+    ) -> (
+        HashMap<usize, LiveSuggestionRow>,
+        Vec<CollapsingSuggestionRow>,
+    ) {
+        let old_rows = std::mem::take(&mut self.rows);
+        let mut surviving_by_new_idx: HashMap<usize, LiveSuggestionRow> = HashMap::new();
+        let mut newly_collapsing: Vec<CollapsingSuggestionRow> = Vec::new();
+        let mut last_survivor_new_idx: Option<usize> = None;
+
+        for row in old_rows {
+            if let Some(new_idx) = new_index_by_url
+                .get_mut(&row.data.url)
+                .and_then(VecDeque::pop_front)
+            {
+                last_survivor_new_idx = Some(new_idx);
+                surviving_by_new_idx.insert(new_idx, row);
+            } else if row.height_spring.position > PIXEL_SETTLE_POS_EPSILON {
+                let insert_before = last_survivor_new_idx.map_or(0, |idx| (idx + 1).min(new_len));
+                newly_collapsing.push(CollapsingSuggestionRow {
+                    slot_id: row.slot_id,
+                    insert_before_index: insert_before,
+                    data: row.data,
+                    height_spring: row.height_spring,
+                    settled: false,
+                });
+            }
+        }
+
+        (surviving_by_new_idx, newly_collapsing)
+    }
+
+    fn reconcile_collapsing_rows(
+        &mut self,
+        new_index_by_url: &mut HashMap<String, VecDeque<usize>>,
+        newly_collapsing: Vec<CollapsingSuggestionRow>,
+        new_len: usize,
+    ) -> HashMap<usize, LiveSuggestionRow> {
+        // Clamp any already-collapsing rows to the new list length, and revive any URL that
+        // re-entered the results mid-collapse.
+        let mut kept_collapsing: Vec<CollapsingSuggestionRow> = Vec::new();
+        let mut revived_by_new_idx: HashMap<usize, LiveSuggestionRow> = HashMap::new();
+        for mut collapsing in self.collapsing_rows.drain(..) {
+            if let Some(new_idx) = new_index_by_url
+                .get_mut(&collapsing.data.url)
+                .and_then(VecDeque::pop_front)
+            {
+                revived_by_new_idx.insert(
+                    new_idx,
+                    LiveSuggestionRow {
+                        slot_id: collapsing.slot_id,
+                        data: collapsing.data,
+                        height_spring: collapsing.height_spring,
+                        settled: false,
+                    },
+                );
+            } else if collapsing.height_spring.position > PIXEL_SETTLE_POS_EPSILON {
+                collapsing.insert_before_index = collapsing.insert_before_index.min(new_len);
+                kept_collapsing.push(collapsing);
+            }
+        }
+        kept_collapsing.extend(newly_collapsing);
+        self.collapsing_rows = kept_collapsing;
+        revived_by_new_idx
     }
 
     pub fn set_selected_index(&mut self, selected_index: Option<usize>, cx: &mut Context<Self>) {
@@ -529,11 +567,16 @@ impl AddressSuggestionsPopupView {
         {
             let y_offset_logical = -ADDRESS_SUGGESTIONS_SLIDE_OFFSET_PX * (1.0 - phase);
             let x_px = self.target_x_px;
-            let y_px = self.target_y_px + (y_offset_logical * self.scale_factor).round() as i32;
-            let w_px = (self.width_logical * self.scale_factor).round().max(1.0) as i32;
-            let h_px = (self.current_popup_height_logical() * self.scale_factor)
-                .round()
-                .max(1.0) as i32;
+            let y_px = self.target_y_px
+                + vetra_core::num::f32_to_i32((y_offset_logical * self.scale_factor).round());
+            let w_px = vetra_core::num::f32_to_i32(
+                (self.width_logical * self.scale_factor).round().max(1.0),
+            );
+            let h_px = vetra_core::num::f32_to_i32(
+                (self.current_popup_height_logical() * self.scale_factor)
+                    .round()
+                    .max(1.0),
+            );
             let next_rect = (x_px, y_px, w_px, h_px);
             if self.last_synced_rect_px != Some(next_rect) {
                 let (move_pos, resize) = match self.last_synced_rect_px {
@@ -691,6 +734,176 @@ impl AddressSuggestionsPopupView {
     }
 }
 
+struct SuggestionRowRenderContext {
+    slot_id: u64,
+    is_selected: bool,
+    hover_suppressed: bool,
+    closing: bool,
+    palette: UiPalette,
+    item: AddressSuggestionRow,
+    delete_hint: Option<SharedString>,
+    on_select: AddressSuggestionSelectHandler,
+    on_delete: AddressSuggestionDeleteHandler,
+}
+
+impl SuggestionRowRenderContext {
+    fn render_trailing_actions(&self, active_mix: f32, actions_opacity: f32) -> impl IntoElement {
+        let palette = self.palette;
+        let slot_id = self.slot_id;
+        let mut trailing = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0));
+
+        if let Some(ref hint) = self.delete_hint
+            && (self.is_selected || active_mix > 0.02)
+        {
+            trailing = trailing.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(palette.control_bg.opacity(0.75))
+                    .border_1()
+                    .border_color(palette.control_border.opacity(0.65))
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .text_color(palette.text_muted)
+                    .opacity(active_mix)
+                    .child(hint.clone()),
+            );
+        }
+
+        let cb_del = self.on_delete.clone();
+        let u_del = self.item.url.clone();
+        let mut delete_btn = div()
+            .id(("address-suggestion-delete", slot_id))
+            .w(px(24.0))
+            .h(px(24.0))
+            .flex_shrink_0()
+            .rounded(px(5.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(palette.text_muted)
+            .opacity(actions_opacity)
+            .hover(move |s| {
+                s.bg(palette.danger_bg.opacity(0.85))
+                    .text_color(palette.text_strong)
+            })
+            .child(VectorIcon::new(IconGlyph::Trash2).size(13.0));
+        #[cfg(test)]
+        {
+            delete_btn =
+                delete_btn.debug_selector(move || format!("address-suggestion-delete-{slot_id}"));
+        }
+
+        if !self.closing {
+            delete_btn = delete_btn
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_up(MouseButton::Middle, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cb_del(u_del.clone(), cx);
+                });
+        }
+
+        trailing.child(delete_btn)
+    }
+
+    fn render_motion_row(self) -> impl IntoElement {
+        let slot_id = self.slot_id;
+        let is_selected = self.is_selected;
+        InteractiveMotion::new(("address-suggestion-row", slot_id), move |frame| {
+            let palette = self.palette;
+            let active_mix = frame.active;
+            let hover_mix = if self.hover_suppressed {
+                0.0
+            } else {
+                frame.hover
+            };
+            let selected_bg = palette.accent_bg.opacity(0.22);
+            let base_bg = lerp_optional_hsla(None, Some(selected_bg), active_mix);
+            let hover_bg = if active_mix > 0.5 {
+                Some(selected_bg)
+            } else {
+                Some(palette.popup_item_hover_bg)
+            };
+            let mut bg = lerp_optional_hsla(base_bg, hover_bg, hover_mix * (1.0 - active_mix));
+            if frame.press > 0.001
+                && let Some(c) = bg
+            {
+                bg = Some(apply_press_tint(c, frame.press));
+            }
+
+            let title_color = lerp_hsla(palette.text_primary, palette.text_strong, active_mix);
+            let url_color = lerp_hsla(palette.link, palette.link_hover, active_mix);
+            let icon_color = lerp_hsla(palette.text_muted, palette.link, active_mix);
+            let (leading, text_row) = AddressSuggestionsPopupView::render_row_content(
+                &self.item,
+                &palette,
+                title_color,
+                url_color,
+                icon_color,
+            );
+
+            let mut el = div()
+                .id(("address-suggestion-item", slot_id))
+                .w_full()
+                .h(px(ADDRESS_SUGGESTION_ROW_HEIGHT_PX))
+                .px(px(10.0))
+                .rounded(px(6.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .cursor_default()
+                .child(leading)
+                .child(text_row);
+            #[cfg(test)]
+            {
+                el = el.debug_selector(move || format!("address-suggestion-item-{slot_id}"));
+            }
+
+            let actions_opacity = active_mix.max(hover_mix);
+            if !self.item.is_search && (self.is_selected || actions_opacity > 0.02) {
+                el = el.child(self.render_trailing_actions(active_mix, actions_opacity));
+            }
+
+            if let Some(fill) = bg {
+                el = el.bg(fill);
+            }
+
+            if !self.closing {
+                let cb = self.on_select.clone();
+                let u = self.item.url.clone();
+                let cb_mid = self.on_select.clone();
+                let u_mid = self.item.url.clone();
+                el = el
+                    .on_click(move |event, _window, cx| {
+                        let bg_tab = event.modifiers().control || event.modifiers().platform;
+                        cb(u.clone(), bg_tab, cx);
+                    })
+                    .on_mouse_up(MouseButton::Middle, move |_event, _window, cx| {
+                        cb_mid(u_mid.clone(), true, cx);
+                    });
+            }
+
+            el
+        })
+        .active(is_selected)
+        .hover_spring(Some(effects_fast_spring()))
+        .active_spring(Some(effects_fast_spring()))
+    }
+}
+
 impl Render for AddressSuggestionsPopupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_window_hover_state(window, cx);
@@ -709,7 +922,6 @@ impl Render for AddressSuggestionsPopupView {
         let opacity = self.step_motion(window, cx);
         let palette = self.palette;
         let selected_index = self.selected_index;
-        let delete_hint = self.delete_hint.clone();
         let closing = self.phase_motion.is_closing();
         let live_count = self.rows.len();
 
@@ -724,163 +936,26 @@ impl Render for AddressSuggestionsPopupView {
                 rows_col = rows_col.child(Self::render_collapsing_row(collapsing, &palette));
             }
 
-            let is_selected = selected_index == Some(idx);
-            let slot_id = live_row.slot_id;
-            let slot_height_px = live_row.height_spring.position.max(0.0);
-            let row_opacity = live_row.opacity();
-            let item = live_row.data.clone();
-            let url_click = item.url.clone();
-            let url_middle = item.url.clone();
-            let url_delete = item.url.clone();
-            let on_select_click = self.on_select.clone();
-            let on_select_middle = self.on_select.clone();
-            let on_delete_click = self.on_delete.clone();
-            let row_delete_hint = delete_hint.clone();
-
-            let row = InteractiveMotion::new(("address-suggestion-row", slot_id), move |frame| {
-                let active_mix = frame.active;
-                let hover_mix = if hover_suppressed { 0.0 } else { frame.hover };
-                let selected_bg = palette.accent_bg.opacity(0.22);
-                let base_bg = lerp_optional_hsla(None, Some(selected_bg), active_mix);
-                let hover_bg = if active_mix > 0.5 {
-                    Some(selected_bg)
-                } else {
-                    Some(palette.popup_item_hover_bg)
-                };
-                let mut bg = lerp_optional_hsla(base_bg, hover_bg, hover_mix * (1.0 - active_mix));
-                if frame.press > 0.001
-                    && let Some(c) = bg
-                {
-                    bg = Some(apply_press_tint(c, frame.press));
-                }
-
-                let title_color = lerp_hsla(palette.text_primary, palette.text_strong, active_mix);
-                let url_color = lerp_hsla(palette.link, palette.link_hover, active_mix);
-                let icon_color = lerp_hsla(palette.text_muted, palette.link, active_mix);
-                let (leading, text_row) =
-                    Self::render_row_content(&item, &palette, title_color, url_color, icon_color);
-
-                let mut el = div()
-                    .id(("address-suggestion-item", slot_id))
-                    .w_full()
-                    .h(px(ADDRESS_SUGGESTION_ROW_HEIGHT_PX))
-                    .px(px(10.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .cursor_default()
-                    .child(leading)
-                    .child(text_row);
-                #[cfg(test)]
-                {
-                    el = el.debug_selector(move || format!("address-suggestion-item-{slot_id}"));
-                }
-
-                let actions_opacity = active_mix.max(hover_mix);
-                if !item.is_search && (is_selected || actions_opacity > 0.02) {
-                    let mut trailing = div()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0));
-
-                    if let Some(ref hint) = row_delete_hint
-                        && (is_selected || active_mix > 0.02)
-                    {
-                        trailing = trailing.child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(palette.control_bg.opacity(0.75))
-                                .border_1()
-                                .border_color(palette.control_border.opacity(0.65))
-                                .text_size(px(11.0))
-                                .line_height(px(15.0))
-                                .text_color(palette.text_muted)
-                                .opacity(active_mix)
-                                .child(hint.clone()),
-                        );
-                    }
-
-                    let cb_del = on_delete_click.clone();
-                    let u_del = url_delete.clone();
-                    let mut delete_btn = div()
-                        .id(("address-suggestion-delete", slot_id))
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .flex_shrink_0()
-                        .rounded(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(palette.text_muted)
-                        .opacity(actions_opacity)
-                        .hover(move |s| {
-                            s.bg(palette.danger_bg.opacity(0.85))
-                                .text_color(palette.text_strong)
-                        })
-                        .child(VectorIcon::new(IconGlyph::Trash2).size(13.0));
-                    #[cfg(test)]
-                    {
-                        delete_btn = delete_btn
-                            .debug_selector(move || format!("address-suggestion-delete-{slot_id}"));
-                    }
-
-                    if !closing {
-                        delete_btn = delete_btn
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_mouse_up(MouseButton::Middle, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                cb_del(u_del.clone(), cx);
-                            });
-                    }
-
-                    trailing = trailing.child(delete_btn);
-                    el = el.child(trailing);
-                }
-
-                if let Some(fill) = bg {
-                    el = el.bg(fill);
-                }
-
-                if !closing {
-                    let cb = on_select_click.clone();
-                    let u = url_click.clone();
-                    let cb_mid = on_select_middle.clone();
-                    let u_mid = url_middle.clone();
-                    el = el
-                        .on_click(move |event, _window, cx| {
-                            let bg_tab = event.modifiers().control || event.modifiers().platform;
-                            cb(u.clone(), bg_tab, cx);
-                        })
-                        .on_mouse_up(MouseButton::Middle, move |_event, _window, cx| {
-                            cb_mid(u_mid.clone(), true, cx);
-                        });
-                }
-
-                el
-            })
-            .active(is_selected)
-            .hover_spring(Some(effects_fast_spring()))
-            .active_spring(Some(effects_fast_spring()));
+            let row = SuggestionRowRenderContext {
+                slot_id: live_row.slot_id,
+                is_selected: selected_index == Some(idx),
+                hover_suppressed,
+                closing,
+                palette,
+                item: live_row.data.clone(),
+                delete_hint: self.delete_hint.clone(),
+                on_select: self.on_select.clone(),
+                on_delete: self.on_delete.clone(),
+            }
+            .render_motion_row();
 
             rows_col = rows_col.child(
                 div()
                     .w_full()
-                    .h(px(slot_height_px))
+                    .h(px(live_row.height_spring.position.max(0.0)))
                     .flex_shrink_0()
                     .overflow_hidden()
-                    .opacity(row_opacity)
+                    .opacity(live_row.opacity())
                     .child(row),
             );
         }

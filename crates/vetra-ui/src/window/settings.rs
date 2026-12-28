@@ -121,7 +121,7 @@ impl VetraWindow {
 
     pub(super) fn active_settings_state(&self) -> Option<&SettingsTabState> {
         let id = self.active_settings_tab_id()?;
-        self.settings_tabs.get(&id)
+        self.internal_pages.settings_tabs.get(&id)
     }
 
     pub(super) fn settings_tab_state_mut(&mut self, tab_id: TabId) -> &mut SettingsTabState {
@@ -135,7 +135,8 @@ impl VetraWindow {
             .unwrap_or_default();
         let catalog = &self.settings.search_engines;
         let language = self.settings.language;
-        self.settings_tabs
+        self.internal_pages
+            .settings_tabs
             .entry(tab_id)
             .or_insert_with(|| SettingsTabState::new(section, catalog, language, Instant::now()))
     }
@@ -155,6 +156,7 @@ impl VetraWindow {
                     .is_some_and(vetra_core::InternalPage::is_settings)
             })
             && self
+                .internal_pages
                 .settings_tabs
                 .get(&tab_id)
                 .is_some_and(SettingsTabState::has_unsaved_changes)
@@ -195,28 +197,28 @@ impl VetraWindow {
     pub(super) fn is_ui_animating(&self, reduce_motion: bool) -> bool {
         let now = Instant::now();
         !reduce_motion
-            && (self.customize_toolbar_active
-                || !self.opening_tabs.is_empty()
-                || !self.closing_tabs.is_empty()
-                || !self.tab_fade_ghosts.is_empty()
-                || !self.tab_item_fade_in.is_empty()
-                || !self.toolbar_fade_ghosts.is_empty()
-                || !self.toolbar_item_fade_in.is_empty()
-                || self.toolbar_slide_last_step.is_some()
-                || self.tab_slide_last_step.is_some()
-                || self.chrome_reveal_started_at.is_some()
-                || !self.tab_bar_slide.is_settled()
-                || !self.tab_scroll_buttons.borrow().is_settled()
-                || self.tab_bar_smooth_scroll.borrow().active
+            && (self.toolbar.customize_active
+                || !self.tab_strip.opening_tabs.is_empty()
+                || !self.tab_strip.closing_tabs.is_empty()
+                || !self.tab_strip.fade_ghosts.is_empty()
+                || !self.tab_strip.item_fade_in.is_empty()
+                || !self.toolbar.fade_ghosts.is_empty()
+                || !self.toolbar.item_fade_in.is_empty()
+                || self.toolbar.slide_last_step.is_some()
+                || self.tab_strip.slide_last_step.is_some()
+                || self.fullscreen_ui.chrome_reveal_started_at.is_some()
+                || !self.tab_strip.slide.is_settled()
+                || !self.tab_strip.scroll_buttons.borrow().is_settled()
+                || self.tab_strip.smooth_scroll.borrow().active
                 || self
                     .active_settings_state()
                     .is_some_and(|st| st.is_animating(now))
-                || !self.site_favicon_fade_in.is_empty()
-                || self.history_smooth_scroll.borrow().active
-                || self.about_smooth_scroll.borrow().active
-                || self.credits_smooth_scroll.borrow().active
-                || self.closing_tab_submenu_window.is_some()
-                || self.closing_confirm_window.is_some()
+                || !self.favicons.site_favicon_fade_in.is_empty()
+                || self.internal_pages.history_smooth_scroll.borrow().active
+                || self.internal_pages.about_smooth_scroll.borrow().active
+                || self.internal_pages.credits_smooth_scroll.borrow().active
+                || self.tab_context_menu.closing_submenu_window.is_some()
+                || self.close_confirm.closing_window.is_some()
                 || self.js_dialogs.closing_window.is_some()
                 || self.blocked_popups.closing_window.is_some()
                 || self.page_zoom.closing_window.is_some()
@@ -296,7 +298,7 @@ impl VetraWindow {
         dest_y: Option<f32>,
         fade_now: Instant,
     ) {
-        let Some(slot) = self.toolbar_item_bounds.get(&key) else {
+        let Some(slot) = self.toolbar.item_bounds.get(&key) else {
             return;
         };
         let prev = *slot.borrow();
@@ -305,11 +307,13 @@ impl VetraWindow {
         };
         if key.item != ToolbarItem::Spacer {
             let initial_opacity = self
-                .toolbar_item_fade_in
+                .toolbar
+                .item_fade_in
                 .remove(&key)
-                .map(|started| toolbar_crossfade_progress(started, fade_now, false))
-                .unwrap_or(1.0);
-            self.toolbar_fade_ghosts.push(
+                .map_or(1.0, |started| {
+                    toolbar_crossfade_progress(started, fade_now, false)
+                });
+            self.toolbar.fade_ghosts.push(
                 ToolbarFadeGhost::new(
                     key.item,
                     f32::from(prev.origin.x),
@@ -320,13 +324,288 @@ impl VetraWindow {
                 )
                 .with_initial_opacity(initial_opacity),
             );
-            self.toolbar_item_fade_in.insert(key, fade_now);
+            self.toolbar.item_fade_in.insert(key, fade_now);
         }
-        let next_y = dest_y.map(px).unwrap_or(prev.origin.y);
+        let next_y = dest_y.map_or(prev.origin.y, px);
         *slot.borrow_mut() = Some(Bounds::new(
             point(px(f32::from(prev.origin.x) - dx), next_y),
             prev.size,
         ));
+    }
+
+    fn queue_toolbar_layout_sync_animations(&mut self, loaded: &AppSettings) {
+        type PanelSyncSnapshot = (
+            ChromePanel,
+            f32,
+            Vec<ToolbarItemKey>,
+            Vec<ToolbarItemKey>,
+            Vec<(ToolbarItemKey, f32, f32)>,
+        );
+        let active_tab = self.state.active_tab();
+        let can_go_back = active_tab.is_some_and(|t| t.can_go_back);
+        let can_go_forward = active_tab.is_some_and(|t| t.can_go_forward);
+        let show_back = self.toolbar.customize_active
+            || should_show_nav_button(can_go_back, self.settings.hide_back_when_empty);
+        let show_forward = self.toolbar.customize_active
+            || should_show_nav_button(can_go_forward, self.settings.hide_forward_when_empty);
+        let is_item_visible = |key: &ToolbarItemKey| match key.item {
+            ToolbarItem::Back => show_back,
+            ToolbarItem::Forward => show_forward,
+            _ => true,
+        };
+        let panels = [
+            (ChromePanel::TabBar, "tab-bar"),
+            (ChromePanel::UrlBar, "url-bar"),
+        ];
+        let snapshots: Vec<PanelSyncSnapshot> = panels
+            .iter()
+            .map(|&(panel, selector)| {
+                let gap_px = self
+                    .stylesheet
+                    .resolve(Some(selector), &[])
+                    .gap
+                    .unwrap_or(6.0)
+                    .max(0.0);
+                let old_keys = self.global_panel_keys(panel);
+                let next_keys: Vec<ToolbarItemKey> = global_panel_keys_for(loaded, panel)
+                    .into_iter()
+                    .filter(is_item_visible)
+                    .collect();
+                let old_bounds: Vec<(ToolbarItemKey, f32, f32)> = old_keys
+                    .iter()
+                    .copied()
+                    .filter(is_item_visible)
+                    .filter_map(|key| {
+                        self.toolbar
+                            .item_bounds
+                            .get(&key)
+                            .and_then(|slot| *slot.borrow())
+                            .map(|b| (key, f32::from(b.origin.x), f32::from(b.size.width)))
+                    })
+                    .collect();
+                (panel, gap_px, old_keys, next_keys, old_bounds)
+            })
+            .collect();
+        let extra_origins: Vec<(ToolbarItemKey, f32, f32, f32)> = snapshots
+            .iter()
+            .flat_map(|(_, _, _, _, bounds)| {
+                bounds.iter().filter_map(|&(k, x, w)| {
+                    let y = self
+                        .toolbar
+                        .item_bounds
+                        .get(&k)
+                        .and_then(|slot| *slot.borrow())
+                        .map(|b| f32::from(b.origin.y))?;
+                    Some((k, x, y, w))
+                })
+            })
+            .collect();
+        let extra_widths: Vec<(ToolbarItemKey, f32)> =
+            extra_origins.iter().map(|&(k, _, _, w)| (k, w)).collect();
+
+        let mut queued_any = false;
+        for (panel, gap_px, old_keys, next_keys, old_bounds) in snapshots {
+            let visible_old_keys: Vec<ToolbarItemKey> =
+                old_keys.into_iter().filter(is_item_visible).collect();
+            if self.apply_panel_toolbar_sync_deltas(
+                panel,
+                gap_px,
+                &visible_old_keys,
+                &next_keys,
+                &old_bounds,
+                &extra_origins,
+                &extra_widths,
+            ) {
+                queued_any = true;
+            }
+        }
+        if queued_any {
+            self.toolbar.slide_last_step = None;
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal panel sync delta helper shares computed snapshots across both panels"
+    )]
+    fn apply_panel_toolbar_sync_deltas(
+        &mut self,
+        panel: ChromePanel,
+        gap_px: f32,
+        visible_old_keys: &[ToolbarItemKey],
+        next_keys: &[ToolbarItemKey],
+        old_bounds: &[(ToolbarItemKey, f32, f32)],
+        extra_origins: &[(ToolbarItemKey, f32, f32, f32)],
+        extra_widths: &[(ToolbarItemKey, f32)],
+    ) -> bool {
+        let predicted_lefts = predict_toolbar_panel_sync_lefts(
+            visible_old_keys,
+            old_bounds,
+            next_keys,
+            extra_widths,
+            gap_px,
+        );
+        let deltas = compute_toolbar_sync_slide_deltas(
+            visible_old_keys,
+            old_bounds,
+            next_keys,
+            extra_widths,
+            gap_px,
+        );
+        let target_y = old_bounds.iter().find_map(|&(k, _, _)| {
+            self.toolbar
+                .item_bounds
+                .get(&k)
+                .and_then(|slot| *slot.borrow())
+                .map(|b| f32::from(b.origin.y))
+        });
+        let mut flights: Vec<(ToolbarItemKey, f32, f32)> = Vec::new();
+        if let Some(dest_y) = target_y {
+            for &(key, new_left) in &predicted_lefts {
+                if key.item.is_repeatable() || visible_old_keys.contains(&key) {
+                    continue;
+                }
+                if let Some(&(_, old_x, old_y, _)) =
+                    extra_origins.iter().find(|&&(k, _, _, _)| k == key)
+                {
+                    let dx = old_x - new_left;
+                    let dy = old_y - dest_y;
+                    if dx.abs() > 0.1 || dy.abs() > 0.1 {
+                        flights.push((key, dx, dy));
+                    }
+                }
+            }
+        }
+        let moved_in_panel = detect_single_moved_toolbar_item(visible_old_keys, next_keys);
+        tracing::debug!(
+            ?panel,
+            old_keys = ?visible_old_keys,
+            ?next_keys,
+            visible_bounds = old_bounds.len(),
+            ?deltas,
+            ?flights,
+            ?moved_in_panel,
+            "sync toolbar slide deltas"
+        );
+        if deltas.is_empty() && flights.is_empty() {
+            return false;
+        }
+        let mut queued_any = false;
+        let fade_now = Instant::now();
+        for (key, delta) in deltas {
+            if moved_in_panel == Some(key) {
+                self.queue_toolbar_crossfade(key, delta, None, fade_now);
+                continue;
+            }
+            self.toolbar
+                .slide_offsets
+                .entry(key)
+                .or_default()
+                .add_sync_delta(delta);
+            if let Some(slot) = self.toolbar.item_bounds.get(&key) {
+                let prev = *slot.borrow();
+                if let Some(prev) = prev {
+                    *slot.borrow_mut() = Some(Bounds::new(
+                        point(px(f32::from(prev.origin.x) - delta), prev.origin.y),
+                        prev.size,
+                    ));
+                }
+            }
+            queued_any = true;
+        }
+        for (key, dx, _dy) in flights {
+            if target_y.is_some() {
+                self.queue_toolbar_crossfade(key, dx, target_y, fade_now);
+            }
+        }
+        queued_any
+    }
+
+    fn clear_disabled_motion_animations(&mut self) {
+        self.tab_strip.opening_tabs.clear();
+        self.tab_strip.closing_tabs.clear();
+        self.tab_strip.slide_offsets.clear();
+        self.tab_strip.extra_width = ToolbarSlideOffset::default();
+        self.tab_strip.slide_last_step = None;
+        self.tab_strip.fade_ghosts.clear();
+        self.tab_strip.item_fade_in.clear();
+        self.toolbar.slide_offsets.clear();
+        self.toolbar.slide_last_step = None;
+        self.toolbar.fade_ghosts.clear();
+        self.toolbar.item_fade_in.clear();
+        self.fullscreen_ui.chrome_reveal_started_at = None;
+        for st in self.internal_pages.settings_tabs.values_mut() {
+            st.search_engine_editor.clear_animations();
+        }
+        self.tab_strip
+            .scroll_buttons
+            .borrow_mut()
+            .snap_to_targets(Instant::now());
+    }
+
+    fn propagate_language_to_popups(&mut self, language: Language, cx: &mut Context<Self>) {
+        if let Some(menu) = self.main_menu.window {
+            let _ = menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(dl) = self.downloads_popup.window {
+            let _ = dl.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(tab_menu) = self.tab_context_menu.window {
+            let _ = tab_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(js_dlg) = self.js_dialogs.window {
+            let _ = js_dlg.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(pz) = self.page_zoom.window {
+            let _ = pz.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(nav_menu) = self.nav_history.window {
+            let _ = nav_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(tb_menu) = self.toolbar.context_menu_window {
+            let _ = tb_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(popover) = self.widget_popover.window {
+            let _ = popover.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(bar) = self.toolbar.bar_window {
+            let _ = bar.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(toast) = self.fullscreen_ui.toast_window {
+            let mut new_w = None;
+            let _ = toast.update(cx, |view, win, cx| {
+                new_w = Some(view.set_language(language, win, cx));
+            });
+            if let Some(w) = new_w {
+                self.fullscreen_ui.toast_width_px = w;
+            }
+        }
+    }
+
+    fn apply_history_retention_change(&mut self) {
+        let now_ms = current_unix_ms();
+        let now_inst = Instant::now();
+        let retention = self.settings.history_retention;
+        if let Ok(mut guard) = self.shared_history.lock()
+            && guard.history.apply_retention(retention, now_ms) > 0
+        {
+            let live_ids: HashSet<HistoryEntryId> =
+                guard.history.entries().iter().map(|e| e.id).collect();
+            self.internal_pages
+                .history_selected_ids
+                .retain(|id| live_ids.contains(id));
+            guard.mark_dirty(now_inst);
+            guard.flush_if_due(&self.history_path, now_inst, true);
+            self.observed_history_revision = guard.revision;
+        }
+        let persist_tab_history = retention != HistoryRetention::Never;
+        if !persist_tab_history {
+            self.internal_pages.tab_active_visit.clear();
+        }
+        self.window_hub
+            .borrow_mut()
+            .set_persist_tab_history(persist_tab_history);
+        self.sync_session_persistence(now_inst, true);
     }
 
     pub(super) fn apply_loaded_settings(&mut self, loaded: AppSettings, cx: &mut Context<Self>) {
@@ -348,174 +627,24 @@ impl VetraWindow {
             || self.settings.window_controls_side != loaded.window_controls_side
             || self.settings.hide_back_when_empty != loaded.hide_back_when_empty
             || self.settings.hide_forward_when_empty != loaded.hide_forward_when_empty;
+
         if !should_reduce_motion(&loaded)
             && (self.settings.tab_bar_items != loaded.tab_bar_items
                 || self.settings.url_bar_items != loaded.url_bar_items)
         {
-            let active_tab = self.state.active_tab();
-            let can_go_back = active_tab.is_some_and(|t| t.can_go_back);
-            let can_go_forward = active_tab.is_some_and(|t| t.can_go_forward);
-            let show_back = self.customize_toolbar_active
-                || should_show_nav_button(can_go_back, self.settings.hide_back_when_empty);
-            let show_forward = self.customize_toolbar_active
-                || should_show_nav_button(can_go_forward, self.settings.hide_forward_when_empty);
-            let is_item_visible = |key: &ToolbarItemKey| match key.item {
-                ToolbarItem::Back => show_back,
-                ToolbarItem::Forward => show_forward,
-                _ => true,
-            };
-            let panels = [
-                (ChromePanel::TabBar, "tab-bar"),
-                (ChromePanel::UrlBar, "url-bar"),
-            ];
-            type PanelSyncSnapshot = (
-                ChromePanel,
-                f32,
-                Vec<ToolbarItemKey>,
-                Vec<ToolbarItemKey>,
-                Vec<(ToolbarItemKey, f32, f32)>,
-            );
-            let snapshots: Vec<PanelSyncSnapshot> = panels
-                .iter()
-                .map(|&(panel, selector)| {
-                    let gap_px = self
-                        .stylesheet
-                        .resolve(Some(selector), &[])
-                        .gap
-                        .unwrap_or(6.0)
-                        .max(0.0);
-                    let old_keys = self.global_panel_keys(panel);
-                    let next_keys: Vec<ToolbarItemKey> = global_panel_keys_for(&loaded, panel)
-                        .into_iter()
-                        .filter(is_item_visible)
-                        .collect();
-                    let old_bounds: Vec<(ToolbarItemKey, f32, f32)> = old_keys
-                        .iter()
-                        .copied()
-                        .filter(is_item_visible)
-                        .filter_map(|key| {
-                            self.toolbar_item_bounds
-                                .get(&key)
-                                .and_then(|slot| *slot.borrow())
-                                .map(|b| (key, f32::from(b.origin.x), f32::from(b.size.width)))
-                        })
-                        .collect();
-                    (panel, gap_px, old_keys, next_keys, old_bounds)
-                })
-                .collect();
-            let extra_origins: Vec<(ToolbarItemKey, f32, f32, f32)> = snapshots
-                .iter()
-                .flat_map(|(_, _, _, _, bounds)| {
-                    bounds.iter().filter_map(|&(k, x, w)| {
-                        let y = self
-                            .toolbar_item_bounds
-                            .get(&k)
-                            .and_then(|slot| *slot.borrow())
-                            .map(|b| f32::from(b.origin.y))?;
-                        Some((k, x, y, w))
-                    })
-                })
-                .collect();
-            let extra_widths: Vec<(ToolbarItemKey, f32)> =
-                extra_origins.iter().map(|&(k, _, _, w)| (k, w)).collect();
-            let mut queued_any = false;
-            for (panel, gap_px, old_keys, next_keys, old_bounds) in snapshots {
-                let visible_old_keys: Vec<ToolbarItemKey> =
-                    old_keys.into_iter().filter(is_item_visible).collect();
-                let predicted_lefts = predict_toolbar_panel_sync_lefts(
-                    &visible_old_keys,
-                    &old_bounds,
-                    &next_keys,
-                    &extra_widths,
-                    gap_px,
-                );
-                let deltas = compute_toolbar_sync_slide_deltas(
-                    &visible_old_keys,
-                    &old_bounds,
-                    &next_keys,
-                    &extra_widths,
-                    gap_px,
-                );
-                let target_y = old_bounds.iter().find_map(|&(k, _, _)| {
-                    self.toolbar_item_bounds
-                        .get(&k)
-                        .and_then(|slot| *slot.borrow())
-                        .map(|b| f32::from(b.origin.y))
-                });
-                let mut flights: Vec<(ToolbarItemKey, f32, f32)> = Vec::new();
-                if let Some(dest_y) = target_y {
-                    for &(key, new_left) in &predicted_lefts {
-                        if key.item.is_repeatable() || visible_old_keys.contains(&key) {
-                            continue;
-                        }
-                        if let Some(&(_, old_x, old_y, _)) =
-                            extra_origins.iter().find(|&&(k, _, _, _)| k == key)
-                        {
-                            let dx = old_x - new_left;
-                            let dy = old_y - dest_y;
-                            if dx.abs() > 0.1 || dy.abs() > 0.1 {
-                                flights.push((key, dx, dy));
-                            }
-                        }
-                    }
-                }
-                let moved_in_panel =
-                    detect_single_moved_toolbar_item(&visible_old_keys, &next_keys);
-                tracing::debug!(
-                    ?panel,
-                    old_keys = ?visible_old_keys,
-                    ?next_keys,
-                    visible_bounds = old_bounds.len(),
-                    ?deltas,
-                    ?flights,
-                    ?moved_in_panel,
-                    "sync toolbar slide deltas"
-                );
-                if !deltas.is_empty() || !flights.is_empty() {
-                    let fade_now = Instant::now();
-                    for (key, delta) in deltas {
-                        if moved_in_panel == Some(key) {
-                            self.queue_toolbar_crossfade(key, delta, None, fade_now);
-                            continue;
-                        }
-                        self.toolbar_slide_offsets
-                            .entry(key)
-                            .or_default()
-                            .add_sync_delta(delta);
-                        if let Some(slot) = self.toolbar_item_bounds.get(&key) {
-                            let prev = *slot.borrow();
-                            if let Some(prev) = prev {
-                                *slot.borrow_mut() = Some(Bounds::new(
-                                    point(px(f32::from(prev.origin.x) - delta), prev.origin.y),
-                                    prev.size,
-                                ));
-                            }
-                        }
-                        queued_any = true;
-                    }
-                    for (key, dx, _dy) in flights {
-                        if target_y.is_some() {
-                            self.queue_toolbar_crossfade(key, dx, target_y, fade_now);
-                        }
-                    }
-                }
-            }
-            if queued_any {
-                self.toolbar_slide_last_step = None;
-            }
+            self.queue_toolbar_layout_sync_animations(&loaded);
         }
         self.settings = loaded;
         self.state.unload_policy =
             resolve_effective_unload_policy(self.settings.idle_unload_timeout);
 
         if shortcuts_changed {
-            for st in self.settings_tabs.values_mut() {
+            for st in self.internal_pages.settings_tabs.values_mut() {
                 st.shortcut_edit = ShortcutEditState::Idle;
             }
             self.sync_intercepted_shortcuts();
             self.sync_dialog_shortcut_hints(cx);
         }
-
         if defer_bg_media_changed {
             self.engine
                 .set_defer_background_tab_media(self.settings.defer_background_tab_media);
@@ -524,123 +653,36 @@ impl VetraWindow {
             self.settings.downloads_dir.clone(),
             self.settings.ask_where_to_save_downloads,
         );
-
         if animations_changed {
             if !self.settings.animations {
-                self.opening_tabs.clear();
-                self.closing_tabs.clear();
-                self.tab_slide_offsets.clear();
-                self.tab_strip_extra_width = ToolbarSlideOffset::default();
-                self.tab_slide_last_step = None;
-                self.tab_fade_ghosts.clear();
-                self.tab_item_fade_in.clear();
-                self.toolbar_slide_offsets.clear();
-                self.toolbar_slide_last_step = None;
-                self.toolbar_fade_ghosts.clear();
-                self.toolbar_item_fade_in.clear();
-                self.chrome_reveal_started_at = None;
-                for st in self.settings_tabs.values_mut() {
-                    st.search_engine_editor.clear_animations();
-                }
-                self.tab_scroll_buttons
-                    .borrow_mut()
-                    .snap_to_targets(Instant::now());
+                self.clear_disabled_motion_animations();
             }
             cx.set_reduce_motion(should_reduce_motion(&self.settings));
         }
-
-        for st in self.settings_tabs.values_mut() {
+        for st in self.internal_pages.settings_tabs.values_mut() {
             st.search_engine_editor
                 .reconcile_with_catalog(&self.settings.search_engines, self.settings.language);
         }
-
         if lang_changed {
             let language = self.settings.language;
             self.state.set_language(language);
-            if let Some(menu) = self.menu_window {
-                let _ = menu.update(cx, |view, _win, cx| view.set_language(language, cx));
-            }
-            if let Some(dl) = self.downloads_window {
-                let _ = dl.update(cx, |view, _win, cx| view.set_language(language, cx));
-            }
-            if let Some(tab_menu) = self.tab_context_menu_window {
-                let _ = tab_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
-            }
-            if let Some(js_dlg) = self.js_dialogs.window {
-                let _ = js_dlg.update(cx, |view, _win, cx| view.set_language(language, cx));
-            }
-            if let Some(pz) = self.page_zoom.window {
-                let _ = pz.update(cx, |view, _win, cx| view.set_language(language, cx));
-            }
-            if let Some(nav_menu) = self.nav_history_menu_window {
-                let _ = nav_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
-            }
-            if let Some(tb_menu) = self.toolbar_context_menu_window {
-                let _ = tb_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
-            }
-            if let Some(popover) = self.widget_popover.window {
-                let _ = popover.update(cx, |view, _win, cx| view.set_language(language, cx));
-            }
-            if let Some(bar) = self.customize_toolbar_bar_window {
-                let _ = bar.update(cx, |view, _win, cx| {
-                    view.set_language(language, cx);
-                });
-            }
-            if let Some(toast) = self.fullscreen_toast_window {
-                let mut new_w = None;
-                let _ = toast.update(cx, |view, win, cx| {
-                    new_w = Some(view.set_language(language, win, cx));
-                });
-                if let Some(w) = new_w {
-                    self.fullscreen_toast_width_px = w;
-                }
-            }
+            self.propagate_language_to_popups(language, cx);
         }
-
         if auto_hide_changed {
-            if self.settings.auto_hide_tabs {
-                self.state.set_panel_visible(
-                    "tab-bar",
-                    self.customize_toolbar_active || self.pointer_near_top,
-                );
-            } else {
-                self.state.set_panel_visible("tab-bar", true);
-            }
+            let visible = !self.settings.auto_hide_tabs
+                || self.toolbar.customize_active
+                || self.chrome_metrics.pointer_near_top;
+            self.state.set_panel_visible("tab-bar", visible);
         }
-
         if menu_icon_changed {
             self.sync_customize_palette_state(cx);
         }
         if menu_icon_changed || auto_hide_changed || toolbar_layout_changed {
             self.sync_widget_popover_settings(cx);
-        }
-
-        if menu_icon_changed || toolbar_layout_changed || auto_hide_changed {
             self.bump_animation_pacing();
         }
-
         if retention_changed {
-            let now_ms = current_unix_ms();
-            let now_inst = Instant::now();
-            let retention = self.settings.history_retention;
-            if let Ok(mut guard) = self.shared_history.lock()
-                && guard.history.apply_retention(retention, now_ms) > 0
-            {
-                let live_ids: HashSet<HistoryEntryId> =
-                    guard.history.entries().iter().map(|e| e.id).collect();
-                self.history_selected_ids.retain(|id| live_ids.contains(id));
-                guard.mark_dirty(now_inst);
-                guard.flush_if_due(&self.history_path, now_inst, true);
-                self.observed_history_revision = guard.revision;
-            }
-            let persist_tab_history = retention != HistoryRetention::Never;
-            if !persist_tab_history {
-                self.tab_active_visit.clear();
-            }
-            self.window_hub
-                .borrow_mut()
-                .set_persist_tab_history(persist_tab_history);
-            self.sync_session_persistence(now_inst, true);
+            self.apply_history_retention_change();
         } else if restore_turned_on {
             self.sync_session_persistence(Instant::now(), true);
         }
@@ -658,36 +700,36 @@ impl VetraWindow {
         self.settings.language = language;
         self.persist_and_sync_settings(cx);
         self.state.set_language(language);
-        if let Some(menu) = self.menu_window {
+        if let Some(menu) = self.main_menu.window {
             let _ = menu.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
-        if let Some(tab_menu) = self.tab_context_menu_window {
+        if let Some(tab_menu) = self.tab_context_menu.window {
             let _ = tab_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
         if let Some(pz) = self.page_zoom.window {
             let _ = pz.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
-        if let Some(nav_menu) = self.nav_history_menu_window {
+        if let Some(nav_menu) = self.nav_history.window {
             let _ = nav_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
-        if let Some(tb_menu) = self.toolbar_context_menu_window {
+        if let Some(tb_menu) = self.toolbar.context_menu_window {
             let _ = tb_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
         if let Some(popover) = self.widget_popover.window {
             let _ = popover.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
-        if let Some(bar) = self.customize_toolbar_bar_window {
+        if let Some(bar) = self.toolbar.bar_window {
             let _ = bar.update(cx, |view, _win, cx| {
                 view.set_language(language, cx);
             });
         }
-        if let Some(toast) = self.fullscreen_toast_window {
+        if let Some(toast) = self.fullscreen_ui.toast_window {
             let mut new_w = None;
             let _ = toast.update(cx, |view, win, cx| {
                 new_w = Some(view.set_language(language, win, cx));
             });
             if let Some(w) = new_w {
-                self.fullscreen_toast_width_px = w;
+                self.fullscreen_ui.toast_width_px = w;
             }
         }
         self.sync_window_title(window);
@@ -769,14 +811,14 @@ impl VetraWindow {
         self.settings.animations = enabled;
         self.persist_and_sync_settings(cx);
         if !enabled {
-            self.opening_tabs.clear();
-            self.closing_tabs.clear();
-            self.tab_slide_offsets.clear();
-            self.tab_strip_extra_width = ToolbarSlideOffset::default();
-            self.tab_slide_last_step = None;
-            self.tab_fade_ghosts.clear();
-            self.tab_item_fade_in.clear();
-            self.chrome_reveal_started_at = None;
+            self.tab_strip.opening_tabs.clear();
+            self.tab_strip.closing_tabs.clear();
+            self.tab_strip.slide_offsets.clear();
+            self.tab_strip.extra_width = ToolbarSlideOffset::default();
+            self.tab_strip.slide_last_step = None;
+            self.tab_strip.fade_ghosts.clear();
+            self.tab_strip.item_fade_in.clear();
+            self.fullscreen_ui.chrome_reveal_started_at = None;
         }
         cx.set_reduce_motion(should_reduce_motion(&self.settings));
         cx.notify();
@@ -812,7 +854,7 @@ impl VetraWindow {
                 hub.exiting_all,
             )
         };
-        if self.confirmed_single_window_close || exiting_all {
+        if self.close_confirm.confirmed_single_window_close || exiting_all {
             self.close_close_confirm_dialog(cx);
             self.prepare_for_window_close(window, cx);
             true
@@ -836,12 +878,12 @@ impl VetraWindow {
         self.close_permission_prompt_popup(true, cx);
         self.close_js_dialog_immediately(cx);
         self.close_blocked_popups_popup(true, cx);
-        if self.settings_slider_dragging {
-            self.settings_slider_dragging = false;
+        if self.internal_pages.settings_slider_dragging {
+            self.internal_pages.settings_slider_dragging = false;
             self.flush_settings_now();
         }
         self.refresh_tracked_window_placement(window, cx);
-        self.active_popup_hwnds.clear();
+        self.close_confirm.active_popup_hwnds.clear();
         self.close_menu_popup(true, cx);
         self.close_tab_context_menu(true, cx);
         self.close_nav_history_menu(true, cx);
@@ -857,7 +899,7 @@ impl VetraWindow {
             hub.exiting_all || hub.windows.len() <= 1
         };
         if defer_favicon_disk_flush {
-            if self.favicons_dirty_since.take().is_some() {
+            if self.favicons.dirty_since.take().is_some() {
                 self.stage_unsaved_favicons_snapshot(close_now);
             }
         } else {
@@ -910,7 +952,10 @@ impl VetraWindow {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "window opener forwards hub handles, initial URL, bounds, and placement flags"
+    )]
     pub(super) fn open_new_regular_window(
         &mut self,
         adopted_tab: Option<(Tab, bool)>,
@@ -939,7 +984,7 @@ impl VetraWindow {
             let base_placement = if self.is_popup_window {
                 self.window_hub.borrow().last_regular_window_placement()
             } else {
-                self.tracked_window_placement.clone()
+                self.session.tracked_window_placement.clone()
             };
             let cascaded = cascade_window_placement(base_placement.as_ref());
             resolve_initial_window_for_app(cascaded.as_ref(), cx)
@@ -947,19 +992,21 @@ impl VetraWindow {
         let hub = self.window_hub.clone();
         open_browser_window(
             &hub,
-            None,
-            adopted_tab,
-            initial_urls,
-            resolved_initial_window,
-            background_test,
-            persist_window_test,
-            focus_window && !background_test,
-            !background_test,
-            false,
-            focus_address_bar,
-            false,
-            is_anonymous,
-            false,
+            OpenBrowserWindowSpec {
+                restored_window: None,
+                adopted_tab,
+                initial_urls,
+                resolved_initial_window,
+                background_test,
+                persist_window_test,
+                focus_window: focus_window && !background_test,
+                paint_immediately: !background_test,
+                focus_after_restart: false,
+                focus_address_bar,
+                is_popup_window: false,
+                is_anonymous,
+                defer_show: false,
+            },
             cx,
         )
         .detach();
@@ -1145,7 +1192,7 @@ impl VetraWindow {
             let mut hwnds_to_hide = Vec::with_capacity(all_windows.len());
             for (hid, handle) in &all_windows {
                 if let Ok((hwnd_raw, snap)) = handle.update(cx, |view, win, cx| {
-                    view.exit_approved_tabs.clear();
+                    view.close_confirm.exit_approved_tabs.clear();
                     view.prepare_for_window_close(win, cx);
                     (
                         view.window_hwnd.load(Ordering::Relaxed),
@@ -1271,7 +1318,7 @@ impl VetraWindow {
         }
         self.settings.middle_click_close_tab = enabled;
         if !enabled {
-            self.middle_pressed_tab = None;
+            self.tab_context_menu.middle_pressed_tab = None;
         }
         self.persist_and_sync_settings(cx);
         cx.notify();
@@ -1282,7 +1329,7 @@ impl VetraWindow {
             return;
         }
         self.settings.tab_drag_reorder = enabled;
-        if !enabled && self.tab_drag.is_some() {
+        if !enabled && self.tab_strip.drag.is_some() {
             self.finish_tab_drag(cx);
         }
         self.persist_and_sync_settings(cx);
@@ -1305,7 +1352,7 @@ impl VetraWindow {
         if enabled {
             self.state.set_panel_visible(
                 "tab-bar",
-                self.customize_toolbar_active || self.pointer_near_top,
+                self.toolbar.customize_active || self.chrome_metrics.pointer_near_top,
             );
         } else {
             self.state.set_panel_visible("tab-bar", true);
@@ -1324,7 +1371,7 @@ impl VetraWindow {
         self.settings
             .set_tab_min_width_with_floor_px(width_px, floor_px);
         let changed = (self.settings.tab_min_width, self.settings.tab_max_width_px) != prev;
-        self.settings_slider_dragging = is_dragging;
+        self.internal_pages.settings_slider_dragging = is_dragging;
         if is_dragging {
             if changed {
                 self.broadcast_settings_to_sibling_windows(cx);
@@ -1351,7 +1398,7 @@ impl VetraWindow {
         self.settings
             .set_tab_max_width_with_floor_px(width_px, floor_px);
         let changed = (self.settings.tab_min_width, self.settings.tab_max_width_px) != prev;
-        self.settings_slider_dragging = is_dragging;
+        self.internal_pages.settings_slider_dragging = is_dragging;
         if is_dragging {
             if changed {
                 self.broadcast_settings_to_sibling_windows(cx);
@@ -1377,9 +1424,9 @@ impl VetraWindow {
         if max_s <= 0.5 {
             return;
         }
-        let actual_left = (-f32::from(self.tab_bar_scroll.offset().x)).clamp(0.0, max_s);
+        let actual_left = (-f32::from(self.tab_strip.scroll.offset().x)).clamp(0.0, max_s);
         let base = {
-            let s = self.tab_bar_smooth_scroll.borrow();
+            let s = self.tab_strip.smooth_scroll.borrow();
             if s.active {
                 s.target_top_px
             } else {
@@ -1388,14 +1435,14 @@ impl VetraWindow {
         };
         let next_target = (base + delta_px).clamp(0.0, max_s);
         let reduce = should_reduce_motion(&self.settings);
-        let out = self.tab_bar_smooth_scroll.borrow_mut().animate_to_target(
+        let out = self.tab_strip.smooth_scroll.borrow_mut().animate_to_target(
             next_target,
             actual_left,
             max_s,
             reduce,
         );
         if reduce {
-            self.tab_bar_scroll.set_offset(point(px(-out), px(0.0)));
+            self.tab_strip.scroll.set_offset(point(px(-out), px(0.0)));
         }
         cx.notify();
     }
@@ -1407,17 +1454,17 @@ impl VetraWindow {
         max_scroll_px: f32,
         cx: &mut Context<Self>,
     ) {
-        *self.tab_scroll_hold_task.borrow_mut() = None;
+        *self.tab_strip.scroll_hold_task.borrow_mut() = None;
         self.step_tab_bar_scroll(direction * initial_step_px, max_scroll_px, cx);
 
         let repeat_step = (initial_step_px * 0.55).max(48.0);
         let exec = cx.background_executor().clone();
-        *self.tab_scroll_hold_task.borrow_mut() = Some(cx.spawn(async move |weak, cx| {
+        *self.tab_strip.scroll_hold_task.borrow_mut() = Some(cx.spawn(async move |weak, cx| {
             exec.timer(TAB_SCROLL_HOLD_INITIAL_DELAY).await;
             loop {
                 let keep_holding = weak
                     .update(cx, |this, cx| {
-                        let live_max = f32::from(this.tab_bar_scroll.max_offset().x)
+                        let live_max = f32::from(this.tab_strip.scroll.max_offset().x)
                             .max(max_scroll_px)
                             .max(0.0);
                         this.step_tab_bar_scroll(direction * repeat_step, live_max, cx);
@@ -1457,9 +1504,13 @@ impl VetraWindow {
         };
         let catalog = &self.settings.search_engines;
         let language = self.settings.language;
-        let st = self.settings_tabs.entry(active_id).or_insert_with(|| {
-            SettingsTabState::new(active_section, catalog, language, Instant::now())
-        });
+        let st = self
+            .internal_pages
+            .settings_tabs
+            .entry(active_id)
+            .or_insert_with(|| {
+                SettingsTabState::new(active_section, catalog, language, Instant::now())
+            });
         let changed = reconcile_settings_tab_section(
             &mut st.last_section,
             active_section,
@@ -1484,7 +1535,7 @@ impl VetraWindow {
         st.search_engine_list_scroll
             .set_offset(point(px(0.0), px(0.0)));
         if active_section == SettingsSection::Search {
-            self.failed_standalone_favicons.clear();
+            self.favicons.failed_standalone.clear();
         }
     }
 }

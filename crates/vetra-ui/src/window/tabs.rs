@@ -20,10 +20,9 @@ pub(super) fn spawn_child_tab_in_state(
 ) -> TabId {
     let id = state.open_child_tab_after(parent_id, url, false);
     if !activate {
-        let (is_internal, tab_url) = state
-            .tab_mut(id)
-            .map(|tab| (tab.is_internal(), tab.url.clone()))
-            .unwrap_or((true, String::new()));
+        let (is_internal, tab_url) = state.tab_mut(id).map_or((true, String::new()), |tab| {
+            (tab.is_internal(), tab.url.clone())
+        });
         if !is_internal && !tab_url.trim().is_empty() {
             let evicted = state.load_tab_in_place(id).unwrap_or_default();
             for dead_id in evicted {
@@ -82,12 +81,17 @@ impl VetraWindow {
     ) {
         let prev_active = self.state.active_tab;
         self.cancel_active_shortcut_recording();
-        if self.active_close_batch.as_ref().is_some_and(|b| {
-            b.kind == CloseBatchKind::AutoUnloadIdleTabs
-                && (b.waiting_tab == Some(id)
-                    || b.remaining.contains(&id)
-                    || b.approved.contains(&id))
-        }) {
+        if self
+            .close_confirm
+            .active_close_batch
+            .as_ref()
+            .is_some_and(|b| {
+                b.kind == CloseBatchKind::AutoUnloadIdleTabs
+                    && (b.waiting_tab == Some(id)
+                        || b.remaining.contains(&id)
+                        || b.approved.contains(&id))
+            })
+        {
             self.cancel_close_batch(cx);
         }
         if !is_tab_already_active(&self.state, id)
@@ -109,7 +113,7 @@ impl VetraWindow {
             address_input: &mut self.address.input,
             address_focused: &mut self.address.focused,
             address_drag: &mut self.address.drag,
-            pending_reveal_tab: &self.pending_reveal_tab,
+            pending_reveal_tab: &self.tab_strip.pending_reveal_tab,
             engine: self.engine.as_ref(),
             host_attached: *self.host_attached.borrow(),
             script_engine: &mut self.script_engine,
@@ -117,7 +121,7 @@ impl VetraWindow {
         .activate_with_policy(id, auto_load_unloaded);
         if outcome.switched {
             if let Some(prev_id) = prev_active
-                && let Some(st) = self.settings_tabs.get_mut(&prev_id)
+                && let Some(st) = self.internal_pages.settings_tabs.get_mut(&prev_id)
             {
                 st.clear_transient_interaction();
             }
@@ -152,9 +156,9 @@ impl VetraWindow {
         let is_active = self.state.active_tab == Some(id);
         let is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
         let classes = tab_css_classes(tab, is_active, self.is_anonymous);
-        let leading = resolve_tab_leading_visual(tab, self.tab_favicons.contains_key(&id));
-        let favicon = self.tab_favicons.get(&id).cloned();
-        let favicon_opacity = self.tab_favicon_opacity.borrow().get(&id).map_or(
+        let leading = resolve_tab_leading_visual(tab, self.favicons.tab_favicons.contains_key(&id));
+        let favicon = self.favicons.tab_favicons.get(&id).cloned();
+        let favicon_opacity = self.favicons.tab_favicon_opacity.borrow().get(&id).map_or(
             if is_unloaded {
                 TAB_UNLOADED_FAVICON_OPACITY
             } else {
@@ -163,11 +167,12 @@ impl VetraWindow {
             crate::motion::TabFaviconOpacityState::current_opacity,
         );
         let initial_width_px = self
-            .tab_widths
+            .tab_strip
+            .widths
             .borrow()
             .get(&id)
             .copied()
-            .unwrap_or(self.settings.tab_max_width_px as f32)
+            .unwrap_or(f32::from(self.settings.tab_max_width_px))
             .max(36.0);
         let audio_glyph = tab
             .shows_audio_indicator()
@@ -193,10 +198,10 @@ impl VetraWindow {
     }
 
     pub(super) fn record_closing_tab(&mut self, id: TabId) {
-        self.tab_item_fade_in.remove(&id);
+        self.tab_strip.item_fade_in.remove(&id);
         if !self.settings.animations {
-            self.opening_tabs.remove(&id);
-            self.tab_widths.borrow_mut().remove(&id);
+            self.tab_strip.opening_tabs.remove(&id);
+            self.tab_strip.widths.borrow_mut().remove(&id);
             return;
         }
         if let Some((idx, initial_width_px, snapshot)) = self.capture_tab_visual_snapshot(id) {
@@ -205,10 +210,10 @@ impl VetraWindow {
                 .resolve(Some("tab-bar"), &[])
                 .gap
                 .unwrap_or(6.0);
-            if self.closing_tabs.len() >= MAX_CLOSING_TAB_GHOSTS {
-                self.closing_tabs.remove(0);
+            if self.tab_strip.closing_tabs.len() >= MAX_CLOSING_TAB_GHOSTS {
+                self.tab_strip.closing_tabs.remove(0);
             }
-            self.closing_tabs.push(ClosingTabVisual {
+            self.tab_strip.closing_tabs.push(ClosingTabVisual {
                 ghost: ClosingTabGhost {
                     id,
                     visual_index: idx,
@@ -219,45 +224,13 @@ impl VetraWindow {
                 snapshot,
             });
         }
-        self.opening_tabs.remove(&id);
-        self.tab_widths.borrow_mut().remove(&id);
+        self.tab_strip.opening_tabs.remove(&id);
+        self.tab_strip.widths.borrow_mut().remove(&id);
     }
 
-    pub(super) fn compute_settled_tab_strip_slots(&self) -> Option<SettledTabStripSlots> {
-        if self.state.tabs.is_empty() || !self.tab_bar_slide.should_render_panel() {
-            return None;
-        }
-        let (_, bar_inner_width_px) = self.tab_bar_width_sample.get();
-        if bar_inner_width_px <= 4.0 {
-            return None;
-        }
-        let vp_bounds = (*self.tab_strip_viewport_bounds.borrow())?;
-        let strip_start_x = f32::from(vp_bounds.origin.x);
-        let scale_factor = f32::from_bits(self.window_scale_bits.load(Ordering::Relaxed)).max(1.0);
-        let bar_style = self.stylesheet.resolve(Some("tab-bar"), &[]);
-        let gap_px = bar_style.gap.unwrap_or(6.0);
-
-        let new_tab_style = resolve_new_tab_btn_style(&self.stylesheet, self.is_anonymous);
-        let new_tab_margin_x = new_tab_style
-            .base
-            .margin
-            .map(|m| {
-                snap_to_device_px(m.left, scale_factor) + snap_to_device_px(m.right, scale_factor)
-            })
-            .unwrap_or(0.0);
-        let measured_nt_w = self.measured_new_tab_btn_width.get();
-        let new_tab_btn_width_px = if measured_nt_w > 4.0 {
-            (measured_nt_w + new_tab_margin_x).max(0.0)
-        } else {
-            estimate_snapped_control_outer_width(
-                &new_tab_style.base,
-                TAB_CONTROL_INNER_HEIGHT_PX,
-                scale_factor,
-            )
-        };
-
+    fn resolve_settled_tab_width_bounds(&self) -> (f32, f32, Vec<f32>) {
         let theme_min_u16 = resolve_theme_min_tab_width_px(&self.stylesheet);
-        let theme_min_tab_width_px = theme_min_u16 as f32;
+        let theme_min_tab_width_px = f32::from(theme_min_u16);
         let base_tab_decl = self.stylesheet.resolve(None, &["tab"]);
         let explicit_css_tab_w = base_tab_decl.width.and_then(|len| match len {
             vetra_core::style::Length::Px(v) if v > 0.0 => Some(v.max(theme_min_tab_width_px)),
@@ -267,13 +240,13 @@ impl VetraWindow {
             vetra_core::style::Length::Px(v) if v > 0.0 => Some(v),
             _ => None,
         });
-        let min_tab_width_px = explicit_css_tab_w.unwrap_or(
+        let min_tab_width_px = explicit_css_tab_w.unwrap_or(f32::from(
             self.settings
                 .tab_min_width
-                .resolve_px(theme_min_u16, self.settings.tab_max_width_px) as f32,
-        );
+                .resolve_px(theme_min_u16, self.settings.tab_max_width_px),
+        ));
         let mut max_tab_width_px = explicit_css_tab_w
-            .unwrap_or(self.settings.tab_max_width_px as f32)
+            .unwrap_or(f32::from(self.settings.tab_max_width_px))
             .max(min_tab_width_px);
         if let Some(css_max) = css_max_tab_w
             && explicit_css_tab_w.is_none()
@@ -308,8 +281,45 @@ impl VetraWindow {
                 }
             })
             .collect();
+        (min_tab_width_px, max_tab_width_px, per_tab_floors_px)
+    }
+
+    pub(super) fn compute_settled_tab_strip_slots(&self) -> Option<SettledTabStripSlots> {
+        if self.state.tabs.is_empty() || !self.tab_strip.slide.should_render_panel() {
+            return None;
+        }
+        let (_, bar_inner_width_px) = self.chrome_metrics.tab_bar_width_sample.get();
+        if bar_inner_width_px <= 4.0 {
+            return None;
+        }
+        let vp_bounds = (*self.tab_strip.viewport_bounds.borrow())?;
+        let strip_start_x = f32::from(vp_bounds.origin.x);
+        let scale_factor = f32::from_bits(self.window_scale_bits.load(Ordering::Relaxed)).max(1.0);
+        let gap_px = self
+            .stylesheet
+            .resolve(Some("tab-bar"), &[])
+            .gap
+            .unwrap_or(6.0);
+
+        let new_tab_style = resolve_new_tab_btn_style(&self.stylesheet, self.is_anonymous);
+        let new_tab_margin_x = new_tab_style.base.margin.map_or(0.0, |m| {
+            snap_to_device_px(m.left, scale_factor) + snap_to_device_px(m.right, scale_factor)
+        });
+        let measured_nt_w = self.chrome_metrics.measured_new_tab_btn_width.get();
+        let new_tab_btn_width_px = if measured_nt_w > 4.0 {
+            (measured_nt_w + new_tab_margin_x).max(0.0)
+        } else {
+            estimate_snapped_control_outer_width(
+                &new_tab_style.base,
+                TAB_CONTROL_INNER_HEIGHT_PX,
+                scale_factor,
+            )
+        };
+
+        let (min_tab_width_px, max_tab_width_px, per_tab_floors_px) =
+            self.resolve_settled_tab_width_bounds();
         let live_tab_factors = vec![1.0_f32; self.state.tabs.len()];
-        let arrows_phase = self.tab_scroll_buttons.borrow().reveal_phase();
+        let arrows_phase = self.tab_strip.scroll_buttons.borrow().reveal_phase();
         let layout = compute_tab_bar_layout_with_floors(
             TabBarLayoutInput {
                 bar_inner_width_px,
@@ -326,7 +336,7 @@ impl VetraWindow {
             &per_tab_floors_px,
         );
         let scroll_x = if layout.is_scrollable {
-            (-f32::from(self.tab_bar_scroll.offset().x)).clamp(0.0, layout.settled_max_scroll_px)
+            (-f32::from(self.tab_strip.scroll.offset().x)).clamp(0.0, layout.settled_max_scroll_px)
         } else {
             0.0
         };
@@ -353,30 +363,32 @@ impl VetraWindow {
         was_scrollable: bool,
         now: Instant,
     ) {
-        if !self.settings.animations || !self.tab_bar_slide.should_render_panel() {
-            self.tab_item_fade_in.remove(&id);
+        if !self.settings.animations || !self.tab_strip.slide.should_render_panel() {
+            self.tab_strip.item_fade_in.remove(&id);
             return;
         }
         let initial_opacity = self
-            .tab_item_fade_in
+            .tab_strip
+            .item_fade_in
             .remove(&id)
-            .map(|started| toolbar_crossfade_progress(started, now, false))
-            .unwrap_or(1.0);
-        let Some(bar_b) = self.tab_strip_bar_bounds.get() else {
+            .map_or(1.0, |started| {
+                toolbar_crossfade_progress(started, now, false)
+            });
+        let Some(bar_b) = self.tab_strip.bar_bounds.get() else {
             return;
         };
-        let Some(tab_b) = self.tab_bounds.borrow().get(&id).copied() else {
+        let Some(tab_b) = self.tab_strip.bounds.borrow().get(&id).copied() else {
             return;
         };
         let Some((_, _, snapshot)) = self.capture_tab_visual_snapshot(id) else {
             return;
         };
-        let slide_dx = self.tab_slide_offsets.get(&id).map(|s| s.x).unwrap_or(0.0);
+        let slide_dx = self.tab_strip.slide_offsets.get(&id).map_or(0.0, |s| s.x);
         let rel_x = f32::from(tab_b.origin.x - bar_b.origin.x) + slide_dx;
         let rel_y = f32::from(tab_b.origin.y - bar_b.origin.y);
         let w = f32::from(tab_b.size.width);
         let h = f32::from(tab_b.size.height);
-        let clip_x = (*self.tab_strip_viewport_bounds.borrow()).map(|vp_b| {
+        let clip_x = (*self.tab_strip.viewport_bounds.borrow()).map(|vp_b| {
             let clip_l = f32::from(vp_b.origin.x - bar_b.origin.x).max(0.0);
             let clip_r = if was_scrollable {
                 f32::from(vp_b.origin.x + vp_b.size.width - bar_b.origin.x)
@@ -390,10 +402,10 @@ impl VetraWindow {
         {
             return;
         }
-        if self.tab_fade_ghosts.len() >= MAX_CLOSING_TAB_GHOSTS {
-            self.tab_fade_ghosts.remove(0);
+        if self.tab_strip.fade_ghosts.len() >= MAX_CLOSING_TAB_GHOSTS {
+            self.tab_strip.fade_ghosts.remove(0);
         }
-        self.tab_fade_ghosts.push(
+        self.tab_strip.fade_ghosts.push(
             TabFadeGhost::new(snapshot, rel_x, rel_y, w, h, now)
                 .with_initial_opacity(initial_opacity)
                 .with_clip_x(clip_x),
@@ -420,18 +432,19 @@ impl VetraWindow {
         );
         let mut any_queued = false;
         for (id, dx) in deltas {
-            self.tab_slide_offsets
+            self.tab_strip
+                .slide_offsets
                 .entry(id)
                 .or_default()
                 .add_sync_delta(dx);
             any_queued = true;
         }
         if vp_delta.abs() > 0.1 {
-            self.tab_strip_extra_width.add_sync_delta(vp_delta);
+            self.tab_strip.extra_width.add_sync_delta(vp_delta);
             any_queued = true;
         }
         {
-            let mut map = self.tab_bounds.borrow_mut();
+            let mut map = self.tab_strip.bounds.borrow_mut();
             for &(id, new_left, new_w) in &new_strip.slots {
                 if let Some(b) = map.get_mut(&id) {
                     b.origin.x = px(new_left);
@@ -440,7 +453,7 @@ impl VetraWindow {
             }
         }
         if any_queued {
-            self.tab_slide_last_step = None;
+            self.tab_strip.slide_last_step = None;
         }
     }
 
@@ -465,7 +478,7 @@ impl VetraWindow {
     ) {
         let id = self.state.open_tab_before(before_id, url, false);
         if self.settings.animations {
-            self.opening_tabs.insert(id, None);
+            self.tab_strip.opening_tabs.insert(id, None);
         }
         self.activate_tab_with_load_policy(id, true, cx);
     }
@@ -478,7 +491,7 @@ impl VetraWindow {
     ) {
         let id = self.state.open_tab_after(after_id, url, false);
         if self.settings.animations {
-            self.opening_tabs.insert(id, None);
+            self.tab_strip.opening_tabs.insert(id, None);
         }
         self.activate_tab_with_load_policy(id, true, cx);
     }
@@ -504,11 +517,11 @@ impl VetraWindow {
         );
         self.refresh_tab_cached_favicon(id, Some(cx));
         if self.settings.animations {
-            self.opening_tabs.insert(id, None);
+            self.tab_strip.opening_tabs.insert(id, None);
             self.bump_animation_pacing();
         }
         if activate {
-            self.pending_reveal_tab.set(Some(id));
+            self.tab_strip.pending_reveal_tab.set(Some(id));
             self.activate_tab_with_load_policy(id, true, cx);
         } else {
             self.sync_session_persistence(Instant::now(), false);
@@ -532,11 +545,11 @@ impl VetraWindow {
         }
         self.refresh_tab_cached_favicon(tab_id, Some(cx));
         if self.settings.animations {
-            self.opening_tabs.insert(tab_id, None);
+            self.tab_strip.opening_tabs.insert(tab_id, None);
             self.bump_animation_pacing();
         }
         if activate {
-            self.pending_reveal_tab.set(Some(tab_id));
+            self.tab_strip.pending_reveal_tab.set(Some(tab_id));
             self.sync_active_tab_with_engine();
         }
         self.sync_session_persistence(Instant::now(), false);
@@ -621,15 +634,15 @@ impl VetraWindow {
         {
             let _ = self.engine.set_tab_audio_muted(new_id, true);
         }
-        if let Some(existing_favicon) = self.tab_favicons.get(&source_id).cloned() {
-            self.tab_favicons.insert(new_id, existing_favicon);
-            self.tab_favicon_opacity.borrow_mut().insert(
+        if let Some(existing_favicon) = self.favicons.tab_favicons.get(&source_id).cloned() {
+            self.favicons.tab_favicons.insert(new_id, existing_favicon);
+            self.favicons.tab_favicon_opacity.borrow_mut().insert(
                 new_id,
                 TabFaviconOpacityState::new_settled(false, Instant::now()),
             );
         }
         if self.settings.animations {
-            self.opening_tabs.insert(new_id, None);
+            self.tab_strip.opening_tabs.insert(new_id, None);
         }
         self.activate_tab_with_load_policy(new_id, true, cx);
     }
@@ -681,14 +694,14 @@ impl VetraWindow {
                     .and_then(|t| t.favicon_png.clone())
                     && let Some(render_img) = decode_favicon_render_image(&png, cx)
                 {
-                    self.tab_favicons.insert(new_id, render_img);
-                    self.tab_favicon_opacity.borrow_mut().insert(
+                    self.favicons.tab_favicons.insert(new_id, render_img);
+                    self.favicons.tab_favicon_opacity.borrow_mut().insert(
                         new_id,
                         TabFaviconOpacityState::new_settled(false, Instant::now()),
                     );
                 }
                 if self.settings.animations {
-                    self.opening_tabs.insert(new_id, None);
+                    self.tab_strip.opening_tabs.insert(new_id, None);
                 }
                 self.activate_tab_with_load_policy(new_id, true, cx);
             }
@@ -716,19 +729,21 @@ impl VetraWindow {
                 let is_anonymous = self.is_anonymous;
                 open_browser_window(
                     &hub,
-                    Some(snapshot),
-                    None,
-                    vec![InternalPage::NewTab.url().to_string()],
-                    resolved_initial_window,
-                    background_test,
-                    persist_window_test,
-                    !background_test,
-                    !background_test,
-                    false,
-                    false,
-                    false,
-                    is_anonymous,
-                    false,
+                    OpenBrowserWindowSpec {
+                        restored_window: Some(snapshot),
+                        adopted_tab: None,
+                        initial_urls: vec![InternalPage::NewTab.url().to_string()],
+                        resolved_initial_window,
+                        background_test,
+                        persist_window_test,
+                        focus_window: !background_test,
+                        paint_immediately: !background_test,
+                        focus_after_restart: false,
+                        focus_address_bar: false,
+                        is_popup_window: false,
+                        is_anonymous,
+                        defer_show: false,
+                    },
                     cx,
                 )
                 .detach();
@@ -765,11 +780,13 @@ impl VetraWindow {
         }
         let is_active = self.state.active_tab == Some(tab_id);
         if is_active && self.settings.animations {
-            self.reload_spin_nonce = self.reload_spin_nonce.wrapping_add(1);
-            self.reload_last_anim
-                .set(ReloadIconAnim::Spin(self.reload_spin_nonce));
+            self.chrome_metrics.reload_spin_nonce =
+                self.chrome_metrics.reload_spin_nonce.wrapping_add(1);
+            self.chrome_metrics
+                .reload_last_anim
+                .set(ReloadIconAnim::Spin(self.chrome_metrics.reload_spin_nonce));
         }
-        if let Some(slot) = self.tab_active_visit.get_mut(&tab_id) {
+        if let Some(slot) = self.internal_pages.tab_active_visit.get_mut(&tab_id) {
             slot.2 = true;
         }
         let was_startup_queued = self.startup_load_queue.borrow_mut().remove(tab_id);
@@ -779,7 +796,7 @@ impl VetraWindow {
             }
             let evicted = self.state.load_tab_in_place(tab_id).unwrap_or_default();
             for dead_id in evicted {
-                self.fullscreen.forget_tab(dead_id);
+                self.fullscreen_ui.state.forget_tab(dead_id);
                 let _ = self.engine.unload_tab(dead_id);
             }
             if is_active {
@@ -880,7 +897,7 @@ impl VetraWindow {
             }
             if self.state.unload_tab(id) {
                 self.startup_load_queue.borrow_mut().remove(id);
-                self.fullscreen.forget_tab(id);
+                self.fullscreen_ui.state.forget_tab(id);
                 let _ = self.engine.unload_tab(id);
                 unloaded.push(id);
             }
@@ -925,7 +942,7 @@ impl VetraWindow {
         let switched = prev_active != self.state.active_tab;
         if switched {
             self.select_state.dismiss();
-            self.pending_reveal_tab.set(self.state.active_tab);
+            self.tab_strip.pending_reveal_tab.set(self.state.active_tab);
             if let Some(tab) = self.state.active_tab() {
                 self.address.input.set_text(address_bar_text_for_tab(tab));
                 self.address.blur();
@@ -981,6 +998,7 @@ impl VetraWindow {
 
     pub(super) fn request_close_window(&mut self, cx: &mut Context<Self>) {
         if self
+            .close_confirm
             .active_close_batch
             .as_ref()
             .is_some_and(|b| b.kind == CloseBatchKind::CloseWindow)
@@ -988,7 +1006,7 @@ impl VetraWindow {
             return;
         }
         if !self.has_close_guarded_tabs() {
-            self.confirmed_single_window_close = true;
+            self.close_confirm.confirmed_single_window_close = true;
             self.close_current_window(false, cx);
             return;
         }
@@ -1010,7 +1028,7 @@ impl VetraWindow {
         }
         if unique.is_empty() {
             if kind == CloseBatchKind::CloseWindow {
-                self.confirmed_single_window_close = true;
+                self.close_confirm.confirmed_single_window_close = true;
                 self.close_current_window(false, cx);
             }
             return;
@@ -1022,7 +1040,7 @@ impl VetraWindow {
         {
             match kind {
                 CloseBatchKind::CloseWindow => {
-                    self.confirmed_single_window_close = true;
+                    self.close_confirm.confirmed_single_window_close = true;
                     self.close_current_window(false, cx);
                 }
                 CloseBatchKind::TabsOnly => {
@@ -1035,7 +1053,7 @@ impl VetraWindow {
                     self.finalize_unload_batch_tabs(&unique, None, true, cx);
                 }
                 CloseBatchKind::ExitApproval => {
-                    self.exit_approved_tabs = unique;
+                    self.close_confirm.exit_approved_tabs = unique;
                     self.on_window_exit_approved(cx);
                 }
             }
@@ -1043,7 +1061,7 @@ impl VetraWindow {
         }
         // Replace any previously active batch cleanly by releasing its tabs first.
         self.cancel_close_batch(cx);
-        self.active_close_batch = Some(CloseBatch {
+        self.close_confirm.active_close_batch = Some(CloseBatch {
             kind,
             waiting_tab: None,
             remaining: std::collections::VecDeque::from(unique),
@@ -1055,17 +1073,17 @@ impl VetraWindow {
 
     pub(super) fn advance_close_batch(&mut self, cx: &mut Context<Self>) {
         loop {
-            let next = match self.active_close_batch.as_mut() {
+            let next = match self.close_confirm.active_close_batch.as_mut() {
                 Some(batch) if batch.waiting_tab.is_none() => batch.remaining.pop_front(),
                 _ => return,
             };
             let Some(tab_id) = next else {
-                let Some(batch) = self.active_close_batch.take() else {
+                let Some(batch) = self.close_confirm.active_close_batch.take() else {
                     return;
                 };
                 match batch.kind {
                     CloseBatchKind::CloseWindow => {
-                        self.confirmed_single_window_close = true;
+                        self.close_confirm.confirmed_single_window_close = true;
                         self.close_current_window(false, cx);
                     }
                     CloseBatchKind::TabsOnly => {
@@ -1083,7 +1101,7 @@ impl VetraWindow {
                         self.finalize_unload_batch_tabs(&batch.approved, None, true, cx);
                     }
                     CloseBatchKind::ExitApproval => {
-                        self.exit_approved_tabs = batch.approved;
+                        self.close_confirm.exit_approved_tabs = batch.approved;
                         self.on_window_exit_approved(cx);
                     }
                 }
@@ -1093,17 +1111,21 @@ impl VetraWindow {
                 continue;
             }
             if self.is_live_attached_web_tab(tab_id) {
-                if let Some(batch) = self.active_close_batch.as_mut() {
+                if let Some(batch) = self.close_confirm.active_close_batch.as_mut() {
                     batch.waiting_tab = Some(tab_id);
                 }
                 let _ = self.engine.request_close_tab(tab_id);
                 return;
             }
-            let batch_kind = self.active_close_batch.as_ref().map(|b| b.kind);
+            let batch_kind = self
+                .close_confirm
+                .active_close_batch
+                .as_ref()
+                .map(|b| b.kind);
             if let Some(kind) = batch_kind
                 && self.is_tab_guarded_for_batch(tab_id, kind)
             {
-                if let Some(batch) = self.active_close_batch.as_mut() {
+                if let Some(batch) = self.close_confirm.active_close_batch.as_mut() {
                     batch.waiting_tab = Some(tab_id);
                 }
                 self.request_settings_before_unload(
@@ -1113,14 +1135,14 @@ impl VetraWindow {
                 );
                 return;
             }
-            if let Some(batch) = self.active_close_batch.as_mut() {
+            if let Some(batch) = self.close_confirm.active_close_batch.as_mut() {
                 batch.approved.push(tab_id);
             }
         }
     }
 
     pub(super) fn cancel_close_batch(&mut self, cx: &mut Context<Self>) {
-        let Some(batch) = self.active_close_batch.take() else {
+        let Some(batch) = self.close_confirm.active_close_batch.take() else {
             return;
         };
         if let Some(waiting) = batch.waiting_tab {
@@ -1135,7 +1157,7 @@ impl VetraWindow {
     }
 
     pub(super) fn release_exit_approved_tabs(&mut self) {
-        for tab_id in self.exit_approved_tabs.drain(..) {
+        for tab_id in self.close_confirm.exit_approved_tabs.drain(..) {
             self.engine.cancel_close_tab(tab_id);
         }
     }
@@ -1157,7 +1179,7 @@ impl VetraWindow {
             for id in &existing {
                 let _ = self.engine.unload_tab(*id);
             }
-            self.confirmed_single_window_close = true;
+            self.close_confirm.confirmed_single_window_close = true;
             self.close_current_window(true, cx);
             return;
         }
@@ -1165,17 +1187,17 @@ impl VetraWindow {
         for id in &existing {
             self.startup_load_queue.borrow_mut().remove(*id);
             self.record_closing_tab(*id);
-            self.tab_active_visit.remove(id);
-            self.tab_favicons.remove(id);
-            self.tab_favicon_opacity.borrow_mut().remove(id);
-            self.tab_audio_reveal.borrow_mut().remove(id);
-            self.tab_bounds.borrow_mut().remove(id);
-            self.tab_slide_offsets.remove(id);
-            if self.tab_drag.is_some_and(|d| d.tab_id == *id) {
-                self.tab_drag = None;
-                self.tab_drag_generation = self.tab_drag_generation.wrapping_add(1);
+            self.internal_pages.tab_active_visit.remove(id);
+            self.favicons.tab_favicons.remove(id);
+            self.favicons.tab_favicon_opacity.borrow_mut().remove(id);
+            self.favicons.tab_audio_reveal.borrow_mut().remove(id);
+            self.tab_strip.bounds.borrow_mut().remove(id);
+            self.tab_strip.slide_offsets.remove(id);
+            if self.tab_strip.drag.is_some_and(|d| d.tab_id == *id) {
+                self.tab_strip.drag = None;
+                self.tab_strip.drag_generation = self.tab_strip.drag_generation.wrapping_add(1);
             }
-            self.fullscreen.forget_tab(*id);
+            self.fullscreen_ui.state.forget_tab(*id);
             let _ = self.engine.set_tab_audio_muted(*id, false);
             let _ = self.engine.unload_tab(*id);
             let _ = self
@@ -1246,12 +1268,12 @@ impl VetraWindow {
         {
             let moved_jump = detect_single_moved_strip_item(&old_order, &new_order, |_| true);
             if let Some(jumped_id) = moved_jump {
-                self.tab_item_fade_in.insert(jumped_id, fade_now);
-                self.tab_slide_offsets.remove(&jumped_id);
+                self.tab_strip.item_fade_in.insert(jumped_id, fade_now);
+                self.tab_strip.slide_offsets.remove(&jumped_id);
             }
             self.apply_tab_strip_sync(old, moved_jump);
         }
-        self.pending_reveal_tab.set(Some(tab_id));
+        self.tab_strip.pending_reveal_tab.set(Some(tab_id));
         self.stage_unsaved_session_snapshot(Instant::now());
         cx.notify();
     }
@@ -1279,26 +1301,29 @@ impl VetraWindow {
         if fade_out_ghost && let Some(ref old) = old_strip {
             self.queue_tab_crossfade_out(tab_id, old.is_scrollable, Instant::now());
         } else {
-            self.tab_item_fade_in.remove(&tab_id);
+            self.tab_strip.item_fade_in.remove(&tab_id);
         }
 
         let tab = self.state.tabs.remove(idx);
-        let favicon_img = self.tab_favicons.remove(&tab_id);
+        let favicon_img = self.favicons.tab_favicons.remove(&tab_id);
         let was_active = self.state.active_tab == Some(tab_id);
 
-        self.opening_tabs.remove(&tab_id);
-        self.settings_tabs.remove(&tab_id);
-        self.tab_widths.borrow_mut().remove(&tab_id);
-        self.tab_active_visit.remove(&tab_id);
-        self.tab_favicon_opacity.borrow_mut().remove(&tab_id);
-        self.tab_audio_reveal.borrow_mut().remove(&tab_id);
-        self.tab_bounds.borrow_mut().remove(&tab_id);
-        self.tab_slide_offsets.remove(&tab_id);
-        if self.tab_drag.is_some_and(|d| d.tab_id == tab_id) {
-            self.tab_drag = None;
-            self.tab_drag_generation = self.tab_drag_generation.wrapping_add(1);
+        self.tab_strip.opening_tabs.remove(&tab_id);
+        self.internal_pages.settings_tabs.remove(&tab_id);
+        self.tab_strip.widths.borrow_mut().remove(&tab_id);
+        self.internal_pages.tab_active_visit.remove(&tab_id);
+        self.favicons
+            .tab_favicon_opacity
+            .borrow_mut()
+            .remove(&tab_id);
+        self.favicons.tab_audio_reveal.borrow_mut().remove(&tab_id);
+        self.tab_strip.bounds.borrow_mut().remove(&tab_id);
+        self.tab_strip.slide_offsets.remove(&tab_id);
+        if self.tab_strip.drag.is_some_and(|d| d.tab_id == tab_id) {
+            self.tab_strip.drag = None;
+            self.tab_strip.drag_generation = self.tab_strip.drag_generation.wrapping_add(1);
         }
-        self.fullscreen.forget_tab(tab_id);
+        self.fullscreen_ui.state.forget_tab(tab_id);
         self.stash_js_dialog_for_tab_transfer(tab_id, cx);
 
         let window_empty = self.state.tabs.is_empty();
@@ -1347,12 +1372,12 @@ impl VetraWindow {
         let Some((target_handle, target_hwnd)) = target_entry else {
             return;
         };
-        let transferred_settings = self.settings_tabs.remove(&tab_id);
+        let transferred_settings = self.internal_pages.settings_tabs.remove(&tab_id);
         let Some((mut tab, favicon_img, source_empty, live_in_engine)) =
             self.detach_tab_for_transfer(tab_id, cx)
         else {
             if let Some(st) = transferred_settings {
-                self.settings_tabs.insert(tab_id, st);
+                self.internal_pages.settings_tabs.insert(tab_id, st);
             }
             return;
         };
@@ -1377,22 +1402,25 @@ impl VetraWindow {
                     .flatten();
                 let now = Instant::now();
                 if let Some(st) = transferred_settings {
-                    target.settings_tabs.insert(target_tab_id, st);
+                    target
+                        .internal_pages
+                        .settings_tabs
+                        .insert(target_tab_id, st);
                 }
                 if let Some(img) = favicon_img {
-                    target.tab_favicons.insert(target_tab_id, img);
+                    target.favicons.tab_favicons.insert(target_tab_id, img);
                 }
                 let is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
-                target.tab_favicon_opacity.borrow_mut().insert(
+                target.favicons.tab_favicon_opacity.borrow_mut().insert(
                     target_tab_id,
                     TabFaviconOpacityState::new_settled(is_unloaded, now),
                 );
                 target.state.tabs.push(tab);
                 target.state.activate_tab(target_tab_id);
-                target.pending_reveal_tab.set(Some(target_tab_id));
+                target.tab_strip.pending_reveal_tab.set(Some(target_tab_id));
                 target.sync_active_tab_with_engine();
-                if target.settings.animations && target.tab_bar_slide.should_render_panel() {
-                    target.tab_item_fade_in.insert(target_tab_id, now);
+                if target.settings.animations && target.tab_strip.slide.should_render_panel() {
+                    target.tab_strip.item_fade_in.insert(target_tab_id, now);
                     if let Some(ref old) = old_strip {
                         target.apply_tab_strip_sync(old, Some(target_tab_id));
                     }
@@ -1407,7 +1435,7 @@ impl VetraWindow {
         .detach();
 
         if source_empty {
-            self.confirmed_single_window_close = true;
+            self.close_confirm.confirmed_single_window_close = true;
             self.close_window_after_tab_transfer(cx);
         }
     }
@@ -1440,26 +1468,28 @@ impl VetraWindow {
                 minimized: false,
             }
         } else {
-            let cascaded = cascade_window_placement(self.tracked_window_placement.as_ref());
+            let cascaded = cascade_window_placement(self.session.tracked_window_placement.as_ref());
             resolve_initial_window_for_app(cascaded.as_ref(), cx)
         };
         let hub = self.window_hub.clone();
         let is_anonymous = self.is_anonymous;
         open_browser_window(
             &hub,
-            None,
-            Some((tab, live_in_engine)),
-            Vec::new(),
-            resolved_initial_window,
-            background_test,
-            persist_window_test,
-            !background_test,
-            !background_test,
-            false,
-            false,
-            false,
-            is_anonymous,
-            false,
+            OpenBrowserWindowSpec {
+                restored_window: None,
+                adopted_tab: Some((tab, live_in_engine)),
+                initial_urls: Vec::new(),
+                resolved_initial_window,
+                background_test,
+                persist_window_test,
+                focus_window: !background_test,
+                paint_immediately: !background_test,
+                focus_after_restart: false,
+                focus_address_bar: false,
+                is_popup_window: false,
+                is_anonymous,
+                defer_show: false,
+            },
             cx,
         )
         .detach();
@@ -1585,7 +1615,7 @@ impl VetraWindow {
             .find(|t| t.internal_page() == Some(page))
             .map(|t| t.id)
         {
-            self.pending_reveal_tab.set(Some(existing_id));
+            self.tab_strip.pending_reveal_tab.set(Some(existing_id));
             self.activate_tab(existing_id, cx);
             cx.notify();
         } else {
@@ -1606,24 +1636,24 @@ impl VetraWindow {
     }
 
     pub(super) fn finalize_close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
-        self.settings_tabs.remove(&id);
+        self.internal_pages.settings_tabs.remove(&id);
         self.startup_load_queue.borrow_mut().remove(id);
         self.record_closing_tab(id);
-        self.tab_active_visit.remove(&id);
-        self.tab_favicons.remove(&id);
-        self.tab_favicon_opacity.borrow_mut().remove(&id);
-        self.tab_audio_reveal.borrow_mut().remove(&id);
-        self.tab_bounds.borrow_mut().remove(&id);
-        self.tab_slide_offsets.remove(&id);
-        if self.tab_drag.is_some_and(|d| d.tab_id == id) {
-            self.tab_drag = None;
-            self.tab_drag_generation = self.tab_drag_generation.wrapping_add(1);
+        self.internal_pages.tab_active_visit.remove(&id);
+        self.favicons.tab_favicons.remove(&id);
+        self.favicons.tab_favicon_opacity.borrow_mut().remove(&id);
+        self.favicons.tab_audio_reveal.borrow_mut().remove(&id);
+        self.tab_strip.bounds.borrow_mut().remove(&id);
+        self.tab_strip.slide_offsets.remove(&id);
+        if self.tab_strip.drag.is_some_and(|d| d.tab_id == id) {
+            self.tab_strip.drag = None;
+            self.tab_strip.drag_generation = self.tab_strip.drag_generation.wrapping_add(1);
         }
-        self.fullscreen.forget_tab(id);
+        self.fullscreen_ui.state.forget_tab(id);
         let _ = self.engine.set_tab_audio_muted(id, false);
         if self.state.tabs.len() <= 1 && self.state.tabs.iter().any(|t| t.id == id) {
             let _ = self.engine.unload_tab(id);
-            self.confirmed_single_window_close = true;
+            self.close_confirm.confirmed_single_window_close = true;
             self.close_current_window(true, cx);
             return;
         }
@@ -1633,7 +1663,7 @@ impl VetraWindow {
             address_input: &mut self.address.input,
             address_focused: &mut self.address.focused,
             address_drag: &mut self.address.drag,
-            pending_reveal_tab: &self.pending_reveal_tab,
+            pending_reveal_tab: &self.tab_strip.pending_reveal_tab,
             engine: self.engine.as_ref(),
             host_attached: *self.host_attached.borrow(),
             script_engine: &mut self.script_engine,
@@ -1739,7 +1769,7 @@ impl VetraWindow {
     ) {
         self.select_state.dismiss();
         self.startup_load_queue.borrow_mut().remove(tab_id);
-        if let Some(slot) = self.tab_active_visit.get_mut(&tab_id) {
+        if let Some(slot) = self.internal_pages.tab_active_visit.get_mut(&tab_id) {
             slot.2 = true;
         }
         let is_selected = self.state.active_tab == Some(tab_id);
@@ -1755,7 +1785,7 @@ impl VetraWindow {
         match plan {
             TabUrlNavPlan::ShowInternal(page) => {
                 if !page.is_settings() {
-                    self.settings_tabs.remove(&tab_id);
+                    self.internal_pages.settings_tabs.remove(&tab_id);
                 }
                 if let Some(tab) = self.state.tab_mut(tab_id) {
                     tab.lifecycle = if is_selected {
@@ -1766,9 +1796,12 @@ impl VetraWindow {
                     tab.last_active_at = Instant::now();
                     tab.is_loading = false;
                 }
-                self.tab_favicons.remove(&tab_id);
-                self.tab_favicon_opacity.borrow_mut().remove(&tab_id);
-                self.fullscreen.forget_tab(tab_id);
+                self.favicons.tab_favicons.remove(&tab_id);
+                self.favicons
+                    .tab_favicon_opacity
+                    .borrow_mut()
+                    .remove(&tab_id);
+                self.fullscreen_ui.state.forget_tab(tab_id);
                 let _ = self.engine.unload_tab(tab_id);
                 if is_selected {
                     let _ = self.engine.set_active_tab(None);
@@ -1776,10 +1809,10 @@ impl VetraWindow {
                 }
             }
             TabUrlNavPlan::LoadFreshWeb { url } => {
-                self.settings_tabs.remove(&tab_id);
+                self.internal_pages.settings_tabs.remove(&tab_id);
                 let evicted = self.state.load_tab_in_place(tab_id).unwrap_or_default();
                 for dead_id in evicted {
-                    self.fullscreen.forget_tab(dead_id);
+                    self.fullscreen_ui.state.forget_tab(dead_id);
                     let _ = self.engine.unload_tab(dead_id);
                 }
                 if let Some(tab) = self.state.tab_mut(tab_id) {
@@ -1839,7 +1872,7 @@ impl VetraWindow {
         cx: &mut Context<Self>,
     ) {
         self.select_state.dismiss();
-        if let Some(slot) = self.tab_active_visit.get_mut(&tab_id) {
+        if let Some(slot) = self.internal_pages.tab_active_visit.get_mut(&tab_id) {
             slot.2 = true;
         }
         let is_selected = self.state.active_tab == Some(tab_id);
@@ -1854,7 +1887,7 @@ impl VetraWindow {
         match plan {
             TabHistoryDeltaPlan::ShowInternal(page) => {
                 if !page.is_settings() {
-                    self.settings_tabs.remove(&tab_id);
+                    self.internal_pages.settings_tabs.remove(&tab_id);
                 }
                 if let Some(tab) = self.state.tab_mut(tab_id) {
                     tab.lifecycle = if is_selected {
@@ -1865,9 +1898,12 @@ impl VetraWindow {
                     tab.last_active_at = Instant::now();
                     tab.is_loading = false;
                 }
-                self.tab_favicons.remove(&tab_id);
-                self.tab_favicon_opacity.borrow_mut().remove(&tab_id);
-                self.fullscreen.forget_tab(tab_id);
+                self.favicons.tab_favicons.remove(&tab_id);
+                self.favicons
+                    .tab_favicon_opacity
+                    .borrow_mut()
+                    .remove(&tab_id);
+                self.fullscreen_ui.state.forget_tab(tab_id);
                 let _ = self.engine.unload_tab(tab_id);
                 if is_selected {
                     let _ = self.engine.set_active_tab(None);
@@ -1885,10 +1921,10 @@ impl VetraWindow {
                 let _ = self.engine.navigate(tab_id, &url);
             }
             TabHistoryDeltaPlan::LoadFreshWeb { url } => {
-                self.settings_tabs.remove(&tab_id);
+                self.internal_pages.settings_tabs.remove(&tab_id);
                 let evicted = self.state.load_tab_in_place(tab_id).unwrap_or_default();
                 for dead_id in evicted {
-                    self.fullscreen.forget_tab(dead_id);
+                    self.fullscreen_ui.state.forget_tab(dead_id);
                     let _ = self.engine.unload_tab(dead_id);
                 }
                 if let Some(tab) = self.state.tab_mut(tab_id) {

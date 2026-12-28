@@ -64,7 +64,7 @@ pub(crate) fn extract_request_result(request: Option<&mut Urlrequest>) -> (bool,
     match request {
         Some(req) => {
             let ok = req.request_status().get_raw() == UrlrequestStatus::SUCCESS.get_raw();
-            let status = req.response().map(|resp| resp.status()).unwrap_or(0);
+            let status = req.response().map_or(0, |resp| resp.status());
             (ok, status)
         }
         None => (false, 0),

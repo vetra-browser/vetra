@@ -328,34 +328,17 @@ fn toolbar_sync_slide_deltas_only_animates_same_panel_reorders() {
     use super::super::{ToolbarItemKey, compute_toolbar_sync_slide_deltas};
     use vetra_core::ToolbarItem;
 
-    let k_back = ToolbarItemKey {
-        item: ToolbarItem::Back,
+    let key = |item| ToolbarItemKey {
+        item,
         occurrence: 0,
     };
-    let k_fwd = ToolbarItemKey {
-        item: ToolbarItem::Forward,
-        occurrence: 0,
-    };
-    let k_reload = ToolbarItemKey {
-        item: ToolbarItem::Reload,
-        occurrence: 0,
-    };
-    let k_menu = ToolbarItemKey {
-        item: ToolbarItem::Menu,
-        occurrence: 0,
-    };
-    let k_addr = ToolbarItemKey {
-        item: ToolbarItem::AddressBar,
-        occurrence: 0,
-    };
-    let k_strip = ToolbarItemKey {
-        item: ToolbarItem::TabStrip,
-        occurrence: 0,
-    };
-    let k_spacer = ToolbarItemKey {
-        item: ToolbarItem::Spacer,
-        occurrence: 0,
-    };
+    let k_back = key(ToolbarItem::Back);
+    let k_fwd = key(ToolbarItem::Forward);
+    let k_reload = key(ToolbarItem::Reload);
+    let k_menu = key(ToolbarItem::Menu);
+    let k_addr = key(ToolbarItem::AddressBar);
+    let k_strip = key(ToolbarItem::TabStrip);
+    let k_spacer = key(ToolbarItem::Spacer);
     let old_keys = vec![k_back, k_fwd, k_reload];
     let old_bounds = vec![
         (k_back, 8.0, 32.0),
@@ -363,46 +346,42 @@ fn toolbar_sync_slide_deltas_only_animates_same_panel_reorders() {
         (k_reload, 84.0, 32.0),
     ];
 
-    // Unchanged order produces no deltas.
     assert_eq!(
         compute_toolbar_sync_slide_deltas(&old_keys, &old_bounds, &old_keys, &[], 6.0),
         []
     );
-
-    // Same-panel reorder produces exact old_left - new_left deltas only for moved items.
     let reordered = vec![k_fwd, k_back, k_reload];
     assert_eq!(
         compute_toolbar_sync_slide_deltas(&old_keys, &old_bounds, &reordered, &[], 6.0),
         vec![(k_fwd, 38.0), (k_back, -38.0)]
     );
 
-    // Cross-panel removal of Menu between Reload and flex AddressBar shifts AddressBar left.
-    let url_with_menu = vec![k_reload, k_menu, k_addr];
-    let url_without_menu = vec![k_reload, k_addr];
     let url_bounds = vec![
         (k_reload, 8.0, 32.0),
         (k_menu, 46.0, 32.0),
         (k_addr, 84.0, 600.0),
     ];
     assert_eq!(
-        compute_toolbar_sync_slide_deltas(&url_with_menu, &url_bounds, &url_without_menu, &[], 6.0),
+        compute_toolbar_sync_slide_deltas(
+            &[k_reload, k_menu, k_addr],
+            &url_bounds,
+            &[k_reload, k_addr],
+            &[],
+            6.0
+        ),
         vec![(k_addr, 38.0)]
     );
-
-    // Cross-panel insertion of Menu before flex TabStrip shifts TabStrip right using Menu's
-    // width from the source panel.
-    let tab_old = vec![k_strip];
-    let tab_next = vec![k_menu, k_strip];
-    let tab_bounds = vec![(k_strip, 8.0, 700.0)];
     assert_eq!(
-        compute_toolbar_sync_slide_deltas(&tab_old, &tab_bounds, &tab_next, &[(k_menu, 32.0)], 6.0),
+        compute_toolbar_sync_slide_deltas(
+            &[k_strip],
+            &[(k_strip, 8.0, 700.0)],
+            &[k_menu, k_strip],
+            &[(k_menu, 32.0)],
+            6.0
+        ),
         vec![(k_strip, -38.0)]
     );
 
-    // Adding Spacer after Menu (right of flex AddressBar) shifts Menu left without touching
-    // items on the left of AddressBar.
-    let url_right_old = vec![k_reload, k_addr, k_menu];
-    let url_right_next = vec![k_reload, k_addr, k_menu, k_spacer];
     let url_right_bounds = vec![
         (k_reload, 8.0, 32.0),
         (k_addr, 46.0, 614.0),
@@ -410,40 +389,29 @@ fn toolbar_sync_slide_deltas_only_animates_same_panel_reorders() {
     ];
     assert_eq!(
         compute_toolbar_sync_slide_deltas(
-            &url_right_old,
+            &[k_reload, k_addr, k_menu],
             &url_right_bounds,
-            &url_right_next,
+            &[k_reload, k_addr, k_menu, k_spacer],
             &[(k_spacer, 28.0)],
             6.0
         ),
         vec![(k_menu, 34.0)]
     );
-
-    // Removing Menu to the right of flex TabStrip does not shift TabStrip's left edge.
-    let tab_right_old = vec![k_strip, k_menu];
-    let tab_right_next = vec![k_strip];
-    let tab_right_bounds = vec![(k_strip, 8.0, 652.0), (k_menu, 666.0, 32.0)];
     assert_eq!(
         compute_toolbar_sync_slide_deltas(
-            &tab_right_old,
-            &tab_right_bounds,
-            &tab_right_next,
+            &[k_strip, k_menu],
+            &[(k_strip, 8.0, 652.0), (k_menu, 666.0, 32.0)],
+            &[k_strip],
             &[],
             6.0
         ),
         []
     );
-
-    // Hidden items (absent from old_bounds, e.g. Back/Forward on vetra://settings) must not
-    // prevent visible siblings from animating when reordered within the same panel.
-    let with_hidden_old = vec![k_back, k_fwd, k_menu, k_reload];
-    let with_hidden_next = vec![k_back, k_fwd, k_reload, k_menu];
-    let visible_only_bounds = vec![(k_menu, 8.0, 32.0), (k_reload, 46.0, 32.0)];
     assert_eq!(
         compute_toolbar_sync_slide_deltas(
-            &with_hidden_old,
-            &visible_only_bounds,
-            &with_hidden_next,
+            &[k_back, k_fwd, k_menu, k_reload],
+            &[(k_menu, 8.0, 32.0), (k_reload, 46.0, 32.0)],
+            &[k_back, k_fwd, k_reload, k_menu],
             &[],
             6.0
         ),
@@ -451,36 +419,40 @@ fn toolbar_sync_slide_deltas_only_animates_same_panel_reorders() {
     );
 }
 
-#[test]
-fn tab_drag_helpers_clamp_reorder_predict_and_autoscroll() {
-    use super::super::{
-        TAB_DRAG_AUTOSCROLL_EDGE_PX, TabDragState, compute_tab_drag_autoscroll_delta,
-        compute_tab_drag_visual_dx, predict_tab_slot_lefts, step_tab_drag_reorder,
-    };
-    use vetra_core::TabId;
-
-    let t1 = TabId(1);
-    let t2 = TabId(2);
-    let t3 = TabId(3);
-    let vp_left = 10.0;
-    let vp_right = 322.0;
-    let initial_bounds = vec![(t1, 10.0, 100.0), (t2, 116.0, 100.0), (t3, 222.0, 100.0)];
-
-    // Grab t1 at x=50 (grab_offset=40). Clamps cleanly inside [10, 322].
-    let mut clamp_drag = TabDragState {
-        tab_id: t1,
-        start_x: 50.0,
+fn make_test_tab_drag(
+    tab_id: vetra_core::TabId,
+    grab_offset_x: f32,
+    current_x: f32,
+) -> super::super::TabDragState {
+    super::super::TabDragState {
+        tab_id,
+        start_x: 10.0 + grab_offset_x,
         start_y: 20.0,
-        grab_offset_x: 40.0,
+        grab_offset_x,
         grab_offset_y: 12.0,
-        current_x: -50.0,
+        current_x,
         turn_anchor_left: 10.0,
         move_dir: 0,
         dragging: true,
         dirty: false,
         origin_host_id: None,
         origin_tab_index: 0,
+    }
+}
+
+#[test]
+fn tab_drag_helpers_clamp_and_autoscroll() {
+    use super::super::{
+        compute_tab_drag_autoscroll_delta, compute_tab_drag_visual_dx, step_tab_drag_reorder,
     };
+    use crate::tab_layout::TAB_DRAG_AUTOSCROLL_EDGE_PX;
+    use vetra_core::TabId;
+
+    let (t1, t2, t3) = (TabId(1), TabId(2), TabId(3));
+    let (vp_left, vp_right) = (10.0, 322.0);
+    let initial_bounds = vec![(t1, 10.0, 100.0), (t2, 116.0, 100.0), (t3, 222.0, 100.0)];
+
+    let mut clamp_drag = make_test_tab_drag(t1, 40.0, -50.0);
     assert!(
         (compute_tab_drag_visual_dx(clamp_drag, 10.0, 100.0, vp_left, vp_right) - 0.0).abs() < 1e-4
     );
@@ -499,120 +471,6 @@ fn tab_drag_helpers_clamp_reorder_predict_and_autoscroll() {
         "clamped drag must still reach the last slot cleanly"
     );
 
-    // Full round-trip simulation across arbitrary grab offsets (left edge, center, near close X):
-    // forward 35% -> anti-tremor -> enter slot 1 -> reverse 35% -> anti-tremor -> enter slot 0.
-    for grab_offset in [8.0_f32, 45.0, 92.0] {
-        let mut order = vec![t1, t2, t3];
-        let mut bounds = initial_bounds.clone();
-        let mut drag = TabDragState {
-            tab_id: t1,
-            start_x: 10.0 + grab_offset,
-            start_y: 20.0,
-            grab_offset_x: grab_offset,
-            grab_offset_y: 12.0,
-            current_x: 10.0 + grab_offset,
-            turn_anchor_left: 10.0,
-            move_dir: 0,
-            dragging: true,
-            dirty: false,
-            origin_host_id: None,
-            origin_tab_index: 0,
-        };
-
-        // 1. Move right to 34% overlap onto t2 (t2=[116, 216], 35% threshold=151 -> left=50): no swap.
-        drag.current_x = 50.0 + grab_offset;
-        assert_eq!(
-            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
-            None,
-            "34% rightward overlap must not swap yet (grab_offset={grab_offset})"
-        );
-
-        // 2. Move right to 36% overlap onto t2 (left=52, right=152 > 151): swaps to index 1.
-        drag.current_x = 52.0 + grab_offset;
-        assert_eq!(
-            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
-            Some(1),
-            "36% rightward overlap must swap to slot 1 (grab_offset={grab_offset})"
-        );
-        order = vec![t2, t1, t3];
-        bounds = predict_tab_slot_lefts(&order, &bounds, 6.0);
-
-        // 3. Hand tremor 4px left right after swap (left=48): must NOT bounce back.
-        drag.current_x = 48.0 + grab_offset;
-        assert_eq!(
-            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
-            None,
-            "small 4px leftward tremor right after rightward swap must not bounce back"
-        );
-
-        // 4. Continue dragging t1 fully into slot 1 (left=116).
-        drag.current_x = 116.0 + grab_offset;
-        assert_eq!(
-            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
-            None
-        );
-
-        // 5. Drag back left to 34% overlap onto t2 ([10, 110], 35% threshold=75 -> left=76): no swap.
-        drag.current_x = 76.0 + grab_offset;
-        assert_eq!(
-            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
-            None,
-            "34% leftward overlap must not swap yet (grab_offset={grab_offset})"
-        );
-
-        // 6. Drag back left to 36% overlap onto t2 (left=74 < 75): swaps symmetrically at 35%!
-        drag.current_x = 74.0 + grab_offset;
-        assert_eq!(
-            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
-            Some(0),
-            "36% leftward overlap after entering slot 1 must swap back symmetrically (grab_offset={grab_offset})"
-        );
-        order = vec![t1, t2, t3];
-        bounds = predict_tab_slot_lefts(&order, &bounds, 6.0);
-
-        // 7. Hand tremor 4px right right after leftward swap (left=78): must NOT bounce back.
-        drag.current_x = 78.0 + grab_offset;
-        assert_eq!(
-            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
-            None,
-            "small 4px rightward tremor right after leftward swap must not bounce back"
-        );
-    }
-
-    // Immediate deliberate pullback (>= 6px) right after crossing 36% swaps back without
-    // forcing the user to travel to the far end of the slot first.
-    {
-        let mut order = vec![t1, t2, t3];
-        let mut bounds = initial_bounds.clone();
-        let mut drag = TabDragState {
-            tab_id: t1,
-            start_x: 50.0,
-            start_y: 20.0,
-            grab_offset_x: 40.0,
-            grab_offset_y: 12.0,
-            current_x: 92.0, // visual_left = 52 (36% into t2)
-            turn_anchor_left: 10.0,
-            move_dir: 0,
-            dragging: true,
-            dirty: false,
-            origin_host_id: None,
-            origin_tab_index: 0,
-        };
-        assert_eq!(
-            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
-            Some(1)
-        );
-        order = vec![t2, t1, t3];
-        bounds = predict_tab_slot_lefts(&order, &bounds, 6.0);
-        // Pull back 7px left (visual_left = 45): reverses direction and swaps back to slot 0.
-        drag.current_x = 85.0;
-        assert_eq!(
-            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
-            Some(0)
-        );
-    }
-
-    // Auto-scroll kicks in only inside edge zones.
     assert_eq!(
         compute_tab_drag_autoscroll_delta(150.0, vp_left, vp_right),
         0.0
@@ -634,12 +492,84 @@ fn tab_drag_helpers_clamp_reorder_predict_and_autoscroll() {
 }
 
 #[test]
+fn tab_drag_reorder_round_trip_and_pullback_respect_anti_tremor() {
+    use super::super::{predict_tab_slot_lefts, step_tab_drag_reorder};
+    use vetra_core::TabId;
+
+    let (t1, t2, t3) = (TabId(1), TabId(2), TabId(3));
+    let (vp_left, vp_right) = (10.0, 322.0);
+    let initial_bounds = vec![(t1, 10.0, 100.0), (t2, 116.0, 100.0), (t3, 222.0, 100.0)];
+
+    for grab_offset in [8.0_f32, 45.0, 92.0] {
+        let mut order = vec![t1, t2, t3];
+        let mut bounds = initial_bounds.clone();
+        let mut drag = make_test_tab_drag(t1, grab_offset, 10.0 + grab_offset);
+
+        drag.current_x = 50.0 + grab_offset;
+        assert_eq!(
+            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+            None
+        );
+        drag.current_x = 52.0 + grab_offset;
+        assert_eq!(
+            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+            Some(1)
+        );
+        order = vec![t2, t1, t3];
+        bounds = predict_tab_slot_lefts(&order, &bounds, 6.0);
+
+        drag.current_x = 48.0 + grab_offset;
+        assert_eq!(
+            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+            None
+        );
+        drag.current_x = 116.0 + grab_offset;
+        assert_eq!(
+            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+            None
+        );
+        drag.current_x = 76.0 + grab_offset;
+        assert_eq!(
+            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+            None
+        );
+        drag.current_x = 74.0 + grab_offset;
+        assert_eq!(
+            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+            Some(0)
+        );
+        order = vec![t1, t2, t3];
+        bounds = predict_tab_slot_lefts(&order, &bounds, 6.0);
+        drag.current_x = 78.0 + grab_offset;
+        assert_eq!(
+            step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+            None
+        );
+    }
+
+    let mut order = vec![t1, t2, t3];
+    let mut bounds = initial_bounds;
+    let mut drag = make_test_tab_drag(t1, 40.0, 92.0);
+    assert_eq!(
+        step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+        Some(1)
+    );
+    order = vec![t2, t1, t3];
+    bounds = predict_tab_slot_lefts(&order, &bounds, 6.0);
+    drag.current_x = 85.0;
+    assert_eq!(
+        step_tab_drag_reorder(&mut drag, &order, &bounds, vp_left, vp_right),
+        Some(0)
+    );
+}
+
+#[test]
 fn tab_drag_detach_dock_helpers_hysteresis_and_insert_index() {
     use super::super::{
-        TAB_DETACH_THRESHOLD_DOWN_PX, TAB_DETACH_THRESHOLD_UP_PX, compute_detached_tab_grab_x,
-        compute_tab_dock_insert_index, exceeds_tab_drag_threshold, is_point_in_tab_strip_dock_zone,
-        should_detach_tab_from_strip,
+        compute_detached_tab_grab_x, compute_tab_dock_insert_index, exceeds_tab_drag_threshold,
+        is_point_in_tab_strip_dock_zone, should_detach_tab_from_strip,
     };
+    use crate::tab_layout::{TAB_DETACH_THRESHOLD_DOWN_PX, TAB_DETACH_THRESHOLD_UP_PX};
     use vetra_core::TabId;
 
     // Threshold triggers on pure vertical pull too (not only horizontal).
@@ -735,7 +665,8 @@ fn tab_drag_detach_dock_helpers_hysteresis_and_insert_index() {
 
 #[test]
 fn detached_drag_hover_raise_dwell_and_reset() {
-    use super::super::{DetachedDragHoverRaise, TAB_DRAG_HOVER_RAISE_DELAY};
+    use super::super::DetachedDragHoverRaise;
+    use crate::tab_layout::TAB_DRAG_HOVER_RAISE_DELAY;
 
     let mut state = DetachedDragHoverRaise::default();
     let t0 = Instant::now();
@@ -899,7 +830,8 @@ fn toolbar_resting_x_recovers_actual_slot_after_cross_panel_move() {
 
 #[test]
 fn palette_lists_repeatable_and_removed_items_with_unique_spacer_keys() {
-    use super::super::{ToolbarItemKey, available_palette_items, build_panel_item_keys};
+    use super::super::{ToolbarItemKey, available_palette_items};
+    use crate::toolbar_drag::build_panel_item_keys;
     use vetra_core::ToolbarItem;
 
     let tab_items = vec![ToolbarItem::TabStrip, ToolbarItem::Spacer];

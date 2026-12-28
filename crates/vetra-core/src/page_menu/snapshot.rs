@@ -63,8 +63,9 @@ fn parse_json_string_at(src: &str, start_quote: usize) -> Option<(String, usize)
     None
 }
 
-/// Extracts the `"data"` string field from a Chromium DevTools Protocol `Page.captureSnapshot`
+/// Extracts the `"data"` string field from a Chromium `DevTools` Protocol `Page.captureSnapshot`
 /// JSON result object (`{"data":"From: <Saved by Blink>\r\n..."}`).
+#[must_use]
 pub fn extract_cdp_snapshot_data(json_bytes: &[u8]) -> Option<String> {
     let src = std::str::from_utf8(json_bytes).ok()?;
     let bytes = src.as_bytes();

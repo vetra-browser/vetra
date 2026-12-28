@@ -88,12 +88,11 @@ fn encode_wide_null(text: &str) -> Vec<u16> {
 }
 
 #[cfg(target_os = "windows")]
-fn show_windows_save_page_dialog(
-    owner_hwnd_raw: usize,
-    suggested_filename: &str,
-    strings: &SavePageDialogStrings,
-) -> Option<(PathBuf, PageSaveFormat)> {
+mod win32_com_dialogs {
+    use super::{SavePageDialogStrings, encode_wide_null, strip_known_save_extension};
     use core::ffi::c_void;
+    use std::path::{Path, PathBuf};
+    use vetra_core::PageSaveFormat;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -131,6 +130,38 @@ fn show_windows_save_page_dialog(
         get_attributes: unsafe extern "system" fn(*mut IShellItem, u32, *mut u32) -> HRESULT,
         compare:
             unsafe extern "system" fn(*mut IShellItem, *mut IShellItem, u32, *mut i32) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IFileDialog {
+        lp_vtbl: *const IFileDialogVtbl,
+    }
+
+    #[repr(C)]
+    struct IFileDialogVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut IFileDialog, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut IFileDialog) -> u32,
+        release: unsafe extern "system" fn(*mut IFileDialog) -> u32,
+        show: unsafe extern "system" fn(*mut IFileDialog, HWND) -> HRESULT,
+        set_file_types: unsafe extern "system" fn(*mut IFileDialog, u32, *const c_void) -> HRESULT,
+        set_file_type_index: unsafe extern "system" fn(*mut IFileDialog, u32) -> HRESULT,
+        get_file_type_index: unsafe extern "system" fn(*mut IFileDialog, *mut u32) -> HRESULT,
+        advise: unsafe extern "system" fn(*mut IFileDialog, *mut c_void, *mut u32) -> HRESULT,
+        unadvise: unsafe extern "system" fn(*mut IFileDialog, u32) -> HRESULT,
+        set_options: unsafe extern "system" fn(*mut IFileDialog, u32) -> HRESULT,
+        get_options: unsafe extern "system" fn(*mut IFileDialog, *mut u32) -> HRESULT,
+        set_default_folder: unsafe extern "system" fn(*mut IFileDialog, *mut IShellItem) -> HRESULT,
+        set_folder: unsafe extern "system" fn(*mut IFileDialog, *mut IShellItem) -> HRESULT,
+        get_folder: unsafe extern "system" fn(*mut IFileDialog, *mut *mut IShellItem) -> HRESULT,
+        get_current_selection:
+            unsafe extern "system" fn(*mut IFileDialog, *mut *mut IShellItem) -> HRESULT,
+        set_file_name: unsafe extern "system" fn(*mut IFileDialog, *const u16) -> HRESULT,
+        get_file_name: unsafe extern "system" fn(*mut IFileDialog, *mut *mut u16) -> HRESULT,
+        set_title: unsafe extern "system" fn(*mut IFileDialog, *const u16) -> HRESULT,
+        set_ok_button_label: unsafe extern "system" fn(*mut IFileDialog, *const u16) -> HRESULT,
+        set_file_name_label: unsafe extern "system" fn(*mut IFileDialog, *const u16) -> HRESULT,
+        get_result: unsafe extern "system" fn(*mut IFileDialog, *mut *mut IShellItem) -> HRESULT,
     }
 
     #[repr(C)]
@@ -196,26 +227,60 @@ fn show_windows_save_page_dialog(
         data3: 0x4CDB,
         data4: [0xAE, 0xA4, 0xAF, 0x64, 0xB8, 0x3D, 0x78, 0xAB],
     };
-    const ERROR_CANCELLED_HRESULT: HRESULT = 0x8007_04C7_u32 as HRESULT;
+    // CLSID_FileOpenDialog: {DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}
+    const CLSID_FILE_OPEN_DIALOG: GUID = GUID {
+        data1: 0xDC1C_5A9C,
+        data2: 0xE88A,
+        data3: 0x4DDE,
+        data4: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7],
+    };
+    // IID_IFileDialog: {42F85136-DB7E-439C-85F1-E4075D135FC8}
+    const IID_IFILE_DIALOG: GUID = GUID {
+        data1: 0x42F8_5136,
+        data2: 0xDB7E,
+        data3: 0x439C,
+        data4: [0x85, 0xF1, 0xE4, 0x07, 0x5D, 0x13, 0x5F, 0xC8],
+    };
+
+    const ERROR_CANCELLED_HRESULT: HRESULT = 0x8007_04C7_u32.cast_signed();
     const FOS_OVERWRITEPROMPT: u32 = 0x0000_0002;
     const FOS_NOCHANGEDIR: u32 = 0x0000_0008;
+    const FOS_PICKFOLDERS: u32 = 0x0000_0020;
     const FOS_FORCEFILESYSTEM: u32 = 0x0000_0040;
     const FOS_PATHMUSTEXIST: u32 = 0x0000_0800;
-    const SIGDN_FILESYSPATH: i32 = 0x8005_8000_u32 as i32;
+    const SIGDN_FILESYSPATH: i32 = 0x8005_8000_u32.cast_signed();
 
-    struct ComApartmentGuard(bool);
+    struct ComApartmentGuard;
+    impl ComApartmentGuard {
+        unsafe fn init_sta() -> Result<Self, HRESULT> {
+            let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+            if hr < 0 { Err(hr) } else { Ok(Self) }
+        }
+    }
     impl Drop for ComApartmentGuard {
         fn drop(&mut self) {
-            if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+
+    struct SaveDialogGuard(*mut IFileSaveDialog);
+    impl Drop for SaveDialogGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
                 unsafe {
-                    CoUninitialize();
+                    let vtbl = (*self.0).lp_vtbl;
+                    if !vtbl.is_null() {
+                        let _ = ((*vtbl).release)(self.0);
+                    }
                 }
             }
         }
     }
 
-    struct DialogGuard(*mut IFileSaveDialog);
-    impl Drop for DialogGuard {
+    struct FileDialogGuard(*mut IFileDialog);
+    impl Drop for FileDialogGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe {
@@ -229,6 +294,28 @@ fn show_windows_save_page_dialog(
     }
 
     struct ShellItemGuard(*mut IShellItem);
+    impl ShellItemGuard {
+        unsafe fn display_path(&self) -> Option<String> {
+            if self.0.is_null() {
+                return None;
+            }
+            unsafe {
+                let item_vtbl = (*self.0).lp_vtbl;
+                if item_vtbl.is_null() {
+                    return None;
+                }
+                let mut raw_path_w: *mut u16 = std::ptr::null_mut();
+                if ((*item_vtbl).get_display_name)(self.0, SIGDN_FILESYSPATH, &raw mut raw_path_w)
+                    < 0
+                    || raw_path_w.is_null()
+                {
+                    return None;
+                }
+                let path_str = read_co_task_mem_wide_string(raw_path_w);
+                (!path_str.trim().is_empty()).then_some(path_str)
+            }
+        }
+    }
     impl Drop for ShellItemGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
@@ -242,151 +329,227 @@ fn show_windows_save_page_dialog(
         }
     }
 
-    unsafe {
-        let hr_init = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
-        if hr_init < 0 {
-            tracing::warn!(
-                hr = format_args!("0x{:08X}", hr_init as u32),
-                "CoInitializeEx(STA) failed for Save Page dialog"
-            );
-            return None;
-        }
-        let _com_guard = ComApartmentGuard(true);
-
-        let mut dlg_ptr: *mut c_void = std::ptr::null_mut();
-        let hr_create = CoCreateInstance(
-            &CLSID_FILE_SAVE_DIALOG,
-            std::ptr::null_mut(),
-            CLSCTX_INPROC_SERVER,
-            &IID_IFILE_SAVE_DIALOG,
-            &mut dlg_ptr,
-        );
-        if hr_create < 0 || dlg_ptr.is_null() {
-            tracing::warn!(
-                hr = format_args!("0x{:08X}", hr_create as u32),
-                "CoCreateInstance(CLSID_FileSaveDialog) failed"
-            );
-            return None;
-        }
-        let dlg = dlg_ptr.cast::<IFileSaveDialog>();
-        let _dlg_guard = DialogGuard(dlg);
-        let vtbl = (*dlg).lp_vtbl;
-        if vtbl.is_null() {
-            return None;
-        }
-
-        let mut opts: u32 = 0;
-        let _ = ((*vtbl).get_options)(dlg, &mut opts);
-        let _ = ((*vtbl).set_options)(
-            dlg,
-            opts | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR,
-        );
-
-        let title_w = encode_wide_null(&strings.title);
-        let _ = ((*vtbl).set_title)(dlg, title_w.as_ptr());
-
-        let mhtml_name_w = encode_wide_null(&strings.filter_mhtml);
-        let mhtml_spec_w = encode_wide_null("*.mhtml;*.mht");
-        let html_name_w = encode_wide_null(&strings.filter_html);
-        let html_spec_w = encode_wide_null("*.html;*.htm");
-        let pdf_name_w = encode_wide_null(&strings.filter_pdf);
-        let pdf_spec_w = encode_wide_null("*.pdf");
-        let filters = [
-            ComDlgFilterSpec {
-                psz_name: mhtml_name_w.as_ptr(),
-                psz_spec: mhtml_spec_w.as_ptr(),
-            },
-            ComDlgFilterSpec {
-                psz_name: html_name_w.as_ptr(),
-                psz_spec: html_spec_w.as_ptr(),
-            },
-            ComDlgFilterSpec {
-                psz_name: pdf_name_w.as_ptr(),
-                psz_spec: pdf_spec_w.as_ptr(),
-            },
-        ];
-        if ((*vtbl).set_file_types)(dlg, filters.len() as u32, filters.as_ptr()) < 0 {
-            return None;
-        }
-        let _ = ((*vtbl).set_file_type_index)(dlg, 1);
-
-        let default_ext_w = encode_wide_null("mhtml");
-        let _ = ((*vtbl).set_default_extension)(dlg, default_ext_w.as_ptr());
-
-        let stem = strip_known_save_extension(suggested_filename);
-        let file_name_w = encode_wide_null(if stem.trim().is_empty() { "page" } else { stem });
-        let _ = ((*vtbl).set_file_name)(dlg, file_name_w.as_ptr());
-
-        #[cfg(test)]
-        if owner_hwnd_raw == usize::MAX {
-            let mut idx: u32 = 0;
-            if ((*vtbl).get_file_type_index)(dlg, &mut idx) < 0 || idx != 1 {
-                return None;
+    unsafe fn read_co_task_mem_wide_string(raw_w: *mut u16) -> String {
+        unsafe {
+            let mut len = 0usize;
+            while *raw_w.add(len) != 0 {
+                len += 1;
             }
-            let mut raw_name_w: *mut u16 = std::ptr::null_mut();
-            if ((*vtbl).get_file_name)(dlg, &mut raw_name_w) < 0 || raw_name_w.is_null() {
-                return None;
-            }
-            let mut nlen = 0usize;
-            while *raw_name_w.add(nlen) != 0 {
-                nlen += 1;
-            }
-            let name_str = String::from_utf16_lossy(std::slice::from_raw_parts(raw_name_w, nlen));
-            CoTaskMemFree(raw_name_w.cast());
-            return Some((
-                PageSaveFormat::Mhtml.ensure_path_extension(Path::new(&name_str)),
-                PageSaveFormat::Mhtml,
-            ));
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(raw_w, len));
+            CoTaskMemFree(raw_w.cast());
+            text
         }
+    }
 
-        let owner_hwnd: HWND = if owner_hwnd_raw != 0 && IsWindow(owner_hwnd_raw as HWND) != 0 {
+    unsafe fn resolve_owner_hwnd(owner_hwnd_raw: usize) -> HWND {
+        if owner_hwnd_raw != 0 && unsafe { IsWindow(owner_hwnd_raw as HWND) } != 0 {
             owner_hwnd_raw as HWND
         } else {
             std::ptr::null_mut()
-        };
-        let hr_show = ((*vtbl).show)(dlg, owner_hwnd);
-        if hr_show < 0 {
-            if hr_show != ERROR_CANCELLED_HRESULT {
-                tracing::warn!(
-                    hr = format_args!("0x{:08X}", hr_show as u32),
-                    "IFileSaveDialog::Show failed"
-                );
-            }
-            return None;
         }
-
-        let mut filter_index: u32 = 1;
-        let _ = ((*vtbl).get_file_type_index)(dlg, &mut filter_index);
-        let format = PageSaveFormat::from_filter_index(filter_index);
-
-        let mut item_ptr: *mut IShellItem = std::ptr::null_mut();
-        if ((*vtbl).get_result)(dlg, &mut item_ptr) < 0 || item_ptr.is_null() {
-            return None;
-        }
-        let _item_guard = ShellItemGuard(item_ptr);
-        let item_vtbl = (*item_ptr).lp_vtbl;
-        if item_vtbl.is_null() {
-            return None;
-        }
-
-        let mut raw_path_w: *mut u16 = std::ptr::null_mut();
-        if ((*item_vtbl).get_display_name)(item_ptr, SIGDN_FILESYSPATH, &mut raw_path_w) < 0
-            || raw_path_w.is_null()
-        {
-            return None;
-        }
-        let mut len = 0usize;
-        while *raw_path_w.add(len) != 0 {
-            len += 1;
-        }
-        let path_str = String::from_utf16_lossy(std::slice::from_raw_parts(raw_path_w, len));
-        CoTaskMemFree(raw_path_w.cast());
-        if path_str.trim().is_empty() {
-            return None;
-        }
-        let final_path = format.ensure_path_extension(Path::new(&path_str));
-        Some((final_path, format))
     }
+
+    unsafe fn configure_save_dialog(
+        dlg: *mut IFileSaveDialog,
+        vtbl: &IFileSaveDialogVtbl,
+        suggested_filename: &str,
+        strings: &SavePageDialogStrings,
+    ) -> bool {
+        unsafe {
+            let mut opts: u32 = 0;
+            let _ = (vtbl.get_options)(dlg, &raw mut opts);
+            let _ = (vtbl.set_options)(
+                dlg,
+                opts | FOS_OVERWRITEPROMPT
+                    | FOS_PATHMUSTEXIST
+                    | FOS_FORCEFILESYSTEM
+                    | FOS_NOCHANGEDIR,
+            );
+
+            let title_w = encode_wide_null(&strings.title);
+            let _ = (vtbl.set_title)(dlg, title_w.as_ptr());
+
+            let mhtml_name_w = encode_wide_null(&strings.filter_mhtml);
+            let mhtml_spec_w = encode_wide_null("*.mhtml;*.mht");
+            let html_name_w = encode_wide_null(&strings.filter_html);
+            let html_spec_w = encode_wide_null("*.html;*.htm");
+            let pdf_name_w = encode_wide_null(&strings.filter_pdf);
+            let pdf_spec_w = encode_wide_null("*.pdf");
+            let filters = [
+                ComDlgFilterSpec {
+                    psz_name: mhtml_name_w.as_ptr(),
+                    psz_spec: mhtml_spec_w.as_ptr(),
+                },
+                ComDlgFilterSpec {
+                    psz_name: html_name_w.as_ptr(),
+                    psz_spec: html_spec_w.as_ptr(),
+                },
+                ComDlgFilterSpec {
+                    psz_name: pdf_name_w.as_ptr(),
+                    psz_spec: pdf_spec_w.as_ptr(),
+                },
+            ];
+            if (vtbl.set_file_types)(
+                dlg,
+                vetra_core::num::usize_to_u32(filters.len()),
+                filters.as_ptr(),
+            ) < 0
+            {
+                return false;
+            }
+            let _ = (vtbl.set_file_type_index)(dlg, 1);
+
+            let default_ext_w = encode_wide_null("mhtml");
+            let _ = (vtbl.set_default_extension)(dlg, default_ext_w.as_ptr());
+
+            let stem = strip_known_save_extension(suggested_filename);
+            let file_name_w = encode_wide_null(if stem.trim().is_empty() { "page" } else { stem });
+            let _ = (vtbl.set_file_name)(dlg, file_name_w.as_ptr());
+            true
+        }
+    }
+
+    #[cfg(test)]
+    unsafe fn read_save_dialog_test_probe(
+        dlg: *mut IFileSaveDialog,
+        vtbl: &IFileSaveDialogVtbl,
+    ) -> Option<(PathBuf, PageSaveFormat)> {
+        unsafe {
+            let mut idx: u32 = 0;
+            if (vtbl.get_file_type_index)(dlg, &raw mut idx) < 0 || idx != 1 {
+                return None;
+            }
+            let mut raw_name_w: *mut u16 = std::ptr::null_mut();
+            if (vtbl.get_file_name)(dlg, &raw mut raw_name_w) < 0 || raw_name_w.is_null() {
+                return None;
+            }
+            let name_str = read_co_task_mem_wide_string(raw_name_w);
+            Some((
+                PageSaveFormat::Mhtml.ensure_path_extension(Path::new(&name_str)),
+                PageSaveFormat::Mhtml,
+            ))
+        }
+    }
+
+    pub(super) fn show_save_page_dialog(
+        owner_hwnd_raw: usize,
+        suggested_filename: &str,
+        strings: &SavePageDialogStrings,
+    ) -> Option<(PathBuf, PageSaveFormat)> {
+        unsafe {
+            let _com_guard = match ComApartmentGuard::init_sta() {
+                Ok(guard) => guard,
+                Err(hr_init) => {
+                    tracing::warn!(
+                        hr = format_args!("0x{:08X}", hr_init.cast_unsigned()),
+                        "CoInitializeEx(STA) failed for Save Page dialog"
+                    );
+                    return None;
+                }
+            };
+
+            let mut dlg_ptr: *mut c_void = std::ptr::null_mut();
+            let hr_create = CoCreateInstance(
+                &CLSID_FILE_SAVE_DIALOG,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IFILE_SAVE_DIALOG,
+                &raw mut dlg_ptr,
+            );
+            if hr_create < 0 || dlg_ptr.is_null() {
+                tracing::warn!(
+                    hr = format_args!("0x{:08X}", hr_create.cast_unsigned()),
+                    "CoCreateInstance(CLSID_FileSaveDialog) failed"
+                );
+                return None;
+            }
+            let dlg = dlg_ptr.cast::<IFileSaveDialog>();
+            let _dlg_guard = SaveDialogGuard(dlg);
+            let vtbl = (*dlg).lp_vtbl.as_ref()?;
+            if !configure_save_dialog(dlg, vtbl, suggested_filename, strings) {
+                return None;
+            }
+
+            #[cfg(test)]
+            if owner_hwnd_raw == usize::MAX {
+                return read_save_dialog_test_probe(dlg, vtbl);
+            }
+
+            let hr_show = (vtbl.show)(dlg, resolve_owner_hwnd(owner_hwnd_raw));
+            if hr_show < 0 {
+                if hr_show != ERROR_CANCELLED_HRESULT {
+                    tracing::warn!(
+                        hr = format_args!("0x{:08X}", hr_show.cast_unsigned()),
+                        "IFileSaveDialog::Show failed"
+                    );
+                }
+                return None;
+            }
+
+            let mut filter_index: u32 = 1;
+            let _ = (vtbl.get_file_type_index)(dlg, &raw mut filter_index);
+            let format = PageSaveFormat::from_filter_index(filter_index);
+
+            let mut item_ptr: *mut IShellItem = std::ptr::null_mut();
+            if (vtbl.get_result)(dlg, &raw mut item_ptr) < 0 || item_ptr.is_null() {
+                return None;
+            }
+            let item_guard = ShellItemGuard(item_ptr);
+            let path_str = item_guard.display_path()?;
+            Some((format.ensure_path_extension(Path::new(&path_str)), format))
+        }
+    }
+
+    pub(super) fn show_pick_folder_dialog(owner_hwnd_raw: usize, title: &str) -> Option<PathBuf> {
+        unsafe {
+            let _com_guard = ComApartmentGuard::init_sta().ok()?;
+
+            let mut dlg_ptr: *mut c_void = std::ptr::null_mut();
+            if CoCreateInstance(
+                &CLSID_FILE_OPEN_DIALOG,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IFILE_DIALOG,
+                &raw mut dlg_ptr,
+            ) < 0
+                || dlg_ptr.is_null()
+            {
+                return None;
+            }
+            let dlg = dlg_ptr.cast::<IFileDialog>();
+            let _dlg_guard = FileDialogGuard(dlg);
+            let vtbl = (*dlg).lp_vtbl.as_ref()?;
+
+            let mut opts: u32 = 0;
+            let _ = (vtbl.get_options)(dlg, &raw mut opts);
+            let _ = (vtbl.set_options)(
+                dlg,
+                opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR,
+            );
+            let title_w = encode_wide_null(title);
+            let _ = (vtbl.set_title)(dlg, title_w.as_ptr());
+
+            if (vtbl.show)(dlg, resolve_owner_hwnd(owner_hwnd_raw)) < 0 {
+                return None;
+            }
+
+            let mut item_ptr: *mut IShellItem = std::ptr::null_mut();
+            if (vtbl.get_result)(dlg, &raw mut item_ptr) < 0 || item_ptr.is_null() {
+                return None;
+            }
+            let item_guard = ShellItemGuard(item_ptr);
+            item_guard.display_path().map(PathBuf::from)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn show_windows_save_page_dialog(
+    owner_hwnd_raw: usize,
+    suggested_filename: &str,
+    strings: &SavePageDialogStrings,
+) -> Option<(PathBuf, PageSaveFormat)> {
+    win32_com_dialogs::show_save_page_dialog(owner_hwnd_raw, suggested_filename, strings)
 }
 
 /// Opens the native OS folder picker dialog on a dedicated STA thread (or returns
@@ -418,195 +581,7 @@ pub(crate) fn show_pick_folder_dialog_blocking(
 
 #[cfg(target_os = "windows")]
 fn show_windows_pick_folder_dialog(owner_hwnd_raw: usize, title: &str) -> Option<PathBuf> {
-    use core::ffi::c_void;
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        CoTaskMemFree, CoUninitialize,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
-    use windows_sys::core::{GUID, HRESULT};
-
-    #[repr(C)]
-    struct IShellItem {
-        lp_vtbl: *const IShellItemVtbl,
-    }
-
-    #[repr(C)]
-    struct IShellItemVtbl {
-        query_interface:
-            unsafe extern "system" fn(*mut IShellItem, *const GUID, *mut *mut c_void) -> HRESULT,
-        add_ref: unsafe extern "system" fn(*mut IShellItem) -> u32,
-        release: unsafe extern "system" fn(*mut IShellItem) -> u32,
-        bind_to_handler: unsafe extern "system" fn(
-            *mut IShellItem,
-            *mut c_void,
-            *const GUID,
-            *const GUID,
-            *mut *mut c_void,
-        ) -> HRESULT,
-        get_parent: unsafe extern "system" fn(*mut IShellItem, *mut *mut IShellItem) -> HRESULT,
-        get_display_name: unsafe extern "system" fn(*mut IShellItem, i32, *mut *mut u16) -> HRESULT,
-        get_attributes: unsafe extern "system" fn(*mut IShellItem, u32, *mut u32) -> HRESULT,
-        compare:
-            unsafe extern "system" fn(*mut IShellItem, *mut IShellItem, u32, *mut i32) -> HRESULT,
-    }
-
-    #[repr(C)]
-    struct IFileDialog {
-        lp_vtbl: *const IFileDialogVtbl,
-    }
-
-    #[repr(C)]
-    struct IFileDialogVtbl {
-        query_interface:
-            unsafe extern "system" fn(*mut IFileDialog, *const GUID, *mut *mut c_void) -> HRESULT,
-        add_ref: unsafe extern "system" fn(*mut IFileDialog) -> u32,
-        release: unsafe extern "system" fn(*mut IFileDialog) -> u32,
-        show: unsafe extern "system" fn(*mut IFileDialog, HWND) -> HRESULT,
-        set_file_types: unsafe extern "system" fn(*mut IFileDialog, u32, *const c_void) -> HRESULT,
-        set_file_type_index: unsafe extern "system" fn(*mut IFileDialog, u32) -> HRESULT,
-        get_file_type_index: unsafe extern "system" fn(*mut IFileDialog, *mut u32) -> HRESULT,
-        advise: unsafe extern "system" fn(*mut IFileDialog, *mut c_void, *mut u32) -> HRESULT,
-        unadvise: unsafe extern "system" fn(*mut IFileDialog, u32) -> HRESULT,
-        set_options: unsafe extern "system" fn(*mut IFileDialog, u32) -> HRESULT,
-        get_options: unsafe extern "system" fn(*mut IFileDialog, *mut u32) -> HRESULT,
-        set_default_folder: unsafe extern "system" fn(*mut IFileDialog, *mut IShellItem) -> HRESULT,
-        set_folder: unsafe extern "system" fn(*mut IFileDialog, *mut IShellItem) -> HRESULT,
-        get_folder: unsafe extern "system" fn(*mut IFileDialog, *mut *mut IShellItem) -> HRESULT,
-        get_current_selection:
-            unsafe extern "system" fn(*mut IFileDialog, *mut *mut IShellItem) -> HRESULT,
-        set_file_name: unsafe extern "system" fn(*mut IFileDialog, *const u16) -> HRESULT,
-        get_file_name: unsafe extern "system" fn(*mut IFileDialog, *mut *mut u16) -> HRESULT,
-        set_title: unsafe extern "system" fn(*mut IFileDialog, *const u16) -> HRESULT,
-        set_ok_button_label: unsafe extern "system" fn(*mut IFileDialog, *const u16) -> HRESULT,
-        set_file_name_label: unsafe extern "system" fn(*mut IFileDialog, *const u16) -> HRESULT,
-        get_result: unsafe extern "system" fn(*mut IFileDialog, *mut *mut IShellItem) -> HRESULT,
-    }
-
-    // CLSID_FileOpenDialog: {DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}
-    const CLSID_FILE_OPEN_DIALOG: GUID = GUID {
-        data1: 0xDC1C_5A9C,
-        data2: 0xE88A,
-        data3: 0x4DDE,
-        data4: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7],
-    };
-    // IID_IFileDialog: {42F85136-DB7E-439C-85F1-E4075D135FC8}
-    const IID_IFILE_DIALOG: GUID = GUID {
-        data1: 0x42F8_5136,
-        data2: 0xDB7E,
-        data3: 0x439C,
-        data4: [0x85, 0xF1, 0xE4, 0x07, 0x5D, 0x13, 0x5F, 0xC8],
-    };
-    const FOS_NOCHANGEDIR: u32 = 0x0000_0008;
-    const FOS_PICKFOLDERS: u32 = 0x0000_0020;
-    const FOS_FORCEFILESYSTEM: u32 = 0x0000_0040;
-    const FOS_PATHMUSTEXIST: u32 = 0x0000_0800;
-    const SIGDN_FILESYSPATH: i32 = 0x8005_8000_u32 as i32;
-
-    struct ComGuard;
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            unsafe { CoUninitialize() };
-        }
-    }
-    struct DlgGuard(*mut IFileDialog);
-    impl Drop for DlgGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let vtbl = (*self.0).lp_vtbl;
-                    if !vtbl.is_null() {
-                        ((*vtbl).release)(self.0);
-                    }
-                }
-            }
-        }
-    }
-    struct ItemGuard(*mut IShellItem);
-    impl Drop for ItemGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let vtbl = (*self.0).lp_vtbl;
-                    if !vtbl.is_null() {
-                        ((*vtbl).release)(self.0);
-                    }
-                }
-            }
-        }
-    }
-
-    unsafe {
-        if CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED as u32) < 0 {
-            return None;
-        }
-        let _com = ComGuard;
-
-        let mut dlg_ptr: *mut c_void = std::ptr::null_mut();
-        if CoCreateInstance(
-            &CLSID_FILE_OPEN_DIALOG,
-            std::ptr::null_mut(),
-            CLSCTX_INPROC_SERVER,
-            &IID_IFILE_DIALOG,
-            &mut dlg_ptr,
-        ) < 0
-            || dlg_ptr.is_null()
-        {
-            return None;
-        }
-        let dlg = dlg_ptr.cast::<IFileDialog>();
-        let _dlg_guard = DlgGuard(dlg);
-        let vtbl = (*dlg).lp_vtbl;
-        if vtbl.is_null() {
-            return None;
-        }
-
-        let mut opts: u32 = 0;
-        let _ = ((*vtbl).get_options)(dlg, &mut opts);
-        let _ = ((*vtbl).set_options)(
-            dlg,
-            opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR,
-        );
-        let title_w = encode_wide_null(title);
-        let _ = ((*vtbl).set_title)(dlg, title_w.as_ptr());
-
-        let owner_hwnd: HWND = if owner_hwnd_raw != 0 && IsWindow(owner_hwnd_raw as HWND) != 0 {
-            owner_hwnd_raw as HWND
-        } else {
-            std::ptr::null_mut()
-        };
-        if ((*vtbl).show)(dlg, owner_hwnd) < 0 {
-            return None;
-        }
-
-        let mut item_ptr: *mut IShellItem = std::ptr::null_mut();
-        if ((*vtbl).get_result)(dlg, &mut item_ptr) < 0 || item_ptr.is_null() {
-            return None;
-        }
-        let _item = ItemGuard(item_ptr);
-        let item_vtbl = (*item_ptr).lp_vtbl;
-        if item_vtbl.is_null() {
-            return None;
-        }
-        let mut raw_path_w: *mut u16 = std::ptr::null_mut();
-        if ((*item_vtbl).get_display_name)(item_ptr, SIGDN_FILESYSPATH, &mut raw_path_w) < 0
-            || raw_path_w.is_null()
-        {
-            return None;
-        }
-        let mut len = 0usize;
-        while *raw_path_w.add(len) != 0 {
-            len += 1;
-        }
-        let path_str = String::from_utf16_lossy(std::slice::from_raw_parts(raw_path_w, len));
-        CoTaskMemFree(raw_path_w.cast());
-        if path_str.trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(path_str))
-        }
-    }
+    win32_com_dialogs::show_pick_folder_dialog(owner_hwnd_raw, title)
 }
 
 /// Opens a file or folder with the operating system's default application.
@@ -655,10 +630,11 @@ pub(crate) fn open_path_in_os(path: &Path) {
 pub(crate) fn show_file_in_os_folder(path: &Path) {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+
         if path.exists() {
             let arg = format!("/select,\"{}\"", path.to_string_lossy());
             // Use raw_arg so Windows preserves the /select,"<path>" syntax cleanly.
-            use std::os::windows::process::CommandExt;
             let _ = std::process::Command::new("explorer.exe")
                 .raw_arg(arg)
                 .spawn();

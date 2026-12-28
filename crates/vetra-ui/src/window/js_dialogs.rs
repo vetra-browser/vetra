@@ -41,6 +41,23 @@ struct TabJsDialogGeometry {
     scale_factor: f32,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent Win32 HWND reuse and positioning flags for JS dialog sync"
+)]
+struct ReusedJsDialogHwndSync<'a> {
+    popup_hwnd: usize,
+    scrim_hwnd: usize,
+    geom: &'a TabJsDialogGeometry,
+    y_px: i32,
+    scrim_factor: u8,
+    reclaimed_closing: bool,
+    scrim_moved: bool,
+    pos_changed: bool,
+    size_changed: bool,
+    should_focus_hwnd: bool,
+}
+
 impl VetraWindow {
     pub(super) fn has_pending_js_dialog(&self, tab_id: TabId) -> bool {
         self.js_dialogs.pending_by_tab.contains_key(&tab_id)
@@ -124,8 +141,7 @@ impl VetraWindow {
             .js_dialogs
             .closing_scrim_cell
             .take()
-            .map(|c| c.replace(0))
-            .unwrap_or(0);
+            .map_or(0, |c| c.replace(0));
         (win, hwnd, scrim)
     }
 
@@ -225,6 +241,33 @@ impl VetraWindow {
             return;
         }
 
+        self.spawn_js_dialog_exit(
+            modal_handle,
+            closing_hwnd,
+            parent_hwnd_raw,
+            scrim_hwnd,
+            prev_closing_scrim,
+            force_owner_focus,
+            bg_test,
+            cx,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "exit helper owns HWND handles needed to animate and tear down tab-modal dialog"
+    )]
+    fn spawn_js_dialog_exit(
+        &mut self,
+        modal_handle: WindowHandle<JsDialogView>,
+        closing_hwnd: usize,
+        parent_hwnd_raw: usize,
+        scrim_hwnd: usize,
+        prev_closing_scrim: usize,
+        force_owner_focus: bool,
+        bg_test: bool,
+        cx: &mut Context<Self>,
+    ) {
         let scrim_cell = Rc::new(Cell::new(scrim_hwnd));
         let scrim_cell_for_done = scrim_cell.clone();
         let weak_this = cx.entity().downgrade();
@@ -236,12 +279,12 @@ impl VetraWindow {
                     destroy_dimming_scrim_hwnd(finished_scrim);
                 }
                 let _ = weak.update(cx, |this, _| {
-                    let matches = this
+                    if this
                         .js_dialogs
                         .closing_scrim_cell
                         .as_ref()
-                        .is_some_and(|c| c.get() == 0);
-                    if matches {
+                        .is_some_and(|c| c.get() == 0)
+                    {
                         this.js_dialogs.closing_scrim_cell = None;
                         this.js_dialogs.closing_window = None;
                         this.js_dialogs.closing_hwnd = 0;
@@ -301,12 +344,12 @@ impl VetraWindow {
                     remove_gpui_window_cleanly(win);
                 });
                 let _ = this.update(cx, |view, _| {
-                    let matches = view
+                    if view
                         .js_dialogs
                         .closing_scrim_cell
                         .as_ref()
-                        .is_some_and(|c| c.get() == 0);
-                    if matches {
+                        .is_some_and(|c| c.get() == 0)
+                    {
                         view.js_dialogs.closing_scrim_cell = None;
                         view.js_dialogs.closing_window = None;
                         view.js_dialogs.closing_hwnd = 0;
@@ -332,7 +375,7 @@ impl VetraWindow {
             },
         );
         if self.active_web_tab_id() == Some(tab_id) && self.is_fullscreen() {
-            for (tid, will_resize) in self.fullscreen.exit_all_for_ui_reveal() {
+            for (tid, will_resize) in self.fullscreen_ui.state.exit_all_for_ui_reveal() {
                 let _ = self.engine.exit_fullscreen(tid, will_resize);
             }
             self.sync_window_fullscreen(window, cx);
@@ -381,7 +424,7 @@ impl VetraWindow {
         let chrome_bottom = if is_fs {
             0.0
         } else {
-            (*self.expanded_chrome_bottom_y.borrow()).max(0.0)
+            (*self.chrome_metrics.expanded_chrome_bottom_y.borrow()).max(0.0)
         };
         let avail_h = (vp_h - chrome_bottom).max(140.0);
         let metrics = resolve_js_dialog_metrics_for_window(
@@ -392,21 +435,27 @@ impl VetraWindow {
             self.prefers_overlay_scrollbars,
         );
 
-        let (client_x_px, client_y_px) =
+        let (client_left_px, client_top_px) =
             client_point_to_screen_px(parent_hwnd_raw, 0.0, 0.0, safe_scale).unwrap_or((
-                (f32::from(parent_bounds.origin.x) * safe_scale).round() as i32,
-                (f32::from(parent_bounds.origin.y) * safe_scale).round() as i32,
+                vetra_core::num::f32_to_i32(
+                    (f32::from(parent_bounds.origin.x) * safe_scale).round(),
+                ),
+                vetra_core::num::f32_to_i32(
+                    (f32::from(parent_bounds.origin.y) * safe_scale).round(),
+                ),
             ));
         let (_, scrim_y_px) =
             client_point_to_screen_px(parent_hwnd_raw, 0.0, chrome_bottom, safe_scale).unwrap_or((
-                client_x_px,
-                (f32::from(parent_bounds.origin.y + px(chrome_bottom)) * safe_scale).round() as i32,
+                client_left_px,
+                vetra_core::num::f32_to_i32(
+                    (f32::from(parent_bounds.origin.y + px(chrome_bottom)) * safe_scale).round(),
+                ),
             ));
         let fallback_full_rect = fullscreen_anim::PhysicalRect {
-            left: client_x_px,
-            top: client_y_px,
-            width: (vp_w * safe_scale).round().max(1.0) as i32,
-            height: (vp_h * safe_scale).round().max(1.0) as i32,
+            left: client_left_px,
+            top: client_top_px,
+            width: vetra_core::num::f32_to_i32((vp_w * safe_scale).round().max(1.0)),
+            height: vetra_core::num::f32_to_i32((vp_h * safe_scale).round().max(1.0)),
         };
         let full_scrim_geom = query_modal_scrim_geometry(
             parent_hwnd_raw,
@@ -419,10 +468,14 @@ impl VetraWindow {
 
         let local_x = ((vp_w - metrics.width_px) * 0.5).max(8.0);
         let local_y = compute_js_dialog_local_y(chrome_bottom, avail_h, metrics.height_px);
-        let (target_x_px, target_y_px) =
+        let (target_left_px, target_top_px) =
             client_point_to_screen_px(parent_hwnd_raw, local_x, local_y, safe_scale).unwrap_or((
-                (f32::from(parent_bounds.origin.x + px(local_x)) * safe_scale).round() as i32,
-                (f32::from(parent_bounds.origin.y + px(local_y)) * safe_scale).round() as i32,
+                vetra_core::num::f32_to_i32(
+                    (f32::from(parent_bounds.origin.x + px(local_x)) * safe_scale).round(),
+                ),
+                vetra_core::num::f32_to_i32(
+                    (f32::from(parent_bounds.origin.y + px(local_y)) * safe_scale).round(),
+                ),
             ));
 
         TabJsDialogGeometry {
@@ -430,8 +483,8 @@ impl VetraWindow {
             metrics,
             local_x,
             local_y,
-            target_x_px,
-            target_y_px,
+            target_x_px: target_left_px,
+            target_y_px: target_top_px,
             scale_factor: safe_scale,
         }
     }
@@ -456,8 +509,8 @@ impl VetraWindow {
         let anchor = (
             geom.target_x_px,
             geom.target_y_px,
-            geom.metrics.width_px.round() as i32,
-            geom.metrics.height_px.round() as i32,
+            vetra_core::num::f32_to_i32(geom.metrics.width_px.round()),
+            vetra_core::num::f32_to_i32(geom.metrics.height_px.round()),
             geom.scale_factor,
         );
         if scrim_moved || self.js_dialogs.last_anchor != Some(anchor) {
@@ -475,8 +528,8 @@ impl VetraWindow {
                 win.refresh();
             });
             if size_changed && popup_hwnd != 0 {
-                let w_px = (metrics.width_px * sf).round().max(1.0) as i32;
-                let h_px = (metrics.height_px * sf).round().max(1.0) as i32;
+                let w_px = vetra_core::num::f32_to_i32((metrics.width_px * sf).round().max(1.0));
+                let h_px = vetra_core::num::f32_to_i32((metrics.height_px * sf).round().max(1.0));
                 cx.foreground_executor()
                     .spawn(async move {
                         sync_popup_hwnd_rect(popup_hwnd, tx, ty, w_px, h_px, !bg_test, true);
@@ -511,9 +564,9 @@ impl VetraWindow {
 
         let window_minimized = is_hwnd_minimized(self.window_hwnd.load(Ordering::Relaxed));
         let blocked_by_window_mode = window_minimized
-            || self.customize_toolbar_active
-            || self.close_confirm_opening
-            || self.close_confirm_window.is_some();
+            || self.toolbar.customize_active
+            || self.close_confirm.opening
+            || self.close_confirm.window.is_some();
 
         let desired = if blocked_by_window_mode {
             None
@@ -670,11 +723,46 @@ impl VetraWindow {
             .detach();
         });
         JsDialogHostCallbacks {
-            on_respond,
-            on_shortcut,
-            on_activated,
-            on_close_window,
+            respond: on_respond,
+            shortcut: on_shortcut,
+            activated: on_activated,
+            close_window: on_close_window,
         }
+    }
+
+    fn acquire_reusable_js_dialog_window(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(WindowHandle<JsDialogView>, usize, usize, bool)> {
+        if let Some(existing) = self.js_dialogs.window {
+            self.save_displayed_js_dialog_draft(cx);
+            return Some((
+                existing,
+                self.js_dialogs.hwnd,
+                self.js_dialogs.scrim_hwnd,
+                false,
+            ));
+        }
+        if self.js_dialogs.opening {
+            return None;
+        }
+        let (closing_opt, closing_hwnd, closing_scrim) = self.take_closing_js_dialog_parts();
+        let Some(closing) = closing_opt else {
+            if closing_scrim != 0 {
+                cx.foreground_executor()
+                    .spawn(async move { destroy_dimming_scrim_hwnd(closing_scrim) })
+                    .detach();
+            }
+            return None;
+        };
+        if closing_scrim == 0 && !is_background_test_mode() {
+            let _ = closing.update(cx, |view, win, _| {
+                view.disarm_exit_callback();
+                remove_gpui_window_cleanly(win);
+            });
+            return None;
+        }
+        Some((closing, closing_hwnd, closing_scrim, true))
     }
 
     fn try_reuse_js_dialog_popup(
@@ -685,37 +773,9 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let (handle, popup_hwnd, scrim_hwnd, reclaimed_closing) = if let Some(existing) =
-            self.js_dialogs.window
-        {
-            self.save_displayed_js_dialog_draft(cx);
-            (
-                existing,
-                self.js_dialogs.hwnd,
-                self.js_dialogs.scrim_hwnd,
-                false,
-            )
-        } else if !self.js_dialogs.opening {
-            let (closing_opt, closing_hwnd, closing_scrim) = self.take_closing_js_dialog_parts();
-            let Some(closing) = closing_opt else {
-                if closing_scrim != 0 {
-                    cx.foreground_executor()
-                        .spawn(async move {
-                            destroy_dimming_scrim_hwnd(closing_scrim);
-                        })
-                        .detach();
-                }
-                return false;
-            };
-            if closing_scrim == 0 && !is_background_test_mode() {
-                let _ = closing.update(cx, |view, win, _| {
-                    view.disarm_exit_callback();
-                    remove_gpui_window_cleanly(win);
-                });
-                return false;
-            }
-            (closing, closing_hwnd, closing_scrim, true)
-        } else {
+        let Some((handle, popup_hwnd, scrim_hwnd, reclaimed_closing)) =
+            self.acquire_reusable_js_dialog_window(cx)
+        else {
             return false;
         };
 
@@ -748,25 +808,17 @@ impl VetraWindow {
             .flatten();
 
         let Some((y_px, scrim_factor)) = replaced else {
-            if reclaimed_closing {
-                if scrim_hwnd != 0 {
-                    cx.foreground_executor()
-                        .spawn(async move {
-                            destroy_dimming_scrim_hwnd(scrim_hwnd);
-                        })
-                        .detach();
-                }
+            let leftover = if reclaimed_closing {
+                scrim_hwnd
             } else {
                 self.js_dialogs.window = None;
                 self.js_dialogs.hwnd = 0;
-                let leftover_scrim = std::mem::replace(&mut self.js_dialogs.scrim_hwnd, 0);
-                if leftover_scrim != 0 {
-                    cx.foreground_executor()
-                        .spawn(async move {
-                            destroy_dimming_scrim_hwnd(leftover_scrim);
-                        })
-                        .detach();
-                }
+                std::mem::replace(&mut self.js_dialogs.scrim_hwnd, 0)
+            };
+            if leftover != 0 {
+                cx.foreground_executor()
+                    .spawn(async move { destroy_dimming_scrim_hwnd(leftover) })
+                    .detach();
             }
             return false;
         };
@@ -777,8 +829,8 @@ impl VetraWindow {
         let new_anchor = (
             geom.target_x_px,
             geom.target_y_px,
-            geom.metrics.width_px.round() as i32,
-            geom.metrics.height_px.round() as i32,
+            vetra_core::num::f32_to_i32(geom.metrics.width_px.round()),
+            vetra_core::num::f32_to_i32(geom.metrics.height_px.round()),
             geom.scale_factor,
         );
         let scrim_moved =
@@ -810,13 +862,144 @@ impl VetraWindow {
         }
         self.bump_animation_pacing();
 
+        Self::spawn_reused_js_dialog_hwnd_sync(
+            &ReusedJsDialogHwndSync {
+                popup_hwnd,
+                scrim_hwnd,
+                geom: &geom,
+                y_px,
+                scrim_factor,
+                reclaimed_closing,
+                scrim_moved,
+                pos_changed,
+                size_changed,
+                should_focus_hwnd,
+            },
+            cx,
+        );
+        true
+    }
+
+    fn open_js_dialog_popup(
+        &mut self,
+        tab_id: TabId,
+        request: JsDialogRequest,
+        draft: JsDialogDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_all_popup_menus(cx);
+        self.select_state.dismiss();
+
+        let reduce_motion = !self.settings.animations;
+        let slide_from_top = true;
+        let geom = self.compute_tab_js_dialog_geometry(&request, window);
+        let parent_bounds = window.bounds();
+        let parent_display_id = window.display(cx).map(|d| d.id());
+        let parent_hwnd_raw = raw_window_hwnd_usize(window);
+        let y_slide_logical =
+            ModalOverlayDriver::initial_y_offset_for_direction(reduce_motion, slide_from_top);
+        let popup_x = vetra_core::num::i32_to_f32(geom.target_x_px) / geom.scale_factor;
+        let popup_y =
+            vetra_core::num::i32_to_f32(geom.target_y_px) / geom.scale_factor + y_slide_logical;
+        let popup_bounds = bounds(
+            point(
+                px(if popup_x.is_finite() {
+                    popup_x
+                } else {
+                    f32::from(parent_bounds.origin.x) + geom.local_x
+                }),
+                px(if popup_y.is_finite() {
+                    popup_y
+                } else {
+                    f32::from(parent_bounds.origin.y) + geom.local_y + y_slide_logical
+                }),
+            ),
+            size(px(geom.metrics.width_px), px(geom.metrics.height_px)),
+        );
+
+        let request_id = request.request_id;
+        let callbacks = Self::build_js_dialog_host_callbacks(tab_id, request_id, window, cx);
+
+        self.js_dialogs.open_gen = self.js_dialogs.open_gen.wrapping_add(1);
+        let open_gen = self.js_dialogs.open_gen;
+        self.js_dialogs.opening = true;
+        self.js_dialogs.displayed = Some((tab_id, request_id));
+        self.js_dialogs.last_scrim_geom = Some(geom.scrim_geom);
+        self.js_dialogs.last_anchor = Some((
+            geom.target_x_px,
+            geom.target_y_px,
+            vetra_core::num::f32_to_i32(geom.metrics.width_px.round()),
+            vetra_core::num::f32_to_i32(geom.metrics.height_px.round()),
+            geom.scale_factor,
+        ));
+        self.bump_animation_pacing();
+
+        let palette = self.ui_palette();
+        let language = self.settings.language;
+        let prefers_overlay_scrollbars = self.prefers_overlay_scrollbars;
+        let metrics = geom.metrics;
+        let should_focus_hwnd = is_app_foreground_on_current_thread();
+        if should_focus_hwnd && self.address.focused {
+            self.address.blur();
+        }
+
+        let open_task = cx.open_window(
+            popup_overlay_window_options(popup_bounds, "vetra-js-dialog", false, parent_display_id),
+            move |win, cx| {
+                cx.new(|cx| {
+                    JsDialogView::new(
+                        &palette,
+                        language,
+                        request,
+                        draft,
+                        metrics,
+                        slide_from_top,
+                        prefers_overlay_scrollbars,
+                        callbacks,
+                        win,
+                        cx,
+                    )
+                })
+            },
+        );
+        Self::spawn_js_dialog_present(
+            open_task,
+            tab_id,
+            request_id,
+            open_gen,
+            parent_hwnd_raw,
+            &geom,
+            reduce_motion,
+            y_slide_logical,
+            should_focus_hwnd,
+            cx,
+        );
+    }
+
+    fn spawn_reused_js_dialog_hwnd_sync(sync: &ReusedJsDialogHwndSync<'_>, cx: &mut Context<Self>) {
+        let popup_hwnd = sync.popup_hwnd;
+        let scrim_hwnd = sync.scrim_hwnd;
+        let y_px = sync.y_px;
+        let scrim_factor = sync.scrim_factor;
+        let reclaimed_closing = sync.reclaimed_closing;
+        let scrim_moved = sync.scrim_moved;
+        let pos_changed = sync.pos_changed;
+        let size_changed = sync.size_changed;
+        let should_focus_hwnd = sync.should_focus_hwnd;
         let bg_test = is_background_test_mode();
-        let scrim_geom = geom.scrim_geom;
-        let tx = geom.target_x_px;
-        let w_px = (geom.metrics.width_px * geom.scale_factor).round().max(1.0) as i32;
-        let h_px = (geom.metrics.height_px * geom.scale_factor)
-            .round()
-            .max(1.0) as i32;
+        let scrim_geom = sync.geom.scrim_geom;
+        let tx = sync.geom.target_x_px;
+        let w_px = vetra_core::num::f32_to_i32(
+            (sync.geom.metrics.width_px * sync.geom.scale_factor)
+                .round()
+                .max(1.0),
+        );
+        let h_px = vetra_core::num::f32_to_i32(
+            (sync.geom.metrics.height_px * sync.geom.scale_factor)
+                .round()
+                .max(1.0),
+        );
         cx.foreground_executor()
             .spawn(async move {
                 if reclaimed_closing {
@@ -848,97 +1031,30 @@ impl VetraWindow {
                 show_owned_tab_modal_dialog_hwnd(popup_hwnd, should_focus_hwnd, bg_test);
             })
             .detach();
-        true
     }
 
-    fn open_js_dialog_popup(
-        &mut self,
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "async presentation helper forwards computed JS dialog geometry and open task"
+    )]
+    fn spawn_js_dialog_present(
+        open_task: gpui::Task<gpui::Result<WindowHandle<JsDialogView>>>,
         tab_id: TabId,
-        request: JsDialogRequest,
-        draft: JsDialogDraft,
-        window: &mut Window,
+        request_id: u64,
+        open_gen: u64,
+        parent_hwnd_raw: usize,
+        geom: &TabJsDialogGeometry,
+        reduce_motion: bool,
+        y_slide_logical: f32,
+        should_focus_hwnd: bool,
         cx: &mut Context<Self>,
     ) {
-        self.dismiss_all_popup_menus(cx);
-        self.select_state.dismiss();
-
-        let reduce_motion = !self.settings.animations;
-        let slide_from_top = true;
-        let geom = self.compute_tab_js_dialog_geometry(&request, window);
-        let parent_bounds = window.bounds();
-        let parent_display_id = window.display(cx).map(|d| d.id());
-        let parent_hwnd_raw = raw_window_hwnd_usize(window);
-        let y_slide_logical =
-            ModalOverlayDriver::initial_y_offset_for_direction(reduce_motion, slide_from_top);
-        let popup_x = (geom.target_x_px as f32) / geom.scale_factor;
-        let popup_y = (geom.target_y_px as f32) / geom.scale_factor + y_slide_logical;
-        let popup_bounds = bounds(
-            point(
-                px(if popup_x.is_finite() {
-                    popup_x
-                } else {
-                    f32::from(parent_bounds.origin.x) + geom.local_x
-                }),
-                px(if popup_y.is_finite() {
-                    popup_y
-                } else {
-                    f32::from(parent_bounds.origin.y) + geom.local_y + y_slide_logical
-                }),
-            ),
-            size(px(geom.metrics.width_px), px(geom.metrics.height_px)),
-        );
-
-        let request_id = request.request_id;
-        let callbacks = Self::build_js_dialog_host_callbacks(tab_id, request_id, window, cx);
-
-        self.js_dialogs.open_gen = self.js_dialogs.open_gen.wrapping_add(1);
-        let open_gen = self.js_dialogs.open_gen;
-        self.js_dialogs.opening = true;
-        self.js_dialogs.displayed = Some((tab_id, request_id));
-        self.js_dialogs.last_scrim_geom = Some(geom.scrim_geom);
-        self.js_dialogs.last_anchor = Some((
-            geom.target_x_px,
-            geom.target_y_px,
-            geom.metrics.width_px.round() as i32,
-            geom.metrics.height_px.round() as i32,
-            geom.scale_factor,
-        ));
-        self.bump_animation_pacing();
-
-        let palette = self.ui_palette();
-        let language = self.settings.language;
-        let prefers_overlay_scrollbars = self.prefers_overlay_scrollbars;
         let bg_test = is_background_test_mode();
         let metrics = geom.metrics;
         let scrim_geom = geom.scrim_geom;
-        let target_x_px = geom.target_x_px;
-        let target_y_px = geom.target_y_px;
+        let target_left_px = geom.target_x_px;
+        let target_top_px = geom.target_y_px;
         let parent_scale = geom.scale_factor;
-        let should_focus_hwnd = is_app_foreground_on_current_thread();
-        if should_focus_hwnd && self.address.focused {
-            self.address.blur();
-        }
-
-        let open_task = cx.open_window(
-            popup_overlay_window_options(popup_bounds, "vetra-js-dialog", false, parent_display_id),
-            move |win, cx| {
-                cx.new(|cx| {
-                    JsDialogView::new(
-                        &palette,
-                        language,
-                        request,
-                        draft,
-                        metrics,
-                        slide_from_top,
-                        prefers_overlay_scrollbars,
-                        callbacks,
-                        win,
-                        cx,
-                    )
-                })
-            },
-        );
-
         cx.spawn(async move |this, cx| match open_task.await {
             Ok(handle) => {
                 let (popup_hwnd, sf) = handle
@@ -971,11 +1087,12 @@ impl VetraWindow {
                     initial_scrim_factor,
                     bg_test,
                 );
-                let initial_y_px = target_y_px + (y_slide_logical * sf).round() as i32;
+                let initial_y_px =
+                    target_top_px + vetra_core::num::f32_to_i32((y_slide_logical * sf).round());
                 configure_owned_modal_dialog_hwnd(
                     popup_hwnd,
                     parent_hwnd_raw,
-                    target_x_px,
+                    target_left_px,
                     initial_y_px,
                     metrics.width_px,
                     metrics.height_px,
@@ -986,8 +1103,8 @@ impl VetraWindow {
                     view.attach_host_overlay(
                         popup_hwnd,
                         scrim_hwnd,
-                        target_x_px,
-                        target_y_px,
+                        target_left_px,
+                        target_top_px,
                         sf,
                         bg_test,
                         cx,

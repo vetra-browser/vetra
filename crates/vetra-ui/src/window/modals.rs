@@ -1,16 +1,32 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+struct ModalConfirmPresentParams {
+    parent_bounds: Bounds<Pixels>,
+    parent_hwnd_raw: usize,
+    parent_scale: f32,
+    customize_bar_hwnd: usize,
+    system_window_frame: bool,
+    is_fullscreen: bool,
+    reduce_motion: bool,
+    anchor_screen_px: Option<(i32, i32)>,
+    client_origin_px: Option<(i32, i32)>,
+    client_size_px: (i32, i32),
+    popup_origin_logical: (f32, f32),
+    y_slide_logical: f32,
+}
+
 impl VetraWindow {
     pub(super) fn take_closing_confirm_modal_parts(
         &mut self,
     ) -> (Option<WindowHandle<CloseConfirmDialogView>>, usize) {
-        let win = self.closing_confirm_window.take();
-        self.closing_confirm_hwnd = 0;
+        let win = self.close_confirm.closing_window.take();
+        self.close_confirm.closing_hwnd = 0;
         let scrim = self
-            .closing_confirm_scrim_cell
+            .close_confirm
+            .closing_scrim_cell
             .take()
-            .map(|c| c.replace(0))
-            .unwrap_or(0);
+            .map_or(0, |c| c.replace(0));
         (win, scrim)
     }
 
@@ -32,12 +48,12 @@ impl VetraWindow {
     }
 
     pub(super) fn close_close_confirm_dialog(&mut self, cx: &mut Context<Self>) {
-        self.close_confirm_opening = false;
-        self.close_confirm_hwnd = 0;
+        self.close_confirm.opening = false;
+        self.close_confirm.hwnd = 0;
         let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
-        let customize_bar_hwnd = self.customize_toolbar_bar_hwnd;
-        let active_scrim = std::mem::replace(&mut self.close_confirm_scrim_hwnd, 0);
-        let active_win = self.close_confirm_window.take();
+        let customize_bar_hwnd = self.toolbar.bar_hwnd;
+        let active_scrim = std::mem::replace(&mut self.close_confirm.scrim_hwnd, 0);
+        let active_win = self.close_confirm.window.take();
         let (closing_win, closing_scrim) = self.take_closing_confirm_modal_parts();
 
         set_window_enabled(parent_hwnd_raw, true);
@@ -64,33 +80,36 @@ impl VetraWindow {
         }
     }
 
+    fn reenable_modal_owners_and_destroy_scrim(
+        parent_hwnd_raw: usize,
+        customize_bar_hwnd: usize,
+        scrim_hwnd: usize,
+    ) {
+        set_window_enabled(parent_hwnd_raw, true);
+        if customize_bar_hwnd != 0 {
+            set_window_enabled(customize_bar_hwnd, true);
+        }
+        if scrim_hwnd != 0 {
+            destroy_dimming_scrim_hwnd(scrim_hwnd);
+        }
+    }
+
     pub(super) fn dismiss_modal_confirm_dialog(&mut self, cx: &mut Context<Self>) {
-        self.close_confirm_opening = false;
-        let closing_hwnd = std::mem::replace(&mut self.close_confirm_hwnd, 0);
+        self.close_confirm.opening = false;
+        let closing_hwnd = std::mem::replace(&mut self.close_confirm.hwnd, 0);
         let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
-        let customize_bar_hwnd = self.customize_toolbar_bar_hwnd;
-        let scrim_hwnd = std::mem::replace(&mut self.close_confirm_scrim_hwnd, 0);
-        let Some(modal_handle) = self.close_confirm_window.take() else {
-            if scrim_hwnd != 0 {
-                cx.foreground_executor()
-                    .spawn(async move {
-                        set_window_enabled(parent_hwnd_raw, true);
-                        if customize_bar_hwnd != 0 {
-                            set_window_enabled(customize_bar_hwnd, true);
-                        }
-                        destroy_dimming_scrim_hwnd(scrim_hwnd);
-                    })
-                    .detach();
-            } else {
-                cx.foreground_executor()
-                    .spawn(async move {
-                        set_window_enabled(parent_hwnd_raw, true);
-                        if customize_bar_hwnd != 0 {
-                            set_window_enabled(customize_bar_hwnd, true);
-                        }
-                    })
-                    .detach();
-            }
+        let customize_bar_hwnd = self.toolbar.bar_hwnd;
+        let scrim_hwnd = std::mem::replace(&mut self.close_confirm.scrim_hwnd, 0);
+        let Some(modal_handle) = self.close_confirm.window.take() else {
+            cx.foreground_executor()
+                .spawn(async move {
+                    Self::reenable_modal_owners_and_destroy_scrim(
+                        parent_hwnd_raw,
+                        customize_bar_hwnd,
+                        scrim_hwnd,
+                    );
+                })
+                .detach();
             return;
         };
 
@@ -106,16 +125,14 @@ impl VetraWindow {
 
         if !should_animate {
             cx.spawn(async move |_, cx| {
-                set_window_enabled(parent_hwnd_raw, true);
-                if customize_bar_hwnd != 0 {
-                    set_window_enabled(customize_bar_hwnd, true);
-                }
                 if prev_closing_scrim != 0 {
                     destroy_dimming_scrim_hwnd(prev_closing_scrim);
                 }
-                if scrim_hwnd != 0 {
-                    destroy_dimming_scrim_hwnd(scrim_hwnd);
-                }
+                Self::reenable_modal_owners_and_destroy_scrim(
+                    parent_hwnd_raw,
+                    customize_bar_hwnd,
+                    scrim_hwnd,
+                );
                 let _ = modal_handle.update(cx, |view, win, _| {
                     view.disarm_exit_callback();
                     remove_gpui_window_cleanly(win);
@@ -125,6 +142,33 @@ impl VetraWindow {
             return;
         }
 
+        self.spawn_modal_confirm_exit(
+            modal_handle,
+            closing_hwnd,
+            parent_hwnd_raw,
+            customize_bar_hwnd,
+            scrim_hwnd,
+            prev_closing_scrim,
+            bg_test,
+            cx,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "exit helper owns HWND handles needed to tear down modal and scrim asynchronously"
+    )]
+    fn spawn_modal_confirm_exit(
+        &mut self,
+        modal_handle: WindowHandle<CloseConfirmDialogView>,
+        closing_hwnd: usize,
+        parent_hwnd_raw: usize,
+        customize_bar_hwnd: usize,
+        scrim_hwnd: usize,
+        prev_closing_scrim: usize,
+        bg_test: bool,
+        cx: &mut Context<Self>,
+    ) {
         let scrim_cell = Rc::new(Cell::new(scrim_hwnd));
         let scrim_cell_for_done = scrim_cell.clone();
         let weak_this = cx.entity().downgrade();
@@ -136,23 +180,24 @@ impl VetraWindow {
                     destroy_dimming_scrim_hwnd(finished_scrim);
                 }
                 let _ = weak.update(cx, |this, _| {
-                    let matches = this
-                        .closing_confirm_scrim_cell
+                    if this
+                        .close_confirm
+                        .closing_scrim_cell
                         .as_ref()
-                        .is_some_and(|c| c.get() == 0);
-                    if matches {
-                        this.closing_confirm_scrim_cell = None;
-                        this.closing_confirm_window = None;
-                        this.closing_confirm_hwnd = 0;
+                        .is_some_and(|c| c.get() == 0)
+                    {
+                        this.close_confirm.closing_scrim_cell = None;
+                        this.close_confirm.closing_window = None;
+                        this.close_confirm.closing_hwnd = 0;
                     }
                 });
             })
             .detach();
         });
 
-        self.closing_confirm_window = Some(modal_handle);
-        self.closing_confirm_hwnd = closing_hwnd;
-        self.closing_confirm_scrim_cell = Some(scrim_cell.clone());
+        self.close_confirm.closing_window = Some(modal_handle);
+        self.close_confirm.closing_hwnd = closing_hwnd;
+        self.close_confirm.closing_scrim_cell = Some(scrim_cell.clone());
         self.bump_animation_pacing();
 
         cx.spawn(async move |this, cx| {
@@ -171,27 +216,25 @@ impl VetraWindow {
                     set_window_enabled(customize_bar_hwnd, true);
                 }
             } else {
-                set_window_enabled(parent_hwnd_raw, true);
-                if customize_bar_hwnd != 0 {
-                    set_window_enabled(customize_bar_hwnd, true);
-                }
-                let leftover = scrim_cell.replace(0);
-                if leftover != 0 {
-                    destroy_dimming_scrim_hwnd(leftover);
-                }
+                Self::reenable_modal_owners_and_destroy_scrim(
+                    parent_hwnd_raw,
+                    customize_bar_hwnd,
+                    scrim_cell.replace(0),
+                );
                 let _ = modal_handle.update(cx, |view, win, _| {
                     view.disarm_exit_callback();
                     remove_gpui_window_cleanly(win);
                 });
                 let _ = this.update(cx, |view, _| {
-                    let matches = view
-                        .closing_confirm_scrim_cell
+                    if view
+                        .close_confirm
+                        .closing_scrim_cell
                         .as_ref()
-                        .is_some_and(|c| c.get() == 0);
-                    if matches {
-                        view.closing_confirm_scrim_cell = None;
-                        view.closing_confirm_window = None;
-                        view.closing_confirm_hwnd = 0;
+                        .is_some_and(|c| c.get() == 0)
+                    {
+                        view.close_confirm.closing_scrim_cell = None;
+                        view.close_confirm.closing_window = None;
+                        view.close_confirm.closing_hwnd = 0;
                     }
                 });
             }
@@ -205,30 +248,27 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.close_confirm_opening {
+        if self.close_confirm.opening {
             return;
         }
-        if let Some(existing) = self.close_confirm_window {
-            let existing_hwnd = self.close_confirm_hwnd;
+        if let Some(existing) = self.close_confirm.window {
+            let existing_hwnd = self.close_confirm.hwnd;
             let bg_test = is_background_test_mode();
             let alive = existing
-                .update(cx, |view, win, cx| {
-                    view.focus_dialog(win, cx);
-                })
+                .update(cx, |view, win, cx| view.focus_dialog(win, cx))
                 .is_ok();
             if alive {
                 focus_owned_modal_dialog_hwnd(existing_hwnd, bg_test);
                 return;
             }
-            self.close_confirm_window = None;
-            self.close_confirm_hwnd = 0;
+            self.close_confirm.window = None;
+            self.close_confirm.hwnd = 0;
         }
         self.dismiss_all_popup_menus(cx);
         self.select_state.dismiss();
         self.finish_closing_confirm_modal_immediately(cx);
 
         let reduce_motion = !self.settings.animations;
-
         let parent_bounds = window.bounds();
         let parent_vp = window.viewport_size();
         let parent_display_id = window.display(cx).map(|d| d.id());
@@ -238,12 +278,11 @@ impl VetraWindow {
         let parent_h = f32::from(parent_vp.height);
         let dlg_w = CLOSE_CONFIRM_DIALOG_WIDTH;
         let dlg_h = CLOSE_CONFIRM_DIALOG_HEIGHT;
-        let system_window_frame = self.startup_system_window_frame;
         let is_fullscreen = self.is_fullscreen() || window.is_fullscreen();
         let chrome_bottom = if is_fullscreen {
             0.0
         } else {
-            (*self.expanded_chrome_bottom_y.borrow()).max(0.0)
+            (*self.chrome_metrics.expanded_chrome_bottom_y.borrow()).max(0.0)
         };
         let (local_x, local_y, slide_from_top) = compute_modal_confirm_layout(
             spec.placement,
@@ -264,8 +303,8 @@ impl VetraWindow {
         };
         let (popup_x, popup_y) = if let Some((ax_px, ay_px)) = anchor_screen_px {
             (
-                (ax_px as f32) / safe_scale,
-                (ay_px as f32) / safe_scale + y_slide_logical,
+                vetra_core::num::i32_to_f32(ax_px) / safe_scale,
+                vetra_core::num::i32_to_f32(ay_px) / safe_scale + y_slide_logical,
             )
         } else {
             (
@@ -275,81 +314,117 @@ impl VetraWindow {
         };
         let popup_bounds = bounds(point(px(popup_x), px(popup_y)), size(px(dlg_w), px(dlg_h)));
         let client_origin_px = client_point_to_screen_px(parent_hwnd_raw, 0.0, 0.0, parent_scale);
-        let client_w_px = (parent_w * parent_scale).round().max(1.0) as i32;
-        let client_h_px = (parent_h * parent_scale).round().max(1.0) as i32;
+        let client_width_px =
+            vetra_core::num::f32_to_i32((parent_w * parent_scale).round().max(1.0));
+        let client_height_px =
+            vetra_core::num::f32_to_i32((parent_h * parent_scale).round().max(1.0));
 
-        self.close_confirm_opening = true;
+        self.close_confirm.opening = true;
         self.sync_js_dialog_for_active_tab(window, cx);
         self.bump_animation_pacing();
         let palette = self.ui_palette();
-        let bg_test = is_background_test_mode();
-        let customize_bar_hwnd = self.customize_toolbar_bar_hwnd;
         // Always pass `focus: false` for `show: false` `WindowKind::PopUp` modals and never call
-        // `Window::activate_window()`: `gpui_platform_windows 0.3` stores `WS_OVERLAPPED` work-area
-        // bounds in `initial_placement` when `show: false` and applies `SetWindowPlacement` inside
-        // `activate()`, yanking the modal out of its centered `WS_POPUP` screen coordinates.
+        // `Window::activate_window()`.
         let open_task = cx.open_window(
             popup_overlay_window_options(popup_bounds, "vetra-dialog", false, parent_display_id),
             move |win, cx| {
                 cx.new(|cx| CloseConfirmDialogView::new(&palette, spec, slide_from_top, win, cx))
             },
         );
+        Self::spawn_modal_confirm_present(
+            open_task,
+            ModalConfirmPresentParams {
+                parent_bounds,
+                parent_hwnd_raw,
+                parent_scale,
+                customize_bar_hwnd: self.toolbar.bar_hwnd,
+                system_window_frame: self.startup_system_window_frame,
+                is_fullscreen,
+                reduce_motion,
+                anchor_screen_px,
+                client_origin_px,
+                client_size_px: (client_width_px, client_height_px),
+                popup_origin_logical: (popup_x, popup_y),
+                y_slide_logical,
+            },
+            cx,
+        );
+    }
 
+    fn present_modal_confirm_scrim_and_dialog(
+        popup_hwnd: usize,
+        sf: f32,
+        p: ModalConfirmPresentParams,
+        bg_test: bool,
+    ) -> (usize, i32, i32) {
+        let (scrim_left_px, scrim_top_px) = p.client_origin_px.unwrap_or((
+            vetra_core::num::f32_to_i32((f32::from(p.parent_bounds.origin.x) * sf).round()),
+            vetra_core::num::f32_to_i32((f32::from(p.parent_bounds.origin.y) * sf).round()),
+        ));
+        let fallback_scrim_rect = fullscreen_anim::PhysicalRect {
+            left: scrim_left_px,
+            top: scrim_top_px,
+            width: p.client_size_px.0,
+            height: p.client_size_px.1,
+        };
+        let scrim_geom = query_modal_scrim_geometry(
+            p.parent_hwnd_raw,
+            fallback_scrim_rect,
+            sf,
+            p.system_window_frame,
+            p.is_fullscreen,
+        );
+        let scrim_hwnd = ensure_dimming_scrim_hwnd(0, p.parent_hwnd_raw, DimmingScrimInput::Block);
+        let initial_scrim_factor = if p.reduce_motion { 255 } else { 0 };
+        present_dimming_scrim_hwnd_with_factor(
+            scrim_hwnd,
+            scrim_geom,
+            MODAL_SCRIM_ALPHA,
+            initial_scrim_factor,
+            bg_test,
+        );
+        let (target_left_px, target_top_px) = p.anchor_screen_px.unwrap_or((
+            vetra_core::num::f32_to_i32((p.popup_origin_logical.0 * sf).round()),
+            vetra_core::num::f32_to_i32(
+                ((p.popup_origin_logical.1 - p.y_slide_logical) * sf).round(),
+            ),
+        ));
+        let initial_y_px =
+            target_top_px + vetra_core::num::f32_to_i32((p.y_slide_logical * sf).round());
+        configure_owned_modal_dialog_hwnd(
+            popup_hwnd,
+            p.parent_hwnd_raw,
+            target_left_px,
+            initial_y_px,
+            CLOSE_CONFIRM_DIALOG_WIDTH,
+            CLOSE_CONFIRM_DIALOG_HEIGHT,
+            sf,
+            bg_test,
+        );
+        (scrim_hwnd, target_left_px, target_top_px)
+    }
+
+    fn spawn_modal_confirm_present(
+        open_task: gpui::Task<gpui::Result<WindowHandle<CloseConfirmDialogView>>>,
+        p: ModalConfirmPresentParams,
+        cx: &mut Context<Self>,
+    ) {
+        let bg_test = is_background_test_mode();
         cx.spawn(async move |this, cx| match open_task.await {
             Ok(handle) => {
                 let (popup_hwnd, sf) = handle
                     .update(cx, |_, win, _| {
                         (raw_window_hwnd_usize(win), win.scale_factor())
                     })
-                    .unwrap_or((0, parent_scale));
-                let (scrim_x_px, scrim_y_px) = client_origin_px.unwrap_or((
-                    (f32::from(parent_bounds.origin.x) * sf).round() as i32,
-                    (f32::from(parent_bounds.origin.y) * sf).round() as i32,
-                ));
-                let fallback_scrim_rect = fullscreen_anim::PhysicalRect {
-                    left: scrim_x_px,
-                    top: scrim_y_px,
-                    width: client_w_px,
-                    height: client_h_px,
-                };
-                let scrim_geom = query_modal_scrim_geometry(
-                    parent_hwnd_raw,
-                    fallback_scrim_rect,
-                    sf,
-                    system_window_frame,
-                    is_fullscreen,
-                );
-                let scrim_hwnd =
-                    ensure_dimming_scrim_hwnd(0, parent_hwnd_raw, DimmingScrimInput::Block);
-                let initial_scrim_factor = if reduce_motion { 255 } else { 0 };
-                present_dimming_scrim_hwnd_with_factor(
-                    scrim_hwnd,
-                    scrim_geom,
-                    MODAL_SCRIM_ALPHA,
-                    initial_scrim_factor,
-                    bg_test,
-                );
-                let (target_x_px, target_y_px) = anchor_screen_px.unwrap_or((
-                    (popup_x * sf).round() as i32,
-                    ((popup_y - y_slide_logical) * sf).round() as i32,
-                ));
-                let initial_y_px = target_y_px + (y_slide_logical * sf).round() as i32;
-                configure_owned_modal_dialog_hwnd(
-                    popup_hwnd,
-                    parent_hwnd_raw,
-                    target_x_px,
-                    initial_y_px,
-                    dlg_w,
-                    dlg_h,
-                    sf,
-                    bg_test,
-                );
+                    .unwrap_or((0, p.parent_scale));
+                let (scrim_hwnd, target_left_px, target_top_px) =
+                    Self::present_modal_confirm_scrim_and_dialog(popup_hwnd, sf, p, bg_test);
                 let _ = handle.update(cx, |view, win, cx| {
                     view.attach_host_overlay(
                         popup_hwnd,
                         scrim_hwnd,
-                        target_x_px,
-                        target_y_px,
+                        target_left_px,
+                        target_top_px,
                         sf,
                         bg_test,
                         cx,
@@ -360,26 +435,26 @@ impl VetraWindow {
                 });
                 show_and_focus_owned_modal_dialog_hwnd(popup_hwnd, bg_test);
                 if !bg_test {
-                    set_window_enabled(parent_hwnd_raw, false);
-                    if customize_bar_hwnd != 0 {
-                        set_window_enabled(customize_bar_hwnd, false);
+                    set_window_enabled(p.parent_hwnd_raw, false);
+                    if p.customize_bar_hwnd != 0 {
+                        set_window_enabled(p.customize_bar_hwnd, false);
                     }
                 }
                 let attached = this
                     .update(cx, |view, _| {
-                        view.close_confirm_opening = false;
-                        view.close_confirm_hwnd = popup_hwnd;
-                        view.close_confirm_scrim_hwnd = scrim_hwnd;
-                        view.close_confirm_window = Some(handle);
+                        view.close_confirm.opening = false;
+                        view.close_confirm.hwnd = popup_hwnd;
+                        view.close_confirm.scrim_hwnd = scrim_hwnd;
+                        view.close_confirm.window = Some(handle);
                         view.bump_animation_pacing();
                     })
                     .is_ok();
                 if !attached {
-                    set_window_enabled(parent_hwnd_raw, true);
-                    if customize_bar_hwnd != 0 {
-                        set_window_enabled(customize_bar_hwnd, true);
-                    }
-                    destroy_dimming_scrim_hwnd(scrim_hwnd);
+                    Self::reenable_modal_owners_and_destroy_scrim(
+                        p.parent_hwnd_raw,
+                        p.customize_bar_hwnd,
+                        scrim_hwnd,
+                    );
                     let _ = handle.update(cx, |_, win, _| {
                         remove_gpui_window_cleanly(win);
                     });
@@ -387,7 +462,7 @@ impl VetraWindow {
             }
             Err(err) => {
                 let _ = this.update(cx, |view, cx| {
-                    view.close_confirm_opening = false;
+                    view.close_confirm.opening = false;
                     cx.notify();
                 });
                 warn!(%err, "Failed to open confirmation dialog");
@@ -403,14 +478,14 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_before_unload_tab = Some(tab_id);
+        self.close_confirm.active_before_unload_tab = Some(tab_id);
         let weak_proceed = cx.entity().downgrade();
         let on_proceed = Rc::new(move |app: &mut App| {
             let weak = weak_proceed.clone();
             app.spawn(async move |cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    if this.active_before_unload_tab == Some(tab_id) {
-                        this.active_before_unload_tab = None;
+                    if this.close_confirm.active_before_unload_tab == Some(tab_id) {
+                        this.close_confirm.active_before_unload_tab = None;
                     }
                     this.dismiss_modal_confirm_dialog(cx);
                     // Inside a batch close (multiple tabs / window close / multi-window exit),
@@ -423,12 +498,13 @@ impl VetraWindow {
                     //    later prompt guarantees every tab asks again on the next close attempt.
                     let in_batch = !is_reload
                         && this
+                            .close_confirm
                             .active_close_batch
                             .as_ref()
                             .is_some_and(|b| b.waiting_tab == Some(tab_id));
                     if in_batch {
                         let _ = this.engine.respond_before_unload(tab_id, false);
-                        if let Some(batch) = this.active_close_batch.as_mut() {
+                        if let Some(batch) = this.close_confirm.active_close_batch.as_mut() {
                             batch.waiting_tab = None;
                             batch.approved.push(tab_id);
                         }
@@ -447,8 +523,8 @@ impl VetraWindow {
             let weak = weak_cancel.clone();
             app.spawn(async move |cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    if this.active_before_unload_tab == Some(tab_id) {
-                        this.active_before_unload_tab = None;
+                    if this.close_confirm.active_before_unload_tab == Some(tab_id) {
+                        this.close_confirm.active_before_unload_tab = None;
                     }
                     this.dismiss_modal_confirm_dialog(cx);
                     let _ = this.engine.respond_before_unload(tab_id, false);
@@ -474,7 +550,7 @@ impl VetraWindow {
         action: PendingSettingsLeaveAction,
         cx: &mut Context<Self>,
     ) {
-        if self.active_before_unload_tab.is_some() {
+        if self.close_confirm.active_before_unload_tab.is_some() {
             return;
         }
         if !is_background_test_mode() {
@@ -488,7 +564,7 @@ impl VetraWindow {
         if self.state.active_tab != Some(tab_id) {
             self.activate_tab(tab_id, cx);
         }
-        self.active_before_unload_tab = Some(tab_id);
+        self.close_confirm.active_before_unload_tab = Some(tab_id);
         let own_handle = self
             .window_hub
             .borrow()
@@ -497,7 +573,7 @@ impl VetraWindow {
             .find(|entry| entry.host_id == self.host_id)
             .map(|entry| entry.handle);
         let Some(handle) = own_handle else {
-            self.active_before_unload_tab = None;
+            self.close_confirm.active_before_unload_tab = None;
             return;
         };
         cx.spawn(async move |_, cx| {
@@ -508,6 +584,107 @@ impl VetraWindow {
         .detach();
     }
 
+    fn apply_settings_leave_proceed(
+        &mut self,
+        tab_id: TabId,
+        action: PendingSettingsLeaveAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.close_confirm.active_before_unload_tab == Some(tab_id) {
+            self.close_confirm.active_before_unload_tab = None;
+        }
+        self.dismiss_modal_confirm_dialog(cx);
+        match action {
+            PendingSettingsLeaveAction::CloseTab => self.finalize_close_tab(tab_id, cx),
+            PendingSettingsLeaveAction::NavigateUrl { url, clear_search } => {
+                let catalog = &self.settings.search_engines;
+                let language = self.settings.language;
+                if let Some(st) = self.internal_pages.settings_tabs.get_mut(&tab_id) {
+                    st.discard_unsaved_changes(catalog, language);
+                    if clear_search && !st.settings_search.input.is_empty() {
+                        st.settings_search.input.set_text("");
+                    }
+                    st.reset_scroll();
+                }
+                self.navigate_tab_normalized(tab_id, &url, Some(cx));
+                if let Some(section) = self
+                    .state
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(vetra_core::Tab::internal_page)
+                    .and_then(vetra_core::InternalPage::settings_section)
+                    && self.state.active_tab == Some(tab_id)
+                {
+                    self.sync_active_settings_view(section);
+                }
+                self.sync_session_persistence(Instant::now(), false);
+            }
+            PendingSettingsLeaveAction::StepHistory { delta } => {
+                let catalog = &self.settings.search_engines;
+                let language = self.settings.language;
+                if let Some(st) = self.internal_pages.settings_tabs.get_mut(&tab_id) {
+                    st.discard_unsaved_changes(catalog, language);
+                }
+                self.step_tab_history_unchecked(tab_id, delta, cx);
+            }
+            PendingSettingsLeaveAction::Reload => {
+                let catalog = &self.settings.search_engines;
+                let language = self.settings.language;
+                if let Some(st) = self.internal_pages.settings_tabs.get_mut(&tab_id) {
+                    st.discard_unsaved_changes(catalog, language);
+                    if !st.settings_search.input.is_empty() {
+                        st.settings_search.input.set_text("");
+                    }
+                    st.reset_scroll();
+                }
+                self.select_state.dismiss();
+            }
+            PendingSettingsLeaveAction::CloseBatch => {
+                if self
+                    .close_confirm
+                    .active_close_batch
+                    .as_ref()
+                    .is_some_and(|b| b.waiting_tab == Some(tab_id))
+                {
+                    if let Some(batch) = self.close_confirm.active_close_batch.as_mut() {
+                        batch.waiting_tab = None;
+                        batch.approved.push(tab_id);
+                    }
+                    self.advance_close_batch(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_settings_leave_cancel(
+        &mut self,
+        tab_id: TabId,
+        action: &PendingSettingsLeaveAction,
+        cx: &mut Context<Self>,
+    ) {
+        if self.close_confirm.active_before_unload_tab == Some(tab_id) {
+            self.close_confirm.active_before_unload_tab = None;
+        }
+        self.dismiss_modal_confirm_dialog(cx);
+        match action {
+            PendingSettingsLeaveAction::CloseBatch => self.cancel_close_batch(cx),
+            PendingSettingsLeaveAction::NavigateUrl { .. } => {
+                if self.state.active_tab == Some(tab_id)
+                    && !self.address.focused
+                    && let Some(tab) = self.state.active_tab()
+                {
+                    self.address.input.set_text(address_bar_text_for_tab(tab));
+                }
+            }
+            PendingSettingsLeaveAction::CloseTab
+            | PendingSettingsLeaveAction::StepHistory { .. }
+            | PendingSettingsLeaveAction::Reload => {}
+        }
+        cx.notify();
+    }
+
     pub(super) fn open_settings_before_unload_dialog(
         &mut self,
         tab_id: TabId,
@@ -516,7 +693,7 @@ impl VetraWindow {
         cx: &mut Context<Self>,
     ) {
         let is_reload = matches!(action, PendingSettingsLeaveAction::Reload);
-        self.active_before_unload_tab = Some(tab_id);
+        self.close_confirm.active_before_unload_tab = Some(tab_id);
 
         let proceed_action = action.clone();
         let weak_proceed = cx.entity().downgrade();
@@ -525,73 +702,7 @@ impl VetraWindow {
             let action = proceed_action.clone();
             app.spawn(async move |cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    if this.active_before_unload_tab == Some(tab_id) {
-                        this.active_before_unload_tab = None;
-                    }
-                    this.dismiss_modal_confirm_dialog(cx);
-                    match action {
-                        PendingSettingsLeaveAction::CloseTab => {
-                            this.finalize_close_tab(tab_id, cx);
-                        }
-                        PendingSettingsLeaveAction::NavigateUrl { url, clear_search } => {
-                            let catalog = &this.settings.search_engines;
-                            let language = this.settings.language;
-                            if let Some(st) = this.settings_tabs.get_mut(&tab_id) {
-                                st.discard_unsaved_changes(catalog, language);
-                                if clear_search && !st.settings_search.input.is_empty() {
-                                    st.settings_search.input.set_text("");
-                                }
-                                st.reset_scroll();
-                            }
-                            this.navigate_tab_normalized(tab_id, &url, Some(cx));
-                            if let Some(section) = this
-                                .state
-                                .tabs
-                                .iter()
-                                .find(|t| t.id == tab_id)
-                                .and_then(vetra_core::Tab::internal_page)
-                                .and_then(vetra_core::InternalPage::settings_section)
-                                && this.state.active_tab == Some(tab_id)
-                            {
-                                this.sync_active_settings_view(section);
-                            }
-                            this.sync_session_persistence(Instant::now(), false);
-                        }
-                        PendingSettingsLeaveAction::StepHistory { delta } => {
-                            let catalog = &this.settings.search_engines;
-                            let language = this.settings.language;
-                            if let Some(st) = this.settings_tabs.get_mut(&tab_id) {
-                                st.discard_unsaved_changes(catalog, language);
-                            }
-                            this.step_tab_history_unchecked(tab_id, delta, cx);
-                        }
-                        PendingSettingsLeaveAction::Reload => {
-                            let catalog = &this.settings.search_engines;
-                            let language = this.settings.language;
-                            if let Some(st) = this.settings_tabs.get_mut(&tab_id) {
-                                st.discard_unsaved_changes(catalog, language);
-                                if !st.settings_search.input.is_empty() {
-                                    st.settings_search.input.set_text("");
-                                }
-                                st.reset_scroll();
-                            }
-                            this.select_state.dismiss();
-                        }
-                        PendingSettingsLeaveAction::CloseBatch => {
-                            if this
-                                .active_close_batch
-                                .as_ref()
-                                .is_some_and(|b| b.waiting_tab == Some(tab_id))
-                            {
-                                if let Some(batch) = this.active_close_batch.as_mut() {
-                                    batch.waiting_tab = None;
-                                    batch.approved.push(tab_id);
-                                }
-                                this.advance_close_batch(cx);
-                            }
-                        }
-                    }
-                    cx.notify();
+                    this.apply_settings_leave_proceed(tab_id, action, cx);
                 });
             })
             .detach();
@@ -604,27 +715,7 @@ impl VetraWindow {
             let action = cancel_action.clone();
             app.spawn(async move |cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    if this.active_before_unload_tab == Some(tab_id) {
-                        this.active_before_unload_tab = None;
-                    }
-                    this.dismiss_modal_confirm_dialog(cx);
-                    match action {
-                        PendingSettingsLeaveAction::CloseBatch => {
-                            this.cancel_close_batch(cx);
-                        }
-                        PendingSettingsLeaveAction::NavigateUrl { .. } => {
-                            if this.state.active_tab == Some(tab_id)
-                                && !this.address.focused
-                                && let Some(tab) = this.state.active_tab()
-                            {
-                                this.address.input.set_text(address_bar_text_for_tab(tab));
-                            }
-                        }
-                        PendingSettingsLeaveAction::CloseTab
-                        | PendingSettingsLeaveAction::StepHistory { .. }
-                        | PendingSettingsLeaveAction::Reload => {}
-                    }
-                    cx.notify();
+                    this.apply_settings_leave_cancel(tab_id, &action, cx);
                 });
             })
             .detach();
@@ -697,7 +788,10 @@ impl VetraWindow {
         self.open_modal_confirm_dialog(spec, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "danger confirmation helper forwards dialog copy, styling, and confirm/cancel callbacks"
+    )]
     pub(super) fn open_single_danger_confirm_dialog(
         &mut self,
         dialog_id: &'static str,
@@ -758,24 +852,21 @@ impl VetraWindow {
     }
 
     pub(super) fn matching_selected_history_ids(&self) -> HashSet<HistoryEntryId> {
-        if self.history_selected_ids.is_empty() {
+        if self.internal_pages.history_selected_ids.is_empty() {
             return HashSet::new();
         }
         let now_ms = current_unix_ms();
         let offset_min = local_utc_offset_minutes_for_unix_ms(now_ms);
-        let query = self.history_search.input.text();
-        self.shared_history
-            .lock()
-            .map(|guard| {
-                guard
-                    .history
-                    .query_grouped(query, now_ms, offset_min, self.settings.language)
-                    .into_iter()
-                    .flat_map(|grp| grp.entries.into_iter().map(|e| e.id))
-                    .filter(|id| self.history_selected_ids.contains(id))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let query = self.internal_pages.history_search.input.text();
+        self.shared_history.lock().map_or_default(|guard| {
+            guard
+                .history
+                .query_grouped(query, now_ms, offset_min, self.settings.language)
+                .into_iter()
+                .flat_map(|grp| grp.entries.into_iter().map(|e| e.id))
+                .filter(|id| self.internal_pages.history_selected_ids.contains(id))
+                .collect()
+        })
     }
 
     pub(super) fn request_delete_selected_history_entries(
@@ -803,9 +894,10 @@ impl VetraWindow {
                 if let Ok(mut guard) = this.shared_history.lock()
                     && guard.history.remove_many(&target_ids) > 0
                 {
-                    this.history_selected_ids
+                    this.internal_pages
+                        .history_selected_ids
                         .retain(|id| !target_ids.contains(id));
-                    this.history_selection_anchor = None;
+                    this.internal_pages.history_selection_anchor = None;
                     guard.mark_dirty(now_inst);
                     guard.flush_if_due(&this.history_path, now_inst, true);
                     this.observed_history_revision = guard.revision;
@@ -822,14 +914,12 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = self.history_clear_range;
+        let range = self.internal_pages.history_clear_range;
         let now_ms = current_unix_ms();
         let offset_min = local_utc_offset_minutes_for_unix_ms(now_ms);
-        let count = self
-            .shared_history
-            .lock()
-            .map(|g| g.history.count_in_clear_range(range, now_ms, offset_min))
-            .unwrap_or(0);
+        let count = self.shared_history.lock().map_or(0, |g| {
+            g.history.count_in_clear_range(range, now_ms, offset_min)
+        });
         if count == 0 {
             return;
         }
@@ -854,7 +944,9 @@ impl VetraWindow {
                 {
                     let live_ids: HashSet<HistoryEntryId> =
                         guard.history.entries().iter().map(|e| e.id).collect();
-                    this.history_selected_ids.retain(|id| live_ids.contains(id));
+                    this.internal_pages
+                        .history_selected_ids
+                        .retain(|id| live_ids.contains(id));
                     guard.mark_dirty(now_inst);
                     guard.flush_if_due(&this.history_path, now_inst, true);
                     this.observed_history_revision = guard.revision;
@@ -880,14 +972,16 @@ impl VetraWindow {
         {
             let live_ids: HashSet<HistoryEntryId> =
                 guard.history.entries().iter().map(|e| e.id).collect();
-            self.history_selected_ids.retain(|id| live_ids.contains(id));
+            self.internal_pages
+                .history_selected_ids
+                .retain(|id| live_ids.contains(id));
             guard.mark_dirty(now_inst);
             guard.flush_if_due(&self.history_path, now_inst, true);
             self.observed_history_revision = guard.revision;
         }
         let persist_tab_history = retention != HistoryRetention::Never;
         if !persist_tab_history {
-            self.tab_active_visit.clear();
+            self.internal_pages.tab_active_visit.clear();
         }
         self.window_hub
             .borrow_mut()
@@ -906,11 +1000,9 @@ impl VetraWindow {
             return;
         }
         let now_ms = current_unix_ms();
-        let affected = self
-            .shared_history
-            .lock()
-            .map(|g| g.history.count_affected_by_retention(new_retention, now_ms))
-            .unwrap_or(0);
+        let affected = self.shared_history.lock().map_or(0, |g| {
+            g.history.count_affected_by_retention(new_retention, now_ms)
+        });
         if affected == 0 {
             self.apply_history_retention_now(new_retention, cx);
             return;

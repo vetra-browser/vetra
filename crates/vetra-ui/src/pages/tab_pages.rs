@@ -47,18 +47,12 @@ pub(super) fn unloaded_tab_card_spec(data: &UnloadedTabPageData) -> UnloadedTabC
     }
 }
 
-pub fn render_unloaded_tab_page(
-    data: UnloadedTabPageData,
-    on_load: ClickHandler,
-) -> impl IntoElement {
-    let spec = unloaded_tab_card_spec(&data);
-    let UnloadedTabPageData {
-        tab_id,
-        palette,
-        favicon,
-        ..
-    } = data;
-
+fn render_unloaded_tab_title_block(
+    display_title: String,
+    url_subtitle: Option<String>,
+    favicon: Option<Arc<RenderImage>>,
+    palette: &UiPalette,
+) -> impl IntoElement + use<> {
     let leading_icon = if let Some(fav_img) = favicon {
         div()
             .w(px(20.0))
@@ -102,10 +96,10 @@ pub fn render_unloaded_tab_page(
                         .text_size(px(20.0))
                         .line_height(px(28.0))
                         .text_color(palette.text_strong)
-                        .child(UiLabel::new(SharedString::from(spec.display_title))),
+                        .child(UiLabel::new(SharedString::from(display_title))),
                 ),
         );
-    if let Some(url_text) = spec.url_subtitle {
+    if let Some(url_text) = url_subtitle {
         title_block = title_block.child(
             div()
                 .w_full()
@@ -117,6 +111,20 @@ pub fn render_unloaded_tab_page(
                 .child(UiLabel::new(SharedString::from(url_text))),
         );
     }
+    title_block
+}
+
+pub fn render_unloaded_tab_page(
+    data: UnloadedTabPageData,
+    on_load: ClickHandler,
+) -> impl IntoElement {
+    let spec = unloaded_tab_card_spec(&data);
+    let UnloadedTabPageData {
+        tab_id,
+        palette,
+        favicon,
+        ..
+    } = data;
 
     let card = div()
         .w_full()
@@ -130,7 +138,12 @@ pub fn render_unloaded_tab_page(
         .border_1()
         .border_color(palette.card_border)
         .rounded(px(12.0))
-        .child(title_block)
+        .child(render_unloaded_tab_title_block(
+            spec.display_title,
+            spec.url_subtitle,
+            favicon,
+            &palette,
+        ))
         .child(
             div()
                 .w_full()

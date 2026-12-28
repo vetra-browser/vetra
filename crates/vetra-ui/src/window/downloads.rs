@@ -63,31 +63,26 @@ impl SharedDownloadsStore {
             false
         };
 
-        let filename = if !ev.suggested_name.trim().is_empty() {
+        let filename = if ev.suggested_name.trim().is_empty() {
+            prev.as_ref()
+                .map_or_else(|| "download".to_string(), |r| r.filename.clone())
+        } else {
             ev.suggested_name.clone()
-        } else {
-            prev.as_ref()
-                .map(|r| r.filename.clone())
-                .unwrap_or_else(|| "download".to_string())
         };
-        let full_path = if !ev.full_path.as_os_str().is_empty() {
+        let full_path = if ev.full_path.as_os_str().is_empty() {
+            prev.as_ref().map_or_default(|r| r.full_path.clone())
+        } else {
             ev.full_path.clone()
-        } else {
-            prev.as_ref()
-                .map(|r| r.full_path.clone())
-                .unwrap_or_default()
         };
-        let url = if !ev.url.trim().is_empty() {
+        let url = if ev.url.trim().is_empty() {
+            prev.as_ref().map_or_default(|r| r.url.clone())
+        } else {
             ev.url.clone()
-        } else {
-            prev.as_ref().map(|r| r.url.clone()).unwrap_or_default()
         };
-        let original_url = if !ev.original_url.trim().is_empty() {
-            ev.original_url.clone()
+        let original_url = if ev.original_url.trim().is_empty() {
+            prev.as_ref().map_or_default(|r| r.original_url.clone())
         } else {
-            prev.as_ref()
-                .map(|r| r.original_url.clone())
-                .unwrap_or_default()
+            ev.original_url.clone()
         };
 
         self.history.upsert(DownloadRecord {
@@ -197,7 +192,11 @@ impl VetraWindow {
     }
 
     pub(super) fn is_downloads_popup_open(&self, cx: &App) -> bool {
-        Self::is_popup_window_open(self.downloads_popup_opening, self.downloads_window, cx)
+        Self::is_popup_window_open(
+            self.downloads_popup.opening,
+            self.downloads_popup.window,
+            cx,
+        )
     }
 
     pub(super) fn downloads_button_state(&self) -> (Option<f32>, bool, bool) {
@@ -214,7 +213,7 @@ impl VetraWindow {
 
     pub(super) fn should_show_downloads_button(&self, cx: &App) -> bool {
         if !self.settings.hide_downloads_when_empty
-            || self.customize_toolbar_active
+            || self.toolbar.customize_active
             || self.is_downloads_popup_open(cx)
         {
             return true;
@@ -227,8 +226,7 @@ impl VetraWindow {
         let store = self.active_downloads_store();
         store
             .lock()
-            .map(|g| g.history.entries().to_vec())
-            .unwrap_or_default()
+            .map_or_default(|g| g.history.entries().to_vec())
     }
 
     pub(super) fn persist_downloads_if_regular(&self) {
@@ -241,7 +239,7 @@ impl VetraWindow {
     }
 
     pub(super) fn sync_downloads_popup_contents(&mut self, cx: &mut Context<Self>) {
-        let Some(handle) = self.downloads_window else {
+        let Some(handle) = self.downloads_popup.window else {
             return;
         };
         let entries = self.downloads_entries_snapshot();
@@ -305,29 +303,29 @@ impl VetraWindow {
     }
 
     pub(super) fn close_downloads_popup(&mut self, immediate: bool, cx: &mut Context<Self>) {
-        self.downloads_popup_open_gen = self.downloads_popup_open_gen.wrapping_add(1);
-        self.downloads_popup_opening = false;
+        self.downloads_popup.open_gen = self.downloads_popup.open_gen.wrapping_add(1);
+        self.downloads_popup.opening = false;
         let disposition = advance_popup_close_slots(
-            &mut self.downloads_window,
-            &mut self.downloads_popup_hwnd,
-            &mut self.closing_downloads_window,
-            &mut self.closing_downloads_hwnd,
-            &mut self.active_popup_hwnds,
+            &mut self.downloads_popup.window,
+            &mut self.downloads_popup.hwnd,
+            &mut self.downloads_popup.closing_window,
+            &mut self.downloads_popup.closing_hwnd,
+            &mut self.close_confirm.active_popup_hwnds,
             immediate,
             self.settings.animations,
         );
-        let closing_hwnd = self.closing_downloads_hwnd;
+        let closing_hwnd = self.downloads_popup.closing_hwnd;
         self.finish_popup_close_disposition(
             disposition,
             Some(closing_hwnd),
             true,
             |this, closing| {
-                if this.closing_downloads_window == Some(closing) {
-                    this.closing_downloads_window = None;
-                    let h = this.closing_downloads_hwnd;
-                    this.closing_downloads_hwnd = 0;
+                if this.downloads_popup.closing_window == Some(closing) {
+                    this.downloads_popup.closing_window = None;
+                    let h = this.downloads_popup.closing_hwnd;
+                    this.downloads_popup.closing_hwnd = 0;
                     if h != 0 {
-                        this.active_popup_hwnds.retain(|&x| x != h);
+                        this.close_confirm.active_popup_hwnds.retain(|&x| x != h);
                     }
                 }
             },
@@ -342,76 +340,51 @@ impl VetraWindow {
             self.close_downloads_popup(false, cx);
             return;
         }
-        if was_menu_recently_closed(self.downloads_popup_closed_at, Instant::now()) {
+        if was_menu_recently_closed(self.downloads_popup.closed_at, Instant::now()) {
             return;
         }
         self.open_downloads_popup(window, cx);
     }
 
-    pub(super) fn open_downloads_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dismiss_all_popup_menus(cx);
-        let parent_hwnd = raw_window_hwnd_usize(window);
-        let parent_scale = window.scale_factor();
-        let entries = self.downloads_entries_snapshot();
-        let popup_w = DOWNLOADS_POPUP_WIDTH_PX;
-        let popup_h = downloads_popup_height(entries.len());
-
-        let parent_bounds = window.bounds();
-        let area_bounds = window
-            .display(cx)
-            .map(|d| d.bounds())
-            .unwrap_or(parent_bounds);
-        let area_left_px = (f32::from(area_bounds.origin.x) * parent_scale).round() as i32;
-        let area_top_px = (f32::from(area_bounds.origin.y) * parent_scale).round() as i32;
-        let area_right_px = (f32::from(area_bounds.origin.x + area_bounds.size.width)
-            * parent_scale)
-            .round() as i32;
-        let area_bottom_px = (f32::from(area_bounds.origin.y + area_bounds.size.height)
-            * parent_scale)
-            .round() as i32;
-
+    fn compute_downloads_popup_anchor(
+        &self,
+        window: &Window,
+        parent_scale: f32,
+        popup_w: f32,
+    ) -> (f32, f32) {
         let downloads_bounds = self
-            .toolbar_item_bounds
+            .toolbar
+            .item_bounds
             .get(&ToolbarItemKey {
                 item: ToolbarItem::Downloads,
                 occurrence: 0,
             })
             .and_then(|slot| *slot.borrow());
         let menu_bounds = self
-            .toolbar_item_bounds
+            .toolbar
+            .item_bounds
             .get(&ToolbarItemKey {
                 item: ToolbarItem::Menu,
                 occurrence: 0,
             })
             .and_then(|slot| *slot.borrow());
-        let (local_x, local_y) = if let Some(b) = downloads_bounds {
-            (
-                (f32::from(b.right()) - popup_w).max(8.0),
-                f32::from(b.bottom()) + DOWNLOADS_POPUP_GAP_BELOW_BAR_PX,
-            )
-        } else if let Some(b) = menu_bounds {
+        if let Some(b) = downloads_bounds.or(menu_bounds) {
             (
                 (f32::from(b.right()) - popup_w).max(8.0),
                 f32::from(b.bottom()) + DOWNLOADS_POPUP_GAP_BELOW_BAR_PX,
             )
         } else {
             let win_size = window.viewport_size();
-            let fallback_y = self.last_viewport.borrow().y as f32 / parent_scale.max(0.01);
+            let fallback_y =
+                vetra_core::num::i32_to_f32(self.last_viewport.borrow().y) / parent_scale.max(0.01);
             (
                 (f32::from(win_size.width) - popup_w - 8.0).max(8.0),
                 fallback_y.max(76.0) + DOWNLOADS_POPUP_GAP_BELOW_BAR_PX,
             )
-        };
-        let anchor_screen_px =
-            client_point_to_screen_px(parent_hwnd, local_x, local_y, parent_scale);
+        }
+    }
 
-        let popup_x = (f32::from(parent_bounds.origin.x) + local_x).max(0.0);
-        let popup_y = f32::from(parent_bounds.origin.y) + local_y;
-        let popup_bounds = gpui::Bounds {
-            origin: gpui::point(px(popup_x), px(popup_y)),
-            size: gpui::size(px(popup_w), px(popup_h)),
-        };
-
+    fn build_downloads_popup_callbacks(cx: &Context<Self>) -> DownloadsPopupCallbacks {
         let parent_entity = cx.entity().downgrade();
         let make_id_cb = |f: fn(&mut VetraWindow, DownloadId, &mut Context<VetraWindow>)| {
             let parent = parent_entity.clone();
@@ -423,98 +396,68 @@ impl VetraWindow {
                 .detach();
             })
         };
+        let make_unit_cb = |f: fn(&mut VetraWindow, &mut Context<VetraWindow>)| {
+            let parent = parent_entity.clone();
+            Rc::new(move |app: &mut App| {
+                let parent = parent.clone();
+                app.spawn(async move |cx| {
+                    let _ = parent.update(cx, f);
+                })
+                .detach();
+            })
+        };
+        DownloadsPopupCallbacks {
+            open_file: make_id_cb(|this, id, cx| {
+                this.close_downloads_popup(false, cx);
+                this.open_download_file(id, cx);
+            }),
+            show_in_folder: make_id_cb(|this, id, cx| {
+                this.close_downloads_popup(false, cx);
+                this.show_download_in_folder(id, cx);
+            }),
+            pause: make_id_cb(VetraWindow::pause_download_by_id),
+            resume: make_id_cb(VetraWindow::resume_download_by_id),
+            cancel: make_id_cb(VetraWindow::cancel_download_by_id),
+            retry: make_id_cb(VetraWindow::retry_download_by_id),
+            remove: make_id_cb(VetraWindow::remove_download_by_id),
+            clear_finished: make_unit_cb(VetraWindow::clear_finished_downloads),
+            open_downloads_folder: make_unit_cb(|this, cx| {
+                this.close_downloads_popup(false, cx);
+                this.open_downloads_folder_in_os();
+            }),
+            open_all_downloads: make_unit_cb(|this, cx| {
+                this.close_downloads_popup(false, cx);
+                this.open_internal_tab(InternalPage::Downloads, cx);
+            }),
+            dismiss: make_unit_cb(|this, cx| {
+                this.close_downloads_popup(false, cx);
+            }),
+        }
+    }
 
-        let on_open_file = {
-            let parent = parent_entity.clone();
-            Rc::new(move |id: DownloadId, app: &mut App| {
-                let parent = parent.clone();
-                app.spawn(async move |cx| {
-                    let _ = parent.update(cx, |this, cx| {
-                        this.close_downloads_popup(false, cx);
-                        this.open_download_file(id, cx);
-                    });
-                })
-                .detach();
-            })
-        };
-        let on_show_in_folder = {
-            let parent = parent_entity.clone();
-            Rc::new(move |id: DownloadId, app: &mut App| {
-                let parent = parent.clone();
-                app.spawn(async move |cx| {
-                    let _ = parent.update(cx, |this, cx| {
-                        this.close_downloads_popup(false, cx);
-                        this.show_download_in_folder(id, cx);
-                    });
-                })
-                .detach();
-            })
-        };
-        let on_clear_finished = {
-            let parent = parent_entity.clone();
-            Rc::new(move |app: &mut App| {
-                let parent = parent.clone();
-                app.spawn(async move |cx| {
-                    let _ = parent.update(cx, |this, cx| {
-                        this.clear_finished_downloads(cx);
-                    });
-                })
-                .detach();
-            })
-        };
-        let on_open_downloads_folder = {
-            let parent = parent_entity.clone();
-            Rc::new(move |app: &mut App| {
-                let parent = parent.clone();
-                app.spawn(async move |cx| {
-                    let _ = parent.update(cx, |this, cx| {
-                        this.close_downloads_popup(false, cx);
-                        this.open_downloads_folder_in_os();
-                    });
-                })
-                .detach();
-            })
-        };
-        let on_open_all_downloads = {
-            let parent = parent_entity.clone();
-            Rc::new(move |app: &mut App| {
-                let parent = parent.clone();
-                app.spawn(async move |cx| {
-                    let _ = parent.update(cx, |this, cx| {
-                        this.close_downloads_popup(false, cx);
-                        this.open_internal_tab(InternalPage::Downloads, cx);
-                    });
-                })
-                .detach();
-            })
-        };
-        let on_dismiss = {
-            let parent = parent_entity.clone();
-            Rc::new(move |app: &mut App| {
-                let parent = parent.clone();
-                app.spawn(async move |cx| {
-                    let _ = parent.update(cx, |this, cx| {
-                        this.close_downloads_popup(false, cx);
-                    });
-                })
-                .detach();
-            })
+    pub(super) fn open_downloads_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_all_popup_menus(cx);
+        let parent_hwnd = raw_window_hwnd_usize(window);
+        let parent_scale = window.scale_factor();
+        let entries = self.downloads_entries_snapshot();
+        let popup_w = DOWNLOADS_POPUP_WIDTH_PX;
+        let popup_h = downloads_popup_height(entries.len());
+
+        let parent_bounds = window.bounds();
+        let area_bounds = window.display(cx).map_or(parent_bounds, |d| d.bounds());
+        let area_px = PopupAreaPx::from_logical_bounds(area_bounds, parent_scale);
+        let (local_x, local_y) = self.compute_downloads_popup_anchor(window, parent_scale, popup_w);
+        let anchor_screen_px =
+            client_point_to_screen_px(parent_hwnd, local_x, local_y, parent_scale);
+
+        let popup_x = (f32::from(parent_bounds.origin.x) + local_x).max(0.0);
+        let popup_y = f32::from(parent_bounds.origin.y) + local_y;
+        let popup_bounds = gpui::Bounds {
+            origin: gpui::point(px(popup_x), px(popup_y)),
+            size: gpui::size(px(popup_w), px(popup_h)),
         };
 
-        let callbacks = DownloadsPopupCallbacks {
-            on_open_file,
-            on_show_in_folder,
-            on_pause: make_id_cb(VetraWindow::pause_download_by_id),
-            on_resume: make_id_cb(VetraWindow::resume_download_by_id),
-            on_cancel: make_id_cb(VetraWindow::cancel_download_by_id),
-            on_retry: make_id_cb(VetraWindow::retry_download_by_id),
-            on_remove: make_id_cb(VetraWindow::remove_download_by_id),
-            on_clear_finished,
-            on_open_downloads_folder,
-            on_open_all_downloads,
-            on_dismiss,
-        };
-
+        let callbacks = Self::build_downloads_popup_callbacks(cx);
         let all_downloads_hint = self
             .settings
             .shortcuts
@@ -523,9 +466,9 @@ impl VetraWindow {
         let palette = self.ui_palette();
         let language = self.settings.language;
         let animations_enabled = self.settings.animations;
-        self.downloads_popup_open_gen = self.downloads_popup_open_gen.wrapping_add(1);
-        let open_gen = self.downloads_popup_open_gen;
-        self.downloads_popup_opening = true;
+        self.downloads_popup.open_gen = self.downloads_popup.open_gen.wrapping_add(1);
+        let open_gen = self.downloads_popup.open_gen;
+        self.downloads_popup.opening = true;
         self.bump_animation_pacing();
         cx.notify();
 
@@ -548,6 +491,37 @@ impl VetraWindow {
             },
         );
 
+        Self::spawn_downloads_popup_present(
+            open_task,
+            open_gen,
+            parent_scale,
+            anchor_screen_px,
+            (popup_x, popup_y),
+            (popup_w, popup_h),
+            area_px,
+            animations_enabled,
+            bg_test,
+            cx,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards precomputed popup geometry, anchor, and open task to async presenter"
+    )]
+    fn spawn_downloads_popup_present(
+        open_task: gpui::Task<gpui::Result<WindowHandle<DownloadsPopupView>>>,
+        open_gen: u64,
+        parent_scale: f32,
+        anchor_screen_px: Option<(i32, i32)>,
+        fallback_logical_origin: (f32, f32),
+        popup_size: (f32, f32),
+        area_px: PopupAreaPx,
+        animations_enabled: bool,
+        bg_test: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (popup_w, popup_h) = popup_size;
         cx.spawn(async move |this, cx| match open_task.await {
             Ok(handle) => {
                 let (popup_hwnd, sf) = handle
@@ -557,14 +531,14 @@ impl VetraWindow {
                     .unwrap_or((0, parent_scale));
                 let mut should_close = false;
                 let _ = this.update(cx, |view, cx| {
-                    if view.downloads_popup_open_gen != open_gen {
-                        view.downloads_popup_opening = false;
+                    if view.downloads_popup.open_gen != open_gen {
+                        view.downloads_popup.opening = false;
                         should_close = true;
                         return;
                     }
-                    view.downloads_popup_opening = false;
-                    view.downloads_window = Some(handle);
-                    view.downloads_popup_hwnd = popup_hwnd;
+                    view.downloads_popup.opening = false;
+                    view.downloads_popup.window = Some(handle);
+                    view.downloads_popup.hwnd = popup_hwnd;
                     view.spawn_popup_dismiss_watcher(popup_hwnd, cx);
                 });
                 if should_close {
@@ -577,23 +551,18 @@ impl VetraWindow {
                     popup_hwnd,
                     style: PopupHwndStyle::FramelessMenu { topmost: true },
                     anchor_screen_px,
-                    fallback_logical_origin: (popup_x, popup_y),
+                    fallback_logical_origin,
                     width_logical: popup_w,
                     height_logical: popup_h,
-                    area_px: PopupAreaPx {
-                        left: area_left_px,
-                        top: area_top_px,
-                        right: area_right_px,
-                        bottom: area_bottom_px,
-                    },
+                    area_px,
                     scale_factor: sf,
                     slide_offset_px: DOWNLOADS_POPUP_SLIDE_OFFSET_PX,
                     animations_enabled,
                     background_test: bg_test,
                 };
-                let (target_x_px, target_y_px) = prepare_popup_hwnd_for_enter(&spec);
+                let (target_left_px, target_top_px) = prepare_popup_hwnd_for_enter(&spec);
                 let _ = handle.update(cx, |view, win, cx| {
-                    view.begin_enter(popup_hwnd, target_x_px, target_y_px, sf, cx);
+                    view.begin_enter(popup_hwnd, target_left_px, target_top_px, sf, cx);
                     win.refresh();
                 });
                 present_prepared_popup_hwnd(&spec);
@@ -601,8 +570,8 @@ impl VetraWindow {
             Err(err) => {
                 warn!(%err, "Failed to open downloads popup window");
                 let _ = this.update(cx, |view, cx| {
-                    if view.downloads_popup_open_gen == open_gen {
-                        view.downloads_popup_opening = false;
+                    if view.downloads_popup.open_gen == open_gen {
+                        view.downloads_popup.opening = false;
                         cx.notify();
                     }
                 });
@@ -667,10 +636,10 @@ impl VetraWindow {
         let store = self.active_downloads_store();
         let url = store.lock().ok().and_then(|g| {
             g.history.get(id).map(|r| {
-                if !r.url.trim().is_empty() {
-                    r.url.clone()
-                } else {
+                if r.url.trim().is_empty() {
                     r.original_url.clone()
+                } else {
+                    r.url.clone()
                 }
             })
         });
@@ -694,10 +663,10 @@ impl VetraWindow {
         let store = self.active_downloads_store();
         let url = store.lock().ok().and_then(|g| {
             g.history.get(id).map(|r| {
-                if !r.url.trim().is_empty() {
-                    r.url.clone()
-                } else {
+                if r.url.trim().is_empty() {
                     r.original_url.clone()
+                } else {
+                    r.url.clone()
                 }
             })
         });

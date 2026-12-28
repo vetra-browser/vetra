@@ -36,10 +36,16 @@ pub struct PumpWakeSignal {
 }
 
 impl PumpWakeSignal {
+    #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
+    /// Marks immediate UI work pending and wakes any parked pump waker.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn wake_ui_now(&self) {
         let waker = {
             let mut inner = self.inner.lock().expect("pump wake lock");
@@ -56,6 +62,12 @@ impl PumpWakeSignal {
         self.schedule_engine_work_at(delay_ms, Instant::now());
     }
 
+    /// Schedules engine message-pump work after `delay_ms` relative to `now`, waking a parked
+    /// waker when the new deadline is earlier than the current sleep target.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn schedule_engine_work_at(&self, delay_ms: i64, now: Instant) {
         let waker = {
             let mut inner = self.inner.lock().expect("pump wake lock");
@@ -84,7 +96,7 @@ impl PumpWakeSignal {
                     inner.waker.take()
                 }
             } else {
-                let clamped_ms = (delay_ms as u64).min(60_000);
+                let clamped_ms = delay_ms.cast_unsigned().min(60_000);
                 let target = now + Duration::from_millis(clamped_ms);
                 inner.delayed_at = Some(target);
                 if !inner.ui_immediate
@@ -107,6 +119,11 @@ impl PumpWakeSignal {
         self.begin_tick_at(Instant::now());
     }
 
+    /// Records the start of an engine tick at `now`, clearing immediate and due work flags.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn begin_tick_at(&self, now: Instant) {
         let mut inner = self.inner.lock().expect("pump wake lock");
         inner.in_tick = true;
@@ -123,6 +140,11 @@ impl PumpWakeSignal {
         self.end_tick_at(Instant::now());
     }
 
+    /// Records the end of an engine tick at `now`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn end_tick_at(&self, now: Instant) {
         let mut inner = self.inner.lock().expect("pump wake lock");
         inner.in_tick = false;
@@ -134,11 +156,21 @@ impl PumpWakeSignal {
     /// Allows `WebEngine::tick()` to drain a bounded burst of back-to-back
     /// CEF message-loop turns without paying Windows' ~15.6ms timer sleep
     /// between every single task.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn take_reentrant_work_pending(&self) -> bool {
         let mut inner = self.inner.lock().expect("pump wake lock");
         inner.reentrant_floor_at.take().is_some()
     }
 
+    /// Returns `true` if immediate UI/engine work or any scheduled deadline at or before `now` is
+    /// pending.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn has_immediate_work(&self, now: Instant) -> bool {
         let inner = self.inner.lock().expect("pump wake lock");
         inner.ui_immediate
@@ -146,6 +178,12 @@ impl PumpWakeSignal {
             || inner.earliest_scheduled().is_some_and(|at| at <= now)
     }
 
+    /// Consumes ready work at `now` (returning `None`) or registers `waker` and returns the sleep
+    /// duration until the next scheduled deadline, capped at `max_interval`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn poll_next_turn(
         &self,
         now: Instant,
@@ -231,16 +269,16 @@ mod tests {
         let sig = PumpWakeSignal::new();
         let max_iv = Duration::from_millis(16);
         let t0 = Instant::now();
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let waker = counting_waker(wakes.clone());
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let waker = counting_waker(wake_count.clone());
 
         // 1. Idle pump sleeps for the full 16ms max interval.
         assert_eq!(sig.poll_next_turn(t0, max_iv, Some(&waker)), Some(max_iv));
-        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(wake_count.load(Ordering::SeqCst), 0);
 
         // 2. Queuing a UI/engine op wakes the parked waker immediately (`None`).
         sig.wake_ui_now();
-        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
         assert!(sig.has_immediate_work(t0));
         assert_eq!(sig.poll_next_turn(t0, max_iv, Some(&waker)), None);
         assert!(!sig.has_immediate_work(t0));
@@ -263,7 +301,7 @@ mod tests {
 
         // UI op still overrides the 1ms CEF floor immediately.
         sig.wake_ui_now();
-        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        assert_eq!(wake_count.load(Ordering::SeqCst), 2);
         assert_eq!(sig.poll_next_turn(t0, max_iv, Some(&waker)), None);
 
         // 4. Once idle past the 1ms floor, incoming CEF IPC (`delay_ms <= 0`) wakes immediately,
@@ -275,18 +313,18 @@ mod tests {
         );
         sig.schedule_engine_work_at(40, t_idle);
         assert_eq!(
-            wakes.load(Ordering::SeqCst),
+            wake_count.load(Ordering::SeqCst),
             2,
             "40ms schedule must not wake a pump already sleeping <=16ms"
         );
         sig.schedule_engine_work_at(4, t_idle);
-        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+        assert_eq!(wake_count.load(Ordering::SeqCst), 3);
         assert_eq!(
             sig.poll_next_turn(t_idle, max_iv, Some(&waker)),
             Some(Duration::from_millis(4))
         );
         sig.schedule_engine_work_at(0, t_idle);
-        assert_eq!(wakes.load(Ordering::SeqCst), 4);
+        assert_eq!(wake_count.load(Ordering::SeqCst), 4);
         assert_eq!(sig.poll_next_turn(t_idle, max_iv, Some(&waker)), None);
     }
 }

@@ -30,6 +30,7 @@ impl SavedTab {
         }
     }
 
+    #[must_use]
     pub fn has_history(&self) -> bool {
         !self.history.is_empty() || self.history_index != 0
     }
@@ -39,6 +40,7 @@ impl SavedTab {
         self.history_index = 0;
     }
 
+    #[must_use]
     pub fn without_history(mut self) -> Self {
         self.clear_history();
         self
@@ -62,6 +64,7 @@ pub struct SavedWindowPlacement {
 impl Eq for SavedWindowPlacement {}
 
 impl SavedWindowPlacement {
+    #[must_use]
     pub fn new(
         x: f32,
         y: f32,
@@ -95,11 +98,13 @@ impl SavedWindowPlacement {
         })
     }
 
+    #[must_use]
     pub fn with_minimized(mut self, minimized: bool) -> Self {
         self.minimized = minimized;
         self
     }
 
+    #[must_use]
     pub fn with_z_order(mut self, z_order: Option<usize>) -> Self {
         self.z_order = z_order;
         self
@@ -114,6 +119,7 @@ pub struct SavedWindowSession {
 }
 
 impl SavedWindowSession {
+    #[must_use]
     pub fn from_browser_state_and_window(
         state: &BrowserState,
         window: Option<SavedWindowPlacement>,
@@ -152,6 +158,7 @@ impl SavedWindowSession {
         }
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.tabs.is_empty() && self.window.is_none()
     }
@@ -166,140 +173,18 @@ impl SavedWindowSession {
         }
     }
 
+    #[must_use]
     pub fn without_tab_history(mut self) -> Self {
         self.clear_tab_history();
         self
     }
 
     fn parse_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut tabs = Vec::new();
-        let mut active_index = 0usize;
-        let mut window_x: Option<f32> = None;
-        let mut window_y: Option<f32> = None;
-        let mut window_width: Option<f32> = None;
-        let mut window_height: Option<f32> = None;
-        let mut window_maximized = false;
-        let mut window_minimized = false;
-        let mut window_z_order: Option<usize> = None;
-        let mut window_display: Option<String> = None;
-
+        let mut parser = SessionParser::default();
         for raw_line in lines {
-            let trimmed_start = raw_line.trim_start();
-            if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
-                continue;
-            }
-            let Some((raw_key, raw_val)) = trimmed_start.split_once('=') else {
-                continue;
-            };
-            let key = raw_key.trim();
-            if key == "active_index" {
-                if let Ok(parsed) = raw_val.trim().parse::<usize>() {
-                    active_index = parsed;
-                }
-            } else if key == "window_x" {
-                window_x = raw_val.trim().parse::<f32>().ok();
-            } else if key == "window_y" {
-                window_y = raw_val.trim().parse::<f32>().ok();
-            } else if key == "window_width" {
-                window_width = raw_val.trim().parse::<f32>().ok();
-            } else if key == "window_height" {
-                window_height = raw_val.trim().parse::<f32>().ok();
-            } else if key == "window_maximized" {
-                let val = raw_val.trim();
-                if val == "1" || val.eq_ignore_ascii_case("true") {
-                    window_maximized = true;
-                } else if val == "0" || val.eq_ignore_ascii_case("false") {
-                    window_maximized = false;
-                }
-            } else if key == "window_minimized" {
-                let val = raw_val.trim();
-                if val == "1" || val.eq_ignore_ascii_case("true") {
-                    window_minimized = true;
-                } else if val == "0" || val.eq_ignore_ascii_case("false") {
-                    window_minimized = false;
-                }
-            } else if key == "window_z_order" {
-                window_z_order = raw_val.trim().parse::<usize>().ok();
-            } else if key == "window_display" {
-                let unescaped = unescape_field(raw_val.trim());
-                if !unescaped.trim().is_empty() {
-                    window_display = Some(unescaped);
-                }
-            } else if key == "tab" {
-                let rest = raw_val.strip_prefix(' ').unwrap_or(raw_val);
-                let mut parts = rest.splitn(3, '\t');
-                let (Some(pinned_raw), Some(url_raw), Some(title_raw)) =
-                    (parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
-                };
-                let pinned_trimmed = pinned_raw.trim();
-                let pinned = pinned_trimmed == "1" || pinned_trimmed.eq_ignore_ascii_case("true");
-                tabs.push(SavedTab {
-                    url: unescape_field(url_raw),
-                    title: unescape_field(title_raw),
-                    pinned,
-                    unloaded: false,
-                    history: Vec::new(),
-                    history_index: 0,
-                });
-            } else if key == "tab_unloaded" {
-                if let Some(last_tab) = tabs.last_mut() {
-                    let val = raw_val.trim();
-                    if val == "1" || val.eq_ignore_ascii_case("true") {
-                        last_tab.unloaded = true;
-                    } else if val == "0" || val.eq_ignore_ascii_case("false") {
-                        last_tab.unloaded = false;
-                    }
-                }
-            } else if key == "tab_nav_index" {
-                if let Some(last_tab) = tabs.last_mut()
-                    && let Ok(parsed_idx) = raw_val.trim().parse::<usize>()
-                {
-                    last_tab.history_index = parsed_idx;
-                }
-            } else if key == "tab_nav"
-                && let Some(last_tab) = tabs.last_mut()
-            {
-                let rest = raw_val.strip_prefix(' ').unwrap_or(raw_val);
-                let mut parts = rest.splitn(2, '\t');
-                if let (Some(url_raw), Some(title_raw)) = (parts.next(), parts.next()) {
-                    let nav_url = unescape_field(url_raw);
-                    if !nav_url.trim().is_empty() {
-                        last_tab.history.push(TabHistoryItem {
-                            url: nav_url,
-                            title: unescape_field(title_raw),
-                        });
-                    }
-                }
-            }
+            parser.parse_line(raw_line);
         }
-
-        for tab in &mut tabs {
-            if tab.history.len() <= 1 {
-                tab.history.clear();
-                tab.history_index = 0;
-            } else {
-                tab.history_index = tab.history_index.min(tab.history.len() - 1);
-            }
-        }
-
-        let window = match (window_x, window_y, window_width, window_height) {
-            (Some(x), Some(y), Some(w), Some(h)) => {
-                SavedWindowPlacement::new(x, y, w, h, window_maximized, window_display).map(|p| {
-                    p.with_minimized(window_minimized)
-                        .with_z_order(window_z_order)
-                })
-            }
-            _ => None,
-        };
-
-        active_index = active_index.min(tabs.len().saturating_sub(1));
-        Self {
-            tabs,
-            active_index,
-            window,
-        }
+        parser.finish()
     }
 
     fn serialize_into(&self, out: &mut String) {
@@ -354,11 +239,164 @@ pub struct SavedSession {
     pub additional_windows: Vec<SavedWindowSession>,
 }
 
+#[derive(Default)]
+struct SessionParser {
+    tabs: Vec<SavedTab>,
+    active_index: usize,
+    window_x: Option<f32>,
+    window_y: Option<f32>,
+    window_width: Option<f32>,
+    window_height: Option<f32>,
+    window_maximized: bool,
+    window_minimized: bool,
+    window_z_order: Option<usize>,
+    window_display: Option<String>,
+}
+
+impl SessionParser {
+    fn parse_bool_flag(raw: &str) -> Option<bool> {
+        let val = raw.trim();
+        if val == "1" || val.eq_ignore_ascii_case("true") {
+            Some(true)
+        } else if val == "0" || val.eq_ignore_ascii_case("false") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn parse_line(&mut self, raw_line: &str) {
+        let trimmed_start = raw_line.trim_start();
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            return;
+        }
+        let Some((raw_key, raw_val)) = trimmed_start.split_once('=') else {
+            return;
+        };
+        match raw_key.trim() {
+            "active_index" => {
+                if let Ok(parsed) = raw_val.trim().parse::<usize>() {
+                    self.active_index = parsed;
+                }
+            }
+            "window_x" => self.window_x = raw_val.trim().parse::<f32>().ok(),
+            "window_y" => self.window_y = raw_val.trim().parse::<f32>().ok(),
+            "window_width" => self.window_width = raw_val.trim().parse::<f32>().ok(),
+            "window_height" => self.window_height = raw_val.trim().parse::<f32>().ok(),
+            "window_maximized" => {
+                if let Some(flag) = Self::parse_bool_flag(raw_val) {
+                    self.window_maximized = flag;
+                }
+            }
+            "window_minimized" => {
+                if let Some(flag) = Self::parse_bool_flag(raw_val) {
+                    self.window_minimized = flag;
+                }
+            }
+            "window_z_order" => self.window_z_order = raw_val.trim().parse::<usize>().ok(),
+            "window_display" => {
+                let unescaped = unescape_field(raw_val.trim());
+                if !unescaped.trim().is_empty() {
+                    self.window_display = Some(unescaped);
+                }
+            }
+            "tab" => self.parse_tab_line(raw_val),
+            "tab_unloaded" => {
+                if let Some(last_tab) = self.tabs.last_mut()
+                    && let Some(flag) = Self::parse_bool_flag(raw_val)
+                {
+                    last_tab.unloaded = flag;
+                }
+            }
+            "tab_nav_index" => {
+                if let Some(last_tab) = self.tabs.last_mut()
+                    && let Ok(parsed_idx) = raw_val.trim().parse::<usize>()
+                {
+                    last_tab.history_index = parsed_idx;
+                }
+            }
+            "tab_nav" => self.parse_tab_nav_line(raw_val),
+            _ => {}
+        }
+    }
+
+    fn parse_tab_line(&mut self, raw_val: &str) {
+        let rest = raw_val.strip_prefix(' ').unwrap_or(raw_val);
+        let mut parts = rest.splitn(3, '\t');
+        let (Some(pinned_raw), Some(url_raw), Some(title_raw)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return;
+        };
+        let pinned_trimmed = pinned_raw.trim();
+        let pinned = pinned_trimmed == "1" || pinned_trimmed.eq_ignore_ascii_case("true");
+        self.tabs.push(SavedTab {
+            url: unescape_field(url_raw),
+            title: unescape_field(title_raw),
+            pinned,
+            unloaded: false,
+            history: Vec::new(),
+            history_index: 0,
+        });
+    }
+
+    fn parse_tab_nav_line(&mut self, raw_val: &str) {
+        let Some(last_tab) = self.tabs.last_mut() else {
+            return;
+        };
+        let rest = raw_val.strip_prefix(' ').unwrap_or(raw_val);
+        let mut parts = rest.splitn(2, '\t');
+        if let (Some(url_raw), Some(title_raw)) = (parts.next(), parts.next()) {
+            let nav_url = unescape_field(url_raw);
+            if !nav_url.trim().is_empty() {
+                last_tab.history.push(TabHistoryItem {
+                    url: nav_url,
+                    title: unescape_field(title_raw),
+                });
+            }
+        }
+    }
+
+    fn finish(mut self) -> SavedWindowSession {
+        for tab in &mut self.tabs {
+            if tab.history.len() <= 1 {
+                tab.history.clear();
+                tab.history_index = 0;
+            } else {
+                tab.history_index = tab.history_index.min(tab.history.len() - 1);
+            }
+        }
+        let window = match (
+            self.window_x,
+            self.window_y,
+            self.window_width,
+            self.window_height,
+        ) {
+            (Some(x), Some(y), Some(w), Some(h)) => {
+                SavedWindowPlacement::new(x, y, w, h, self.window_maximized, self.window_display)
+                    .map(|p| {
+                        p.with_minimized(self.window_minimized)
+                            .with_z_order(self.window_z_order)
+                    })
+            }
+            _ => None,
+        };
+        let active_index = self.active_index.min(self.tabs.len().saturating_sub(1));
+        SavedWindowSession {
+            tabs: self.tabs,
+            active_index,
+            window,
+        }
+    }
+}
+
 impl SavedSession {
+    #[must_use]
     pub fn from_browser_state(state: &BrowserState) -> Self {
         Self::from_browser_state_and_window(state, None)
     }
 
+    #[must_use]
     pub fn from_browser_state_and_window(
         state: &BrowserState,
         window: Option<SavedWindowPlacement>,
@@ -372,6 +410,7 @@ impl SavedSession {
         }
     }
 
+    #[must_use]
     pub fn from_windows(windows: Vec<SavedWindowSession>) -> Self {
         let mut iter = windows.into_iter().filter(|w| !w.is_empty());
         let Some(first) = iter.next() else {
@@ -385,6 +424,7 @@ impl SavedSession {
         }
     }
 
+    #[must_use]
     pub fn all_windows(&self) -> Vec<SavedWindowSession> {
         let mut windows = Vec::with_capacity(1 + self.additional_windows.len());
         let first = SavedWindowSession {
@@ -420,11 +460,13 @@ impl SavedSession {
         }
     }
 
+    #[must_use]
     pub fn without_tab_history(mut self) -> Self {
         self.clear_tab_history();
         self
     }
 
+    #[must_use]
     pub fn load_from_file(path: &Path) -> Option<Self> {
         let content = std::fs::read_to_string(path).ok()?;
         let parsed = Self::parse(&content);
@@ -435,11 +477,17 @@ impl SavedSession {
         }
     }
 
+    #[must_use]
     pub fn load_window_from_file(path: &Path) -> Option<SavedWindowPlacement> {
         let content = std::fs::read_to_string(path).ok()?;
         Self::parse(&content).window
     }
 
+    /// Persists the saved browser session atomically to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing the session file to `path` fails.
     pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
         write_atomic(path, self.serialize(), "session.cfg.tmp")
     }
@@ -528,6 +576,7 @@ impl SavedSession {
         Self::from_windows(windows)
     }
 
+    #[must_use]
     pub fn serialize(&self) -> String {
         let mut out = String::new();
         let primary = SavedWindowSession {
@@ -628,8 +677,8 @@ mod tests {
         let mut state = BrowserState::default();
         state.open_tab("https://example.com", true);
         let win = SavedWindowPlacement::new(
-            66.666664,
-            133.33333,
+            66.666_664,
+            133.333_33,
             1440.5,
             900.25,
             true,

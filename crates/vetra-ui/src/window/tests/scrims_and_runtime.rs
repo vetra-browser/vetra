@@ -2,8 +2,8 @@ use super::super::*;
 
 #[test]
 fn modal_scrim_geometry_insets_uniformly_inside_frameless_win11_border_and_rounds_all_corners() {
-    use super::super::compute_modal_scrim_geometry;
     use crate::fullscreen_anim::PhysicalRect;
+    use crate::platform::compute_modal_scrim_geometry;
 
     let ext = PhysicalRect {
         left: 100,
@@ -55,8 +55,8 @@ fn modal_scrim_geometry_insets_uniformly_inside_frameless_win11_border_and_round
 
 #[test]
 fn modal_scrim_geometry_keeps_top_square_under_system_titlebar_and_zeros_when_maximized() {
-    use super::super::compute_modal_scrim_geometry;
     use crate::fullscreen_anim::PhysicalRect;
+    use crate::platform::compute_modal_scrim_geometry;
 
     let ext = PhysicalRect {
         left: 100,
@@ -83,7 +83,7 @@ fn modal_scrim_geometry_keeps_top_square_under_system_titlebar_and_zeros_when_ma
 
 #[test]
 fn rounded_scrim_rasterizer_clears_exterior_corners_and_antialiases_symmetrically() {
-    use super::super::fill_rounded_scrim_premultiplied_bgra;
+    use crate::platform::fill_rounded_scrim_premultiplied_bgra;
 
     let (w, h) = (40usize, 30usize);
     let mut buf = vec![0u32; w * h];
@@ -122,8 +122,9 @@ fn rounded_scrim_rasterizer_clears_exterior_corners_and_antialiases_symmetricall
 
 #[test]
 fn customize_scrim_geometry_starts_below_chrome_with_square_top_and_rounded_bottom() {
-    use super::super::{compute_customize_scrim_geometry, compute_modal_scrim_geometry};
+    use super::super::compute_customize_scrim_geometry;
     use crate::fullscreen_anim::PhysicalRect;
+    use crate::platform::compute_modal_scrim_geometry;
 
     let ext = PhysicalRect {
         left: 100,
@@ -189,9 +190,10 @@ fn dimming_scrim_hwnd_supports_zero_copy_opacity_factor_updates_and_passthrough_
     use super::super::{
         DimmingScrimInput, MODAL_SCRIM_ALPHA, ModalScrimGeometry, destroy_dimming_scrim_hwnd,
         ensure_dimming_scrim_hwnd, present_dimming_scrim_hwnd_with_factor,
-        set_dimming_scrim_opacity_factor, set_dimming_scrim_passthrough,
+        set_dimming_scrim_opacity_factor,
     };
     use crate::fullscreen_anim::PhysicalRect;
+    use crate::platform::set_dimming_scrim_passthrough;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_TRANSPARENT,
@@ -201,7 +203,10 @@ fn dimming_scrim_hwnd_supports_zero_copy_opacity_factor_updates_and_passthrough_
     assert_ne!(scrim, 0);
 
     let ex_before = unsafe { GetWindowLongPtrW(scrim as HWND, GWL_EXSTYLE) };
-    assert_eq!(ex_before & (WS_EX_TRANSPARENT as isize), 0);
+    assert_eq!(
+        ex_before & vetra_core::num::u32_to_isize(WS_EX_TRANSPARENT),
+        0
+    );
 
     let geom = ModalScrimGeometry {
         rect: PhysicalRect {
@@ -220,7 +225,10 @@ fn dimming_scrim_hwnd_supports_zero_copy_opacity_factor_updates_and_passthrough_
 
     set_dimming_scrim_passthrough(scrim);
     let ex_after = unsafe { GetWindowLongPtrW(scrim as HWND, GWL_EXSTYLE) };
-    assert_ne!(ex_after & (WS_EX_TRANSPARENT as isize), 0);
+    assert_ne!(
+        ex_after & vetra_core::num::u32_to_isize(WS_EX_TRANSPARENT),
+        0
+    );
 
     destroy_dimming_scrim_hwnd(scrim);
 }
@@ -406,7 +414,8 @@ fn startup_insert_after_places_each_window_directly_at_its_target_z_slot() {
 #[test]
 fn browser_and_popup_window_options_disable_inactive_frame_throttle() {
     use super::super::{
-        APP_NAME, ResolvedInitialWindow, browser_window_options, popup_overlay_window_options,
+        APP_NAME, BrowserWindowOptionsSpec, ResolvedInitialWindow, browser_window_options,
+        popup_overlay_window_options,
     };
     use gpui::{
         WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
@@ -420,18 +429,18 @@ fn browser_and_popup_window_options_disable_inactive_frame_throttle() {
     );
 
     let sample_rect = bounds(point(px(100.0), px(80.0)), size(px(1280.0), px(820.0)));
-    let browser_opts = browser_window_options(
-        ResolvedInitialWindow {
+    let browser_opts = browser_window_options(BrowserWindowOptionsSpec {
+        resolved_initial_window: ResolvedInitialWindow {
             window_bounds: WindowBounds::Windowed(sample_rect),
             display_id: None,
             minimized: false,
         },
-        false,
-        false,
-        true,
-        false,
-        APP_NAME,
-    );
+        system_window_frame: false,
+        background_test: false,
+        focus_window: true,
+        defer_show: false,
+        title: APP_NAME.into(),
+    });
     assert_eq!(browser_opts.inactive_frame_interval, None);
     assert_eq!(
         browser_opts.low_power_frame_interval,
@@ -448,18 +457,18 @@ fn browser_and_popup_window_options_disable_inactive_frame_throttle() {
     assert!(browser_opts.focus);
     assert!(browser_opts.show);
 
-    let deferred_opts = browser_window_options(
-        ResolvedInitialWindow {
+    let deferred_opts = browser_window_options(BrowserWindowOptionsSpec {
+        resolved_initial_window: ResolvedInitialWindow {
             window_bounds: WindowBounds::Windowed(sample_rect),
             display_id: None,
             minimized: false,
         },
-        false,
-        false,
-        true,
-        true,
-        APP_NAME,
-    );
+        system_window_frame: false,
+        background_test: false,
+        focus_window: true,
+        defer_show: true,
+        title: APP_NAME.into(),
+    });
     assert!(!deferred_opts.focus);
     assert!(!deferred_opts.show);
 
@@ -571,7 +580,7 @@ fn submenu_two_line_window_targets_measure_subtitle_and_two_line_height() {
 
 #[test]
 fn settings_persistence_coalesces_writes_and_filters_own_watcher_echoes() {
-    use super::super::SettingsPersistence;
+    use super::super::hub::SettingsPersistence;
     use vetra_core::{AppSettings, MenuButtonIcon};
 
     let unique = std::time::SystemTime::now()
@@ -750,7 +759,7 @@ fn customize_toolbar_snapshot_reverts_only_customization_fields() {
 
 #[test]
 fn pump_frame_pacing_boosts_during_active_animations_and_relaxes_when_idle() {
-    use super::super::{
+    use super::super::hub::{
         FAST_ANIMATION_PUMP_INTERVAL, IDLE_PUMP_INTERVAL, UI_ANIMATION_BOOST_HOLD,
         resolve_pump_max_interval,
     };
@@ -789,7 +798,8 @@ fn pump_frame_pacing_boosts_during_active_animations_and_relaxes_when_idle() {
 
 #[test]
 fn periodic_session_stage_throttles_rapid_idle_ticks_but_allows_event_ticks() {
-    use super::super::{PERIODIC_SESSION_STAGE_INTERVAL, should_stage_periodic_session_snapshot};
+    use super::super::hub::PERIODIC_SESSION_STAGE_INTERVAL;
+    use super::super::should_stage_periodic_session_snapshot;
     use std::time::{Duration, Instant};
 
     let t0 = Instant::now();
@@ -811,7 +821,7 @@ fn periodic_session_stage_throttles_rapid_idle_ticks_but_allows_event_ticks() {
 
 #[test]
 fn push_unique_paint_target_deduplicates_and_merges_force_flush() {
-    use super::super::push_unique_paint_target;
+    use super::super::hub::push_unique_paint_target;
 
     let mut out = Vec::new();
     push_unique_paint_target(&mut out, 0, true);
@@ -894,7 +904,8 @@ fn spawn_child_tab_for_link_loads_background_web_tabs_immediately_in_click_order
 
 #[test]
 fn anonymous_theme_palette_title_and_recently_closed_isolation_work() {
-    use super::super::{RecentlyClosedStack, format_anonymous_window_title};
+    use super::super::format_anonymous_window_title;
+    use super::super::hub::RecentlyClosedStack;
     use crate::widgets::UiPalette;
     use vetra_core::{ClosedTab, Language, StyleSheet};
     use vetra_engine::{EngineHostId, WebEngine};
@@ -957,18 +968,13 @@ fn anonymous_theme_palette_title_and_recently_closed_isolation_work() {
 }
 
 #[test]
-fn reload_button_ctrl_click_and_context_menu_layout_support_ignore_cache() {
-    use super::super::{
-        MenuButtonIconConfig, ToolbarWidgetSettingsState, should_reload_button_click_ignore_cache,
-        toolbar_context_menu_height, toolbar_widget_popover_height,
-    };
-    use crate::widgets::menu_popup_height;
+fn reload_button_ctrl_click_triggers_ignore_cache_and_engine_reload() {
+    use super::super::should_reload_button_click_ignore_cache;
     use gpui::{
         Bounds, ClickEvent, KeyboardButton, KeyboardClickEvent, Modifiers, MouseButton,
         MouseClickEvent, MouseDownEvent, MouseUpEvent, point, px,
     };
     use vetra_core::TabId;
-    use vetra_core::ToolbarItem;
     use vetra_engine::WebEngine;
 
     let make_mouse_click = |modifiers: Modifiers| {
@@ -990,45 +996,68 @@ fn reload_button_ctrl_click_and_context_menu_layout_support_ignore_cache() {
     };
 
     let plain = Modifiers::default();
-    let shift = Modifiers {
-        shift: true,
-        ..plain
-    };
-    let ctrl = Modifiers {
-        control: true,
-        ..plain
-    };
-    let cmd = Modifiers {
-        platform: true,
-        ..plain
-    };
-    let ctrl_shift = Modifiers {
-        control: true,
-        shift: true,
-        ..plain
-    };
-
-    assert!(!should_reload_button_click_ignore_cache(&make_mouse_click(
-        plain
-    )));
-    assert!(!should_reload_button_click_ignore_cache(&make_mouse_click(
-        shift
-    )));
-    assert!(should_reload_button_click_ignore_cache(&make_mouse_click(
-        ctrl
-    )));
-    assert!(should_reload_button_click_ignore_cache(&make_mouse_click(
-        cmd
-    )));
-    assert!(should_reload_button_click_ignore_cache(&make_mouse_click(
-        ctrl_shift
-    )));
+    let cases = [
+        (plain, false),
+        (
+            Modifiers {
+                shift: true,
+                ..plain
+            },
+            false,
+        ),
+        (
+            Modifiers {
+                control: true,
+                ..plain
+            },
+            true,
+        ),
+        (
+            Modifiers {
+                platform: true,
+                ..plain
+            },
+            true,
+        ),
+        (
+            Modifiers {
+                control: true,
+                shift: true,
+                ..plain
+            },
+            true,
+        ),
+    ];
+    for (mods, expected) in cases {
+        assert_eq!(
+            should_reload_button_click_ignore_cache(&make_mouse_click(mods)),
+            expected
+        );
+    }
     assert!(!should_reload_button_click_ignore_cache(
         &ClickEvent::Keyboard(KeyboardClickEvent {
             button: KeyboardButton::Enter,
             bounds: Bounds::default(),
         })
     ));
+
+    let stub = vetra_engine::StubEngine::default();
+    stub.reload(TabId(1)).expect("normal reload");
+    stub.reload_ignore_cache(TabId(1)).expect("hard reload");
+    assert_eq!(
+        stub.take_reloads(),
+        vec![(TabId(1), false), (TabId(1), true)]
+    );
+}
+
+#[test]
+fn toolbar_context_menu_and_popover_heights_scale_with_widget_options() {
+    use super::super::{
+        MenuButtonIconConfig, ToolbarWidgetSettingsState, toolbar_context_menu_height,
+        toolbar_widget_popover_height,
+    };
+    use crate::widgets::menu_popup_height;
+    use vetra_core::ToolbarItem;
 
     // Toolbar context menu heights:
     // - Normal mode on ordinary button or empty bar -> 1 item ("Customize toolbar" / "Done"), 0 dividers.
@@ -1060,15 +1089,7 @@ fn reload_button_ctrl_click_and_context_menu_layout_support_ignore_cache() {
                 tab_max_width_px: 240,
                 tab_audio_icon_position: vetra_core::TabAudioIconPosition::LeftOfCloseButton,
             },
-        ) > toolbar_widget_popover_height(ToolbarItem::Reload, &ToolbarWidgetSettingsState::None,)
-    );
-
-    let stub = vetra_engine::StubEngine::default();
-    stub.reload(TabId(1)).expect("normal reload");
-    stub.reload_ignore_cache(TabId(1)).expect("hard reload");
-    assert_eq!(
-        stub.take_reloads(),
-        vec![(TabId(1), false), (TabId(1), true)]
+        ) > toolbar_widget_popover_height(ToolbarItem::Reload, &ToolbarWidgetSettingsState::None)
     );
 }
 
@@ -1133,7 +1154,7 @@ fn owned_modal_dialog_configures_frameless_size_and_position_while_hidden_before
             0,
             "configure_owned_modal_dialog_hwnd must keep modal hidden until attach_host_overlay finishes"
         );
-        let style = GetWindowLongPtrW(modal, GWL_STYLE) as u32;
+        let style = vetra_core::num::isize_to_u32_low(GetWindowLongPtrW(modal, GWL_STYLE));
         assert_ne!(style & WS_POPUP, 0);
         assert_eq!(style & (WS_CAPTION | WS_THICKFRAME | WS_BORDER), 0);
 
@@ -1143,7 +1164,7 @@ fn owned_modal_dialog_configures_frameless_size_and_position_while_hidden_before
             right: 0,
             bottom: 0,
         };
-        assert_ne!(GetWindowRect(modal, &mut rc), 0);
+        assert_ne!(GetWindowRect(modal, &raw mut rc), 0);
         assert_eq!(rc.left, -28_000);
         assert_eq!(rc.top, -27_500);
         assert_eq!(rc.right - rc.left, 525);
@@ -1254,16 +1275,17 @@ fn local_day_bucket_rolls_over_at_local_midnight() {
 
 #[test]
 fn coalesced_background_writer_coalesces_staged_snapshots_and_flushes_latest() {
-    use super::super::CoalescedBackgroundWriter;
+    use super::super::hub::CoalescedBackgroundWriter;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static WRITE_COUNT: AtomicUsize = AtomicUsize::new(0);
-    WRITE_COUNT.store(0, Ordering::SeqCst);
 
     fn write_string(val: &String, path: &std::path::Path) -> std::io::Result<()> {
         WRITE_COUNT.fetch_add(1, Ordering::SeqCst);
         std::fs::write(path, val)
     }
+
+    WRITE_COUNT.store(0, Ordering::SeqCst);
 
     let dir = std::env::temp_dir().join(format!("vetra-coalesced-writer-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);

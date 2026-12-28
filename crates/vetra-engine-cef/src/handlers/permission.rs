@@ -18,7 +18,7 @@ use vetra_engine::{EngineEvent, PermissionPromptRequest, PermissionPromptRespons
 pub(crate) fn decode_permission_request_mask(mask: u32) -> Vec<SitePermission> {
     let mut out = Vec::new();
     let mut push_if = |flag: PermissionRequestTypes, perm: SitePermission| {
-        let bit = flag.get_raw() as u32;
+        let bit = flag.get_raw().cast_unsigned();
         if bit != 0 && (mask & bit) != 0 && !out.contains(&perm) {
             out.push(perm);
         }
@@ -120,7 +120,7 @@ pub(crate) fn decode_permission_request_mask(mask: u32) -> Vec<SitePermission> {
 pub(crate) fn decode_media_access_mask(mask: u32) -> Vec<SitePermission> {
     let mut out = Vec::new();
     let has = |flag: MediaAccessPermissionTypes| -> bool {
-        let bit = flag.get_raw() as u32;
+        let bit = flag.get_raw().cast_unsigned();
         bit != 0 && (mask & bit) != 0
     };
     if has(MediaAccessPermissionTypes::DEVICE_VIDEO_CAPTURE) {
@@ -255,8 +255,7 @@ wrap_permission_handler! {
                 return 0;
             }
             let raw_origin = requesting_origin
-                .map(std::string::ToString::to_string)
-                .unwrap_or_default();
+                .map_or_default(std::string::ToString::to_string);
             let origin = normalize_permission_origin(&raw_origin).unwrap_or(raw_origin);
             let cb = callback.clone();
             let accepted = {
@@ -329,8 +328,7 @@ wrap_permission_handler! {
                 return 0;
             }
             let raw_origin = requesting_origin
-                .map(std::string::ToString::to_string)
-                .unwrap_or_default();
+                .map_or_default(std::string::ToString::to_string);
             let origin = normalize_permission_origin(&raw_origin).unwrap_or(raw_origin);
             let cb = callback.clone();
             let accepted = {
@@ -445,13 +443,17 @@ mod tests {
 
     #[test]
     fn decode_permission_request_mask_maps_geolocation_and_combo() {
-        let geo = PermissionRequestTypes::GEOLOCATION.get_raw() as u32;
+        let geo = PermissionRequestTypes::GEOLOCATION
+            .get_raw()
+            .cast_unsigned();
         assert_eq!(
             decode_permission_request_mask(geo),
             vec![SitePermission::Geolocation]
         );
-        let cam_mic = (PermissionRequestTypes::CAMERA_STREAM.get_raw() as u32)
-            | (PermissionRequestTypes::MIC_STREAM.get_raw() as u32);
+        let cam_mic = (PermissionRequestTypes::CAMERA_STREAM
+            .get_raw()
+            .cast_unsigned())
+            | (PermissionRequestTypes::MIC_STREAM.get_raw().cast_unsigned());
         assert_eq!(
             decode_permission_request_mask(cam_mic),
             vec![SitePermission::Camera, SitePermission::Microphone]
@@ -460,9 +462,15 @@ mod tests {
 
     #[test]
     fn decode_media_access_mask_maps_camera_mic_and_screen() {
-        let mask = (MediaAccessPermissionTypes::DEVICE_VIDEO_CAPTURE.get_raw() as u32)
-            | (MediaAccessPermissionTypes::DEVICE_AUDIO_CAPTURE.get_raw() as u32)
-            | (MediaAccessPermissionTypes::DESKTOP_VIDEO_CAPTURE.get_raw() as u32);
+        let mask = (MediaAccessPermissionTypes::DEVICE_VIDEO_CAPTURE
+            .get_raw()
+            .cast_unsigned())
+            | (MediaAccessPermissionTypes::DEVICE_AUDIO_CAPTURE
+                .get_raw()
+                .cast_unsigned())
+            | (MediaAccessPermissionTypes::DESKTOP_VIDEO_CAPTURE
+                .get_raw()
+                .cast_unsigned());
         assert_eq!(
             decode_media_access_mask(mask),
             vec![

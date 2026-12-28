@@ -77,7 +77,10 @@ pub struct PermissionPromptPopupView {
 }
 
 impl PermissionPromptPopupView {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "popup view constructor receives flat permission prompt state, palette, and callbacks"
+    )]
     pub fn new(
         palette: &UiPalette,
         language: Language,
@@ -92,8 +95,7 @@ impl PermissionPromptPopupView {
         let icon = permissions
             .first()
             .copied()
-            .map(permission_icon_glyph)
-            .unwrap_or(IconGlyph::Shield);
+            .map_or(IconGlyph::Shield, permission_icon_glyph);
         let origin_display = SharedString::from(format_permission_origin_for_display(origin));
         let permissions_text = SharedString::from(format_permission_list(permissions, language));
         let height_logical = permission_prompt_height(is_anonymous);
@@ -119,13 +121,13 @@ impl PermissionPromptPopupView {
     pub fn begin_enter(
         &mut self,
         popup_hwnd: usize,
-        target_x_px: i32,
-        target_y_px: i32,
+        target_left_px: i32,
+        target_top_px: i32,
         scale_factor: f32,
         cx: &mut Context<Self>,
     ) {
         self.motion
-            .begin_enter(popup_hwnd, target_x_px, target_y_px, scale_factor, cx);
+            .begin_enter(popup_hwnd, target_left_px, target_top_px, scale_factor, cx);
     }
 
     pub fn begin_exit(
@@ -140,6 +142,95 @@ impl PermissionPromptPopupView {
         let cb = cb.clone();
         self.motion.dispatch_terminal(move |cx| cb(cx), cx);
     }
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let strings = self.language.strings();
+        let on_dismiss = self.on_dismiss.clone();
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded(px(6.0))
+                            .bg(palette.control_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                VectorIcon::new(self.icon)
+                                    .size(15.0)
+                                    .color(palette.accent_border),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(14.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.text_strong)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(self.origin_display.clone()),
+                    ),
+            )
+            .child(
+                IconButton::new("permission-prompt-close", IconGlyph::Close)
+                    .palette(palette)
+                    .box_size(24.0)
+                    .icon_size(14.0)
+                    .ghost()
+                    .tooltip(strings.tooltip_close)
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        this.dispatch_once(&on_dismiss, cx);
+                    })),
+            )
+    }
+
+    fn render_action_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let strings = self.language.strings();
+        let on_allow = self.on_allow.clone();
+        let on_block = self.on_block.clone();
+
+        div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                Button::new("permission-prompt-block", strings.permission_prompt_block)
+                    .palette(palette)
+                    .size(ButtonSize::Md)
+                    .variant(ButtonVariant::Secondary)
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        this.dispatch_once(&on_block, cx);
+                    })),
+            )
+            .child(
+                Button::new("permission-prompt-allow", strings.permission_prompt_allow)
+                    .palette(palette)
+                    .size(ButtonSize::Md)
+                    .variant(ButtonVariant::Primary)
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        this.dispatch_once(&on_allow, cx);
+                    })),
+            )
+    }
 }
 
 impl Render for PermissionPromptPopupView {
@@ -150,10 +241,6 @@ impl Render for PermissionPromptPopupView {
         let palette = self.palette;
         let strings = self.language.strings();
         let opacity = self.motion.opacity();
-
-        let on_allow = self.on_allow.clone();
-        let on_block = self.on_block.clone();
-        let on_dismiss = self.on_dismiss.clone();
         let on_dismiss_key = self.on_dismiss.clone();
 
         div()
@@ -182,60 +269,7 @@ impl Render for PermissionPromptPopupView {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .w(px(26.0))
-                                            .h(px(26.0))
-                                            .rounded(px(6.0))
-                                            .bg(palette.control_bg)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                VectorIcon::new(self.icon)
-                                                    .size(15.0)
-                                                    .color(palette.accent_border),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .text_size(px(14.0))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(palette.text_strong)
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(self.origin_display.clone()),
-                                    ),
-                            )
-                            .child(
-                                IconButton::new("permission-prompt-close", IconGlyph::Close)
-                                    .palette(palette)
-                                    .box_size(24.0)
-                                    .icon_size(14.0)
-                                    .ghost()
-                                    .tooltip(strings.tooltip_close)
-                                    .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                        this.dispatch_once(&on_dismiss, cx);
-                                    })),
-                            ),
-                    )
+                    .child(self.render_header(cx))
                     .child(
                         div()
                             .flex()
@@ -261,30 +295,6 @@ impl Render for PermissionPromptPopupView {
                         )
                     }),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(
-                        Button::new("permission-prompt-block", strings.permission_prompt_block)
-                            .palette(palette)
-                            .size(ButtonSize::Md)
-                            .variant(ButtonVariant::Secondary)
-                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                this.dispatch_once(&on_block, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("permission-prompt-allow", strings.permission_prompt_allow)
-                            .palette(palette)
-                            .size(ButtonSize::Md)
-                            .variant(ButtonVariant::Primary)
-                            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                                this.dispatch_once(&on_allow, cx);
-                            })),
-                    ),
-            )
+            .child(self.render_action_buttons(cx))
     }
 }

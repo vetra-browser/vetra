@@ -57,6 +57,7 @@ pub struct JsDialogLayoutMetrics {
     pub message_needs_scroll: bool,
 }
 
+#[must_use]
 pub fn format_js_dialog_title(origin_url: &str, language: Language) -> String {
     if let Some(normalized) = normalize_permission_origin(origin_url) {
         let guarded = format_url_for_display(&normalized);
@@ -72,6 +73,7 @@ pub fn format_js_dialog_title(origin_url: &str, language: Language) -> String {
     language.strings().js_dialog_page_says.to_string()
 }
 
+#[must_use]
 pub fn js_dialog_focus_order(kind: &JsDialogKind, can_suppress: bool) -> Vec<JsDialogFocusTarget> {
     let mut order = Vec::with_capacity(4);
     if matches!(kind, JsDialogKind::Prompt { .. }) {
@@ -87,6 +89,7 @@ pub fn js_dialog_focus_order(kind: &JsDialogKind, can_suppress: bool) -> Vec<JsD
     order
 }
 
+#[must_use]
 pub fn initial_js_dialog_focus(kind: &JsDialogKind) -> JsDialogFocusTarget {
     match kind {
         JsDialogKind::Prompt { .. } => JsDialogFocusTarget::PromptInput,
@@ -94,6 +97,7 @@ pub fn initial_js_dialog_focus(kind: &JsDialogKind) -> JsDialogFocusTarget {
     }
 }
 
+#[must_use]
 pub fn resolve_js_dialog_key(
     current: JsDialogFocusTarget,
     kind: &JsDialogKind,
@@ -173,23 +177,36 @@ pub fn resolve_js_dialog_key(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JsDialogKeyModifiers {
+    pub ctrl_or_platform: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+#[must_use]
 pub fn resolve_js_dialog_fallback_shortcut(
-    ctrl_or_platform: bool,
-    shift: bool,
-    alt: bool,
+    modifiers: JsDialogKeyModifiers,
     key: &str,
     is_held: bool,
 ) -> Option<String> {
     if is_held {
         return None;
     }
-    format_shortcut(ctrl_or_platform, shift, alt, key)
+    format_shortcut(
+        modifiers.ctrl_or_platform,
+        modifiers.shift,
+        modifiers.alt,
+        key,
+    )
 }
 
+#[must_use]
 pub fn is_system_close_window_shortcut(shortcut: &str) -> bool {
     !cfg!(target_os = "macos") && shortcut.eq_ignore_ascii_case("alt+f4")
 }
 
+#[must_use]
 pub fn compute_js_dialog_layout(
     kind: &JsDialogKind,
     can_suppress: bool,
@@ -197,18 +214,18 @@ pub fn compute_js_dialog_layout(
     avail_viewport_width_px: f32,
     avail_viewport_height_px: f32,
 ) -> JsDialogLayoutMetrics {
+    // DialogShell framing: 18px top/bottom padding (36px) + 22px title + 12px footer gap + 32px footer = 102px.
+    const BASE_CHROME_HEIGHT_PX: f32 = 102.0;
+    const BODY_ITEM_GAP_PX: f32 = 10.0;
+    const PROMPT_FIELD_HEIGHT_PX: f32 = 34.0;
+    const SUPPRESS_ROW_HEIGHT_PX: f32 = 22.0;
+
     let avail_w = if avail_viewport_width_px.is_finite() && avail_viewport_width_px > 0.0 {
         avail_viewport_width_px
     } else {
         JS_DIALOG_MAX_WIDTH_PX + 24.0
     };
     let width_px = (avail_w - 24.0).clamp(JS_DIALOG_MIN_WIDTH_PX, JS_DIALOG_MAX_WIDTH_PX);
-
-    // DialogShell framing: 18px top/bottom padding (36px) + 22px title + 12px footer gap + 32px footer = 102px.
-    const BASE_CHROME_HEIGHT_PX: f32 = 102.0;
-    const BODY_ITEM_GAP_PX: f32 = 10.0;
-    const PROMPT_FIELD_HEIGHT_PX: f32 = 34.0;
-    const SUPPRESS_ROW_HEIGHT_PX: f32 = 22.0;
 
     let prompt_extra = if matches!(kind, JsDialogKind::Prompt { .. }) {
         BODY_ITEM_GAP_PX + PROMPT_FIELD_HEIGHT_PX
@@ -251,6 +268,7 @@ pub fn compute_js_dialog_layout(
     }
 }
 
+#[must_use]
 pub fn compute_js_dialog_local_y(
     chrome_bottom_px: f32,
     avail_height_px: f32,
@@ -325,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_order_and_keyboard_navigation_cover_alert_confirm_and_prompt() {
+    fn focus_order_covers_alert_confirm_and_prompt() {
         let alert = JsDialogKind::Alert;
         let confirm = JsDialogKind::Confirm;
         let prompt = JsDialogKind::Prompt {
@@ -366,8 +384,15 @@ mod tests {
                 JsDialogFocusTarget::OkButton,
             ]
         );
+    }
 
-        // Inside PromptInput, Tab moves to SuppressCheckbox, while Left/Space/Enter pass to input.
+    #[test]
+    fn keyboard_navigation_covers_prompt_checkbox_and_footer_buttons() {
+        let confirm = JsDialogKind::Confirm;
+        let prompt = JsDialogKind::Prompt {
+            default_text: "hello".to_string(),
+        };
+
         assert_eq!(
             resolve_js_dialog_key(
                 JsDialogFocusTarget::PromptInput,
@@ -403,8 +428,6 @@ mod tests {
             ),
             Some(JsDialogKeyOutcome::PassToTextInput)
         );
-
-        // On SuppressCheckbox, Space toggles checkbox while Enter confirms dialog.
         assert_eq!(
             resolve_js_dialog_key(
                 JsDialogFocusTarget::SuppressCheckbox,
@@ -427,8 +450,6 @@ mod tests {
             ),
             Some(JsDialogKeyOutcome::Confirm)
         );
-
-        // On footer buttons, Left/Right swap Cancel <-> OK, Enter triggers focused button, Escape cancels.
         assert_eq!(
             resolve_js_dialog_key(
                 JsDialogFocusTarget::OkButton,
@@ -508,8 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_shortcut_resolves_tab_switching_and_browser_chords_without_eating_typing_or_repeats()
-     {
+    fn ctrl_tab_in_js_dialog_bypasses_intra_dialog_focus_cycle() {
         let alert = JsDialogKind::Alert;
         let confirm = JsDialogKind::Confirm;
         let prompt = JsDialogKind::Prompt {
@@ -552,50 +572,67 @@ mod tests {
             ),
             Some(JsDialogKeyOutcome::PassToTextInput)
         );
+    }
+
+    #[test]
+    fn fallback_shortcut_resolves_tab_switching_and_browser_chords_without_eating_typing_or_repeats()
+     {
+        let ctrl = JsDialogKeyModifiers {
+            ctrl_or_platform: true,
+            ..Default::default()
+        };
+        let ctrl_shift = JsDialogKeyModifiers {
+            ctrl_or_platform: true,
+            shift: true,
+            ..Default::default()
+        };
+        let shift = JsDialogKeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let alt = JsDialogKeyModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let none = JsDialogKeyModifiers::default();
 
         assert_eq!(
-            resolve_js_dialog_fallback_shortcut(true, false, false, "Tab", false),
+            resolve_js_dialog_fallback_shortcut(ctrl, "Tab", false),
             Some("ctrl+tab".to_string())
         );
         assert_eq!(
-            resolve_js_dialog_fallback_shortcut(true, true, false, "Tab", false),
+            resolve_js_dialog_fallback_shortcut(ctrl_shift, "Tab", false),
             Some("ctrl+shift+tab".to_string())
         );
         assert_eq!(
-            resolve_js_dialog_fallback_shortcut(true, false, false, "w", false),
+            resolve_js_dialog_fallback_shortcut(ctrl, "w", false),
             Some("ctrl+w".to_string())
         );
         assert_eq!(
-            resolve_js_dialog_fallback_shortcut(true, false, false, "е", false),
+            resolve_js_dialog_fallback_shortcut(ctrl, "е", false),
             Some("ctrl+t".to_string())
         );
         assert_eq!(
-            resolve_js_dialog_fallback_shortcut(false, false, false, "F5", false),
+            resolve_js_dialog_fallback_shortcut(none, "F5", false),
             Some("f5".to_string())
         );
         // Held auto-repeat keys and plain dialog keys/typing must never fire browser shortcuts.
+        assert_eq!(resolve_js_dialog_fallback_shortcut(ctrl, "Tab", true), None);
         assert_eq!(
-            resolve_js_dialog_fallback_shortcut(true, false, false, "Tab", true),
+            resolve_js_dialog_fallback_shortcut(none, "Tab", false),
             None
         );
         assert_eq!(
-            resolve_js_dialog_fallback_shortcut(false, false, false, "Tab", false),
+            resolve_js_dialog_fallback_shortcut(shift, "Tab", false),
             None
         );
         assert_eq!(
-            resolve_js_dialog_fallback_shortcut(false, true, false, "Tab", false),
+            resolve_js_dialog_fallback_shortcut(none, "Enter", false),
             None
         );
+        assert_eq!(resolve_js_dialog_fallback_shortcut(none, "a", false), None);
         assert_eq!(
-            resolve_js_dialog_fallback_shortcut(false, false, false, "Enter", false),
-            None
-        );
-        assert_eq!(
-            resolve_js_dialog_fallback_shortcut(false, false, false, "a", false),
-            None
-        );
-        assert_eq!(
-            resolve_js_dialog_fallback_shortcut(false, false, true, "F4", false),
+            resolve_js_dialog_fallback_shortcut(alt, "F4", false),
             Some("alt+f4".to_string())
         );
         if !cfg!(target_os = "macos") {

@@ -133,7 +133,7 @@ fn embeds_version_info_app_name_in_binary() {
 
     unsafe {
         let mut handle = 0u32;
-        let size = GetFileVersionInfoSizeW(wide_bin.as_ptr(), &mut handle);
+        let size = GetFileVersionInfoSizeW(wide_bin.as_ptr(), &raw mut handle);
         assert!(
             size > 0,
             "vetra.exe is missing VS_VERSION_INFO resource (GetFileVersionInfoSizeW returned 0)"
@@ -154,8 +154,8 @@ fn embeds_version_info_app_name_in_binary() {
             let found = VerQueryValueW(
                 data.as_ptr().cast(),
                 query.as_ptr(),
-                &mut value_ptr,
-                &mut value_len,
+                &raw mut value_ptr,
+                &raw mut value_len,
             );
             assert!(
                 found != 0 && !value_ptr.is_null() && value_len > 0,

@@ -543,6 +543,7 @@ fn tab_leading_visual_and_classes_reflect_loading_favicon_unload_and_internal_st
 
 #[test]
 fn fullscreen_state_composes_html5_and_f11_and_defers_host_shrink_until_renderer_exits() {
+    use crate::window_placement::{CONTENT_FULLSCREEN_EXIT_TIMEOUT, FullscreenState};
     let mut fs = FullscreenState::default();
     let tab1 = TabId(1);
     let tab2 = TabId(2);

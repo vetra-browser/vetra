@@ -18,14 +18,17 @@ pub enum DownloadState {
 }
 
 impl DownloadState {
+    #[must_use]
     pub const fn is_active(self) -> bool {
         matches!(self, Self::InProgress | Self::Paused)
     }
 
+    #[must_use]
     pub const fn is_finished(self) -> bool {
         !self.is_active()
     }
 
+    #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::InProgress => "in_progress",
@@ -36,6 +39,7 @@ impl DownloadState {
         }
     }
 
+    #[must_use]
     pub fn from_config_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "in_progress" => Some(Self::InProgress),
@@ -84,19 +88,25 @@ pub struct DownloadRecord {
 }
 
 impl DownloadRecord {
+    #[must_use]
     pub fn progress_fraction(&self) -> Option<f32> {
         if self.total_bytes > 0 {
-            let ratio = (self.received_bytes.max(0) as f64 / self.total_bytes as f64) as f32;
+            let ratio = crate::num::f64_to_f32(
+                crate::num::i64_to_f64(self.received_bytes.max(0))
+                    / crate::num::i64_to_f64(self.total_bytes),
+            );
             Some(ratio.clamp(0.0, 1.0))
         } else {
             None
         }
     }
 
+    #[must_use]
     pub fn file_exists(&self) -> bool {
         !self.full_path.as_os_str().is_empty() && self.full_path.exists()
     }
 
+    #[must_use]
     pub fn matches_filter(&self, filter: DownloadFilter) -> bool {
         match filter {
             DownloadFilter::All => true,
@@ -105,6 +115,7 @@ impl DownloadRecord {
         }
     }
 
+    #[must_use]
     pub fn matches_query(&self, query_lower: &str) -> bool {
         if query_lower.is_empty() {
             return true;
@@ -133,6 +144,7 @@ impl Default for DownloadHistory {
 }
 
 impl DownloadHistory {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
@@ -140,18 +152,22 @@ impl DownloadHistory {
         }
     }
 
+    #[must_use]
     pub fn entries(&self) -> &[DownloadRecord] {
         &self.entries
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[must_use]
     pub fn get(&self, id: DownloadId) -> Option<&DownloadRecord> {
         self.entries.iter().find(|e| e.id == id)
     }
@@ -209,20 +225,24 @@ impl DownloadHistory {
         before.saturating_sub(self.entries.len())
     }
 
+    #[must_use]
     pub fn has_active(&self) -> bool {
         self.entries.iter().any(|e| e.state.is_active())
     }
 
+    #[must_use]
     pub fn has_in_progress(&self) -> bool {
         self.entries
             .iter()
             .any(|e| e.state == DownloadState::InProgress)
     }
 
+    #[must_use]
     pub fn has_finished(&self) -> bool {
         self.entries.iter().any(|e| e.state.is_finished())
     }
 
+    #[must_use]
     pub fn has_unacknowledged_finished(&self) -> bool {
         self.entries
             .iter()
@@ -231,6 +251,7 @@ impl DownloadHistory {
 
     /// Aggregate progress across all active downloads (`0.0..=1.0`), or `None` when no active
     /// downloads have a known total byte size.
+    #[must_use]
     pub fn aggregate_progress(&self) -> Option<f32> {
         let mut total: i64 = 0;
         let mut received: i64 = 0;
@@ -246,10 +267,15 @@ impl DownloadHistory {
         if !any_known || total <= 0 {
             return None;
         }
-        Some(((received as f64) / (total as f64)).clamp(0.0, 1.0) as f32)
+        Some(crate::num::f64_to_f32(
+            (crate::num::i64_to_f64(received) / crate::num::i64_to_f64(total)).clamp(0.0, 1.0),
+        ))
     }
 
+    #[must_use]
     pub fn serialize(&self) -> String {
+        use std::fmt::Write as _;
+
         let mut out = String::from("# Vetra download history\n");
         for entry in &self.entries {
             let persisted_state = if entry.state.is_active() {
@@ -258,11 +284,7 @@ impl DownloadHistory {
                 entry.state
             };
             let full_path_str = entry.full_path.to_string_lossy();
-            let finished = entry
-                .finished_at_ms
-                .map(|v| v.to_string())
-                .unwrap_or_default();
-            use std::fmt::Write as _;
+            let finished = entry.finished_at_ms.map_or_default(|v| v.to_string());
             out.push_str("\n[download]\n");
             let _ = writeln!(out, "id = {}", entry.id.0);
             let _ = writeln!(out, "state = {}", persisted_state.config_key());
@@ -361,6 +383,7 @@ impl DownloadHistory {
         self.entries.push(rec);
     }
 
+    #[must_use]
     pub fn load_from_file(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(raw) => Self::parse(&raw),
@@ -368,6 +391,11 @@ impl DownloadHistory {
         }
     }
 
+    /// Persists the download history atomically to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing the downloads file to `path` fails.
     pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
         write_atomic(path, self.serialize(), "downloads.cfg.tmp")
     }
@@ -393,8 +421,7 @@ impl PartialRecord {
         let filename = if self.filename.trim().is_empty() {
             self.full_path
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
+                .map_or_default(|n| n.to_string_lossy().into_owned())
         } else {
             self.filename
         };
@@ -421,6 +448,7 @@ impl PartialRecord {
 }
 
 /// Resolves the OS default Downloads directory, falling back to the system temp directory.
+#[must_use]
 pub fn default_downloads_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -456,6 +484,7 @@ pub fn default_downloads_dir() -> PathBuf {
 }
 
 /// Returns a non-colliding path in `dir` for `filename` (e.g. `archive (1).zip`, `archive (2).zip`).
+#[must_use]
 pub fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
     let initial = dir.join(filename);
     if !initial.exists() {
@@ -481,12 +510,14 @@ pub fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
     initial
 }
 
+#[must_use]
 pub fn format_byte_size(bytes: i64, language: Language) -> String {
-    let b = bytes.max(0) as f64;
-    let s = language.strings();
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    let b = crate::num::i64_to_f64(bytes.max(0));
+    let s = language.strings();
     if b >= GB {
         format!("{:.2} {}", b / GB, s.unit_gb)
     } else if b >= MB {
@@ -498,6 +529,7 @@ pub fn format_byte_size(bytes: i64, language: Language) -> String {
     }
 }
 
+#[must_use]
 pub fn format_download_speed(bytes_per_sec: i64, language: Language) -> String {
     let s = language.strings();
     format!(
@@ -507,6 +539,7 @@ pub fn format_download_speed(bytes_per_sec: i64, language: Language) -> String {
     )
 }
 
+#[must_use]
 pub fn format_download_eta(
     received_bytes: i64,
     total_bytes: i64,
@@ -516,7 +549,10 @@ pub fn format_download_eta(
     if total_bytes <= 0 || speed_bps <= 0 || received_bytes >= total_bytes {
         return None;
     }
-    let remaining_secs = ((total_bytes - received_bytes) as f64 / speed_bps as f64).ceil() as u64;
+    let remaining_secs = crate::num::f64_to_u64(
+        (crate::num::i64_to_f64(total_bytes - received_bytes) / crate::num::i64_to_f64(speed_bps))
+            .ceil(),
+    );
     let s = language.strings();
     if remaining_secs < 60 {
         Some(format!("{} {}", remaining_secs.max(1), s.unit_sec_short))
@@ -569,8 +605,10 @@ mod tests {
                 0
             },
             state,
-            started_at_ms: 1_700_000_000_000 + id as i64,
-            finished_at_ms: state.is_finished().then_some(1_700_000_005_000 + id as i64),
+            started_at_ms: 1_700_000_000_000 + id.cast_signed(),
+            finished_at_ms: state
+                .is_finished()
+                .then_some(1_700_000_005_000 + id.cast_signed()),
             opened_or_acknowledged: false,
             can_resume: matches!(state, DownloadState::Paused | DownloadState::Interrupted),
         }

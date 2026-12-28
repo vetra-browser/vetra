@@ -12,6 +12,14 @@ pub(super) fn verify_archive_checksum(path: &Path, entry: &CefFile) -> Result<bo
     Err(Error::MissingChecksum(entry.name.clone()))
 }
 
+/// Downloads and verifies the minimal CEF archive for `target` and `cef_version` from the
+/// default download URL into `location` (or the shared local archive cache).
+///
+/// # Errors
+///
+/// Returns an error if the configured GitHub repository slug is invalid, the index cannot be
+/// downloaded, `target` or `cef_version` is unsupported or unpinned, the archive download fails
+/// after retries, checksum verification fails, or local filesystem I/O fails.
 pub fn download_target_archive<P>(
     target: &str,
     cef_version: &str,
@@ -30,6 +38,14 @@ where
     )
 }
 
+/// Downloads and verifies the minimal CEF archive for `target` and `cef_version` from `url`
+/// into `location` (or the shared local archive cache).
+///
+/// # Errors
+///
+/// Returns an error if the index cannot be downloaded or parsed, `target` or `cef_version` is
+/// unsupported or unpinned, the archive download fails after retries, checksum verification
+/// fails, or local filesystem I/O fails.
 pub fn download_target_archive_from<P>(
     url: &str,
     target: &str,
@@ -57,6 +73,13 @@ where
     )
 }
 
+/// Extracts a downloaded `.tar.bz2` CEF `archive` for `target` into `location` and normalizes
+/// its directory layout.
+///
+/// # Errors
+///
+/// Returns an error if `archive` cannot be opened or unpacked, its filename does not end with
+/// `.tar.bz2`, `target` is unsupported, or moving/cleaning extracted files fails.
 pub fn extract_target_archive<P, Q>(
     target: &str,
     archive: P,
@@ -67,6 +90,8 @@ where
     P: AsRef<Path>,
     Q: AsRef<Path>,
 {
+    const RELEASE_DIR: &str = "Release";
+
     if show_progress {
         println!("Extracting archive: {}", archive.as_ref().display());
     }
@@ -101,7 +126,6 @@ where
         fs_err::remove_dir_all(old_dir)?;
     }
 
-    const RELEASE_DIR: &str = "Release";
     fs_err::rename(extracted_dir.join(RELEASE_DIR), &cef_dir)?;
 
     if os != "macos" {
@@ -142,6 +166,12 @@ where
     Ok(cef_dir)
 }
 
+/// Builds and links the requested `cef_version` into `location` via `nix-build`.
+///
+/// # Errors
+///
+/// Returns an error if spawning `nix-build` fails or if `nix-build` exits with a non-zero
+/// status (`Error::NixFailed`).
 pub fn install_nix_cef<P>(cef_version: &str, location: P, show_progress: bool) -> Result<()>
 where
     P: AsRef<Path>,

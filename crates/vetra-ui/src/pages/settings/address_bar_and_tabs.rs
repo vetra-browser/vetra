@@ -1,0 +1,374 @@
+use gpui::{IntoElement, SharedString, div, prelude::*, px};
+use vetra_core::{IdleUnloadTimeout, Language};
+
+use super::types::{IdleUnloadTimeoutSelectHandler, idle_unload_timeout_label};
+use super::{render_section_heading, settings_indented_row_collapse, settings_row_collapse};
+use crate::pages::{SelectDismissHandler, SettingsSearchMatches};
+use crate::widgets::{
+    AnimatedCollapse, ClickHandler, Select, SelectOption, SettingRow, SettingToggleRow, UiPalette,
+};
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat settings section visibility and toggle flags"
+)]
+pub(super) struct AddressBarSectionInput {
+    pub palette: UiPalette,
+    pub language: Language,
+    pub visible: bool,
+    pub show_history_suggestions: bool,
+    pub show_inline_autocomplete: bool,
+    pub show_search_suggestions: bool,
+    pub show_search_suggestions_anonymous: bool,
+    pub history_suggestions: bool,
+    pub inline_autocomplete: bool,
+    pub search_suggestions: bool,
+    pub search_suggestions_in_anonymous: bool,
+}
+
+pub(super) struct AddressBarSectionActions {
+    pub history_suggestions: ClickHandler,
+    pub inline_autocomplete: ClickHandler,
+    pub search_suggestions: ClickHandler,
+    pub search_suggestions_anonymous: ClickHandler,
+}
+
+impl AddressBarSectionInput {
+    pub(super) fn from_page_data(
+        matches: &SettingsSearchMatches,
+        is_searching: bool,
+        data: &super::types::SettingsPageData,
+    ) -> Self {
+        Self {
+            palette: data.palette,
+            language: data.language,
+            visible: matches.has_address_bar(),
+            show_history_suggestions: matches.address_bar_history_suggestions
+                || (is_searching && matches.address_bar_inline_autocomplete),
+            show_inline_autocomplete: matches.address_bar_inline_autocomplete,
+            show_search_suggestions: matches.address_bar_search_suggestions
+                || (is_searching && matches.address_bar_search_suggestions_anonymous),
+            show_search_suggestions_anonymous: matches.address_bar_search_suggestions_anonymous,
+            history_suggestions: data.address_bar_history_suggestions,
+            inline_autocomplete: data.address_bar_inline_autocomplete,
+            search_suggestions: data.address_bar_search_suggestions,
+            search_suggestions_in_anonymous: data.address_bar_search_suggestions_in_anonymous,
+        }
+    }
+}
+
+pub(super) fn render_address_bar_section(
+    input: &AddressBarSectionInput,
+    actions: AddressBarSectionActions,
+) -> impl IntoElement + use<> {
+    let palette = input.palette;
+    let s = input.language.strings();
+    let show_history_suggestions = input.show_history_suggestions;
+    let show_inline_autocomplete = input.show_inline_autocomplete;
+    let show_search_suggestions = input.show_search_suggestions;
+    let show_search_suggestions_anonymous = input.show_search_suggestions_anonymous;
+    let history_suggestions = input.history_suggestions;
+    let inline_autocomplete = input.inline_autocomplete;
+    let search_suggestions = input.search_suggestions;
+    let search_suggestions_in_anonymous = input.search_suggestions_in_anonymous;
+    AnimatedCollapse::new("search-section-address-bar", input.visible, move || {
+        div()
+            .w_full()
+            .pb(px(12.0))
+            .flex()
+            .flex_col()
+            .child(render_section_heading(
+                s.settings_section_address_bar,
+                &palette,
+            ))
+            .child(settings_row_collapse(
+                "search-row-address-bar-history-suggestions",
+                show_history_suggestions,
+                move || {
+                    SettingToggleRow::new(
+                        "setting-address-bar-history-suggestions",
+                        s.settings_address_bar_history_suggestions_title,
+                        history_suggestions,
+                    )
+                    .description(s.settings_address_bar_history_suggestions_description)
+                    .palette(palette)
+                    .on_click(actions.history_suggestions)
+                },
+            ))
+            .child(settings_indented_row_collapse(
+                "search-row-address-bar-inline-autocomplete",
+                show_inline_autocomplete,
+                move || {
+                    SettingToggleRow::new(
+                        "setting-address-bar-inline-autocomplete",
+                        s.settings_address_bar_inline_autocomplete_title,
+                        inline_autocomplete,
+                    )
+                    .description(s.settings_address_bar_inline_autocomplete_description)
+                    .disabled(!history_suggestions)
+                    .palette(palette)
+                    .on_click(actions.inline_autocomplete)
+                },
+            ))
+            .child(settings_row_collapse(
+                "search-row-address-bar-search-suggestions",
+                show_search_suggestions,
+                move || {
+                    SettingToggleRow::new(
+                        "setting-address-bar-search-suggestions",
+                        s.settings_address_bar_search_suggestions_title,
+                        search_suggestions,
+                    )
+                    .description(s.settings_address_bar_search_suggestions_description)
+                    .palette(palette)
+                    .on_click(actions.search_suggestions)
+                },
+            ))
+            .child(settings_indented_row_collapse(
+                "search-row-address-bar-search-suggestions-anonymous",
+                show_search_suggestions_anonymous,
+                move || {
+                    SettingToggleRow::new(
+                        "setting-address-bar-search-suggestions-anonymous",
+                        s.settings_address_bar_search_suggestions_anonymous_title,
+                        search_suggestions_in_anonymous,
+                    )
+                    .description(s.settings_address_bar_search_suggestions_anonymous_description)
+                    .disabled(!search_suggestions)
+                    .palette(palette)
+                    .on_click(actions.search_suggestions_anonymous)
+                },
+            ))
+    })
+    .fast(true)
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat settings section visibility and toggle flags"
+)]
+pub(super) struct TabsSectionInput {
+    pub palette: UiPalette,
+    pub language: Language,
+    pub visible: bool,
+    pub show_restore_tabs: bool,
+    pub show_unload_bg_tabs: bool,
+    pub show_defer_bg_media: bool,
+    pub show_idle_unload: bool,
+    pub show_auto_load: bool,
+    pub restore_previous_tabs: bool,
+    pub unload_background_tabs_on_startup: bool,
+    pub defer_background_tab_media: bool,
+    pub auto_load_unloaded_tabs: bool,
+    pub idle_unload_timeout: IdleUnloadTimeout,
+    pub idle_unload_select_open: bool,
+}
+
+pub(super) struct TabsSectionActions {
+    pub toggle_restore_tabs: ClickHandler,
+    pub toggle_unload_bg_tabs_on_startup: ClickHandler,
+    pub toggle_defer_bg_tab_media: ClickHandler,
+    pub toggle_auto_load_unloaded: ClickHandler,
+    pub toggle_idle_unload_select: ClickHandler,
+    pub dismiss_idle_unload_select: SelectDismissHandler,
+    pub select_idle_unload_timeout: IdleUnloadTimeoutSelectHandler,
+}
+
+impl TabsSectionInput {
+    pub(super) fn from_page_data(
+        matches: &SettingsSearchMatches,
+        is_searching: bool,
+        data: &super::types::SettingsPageData,
+    ) -> Self {
+        Self {
+            palette: data.palette,
+            language: data.language,
+            visible: matches.has_tabs(),
+            show_restore_tabs: matches.tabs_restore_on_startup
+                || (is_searching && matches.tabs_unload_bg_on_startup),
+            show_unload_bg_tabs: matches.tabs_unload_bg_on_startup,
+            show_defer_bg_media: matches.tabs_defer_bg_media,
+            show_idle_unload: matches.tabs_idle_unload,
+            show_auto_load: matches.tabs_auto_load,
+            restore_previous_tabs: data.restore_previous_tabs,
+            unload_background_tabs_on_startup: data.unload_background_tabs_on_startup,
+            defer_background_tab_media: data.defer_background_tab_media,
+            auto_load_unloaded_tabs: data.auto_load_unloaded_tabs,
+            idle_unload_timeout: data.idle_unload_timeout,
+            idle_unload_select_open: data.idle_unload_select_open,
+        }
+    }
+}
+
+fn build_idle_unload_select(
+    language: Language,
+    timeout: IdleUnloadTimeout,
+    open: bool,
+    palette: &UiPalette,
+    on_toggle: ClickHandler,
+    on_dismiss: SelectDismissHandler,
+    on_select: &IdleUnloadTimeoutSelectHandler,
+) -> Select {
+    let mut control = Select::new("setting-idle-unload-select", open)
+        .palette(*palette)
+        .on_toggle(on_toggle)
+        .on_dismiss(on_dismiss);
+    for candidate in IdleUnloadTimeout::ALL {
+        let opt_id = SharedString::from(format!("setting-idle-unload-{}", candidate.config_key()));
+        let cb = on_select.clone();
+        control = control.option(
+            SelectOption::new(
+                opt_id,
+                idle_unload_timeout_label(candidate, language),
+                candidate == timeout,
+            )
+            .on_click(move |_, window, cx| cb(&candidate, window, cx)),
+        );
+    }
+    control
+}
+
+struct ToggleRowState {
+    visible: bool,
+    checked: bool,
+}
+
+struct TabsStartupRowsSpec {
+    palette: UiPalette,
+    language: Language,
+    restore_tabs: ToggleRowState,
+    unload_bg_tabs: ToggleRowState,
+    on_toggle_restore_tabs: ClickHandler,
+    on_toggle_unload_bg_tabs_on_startup: ClickHandler,
+}
+
+fn render_tabs_startup_rows(spec: TabsStartupRowsSpec) -> impl IntoElement + use<> {
+    let palette = spec.palette;
+    let s = spec.language.strings();
+    let restore_previous_tabs = spec.restore_tabs.checked;
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(settings_row_collapse(
+            "search-row-restore-tabs",
+            spec.restore_tabs.visible,
+            move || {
+                SettingToggleRow::new(
+                    "setting-restore-previous-tabs",
+                    s.settings_restore_tabs_title,
+                    restore_previous_tabs,
+                )
+                .description(s.settings_restore_tabs_description)
+                .palette(palette)
+                .on_click(spec.on_toggle_restore_tabs)
+            },
+        ))
+        .child(settings_indented_row_collapse(
+            "search-row-unload-bg-tabs-on-startup",
+            spec.unload_bg_tabs.visible,
+            move || {
+                SettingToggleRow::new(
+                    "setting-unload-bg-tabs-on-startup",
+                    s.settings_unload_bg_tabs_on_startup_title,
+                    spec.unload_bg_tabs.checked,
+                )
+                .description(s.settings_unload_bg_tabs_on_startup_description)
+                .disabled(!restore_previous_tabs)
+                .palette(palette)
+                .on_click(spec.on_toggle_unload_bg_tabs_on_startup)
+            },
+        ))
+}
+
+pub(super) fn render_tabs_section(
+    input: &TabsSectionInput,
+    actions: TabsSectionActions,
+) -> impl IntoElement + use<> {
+    let palette = input.palette;
+    let language = input.language;
+    let s = language.strings();
+    let show_restore_tabs = input.show_restore_tabs;
+    let show_unload_bg_tabs = input.show_unload_bg_tabs;
+    let show_defer_bg_media = input.show_defer_bg_media;
+    let show_idle_unload = input.show_idle_unload;
+    let show_auto_load = input.show_auto_load;
+    let restore_previous_tabs = input.restore_previous_tabs;
+    let unload_background_tabs_on_startup = input.unload_background_tabs_on_startup;
+    let defer_background_tab_media = input.defer_background_tab_media;
+    let auto_load_unloaded_tabs = input.auto_load_unloaded_tabs;
+    let idle_unload_control = build_idle_unload_select(
+        language,
+        input.idle_unload_timeout,
+        input.idle_unload_select_open,
+        &palette,
+        actions.toggle_idle_unload_select,
+        actions.dismiss_idle_unload_select,
+        &actions.select_idle_unload_timeout,
+    );
+
+    AnimatedCollapse::new("search-section-tabs", input.visible, move || {
+        div()
+            .w_full()
+            .pb(px(12.0))
+            .flex()
+            .flex_col()
+            .child(render_section_heading(s.settings_section_tabs, &palette))
+            .child(render_tabs_startup_rows(TabsStartupRowsSpec {
+                palette,
+                language,
+                restore_tabs: ToggleRowState {
+                    visible: show_restore_tabs,
+                    checked: restore_previous_tabs,
+                },
+                unload_bg_tabs: ToggleRowState {
+                    visible: show_unload_bg_tabs,
+                    checked: unload_background_tabs_on_startup,
+                },
+                on_toggle_restore_tabs: actions.toggle_restore_tabs,
+                on_toggle_unload_bg_tabs_on_startup: actions.toggle_unload_bg_tabs_on_startup,
+            }))
+            .child(settings_row_collapse(
+                "search-row-defer-bg-tab-media",
+                show_defer_bg_media,
+                move || {
+                    SettingToggleRow::new(
+                        "setting-defer-bg-tab-media",
+                        s.settings_defer_bg_tab_media_title,
+                        defer_background_tab_media,
+                    )
+                    .description(s.settings_defer_bg_tab_media_description)
+                    .palette(palette)
+                    .on_click(actions.toggle_defer_bg_tab_media)
+                },
+            ))
+            .child(settings_row_collapse(
+                "search-row-idle-unload",
+                show_idle_unload,
+                move || {
+                    SettingRow::new(
+                        "setting-idle-unload",
+                        s.settings_idle_unload_title,
+                        idle_unload_control,
+                    )
+                    .description(s.settings_idle_unload_description)
+                    .palette(palette)
+                },
+            ))
+            .child(settings_row_collapse(
+                "search-row-auto-load",
+                show_auto_load,
+                move || {
+                    SettingToggleRow::new(
+                        "setting-auto-load-unloaded-tabs",
+                        s.settings_auto_load_unloaded_tabs_title,
+                        auto_load_unloaded_tabs,
+                    )
+                    .description(s.settings_auto_load_unloaded_tabs_description)
+                    .palette(palette)
+                    .on_click(actions.toggle_auto_load_unloaded)
+                },
+            ))
+    })
+    .fast(true)
+}

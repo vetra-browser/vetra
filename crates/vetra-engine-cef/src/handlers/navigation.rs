@@ -85,12 +85,10 @@ pub(crate) fn split_navigation_history(
             url: entry.url,
             title,
         };
-        if entry.index == current_idx {
-            current = Some(item);
-        } else if entry.index < current_idx {
-            back.push((entry.index, item));
-        } else {
-            forward.push((entry.index, item));
+        match entry.index.cmp(&current_idx) {
+            std::cmp::Ordering::Equal => current = Some(item),
+            std::cmp::Ordering::Less => back.push((entry.index, item)),
+            std::cmp::Ordering::Greater => forward.push((entry.index, item)),
         }
     }
     back.sort_by_key(|a| std::cmp::Reverse(a.0));

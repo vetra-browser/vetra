@@ -27,12 +27,23 @@ const EMPTY_BODY_HEIGHT_PX: f32 = 64.0;
 const OUTER_PADDING_Y_PX: f32 = 16.0;
 const DIVIDERS_HEIGHT_PX: f32 = 18.0;
 
+#[derive(Clone, Copy)]
+enum EntryActionKind {
+    Pause,
+    Resume,
+    Cancel,
+    ShowInFolder,
+    Retry,
+    Remove,
+}
+
 pub fn downloads_popup_height(visible_count: usize) -> f32 {
     let clamped = visible_count.min(DOWNLOADS_POPUP_MAX_VISIBLE_ITEMS);
     let body_h = if clamped == 0 {
         EMPTY_BODY_HEIGHT_PX
     } else {
-        clamped as f32 * ROW_HEIGHT_PX + (clamped.saturating_sub(1)) as f32 * ROW_GAP_PX
+        vetra_core::num::usize_to_f32(clamped) * ROW_HEIGHT_PX
+            + vetra_core::num::usize_to_f32(clamped.saturating_sub(1)) * ROW_GAP_PX
     };
     (OUTER_PADDING_Y_PX + HEADER_HEIGHT_PX + DIVIDERS_HEIGHT_PX + body_h + FOOTER_HEIGHT_PX).ceil()
 }
@@ -79,9 +90,7 @@ pub fn format_download_subtitle(record: &DownloadRecord, language: Language) -> 
             }
         }
         DownloadState::Completed => {
-            if !record.file_exists() {
-                s.downloads_status_missing_file.to_string()
-            } else {
+            if record.file_exists() {
                 let bytes = if record.total_bytes > 0 {
                     record.total_bytes
                 } else {
@@ -96,6 +105,8 @@ pub fn format_download_subtitle(record: &DownloadRecord, language: Language) -> 
                 } else {
                     s.downloads_status_completed.to_string()
                 }
+            } else {
+                s.downloads_status_missing_file.to_string()
             }
         }
         DownloadState::Canceled => s.downloads_status_canceled.to_string(),
@@ -125,17 +136,17 @@ pub fn format_download_subtitle(record: &DownloadRecord, language: Language) -> 
 pub type DownloadIdAppCallback = Rc<dyn Fn(DownloadId, &mut App)>;
 
 pub struct DownloadsPopupCallbacks {
-    pub on_open_file: DownloadIdAppCallback,
-    pub on_show_in_folder: DownloadIdAppCallback,
-    pub on_pause: DownloadIdAppCallback,
-    pub on_resume: DownloadIdAppCallback,
-    pub on_cancel: DownloadIdAppCallback,
-    pub on_retry: DownloadIdAppCallback,
-    pub on_remove: DownloadIdAppCallback,
-    pub on_clear_finished: PopupAppCallback,
-    pub on_open_downloads_folder: PopupAppCallback,
-    pub on_open_all_downloads: PopupAppCallback,
-    pub on_dismiss: PopupAppCallback,
+    pub open_file: DownloadIdAppCallback,
+    pub show_in_folder: DownloadIdAppCallback,
+    pub pause: DownloadIdAppCallback,
+    pub resume: DownloadIdAppCallback,
+    pub cancel: DownloadIdAppCallback,
+    pub retry: DownloadIdAppCallback,
+    pub remove: DownloadIdAppCallback,
+    pub clear_finished: PopupAppCallback,
+    pub open_downloads_folder: PopupAppCallback,
+    pub open_all_downloads: PopupAppCallback,
+    pub dismiss: PopupAppCallback,
 }
 
 pub struct DownloadsPopupView {
@@ -149,7 +160,10 @@ pub struct DownloadsPopupView {
 }
 
 impl DownloadsPopupView {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "popup view constructor receives flat UI state, palette, and callbacks"
+    )]
     pub fn new(
         palette: &UiPalette,
         language: Language,
@@ -198,37 +212,25 @@ impl DownloadsPopupView {
     pub fn begin_enter(
         &mut self,
         popup_hwnd: usize,
-        target_x_px: i32,
-        target_y_px: i32,
+        target_left_px: i32,
+        target_top_px: i32,
         scale_factor: f32,
         cx: &mut Context<Self>,
     ) {
         self.motion
-            .begin_enter(popup_hwnd, target_x_px, target_y_px, scale_factor, cx);
+            .begin_enter(popup_hwnd, target_left_px, target_top_px, scale_factor, cx);
     }
 
     pub fn begin_exit(&mut self, on_complete: PopupAppCallback, cx: &mut Context<Self>) -> bool {
         self.motion.begin_exit(on_complete, cx)
     }
-}
-
-impl Render for DownloadsPopupView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        sync_window_hover_state(window, cx);
-        self.motion.step_motion(window, cx);
-
+    fn render_header(&self, has_finished: bool) -> impl IntoElement {
         let p = self.palette;
         let s = self.language.strings();
-        let closing = self.motion.is_closing();
-        let opacity = self.motion.opacity();
-        let has_finished = self.entries.iter().any(|e| e.state.is_finished());
+        let on_clear = self.callbacks.clear_finished.clone();
+        let on_open_folder = self.callbacks.open_downloads_folder.clone();
 
-        let on_dismiss = self.callbacks.on_dismiss.clone();
-        let on_clear = self.callbacks.on_clear_finished.clone();
-        let on_open_folder = self.callbacks.on_open_downloads_folder.clone();
-        let on_open_all = self.callbacks.on_open_all_downloads.clone();
-
-        let header = div()
+        div()
             .w_full()
             .h(px(HEADER_HEIGHT_PX))
             .px(px(6.0))
@@ -290,271 +292,258 @@ impl Render for DownloadsPopupView {
                         )
                         .leading_gap_px(4.0),
                     ),
-            );
+            )
+    }
 
-        let visible: Vec<DownloadRecord> = self
-            .entries
-            .iter()
-            .take(DOWNLOADS_POPUP_MAX_VISIBLE_ITEMS)
-            .cloned()
-            .collect();
-        let is_empty = visible.is_empty();
+    fn entry_action_button(&self, id: DownloadId, kind: EntryActionKind) -> IconButton {
+        let s = self.language.strings();
+        let (id_prefix, glyph, tooltip, danger, callback) = match kind {
+            EntryActionKind::Pause => (
+                "dl-popup-pause",
+                IconGlyph::Pause,
+                s.downloads_action_pause,
+                false,
+                &self.callbacks.pause,
+            ),
+            EntryActionKind::Resume => (
+                "dl-popup-resume",
+                IconGlyph::Play,
+                s.downloads_action_resume,
+                false,
+                &self.callbacks.resume,
+            ),
+            EntryActionKind::Cancel => (
+                "dl-popup-cancel",
+                IconGlyph::Close,
+                s.downloads_action_cancel,
+                true,
+                &self.callbacks.cancel,
+            ),
+            EntryActionKind::ShowInFolder => (
+                "dl-popup-folder",
+                IconGlyph::FolderOpen,
+                s.downloads_action_show_in_folder,
+                false,
+                &self.callbacks.show_in_folder,
+            ),
+            EntryActionKind::Retry => (
+                "dl-popup-retry",
+                IconGlyph::RotateCw,
+                s.downloads_action_retry,
+                false,
+                &self.callbacks.retry,
+            ),
+            EntryActionKind::Remove => (
+                "dl-popup-remove",
+                IconGlyph::Trash2,
+                s.downloads_action_remove,
+                true,
+                &self.callbacks.remove,
+            ),
+        };
+        let cb = callback.clone();
+        let mut btn = IconButton::new((id_prefix, id.0), glyph)
+            .box_size(26.0)
+            .icon_size(13.0)
+            .palette(self.palette)
+            .tooltip(tooltip)
+            .on_click(move |_, _, cx| cb(id, cx));
+        if danger {
+            btn = btn.danger_on_hover();
+        }
+        btn
+    }
 
-        let mut list_col = div().w_full().flex().flex_col();
-        list_col = list_col.child(
-            AnimatedCollapse::new("dl-popup-empty-state", is_empty, move || {
+    fn render_entry_actions(&self, record: &DownloadRecord, file_exists: bool) -> impl IntoElement {
+        let id = record.id;
+        let state = record.state;
+
+        let actions = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            });
+
+        match state {
+            DownloadState::InProgress => actions
+                .child(self.entry_action_button(id, EntryActionKind::Pause))
+                .child(self.entry_action_button(id, EntryActionKind::Cancel)),
+            DownloadState::Paused => actions
+                .child(self.entry_action_button(id, EntryActionKind::Resume))
+                .child(self.entry_action_button(id, EntryActionKind::Cancel)),
+            DownloadState::Completed => actions
+                .when(file_exists, |el| {
+                    el.child(self.entry_action_button(id, EntryActionKind::ShowInFolder))
+                })
+                .child(self.entry_action_button(id, EntryActionKind::Remove)),
+            DownloadState::Canceled | DownloadState::Interrupted => {
+                let primary_kind = if state == DownloadState::Interrupted && record.can_resume {
+                    EntryActionKind::Resume
+                } else {
+                    EntryActionKind::Retry
+                };
+                actions
+                    .child(self.entry_action_button(id, primary_kind))
+                    .child(self.entry_action_button(id, EntryActionKind::Remove))
+            }
+        }
+    }
+
+    fn render_entry_info_col(
+        &self,
+        record: &DownloadRecord,
+        file_exists: bool,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let state = record.state;
+        let subtitle = format_download_subtitle(record, self.language);
+        let progress = record.progress_fraction();
+
+        let mut info_col = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
                 div()
                     .w_full()
-                    .h(px(EMPTY_BODY_HEIGHT_PX))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.0))
+                    .text_size(px(13.0))
+                    .line_height(px(17.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if state == DownloadState::Completed && !file_exists {
+                        p.text_muted
+                    } else {
+                        p.text_primary
+                    })
+                    .truncate()
+                    .child(UiLabel::new(SharedString::from(record.filename.clone()))),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(11.5))
+                    .line_height(px(15.0))
                     .text_color(p.text_muted)
-                    .child(VectorIcon::new(IconGlyph::Download).size(20.0))
+                    .truncate()
+                    .child(UiLabel::new(SharedString::from(subtitle))),
+            );
+
+        if state.is_active() {
+            let frac = progress.unwrap_or(0.35).clamp(0.04, 1.0);
+            let fill_color = if state == DownloadState::Paused {
+                p.text_muted
+            } else {
+                p.accent_border
+            };
+            info_col = info_col.child(
+                div()
+                    .w_full()
+                    .h(px(3.0))
+                    .mt(px(2.0))
+                    .rounded(px(2.0))
+                    .bg(p.control_bg)
+                    .overflow_hidden()
                     .child(
                         div()
-                            .text_size(px(13.0))
-                            .child(UiLabel::new(s.downloads_popup_empty)),
-                    )
-            })
-            .fast(true),
-        );
-
-        for (idx, record) in visible.into_iter().enumerate() {
-            let id = record.id;
-            let state = record.state;
-            let file_exists = record.file_exists();
-            let can_open = state == DownloadState::Completed && file_exists;
-            let subtitle = format_download_subtitle(&record, self.language);
-            let progress = record.progress_fraction();
-
-            let icon_color = match state {
-                DownloadState::InProgress => p.accent_border,
-                DownloadState::Completed if !record.opened_or_acknowledged && file_exists => {
-                    p.accent_border
-                }
-                _ => p.text_muted,
-            };
-
-            let on_open_file = self.callbacks.on_open_file.clone();
-            let on_show_in_folder = self.callbacks.on_show_in_folder.clone();
-            let on_pause = self.callbacks.on_pause.clone();
-            let on_resume = self.callbacks.on_resume.clone();
-            let on_cancel = self.callbacks.on_cancel.clone();
-            let on_retry = self.callbacks.on_retry.clone();
-            let on_remove = self.callbacks.on_remove.clone();
-
-            let mut actions = div()
-                .flex_shrink_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                });
-
-            match state {
-                DownloadState::InProgress => {
-                    actions = actions
-                        .child(
-                            IconButton::new(("dl-popup-pause", id.0), IconGlyph::Pause)
-                                .box_size(26.0)
-                                .icon_size(13.0)
-                                .palette(p)
-                                .tooltip(s.downloads_action_pause)
-                                .on_click(move |_, _, cx| on_pause(id, cx)),
-                        )
-                        .child(
-                            IconButton::new(("dl-popup-cancel", id.0), IconGlyph::Close)
-                                .box_size(26.0)
-                                .icon_size(13.0)
-                                .danger_on_hover()
-                                .palette(p)
-                                .tooltip(s.downloads_action_cancel)
-                                .on_click(move |_, _, cx| on_cancel(id, cx)),
-                        );
-                }
-                DownloadState::Paused => {
-                    actions = actions
-                        .child(
-                            IconButton::new(("dl-popup-resume", id.0), IconGlyph::Play)
-                                .box_size(26.0)
-                                .icon_size(13.0)
-                                .palette(p)
-                                .tooltip(s.downloads_action_resume)
-                                .on_click(move |_, _, cx| on_resume(id, cx)),
-                        )
-                        .child(
-                            IconButton::new(("dl-popup-cancel", id.0), IconGlyph::Close)
-                                .box_size(26.0)
-                                .icon_size(13.0)
-                                .danger_on_hover()
-                                .palette(p)
-                                .tooltip(s.downloads_action_cancel)
-                                .on_click(move |_, _, cx| on_cancel(id, cx)),
-                        );
-                }
-                DownloadState::Completed => {
-                    if file_exists {
-                        actions = actions.child(
-                            IconButton::new(("dl-popup-folder", id.0), IconGlyph::FolderOpen)
-                                .box_size(26.0)
-                                .icon_size(13.0)
-                                .palette(p)
-                                .tooltip(s.downloads_action_show_in_folder)
-                                .on_click(move |_, _, cx| on_show_in_folder(id, cx)),
-                        );
-                    }
-                    actions = actions.child(
-                        IconButton::new(("dl-popup-remove", id.0), IconGlyph::Trash2)
-                            .box_size(26.0)
-                            .icon_size(13.0)
-                            .danger_on_hover()
-                            .palette(p)
-                            .tooltip(s.downloads_action_remove)
-                            .on_click(move |_, _, cx| on_remove(id, cx)),
-                    );
-                }
-                DownloadState::Canceled | DownloadState::Interrupted => {
-                    if state == DownloadState::Interrupted && record.can_resume {
-                        actions = actions.child(
-                            IconButton::new(("dl-popup-resume", id.0), IconGlyph::Play)
-                                .box_size(26.0)
-                                .icon_size(13.0)
-                                .palette(p)
-                                .tooltip(s.downloads_action_resume)
-                                .on_click(move |_, _, cx| on_resume(id, cx)),
-                        );
-                    } else {
-                        actions = actions.child(
-                            IconButton::new(("dl-popup-retry", id.0), IconGlyph::RotateCw)
-                                .box_size(26.0)
-                                .icon_size(13.0)
-                                .palette(p)
-                                .tooltip(s.downloads_action_retry)
-                                .on_click(move |_, _, cx| on_retry(id, cx)),
-                        );
-                    }
-                    actions = actions.child(
-                        IconButton::new(("dl-popup-remove", id.0), IconGlyph::Trash2)
-                            .box_size(26.0)
-                            .icon_size(13.0)
-                            .danger_on_hover()
-                            .palette(p)
-                            .tooltip(s.downloads_action_remove)
-                            .on_click(move |_, _, cx| on_remove(id, cx)),
-                    );
-                }
-            }
-
-            let mut info_col = div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .w_full()
-                        .text_size(px(13.0))
-                        .line_height(px(17.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(if state == DownloadState::Completed && !file_exists {
-                            p.text_muted
-                        } else {
-                            p.text_primary
-                        })
-                        .truncate()
-                        .child(UiLabel::new(SharedString::from(record.filename))),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .text_size(px(11.5))
-                        .line_height(px(15.0))
-                        .text_color(p.text_muted)
-                        .truncate()
-                        .child(UiLabel::new(SharedString::from(subtitle))),
-                );
-
-            if state.is_active() {
-                let frac = progress.unwrap_or(0.35).clamp(0.04, 1.0);
-                let fill_color = if state == DownloadState::Paused {
-                    p.text_muted
-                } else {
-                    p.accent_border
-                };
-                info_col = info_col.child(
-                    div()
-                        .w_full()
-                        .h(px(3.0))
-                        .mt(px(2.0))
-                        .rounded(px(2.0))
-                        .bg(p.control_bg)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative(frac))
-                                .rounded(px(2.0))
-                                .bg(fill_color),
-                        ),
-                );
-            }
-
-            let mut row = div()
-                .id(("dl-popup-row", id.0))
-                .w_full()
-                .h(px(ROW_HEIGHT_PX))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .when(idx > 0, |el| el.mt(px(ROW_GAP_PX)))
-                .when(can_open, |el| {
-                    el.cursor_pointer()
-                        .hover(|st| st.bg(p.popup_item_hover_bg))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.motion.can_accept_input() {
-                                return;
-                            }
-                            let cb = on_open_file.clone();
-                            this.motion.dispatch_terminal(move |cx| cb(id, cx), cx);
-                        }))
-                })
-                .when(!can_open, |el| el.hover(|st| st.bg(p.popup_item_hover_bg)))
-                .child(
-                    div()
-                        .w(px(28.0))
-                        .h(px(28.0))
-                        .flex_shrink_0()
-                        .rounded(px(6.0))
-                        .bg(p.control_bg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            VectorIcon::new(IconGlyph::FileText)
-                                .size(15.0)
-                                .color(icon_color),
-                        ),
-                )
-                .child(info_col)
-                .child(actions);
-
-            if !can_open {
-                row = row.cursor_default();
-            }
-
-            list_col = list_col.child(row);
+                            .h_full()
+                            .w(gpui::relative(frac))
+                            .rounded(px(2.0))
+                            .bg(fill_color),
+                    ),
+            );
         }
+        info_col
+    }
 
-        #[cfg_attr(not(test), allow(unused_mut))]
+    fn render_entry_row(
+        &self,
+        idx: usize,
+        record: &DownloadRecord,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let id = record.id;
+        let state = record.state;
+        let file_exists = record.file_exists();
+        let can_open = state == DownloadState::Completed && file_exists;
+
+        let icon_color = match state {
+            DownloadState::InProgress => p.accent_border,
+            DownloadState::Completed if !record.opened_or_acknowledged && file_exists => {
+                p.accent_border
+            }
+            _ => p.text_muted,
+        };
+
+        let info_col = self.render_entry_info_col(record, file_exists);
+        let actions = self.render_entry_actions(record, file_exists);
+        let on_open_file = self.callbacks.open_file.clone();
+
+        let mut row = div()
+            .id(("dl-popup-row", id.0))
+            .w_full()
+            .h(px(ROW_HEIGHT_PX))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .when(idx > 0, |el| el.mt(px(ROW_GAP_PX)))
+            .when(can_open, |el| {
+                el.cursor_pointer()
+                    .hover(|st| st.bg(p.popup_item_hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.motion.can_accept_input() {
+                            return;
+                        }
+                        let cb = on_open_file.clone();
+                        this.motion.dispatch_terminal(move |cx| cb(id, cx), cx);
+                    }))
+            })
+            .when(!can_open, |el| el.hover(|st| st.bg(p.popup_item_hover_bg)))
+            .child(
+                div()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .flex_shrink_0()
+                    .rounded(px(6.0))
+                    .bg(p.control_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        VectorIcon::new(IconGlyph::FileText)
+                            .size(15.0)
+                            .color(icon_color),
+                    ),
+            )
+            .child(info_col)
+            .child(actions);
+
+        if !can_open {
+            row = row.cursor_default();
+        }
+        row
+    }
+
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let s = self.language.strings();
+        let on_open_all = self.callbacks.open_all_downloads.clone();
+
+        #[cfg_attr(
+            not(test),
+            expect(
+                unused_mut,
+                reason = "mutated only in #[cfg(test)] to attach debug selectors"
+            )
+        )]
         let mut footer = div()
             .id("dl-popup-all-downloads")
             .w_full()
@@ -591,6 +580,54 @@ impl Render for DownloadsPopupView {
         {
             footer = footer.debug_selector(|| "dl-popup-all-downloads".to_string());
         }
+        footer
+    }
+}
+
+impl Render for DownloadsPopupView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
+        self.motion.step_motion(window, cx);
+
+        let p = self.palette;
+        let s = self.language.strings();
+        let closing = self.motion.is_closing();
+        let opacity = self.motion.opacity();
+        let has_finished = self.entries.iter().any(|e| e.state.is_finished());
+        let on_dismiss = self.callbacks.dismiss.clone();
+
+        let visible: Vec<DownloadRecord> = self
+            .entries
+            .iter()
+            .take(DOWNLOADS_POPUP_MAX_VISIBLE_ITEMS)
+            .cloned()
+            .collect();
+        let is_empty = visible.is_empty();
+
+        let mut list_col = div().w_full().flex().flex_col().child(
+            AnimatedCollapse::new("dl-popup-empty-state", is_empty, move || {
+                div()
+                    .w_full()
+                    .h(px(EMPTY_BODY_HEIGHT_PX))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .text_color(p.text_muted)
+                    .child(VectorIcon::new(IconGlyph::Download).size(20.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .child(UiLabel::new(s.downloads_popup_empty)),
+                    )
+            })
+            .fast(true),
+        );
+
+        for (idx, record) in visible.iter().enumerate() {
+            list_col = list_col.child(self.render_entry_row(idx, record, cx));
+        }
 
         div()
             .id("downloads-popup")
@@ -619,10 +656,10 @@ impl Render for DownloadsPopupView {
             .flex()
             .flex_col()
             .opacity(opacity)
-            .child(header)
+            .child(self.render_header(has_finished))
             .child(div().w_full().h(px(1.0)).my(px(4.0)).bg(p.popup_border))
             .child(list_col)
             .child(div().w_full().h(px(1.0)).my(px(4.0)).bg(p.popup_border))
-            .child(footer)
+            .child(self.render_footer(cx))
     }
 }

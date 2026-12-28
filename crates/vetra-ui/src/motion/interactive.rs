@@ -104,6 +104,11 @@ fn step_channel(
 
 /// Stateful GPUI element wrapper driving continuous `hover`, `press`, and `active` springs
 /// with automatic velocity preservation on mid-flight interruption and `reduce_motion` support.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent interactive element state and pressability flags"
+)]
+#[must_use]
 pub struct InteractiveMotion {
     motion_id: ElementId,
     is_active: bool,

@@ -6,7 +6,7 @@
 //!
 //! Because `vetra` links dynamically against `libcef.so` (`DT_NEEDED: libffmpeg.so`), glibc's
 //! `ld.so` resolves `libffmpeg.so` before `main()` runs. When the bundled `libffmpeg.so` lacks
-//! H.264/AAC decoders and the user has installed a compatible Chromium FFmpeg codecs package from
+//! H.264/AAC decoders and the user has installed a compatible Chromium `FFmpeg` codecs package from
 //! their Linux distribution (e.g. `chromium-codecs-ffmpeg-extra`), [`ensure_linux_system_ffmpeg`]
 //! verifies ABI + symbol compatibility in an isolated `RTLD_LOCAL` handle, stages a single
 //! `libffmpeg.so` symlink inside Vetra's runtime cache directory, prepends that directory to
@@ -34,20 +34,24 @@ pub struct FfmpegAbiProbe {
 }
 
 impl FfmpegAbiProbe {
+    #[must_use]
     pub const fn avcodec_major(self) -> u32 {
         self.avcodec_version >> 16
     }
 
+    #[must_use]
     pub const fn avformat_major(self) -> u32 {
         self.avformat_version >> 16
     }
 
+    #[must_use]
     pub const fn avutil_major(self) -> u32 {
         self.avutil_version >> 16
     }
 
     /// Returns `true` when `candidate` is ABI-compatible with the `host` Chromium `libffmpeg.so`
     /// and supplies both H.264 and AAC decoders.
+    #[must_use]
     pub const fn is_compatible_upgrade_for(self, host: Self) -> bool {
         self.has_chromium_first_dts_symbol
             && self.has_h264_decoder
@@ -71,6 +75,7 @@ where
 
 /// Builds the ordered list of candidate Chromium `libffmpeg.so` paths on Linux for `arch`
 /// (`"x86_64"` or `"aarch64"`).
+#[must_use]
 pub fn candidate_system_ffmpeg_paths(
     custom_path: Option<&Path>,
     xdg_data_home: Option<&Path>,
@@ -126,6 +131,7 @@ pub fn candidate_system_ffmpeg_paths(
 }
 
 /// Prepends `codec_dir` to an existing `LD_LIBRARY_PATH` value without duplicating entries.
+#[must_use]
 pub fn prepend_ld_library_path(codec_dir: &Path, existing: Option<&str>) -> String {
     let dir_str = codec_dir.to_string_lossy();
     match existing {
@@ -343,21 +349,25 @@ pub fn ensure_linux_system_ffmpeg() {}
 mod tests {
     use super::*;
 
+    const fn av_version(major: u32, minor: u32, micro: u32) -> u32 {
+        (major << 16) | (minor << 8) | micro
+    }
+
     #[test]
     fn abi_probe_accepts_only_matching_chromium_ffmpeg_with_h264_and_aac() {
         let host = FfmpegAbiProbe {
-            avcodec_version: (61 << 16) | (19 << 8) | 100,
-            avformat_version: (61 << 16) | (7 << 8) | 100,
-            avutil_version: (59 << 16) | (39 << 8) | 100,
+            avcodec_version: av_version(61, 19, 100),
+            avformat_version: av_version(61, 7, 100),
+            avutil_version: av_version(59, 39, 100),
             has_chromium_first_dts_symbol: true,
             has_h264_decoder: false,
             has_aac_decoder: false,
         };
 
         let valid_distro_extra = FfmpegAbiProbe {
-            avcodec_version: (61 << 16) | (21 << 8) | 101,
-            avformat_version: (61 << 16) | (9 << 8) | 100,
-            avutil_version: (59 << 16) | (40 << 8) | 100,
+            avcodec_version: av_version(61, 21, 101),
+            avformat_version: av_version(61, 9, 100),
+            avutil_version: av_version(59, 40, 100),
             has_chromium_first_dts_symbol: true,
             has_h264_decoder: true,
             has_aac_decoder: true,
@@ -366,7 +376,7 @@ mod tests {
 
         // Reject older/newer incompatible FFmpeg major ABI (e.g. FFmpeg 60.x vs 61.x).
         let wrong_major = FfmpegAbiProbe {
-            avcodec_version: (60 << 16) | (31 << 8) | 102,
+            avcodec_version: av_version(60, 31, 102),
             ..valid_distro_extra
         };
         assert!(!wrong_major.is_compatible_upgrade_for(host));

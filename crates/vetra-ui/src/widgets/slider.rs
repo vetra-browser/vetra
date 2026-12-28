@@ -20,14 +20,16 @@ const SLIDER_HORIZONTAL_INSET_PX: f32 = 8.0;
 const SLIDER_THUMB_REST_RADIUS_PX: f32 = 7.0;
 const SLIDER_THUMB_ACTIVE_RADIUS_PX: f32 = 8.0;
 
+#[must_use]
 pub fn slider_ratio_for_value(value: u16, min_value: u16, max_value: u16) -> f32 {
     if max_value <= min_value {
         return 0.0;
     }
     let clamped = value.clamp(min_value, max_value);
-    (clamped - min_value) as f32 / (max_value - min_value) as f32
+    f32::from(clamped - min_value) / f32::from(max_value - min_value)
 }
 
+#[must_use]
 pub fn slider_value_for_local_x(
     local_x_px: f32,
     track_width_px: f32,
@@ -37,6 +39,7 @@ pub fn slider_value_for_local_x(
     slider_value_for_local_x_stepped(local_x_px, track_width_px, min_value, max_value, 1)
 }
 
+#[must_use]
 pub fn slider_value_for_local_x_stepped(
     local_x_px: f32,
     track_width_px: f32,
@@ -54,14 +57,14 @@ pub fn slider_value_for_local_x_stepped(
     if ratio >= 1.0 {
         return max_value;
     }
-    let raw = min_value as f32 + ratio * (max_value - min_value) as f32;
+    let raw = f32::from(min_value) + ratio * f32::from(max_value - min_value);
     let snapped = if step > 1 {
-        let s = step as f32;
-        ((raw / s).round() as i32) * (step as i32)
+        let s = f32::from(step);
+        vetra_core::num::f32_to_i32((raw / s).round()) * i32::from(step)
     } else {
-        raw.round() as i32
+        vetra_core::num::f32_to_i32(raw.round())
     };
-    snapped.clamp(min_value as i32, max_value as i32) as u16
+    vetra_core::num::i32_to_u16(snapped.clamp(i32::from(min_value), i32::from(max_value)))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -101,164 +104,81 @@ struct SliderTrackElement {
     on_change: Option<SliderChangeHandler>,
 }
 
-impl Element for SliderTrackElement {
-    type RequestLayoutState = SliderLayoutState;
-    type PrepaintState = Hitbox;
-
-    fn id(&self) -> Option<ElementId> {
-        Some(self.id.clone())
+fn step_slider_spring_channel(
+    sp: &mut SpringState,
+    target: f32,
+    cfg: gpui::SpringConfig,
+    dt: f32,
+    snap: bool,
+) -> bool {
+    if snap {
+        *sp = SpringState {
+            position: target,
+            velocity: 0.0,
+        };
+        return true;
     }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
+    if dt > 0.0 {
+        *sp = cfg.step(*sp, target, dt);
     }
+    if cfg.is_settled(*sp, target, SPRING_SETTLE_EPSILON) {
+        *sp = SpringState {
+            position: target,
+            velocity: 0.0,
+        };
+        true
+    } else {
+        false
+    }
+}
 
-    fn request_layout(
+impl SliderElementState {
+    fn step_springs(
         &mut self,
-        global_id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let reduce_motion = cx.reduce_motion();
-        let target_ratio = slider_ratio_for_value(self.value, self.min_value, self.max_value);
-        let disabled = self.disabled;
-
-        window.with_element_state(
-            global_id.expect("SliderTrackElement has ElementId"),
-            |state, window| {
-                let now = Instant::now();
-                let mut state = state.unwrap_or_else(|| SliderElementState {
-                    flags: Rc::new(Cell::new(SliderInteractionFlags::default())),
-                    ratio_spring: SpringState {
-                        position: target_ratio,
-                        velocity: 0.0,
-                    },
-                    hover_spring: SpringState::default(),
-                    press_spring: SpringState::default(),
-                    initialized: true,
-                    was_animating: false,
-                    updated_at: now,
-                });
-                if !state.initialized {
-                    state.ratio_spring.position = target_ratio;
-                    state.initialized = true;
-                }
-
-                let dt = if state.was_animating {
-                    now.saturating_duration_since(state.updated_at)
-                        .as_secs_f32()
-                        .min(0.05)
-                } else {
-                    1.0 / 120.0
-                };
-                state.updated_at = now;
-
-                let flags = state.flags.get();
-                let step_ch = |sp: &mut SpringState,
-                               target: f32,
-                               cfg: gpui::SpringConfig,
-                               snap: bool|
-                 -> bool {
-                    if snap {
-                        *sp = SpringState {
-                            position: target,
-                            velocity: 0.0,
-                        };
-                        return true;
-                    }
-                    if dt > 0.0 {
-                        *sp = cfg.step(*sp, target, dt);
-                    }
-                    if cfg.is_settled(*sp, target, SPRING_SETTLE_EPSILON) {
-                        *sp = SpringState {
-                            position: target,
-                            velocity: 0.0,
-                        };
-                        true
-                    } else {
-                        false
-                    }
-                };
-
-                let snap_ratio = reduce_motion || flags.drag_moved;
-                let ratio_settled = step_ch(
-                    &mut state.ratio_spring,
-                    target_ratio,
-                    spatial_fast_spring(),
-                    snap_ratio,
-                );
-                let hover_target = if !disabled && (flags.hovered || flags.pressed) {
-                    1.0
-                } else {
-                    0.0
-                };
-                let press_target = if !disabled && flags.pressed { 1.0 } else { 0.0 };
-                let hover_settled = step_ch(
-                    &mut state.hover_spring,
-                    hover_target,
-                    effects_fast_spring(),
-                    reduce_motion,
-                );
-                let press_settled = step_ch(
-                    &mut state.press_spring,
-                    press_target,
-                    effects_fast_spring(),
-                    reduce_motion,
-                );
-
-                let still_animating = !ratio_settled || !hover_settled || !press_settled;
-                state.was_animating = still_animating;
-                if still_animating {
-                    window.request_animation_frame();
-                }
-
-                let style = Style {
-                    size: Size {
-                        width: px(self.track_width_px).into(),
-                        height: px(SLIDER_TRACK_BOX_HEIGHT_PX).into(),
-                    },
-                    flex_shrink: 0.0,
-                    ..Default::default()
-                };
-                let layout_id = window.request_layout(style, [], cx);
-                (
-                    (
-                        layout_id,
-                        SliderLayoutState {
-                            flags: state.flags.clone(),
-                            ratio: state.ratio_spring.position.clamp(0.0, 1.0),
-                            hover: state.hover_spring.position.clamp(0.0, 1.0),
-                            press: state.press_spring.position.clamp(0.0, 1.0),
-                        },
-                    ),
-                    state,
-                )
-            },
-        )
+        target_ratio: f32,
+        disabled: bool,
+        dt: f32,
+        reduce_motion: bool,
+    ) -> bool {
+        let flags = self.flags.get();
+        let snap_ratio = reduce_motion || flags.drag_moved;
+        let ratio_settled = step_slider_spring_channel(
+            &mut self.ratio_spring,
+            target_ratio,
+            spatial_fast_spring(),
+            dt,
+            snap_ratio,
+        );
+        let hover_target = if !disabled && (flags.hovered || flags.pressed) {
+            1.0
+        } else {
+            0.0
+        };
+        let press_target = if !disabled && flags.pressed { 1.0 } else { 0.0 };
+        let hover_settled = step_slider_spring_channel(
+            &mut self.hover_spring,
+            hover_target,
+            effects_fast_spring(),
+            dt,
+            reduce_motion,
+        );
+        let press_settled = step_slider_spring_channel(
+            &mut self.press_spring,
+            press_target,
+            effects_fast_spring(),
+            dt,
+            reduce_motion,
+        );
+        ratio_settled && hover_settled && press_settled
     }
+}
 
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
+impl SliderTrackElement {
+    fn paint_track_and_thumb(
+        &self,
         bounds: Bounds<Pixels>,
-        _layout_state: &mut Self::RequestLayoutState,
+        layout_state: &SliderLayoutState,
         window: &mut Window,
-        _cx: &mut App,
-    ) -> Self::PrepaintState {
-        window.insert_hitbox(bounds, HitboxBehavior::Normal)
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        layout_state: &mut Self::RequestLayoutState,
-        hitbox: &mut Self::PrepaintState,
-        window: &mut Window,
-        _cx: &mut App,
     ) {
         let p = self.palette;
         let origin_x = f32::from(bounds.origin.x);
@@ -330,24 +250,27 @@ impl Element for SliderTrackElement {
             .border_widths(gpui::Edges::all(px(1.5)))
             .border_color(thumb_border.opacity(thumb_border.a * alpha_mul)),
         );
+    }
 
-        if self.disabled {
-            return;
-        }
-
+    fn register_mouse_down_listener(
+        &self,
+        rail_x: f32,
+        usable_w: f32,
+        layout_state: &SliderLayoutState,
+        hitbox: Hitbox,
+        window: &mut Window,
+    ) {
         let current_view = window.current_view();
         let min_val = self.min_value;
         let max_val = self.max_value;
         let step = self.step;
-        let cur_val = self.value;
-
-        let hb_down = hitbox.clone();
         let flags_down = layout_state.flags.clone();
         let cb_down = self.on_change.clone();
+
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble
                 && event.button == MouseButton::Left
-                && hb_down.is_hovered(window)
+                && hitbox.is_hovered(window)
             {
                 cx.stop_propagation();
                 let mx = f32::from(event.position.x);
@@ -372,64 +295,87 @@ impl Element for SliderTrackElement {
                 cx.notify(current_view);
             }
         });
+    }
 
-        let hb_move = hitbox.clone();
+    fn register_mouse_move_listener(
+        &self,
+        rail_x: f32,
+        usable_w: f32,
+        layout_state: &SliderLayoutState,
+        hitbox: Hitbox,
+        window: &mut Window,
+    ) {
+        let current_view = window.current_view();
+        let min_val = self.min_value;
+        let max_val = self.max_value;
+        let step = self.step;
+        let cur_val = self.value;
         let flags_move = layout_state.flags.clone();
         let cb_move = self.on_change.clone();
+
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-            if phase == DispatchPhase::Capture {
-                let hovered = hb_move.is_hovered(window);
-                let mut cur = flags_move.get();
-                let mut changed = false;
-                if cur.hovered != hovered {
-                    cur.hovered = hovered;
-                    changed = true;
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let hovered = hitbox.is_hovered(window);
+            let mut cur = flags_move.get();
+            let mut changed = false;
+            if cur.hovered != hovered {
+                cur.hovered = hovered;
+                changed = true;
+            }
+            if cur.pressed {
+                let mx = f32::from(event.position.x);
+                if (mx - cur.down_x).abs() >= 1.5 {
+                    cur.drag_moved = true;
                 }
-                if cur.pressed {
-                    let mx = f32::from(event.position.x);
-                    if (mx - cur.down_x).abs() >= 1.5 {
-                        cur.drag_moved = true;
-                    }
-                    flags_move.set(cur);
-                    let val = slider_value_for_local_x_stepped(
-                        mx - rail_x,
-                        usable_w,
-                        min_val,
-                        max_val,
-                        step,
+                flags_move.set(cur);
+                let val =
+                    slider_value_for_local_x_stepped(mx - rail_x, usable_w, min_val, max_val, step);
+                if val != cur_val
+                    && let Some(ref cb) = cb_move
+                {
+                    cb(
+                        &SliderChangeEvent {
+                            value: val,
+                            is_dragging: true,
+                        },
+                        window,
+                        cx,
                     );
-                    if val != cur_val
-                        && let Some(ref cb) = cb_move
-                    {
-                        cb(
-                            &SliderChangeEvent {
-                                value: val,
-                                is_dragging: true,
-                            },
-                            window,
-                            cx,
-                        );
-                    }
+                }
+                cx.notify(current_view);
+            } else {
+                flags_move.set(cur);
+                if changed {
                     cx.notify(current_view);
-                } else {
-                    flags_move.set(cur);
-                    if changed {
-                        cx.notify(current_view);
-                    }
                 }
             }
         });
+    }
 
-        let hb_up = hitbox.clone();
+    fn register_mouse_up_listener(
+        &self,
+        rail_x: f32,
+        usable_w: f32,
+        layout_state: &SliderLayoutState,
+        hitbox: Hitbox,
+        window: &mut Window,
+    ) {
+        let current_view = window.current_view();
+        let min_val = self.min_value;
+        let max_val = self.max_value;
+        let step = self.step;
         let flags_up = layout_state.flags.clone();
         let cb_up = self.on_change.clone();
+
         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
                 let mut cur = flags_up.get();
                 if cur.pressed {
                     cur.pressed = false;
                     cur.drag_moved = false;
-                    cur.hovered = hb_up.is_hovered(window);
+                    cur.hovered = hitbox.is_hovered(window);
                     flags_up.set(cur);
                     let mx = f32::from(event.position.x);
                     let val = slider_value_for_local_x_stepped(
@@ -456,6 +402,125 @@ impl Element for SliderTrackElement {
     }
 }
 
+impl Element for SliderTrackElement {
+    type RequestLayoutState = SliderLayoutState;
+    type PrepaintState = Hitbox;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let reduce_motion = cx.reduce_motion();
+        let target_ratio = slider_ratio_for_value(self.value, self.min_value, self.max_value);
+        let disabled = self.disabled;
+
+        window.with_element_state(
+            global_id.expect("SliderTrackElement has ElementId"),
+            |state, window| {
+                let now = Instant::now();
+                let mut state = state.unwrap_or_else(|| SliderElementState {
+                    flags: Rc::new(Cell::new(SliderInteractionFlags::default())),
+                    ratio_spring: SpringState {
+                        position: target_ratio,
+                        velocity: 0.0,
+                    },
+                    hover_spring: SpringState::default(),
+                    press_spring: SpringState::default(),
+                    initialized: true,
+                    was_animating: false,
+                    updated_at: now,
+                });
+                if !state.initialized {
+                    state.ratio_spring.position = target_ratio;
+                    state.initialized = true;
+                }
+
+                let dt = if state.was_animating {
+                    now.saturating_duration_since(state.updated_at)
+                        .as_secs_f32()
+                        .min(0.05)
+                } else {
+                    1.0 / 120.0
+                };
+                state.updated_at = now;
+
+                let settled = state.step_springs(target_ratio, disabled, dt, reduce_motion);
+                state.was_animating = !settled;
+                if !settled {
+                    window.request_animation_frame();
+                }
+
+                let style = Style {
+                    size: Size {
+                        width: px(self.track_width_px).into(),
+                        height: px(SLIDER_TRACK_BOX_HEIGHT_PX).into(),
+                    },
+                    flex_shrink: 0.0,
+                    ..Default::default()
+                };
+                let layout_id = window.request_layout(style, [], cx);
+                (
+                    (
+                        layout_id,
+                        SliderLayoutState {
+                            flags: state.flags.clone(),
+                            ratio: state.ratio_spring.position.clamp(0.0, 1.0),
+                            hover: state.hover_spring.position.clamp(0.0, 1.0),
+                            press: state.press_spring.position.clamp(0.0, 1.0),
+                        },
+                    ),
+                    state,
+                )
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _layout_state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout_state: &mut Self::RequestLayoutState,
+        hitbox: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        self.paint_track_and_thumb(bounds, layout_state, window);
+        if self.disabled {
+            return;
+        }
+        let rail_x = f32::from(bounds.origin.x) + SLIDER_HORIZONTAL_INSET_PX;
+        let usable_w = (f32::from(bounds.size.width) - 2.0 * SLIDER_HORIZONTAL_INSET_PX).max(1.0);
+        self.register_mouse_down_listener(rail_x, usable_w, layout_state, hitbox.clone(), window);
+        self.register_mouse_move_listener(rail_x, usable_w, layout_state, hitbox.clone(), window);
+        self.register_mouse_up_listener(rail_x, usable_w, layout_state, hitbox.clone(), window);
+    }
+}
+
+#[must_use]
 pub fn format_slider_readout(
     value: u16,
     min_value: u16,
@@ -465,6 +530,7 @@ pub fn format_slider_readout(
     format_slider_readout_with_bounds(value, min_value, u16::MAX, unit, min_label, None)
 }
 
+#[must_use]
 pub fn format_slider_readout_with_bounds(
     value: u16,
     min_value: u16,
@@ -492,6 +558,7 @@ pub fn format_slider_readout_with_bounds(
 }
 
 #[derive(IntoElement)]
+#[must_use]
 pub struct Slider {
     id: ElementId,
     value: u16,

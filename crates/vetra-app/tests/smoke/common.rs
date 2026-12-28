@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared smoke-test helpers used selectively across integration test modules"
+)]
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -390,12 +393,19 @@ pub fn find_live_gpui_window_hwnd(target_pid: u32) -> windows_sys::Win32::Founda
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = unsafe { &mut *(lparam as *mut SearchCtx) };
         let mut win_pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, &mut win_pid) };
+        unsafe { GetWindowThreadProcessId(hwnd, &raw mut win_pid) };
         if win_pid == ctx.target_pid {
             let mut buf = [0u16; 64];
-            let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+            let len = unsafe {
+                GetClassNameW(
+                    hwnd,
+                    buf.as_mut_ptr(),
+                    vetra_core::num::usize_to_i32(buf.len()),
+                )
+            };
             if len > 0 {
-                let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+                let class_name =
+                    String::from_utf16_lossy(&buf[..vetra_core::num::i32_to_usize(len)]);
                 if class_name == "Zed::Window" {
                     ctx.found_hwnd = hwnd;
                     return 0;
@@ -410,7 +420,7 @@ pub fn find_live_gpui_window_hwnd(target_pid: u32) -> windows_sys::Win32::Founda
         found_hwnd: std::ptr::null_mut(),
     };
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), &mut ctx as *mut SearchCtx as isize);
+        let _ = EnumWindows(Some(enum_proc), &raw mut ctx as isize);
     }
     assert!(
         !ctx.found_hwnd.is_null(),
@@ -483,12 +493,19 @@ pub fn find_all_gpui_window_hwnds(target_pid: u32) -> Vec<windows_sys::Win32::Fo
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = unsafe { &mut *(lparam as *mut SearchCtx) };
         let mut win_pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, &mut win_pid) };
+        unsafe { GetWindowThreadProcessId(hwnd, &raw mut win_pid) };
         if win_pid == ctx.target_pid {
             let mut buf = [0u16; 64];
-            let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+            let len = unsafe {
+                GetClassNameW(
+                    hwnd,
+                    buf.as_mut_ptr(),
+                    vetra_core::num::usize_to_i32(buf.len()),
+                )
+            };
             if len > 0 {
-                let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+                let class_name =
+                    String::from_utf16_lossy(&buf[..vetra_core::num::i32_to_usize(len)]);
                 if class_name == "Zed::Window" && !is_closing_or_removed_gpui_hwnd(hwnd) {
                     ctx.found.push(hwnd);
                 }
@@ -502,7 +519,7 @@ pub fn find_all_gpui_window_hwnds(target_pid: u32) -> Vec<windows_sys::Win32::Fo
         found: Vec::new(),
     };
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), &mut ctx as *mut SearchCtx as isize);
+        let _ = EnumWindows(Some(enum_proc), &raw mut ctx as isize);
     }
     ctx.found
 }
@@ -546,9 +563,15 @@ pub fn find_cef_widget_child_hwnd(
         }
         let ctx = unsafe { &mut *(lparam as *mut ChildSearch) };
         let mut buf = [0u16; 64];
-        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        let len = unsafe {
+            GetClassNameW(
+                hwnd,
+                buf.as_mut_ptr(),
+                vetra_core::num::usize_to_i32(buf.len()),
+            )
+        };
         if len > 0 {
-            let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+            let class_name = String::from_utf16_lossy(&buf[..vetra_core::num::i32_to_usize(len)]);
             if class_name == "Chrome_RenderWidgetHostHWND" {
                 ctx.render_hwnd = hwnd;
                 return 0;
@@ -565,16 +588,12 @@ pub fn find_cef_widget_child_hwnd(
         widget_hwnd: std::ptr::null_mut(),
     };
     unsafe {
-        let _ = EnumChildWindows(
-            parent_hwnd,
-            Some(enum_child),
-            &mut ctx as *mut ChildSearch as isize,
-        );
+        let _ = EnumChildWindows(parent_hwnd, Some(enum_child), &raw mut ctx as isize);
     }
-    if !ctx.render_hwnd.is_null() {
-        ctx.render_hwnd
-    } else {
+    if ctx.render_hwnd.is_null() {
         ctx.widget_hwnd
+    } else {
+        ctx.render_hwnd
     }
 }
 
@@ -590,14 +609,20 @@ pub fn describe_child_hwnds(parent_hwnd: windows_sys::Win32::Foundation::HWND) -
     unsafe extern "system" fn dump_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let out = unsafe { &mut *(lparam as *mut Vec<String>) };
         let mut buf = [0u16; 64];
-        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        let len = unsafe {
+            GetClassNameW(
+                hwnd,
+                buf.as_mut_ptr(),
+                vetra_core::num::usize_to_i32(buf.len()),
+            )
+        };
         let cls = if len > 0 {
-            String::from_utf16_lossy(&buf[..len as usize])
+            String::from_utf16_lossy(&buf[..vetra_core::num::i32_to_usize(len)])
         } else {
             "?".to_string()
         };
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
-        let self_vis = (style & (WS_VISIBLE as isize)) != 0;
+        let self_vis = (style & vetra_core::num::u32_to_isize(WS_VISIBLE)) != 0;
         let win_vis = unsafe { IsWindowVisible(hwnd) } != 0;
         let parent = unsafe { GetParent(hwnd) };
         let (cw, ch) = client_dims(hwnd);
@@ -607,13 +632,9 @@ pub fn describe_child_hwnds(parent_hwnd: windows_sys::Win32::Foundation::HWND) -
         1
     }
 
-    let mut children = Vec::new();
+    let mut children: Vec<String> = Vec::new();
     unsafe {
-        let _ = EnumChildWindows(
-            parent_hwnd,
-            Some(dump_child),
-            &mut children as *mut Vec<String> as isize,
-        );
+        let _ = EnumChildWindows(parent_hwnd, Some(dump_child), &raw mut children as isize);
     }
     children.join(", ")
 }
@@ -626,12 +647,18 @@ pub fn read_window_title(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
     if len <= 0 {
         return String::new();
     }
-    let mut buf = vec![0u16; (len as usize) + 1];
-    let copied = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    let mut buf = vec![0u16; vetra_core::num::i32_to_usize(len) + 1];
+    let copied = unsafe {
+        GetWindowTextW(
+            hwnd,
+            buf.as_mut_ptr(),
+            vetra_core::num::usize_to_i32(buf.len()),
+        )
+    };
     if copied <= 0 {
         return String::new();
     }
-    String::from_utf16_lossy(&buf[..copied as usize])
+    String::from_utf16_lossy(&buf[..vetra_core::num::i32_to_usize(copied)])
 }
 
 #[cfg(target_os = "windows")]
@@ -674,7 +701,7 @@ pub fn client_dims(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, i32) {
         bottom: 0,
     };
     unsafe {
-        let _ = GetClientRect(hwnd, &mut rc);
+        let _ = GetClientRect(hwnd, &raw mut rc);
     }
     ((rc.right - rc.left).max(0), (rc.bottom - rc.top).max(0))
 }
@@ -693,7 +720,10 @@ pub fn window_rect(
         bottom: 0,
     };
     unsafe {
-        assert!(GetWindowRect(hwnd, &mut rc) != 0, "GetWindowRect failed");
+        assert!(
+            GetWindowRect(hwnd, &raw mut rc) != 0,
+            "GetWindowRect failed"
+        );
     }
     rc
 }
@@ -769,8 +799,8 @@ impl PopupMenuSnapshot {
 
 #[cfg(target_os = "windows")]
 fn parse_popup_menu_snapshot(raw: &str) -> Option<PopupMenuSnapshot> {
-    let mut client_w_px = None;
-    let mut client_h_px = None;
+    let mut client_width = None;
+    let mut client_height = None;
     let mut scale_factor = None;
     let mut one_line_items = 0usize;
     let mut two_line_items = 0usize;
@@ -781,8 +811,8 @@ fn parse_popup_menu_snapshot(raw: &str) -> Option<PopupMenuSnapshot> {
         let mut parts = line.split('\t');
         match parts.next()? {
             "size" => {
-                client_w_px = parts.next()?.parse().ok();
-                client_h_px = parts.next()?.parse().ok();
+                client_width = parts.next()?.parse().ok();
+                client_height = parts.next()?.parse().ok();
                 scale_factor = parts.next()?.parse().ok();
                 one_line_items = parts.next()?.parse().ok()?;
                 two_line_items = parts.next()?.parse().ok()?;
@@ -793,8 +823,8 @@ fn parse_popup_menu_snapshot(raw: &str) -> Option<PopupMenuSnapshot> {
                 let label = parts.next()?.to_string();
                 let subtitle = parts.next()?.to_string();
                 let disabled = parts.next()? != "0";
-                let center_x_px = parts.next()?.parse().ok()?;
-                let center_y_px = parts.next()?.parse().ok()?;
+                let center_horiz_px = parts.next()?.parse().ok()?;
+                let center_vert_px = parts.next()?.parse().ok()?;
                 let width_px = parts.next()?.parse().ok()?;
                 let height_px = parts.next()?.parse().ok()?;
                 items.push(PopupMenuItemSnapshot {
@@ -802,8 +832,8 @@ fn parse_popup_menu_snapshot(raw: &str) -> Option<PopupMenuSnapshot> {
                     label,
                     subtitle,
                     disabled,
-                    center_x_px,
-                    center_y_px,
+                    center_x_px: center_horiz_px,
+                    center_y_px: center_vert_px,
                     width_px,
                     height_px,
                 });
@@ -816,8 +846,8 @@ fn parse_popup_menu_snapshot(raw: &str) -> Option<PopupMenuSnapshot> {
         return None;
     }
     Some(PopupMenuSnapshot {
-        client_w_px: client_w_px?,
-        client_h_px: client_h_px?,
+        client_w_px: client_width?,
+        client_h_px: client_height?,
         scale_factor: scale_factor?,
         one_line_items,
         two_line_items,
@@ -924,19 +954,21 @@ pub fn focus_and_press_cef_key(pid: u32, vk: usize, scan_lparam: usize) -> bool 
             0,
             SMTO_ABORTIFHUNG,
             2000,
-            &mut sync_res,
+            &raw mut sync_res,
         );
         std::thread::sleep(Duration::from_millis(120));
         let key_hwnd = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));
         if key_hwnd.is_null() {
             return false;
         }
-        PostMessageW(key_hwnd, WM_KEYDOWN, vk, scan_lparam as isize) != 0
+        PostMessageW(key_hwnd, WM_KEYDOWN, vk, scan_lparam.cast_signed()) != 0
             && PostMessageW(
                 key_hwnd,
                 WM_KEYUP,
                 vk,
-                (0xC000_0000usize | scan_lparam) as u32 as isize,
+                vetra_core::num::u32_to_isize(
+                    0xC000_0000u32 | vetra_core::num::usize_to_u32(scan_lparam),
+                ),
             ) != 0
     }
 }
@@ -996,14 +1028,14 @@ pub fn post_vk_key(hwnd: windows_sys::Win32::Foundation::HWND, vk: u16) {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
 
-    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
+    let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) };
     let ext = if matches!(vk, VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN) {
         0x0100_0000u32
     } else {
         0
     };
-    let down_lparam = (1u32 | (scan << 16) | ext) as isize;
-    let up_lparam = (0xC000_0001u32 | (scan << 16) | ext) as isize;
+    let down_lparam = vetra_core::num::u32_to_isize(1u32 | (scan << 16) | ext);
+    let up_lparam = vetra_core::num::u32_to_isize(0xC000_0001u32 | (scan << 16) | ext);
     unsafe {
         let _ = PostMessageW(hwnd, WM_KEYDOWN, vk as usize, down_lparam);
         let _ = PostMessageW(hwnd, WM_KEYUP, vk as usize, up_lparam);
@@ -1022,10 +1054,10 @@ pub fn switch_window_to_english_keyboard_layout(hwnd: windows_sys::Win32::Founda
         let mut hkl = US_ENGLISH_HKL;
         let count = GetKeyboardLayoutList(0, std::ptr::null_mut());
         if count > 0 {
-            let mut list = vec![std::ptr::null_mut(); count as usize];
+            let mut list = vec![std::ptr::null_mut(); vetra_core::num::i32_to_usize(count)];
             let got = GetKeyboardLayoutList(count, list.as_mut_ptr());
             if got > 0 {
-                let layouts = &list[..got as usize];
+                let layouts = &list[..vetra_core::num::i32_to_usize(got)];
                 if let Some(&exact) = layouts.iter().find(|&&l| (l as isize) == US_ENGLISH_HKL) {
                     hkl = exact as isize;
                 } else if let Some(&english) = layouts
@@ -1059,7 +1091,7 @@ pub fn post_close(hwnd: windows_sys::Win32::Foundation::HWND) {
 #[cfg(target_os = "windows")]
 pub fn post_ascii_text(hwnd: windows_sys::Win32::Foundation::HWND, text: &str) {
     for ch in text.bytes() {
-        let vk = ch.to_ascii_uppercase() as u16;
+        let vk = u16::from(ch.to_ascii_uppercase());
         post_vk_key(hwnd, vk);
     }
 }
@@ -1080,14 +1112,14 @@ pub fn child_window_rect_in_parent(
         bottom: 0,
     };
     unsafe {
-        if GetWindowRect(child, &mut rc) == 0 {
+        if GetWindowRect(child, &raw mut rc) == 0 {
             return None;
         }
         let mut pt = POINT {
             x: rc.left,
             y: rc.top,
         };
-        if ScreenToClient(parent, &mut pt) == 0 {
+        if ScreenToClient(parent, &raw mut pt) == 0 {
             return None;
         }
         Some((pt.x, pt.y, rc.right - rc.left, rc.bottom - rc.top))

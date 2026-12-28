@@ -15,6 +15,7 @@ pub struct AwakeClock {
 }
 
 impl AwakeClock {
+    #[must_use]
     pub fn new(now: Instant) -> Self {
         Self {
             last_sample: now,
@@ -22,6 +23,7 @@ impl AwakeClock {
         }
     }
 
+    #[must_use]
     pub const fn elapsed(&self) -> Duration {
         self.awake_elapsed
     }
@@ -59,6 +61,7 @@ impl IdleUnloadTimeout {
         Self::Hours12,
     ];
 
+    #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::Never => "never",
@@ -71,6 +74,7 @@ impl IdleUnloadTimeout {
         }
     }
 
+    #[must_use]
     pub fn parse_config_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "never" | "none" | "off" | "false" | "0" | "0m" => Some(Self::Never),
@@ -84,6 +88,7 @@ impl IdleUnloadTimeout {
         }
     }
 
+    #[must_use]
     pub const fn duration(self) -> Option<Duration> {
         match self {
             Self::Never => None,
@@ -109,6 +114,7 @@ pub struct UnloadPolicy {
 }
 
 impl UnloadPolicy {
+    #[must_use]
     pub const fn from_timeout(timeout: IdleUnloadTimeout) -> Self {
         match timeout.duration() {
             Some(idle_unload_after) => Self {
@@ -145,6 +151,7 @@ impl BrowserState {
         true
     }
 
+    #[must_use]
     pub fn can_unload_other_tabs(&self, keep_id: TabId) -> bool {
         let protect_pinned = self.unload_policy.protect_pinned;
         self.tabs.iter().any(|tab| {
@@ -176,6 +183,7 @@ impl BrowserState {
 
     /// Unloads all inactive tabs immediately (manual trigger or memory pressure),
     /// skipping active, internal, pinned (when `protect_pinned`), and playing-media tabs.
+    #[must_use]
     pub fn collect_auto_unload_inactive_candidates(&self) -> Vec<TabId> {
         let active = self.active_tab;
         let protect_pinned = self.unload_policy.protect_pinned;
@@ -200,6 +208,7 @@ impl BrowserState {
         candidates
     }
 
+    #[must_use]
     pub fn awake_elapsed(&self) -> Duration {
         self.awake_elapsed
     }
@@ -272,6 +281,7 @@ impl BrowserState {
 
     /// Returns background web tabs eligible for automatic idle unloading at `self.awake_elapsed`
     /// without mutating tab state yet (so the engine can run a silent `beforeunload` check first).
+    #[must_use]
     pub fn collect_idle_unload_candidates(&self) -> Vec<TabId> {
         if !self.unload_policy.enabled {
             return Vec::new();

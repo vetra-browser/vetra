@@ -26,13 +26,13 @@ pub(crate) fn build_cf_dibv5_bytes(
     let total = BITMAPV5HEADER_SIZE.checked_add(pixel_bytes)?;
     let mut out = vec![0u8; total];
 
-    out[0..4].copy_from_slice(&(BITMAPV5HEADER_SIZE as u32).to_le_bytes());
-    out[4..8].copy_from_slice(&(width as i32).to_le_bytes());
-    out[8..12].copy_from_slice(&(height as i32).to_le_bytes());
+    out[0..4].copy_from_slice(&vetra_core::num::usize_to_u32(BITMAPV5HEADER_SIZE).to_le_bytes());
+    out[4..8].copy_from_slice(&width.cast_signed().to_le_bytes());
+    out[8..12].copy_from_slice(&height.cast_signed().to_le_bytes());
     out[12..14].copy_from_slice(&1u16.to_le_bytes());
     out[14..16].copy_from_slice(&32u16.to_le_bytes());
     out[16..20].copy_from_slice(&BI_RGB_COMPRESSION.to_le_bytes());
-    out[20..24].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out[20..24].copy_from_slice(&vetra_core::num::usize_to_u32(pixel_bytes).to_le_bytes());
     out[40..44].copy_from_slice(&0x00FF_0000_u32.to_le_bytes());
     out[44..48].copy_from_slice(&0x0000_FF00_u32.to_le_bytes());
     out[48..52].copy_from_slice(&0x0000_00FF_u32.to_le_bytes());
@@ -57,13 +57,13 @@ pub(crate) fn build_cf_dib_bytes(width: u32, height: u32, top_down_bgra: &[u8]) 
     let total = BITMAPINFOHEADER_SIZE.checked_add(pixel_bytes)?;
     let mut out = vec![0u8; total];
 
-    out[0..4].copy_from_slice(&(BITMAPINFOHEADER_SIZE as u32).to_le_bytes());
-    out[4..8].copy_from_slice(&(width as i32).to_le_bytes());
-    out[8..12].copy_from_slice(&(height as i32).to_le_bytes());
+    out[0..4].copy_from_slice(&vetra_core::num::usize_to_u32(BITMAPINFOHEADER_SIZE).to_le_bytes());
+    out[4..8].copy_from_slice(&width.cast_signed().to_le_bytes());
+    out[8..12].copy_from_slice(&height.cast_signed().to_le_bytes());
     out[12..14].copy_from_slice(&1u16.to_le_bytes());
     out[14..16].copy_from_slice(&32u16.to_le_bytes());
     out[16..20].copy_from_slice(&BI_RGB_COMPRESSION.to_le_bytes());
-    out[20..24].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out[20..24].copy_from_slice(&vetra_core::num::usize_to_u32(pixel_bytes).to_le_bytes());
 
     let stride = (width as usize) * 4;
     let h = height as usize;
@@ -81,7 +81,9 @@ pub(crate) fn build_cf_dib_bytes(width: u32, height: u32, top_down_bgra: &[u8]) 
                 *dst_px = [255, 255, 255, 255];
             } else {
                 let inv = 255 - a;
-                let blend = |ch: u8| -> u8 { ((u32::from(ch) * a + 255 * inv + 127) / 255) as u8 };
+                let blend = |ch: u8| -> u8 {
+                    vetra_core::num::u32_to_u8((u32::from(ch) * a + 255 * inv + 127) / 255)
+                };
                 dst_px[0] = blend(src_px[0]);
                 dst_px[1] = blend(src_px[1]);
                 dst_px[2] = blend(src_px[2]);
@@ -181,7 +183,7 @@ pub(crate) fn write_image_to_clipboard(
         unsafe {
             let _ = EmptyClipboard();
             if !png_bytes.is_empty() {
-                let png_name: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
+                let png_name: [u16; 4] = [u16::from(b'P'), u16::from(b'N'), u16::from(b'G'), 0];
                 let png_fmt = RegisterClipboardFormatW(png_name.as_ptr());
                 let _ = place_clipboard_bytes(png_fmt, png_bytes);
             }
@@ -219,7 +221,7 @@ mod tests {
         assert_eq!(dibv5.len(), BITMAPV5HEADER_SIZE + 8);
         assert_eq!(
             u32::from_le_bytes(dibv5[0..4].try_into().unwrap()),
-            BITMAPV5HEADER_SIZE as u32
+            vetra_core::num::usize_to_u32(BITMAPV5HEADER_SIZE)
         );
         assert_eq!(i32::from_le_bytes(dibv5[4..8].try_into().unwrap()), 1);
         assert_eq!(i32::from_le_bytes(dibv5[8..12].try_into().unwrap()), 2);
@@ -237,7 +239,7 @@ mod tests {
         assert_eq!(dib.len(), BITMAPINFOHEADER_SIZE + 8);
         assert_eq!(
             u32::from_le_bytes(dib[0..4].try_into().unwrap()),
-            BITMAPINFOHEADER_SIZE as u32
+            vetra_core::num::usize_to_u32(BITMAPINFOHEADER_SIZE)
         );
         // Bottom opaque row unchanged; top semi-transparent red row composited onto white.
         assert_eq!(

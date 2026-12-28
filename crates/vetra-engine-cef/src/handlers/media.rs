@@ -198,8 +198,7 @@ wrap_v8_handler! {
                 .and_then(|args| args.first())
                 .and_then(|val| val.as_ref())
                 .filter(|val| val.is_string() != 0)
-                .map(|val| CefString::from(&val.string_value()).to_string())
-                .unwrap_or_default();
+                .map_or_default(|val| CefString::from(&val.string_value()).to_string());
             let frame = v8_context_get_current_context().and_then(|ctx| ctx.frame());
             send_context_target_ipc(frame.as_ref(), &link_text);
             1
@@ -263,8 +262,7 @@ wrap_render_process_handler! {
             let browser_id = browser.as_ref().map(|b| b.identifier());
             let frame_id = frame
                 .as_ref()
-                .map(|f| CefString::from(&f.identifier()).to_string())
-                .unwrap_or_default();
+                .map_or_default(|f| CefString::from(&f.identifier()).to_string());
             let initially_deferred = browser_id.is_some_and(|id| {
                 self.deferred_browsers
                     .lock()
@@ -380,12 +378,10 @@ wrap_render_process_handler! {
                 };
                 let target_fid = frame
                     .as_ref()
-                    .map(|f| CefString::from(&f.identifier()).to_string())
-                    .unwrap_or_default();
+                    .map_or_default(|f| CefString::from(&f.identifier()).to_string());
                 let action = message
                     .argument_list()
-                    .map(|args| CefString::from(&args.string(0)).to_string())
-                    .unwrap_or_default();
+                    .map_or_default(|args| CefString::from(&args.string(0)).to_string());
                 if action.is_empty() {
                     return 1;
                 }
@@ -417,8 +413,7 @@ wrap_render_process_handler! {
                 };
                 let target_fid = frame
                     .as_ref()
-                    .map(|f| CefString::from(&f.identifier()).to_string())
-                    .unwrap_or_default();
+                    .map_or_default(|f| CefString::from(&f.identifier()).to_string());
                 let callbacks = self
                     .frame_callbacks
                     .lock()
@@ -456,7 +451,6 @@ wrap_render_process_handler! {
 }
 
 pub(crate) fn new_render_process_handler() -> RenderProcessHandler {
-    #[allow(clippy::arc_with_non_send_sync)]
     VetraRenderProcessHandler::new(
         Arc::new(Mutex::new(HashSet::new())),
         Arc::new(Mutex::new(HashMap::new())),

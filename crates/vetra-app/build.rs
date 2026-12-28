@@ -153,7 +153,7 @@ mod windows_bootstrap {
                     icon_id,
                     LANG_EN_US,
                     icon_data.as_ptr().cast(),
-                    icon_data.len() as u32,
+                    u32::try_from(icon_data.len()).expect("icon resource exceeds u32::MAX"),
                 )
             };
             assert!(ok != 0, "UpdateResourceW(RT_ICON #{}) failed", idx + 1);
@@ -166,7 +166,7 @@ mod windows_bootstrap {
                 std::ptr::without_provenance::<u16>(1),
                 LANG_EN_US,
                 group_icon.as_ptr().cast(),
-                group_icon.len() as u32,
+                u32::try_from(group_icon.len()).expect("group icon resource exceeds u32::MAX"),
             )
         };
         assert!(ok != 0, "UpdateResourceW(RT_GROUP_ICON) failed");
@@ -179,7 +179,7 @@ mod windows_bootstrap {
                 std::ptr::without_provenance::<u16>(1),
                 LANG_EN_US,
                 ver_info.as_ptr().cast(),
-                ver_info.len() as u32,
+                u32::try_from(ver_info.len()).expect("version info resource exceeds u32::MAX"),
             )
         };
         assert!(ok != 0, "UpdateResourceW(RT_VERSION) failed");
@@ -206,7 +206,11 @@ mod windows_bootstrap {
             let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
             icons.push(&ico[offset..offset + size]);
             group.extend_from_slice(&entry[0..12]);
-            group.extend_from_slice(&((i + 1) as u16).to_le_bytes());
+            group.extend_from_slice(
+                &u16::try_from(i + 1)
+                    .expect("icon count exceeds u16::MAX")
+                    .to_le_bytes(),
+            );
         }
         (group, icons)
     }
@@ -241,7 +245,7 @@ mod windows_bootstrap {
             pad4(&mut out);
             out.extend_from_slice(child);
         }
-        let total_len = out.len() as u16;
+        let total_len = u16::try_from(out.len()).expect("VS_VERSION_INFO block exceeds u16::MAX");
         out[0..2].copy_from_slice(&total_len.to_le_bytes());
         out
     }
@@ -249,14 +253,15 @@ mod windows_bootstrap {
     fn build_string_entry(key: &str, value: &str) -> Vec<u8> {
         let mut val_bytes = Vec::new();
         push_utf16_nul(&mut val_bytes, value);
-        let val_words = (val_bytes.len() / 2) as u16;
+        let val_words =
+            u16::try_from(val_bytes.len() / 2).expect("version string exceeds u16::MAX");
         build_block(key, val_words, 1, &val_bytes, &[])
     }
 
     fn build_vs_version_info(major: u16, minor: u16, patch: u16, pkg_version: &str) -> Vec<u8> {
         let mut fixed = Vec::with_capacity(52);
-        let ms = ((major as u32) << 16) | (minor as u32);
-        let ls = (patch as u32) << 16;
+        let ms = (u32::from(major) << 16) | u32::from(minor);
+        let ls = u32::from(patch) << 16;
         for word in [
             0xFEEF_04BDu32, // dwSignature
             0x0001_0000u32, // dwStrucVersion
@@ -294,7 +299,7 @@ mod windows_bootstrap {
 
         build_block(
             "VS_VERSION_INFO",
-            fixed.len() as u16,
+            u16::try_from(fixed.len()).expect("VS_FIXEDFILEINFO exceeds u16::MAX"),
             0,
             &fixed,
             &[string_file_info, var_file_info],

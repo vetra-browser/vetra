@@ -29,6 +29,8 @@ const TAB_WIDTH_SLIDER_STEP_PX: u16 = 10;
 const TAB_STRIP_POPOVER_WIDTH_PX: f32 = 340.0;
 const TAB_STRIP_SLIDER_TRACK_WIDTH_PX: f32 = 310.0;
 
+type SliderChangeHandler = Rc<dyn Fn(&SliderChangeEvent, &mut Window, &mut App)>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarWidgetSettingsState {
     Menu(MenuButtonIconConfig),
@@ -50,16 +52,16 @@ type SliderAppCallback = Rc<dyn Fn(u16, bool, &mut App)>;
 type AudioIconPosCallback = Rc<dyn Fn(TabAudioIconPosition, &mut App)>;
 
 pub struct ToolbarWidgetPopoverCallbacks {
-    pub on_set_menu_icon: Option<MenuIconCallback>,
-    pub on_set_menu_logo_color: Option<BoolCallback>,
-    pub on_set_menu_logo_chevron: Option<BoolCallback>,
-    pub on_toggle_hide_when_empty: Option<PopupAppCallback>,
-    pub on_toggle_auto_hide_tabs: Option<PopupAppCallback>,
-    pub on_change_tab_min_width: Option<SliderAppCallback>,
-    pub on_change_tab_max_width: Option<SliderAppCallback>,
-    pub on_set_tab_audio_icon_position: Option<AudioIconPosCallback>,
-    pub on_remove: PopupAppCallback,
-    pub on_dismiss: PopupAppCallback,
+    pub set_menu_icon: Option<MenuIconCallback>,
+    pub set_menu_logo_color: Option<BoolCallback>,
+    pub set_menu_logo_chevron: Option<BoolCallback>,
+    pub toggle_hide_when_empty: Option<PopupAppCallback>,
+    pub toggle_auto_hide_tabs: Option<PopupAppCallback>,
+    pub change_tab_min_width: Option<SliderAppCallback>,
+    pub change_tab_max_width: Option<SliderAppCallback>,
+    pub set_tab_audio_icon_position: Option<AudioIconPosCallback>,
+    pub remove: PopupAppCallback,
+    pub dismiss: PopupAppCallback,
 }
 
 pub fn toolbar_widget_popover_width(item: ToolbarItem) -> f32 {
@@ -105,7 +107,10 @@ pub struct ToolbarWidgetPopoverView {
 }
 
 impl ToolbarWidgetPopoverView {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "widget popover constructor receives flat widget state, palette, and callbacks"
+    )]
     pub fn new(
         palette: &UiPalette,
         language: Language,
@@ -142,13 +147,13 @@ impl ToolbarWidgetPopoverView {
     pub fn begin_enter(
         &mut self,
         popup_hwnd: usize,
-        target_x_px: i32,
-        target_y_px: i32,
+        target_left_px: i32,
+        target_top_px: i32,
         scale_factor: f32,
         cx: &mut Context<Self>,
     ) {
         self.motion
-            .begin_enter(popup_hwnd, target_x_px, target_y_px, scale_factor, cx);
+            .begin_enter(popup_hwnd, target_left_px, target_top_px, scale_factor, cx);
     }
 
     pub fn begin_exit(&mut self, on_complete: PopupAppCallback, cx: &mut Context<Self>) -> bool {
@@ -172,44 +177,12 @@ impl ToolbarWidgetPopoverView {
         self.settings = settings;
         cx.notify();
     }
-}
-
-impl Render for ToolbarWidgetPopoverView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        sync_window_hover_state(window, cx);
-        let now = Instant::now();
-        let reduce_motion = cx.reduce_motion();
-
-        let logo_collapse_frame = if let ToolbarWidgetSettingsState::Menu(cfg) = self.settings {
-            let open = cfg.icon == MenuButtonIcon::Logo;
-            let frame = self.logo_options_collapse.step(
-                open,
-                Some(LOGO_OPTIONS_ROW_HEIGHT_PX),
-                now,
-                reduce_motion,
-            );
-            let width = toolbar_widget_popover_width(self.item);
-            let current_h = (128.0 + LOGO_OPTIONS_ROW_HEIGHT_PX * frame.phase).round();
-            self.motion.set_logical_size(width, current_h);
-            if !frame.settled {
-                window.request_animation_frame();
-            }
-            Some(frame)
-        } else {
-            None
-        };
-
-        self.motion.step_motion(window, cx);
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let strings = self.language.strings();
-        let closing = self.motion.is_closing();
-        let opacity = self.motion.opacity();
-        let accent: gpui::Hsla = gpui::rgba(0x60a5faff).into();
-        let on_dismiss = self.callbacks.on_dismiss.clone();
-        let on_close_dismiss = on_dismiss.clone();
-        let on_remove = self.callbacks.on_remove.clone();
+        let on_close_dismiss = self.callbacks.dismiss.clone();
 
-        let header = div()
+        div()
             .w_full()
             .h(px(22.0))
             .pl(px(4.0))
@@ -251,572 +224,585 @@ impl Render for ToolbarWidgetPopoverView {
                         let cb = on_close_dismiss.clone();
                         this.motion.dispatch_terminal(move |cx| cb(cx), cx);
                     })),
-            );
-
-        let make_divider = || div().w_full().h(px(1.0)).my(px(6.0)).bg(p.popup_border);
-
-        let mut content = div()
-            .id("toolbar-widget-popover")
-            .track_focus(&self.focus_handle)
-            .on_key_down(
-                cx.listener(move |_this, event: &KeyDownEvent, _window, cx| {
-                    if !closing && event.keystroke.key.eq_ignore_ascii_case("escape") {
-                        on_dismiss(cx);
-                        cx.stop_propagation();
-                    }
-                }),
             )
-            .size_full()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(p.popup_border)
-            .bg(p.popup_bg)
-            .p(px(8.0))
-            .flex()
-            .flex_col()
-            .child(header)
-            .child(make_divider());
+    }
 
-        match self.settings {
-            ToolbarWidgetSettingsState::Menu(cfg) => {
-                let mut icon_row = div()
+    fn render_menu_icon_picker(
+        &self,
+        cfg: MenuButtonIconConfig,
+        accent: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let mut icon_row = div()
+            .w_full()
+            .h(px(32.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0));
+        for icon_opt in MenuButtonIcon::ALL {
+            let selected = cfg.icon == icon_opt;
+            let on_select = self.callbacks.set_menu_icon.clone();
+            let btn_key = icon_opt.config_key();
+            let btn_id = ElementId::Name(SharedString::from(format!("widget-menu-icon-{btn_key}")));
+            let preview_id = SharedString::from(format!("widget-picker-{btn_key}"));
+            let preview_cfg = MenuButtonIconConfig {
+                icon: icon_opt,
+                logo_color: cfg.logo_color,
+                logo_chevron: false,
+            };
+            let on_click_opt = (!selected).then(|| {
+                cx.listener(move |this, _, _window, cx| {
+                    if !this.motion.can_accept_input() {
+                        return;
+                    }
+                    if let ToolbarWidgetSettingsState::Menu(ref mut cur) = this.settings {
+                        cur.icon = icon_opt;
+                    }
+                    cx.notify();
+                    if let Some(ref cb) = on_select {
+                        let cb = cb.clone();
+                        this.motion.dispatch_live(move |cx| cb(icon_opt, cx), cx);
+                    }
+                })
+            });
+            icon_row = icon_row.child(
+                InteractiveMotion::new(btn_id.clone(), move |frame| {
+                    let rest_bg = lerp_hsla(p.popup_bg, p.text_strong, 0.055);
+                    let hover_bg = lerp_hsla(rest_bg, p.popup_item_hover_bg, frame.hover);
+                    let active_bg = p.accent_bg.opacity(0.22);
+                    let bg = lerp_hsla(hover_bg, active_bg, frame.active);
+                    let rest_border = lerp_hsla(p.popup_border, p.text_strong, 0.12);
+                    let hover_border = lerp_hsla(rest_border, accent, frame.hover * 0.5);
+                    let border = lerp_hsla(hover_border, accent, frame.active);
+                    let fg = lerp_hsla(
+                        lerp_hsla(p.text_primary, p.text_strong, frame.hover),
+                        p.text_strong,
+                        frame.active,
+                    );
+                    #[cfg(test)]
+                    let btn_debug_sel = format!("widget-menu-icon-{btn_key}");
+                    let mut el = div()
+                        .id(btn_id)
+                        .flex_1()
+                        .h(px(30.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(border)
+                        .bg(bg)
+                        .text_color(fg)
+                        .cursor_default()
+                        .child(render_menu_button_content(preview_id, preview_cfg, 15.0));
+                    #[cfg(test)]
+                    {
+                        el = el.debug_selector(move || btn_debug_sel.clone());
+                    }
+                    if let Some(on_click) = on_click_opt {
+                        el = el.on_click(on_click);
+                    }
+                    el
+                })
+                .active(selected)
+                .pressable(false),
+            );
+        }
+        icon_row
+    }
+
+    fn render_menu_logo_options(
+        &self,
+        cfg: MenuButtonIconConfig,
+        phase: f32,
+        content_opacity: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let strings = self.language.strings();
+        let on_color = self.callbacks.set_menu_logo_color.clone();
+        let on_chevron = self.callbacks.set_menu_logo_chevron.clone();
+        let on_color_click = cx.listener(move |this, _, _window, cx| {
+            if !this.motion.can_accept_input() {
+                return;
+            }
+            if let ToolbarWidgetSettingsState::Menu(ref mut cur) = this.settings {
+                let next = !cur.logo_color;
+                cur.logo_color = next;
+                cx.notify();
+                if let Some(ref cb) = on_color {
+                    let cb = cb.clone();
+                    this.motion.dispatch_live(move |cx| cb(next, cx), cx);
+                }
+            }
+        });
+        let on_chevron_click = cx.listener(move |this, _, _window, cx| {
+            if !this.motion.can_accept_input() {
+                return;
+            }
+            if let ToolbarWidgetSettingsState::Menu(ref mut cur) = this.settings {
+                let next = !cur.logo_chevron;
+                cur.logo_chevron = next;
+                cx.notify();
+                if let Some(ref cb) = on_chevron {
+                    let cb = cb.clone();
+                    this.motion.dispatch_live(move |cx| cb(next, cx), cx);
+                }
+            }
+        });
+        let h_px = (LOGO_OPTIONS_ROW_HEIGHT_PX * phase).max(0.0);
+        div()
+            .w_full()
+            .h(px(h_px))
+            .overflow_hidden()
+            .opacity(content_opacity)
+            .child(
+                div()
                     .w_full()
-                    .h(px(32.0))
+                    .pt(px(8.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0));
-                for icon_opt in MenuButtonIcon::ALL {
-                    let selected = cfg.icon == icon_opt;
-                    let on_select = self.callbacks.on_set_menu_icon.clone();
-                    let btn_key = icon_opt.config_key();
-                    let btn_id =
-                        ElementId::Name(SharedString::from(format!("widget-menu-icon-{btn_key}")));
-                    let preview_id = SharedString::from(format!("widget-picker-{btn_key}"));
-                    let preview_cfg = MenuButtonIconConfig {
-                        icon: icon_opt,
-                        logo_color: cfg.logo_color,
-                        logo_chevron: false,
-                    };
-                    let on_click_opt = (!selected).then(|| {
-                        cx.listener(move |this, _, _window, cx| {
-                            if !this.motion.can_accept_input() {
-                                return;
-                            }
-                            if let ToolbarWidgetSettingsState::Menu(ref mut cur) = this.settings {
-                                cur.icon = icon_opt;
-                            }
-                            cx.notify();
-                            if let Some(ref cb) = on_select {
-                                let cb = cb.clone();
-                                this.motion.dispatch_live(move |cx| cb(icon_opt, cx), cx);
-                            }
-                        })
-                    });
-                    icon_row = icon_row.child(
-                        InteractiveMotion::new(btn_id.clone(), move |frame| {
-                            let rest_bg = lerp_hsla(p.popup_bg, p.text_strong, 0.055);
-                            let hover_bg = lerp_hsla(rest_bg, p.popup_item_hover_bg, frame.hover);
-                            let active_bg = p.accent_bg.opacity(0.22);
-                            let bg = lerp_hsla(hover_bg, active_bg, frame.active);
-                            let rest_border = lerp_hsla(p.popup_border, p.text_strong, 0.12);
-                            let hover_border = lerp_hsla(rest_border, accent, frame.hover * 0.5);
-                            let border = lerp_hsla(hover_border, accent, frame.active);
-                            let fg = lerp_hsla(
-                                lerp_hsla(p.text_primary, p.text_strong, frame.hover),
-                                p.text_strong,
-                                frame.active,
-                            );
-                            #[cfg(test)]
-                            let btn_debug_sel = format!("widget-menu-icon-{btn_key}");
-                            let mut el = div()
-                                .id(btn_id)
-                                .flex_1()
-                                .h(px(30.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(border)
-                                .bg(bg)
-                                .text_color(fg)
-                                .cursor_default()
-                                .child(render_menu_button_content(preview_id, preview_cfg, 15.0));
-                            #[cfg(test)]
-                            {
-                                el = el.debug_selector(move || btn_debug_sel.clone());
-                            }
-                            if let Some(on_click) = on_click_opt {
-                                el = el.on_click(on_click);
-                            }
-                            el
-                        })
-                        .active(selected)
-                        .pressable(false),
-                    );
-                }
-
-                content = content.child(icon_row);
-
-                if let Some(frame) = logo_collapse_frame
-                    && frame.should_render
-                {
-                    let on_color = self.callbacks.on_set_menu_logo_color.clone();
-                    let on_chevron = self.callbacks.on_set_menu_logo_chevron.clone();
-                    let on_color_click = cx.listener(move |this, _, _window, cx| {
-                        if !this.motion.can_accept_input() {
-                            return;
-                        }
-                        if let ToolbarWidgetSettingsState::Menu(ref mut cur) = this.settings {
-                            let next = !cur.logo_color;
-                            cur.logo_color = next;
-                            cx.notify();
-                            if let Some(ref cb) = on_color {
-                                let cb = cb.clone();
-                                this.motion.dispatch_live(move |cx| cb(next, cx), cx);
-                            }
-                        }
-                    });
-                    let on_chevron_click = cx.listener(move |this, _, _window, cx| {
-                        if !this.motion.can_accept_input() {
-                            return;
-                        }
-                        if let ToolbarWidgetSettingsState::Menu(ref mut cur) = this.settings {
-                            let next = !cur.logo_chevron;
-                            cur.logo_chevron = next;
-                            cx.notify();
-                            if let Some(ref cb) = on_chevron {
-                                let cb = cb.clone();
-                                this.motion.dispatch_live(move |cx| cb(next, cx), cx);
-                            }
-                        }
-                    });
-                    let h_px = (LOGO_OPTIONS_ROW_HEIGHT_PX * frame.phase).max(0.0);
-                    content = content.child(
-                        div()
-                            .w_full()
-                            .h(px(h_px))
-                            .overflow_hidden()
-                            .opacity(frame.content_opacity)
-                            .child(
-                                div()
-                                    .w_full()
-                                    .pt(px(8.0))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .child(render_logo_option_pill(
-                                        "widget-menu-logo-color-row",
-                                        "widget-menu-logo-color",
-                                        cfg.logo_color,
-                                        strings.toolbar_customize_menu_logo_color,
-                                        &p,
-                                        on_color_click,
-                                    ))
-                                    .child(render_logo_option_pill(
-                                        "widget-menu-logo-chevron-row",
-                                        "widget-menu-logo-chevron",
-                                        cfg.logo_chevron,
-                                        strings.toolbar_customize_menu_logo_chevron,
-                                        &p,
-                                        on_chevron_click,
-                                    )),
-                            ),
-                    );
-                }
-                content = content.child(make_divider());
-            }
-            ToolbarWidgetSettingsState::NavHideWhenEmpty(checked) => {
-                let on_toggle = self.callbacks.on_toggle_hide_when_empty.clone();
-                let on_click = cx.listener(move |this, _, _window, cx| {
-                    if !this.motion.can_accept_input() {
-                        return;
-                    }
-                    if let ToolbarWidgetSettingsState::NavHideWhenEmpty(ref mut cur) = this.settings
-                    {
-                        *cur = !*cur;
-                    }
-                    cx.notify();
-                    if let Some(ref cb) = on_toggle {
-                        let cb = cb.clone();
-                        this.motion.dispatch_live(move |cx| cb(cx), cx);
-                    }
-                });
-                content = content
-                    .child(render_checkbox_setting_row(
-                        "widget-nav-hide-empty-row",
-                        "widget-nav-hide-empty",
-                        checked,
-                        strings.nav_menu_hide_when_empty,
+                    .gap(px(6.0))
+                    .child(render_logo_option_pill(
+                        "widget-menu-logo-color-row",
+                        "widget-menu-logo-color",
+                        cfg.logo_color,
+                        strings.toolbar_customize_menu_logo_color,
                         &p,
-                        on_click,
+                        on_color_click,
                     ))
-                    .child(make_divider());
-            }
-            ToolbarWidgetSettingsState::DownloadsHideWhenEmpty(checked) => {
-                let on_toggle = self.callbacks.on_toggle_hide_when_empty.clone();
-                let on_click = cx.listener(move |this, _, _window, cx| {
-                    if !this.motion.can_accept_input() {
-                        return;
-                    }
-                    if let ToolbarWidgetSettingsState::DownloadsHideWhenEmpty(ref mut cur) =
-                        this.settings
-                    {
-                        *cur = !*cur;
-                    }
-                    cx.notify();
-                    if let Some(ref cb) = on_toggle {
-                        let cb = cb.clone();
-                        this.motion.dispatch_live(move |cx| cb(cx), cx);
-                    }
-                });
-                content = content
-                    .child(render_checkbox_setting_row(
-                        "widget-downloads-hide-empty-row",
-                        "widget-downloads-hide-empty",
-                        checked,
-                        strings.widget_popover_hide_downloads_when_empty,
+                    .child(render_logo_option_pill(
+                        "widget-menu-logo-chevron-row",
+                        "widget-menu-logo-chevron",
+                        cfg.logo_chevron,
+                        strings.toolbar_customize_menu_logo_chevron,
                         &p,
-                        on_click,
-                    ))
-                    .child(make_divider());
+                        on_chevron_click,
+                    )),
+            )
+    }
+
+    fn render_hide_when_empty_row(
+        &self,
+        is_downloads: bool,
+        checked: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let strings = self.language.strings();
+        let on_toggle = self.callbacks.toggle_hide_when_empty.clone();
+        let (row_id, checkbox_id, label) = if is_downloads {
+            (
+                "widget-downloads-hide-empty-row",
+                "widget-downloads-hide-empty",
+                strings.widget_popover_hide_downloads_when_empty,
+            )
+        } else {
+            (
+                "widget-nav-hide-empty-row",
+                "widget-nav-hide-empty",
+                strings.nav_menu_hide_when_empty,
+            )
+        };
+        let on_click = cx.listener(move |this, _, _window, cx| {
+            if !this.motion.can_accept_input() {
+                return;
             }
-            ToolbarWidgetSettingsState::TabStrip {
-                auto_hide_tabs,
-                tab_min_width_lower_px,
-                tab_min_width,
-                tab_max_width_px,
-                tab_audio_icon_position,
-            } => {
-                let on_toggle = self.callbacks.on_toggle_auto_hide_tabs.clone();
-                let on_click = cx.listener(move |this, _, _window, cx| {
+            match this.settings {
+                ToolbarWidgetSettingsState::NavHideWhenEmpty(ref mut cur)
+                | ToolbarWidgetSettingsState::DownloadsHideWhenEmpty(ref mut cur) => {
+                    *cur = !*cur;
+                }
+                _ => {}
+            }
+            cx.notify();
+            if let Some(ref cb) = on_toggle {
+                let cb = cb.clone();
+                this.motion.dispatch_live(move |cx| cb(cx), cx);
+            }
+        });
+        render_checkbox_setting_row(row_id, checkbox_id, checked, label, &self.palette, on_click)
+    }
+
+    fn render_tab_audio_position_group(
+        &self,
+        selected_pos: TabAudioIconPosition,
+        accent: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let audio_order = [
+            TabAudioIconPosition::RightOfSiteIcon,
+            TabAudioIconPosition::LeftOfCloseButton,
+        ];
+        let mut group = div()
+            .w_full()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(lerp_hsla(p.popup_border, p.text_strong, 0.10))
+            .bg(lerp_hsla(p.popup_bg, p.text_strong, 0.04))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0));
+        for candidate in audio_order {
+            let selected = candidate == selected_pos;
+            let on_select = self.callbacks.set_tab_audio_icon_position.clone();
+            let opt_id = ElementId::Name(SharedString::from(format!(
+                "widget-tab-audio-pos-{}",
+                candidate.config_key()
+            )));
+            let label = tab_audio_icon_position_label(candidate, self.language);
+            let on_click_opt = (!selected).then(|| {
+                cx.listener(move |this, _, _window, cx| {
                     if !this.motion.can_accept_input() {
                         return;
                     }
                     if let ToolbarWidgetSettingsState::TabStrip {
-                        ref mut auto_hide_tabs,
+                        ref mut tab_audio_icon_position,
                         ..
                     } = this.settings
                     {
-                        *auto_hide_tabs = !*auto_hide_tabs;
+                        *tab_audio_icon_position = candidate;
                     }
                     cx.notify();
-                    if let Some(ref cb) = on_toggle {
+                    if let Some(ref cb) = on_select {
                         let cb = cb.clone();
-                        this.motion.dispatch_live(move |cx| cb(cx), cx);
+                        this.motion.dispatch_live(move |cx| cb(candidate, cx), cx);
                     }
-                });
+                })
+            });
+            group = group.child(
+                InteractiveMotion::new(opt_id.clone(), move |frame| {
+                    let hover_bg = p.popup_item_hover_bg.opacity(0.65 * frame.hover);
+                    let active_bg = p.accent_bg.opacity(0.24);
+                    let bg = lerp_hsla(hover_bg, active_bg, frame.active);
+                    let border = accent.opacity(0.75 * frame.active);
+                    let fg = lerp_hsla(
+                        lerp_hsla(p.text_muted, p.text_strong, frame.hover),
+                        p.text_strong,
+                        frame.active,
+                    );
+                    let mut el = div()
+                        .id(opt_id)
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(26.0))
+                        .px(px(6.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(border)
+                        .bg(bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(fg)
+                        .cursor_default()
+                        .child(div().min_w_0().truncate().child(UiLabel::new(label)));
+                    if let Some(on_click) = on_click_opt {
+                        el = el.on_click(on_click);
+                    }
+                    el
+                })
+                .active(selected)
+                .pressable(false),
+            );
+        }
+        group
+    }
 
-                let min_lower =
-                    tab_min_width_lower_px.clamp(TAB_MIN_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX);
-                let max_lower = min_lower.max(TAB_MAX_WIDTH_LOWER_PX);
-                let shown_max_width_px = tab_max_width_px.clamp(max_lower, TAB_MAX_WIDTH_UPPER_PX);
-                let min_upper = shown_max_width_px.clamp(min_lower, TAB_MIN_WIDTH_UPPER_PX);
-                let shown_min_width_px = tab_min_width
-                    .resolve_px(min_lower, shown_max_width_px)
-                    .clamp(min_lower, min_upper);
+    fn make_tab_min_width_handler(
+        &self,
+        min_lower: u16,
+        min_upper: u16,
+        cx: &mut Context<Self>,
+    ) -> SliderChangeHandler {
+        let on_min_cb = self.callbacks.change_tab_min_width.clone();
+        Rc::new(
+            cx.listener(move |this, event: &SliderChangeEvent, _window, cx| {
+                if !this.motion.can_accept_input() {
+                    return;
+                }
+                let val = event.value.clamp(min_lower, min_upper);
+                let is_dragging = event.is_dragging;
+                if let ToolbarWidgetSettingsState::TabStrip {
+                    ref mut tab_min_width,
+                    ..
+                } = this.settings
+                {
+                    *tab_min_width = if val <= min_lower {
+                        TabMinWidth::Auto
+                    } else if val >= min_upper {
+                        TabMinWidth::Fixed
+                    } else {
+                        TabMinWidth::Px(val)
+                    };
+                }
+                cx.notify();
+                if let Some(ref cb) = on_min_cb {
+                    let cb = cb.clone();
+                    this.motion
+                        .dispatch_live(move |cx| cb(val, is_dragging, cx), cx);
+                }
+            }),
+        )
+    }
 
-                let max_readout = format_slider_readout_with_bounds(
-                    shown_max_width_px,
-                    max_lower,
-                    TAB_MAX_WIDTH_UPPER_PX,
-                    Some(strings.settings_px_unit),
-                    Some(strings.settings_tab_min_width_auto),
-                    None,
-                );
-                let min_readout = if min_upper <= min_lower || tab_min_width == TabMinWidth::Auto {
-                    strings.settings_tab_min_width_auto.to_string()
-                } else if tab_min_width == TabMinWidth::Fixed {
-                    strings.settings_tab_min_width_fixed.to_string()
-                } else {
-                    format!("{shown_min_width_px} {}", strings.settings_px_unit)
-                };
+    fn make_tab_max_width_handler(
+        &self,
+        min_lower: u16,
+        max_lower: u16,
+        cx: &mut Context<Self>,
+    ) -> SliderChangeHandler {
+        let on_max_cb = self.callbacks.change_tab_max_width.clone();
+        Rc::new(
+            cx.listener(move |this, event: &SliderChangeEvent, _window, cx| {
+                if !this.motion.can_accept_input() {
+                    return;
+                }
+                let val = event.value;
+                let is_dragging = event.is_dragging;
+                if let ToolbarWidgetSettingsState::TabStrip {
+                    ref mut tab_min_width,
+                    ref mut tab_max_width_px,
+                    ..
+                } = this.settings
+                {
+                    let clamped = val.clamp(max_lower, TAB_MAX_WIDTH_UPPER_PX);
+                    *tab_max_width_px = clamped;
+                    if let TabMinWidth::Px(cur_min) = *tab_min_width
+                        && cur_min > clamped
+                    {
+                        *tab_min_width = if clamped <= min_lower {
+                            TabMinWidth::Auto
+                        } else {
+                            TabMinWidth::Px(clamped)
+                        };
+                    }
+                }
+                cx.notify();
+                if let Some(ref cb) = on_max_cb {
+                    let cb = cb.clone();
+                    this.motion
+                        .dispatch_live(move |cx| cb(val, is_dragging, cx), cx);
+                }
+            }),
+        )
+    }
 
-                let on_min_cb = self.callbacks.on_change_tab_min_width.clone();
-                let on_change_min = Rc::new(cx.listener(
-                    move |this, event: &SliderChangeEvent, _window, cx| {
-                        if !this.motion.can_accept_input() {
-                            return;
-                        }
-                        let val = event.value.clamp(min_lower, min_upper);
-                        let is_dragging = event.is_dragging;
-                        if let ToolbarWidgetSettingsState::TabStrip {
-                            ref mut tab_min_width,
-                            ..
-                        } = this.settings
-                        {
-                            *tab_min_width = if val <= min_lower {
-                                TabMinWidth::Auto
-                            } else if val >= min_upper {
-                                TabMinWidth::Fixed
-                            } else {
-                                TabMinWidth::Px(val)
-                            };
-                        }
-                        cx.notify();
-                        if let Some(ref cb) = on_min_cb {
-                            let cb = cb.clone();
-                            this.motion
-                                .dispatch_live(move |cx| cb(val, is_dragging, cx), cx);
-                        }
-                    },
-                ));
-
-                let on_max_cb = self.callbacks.on_change_tab_max_width.clone();
-                let on_change_max = Rc::new(cx.listener(
-                    move |this, event: &SliderChangeEvent, _window, cx| {
-                        if !this.motion.can_accept_input() {
-                            return;
-                        }
-                        let val = event.value;
-                        let is_dragging = event.is_dragging;
-                        if let ToolbarWidgetSettingsState::TabStrip {
-                            ref mut tab_min_width,
-                            ref mut tab_max_width_px,
-                            ..
-                        } = this.settings
-                        {
-                            let clamped = val.clamp(max_lower, TAB_MAX_WIDTH_UPPER_PX);
-                            *tab_max_width_px = clamped;
-                            if let TabMinWidth::Px(cur_min) = *tab_min_width
-                                && cur_min > clamped
-                            {
-                                *tab_min_width = if clamped <= min_lower {
-                                    TabMinWidth::Auto
-                                } else {
-                                    TabMinWidth::Px(clamped)
-                                };
-                            }
-                        }
-                        cx.notify();
-                        if let Some(ref cb) = on_max_cb {
-                            let cb = cb.clone();
-                            this.motion
-                                .dispatch_live(move |cx| cb(val, is_dragging, cx), cx);
-                        }
-                    },
-                ));
-
-                let audio_order = [
-                    TabAudioIconPosition::RightOfSiteIcon,
-                    TabAudioIconPosition::LeftOfCloseButton,
-                ];
-                let mut audio_segment_group = div()
+    fn render_tab_width_slider_section(
+        &self,
+        title: &'static str,
+        readout: String,
+        slider: Slider,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .w_full()
+            .pt(px(6.0))
+            .px(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
                     .w_full()
-                    .p(px(2.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(lerp_hsla(p.popup_border, p.text_strong, 0.10))
-                    .bg(lerp_hsla(p.popup_bg, p.text_strong, 0.04))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(2.0));
-                for candidate in audio_order {
-                    let selected = candidate == tab_audio_icon_position;
-                    let on_select = self.callbacks.on_set_tab_audio_icon_position.clone();
-                    let opt_id = ElementId::Name(SharedString::from(format!(
-                        "widget-tab-audio-pos-{}",
-                        candidate.config_key()
-                    )));
-                    let label = tab_audio_icon_position_label(candidate, self.language);
-                    let on_click_opt = (!selected).then(|| {
-                        cx.listener(move |this, _, _window, cx| {
-                            if !this.motion.can_accept_input() {
-                                return;
-                            }
-                            if let ToolbarWidgetSettingsState::TabStrip {
-                                ref mut tab_audio_icon_position,
-                                ..
-                            } = this.settings
-                            {
-                                *tab_audio_icon_position = candidate;
-                            }
-                            cx.notify();
-                            if let Some(ref cb) = on_select {
-                                let cb = cb.clone();
-                                this.motion.dispatch_live(move |cx| cb(candidate, cx), cx);
-                            }
-                        })
-                    });
-                    audio_segment_group = audio_segment_group.child(
-                        InteractiveMotion::new(opt_id.clone(), move |frame| {
-                            let hover_bg = p.popup_item_hover_bg.opacity(0.65 * frame.hover);
-                            let active_bg = p.accent_bg.opacity(0.24);
-                            let bg = lerp_hsla(hover_bg, active_bg, frame.active);
-                            let border = accent.opacity(0.75 * frame.active);
-                            let fg = lerp_hsla(
-                                lerp_hsla(p.text_muted, p.text_strong, frame.hover),
-                                p.text_strong,
-                                frame.active,
-                            );
-                            let mut el = div()
-                                .id(opt_id)
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(26.0))
-                                .px(px(6.0))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(border)
-                                .bg(bg)
-                                .flex()
-                                .items_center()
-                                .justify_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
+                            .text_color(p.text_muted)
+                            .child(UiLabel::new(title)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p.text_strong)
+                            .child(UiLabel::new(readout)),
+                    ),
+            )
+            .child(slider)
+    }
+
+    fn render_tab_width_sliders(
+        &self,
+        tab_min_width_lower_px: u16,
+        tab_min_width: TabMinWidth,
+        tab_max_width_px: u16,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let strings = self.language.strings();
+        let min_lower =
+            tab_min_width_lower_px.clamp(TAB_MIN_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX);
+        let max_lower = min_lower.max(TAB_MAX_WIDTH_LOWER_PX);
+        let shown_max_width_px = tab_max_width_px.clamp(max_lower, TAB_MAX_WIDTH_UPPER_PX);
+        let min_upper = shown_max_width_px.clamp(min_lower, TAB_MIN_WIDTH_UPPER_PX);
+        let shown_min_width_px = tab_min_width
+            .resolve_px(min_lower, shown_max_width_px)
+            .clamp(min_lower, min_upper);
+
+        let max_readout = format_slider_readout_with_bounds(
+            shown_max_width_px,
+            max_lower,
+            TAB_MAX_WIDTH_UPPER_PX,
+            Some(strings.settings_px_unit),
+            Some(strings.settings_tab_min_width_auto),
+            None,
+        );
+        let min_readout = if min_upper <= min_lower || tab_min_width == TabMinWidth::Auto {
+            strings.settings_tab_min_width_auto.to_string()
+        } else if tab_min_width == TabMinWidth::Fixed {
+            strings.settings_tab_min_width_fixed.to_string()
+        } else {
+            format!("{shown_min_width_px} {}", strings.settings_px_unit)
+        };
+
+        let max_slider = Slider::new(
+            "widget-tab-max-width-slider",
+            shown_max_width_px,
+            max_lower,
+            TAB_MAX_WIDTH_UPPER_PX,
+        )
+        .step(TAB_WIDTH_SLIDER_STEP_PX)
+        .track_width(TAB_STRIP_SLIDER_TRACK_WIDTH_PX)
+        .hide_readout(true)
+        .palette(p)
+        .on_change(self.make_tab_max_width_handler(min_lower, max_lower, cx));
+
+        let min_slider = Slider::new(
+            "widget-tab-min-width-slider",
+            shown_min_width_px,
+            min_lower,
+            min_upper,
+        )
+        .step(TAB_WIDTH_SLIDER_STEP_PX)
+        .track_width(TAB_STRIP_SLIDER_TRACK_WIDTH_PX)
+        .hide_readout(true)
+        .disabled(min_upper <= min_lower)
+        .palette(p)
+        .on_change(self.make_tab_min_width_handler(min_lower, min_upper, cx));
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(self.render_tab_width_slider_section(
+                strings.settings_tab_max_width_title,
+                max_readout,
+                max_slider,
+            ))
+            .child(self.render_tab_width_slider_section(
+                strings.settings_tab_min_width_title,
+                min_readout,
+                min_slider,
+            ))
+    }
+
+    fn render_tab_strip_settings(
+        &self,
+        accent: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let ToolbarWidgetSettingsState::TabStrip {
+            auto_hide_tabs,
+            tab_min_width_lower_px,
+            tab_min_width,
+            tab_max_width_px,
+            tab_audio_icon_position,
+        } = self.settings
+        else {
+            return None;
+        };
+        let p = self.palette;
+        let strings = self.language.strings();
+        let on_toggle = self.callbacks.toggle_auto_hide_tabs.clone();
+        let on_auto_hide_click = cx.listener(move |this, _, _window, cx| {
+            if !this.motion.can_accept_input() {
+                return;
+            }
+            if let ToolbarWidgetSettingsState::TabStrip {
+                ref mut auto_hide_tabs,
+                ..
+            } = this.settings
+            {
+                *auto_hide_tabs = !*auto_hide_tabs;
+            }
+            cx.notify();
+            if let Some(ref cb) = on_toggle {
+                let cb = cb.clone();
+                this.motion.dispatch_live(move |cx| cb(cx), cx);
+            }
+        });
+
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(render_checkbox_setting_row(
+                    "widget-tabs-auto-hide-row",
+                    "widget-tabs-auto-hide",
+                    auto_hide_tabs,
+                    strings.settings_auto_hide_tabs_title,
+                    &p,
+                    on_auto_hide_click,
+                ))
+                .child(self.render_tab_width_sliders(
+                    tab_min_width_lower_px,
+                    tab_min_width,
+                    tab_max_width_px,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(8.0))
+                        .px(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
                                 .text_size(px(12.0))
                                 .line_height(px(16.0))
-                                .text_color(fg)
-                                .cursor_default()
-                                .child(div().min_w_0().truncate().child(UiLabel::new(label)));
-                            if let Some(on_click) = on_click_opt {
-                                el = el.on_click(on_click);
-                            }
-                            el
-                        })
-                        .active(selected)
-                        .pressable(false),
-                    );
-                }
+                                .text_color(p.text_muted)
+                                .child(UiLabel::new(
+                                    strings.settings_tab_audio_icon_position_title,
+                                )),
+                        )
+                        .child(self.render_tab_audio_position_group(
+                            tab_audio_icon_position,
+                            accent,
+                            cx,
+                        )),
+                ),
+        )
+    }
 
-                content = content
-                    .child(render_checkbox_setting_row(
-                        "widget-tabs-auto-hide-row",
-                        "widget-tabs-auto-hide",
-                        auto_hide_tabs,
-                        strings.settings_auto_hide_tabs_title,
-                        &p,
-                        on_click,
-                    ))
-                    .child(
-                        div()
-                            .w_full()
-                            .pt(px(6.0))
-                            .px(px(6.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .line_height(px(16.0))
-                                            .text_color(p.text_muted)
-                                            .child(UiLabel::new(
-                                                strings.settings_tab_max_width_title,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .line_height(px(16.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(p.text_strong)
-                                            .child(UiLabel::new(max_readout)),
-                                    ),
-                            )
-                            .child(
-                                Slider::new(
-                                    "widget-tab-max-width-slider",
-                                    shown_max_width_px,
-                                    max_lower,
-                                    TAB_MAX_WIDTH_UPPER_PX,
-                                )
-                                .step(TAB_WIDTH_SLIDER_STEP_PX)
-                                .track_width(TAB_STRIP_SLIDER_TRACK_WIDTH_PX)
-                                .hide_readout(true)
-                                .palette(p)
-                                .on_change(on_change_max),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .pt(px(6.0))
-                            .px(px(6.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .line_height(px(16.0))
-                                            .text_color(p.text_muted)
-                                            .child(UiLabel::new(
-                                                strings.settings_tab_min_width_title,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .line_height(px(16.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(p.text_strong)
-                                            .child(UiLabel::new(min_readout)),
-                                    ),
-                            )
-                            .child(
-                                Slider::new(
-                                    "widget-tab-min-width-slider",
-                                    shown_min_width_px,
-                                    min_lower,
-                                    min_upper,
-                                )
-                                .step(TAB_WIDTH_SLIDER_STEP_PX)
-                                .track_width(TAB_STRIP_SLIDER_TRACK_WIDTH_PX)
-                                .hide_readout(true)
-                                .disabled(min_upper <= min_lower)
-                                .palette(p)
-                                .on_change(on_change_min),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .pt(px(8.0))
-                            .px(px(6.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .line_height(px(16.0))
-                                    .text_color(p.text_muted)
-                                    .child(UiLabel::new(
-                                        strings.settings_tab_audio_icon_position_title,
-                                    )),
-                            )
-                            .child(audio_segment_group),
-                    )
-                    .child(make_divider());
-            }
-            ToolbarWidgetSettingsState::None => {}
-        }
-
+    fn render_remove_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let strings = self.language.strings();
+        let on_remove = self.callbacks.remove.clone();
         let on_remove_click = cx.listener(move |this, _, _window, cx| {
             let cb = on_remove.clone();
             this.motion.dispatch_terminal(move |cx| cb(cx), cx);
         });
-        let remove_row = div()
+        div()
             .w_full()
             .flex()
             .justify_start()
@@ -826,7 +812,13 @@ impl Render for ToolbarWidgetPopoverView {
                     let hover_bg = p.danger_bg.opacity(0.85 * frame.hover);
                     let bg = apply_press_tint(hover_bg, frame.press);
                     let fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
-                    #[cfg_attr(not(test), allow(unused_mut))]
+                    #[cfg_attr(
+                        not(test),
+                        expect(
+                            unused_mut,
+                            reason = "mutated only in #[cfg(test)] to attach debug selectors"
+                        )
+                    )]
                     let mut remove_el = div()
                         .id("widget-popover-remove")
                         .h(px(28.0))
@@ -864,12 +856,102 @@ impl Render for ToolbarWidgetPopoverView {
                     }
                     remove_el
                 },
-            ));
+            ))
+    }
+}
+
+impl Render for ToolbarWidgetPopoverView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
+        let now = Instant::now();
+        let reduce_motion = cx.reduce_motion();
+
+        let logo_collapse_frame = if let ToolbarWidgetSettingsState::Menu(cfg) = self.settings {
+            let open = cfg.icon == MenuButtonIcon::Logo;
+            let frame = self.logo_options_collapse.step(
+                open,
+                Some(LOGO_OPTIONS_ROW_HEIGHT_PX),
+                now,
+                reduce_motion,
+            );
+            let width = toolbar_widget_popover_width(self.item);
+            let current_h = (128.0 + LOGO_OPTIONS_ROW_HEIGHT_PX * frame.phase).round();
+            self.motion.set_logical_size(width, current_h);
+            if !frame.settled {
+                window.request_animation_frame();
+            }
+            Some(frame)
+        } else {
+            None
+        };
+
+        self.motion.step_motion(window, cx);
+        let p = self.palette;
+        let closing = self.motion.is_closing();
+        let opacity = self.motion.opacity();
+        let accent: gpui::Hsla = gpui::rgba(0x60_a5_fa_ff).into();
+        let on_dismiss = self.callbacks.dismiss.clone();
+        let make_divider = || div().w_full().h(px(1.0)).my(px(6.0)).bg(p.popup_border);
+
+        let mut content = div()
+            .id("toolbar-widget-popover")
+            .track_focus(&self.focus_handle)
+            .on_key_down(
+                cx.listener(move |_this, event: &KeyDownEvent, _window, cx| {
+                    if !closing && event.keystroke.key.eq_ignore_ascii_case("escape") {
+                        on_dismiss(cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .size_full()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.popup_border)
+            .bg(p.popup_bg)
+            .p(px(8.0))
+            .flex()
+            .flex_col()
+            .child(self.render_header(cx))
+            .child(make_divider());
+
+        match self.settings {
+            ToolbarWidgetSettingsState::Menu(cfg) => {
+                content = content.child(self.render_menu_icon_picker(cfg, accent, cx));
+                if let Some(frame) = logo_collapse_frame
+                    && frame.should_render
+                {
+                    content = content.child(self.render_menu_logo_options(
+                        cfg,
+                        frame.phase,
+                        frame.content_opacity,
+                        cx,
+                    ));
+                }
+                content = content.child(make_divider());
+            }
+            ToolbarWidgetSettingsState::NavHideWhenEmpty(checked) => {
+                content = content
+                    .child(self.render_hide_when_empty_row(false, checked, cx))
+                    .child(make_divider());
+            }
+            ToolbarWidgetSettingsState::DownloadsHideWhenEmpty(checked) => {
+                content = content
+                    .child(self.render_hide_when_empty_row(true, checked, cx))
+                    .child(make_divider());
+            }
+            ToolbarWidgetSettingsState::TabStrip { .. } => {
+                if let Some(section) = self.render_tab_strip_settings(accent, cx) {
+                    content = content.child(section).child(make_divider());
+                }
+            }
+            ToolbarWidgetSettingsState::None => {}
+        }
 
         div()
             .size_full()
             .opacity(opacity)
-            .child(content.child(remove_row))
+            .child(content.child(self.render_remove_row(cx)))
     }
 }
 
@@ -891,7 +973,13 @@ fn render_checkbox_setting_row(
             let hover_bg = p.popup_item_hover_bg.opacity(0.75 * frame.hover);
             let bg = apply_press_tint(hover_bg, frame.press * 0.65);
             let fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
-            #[cfg_attr(not(test), allow(unused_mut))]
+            #[cfg_attr(
+                not(test),
+                expect(
+                    unused_mut,
+                    reason = "mutated only in #[cfg(test)] to attach debug selectors"
+                )
+            )]
             let mut row_el = div()
                 .id(row_id)
                 .max_w_full()

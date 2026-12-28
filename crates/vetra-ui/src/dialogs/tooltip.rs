@@ -39,30 +39,27 @@ pub fn measure_chrome_tooltip_width(label: &str, shortcut: Option<&str>, window:
             .width,
     );
 
-    let shortcut_w = shortcut
-        .filter(|s| !s.is_empty())
-        .map(|sc| {
-            let run = TextRun {
-                len: sc.len(),
-                font,
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            f32::from(
-                window
-                    .text_system()
-                    .shape_line(
-                        SharedString::from(sc.to_string()),
-                        px(CHROME_TOOLTIP_HINT_FONT_SIZE_PX),
-                        &[run],
-                        None,
-                    )
-                    .width,
-            ) + CHROME_TOOLTIP_HINT_GAP_PX
-        })
-        .unwrap_or(0.0);
+    let shortcut_w = shortcut.filter(|s| !s.is_empty()).map_or(0.0, |sc| {
+        let run = TextRun {
+            len: sc.len(),
+            font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        f32::from(
+            window
+                .text_system()
+                .shape_line(
+                    SharedString::from(sc.to_string()),
+                    px(CHROME_TOOLTIP_HINT_FONT_SIZE_PX),
+                    &[run],
+                    None,
+                )
+                .width,
+        ) + CHROME_TOOLTIP_HINT_GAP_PX
+    });
 
     (label_w + shortcut_w + CHROME_TOOLTIP_PAD_X_PX * 2.0 + 4.0)
         .ceil()
@@ -99,13 +96,16 @@ impl ChromeTooltipPopupView {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "tooltip update receives flat label, shortcut, palette, and layout metrics"
+    )]
     pub fn update_content(
         &mut self,
         label: SharedString,
         shortcut: Option<SharedString>,
-        target_x_px: i32,
-        target_y_px: i32,
+        target_left_px: i32,
+        target_top_px: i32,
         width_logical: f32,
         scale_factor: f32,
         cx: &mut Context<Self>,
@@ -113,8 +113,8 @@ impl ChromeTooltipPopupView {
         self.label = label;
         self.shortcut = shortcut;
         self.motion.set_anchor_and_size(
-            target_x_px,
-            target_y_px,
+            target_left_px,
+            target_top_px,
             width_logical,
             CHROME_TOOLTIP_HEIGHT_PX,
             scale_factor,
@@ -125,13 +125,13 @@ impl ChromeTooltipPopupView {
     pub fn begin_enter(
         &mut self,
         popup_hwnd: usize,
-        target_x_px: i32,
-        target_y_px: i32,
+        target_left_px: i32,
+        target_top_px: i32,
         scale_factor: f32,
         cx: &mut Context<Self>,
     ) {
         self.motion
-            .begin_enter(popup_hwnd, target_x_px, target_y_px, scale_factor, cx);
+            .begin_enter(popup_hwnd, target_left_px, target_top_px, scale_factor, cx);
     }
 
     pub fn begin_exit(&mut self, on_complete: PopupAppCallback, cx: &mut Context<Self>) -> bool {

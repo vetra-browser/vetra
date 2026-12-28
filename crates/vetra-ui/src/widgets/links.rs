@@ -29,6 +29,7 @@ pub enum ResolvedLinkClick {
 }
 
 impl LinkClickDisposition {
+    #[must_use]
     pub fn from_primary_click(event: &ClickEvent) -> Self {
         let mods = event.modifiers();
         let accel = mods.control || mods.platform;
@@ -43,6 +44,7 @@ impl LinkClickDisposition {
         }
     }
 
+    #[must_use]
     pub fn from_aux_click(event: &ClickEvent) -> Option<Self> {
         match event {
             ClickEvent::Mouse(m)
@@ -58,6 +60,7 @@ impl LinkClickDisposition {
         }
     }
 
+    #[must_use]
     pub fn resolve_link_click(
         self,
         bindings: &LinkClickBindings,
@@ -87,6 +90,7 @@ enum LinkActivation {
 }
 
 #[derive(IntoElement)]
+#[must_use]
 pub struct TextLink {
     id: ElementId,
     label: SharedString,
@@ -198,6 +202,7 @@ impl RenderOnce for TextLink {
 }
 
 #[derive(IntoElement)]
+#[must_use]
 pub struct KeyValueRow {
     label: SharedString,
     value: SharedString,

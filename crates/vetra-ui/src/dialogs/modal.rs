@@ -183,6 +183,10 @@ pub fn resolve_modal_confirm_key(
 /// per-pixel rounded backdrop dimming scrim). Synchronizes card opacity, off-borrow `HWND`
 /// vertical glide, scrim `SourceConstantAlpha`, single-dispatch action locking, and final window
 /// teardown across all modal dialogs.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "modal overlay lifecycle, animation, and dispatch state flags"
+)]
 pub struct ModalOverlayDriver {
     motion: ModalMotionState,
     popup_hwnd_raw: usize,
@@ -247,13 +251,16 @@ impl ModalOverlayDriver {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "modal overlay host attachment takes explicit parent HWND, bounds, and callbacks"
+    )]
     pub fn attach_host(
         &mut self,
         popup_hwnd_raw: usize,
         scrim_hwnd_raw: usize,
-        target_x_px: i32,
-        target_y_px: i32,
+        target_left_px: i32,
+        target_top_px: i32,
         scale_factor: f32,
         background_test: bool,
         reduce_motion: bool,
@@ -262,8 +269,8 @@ impl ModalOverlayDriver {
             self.popup_hwnd_raw = popup_hwnd_raw;
         }
         self.scrim_hwnd_raw = scrim_hwnd_raw;
-        self.target_x_px = target_x_px;
-        self.target_y_px = target_y_px;
+        self.target_x_px = target_left_px;
+        self.target_y_px = target_top_px;
         if scale_factor.is_finite() && scale_factor > 0.01 {
             self.scale_factor = scale_factor;
         }
@@ -275,8 +282,8 @@ impl ModalOverlayDriver {
 
     pub fn update_host_anchor_with_direction(
         &mut self,
-        target_x_px: i32,
-        target_y_px: i32,
+        target_left_px: i32,
+        target_top_px: i32,
         scale_factor: f32,
         slide_from_top: bool,
         animate_y: bool,
@@ -287,8 +294,9 @@ impl ModalOverlayDriver {
         } else {
             self.scale_factor
         };
-        if animate_y && !reduce_motion && self.host_attached && self.target_y_px != target_y_px {
-            let delta_logical = (self.target_y_px - target_y_px) as f32 / next_sf;
+        if animate_y && !reduce_motion && self.host_attached && self.target_y_px != target_top_px {
+            let delta_logical =
+                vetra_core::num::i32_to_f32(self.target_y_px - target_top_px) / next_sf;
             self.anchor_y_spring.position += delta_logical;
             if self.anchor_y_settled {
                 self.anchor_y_updated_at = Instant::now();
@@ -302,8 +310,8 @@ impl ModalOverlayDriver {
             self.anchor_y_settled = true;
             self.anchor_y_was_animating = false;
         }
-        self.target_x_px = target_x_px;
-        self.target_y_px = target_y_px;
+        self.target_x_px = target_left_px;
+        self.target_y_px = target_top_px;
         self.scale_factor = next_sf;
         self.slide_sign = if slide_from_top { -1.0 } else { 1.0 };
         self.last_synced = None;
@@ -319,8 +327,8 @@ impl ModalOverlayDriver {
 
     pub fn reopen_at_anchor(
         &mut self,
-        target_x_px: i32,
-        target_y_px: i32,
+        target_left_px: i32,
+        target_top_px: i32,
         scale_factor: f32,
         slide_from_top: bool,
         reduce_motion: bool,
@@ -338,15 +346,16 @@ impl ModalOverlayDriver {
         };
         self.anchor_y_settled = true;
         self.anchor_y_was_animating = false;
-        self.target_x_px = target_x_px;
-        self.target_y_px = target_y_px;
+        self.target_x_px = target_left_px;
+        self.target_y_px = target_top_px;
         self.scale_factor = next_sf;
         self.slide_sign = if slide_from_top { -1.0 } else { 1.0 };
         self.motion.reopen(Instant::now(), reduce_motion);
         let phase = self.motion.current_phase();
         let y_offset_px = (1.0 - phase) * MODAL_SLIDE_OFFSET_PX * self.slide_sign;
-        let y_px = self.target_y_px + (y_offset_px * self.scale_factor).round() as i32;
-        let scrim_factor = (phase * 255.0).round().clamp(0.0, 255.0) as u8;
+        let y_px = self.target_y_px
+            + vetra_core::num::f32_to_i32((y_offset_px * self.scale_factor).round());
+        let scrim_factor = vetra_core::num::f32_to_u8((phase * 255.0).round().clamp(0.0, 255.0));
         self.last_synced = None;
         (y_px, scrim_factor)
     }
@@ -452,8 +461,10 @@ impl ModalOverlayDriver {
         if self.host_attached {
             let total_y_offset =
                 frame.y_offset_px * self.slide_sign + self.anchor_y_spring.position;
-            let y_px = self.target_y_px + (total_y_offset * self.scale_factor).round() as i32;
-            let scrim_factor = (frame.phase * 255.0).round().clamp(0.0, 255.0) as u8;
+            let y_px = self.target_y_px
+                + vetra_core::num::f32_to_i32((total_y_offset * self.scale_factor).round());
+            let scrim_factor =
+                vetra_core::num::f32_to_u8((frame.phase * 255.0).round().clamp(0.0, 255.0));
             let key = (y_px, scrim_factor);
             if self.last_synced != Some(key) {
                 self.last_synced = Some(key);
@@ -522,13 +533,16 @@ impl ModalConfirmDialogView {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "modal overlay host attachment takes explicit parent HWND, bounds, and callbacks"
+    )]
     pub fn attach_host_overlay(
         &mut self,
         popup_hwnd_raw: usize,
         scrim_hwnd_raw: usize,
-        target_x_px: i32,
-        target_y_px: i32,
+        target_left_px: i32,
+        target_top_px: i32,
         scale_factor: f32,
         background_test: bool,
         cx: &mut Context<Self>,
@@ -536,8 +550,8 @@ impl ModalConfirmDialogView {
         self.overlay.attach_host(
             popup_hwnd_raw,
             scrim_hwnd_raw,
-            target_x_px,
-            target_y_px,
+            target_left_px,
+            target_top_px,
             scale_factor,
             background_test,
             cx.reduce_motion(),

@@ -1,5 +1,9 @@
 use super::*;
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "snapshot mirrors independent toolbar customization booleans from AppSettings"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CustomizeToolbarSnapshot {
     pub(super) tab_bar_items: Vec<ToolbarItem>,
@@ -114,26 +118,27 @@ impl CustomizeParentGeometryKey {
 
 impl VetraWindow {
     pub(super) fn set_customize_toolbar_active(&mut self, active: bool, cx: &mut Context<Self>) {
-        if self.customize_toolbar_active == active {
+        if self.toolbar.customize_active == active {
             return;
         }
-        self.customize_toolbar_active = active;
-        self.toolbar_drag = None;
-        self.toolbar_drag_generation = self.toolbar_drag_generation.wrapping_add(1);
-        self.tab_drag = None;
-        self.tab_drag_generation = self.tab_drag_generation.wrapping_add(1);
-        self.detached_tab_drag = None;
-        self.detached_tab_drag_generation = self.detached_tab_drag_generation.wrapping_add(1);
-        self.tab_slide_offsets.clear();
-        self.tab_slide_last_step = None;
-        self.palette_drag = None;
-        self.palette_drag_generation = self.palette_drag_generation.wrapping_add(1);
-        self.window_controls_drag = None;
-        self.chrome_bar_drag = None;
+        self.toolbar.customize_active = active;
+        self.toolbar.drag = None;
+        self.toolbar.drag_generation = self.toolbar.drag_generation.wrapping_add(1);
+        self.tab_strip.drag = None;
+        self.tab_strip.drag_generation = self.tab_strip.drag_generation.wrapping_add(1);
+        self.tab_strip.detached_drag = None;
+        self.tab_strip.detached_drag_generation =
+            self.tab_strip.detached_drag_generation.wrapping_add(1);
+        self.tab_strip.slide_offsets.clear();
+        self.tab_strip.slide_last_step = None;
+        self.toolbar.palette_drag = None;
+        self.toolbar.palette_drag_generation = self.toolbar.palette_drag_generation.wrapping_add(1);
+        self.toolbar.window_controls_drag = None;
+        self.toolbar.chrome_bar_drag = None;
         self.hide_drag_ghost(cx);
         if active {
-            self.customize_toolbar_started_at = Some(Instant::now());
-            self.customize_toolbar_snapshot =
+            self.toolbar.customize_started_at = Some(Instant::now());
+            self.toolbar.customize_snapshot =
                 Some(CustomizeToolbarSnapshot::from_settings(&self.settings));
             self.bump_animation_pacing();
             if self.settings.auto_hide_tabs {
@@ -141,26 +146,26 @@ impl VetraWindow {
             }
             self.address.blur();
             self.close_address_suggestions(true, cx);
-            self.nav_press_state = None;
-            *self.nav_hold_task.borrow_mut() = None;
+            self.nav_history.press_state = None;
+            *self.nav_history.hold_task.borrow_mut() = None;
             let _ = self.engine.focus_host();
         } else {
-            self.customize_toolbar_started_at = None;
-            self.customize_toolbar_snapshot = None;
+            self.toolbar.customize_started_at = None;
+            self.toolbar.customize_snapshot = None;
             self.widget_popover.pending_open_target = None;
             self.close_widget_popover(false, cx);
             self.close_customize_toolbar_bar(cx);
             if self.settings.auto_hide_tabs {
                 self.state
-                    .set_panel_visible("tab-bar", self.pointer_near_top);
+                    .set_panel_visible("tab-bar", self.chrome_metrics.pointer_near_top);
             }
         }
-        if let Some(menu) = self.menu_window {
+        if let Some(menu) = self.main_menu.window {
             let _ = menu.update(cx, |view, _win, cx| {
                 view.set_customizing_toolbar(active, cx);
             });
         }
-        if let Some(tb_menu) = self.toolbar_context_menu_window {
+        if let Some(tb_menu) = self.toolbar.context_menu_window {
             let _ = tb_menu.update(cx, |view, _win, cx| {
                 view.set_customizing_toolbar(active, cx);
             });
@@ -173,7 +178,7 @@ impl VetraWindow {
         item: ToolbarItem,
         cx: &mut Context<Self>,
     ) {
-        if self.customize_toolbar_active {
+        if self.toolbar.customize_active {
             self.set_customize_toolbar_active(false, cx);
             return;
         }
@@ -218,7 +223,7 @@ impl VetraWindow {
     }
 
     pub(super) fn set_customize_palette_drop_hover(&self, hover: bool, cx: &mut Context<Self>) {
-        if let Some(bar) = self.customize_toolbar_bar_window {
+        if let Some(bar) = self.toolbar.bar_window {
             let _ = bar.update(cx, |view, _win, cx| {
                 view.set_drop_hover(hover, cx);
             });
@@ -226,7 +231,7 @@ impl VetraWindow {
     }
 
     pub(super) fn sync_customize_palette_state(&self, cx: &mut Context<Self>) {
-        if let Some(bar) = self.customize_toolbar_bar_window {
+        if let Some(bar) = self.toolbar.bar_window {
             let available =
                 available_palette_items(&self.settings.tab_bar_items, &self.settings.url_bar_items);
             let is_default = is_toolbar_layout_default(&self.settings);
@@ -338,8 +343,8 @@ impl VetraWindow {
     }
 
     pub(super) fn finish_toolbar_drag(&mut self, cx: &mut Context<Self>) {
-        self.toolbar_drag_generation = self.toolbar_drag_generation.wrapping_add(1);
-        let Some(drag) = self.toolbar_drag.take() else {
+        self.toolbar.drag_generation = self.toolbar.drag_generation.wrapping_add(1);
+        let Some(drag) = self.toolbar.drag.take() else {
             return;
         };
         tracing::debug!(
@@ -352,7 +357,7 @@ impl VetraWindow {
         );
         self.hide_drag_ghost(cx);
         if !drag.dragging {
-            if !drag.suppress_click_popover && self.customize_toolbar_active {
+            if !drag.suppress_click_popover && self.toolbar.customize_active {
                 self.open_toolbar_widget_popover(drag.panel, drag.index, None, cx);
             }
             cx.notify();
@@ -369,29 +374,138 @@ impl VetraWindow {
         }
     }
 
+    fn collect_panel_item_bounds(
+        &self,
+        keys: &[ToolbarItemKey],
+    ) -> Vec<(ToolbarItemKey, f32, f32)> {
+        keys.iter()
+            .copied()
+            .filter_map(|k| {
+                self.toolbar
+                    .item_bounds
+                    .get(&k)
+                    .and_then(|slot| *slot.borrow())
+                    .map(|b| (k, f32::from(b.origin.x), f32::from(b.size.width)))
+            })
+            .collect()
+    }
+
+    fn resolve_toolbar_drag_target_panel(
+        &self,
+        current_panel: ChromePanel,
+        cur_y: f32,
+    ) -> (ChromePanel, ChromePanel, f32) {
+        let tab_h = self.chrome_metrics.measured_tab_bar_height.get();
+        let url_h = self.chrome_metrics.measured_url_bar_height.get();
+        let (top_panel, bottom_panel, split_y) = if self.settings.tab_bar_above_url_bar {
+            (ChromePanel::TabBar, ChromePanel::UrlBar, tab_h.max(24.0))
+        } else {
+            (ChromePanel::UrlBar, ChromePanel::TabBar, url_h.max(24.0))
+        };
+        // Hysteresis around the seam between bars prevents jittering transfers.
+        let hysteresis = 4.0;
+        let target_panel = if current_panel == top_panel {
+            if cur_y > split_y + hysteresis {
+                bottom_panel
+            } else {
+                top_panel
+            }
+        } else if cur_y < split_y - hysteresis {
+            top_panel
+        } else {
+            bottom_panel
+        };
+        (top_panel, target_panel, split_y)
+    }
+
+    fn step_toolbar_drag_layout(
+        &mut self,
+        drag: &mut ToolbarDragState,
+        cur_x: f32,
+        cur_y: f32,
+    ) -> bool {
+        let (top_panel, target_panel, split_y) =
+            self.resolve_toolbar_drag_target_panel(drag.panel, cur_y);
+        if target_panel != drag.panel {
+            let source_panel = drag.panel;
+            let target_keys = self.global_panel_keys(target_panel);
+            let target_bounds = self.collect_panel_item_bounds(&target_keys);
+            let insert_idx =
+                compute_toolbar_insert_index_by_key(&target_keys, cur_x, &target_bounds);
+            let controls_on_target_left = self.settings.window_controls_side
+                == WindowControlsSide::Left
+                && target_panel == top_panel;
+            let prev_idx = drag.index;
+            let new_idx = self.apply_toolbar_panel_transfer(
+                source_panel,
+                prev_idx,
+                target_panel,
+                insert_idx,
+                controls_on_target_left,
+            );
+            tracing::debug!(
+                ?source_panel,
+                prev_idx,
+                ?target_panel,
+                insert_idx,
+                new_idx,
+                cur_x,
+                cur_y,
+                split_y,
+                ?target_bounds,
+                "toolbar_drag transfer"
+            );
+            drag.panel = target_panel;
+            drag.index = new_idx;
+            drag.dirty = true;
+            return true;
+        }
+        let keys = self.global_panel_keys(drag.panel);
+        let bounds_list = self.collect_panel_item_bounds(&keys);
+        if let Some((next_keys, new_idx)) =
+            compute_toolbar_reorder_by_key(&keys, drag.index, cur_x, &bounds_list)
+        {
+            tracing::debug!(
+                panel = ?drag.panel,
+                prev_idx = drag.index,
+                new_idx,
+                cur_x,
+                cur_y,
+                ?next_keys,
+                ?bounds_list,
+                "toolbar_drag reorder"
+            );
+            self.apply_toolbar_reorder_in_panel(drag.panel, next_keys, Some(new_idx));
+            drag.index = new_idx;
+            drag.dirty = true;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn update_toolbar_drag_at_screen_pos(
         &mut self,
         sx: i32,
         sy: i32,
         cx: &mut Context<Self>,
     ) {
-        let Some(mut drag) = self.toolbar_drag else {
+        let Some(mut drag) = self.toolbar.drag else {
             return;
         };
-        let palette_hwnd = self.customize_toolbar_bar_hwnd;
+        let palette_hwnd = self.toolbar.bar_hwnd;
         let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
         let scale = self
-            .customize_toolbar_bar_last_anchor
-            .map(|(_, _, _, _, sf)| sf)
-            .unwrap_or(1.0);
+            .toolbar
+            .bar_last_anchor
+            .map_or(1.0, |(_, _, _, _, sf)| sf);
         if !drag.dragging {
-            let dist_px =
-                ((sx - drag.start_screen_x) as f32).hypot((sy - drag.start_screen_y) as f32);
+            let dist_px = vetra_core::num::i32_to_f32(sx - drag.start_screen_x)
+                .hypot(vetra_core::num::i32_to_f32(sy - drag.start_screen_y));
             if dist_px < TOOLBAR_DRAG_THRESHOLD_PX * scale {
                 return;
             }
             drag.dragging = true;
-            self.toolbar_drag = Some(drag);
+            self.toolbar.drag = Some(drag);
             self.show_drag_ghost(drag.item, sx, sy, scale, cx);
             cx.notify();
         }
@@ -409,104 +523,12 @@ impl VetraWindow {
             self.set_customize_palette_drop_hover(over_palette, cx);
         }
 
-        let mut layout_changed = false;
-        if !over_palette {
-            let tab_h = self.measured_tab_bar_height.get();
-            let url_h = self.measured_url_bar_height.get();
-            let (top_panel, bottom_panel, split_y) = if self.settings.tab_bar_above_url_bar {
-                (ChromePanel::TabBar, ChromePanel::UrlBar, tab_h.max(24.0))
-            } else {
-                (ChromePanel::UrlBar, ChromePanel::TabBar, url_h.max(24.0))
-            };
-            // Hysteresis around the seam between bars prevents jittering transfers.
-            let hysteresis = 4.0;
-            let target_panel = if drag.panel == top_panel {
-                if cur_y > split_y + hysteresis {
-                    bottom_panel
-                } else {
-                    top_panel
-                }
-            } else if cur_y < split_y - hysteresis {
-                top_panel
-            } else {
-                bottom_panel
-            };
-
-            if target_panel != drag.panel {
-                let source_panel = drag.panel;
-                let target_keys = self.global_panel_keys(target_panel);
-                let target_bounds: Vec<(ToolbarItemKey, f32, f32)> = target_keys
-                    .iter()
-                    .copied()
-                    .filter_map(|k| {
-                        self.toolbar_item_bounds
-                            .get(&k)
-                            .and_then(|slot| *slot.borrow())
-                            .map(|b| (k, f32::from(b.origin.x), f32::from(b.size.width)))
-                    })
-                    .collect();
-                let insert_idx =
-                    compute_toolbar_insert_index_by_key(&target_keys, cur_x, &target_bounds);
-                let controls_on_target_left = self.settings.window_controls_side
-                    == WindowControlsSide::Left
-                    && target_panel == top_panel;
-                let prev_idx = drag.index;
-                let new_idx = self.apply_toolbar_panel_transfer(
-                    source_panel,
-                    prev_idx,
-                    target_panel,
-                    insert_idx,
-                    controls_on_target_left,
-                );
-                tracing::debug!(
-                    ?source_panel,
-                    prev_idx,
-                    ?target_panel,
-                    insert_idx,
-                    new_idx,
-                    cur_x,
-                    cur_y,
-                    split_y,
-                    ?target_bounds,
-                    "toolbar_drag transfer"
-                );
-                drag.panel = target_panel;
-                drag.index = new_idx;
-                drag.dirty = true;
-                layout_changed = true;
-            } else {
-                let keys = self.global_panel_keys(drag.panel);
-                let bounds_list: Vec<(ToolbarItemKey, f32, f32)> = keys
-                    .iter()
-                    .copied()
-                    .filter_map(|k| {
-                        self.toolbar_item_bounds
-                            .get(&k)
-                            .and_then(|slot| *slot.borrow())
-                            .map(|b| (k, f32::from(b.origin.x), f32::from(b.size.width)))
-                    })
-                    .collect();
-                if let Some((next_keys, new_idx)) =
-                    compute_toolbar_reorder_by_key(&keys, drag.index, cur_x, &bounds_list)
-                {
-                    tracing::debug!(
-                        panel = ?drag.panel,
-                        prev_idx = drag.index,
-                        new_idx,
-                        cur_x,
-                        cur_y,
-                        ?next_keys,
-                        ?bounds_list,
-                        "toolbar_drag reorder"
-                    );
-                    self.apply_toolbar_reorder_in_panel(drag.panel, next_keys, Some(new_idx));
-                    drag.index = new_idx;
-                    drag.dirty = true;
-                    layout_changed = true;
-                }
-            }
-        }
-        self.toolbar_drag = Some(drag);
+        let layout_changed = if over_palette {
+            false
+        } else {
+            self.step_toolbar_drag_layout(&mut drag, cur_x, cur_y)
+        };
+        self.toolbar.drag = Some(drag);
         if layout_changed {
             self.broadcast_settings_to_sibling_windows(cx);
         }
@@ -549,10 +571,9 @@ impl VetraWindow {
         };
         let key = self.key_for_panel_index(panel, index);
         let item_left = key
-            .and_then(|k| self.toolbar_item_bounds.get(&k))
+            .and_then(|k| self.toolbar.item_bounds.get(&k))
             .and_then(|slot| *slot.borrow())
-            .map(|b| f32::from(b.origin.x))
-            .unwrap_or(pointer_x);
+            .map_or(pointer_x, |b| f32::from(b.origin.x));
         let (start_screen_x, start_screen_y) = capture_cursor_screen_pos().unwrap_or((0, 0));
         tracing::debug!(
             ?panel,
@@ -562,9 +583,9 @@ impl VetraWindow {
             item_left,
             "begin_toolbar_drag"
         );
-        let generation = self.toolbar_drag_generation.wrapping_add(1);
-        self.toolbar_drag_generation = generation;
-        self.toolbar_drag = Some(ToolbarDragState {
+        let generation = self.toolbar.drag_generation.wrapping_add(1);
+        self.toolbar.drag_generation = generation;
+        self.toolbar.drag = Some(ToolbarDragState {
             panel,
             index,
             item: dragged_item,
@@ -584,9 +605,9 @@ impl VetraWindow {
                     .await;
                 let still_active = weak_this
                     .update(cx, |this, cx| {
-                        if this.toolbar_drag_generation != generation
-                            || this.toolbar_drag.is_none()
-                            || !this.customize_toolbar_active
+                        if this.toolbar.drag_generation != generation
+                            || this.toolbar.drag.is_none()
+                            || !this.toolbar.customize_active
                         {
                             return false;
                         }
@@ -609,20 +630,152 @@ impl VetraWindow {
         cx.notify();
     }
 
+    fn step_palette_item_drag(
+        &mut self,
+        item: ToolbarItem,
+        generation: u64,
+        parent_hwnd_raw: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut drag) = self.toolbar.palette_drag else {
+            self.hide_drag_ghost(cx);
+            return false;
+        };
+        if drag.generation != generation || !self.toolbar.customize_active {
+            self.hide_drag_ghost(cx);
+            return false;
+        }
+        if !left_mouse_button_down() {
+            self.toolbar.palette_drag = None;
+            self.hide_drag_ghost(cx);
+            if drag.placed.is_some() {
+                self.persist_and_sync_settings(cx);
+            }
+            self.sync_customize_palette_state(cx);
+            cx.notify();
+            return false;
+        }
+        let Some((sx, sy)) = capture_cursor_screen_pos() else {
+            return true;
+        };
+        let over_palette = is_point_inside_hwnd_rect(self.toolbar.bar_hwnd, sx, sy);
+        let scale = self
+            .toolbar
+            .bar_last_anchor
+            .map_or(1.0, |(_, _, _, _, sf)| sf);
+        self.move_drag_ghost(sx, sy, scale, cx);
+        let Some((lx, ly)) = screen_point_to_client_logical(parent_hwnd_raw, sx, sy, scale) else {
+            return true;
+        };
+        let tab_h = self.chrome_metrics.measured_tab_bar_height.get();
+        let url_h = self.chrome_metrics.measured_url_bar_height.get();
+        let measured = *self.chrome_metrics.expanded_chrome_bottom_y.borrow();
+        let chrome_bottom = if measured > 1.0 {
+            measured
+        } else {
+            tab_h + url_h
+        };
+        let (top_panel, bottom_panel, split_y) = if self.settings.tab_bar_above_url_bar {
+            (ChromePanel::TabBar, ChromePanel::UrlBar, tab_h.max(24.0))
+        } else {
+            (ChromePanel::UrlBar, ChromePanel::TabBar, url_h.max(24.0))
+        };
+        if !over_palette && ly >= 0.0 && ly <= chrome_bottom + 8.0 {
+            let target_panel = if ly < split_y {
+                top_panel
+            } else {
+                bottom_panel
+            };
+            let changed_slot = self.update_palette_drag_placement(
+                item,
+                target_panel,
+                top_panel,
+                lx,
+                &mut drag.placed,
+                cx,
+            );
+            self.toolbar.palette_drag = Some(drag);
+            if changed_slot {
+                self.broadcast_settings_to_sibling_windows(cx);
+            }
+            cx.notify();
+        } else if let Some((prev_panel, prev_idx)) = drag.placed {
+            let items = self.panel_items_mut(prev_panel);
+            if prev_idx < items.len() {
+                items.remove(prev_idx);
+            }
+            drag.placed = None;
+            self.toolbar.palette_drag = Some(drag);
+            self.broadcast_settings_to_sibling_windows(cx);
+            self.sync_customize_palette_state(cx);
+            cx.notify();
+        }
+        true
+    }
+
+    fn update_palette_drag_placement(
+        &mut self,
+        item: ToolbarItem,
+        target_panel: ChromePanel,
+        top_panel: ChromePanel,
+        lx: f32,
+        placed: &mut Option<(ChromePanel, usize)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let target_keys = self.global_panel_keys(target_panel);
+        let target_bounds = self.collect_panel_item_bounds(&target_keys);
+        let prev_placed = *placed;
+        match *placed {
+            None => {
+                let insert_idx =
+                    compute_toolbar_insert_index_by_key(&target_keys, lx, &target_bounds);
+                let items = self.panel_items_mut(target_panel);
+                let clamped = insert_idx.min(items.len());
+                items.insert(clamped, item);
+                *placed = Some((target_panel, clamped));
+                self.sync_customize_palette_state(cx);
+            }
+            Some((prev_panel, prev_idx)) if prev_panel != target_panel => {
+                let insert_idx =
+                    compute_toolbar_insert_index_by_key(&target_keys, lx, &target_bounds);
+                let controls_on_target_left = self.settings.window_controls_side
+                    == WindowControlsSide::Left
+                    && target_panel == top_panel;
+                let new_idx = self.apply_toolbar_panel_transfer(
+                    prev_panel,
+                    prev_idx,
+                    target_panel,
+                    insert_idx,
+                    controls_on_target_left,
+                );
+                *placed = Some((target_panel, new_idx));
+            }
+            Some((_, prev_idx)) => {
+                if let Some((next_keys, new_idx)) =
+                    compute_toolbar_reorder_by_key(&target_keys, prev_idx, lx, &target_bounds)
+                {
+                    self.apply_toolbar_reorder_in_panel(target_panel, next_keys, Some(new_idx));
+                    *placed = Some((target_panel, new_idx));
+                }
+            }
+        }
+        *placed != prev_placed
+    }
+
     pub(super) fn begin_palette_item_drag(&mut self, item: ToolbarItem, cx: &mut Context<Self>) {
         self.dismiss_all_popup_menus(cx);
-        self.toolbar_drag = None;
-        self.toolbar_drag_generation = self.toolbar_drag_generation.wrapping_add(1);
-        let generation = self.palette_drag_generation.wrapping_add(1);
-        self.palette_drag_generation = generation;
-        self.palette_drag = Some(PaletteDragState {
+        self.toolbar.drag = None;
+        self.toolbar.drag_generation = self.toolbar.drag_generation.wrapping_add(1);
+        let generation = self.toolbar.palette_drag_generation.wrapping_add(1);
+        self.toolbar.palette_drag_generation = generation;
+        self.toolbar.palette_drag = Some(PaletteDragState {
             generation,
             placed: None,
         });
         let initial_scale = self
-            .customize_toolbar_bar_last_anchor
-            .map(|(_, _, _, _, sf)| sf)
-            .unwrap_or(1.0);
+            .toolbar
+            .bar_last_anchor
+            .map_or(1.0, |(_, _, _, _, sf)| sf);
         if let Some((sx, sy)) = capture_cursor_screen_pos() {
             self.show_drag_ghost(item, sx, sy, initial_scale, cx);
         }
@@ -635,142 +788,7 @@ impl VetraWindow {
                     .await;
                 let still_active = weak_this
                     .update(cx, |this, cx| {
-                        let Some(mut drag) = this.palette_drag else {
-                            this.hide_drag_ghost(cx);
-                            return false;
-                        };
-                        if drag.generation != generation || !this.customize_toolbar_active {
-                            this.hide_drag_ghost(cx);
-                            return false;
-                        }
-                        if !left_mouse_button_down() {
-                            this.palette_drag = None;
-                            this.hide_drag_ghost(cx);
-                            if drag.placed.is_some() {
-                                this.persist_and_sync_settings(cx);
-                            }
-                            this.sync_customize_palette_state(cx);
-                            cx.notify();
-                            return false;
-                        }
-                        let Some((sx, sy)) = capture_cursor_screen_pos() else {
-                            return true;
-                        };
-                        let palette_hwnd = this.customize_toolbar_bar_hwnd;
-                        let over_palette = is_point_inside_hwnd_rect(palette_hwnd, sx, sy);
-                        let scale = this
-                            .customize_toolbar_bar_last_anchor
-                            .map(|(_, _, _, _, sf)| sf)
-                            .unwrap_or(1.0);
-                        this.move_drag_ghost(sx, sy, scale, cx);
-                        let Some((lx, ly)) =
-                            screen_point_to_client_logical(parent_hwnd_raw, sx, sy, scale)
-                        else {
-                            return true;
-                        };
-                        let tab_h = this.measured_tab_bar_height.get();
-                        let url_h = this.measured_url_bar_height.get();
-                        let chrome_bottom = {
-                            let measured = *this.expanded_chrome_bottom_y.borrow();
-                            if measured > 1.0 {
-                                measured
-                            } else {
-                                tab_h + url_h
-                            }
-                        };
-                        let (top_panel, bottom_panel, split_y) =
-                            if this.settings.tab_bar_above_url_bar {
-                                (ChromePanel::TabBar, ChromePanel::UrlBar, tab_h.max(24.0))
-                            } else {
-                                (ChromePanel::UrlBar, ChromePanel::TabBar, url_h.max(24.0))
-                            };
-                        if !over_palette && ly >= 0.0 && ly <= chrome_bottom + 8.0 {
-                            let target_panel = if ly < split_y {
-                                top_panel
-                            } else {
-                                bottom_panel
-                            };
-                            let target_keys = this.global_panel_keys(target_panel);
-                            let target_bounds: Vec<(ToolbarItemKey, f32, f32)> = target_keys
-                                .iter()
-                                .copied()
-                                .filter_map(|k| {
-                                    this.toolbar_item_bounds
-                                        .get(&k)
-                                        .and_then(|slot| *slot.borrow())
-                                        .map(|b| {
-                                            (k, f32::from(b.origin.x), f32::from(b.size.width))
-                                        })
-                                })
-                                .collect();
-                            let prev_placed = drag.placed;
-                            match drag.placed {
-                                None => {
-                                    let insert_idx = compute_toolbar_insert_index_by_key(
-                                        &target_keys,
-                                        lx,
-                                        &target_bounds,
-                                    );
-                                    let items = this.panel_items_mut(target_panel);
-                                    let clamped = insert_idx.min(items.len());
-                                    items.insert(clamped, item);
-                                    drag.placed = Some((target_panel, clamped));
-                                    this.sync_customize_palette_state(cx);
-                                }
-                                Some((prev_panel, prev_idx)) => {
-                                    if prev_panel != target_panel {
-                                        let insert_idx = compute_toolbar_insert_index_by_key(
-                                            &target_keys,
-                                            lx,
-                                            &target_bounds,
-                                        );
-                                        let controls_on_target_left =
-                                            this.settings.window_controls_side
-                                                == WindowControlsSide::Left
-                                                && target_panel == top_panel;
-                                        let new_idx = this.apply_toolbar_panel_transfer(
-                                            prev_panel,
-                                            prev_idx,
-                                            target_panel,
-                                            insert_idx,
-                                            controls_on_target_left,
-                                        );
-                                        drag.placed = Some((target_panel, new_idx));
-                                    } else if let Some((next_keys, new_idx)) =
-                                        compute_toolbar_reorder_by_key(
-                                            &target_keys,
-                                            prev_idx,
-                                            lx,
-                                            &target_bounds,
-                                        )
-                                    {
-                                        this.apply_toolbar_reorder_in_panel(
-                                            target_panel,
-                                            next_keys,
-                                            Some(new_idx),
-                                        );
-                                        drag.placed = Some((target_panel, new_idx));
-                                    }
-                                }
-                            }
-                            let changed_slot = drag.placed != prev_placed;
-                            this.palette_drag = Some(drag);
-                            if changed_slot {
-                                this.broadcast_settings_to_sibling_windows(cx);
-                            }
-                            cx.notify();
-                        } else if let Some((prev_panel, prev_idx)) = drag.placed {
-                            let items = this.panel_items_mut(prev_panel);
-                            if prev_idx < items.len() {
-                                items.remove(prev_idx);
-                            }
-                            drag.placed = None;
-                            this.palette_drag = Some(drag);
-                            this.broadcast_settings_to_sibling_windows(cx);
-                            this.sync_customize_palette_state(cx);
-                            cx.notify();
-                        }
-                        true
+                        this.step_palette_item_drag(item, generation, parent_hwnd_raw, cx)
                     })
                     .unwrap_or(false);
                 if !still_active {
@@ -802,7 +820,8 @@ impl VetraWindow {
             .iter()
             .copied()
             .filter_map(|key| {
-                self.toolbar_item_bounds
+                self.toolbar
+                    .item_bounds
                     .get(&key)
                     .and_then(|slot| *slot.borrow())
                     .map(|b| (key, f32::from(b.origin.x), f32::from(b.size.width)))
@@ -818,13 +837,14 @@ impl VetraWindow {
                 {
                     let delta = old_left - new_left;
                     if delta.abs() > 0.1 {
-                        self.toolbar_slide_offsets
+                        self.toolbar
+                            .slide_offsets
                             .entry(key)
                             .or_default()
                             .add_delta(delta);
                     }
                 }
-                if let Some(slot) = self.toolbar_item_bounds.get(&key) {
+                if let Some(slot) = self.toolbar.item_bounds.get(&key) {
                     let prev_y = slot.borrow().map(|b| b.origin.y).unwrap_or_else(|| px(0.0));
                     let prev_h = slot
                         .borrow()
@@ -836,9 +856,45 @@ impl VetraWindow {
                     ));
                 }
             }
-            self.toolbar_slide_last_step = None;
+            self.toolbar.slide_last_step = None;
         }
         *self.panel_items_mut(panel) = next_keys.into_iter().map(|k| k.item).collect();
+    }
+
+    fn update_panel_bounds_and_slides(
+        &mut self,
+        order: &[ToolbarItemKey],
+        old_bounds: &[(ToolbarItemKey, f32, f32)],
+        lookup_bounds: &[(ToolbarItemKey, f32, f32)],
+        gap_px: f32,
+        skip_slide: Option<ToolbarItemKey>,
+    ) {
+        let predicted = predict_toolbar_slot_lefts_by_key(order, lookup_bounds, gap_px);
+        for (key, new_left, new_width) in predicted {
+            if let Some(&(_, old_left, _)) = old_bounds.iter().find(|(b_key, _, _)| *b_key == key)
+                && skip_slide != Some(key)
+            {
+                let delta = old_left - new_left;
+                if delta.abs() > 0.1 {
+                    self.toolbar
+                        .slide_offsets
+                        .entry(key)
+                        .or_default()
+                        .add_delta(delta);
+                }
+            }
+            if let Some(slot) = self.toolbar.item_bounds.get(&key) {
+                let prev_y = slot.borrow().map(|b| b.origin.y).unwrap_or_else(|| px(0.0));
+                let prev_h = slot
+                    .borrow()
+                    .map(|b| b.size.height)
+                    .unwrap_or_else(|| px(0.0));
+                *slot.borrow_mut() = Some(Bounds::new(
+                    point(px(new_left), prev_y),
+                    size(px(new_width), prev_h),
+                ));
+            }
+        }
     }
 
     pub(super) fn apply_toolbar_panel_transfer(
@@ -849,15 +905,16 @@ impl VetraWindow {
         insert_idx: usize,
         controls_on_target_left: bool,
     ) -> usize {
-        let panel_selector = |panel: ChromePanel| match panel {
-            ChromePanel::TabBar => "tab-bar",
-            ChromePanel::UrlBar => "url-bar",
-        };
         let panel_gap_and_pl = |panel: ChromePanel| {
-            let st = self.stylesheet.resolve(Some(panel_selector(panel)), &[]);
-            let gap = st.gap.unwrap_or(6.0).max(0.0);
-            let pl = st.padding.map(|p| p.left.max(0.0)).unwrap_or(8.0);
-            (gap, pl)
+            let selector = match panel {
+                ChromePanel::TabBar => "tab-bar",
+                ChromePanel::UrlBar => "url-bar",
+            };
+            let st = self.stylesheet.resolve(Some(selector), &[]);
+            (
+                st.gap.unwrap_or(6.0).max(0.0),
+                st.padding.map_or(8.0, |p| p.left.max(0.0)),
+            )
         };
         let (source_gap, _) = panel_gap_and_pl(source_panel);
         let (target_gap, target_pl) = panel_gap_and_pl(target_panel);
@@ -868,32 +925,14 @@ impl VetraWindow {
             return insert_idx;
         };
 
-        let old_source_bounds: Vec<(ToolbarItemKey, f32, f32)> = old_source_keys
-            .iter()
-            .copied()
-            .filter_map(|k| {
-                self.toolbar_item_bounds
-                    .get(&k)
-                    .and_then(|slot| *slot.borrow())
-                    .map(|b| (k, f32::from(b.origin.x), f32::from(b.size.width)))
-            })
-            .collect();
-        let old_target_bounds: Vec<(ToolbarItemKey, f32, f32)> = old_target_keys
-            .iter()
-            .copied()
-            .filter_map(|k| {
-                self.toolbar_item_bounds
-                    .get(&k)
-                    .and_then(|slot| *slot.borrow())
-                    .map(|b| (k, f32::from(b.origin.x), f32::from(b.size.width)))
-            })
-            .collect();
+        let old_source_bounds = self.collect_panel_item_bounds(&old_source_keys);
+        let old_target_bounds = self.collect_panel_item_bounds(&old_target_keys);
         let dragged_width = self
-            .toolbar_item_bounds
+            .toolbar
+            .item_bounds
             .get(&dragged_key)
             .and_then(|slot| *slot.borrow())
-            .map(|b| f32::from(b.size.width))
-            .unwrap_or(32.0);
+            .map_or(32.0, |b| f32::from(b.size.width));
 
         let mut next_source_keys = old_source_keys;
         let removed = next_source_keys.remove(source_index);
@@ -901,43 +940,7 @@ impl VetraWindow {
         let clamped_idx = insert_idx.min(next_target_keys.len());
         next_target_keys.insert(clamped_idx, removed);
 
-        let update_panel_bounds_and_slides =
-            |this: &mut Self,
-             order: &[ToolbarItemKey],
-             old_bounds: &[(ToolbarItemKey, f32, f32)],
-             lookup_bounds: &[(ToolbarItemKey, f32, f32)],
-             gap_px: f32,
-             skip_slide: Option<ToolbarItemKey>| {
-                let predicted = predict_toolbar_slot_lefts_by_key(order, lookup_bounds, gap_px);
-                for (key, new_left, new_width) in predicted {
-                    if let Some(&(_, old_left, _)) =
-                        old_bounds.iter().find(|(b_key, _, _)| *b_key == key)
-                        && skip_slide != Some(key)
-                    {
-                        let delta = old_left - new_left;
-                        if delta.abs() > 0.1 {
-                            this.toolbar_slide_offsets
-                                .entry(key)
-                                .or_default()
-                                .add_delta(delta);
-                        }
-                    }
-                    if let Some(slot) = this.toolbar_item_bounds.get(&key) {
-                        let prev_y = slot.borrow().map(|b| b.origin.y).unwrap_or_else(|| px(0.0));
-                        let prev_h = slot
-                            .borrow()
-                            .map(|b| b.size.height)
-                            .unwrap_or_else(|| px(0.0));
-                        *slot.borrow_mut() = Some(Bounds::new(
-                            point(px(new_left), prev_y),
-                            size(px(new_width), prev_h),
-                        ));
-                    }
-                }
-            };
-
-        update_panel_bounds_and_slides(
-            self,
+        self.update_panel_bounds_and_slides(
             &next_source_keys,
             &old_source_bounds,
             &old_source_bounds,
@@ -966,8 +969,7 @@ impl VetraWindow {
             };
             target_lookup_bounds.push((dragged_key, seed_x, dragged_width));
         }
-        update_panel_bounds_and_slides(
-            self,
+        self.update_panel_bounds_and_slides(
             &next_target_keys,
             &old_target_bounds,
             &target_lookup_bounds,
@@ -975,7 +977,7 @@ impl VetraWindow {
             Some(dragged_key),
         );
 
-        self.toolbar_slide_last_step = None;
+        self.toolbar.slide_last_step = None;
         *self.panel_items_mut(source_panel) =
             next_source_keys.into_iter().map(|k| k.item).collect();
         *self.panel_items_mut(target_panel) =
@@ -984,9 +986,9 @@ impl VetraWindow {
     }
 
     pub(super) fn hide_drag_ghost(&mut self, cx: &mut Context<Self>) {
-        self.drag_ghost_item = None;
-        self.drag_ghost_last_screen_pos = None;
-        let hwnd = self.drag_ghost_hwnd;
+        self.toolbar.drag_ghost_item = None;
+        self.toolbar.drag_ghost_last_screen_pos = None;
+        let hwnd = self.toolbar.drag_ghost_hwnd;
         if hwnd != 0 {
             cx.foreground_executor()
                 .spawn(async move {
@@ -997,11 +999,11 @@ impl VetraWindow {
     }
 
     pub(super) fn close_drag_ghost(&mut self, cx: &mut Context<Self>) {
-        self.drag_ghost_opening = false;
-        self.drag_ghost_hwnd = 0;
-        self.drag_ghost_item = None;
-        self.drag_ghost_last_screen_pos = None;
-        if let Some(existing) = self.drag_ghost_window.take() {
+        self.toolbar.drag_ghost_opening = false;
+        self.toolbar.drag_ghost_hwnd = 0;
+        self.toolbar.drag_ghost_item = None;
+        self.toolbar.drag_ghost_last_screen_pos = None;
+        if let Some(existing) = self.toolbar.drag_ghost_window.take() {
             let _ = existing.update(cx, |_, win, _| {
                 remove_gpui_window_cleanly(win);
             });
@@ -1010,18 +1012,18 @@ impl VetraWindow {
 
     pub(super) fn move_drag_ghost(
         &mut self,
-        screen_x_px: i32,
-        screen_y_px: i32,
+        screen_left_px: i32,
+        screen_top_px: i32,
         scale_factor: f32,
         cx: &mut Context<Self>,
     ) {
-        let pos = (screen_x_px, screen_y_px, scale_factor);
-        if self.drag_ghost_last_screen_pos == Some(pos) {
+        let pos = (screen_left_px, screen_top_px, scale_factor);
+        if self.toolbar.drag_ghost_last_screen_pos == Some(pos) {
             return;
         }
-        self.drag_ghost_last_screen_pos = Some(pos);
-        let hwnd = self.drag_ghost_hwnd;
-        let Some(item) = self.drag_ghost_item else {
+        self.toolbar.drag_ghost_last_screen_pos = Some(pos);
+        let hwnd = self.toolbar.drag_ghost_hwnd;
+        let Some(item) = self.toolbar.drag_ghost_item else {
             return;
         };
         if hwnd == 0 {
@@ -1034,8 +1036,8 @@ impl VetraWindow {
             .spawn(async move {
                 move_drag_ghost_hwnd(
                     hwnd,
-                    screen_x_px,
-                    screen_y_px,
+                    screen_left_px,
+                    screen_top_px,
                     ghost_w,
                     ghost_h,
                     scale_factor,
@@ -1048,13 +1050,14 @@ impl VetraWindow {
     pub(super) fn show_drag_ghost(
         &mut self,
         item: ToolbarItem,
-        screen_x_px: i32,
-        screen_y_px: i32,
+        screen_left_px: i32,
+        screen_top_px: i32,
         scale_factor: f32,
         cx: &mut Context<Self>,
     ) {
-        self.drag_ghost_item = Some(item);
-        self.drag_ghost_last_screen_pos = Some((screen_x_px, screen_y_px, scale_factor));
+        self.toolbar.drag_ghost_item = Some(item);
+        self.toolbar.drag_ghost_last_screen_pos =
+            Some((screen_left_px, screen_top_px, scale_factor));
         let owner_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
         let palette = self.ui_palette();
         let language = self.settings.language;
@@ -1062,20 +1065,20 @@ impl VetraWindow {
 
         let menu_icon = MenuButtonIconConfig::from_settings(&self.settings);
         let (ghost_w, ghost_h) = toolbar_drag_ghost_size_for(item, menu_icon);
-        if let Some(existing) = self.drag_ghost_window {
+        if let Some(existing) = self.toolbar.drag_ghost_window {
             let _ = existing.update(cx, |view, win, cx| {
                 view.set_state(&palette, language, item, menu_icon, cx);
                 win.refresh();
                 cx.notify();
             });
-            let hwnd = self.drag_ghost_hwnd;
+            let hwnd = self.toolbar.drag_ghost_hwnd;
             cx.foreground_executor()
                 .spawn(async move {
                     configure_drag_ghost_hwnd(
                         hwnd,
                         owner_hwnd_raw,
-                        screen_x_px,
-                        screen_y_px,
+                        screen_left_px,
+                        screen_top_px,
                         ghost_w,
                         ghost_h,
                         scale_factor,
@@ -1085,21 +1088,103 @@ impl VetraWindow {
                 .detach();
             return;
         }
-        if self.drag_ghost_opening {
+        if self.toolbar.drag_ghost_opening {
             return;
         }
-        self.drag_ghost_opening = true;
+        self.spawn_drag_ghost_window(
+            item,
+            menu_icon,
+            (ghost_w, ghost_h),
+            owner_hwnd_raw,
+            screen_left_px,
+            screen_top_px,
+            scale_factor,
+            cx,
+        );
+    }
+
+    fn compute_drag_ghost_bounds(
+        ghost_w: f32,
+        ghost_h: f32,
+        screen_left_px: i32,
+        screen_top_px: i32,
+        scale_factor: f32,
+    ) -> Bounds<Pixels> {
         let s = if scale_factor.is_finite() && scale_factor > 0.01 {
             scale_factor
         } else {
             1.0
         };
-        let ghost_bounds = bounds(
+        bounds(
             point(
-                px((screen_x_px as f32) / s - ghost_w * 0.5),
-                px((screen_y_px as f32) / s - ghost_h * 0.5),
+                px(vetra_core::num::i32_to_f32(screen_left_px) / s - ghost_w * 0.5),
+                px(vetra_core::num::i32_to_f32(screen_top_px) / s - ghost_h * 0.5),
             ),
             size(px(ghost_w), px(ghost_h)),
+        )
+    }
+
+    fn attach_opened_drag_ghost(
+        &mut self,
+        handle: WindowHandle<ToolbarDragGhostView>,
+        ghost_hwnd: usize,
+        fallback_pos: (i32, i32, f32),
+        cx: &mut Context<Self>,
+    ) -> Option<(i32, i32, f32, ToolbarItem, MenuButtonIconConfig)> {
+        self.toolbar.drag_ghost_opening = false;
+        self.toolbar.drag_ghost_hwnd = ghost_hwnd;
+        self.toolbar.drag_ghost_window = Some(handle);
+        let active_item = self.toolbar.drag_ghost_item?;
+        let (cursor_left_px, cursor_top_px, cur_sf) = self
+            .toolbar
+            .drag_ghost_last_screen_pos
+            .unwrap_or(fallback_pos);
+        let active_menu_icon = MenuButtonIconConfig::from_settings(&self.settings);
+        let _ = handle.update(cx, |ghost, win, cx| {
+            ghost.set_state(
+                &self.ui_palette(),
+                self.settings.language,
+                active_item,
+                active_menu_icon,
+                cx,
+            );
+            win.refresh();
+        });
+        Some((
+            cursor_left_px,
+            cursor_top_px,
+            cur_sf,
+            active_item,
+            active_menu_icon,
+        ))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "spawns drag ghost overlay with precomputed size, owner HWND, and screen cursor"
+    )]
+    fn spawn_drag_ghost_window(
+        &mut self,
+        item: ToolbarItem,
+        menu_icon: MenuButtonIconConfig,
+        ghost_size: (f32, f32),
+        owner_hwnd_raw: usize,
+        screen_left_px: i32,
+        screen_top_px: i32,
+        scale_factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let (ghost_w, ghost_h) = ghost_size;
+        let palette = self.ui_palette();
+        let language = self.settings.language;
+        let bg_test = is_background_test_mode();
+        self.toolbar.drag_ghost_opening = true;
+        let ghost_bounds = Self::compute_drag_ghost_bounds(
+            ghost_w,
+            ghost_h,
+            screen_left_px,
+            screen_top_px,
+            scale_factor,
         );
         let weak_this = cx.entity().downgrade();
         let open_task_cx = cx.to_async();
@@ -1128,46 +1213,29 @@ impl VetraWindow {
                     });
                     let show_target = weak_this
                         .update(&mut open_task_cx.clone(), |view, cx| {
-                            view.drag_ghost_opening = false;
-                            view.drag_ghost_hwnd = ghost_hwnd;
-                            view.drag_ghost_window = Some(handle);
-                            if let Some(active_item) = view.drag_ghost_item {
-                                let (cx_px, cy_px, cur_sf) = view
-                                    .drag_ghost_last_screen_pos
-                                    .unwrap_or((screen_x_px, screen_y_px, sf));
-                                let _ = handle.update(cx, |ghost, win, cx| {
-                                    let active_menu_icon =
-                                        MenuButtonIconConfig::from_settings(&view.settings);
-                                    ghost.set_state(
-                                        &view.ui_palette(),
-                                        view.settings.language,
-                                        active_item,
-                                        active_menu_icon,
-                                        cx,
-                                    );
-                                    win.refresh();
-                                });
-                                Some((
-                                    cx_px,
-                                    cy_px,
-                                    cur_sf,
-                                    active_item,
-                                    MenuButtonIconConfig::from_settings(&view.settings),
-                                ))
-                            } else {
-                                None
-                            }
+                            view.attach_opened_drag_ghost(
+                                handle,
+                                ghost_hwnd,
+                                (screen_left_px, screen_top_px, sf),
+                                cx,
+                            )
                         })
                         .ok()
                         .flatten();
-                    if let Some((cx_px, cy_px, cur_sf, active_item, active_menu_icon)) = show_target
+                    if let Some((
+                        cursor_left_px,
+                        cursor_top_px,
+                        cur_sf,
+                        active_item,
+                        active_menu_icon,
+                    )) = show_target
                     {
                         let (gw, gh) = toolbar_drag_ghost_size_for(active_item, active_menu_icon);
                         configure_drag_ghost_hwnd(
                             ghost_hwnd,
                             owner_hwnd_raw,
-                            cx_px,
-                            cy_px,
+                            cursor_left_px,
+                            cursor_top_px,
                             gw,
                             gh,
                             cur_sf,
@@ -1185,8 +1253,8 @@ impl VetraWindow {
                 }
                 Err(err) => {
                     let _ = weak_this.update(&mut open_task_cx.clone(), |view, _| {
-                        view.drag_ghost_opening = false;
-                        view.drag_ghost_hwnd = 0;
+                        view.toolbar.drag_ghost_opening = false;
+                        view.toolbar.drag_ghost_hwnd = 0;
                     });
                     warn!(%err, "Failed to open toolbar drag ghost window");
                 }

@@ -53,6 +53,7 @@ pub enum OpenTabDisposition {
 }
 
 impl OpenTabDisposition {
+    #[must_use]
     pub const fn from_link_open_action(action: LinkOpenAction) -> Self {
         match action {
             LinkOpenAction::BackgroundTab => Self::BackgroundTab,

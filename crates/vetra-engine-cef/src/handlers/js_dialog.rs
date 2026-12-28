@@ -68,8 +68,7 @@ wrap_jsdialog_handler! {
             suppress_message: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             let default_text = default_prompt_text
-                .map(std::string::ToString::to_string)
-                .unwrap_or_default();
+                .map_or_default(std::string::ToString::to_string);
             let Some(kind) = map_cef_jsdialog_type(dialog_type, default_text) else {
                 return 0;
             };
@@ -77,8 +76,8 @@ wrap_jsdialog_handler! {
                 return 0;
             };
             let cb = callback.clone();
-            let origin = origin_url.map(std::string::ToString::to_string).unwrap_or_default();
-            let message = message_text.map(std::string::ToString::to_string).unwrap_or_default();
+            let origin = origin_url.map_or_default(std::string::ToString::to_string);
+            let message = message_text.map_or_default(std::string::ToString::to_string);
 
             let (should_suppress, stale_prev) = {
                 let mut state = self.shared.lock().expect("cef state lock");

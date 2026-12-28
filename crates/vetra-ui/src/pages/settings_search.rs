@@ -74,6 +74,11 @@ const fn link_click_search_aliases(gesture: LinkClickGesture) -> &'static [&'sta
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat per-setting search-match visibility flags"
+)]
+#[derive(Default)]
 pub(crate) struct SettingsSearchMatches {
     pub general_language: bool,
     pub general_animations: bool,
@@ -282,53 +287,50 @@ const fn site_permission_search_aliases(perm: SitePermission) -> &'static [&'sta
     }
 }
 
-pub(crate) fn collect_settings_search_matches_full(
-    query: &str,
+struct SettingsSearchMatcher<'a> {
+    query: &'a str,
     language: Language,
-    settings_path: &str,
-    shortcuts: &ShortcutBindings,
-    link_clicks: &vetra_core::LinkClickBindings,
-    search_engines: &SearchEngineCatalog,
-    site_permissions: &SitePermissions,
-) -> SettingsSearchMatches {
-    let s = language.strings();
-    let sites_title = s.settings_section_sites;
-    let sites_matched_origins: Vec<String> = site_permissions
-        .all_site_origins()
-        .into_iter()
-        .filter(|origin| {
-            let display = format_permission_origin_for_display(origin);
-            let perm_labels: Vec<&str> = site_permissions
-                .sites
-                .get(origin)
-                .map(|perms| perms.keys().map(|p| p.label(language)).collect())
-                .unwrap_or_default();
-            let perm_joined = perm_labels.join(" ");
-            let zoom_tokens = if let Some(z) = site_permissions.site_zoom_override(origin) {
-                format!(
-                    "{} {} zoom scale масштаб",
-                    s.sites_page_zoom_label,
-                    format_zoom_percent(z)
-                )
-            } else {
-                String::new()
-            };
-            settings_search_matches(
-                query,
-                &[
+    s: &'static vetra_core::UiStrings,
+}
+
+impl SettingsSearchMatcher<'_> {
+    fn matches(&self, fields: &[&str]) -> bool {
+        settings_search_matches(self.query, fields)
+    }
+
+    fn fill_sites(&self, out: &mut SettingsSearchMatches, site_permissions: &SitePermissions) {
+        let s = self.s;
+        let sites_title = s.settings_section_sites;
+        out.sites_matched_origins = site_permissions
+            .all_site_origins()
+            .into_iter()
+            .filter(|origin| {
+                let display = format_permission_origin_for_display(origin);
+                let perm_labels: Vec<&str> = site_permissions
+                    .sites
+                    .get(origin)
+                    .map_or_default(|perms| perms.keys().map(|p| p.label(self.language)).collect());
+                let perm_joined = perm_labels.join(" ");
+                let zoom_tokens = if let Some(z) = site_permissions.site_zoom_override(origin) {
+                    format!(
+                        "{} {} zoom scale масштаб",
+                        s.sites_page_zoom_label,
+                        format_zoom_percent(z)
+                    )
+                } else {
+                    String::new()
+                };
+                self.matches(&[
                     sites_title,
                     s.sites_permissions_heading,
                     origin.as_str(),
                     display.as_str(),
                     perm_joined.as_str(),
                     zoom_tokens.as_str(),
-                ],
-            )
-        })
-        .collect();
-    let sites_show_default_zoom = settings_search_matches(
-        query,
-        &[
+                ])
+            })
+            .collect();
+        out.sites_show_default_zoom = self.matches(&[
             sites_title,
             s.sites_default_permissions_heading,
             s.sites_default_zoom_title,
@@ -339,414 +341,371 @@ pub(crate) fn collect_settings_search_matches_full(
             "scale",
             "масштаб",
             "лупа",
-        ],
-    );
-    let sites_matched_defaults: Vec<SitePermission> = SitePermission::ALL
-        .iter()
-        .copied()
-        .filter(|&perm| {
-            let mut fields = vec![
-                sites_title,
-                s.sites_default_permissions_heading,
-                s.sites_default_permissions_hint,
-                perm.group().title(language),
-                perm.label(language),
-                perm.config_key(),
-            ];
-            fields.extend_from_slice(site_permission_search_aliases(perm));
-            settings_search_matches(query, &fields)
-        })
-        .collect();
-    let sites_show_overrides = !sites_matched_origins.is_empty()
-        || settings_search_matches(
-            query,
-            &[
+        ]);
+        out.sites_matched_defaults = SitePermission::ALL
+            .iter()
+            .copied()
+            .filter(|&perm| {
+                let mut fields = vec![
+                    sites_title,
+                    s.sites_default_permissions_heading,
+                    s.sites_default_permissions_hint,
+                    perm.group().title(self.language),
+                    perm.label(self.language),
+                    perm.config_key(),
+                ];
+                fields.extend_from_slice(site_permission_search_aliases(perm));
+                self.matches(&fields)
+            })
+            .collect();
+        out.sites_show_overrides = !out.sites_matched_origins.is_empty()
+            || self.matches(&[
                 sites_title,
                 s.sites_permissions_heading,
                 s.sites_permissions_empty,
-            ],
-        );
-    let general_title = s.settings_section_general;
-    let address_bar_title = s.settings_section_address_bar;
-    let tabs_title = s.settings_section_tabs;
-    let shortcuts_title = s.settings_section_shortcuts;
-
-    let mut shortcut_actions = Vec::new();
-    for &action in ShortcutAction::ALL {
-        let group_title = shortcut_group_title(action.group(), s);
-        let action_title = action.title(language);
-        let mut fields: Vec<String> = vec![
-            shortcuts_title.to_string(),
-            group_title.to_string(),
-            action_title.to_string(),
-        ];
-        for raw in shortcuts.shortcuts_for(action) {
-            fields.push(raw.clone());
-            if let Some(display) = format_shortcut_display(raw) {
-                fields.push(display);
-            }
-        }
-        let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
-        if settings_search_matches(query, &field_refs) {
-            shortcut_actions.push(action);
-        }
+            ]);
     }
 
-    let mut mouse_link_actions = Vec::new();
-    for &action in LinkOpenAction::ALL {
-        let mut fields = vec![
-            shortcuts_title,
-            s.settings_shortcuts_group_mouse,
-            action.title(language),
+    fn fill_general(&self, out: &mut SettingsSearchMatches, settings_path: &str) {
+        let s = self.s;
+        let title = s.settings_section_general;
+        out.general_language = self.matches(&[
+            title,
+            s.settings_language_title,
+            s.settings_language_description,
+            self.language.autonym(),
+        ]);
+        out.general_animations = self.matches(&[
+            title,
+            s.settings_animations_title,
+            s.settings_animations_description,
+        ]);
+        out.general_system_frame = self.matches(&[
+            title,
+            s.settings_system_window_frame_title,
+            s.settings_system_window_frame_description,
+        ]);
+        let mut retention_fields = vec![
+            title,
+            s.settings_history_retention_title,
+            s.settings_history_retention_description,
         ];
-        for &gesture in link_clicks.gestures_for(action) {
-            fields.push(gesture.display_label(language));
-            fields.push(gesture.short_key());
-            fields.extend_from_slice(link_click_search_aliases(gesture));
+        for r in HistoryRetention::ALL {
+            retention_fields.push(history_retention_label(r, self.language));
         }
-        if settings_search_matches(query, &fields) {
-            mouse_link_actions.push(action);
-        }
+        out.general_history_retention = self.matches(&retention_fields);
+        out.general_downloads_folder = self.matches(&[
+            title,
+            s.settings_downloads_header,
+            s.settings_downloads_folder,
+            s.settings_downloads_folder_desc,
+            s.settings_downloads_folder_choose,
+        ]);
+        out.general_downloads_ask = self.matches(&[
+            title,
+            s.settings_downloads_header,
+            s.settings_downloads_ask_where_to_save,
+            s.settings_downloads_ask_where_to_save_desc,
+        ]);
+        out.general_file = self.matches(&[title, s.settings_file_label, settings_path]);
     }
 
-    SettingsSearchMatches {
-        general_language: settings_search_matches(
-            query,
-            &[
-                general_title,
-                s.settings_language_title,
-                s.settings_language_description,
-                language.autonym(),
-            ],
-        ),
-        general_animations: settings_search_matches(
-            query,
-            &[
-                general_title,
-                s.settings_animations_title,
-                s.settings_animations_description,
-            ],
-        ),
-        general_system_frame: settings_search_matches(
-            query,
-            &[
-                general_title,
-                s.settings_system_window_frame_title,
-                s.settings_system_window_frame_description,
-            ],
-        ),
-        general_history_retention: {
-            let mut fields = vec![
-                general_title,
-                s.settings_history_retention_title,
-                s.settings_history_retention_description,
+    fn fill_search_engines(
+        &self,
+        out: &mut SettingsSearchMatches,
+        search_engines: &SearchEngineCatalog,
+    ) {
+        let s = self.s;
+        let generic_search_match = self.matches(&[
+            s.settings_section_search,
+            s.settings_search_engine_title,
+            s.settings_search_engine_description,
+            s.settings_search_engine_default_badge,
+            s.settings_search_engine_set_default,
+            s.settings_search_engine_add,
+            s.settings_search_engine_restore_defaults,
+            s.settings_search_engine_keyword_label,
+            s.settings_search_engine_url_label,
+            "search engine",
+            "default search",
+            "keyword",
+            "%s",
+            "поисковик",
+            "поисковая система",
+            "короткое слово",
+        ]);
+        if generic_search_match {
+            out.search_engine_ids = search_engines
+                .entries()
+                .iter()
+                .map(|e| e.id.clone())
+                .collect();
+            return;
+        }
+        for entry in search_engines.entries() {
+            let host = entry.host_label();
+            let disp_cur = entry.display_name(self.language);
+            let disp_en = entry.display_name(Language::English);
+            let mut fields: Vec<&str> = vec![
+                s.settings_section_search,
+                s.settings_search_engine_title,
+                disp_cur,
+                disp_en,
+                entry.name.as_str(),
+                entry.id.as_str(),
+                entry.keyword.as_str(),
+                host.as_str(),
+                entry.url_template.as_str(),
             ];
-            for r in HistoryRetention::ALL {
-                fields.push(history_retention_label(r, language));
+            if entry.id == "duckduckgo" {
+                fields.push("ddg");
+            } else if entry.id == "yandex" {
+                fields.push("ya");
+                fields.push("яндекс");
             }
-            settings_search_matches(query, &fields)
-        },
-        general_downloads_folder: settings_search_matches(
-            query,
-            &[
-                general_title,
-                s.settings_downloads_header,
-                s.settings_downloads_folder,
-                s.settings_downloads_folder_desc,
-                s.settings_downloads_folder_choose,
-            ],
-        ),
-        general_downloads_ask: settings_search_matches(
-            query,
-            &[
-                general_title,
-                s.settings_downloads_header,
-                s.settings_downloads_ask_where_to_save,
-                s.settings_downloads_ask_where_to_save_desc,
-            ],
-        ),
-        general_file: settings_search_matches(
-            query,
-            &[general_title, s.settings_file_label, settings_path],
-        ),
-        search_engine_ids: {
-            let generic_search_match = settings_search_matches(
-                query,
-                &[
-                    s.settings_section_search,
-                    s.settings_search_engine_title,
-                    s.settings_search_engine_description,
-                    s.settings_search_engine_default_badge,
-                    s.settings_search_engine_set_default,
-                    s.settings_search_engine_add,
-                    s.settings_search_engine_restore_defaults,
-                    s.settings_search_engine_keyword_label,
-                    s.settings_search_engine_url_label,
-                    "search engine",
-                    "default search",
-                    "keyword",
-                    "%s",
-                    "поисковик",
-                    "поисковая система",
-                    "короткое слово",
-                ],
-            );
-            if generic_search_match {
-                search_engines
-                    .entries()
-                    .iter()
-                    .map(|e| e.id.clone())
-                    .collect()
-            } else {
-                let mut matched = Vec::new();
-                for entry in search_engines.entries() {
-                    let host = entry.host_label();
-                    let disp_cur = entry.display_name(language);
-                    let disp_en = entry.display_name(Language::English);
-                    let mut fields: Vec<&str> = vec![
-                        s.settings_section_search,
-                        s.settings_search_engine_title,
-                        disp_cur,
-                        disp_en,
-                        entry.name.as_str(),
-                        entry.id.as_str(),
-                        entry.keyword.as_str(),
-                        host.as_str(),
-                        entry.url_template.as_str(),
-                    ];
-                    if entry.id == "duckduckgo" {
-                        fields.push("ddg");
-                    } else if entry.id == "yandex" {
-                        fields.push("ya");
-                        fields.push("яндекс");
-                    }
-                    if settings_search_matches(query, &fields) {
-                        matched.push(entry.id.clone());
-                    }
+            if self.matches(&fields) {
+                out.search_engine_ids.push(entry.id.clone());
+            }
+        }
+    }
+
+    fn fill_address_bar(&self, out: &mut SettingsSearchMatches) {
+        let s = self.s;
+        let title = s.settings_section_address_bar;
+        out.address_bar_history_suggestions = self.matches(&[
+            title,
+            s.settings_address_bar_history_suggestions_title,
+            s.settings_address_bar_history_suggestions_description,
+            "autocomplete",
+            "suggestions",
+            "dropdown",
+            "url",
+            "history",
+            "автодополнение",
+            "подсказки",
+            "выпадающий список",
+            "история",
+        ]);
+        out.address_bar_inline_autocomplete = self.matches(&[
+            title,
+            s.settings_address_bar_inline_autocomplete_title,
+            s.settings_address_bar_inline_autocomplete_description,
+            "inline",
+            "autocomplete",
+            "autofill",
+            "автоподстановка",
+            "автодополнение",
+        ]);
+        out.address_bar_search_suggestions = self.matches(&[
+            title,
+            s.settings_address_bar_search_suggestions_title,
+            s.settings_address_bar_search_suggestions_description,
+            "search",
+            "suggestions",
+            "autocomplete",
+            "dropdown",
+            "поиск",
+            "поисковые",
+            "подсказки",
+            "автодополнение",
+            "выпадающий список",
+        ]);
+        out.address_bar_search_suggestions_anonymous = self.matches(&[
+            title,
+            s.settings_address_bar_search_suggestions_anonymous_title,
+            s.settings_address_bar_search_suggestions_anonymous_description,
+            "search",
+            "suggestions",
+            "autocomplete",
+            "anonymous",
+            "private",
+            "incognito",
+            "поиск",
+            "подсказки",
+            "автодополнение",
+            "анонимный",
+            "инкогнито",
+            "приватный",
+        ]);
+    }
+
+    fn fill_tabs(&self, out: &mut SettingsSearchMatches) {
+        let s = self.s;
+        let title = s.settings_section_tabs;
+        out.tabs_restore_on_startup = self.matches(&[
+            title,
+            s.settings_restore_tabs_title,
+            s.settings_restore_tabs_description,
+        ]);
+        out.tabs_unload_bg_on_startup = self.matches(&[
+            title,
+            s.settings_unload_bg_tabs_on_startup_title,
+            s.settings_unload_bg_tabs_on_startup_description,
+        ]);
+        out.tabs_defer_bg_media = self.matches(&[
+            title,
+            s.settings_defer_bg_tab_media_title,
+            s.settings_defer_bg_tab_media_description,
+        ]);
+        let mut idle_fields = vec![
+            title,
+            s.settings_idle_unload_title,
+            s.settings_idle_unload_description,
+        ];
+        for t in IdleUnloadTimeout::ALL {
+            idle_fields.push(idle_unload_timeout_label(t, self.language));
+        }
+        out.tabs_idle_unload = self.matches(&idle_fields);
+        out.tabs_auto_load = self.matches(&[
+            title,
+            s.settings_auto_load_unloaded_tabs_title,
+            s.settings_auto_load_unloaded_tabs_description,
+        ]);
+    }
+
+    fn fill_shortcuts_and_mouse(
+        &self,
+        out: &mut SettingsSearchMatches,
+        shortcuts: &ShortcutBindings,
+        link_clicks: &vetra_core::LinkClickBindings,
+    ) {
+        let s = self.s;
+        let title = s.settings_section_shortcuts;
+        for &action in ShortcutAction::ALL {
+            let mut fields: Vec<String> = vec![
+                title.to_string(),
+                shortcut_group_title(action.group(), s).to_string(),
+                action.title(self.language).to_string(),
+            ];
+            for raw in shortcuts.shortcuts_for(action) {
+                fields.push(raw.clone());
+                if let Some(display) = format_shortcut_display(raw) {
+                    fields.push(display);
                 }
-                matched
             }
-        },
-        address_bar_history_suggestions: settings_search_matches(
-            query,
-            &[
-                address_bar_title,
-                s.settings_address_bar_history_suggestions_title,
-                s.settings_address_bar_history_suggestions_description,
-                "autocomplete",
-                "suggestions",
-                "dropdown",
-                "url",
-                "history",
-                "автодополнение",
-                "подсказки",
-                "выпадающий список",
-                "история",
-            ],
-        ),
-        address_bar_inline_autocomplete: settings_search_matches(
-            query,
-            &[
-                address_bar_title,
-                s.settings_address_bar_inline_autocomplete_title,
-                s.settings_address_bar_inline_autocomplete_description,
-                "inline",
-                "autocomplete",
-                "autofill",
-                "автоподстановка",
-                "автодополнение",
-            ],
-        ),
-        address_bar_search_suggestions: settings_search_matches(
-            query,
-            &[
-                address_bar_title,
-                s.settings_address_bar_search_suggestions_title,
-                s.settings_address_bar_search_suggestions_description,
-                "search",
-                "suggestions",
-                "autocomplete",
-                "dropdown",
-                "поиск",
-                "поисковые",
-                "подсказки",
-                "автодополнение",
-                "выпадающий список",
-            ],
-        ),
-        address_bar_search_suggestions_anonymous: settings_search_matches(
-            query,
-            &[
-                address_bar_title,
-                s.settings_address_bar_search_suggestions_anonymous_title,
-                s.settings_address_bar_search_suggestions_anonymous_description,
-                "search",
-                "suggestions",
-                "autocomplete",
-                "anonymous",
-                "private",
-                "incognito",
-                "поиск",
-                "подсказки",
-                "автодополнение",
-                "анонимный",
-                "инкогнито",
-                "приватный",
-            ],
-        ),
-        tabs_restore_on_startup: settings_search_matches(
-            query,
-            &[
-                tabs_title,
-                s.settings_restore_tabs_title,
-                s.settings_restore_tabs_description,
-            ],
-        ),
-        tabs_unload_bg_on_startup: settings_search_matches(
-            query,
-            &[
-                tabs_title,
-                s.settings_unload_bg_tabs_on_startup_title,
-                s.settings_unload_bg_tabs_on_startup_description,
-            ],
-        ),
-        tabs_defer_bg_media: settings_search_matches(
-            query,
-            &[
-                tabs_title,
-                s.settings_defer_bg_tab_media_title,
-                s.settings_defer_bg_tab_media_description,
-            ],
-        ),
-        tabs_idle_unload: {
+            let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+            if self.matches(&field_refs) {
+                out.shortcut_actions.push(action);
+            }
+        }
+        for &action in LinkOpenAction::ALL {
             let mut fields = vec![
-                tabs_title,
-                s.settings_idle_unload_title,
-                s.settings_idle_unload_description,
+                title,
+                s.settings_shortcuts_group_mouse,
+                action.title(self.language),
             ];
-            for t in IdleUnloadTimeout::ALL {
-                fields.push(idle_unload_timeout_label(t, language));
+            for &gesture in link_clicks.gestures_for(action) {
+                fields.push(gesture.display_label(self.language));
+                fields.push(gesture.short_key());
+                fields.extend_from_slice(link_click_search_aliases(gesture));
             }
-            settings_search_matches(query, &fields)
-        },
-        tabs_auto_load: settings_search_matches(
-            query,
-            &[
-                tabs_title,
-                s.settings_auto_load_unloaded_tabs_title,
-                s.settings_auto_load_unloaded_tabs_description,
-            ],
-        ),
-        shortcut_actions,
-        mouse_link_actions,
-        mouse_alt_click: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.settings_alt_click_toggle_tab_load_title,
-                s.settings_alt_click_toggle_tab_load_description,
-            ],
-        ),
-        mouse_close_tab: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.gesture_close_tab_title,
-                s.gesture_close_tab_badge,
-            ],
-        ),
-        mouse_tab_menu: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.gesture_tab_menu_title,
-                s.gesture_tab_menu_badge,
-            ],
-        ),
-        mouse_tab_drag: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.gesture_tab_drag_title,
-                s.gesture_tab_drag_badge,
-            ],
-        ),
-        mouse_nav_history: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.gesture_nav_history_title,
-                s.gesture_nav_history_badge,
-            ],
-        ),
-        mouse_bar_double_click: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.gesture_bar_double_click_title,
-                s.gesture_bar_double_click_badge,
-            ],
-        ),
-        mouse_bar_drag_move: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.gesture_bar_drag_move_title,
-                s.gesture_bar_drag_move_badge,
-            ],
-        ),
-        mouse_page_zoom_wheel: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.gesture_page_zoom_wheel_title,
-                s.gesture_page_zoom_wheel_badge,
-                "zoom",
-                "scale",
-                "wheel",
-                "масштаб",
-                "колесо",
-                "лупа",
-            ],
-        ),
-        mouse_tab_bar_wheel: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_mouse,
-                s.gesture_tab_bar_wheel_title,
-                s.gesture_tab_bar_wheel_badge,
-            ],
-        ),
-        builtin_key_escape: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_builtin_keys,
-                s.builtin_key_escape_title,
-                s.builtin_key_escape_badge,
-            ],
-        ),
-        builtin_key_scroll: settings_search_matches(
-            query,
-            &[
-                shortcuts_title,
-                s.settings_shortcuts_group_builtin_keys,
-                s.builtin_key_scroll_title,
-                s.builtin_key_scroll_badge,
-            ],
-        ),
-        sites_show_overrides,
-        sites_show_default_zoom,
-        sites_matched_origins,
-        sites_matched_defaults,
+            if self.matches(&fields) {
+                out.mouse_link_actions.push(action);
+            }
+        }
+        self.fill_mouse_and_builtin_gestures(out);
     }
+
+    fn fill_mouse_and_builtin_gestures(&self, out: &mut SettingsSearchMatches) {
+        let s = self.s;
+        let title = s.settings_section_shortcuts;
+        let mouse = s.settings_shortcuts_group_mouse;
+        let keys = s.settings_shortcuts_group_builtin_keys;
+        out.mouse_alt_click = self.matches(&[
+            title,
+            mouse,
+            s.settings_alt_click_toggle_tab_load_title,
+            s.settings_alt_click_toggle_tab_load_description,
+        ]);
+        out.mouse_close_tab = self.matches(&[
+            title,
+            mouse,
+            s.gesture_close_tab_title,
+            s.gesture_close_tab_badge,
+        ]);
+        out.mouse_tab_menu = self.matches(&[
+            title,
+            mouse,
+            s.gesture_tab_menu_title,
+            s.gesture_tab_menu_badge,
+        ]);
+        out.mouse_tab_drag = self.matches(&[
+            title,
+            mouse,
+            s.gesture_tab_drag_title,
+            s.gesture_tab_drag_badge,
+        ]);
+        out.mouse_nav_history = self.matches(&[
+            title,
+            mouse,
+            s.gesture_nav_history_title,
+            s.gesture_nav_history_badge,
+        ]);
+        out.mouse_bar_double_click = self.matches(&[
+            title,
+            mouse,
+            s.gesture_bar_double_click_title,
+            s.gesture_bar_double_click_badge,
+        ]);
+        out.mouse_bar_drag_move = self.matches(&[
+            title,
+            mouse,
+            s.gesture_bar_drag_move_title,
+            s.gesture_bar_drag_move_badge,
+        ]);
+        out.mouse_page_zoom_wheel = self.matches(&[
+            title,
+            mouse,
+            s.gesture_page_zoom_wheel_title,
+            s.gesture_page_zoom_wheel_badge,
+            "zoom",
+            "scale",
+            "wheel",
+            "масштаб",
+            "колесо",
+            "лупа",
+        ]);
+        out.mouse_tab_bar_wheel = self.matches(&[
+            title,
+            mouse,
+            s.gesture_tab_bar_wheel_title,
+            s.gesture_tab_bar_wheel_badge,
+        ]);
+        out.builtin_key_escape = self.matches(&[
+            title,
+            keys,
+            s.builtin_key_escape_title,
+            s.builtin_key_escape_badge,
+        ]);
+        out.builtin_key_scroll = self.matches(&[
+            title,
+            keys,
+            s.builtin_key_scroll_title,
+            s.builtin_key_scroll_badge,
+        ]);
+    }
+}
+
+pub(crate) fn collect_settings_search_matches_full(
+    query: &str,
+    language: Language,
+    settings_path: &str,
+    shortcuts: &ShortcutBindings,
+    link_clicks: &vetra_core::LinkClickBindings,
+    search_engines: &SearchEngineCatalog,
+    site_permissions: &SitePermissions,
+) -> SettingsSearchMatches {
+    let matcher = SettingsSearchMatcher {
+        query,
+        language,
+        s: language.strings(),
+    };
+    let mut out = SettingsSearchMatches::default();
+    matcher.fill_sites(&mut out, site_permissions);
+    matcher.fill_general(&mut out, settings_path);
+    matcher.fill_search_engines(&mut out, search_engines);
+    matcher.fill_address_bar(&mut out);
+    matcher.fill_tabs(&mut out);
+    matcher.fill_shortcuts_and_mouse(&mut out, shortcuts, link_clicks);
+    out
 }

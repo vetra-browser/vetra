@@ -27,6 +27,7 @@ impl HostEngine {
         Self { inner, host_id }
     }
 
+    #[must_use]
     pub fn host_id(&self) -> EngineHostId {
         self.host_id
     }

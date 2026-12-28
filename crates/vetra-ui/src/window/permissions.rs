@@ -14,6 +14,16 @@ use vetra_engine::{PermissionPromptRequest, PermissionPromptResponse, PopupWindo
 
 const MAX_BLOCKED_POPUPS_PER_TAB: usize = 20;
 
+type BlockedPopupsOpenUrlCallback = Rc<dyn Fn(String, &mut App)>;
+type BlockedPopupsToggleAllowCallback = Rc<dyn Fn(bool, &mut App)>;
+
+struct BlockedPopupsCallbacks {
+    open_url: BlockedPopupsOpenUrlCallback,
+    toggle_allow: BlockedPopupsToggleAllowCallback,
+    manage: Rc<dyn Fn(&mut App)>,
+    dismiss: Rc<dyn Fn(&mut App)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BlockedPopupEntry {
     pub(super) source_origin: String,
@@ -334,7 +344,7 @@ impl VetraWindow {
         });
         let should_close_blocked = (self.blocked_popups.displayed_tab != self.active_web_tab_id()
             || self.is_fullscreen()
-            || self.customize_toolbar_active)
+            || self.toolbar.customize_active)
             && (self.blocked_popups.displayed_tab.is_some()
                 || self.blocked_popups.opening
                 || self.blocked_popups.window.is_some());
@@ -343,7 +353,7 @@ impl VetraWindow {
         }
         self.sync_open_zoom_controls(cx);
 
-        if self.is_fullscreen() || self.customize_toolbar_active {
+        if self.is_fullscreen() || self.toolbar.customize_active {
             if self.permission_prompt.displayed.is_some() || self.permission_prompt.opening {
                 self.close_permission_prompt_popup(true, cx);
             }
@@ -379,6 +389,24 @@ impl VetraWindow {
         }
     }
 
+    fn permission_prompt_response_callback(
+        tab_id: TabId,
+        request_id: u64,
+        response: PermissionPromptResponse,
+        cx: &Context<Self>,
+    ) -> Rc<dyn Fn(&mut App)> {
+        let weak = cx.entity().downgrade();
+        Rc::new(move |app: &mut App| {
+            let weak = weak.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.respond_active_permission_prompt(tab_id, request_id, response, cx);
+                });
+            })
+            .detach();
+        })
+    }
+
     fn open_permission_prompt_popup(
         &mut self,
         tab_id: TabId,
@@ -387,28 +415,22 @@ impl VetraWindow {
         cx: &mut Context<Self>,
     ) {
         let parent_bounds = window.bounds();
-        let area_bounds = window
-            .display(cx)
-            .map(|d| d.bounds())
-            .unwrap_or(parent_bounds);
-        let bar_bounds = self.address_bar_bounds_logical();
+        let area_bounds = window.display(cx).map_or(parent_bounds, |d| d.bounds());
         let popup_w = PERMISSION_PROMPT_WIDTH_PX;
         let popup_h = permission_prompt_height(self.is_anonymous);
+        let (anchor_left_logical, anchor_top_logical) =
+            if let Some(b) = self.address_bar_bounds_logical() {
+                (
+                    f32::from(b.origin.x),
+                    f32::from(b.origin.y + b.size.height) + PERMISSION_PROMPT_GAP_BELOW_BAR_PX,
+                )
+            } else {
+                (12.0, DEFAULT_EXPANDED_CHROME_BOTTOM_Y)
+            };
 
-        let (anchor_x_logical, anchor_y_logical) = if let Some(b) = bar_bounds {
-            (
-                f32::from(b.origin.x),
-                f32::from(b.origin.y + b.size.height) + PERMISSION_PROMPT_GAP_BELOW_BAR_PX,
-            )
-        } else {
-            (12.0, DEFAULT_EXPANDED_CHROME_BOTTOM_Y)
-        };
-
-        let raw_x = f32::from(parent_bounds.origin.x) + anchor_x_logical;
-        let raw_y = f32::from(parent_bounds.origin.y) + anchor_y_logical;
         let (clamped_x, clamped_y) = clamp_context_menu_origin(
-            raw_x,
-            raw_y,
+            f32::from(parent_bounds.origin.x) + anchor_left_logical,
+            f32::from(parent_bounds.origin.y) + anchor_top_logical,
             popup_w,
             popup_h,
             f32::from(area_bounds.origin.x),
@@ -422,51 +444,10 @@ impl VetraWindow {
         );
 
         let request_id = request.request_id;
-        let weak_allow = cx.entity().downgrade();
-        let on_allow = Rc::new(move |app: &mut App| {
-            let weak = weak_allow.clone();
-            app.spawn(async move |cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.respond_active_permission_prompt(
-                        tab_id,
-                        request_id,
-                        PermissionPromptResponse::Allow,
-                        cx,
-                    );
-                });
-            })
-            .detach();
-        });
-        let weak_block = cx.entity().downgrade();
-        let on_block = Rc::new(move |app: &mut App| {
-            let weak = weak_block.clone();
-            app.spawn(async move |cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.respond_active_permission_prompt(
-                        tab_id,
-                        request_id,
-                        PermissionPromptResponse::Deny,
-                        cx,
-                    );
-                });
-            })
-            .detach();
-        });
-        let weak_dismiss = cx.entity().downgrade();
-        let on_dismiss = Rc::new(move |app: &mut App| {
-            let weak = weak_dismiss.clone();
-            app.spawn(async move |cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.respond_active_permission_prompt(
-                        tab_id,
-                        request_id,
-                        PermissionPromptResponse::Dismiss,
-                        cx,
-                    );
-                });
-            })
-            .detach();
-        });
+        let cb = |resp| Self::permission_prompt_response_callback(tab_id, request_id, resp, cx);
+        let on_allow = cb(PermissionPromptResponse::Allow);
+        let on_block = cb(PermissionPromptResponse::Deny);
+        let on_dismiss = cb(PermissionPromptResponse::Dismiss);
 
         self.permission_prompt.open_gen = self.permission_prompt.open_gen.wrapping_add(1);
         let open_gen = self.permission_prompt.open_gen;
@@ -474,13 +455,14 @@ impl VetraWindow {
         self.permission_prompt.displayed = Some((tab_id, request_id));
         self.bump_animation_pacing();
 
-        let palette = self.ui_palette();
-        let language = self.settings.language;
-        let is_anonymous = self.is_anonymous;
-        let animations_enabled = self.settings.animations;
+        let (palette, language, is_anonymous, animations_enabled) = (
+            self.ui_palette(),
+            self.settings.language,
+            self.is_anonymous,
+            self.settings.animations,
+        );
+        let (origin, perms) = (request.origin.clone(), request.permissions.clone());
         let bg_test = is_background_test_mode();
-        let origin = request.origin.clone();
-        let perms = request.permissions.clone();
 
         let open_task = cx.open_window(
             popup_overlay_window_options(popup_bounds, "vetra-permission-prompt", false, None),
@@ -505,12 +487,49 @@ impl VetraWindow {
         let parent_scale = window.scale_factor();
         let anchor_screen_px = client_point_to_screen_px(
             parent_hwnd_raw,
-            anchor_x_logical,
-            anchor_y_logical,
+            anchor_left_logical,
+            anchor_top_logical,
             parent_scale,
         );
         let area_px = PopupAreaPx::from_logical_bounds(area_bounds, parent_scale);
 
+        Self::spawn_permission_prompt_present(
+            open_task,
+            tab_id,
+            request_id,
+            open_gen,
+            parent_hwnd_raw,
+            parent_scale,
+            anchor_screen_px,
+            (clamped_x, clamped_y),
+            (popup_w, popup_h),
+            area_px,
+            animations_enabled,
+            bg_test,
+            cx,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards precomputed popup geometry, anchor, and open task to async presenter"
+    )]
+    fn spawn_permission_prompt_present(
+        open_task: gpui::Task<gpui::Result<WindowHandle<PermissionPromptPopupView>>>,
+        tab_id: TabId,
+        request_id: u64,
+        open_gen: u64,
+        parent_hwnd_raw: usize,
+        parent_scale: f32,
+        anchor_screen_px: Option<(i32, i32)>,
+        fallback_logical_origin: (f32, f32),
+        popup_size: (f32, f32),
+        area_px: PopupAreaPx,
+        animations_enabled: bool,
+        bg_test: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (popup_w, popup_h) = popup_size;
         cx.spawn(async move |this, cx| match open_task.await {
             Ok(handle) => {
                 let (popup_hwnd, sf) = handle
@@ -530,8 +549,10 @@ impl VetraWindow {
                     view.permission_prompt.opening = false;
                     view.permission_prompt.window = Some(handle);
                     view.permission_prompt.hwnd = popup_hwnd;
-                    if popup_hwnd != 0 && !view.active_popup_hwnds.contains(&popup_hwnd) {
-                        view.active_popup_hwnds.push(popup_hwnd);
+                    if popup_hwnd != 0
+                        && !view.close_confirm.active_popup_hwnds.contains(&popup_hwnd)
+                    {
+                        view.close_confirm.active_popup_hwnds.push(popup_hwnd);
                     }
                 });
                 if should_close {
@@ -544,7 +565,7 @@ impl VetraWindow {
                     popup_hwnd,
                     style: PopupHwndStyle::OwnedFloatingPanel { parent_hwnd_raw },
                     anchor_screen_px,
-                    fallback_logical_origin: (clamped_x, clamped_y),
+                    fallback_logical_origin,
                     width_logical: popup_w,
                     height_logical: popup_h,
                     area_px,
@@ -553,9 +574,9 @@ impl VetraWindow {
                     animations_enabled,
                     background_test: bg_test,
                 };
-                let (final_tx, final_ty) = prepare_popup_hwnd_for_enter(&spec);
+                let (target_left_px, target_top_px) = prepare_popup_hwnd_for_enter(&spec);
                 let _ = handle.update(cx, |view, win, cx| {
-                    view.begin_enter(popup_hwnd, final_tx, final_ty, sf, cx);
+                    view.begin_enter(popup_hwnd, target_left_px, target_top_px, sf, cx);
                     win.refresh();
                 });
                 present_prepared_popup_hwnd(&spec);
@@ -585,7 +606,7 @@ impl VetraWindow {
             &mut self.permission_prompt.hwnd,
             &mut self.permission_prompt.closing_window,
             &mut self.permission_prompt.closing_hwnd,
-            &mut self.active_popup_hwnds,
+            &mut self.close_confirm.active_popup_hwnds,
             immediate,
             self.settings.animations,
         );
@@ -599,7 +620,7 @@ impl VetraWindow {
                     let ch = view.permission_prompt.closing_hwnd;
                     view.permission_prompt.closing_hwnd = 0;
                     if ch != 0 {
-                        view.active_popup_hwnds.retain(|&h| h != ch);
+                        view.close_confirm.active_popup_hwnds.retain(|&h| h != ch);
                     }
                 }
             },
@@ -701,7 +722,7 @@ impl VetraWindow {
             store.set_site_override(origin, permission, decision)
         };
         if decision.is_some() {
-            for st in self.settings_tabs.values_mut() {
+            for st in self.internal_pages.settings_tabs.values_mut() {
                 st.sites_settings_ui
                     .added_empty_sites
                     .retain(|o| o != origin);
@@ -721,7 +742,7 @@ impl VetraWindow {
         cx: &mut Context<Self>,
     ) {
         let mut removed_empty = false;
-        for st in self.settings_tabs.values_mut() {
+        for st in self.internal_pages.settings_tabs.values_mut() {
             let before = st.sites_settings_ui.added_empty_sites.len();
             st.sites_settings_ui
                 .added_empty_sites
@@ -741,8 +762,7 @@ impl VetraWindow {
             let perms = store
                 .sites
                 .get(origin)
-                .map(|m| m.keys().copied().collect())
-                .unwrap_or_default();
+                .map_or_default(|m| m.keys().copied().collect());
             let had_zoom = store.site_zoom.contains_key(origin);
             store.remove_site(origin);
             (perms, had_zoom)
@@ -766,7 +786,7 @@ impl VetraWindow {
 
     pub(super) fn clear_all_site_permissions_from_settings(&mut self, cx: &mut Context<Self>) {
         let mut had_empty = false;
-        for st in self.settings_tabs.values_mut() {
+        for st in self.internal_pages.settings_tabs.values_mut() {
             if !st.sites_settings_ui.added_empty_sites.is_empty() {
                 had_empty = true;
             }
@@ -896,13 +916,13 @@ impl VetraWindow {
             return;
         };
         let raw = {
-            let Some(st) = self.settings_tabs.get(&tab_id) else {
+            let Some(st) = self.internal_pages.settings_tabs.get(&tab_id) else {
                 return;
             };
             st.sites_settings_ui.add_site_input.input.text().to_string()
         };
         let Some(origin) = parse_user_site_origin(&raw) else {
-            if let Some(st) = self.settings_tabs.get_mut(&tab_id) {
+            if let Some(st) = self.internal_pages.settings_tabs.get_mut(&tab_id) {
                 st.sites_settings_ui.add_site_invalid = true;
             }
             cx.notify();
@@ -917,7 +937,7 @@ impl VetraWindow {
             };
             store.sites.contains_key(&origin) || store.site_zoom.contains_key(&origin)
         };
-        if let Some(st) = self.settings_tabs.get_mut(&tab_id) {
+        if let Some(st) = self.internal_pages.settings_tabs.get_mut(&tab_id) {
             st.sites_settings_ui.add_site_invalid = false;
             st.sites_settings_ui.add_site_open = false;
             st.sites_settings_ui.add_site_input.input.set_text("");
@@ -1029,15 +1049,10 @@ impl VetraWindow {
         self.open_blocked_popups_popup(window, cx);
     }
 
-    fn open_blocked_popups_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab_id) = self.active_web_tab_id() else {
-            return;
-        };
-        let Some(entries) = self.blocked_popups.by_tab.get(&tab_id) else {
-            return;
-        };
+    fn blocked_popups_snapshot(&self, tab_id: TabId) -> Option<(String, Vec<String>, bool)> {
+        let entries = self.blocked_popups.by_tab.get(&tab_id)?;
         if entries.is_empty() {
-            return;
+            return None;
         }
         let source_origin = entries
             .last()
@@ -1057,51 +1072,17 @@ impl VetraWindow {
             .filter(|u| is_openable_blocked_popup_url(u))
             .collect();
         let store = self.current_site_permissions();
-        let currently_allowed = if source_origin.is_empty() {
-            false
-        } else {
-            store.effective_decision(&source_origin, SitePermission::Popups)
-                == PermissionDecision::Allow
-        };
+        let currently_allowed = !source_origin.is_empty()
+            && store.effective_decision(&source_origin, SitePermission::Popups)
+                == PermissionDecision::Allow;
+        Some((source_origin, openable_urls, currently_allowed))
+    }
 
-        self.dismiss_all_popup_menus(cx);
-
-        let parent_bounds = window.bounds();
-        let area_bounds = window
-            .display(cx)
-            .map(|d| d.bounds())
-            .unwrap_or(parent_bounds);
-        let bar_bounds = self.address_bar_bounds_logical();
-        let popup_w = BLOCKED_POPUPS_WIDTH_PX;
-        let popup_h = blocked_popups_popup_height(openable_urls.len(), self.is_anonymous);
-
-        let (anchor_x_logical, anchor_y_logical) = if let Some(b) = bar_bounds {
-            let right_edge = f32::from(b.origin.x + b.size.width);
-            (
-                (right_edge - popup_w).max(f32::from(b.origin.x)),
-                f32::from(b.origin.y + b.size.height) + BLOCKED_POPUPS_GAP_BELOW_BAR_PX,
-            )
-        } else {
-            (12.0, DEFAULT_EXPANDED_CHROME_BOTTOM_Y)
-        };
-
-        let raw_x = f32::from(parent_bounds.origin.x) + anchor_x_logical;
-        let raw_y = f32::from(parent_bounds.origin.y) + anchor_y_logical;
-        let (clamped_x, clamped_y) = clamp_context_menu_origin(
-            raw_x,
-            raw_y,
-            popup_w,
-            popup_h,
-            f32::from(area_bounds.origin.x),
-            f32::from(area_bounds.origin.y),
-            f32::from(area_bounds.size.width),
-            f32::from(area_bounds.size.height),
-        );
-        let popup_bounds = bounds(
-            point(px(clamped_x), px(clamped_y)),
-            size(px(popup_w), px(popup_h)),
-        );
-
+    fn build_blocked_popups_callbacks(
+        tab_id: TabId,
+        source_origin: &str,
+        cx: &Context<Self>,
+    ) -> BlockedPopupsCallbacks {
         let weak_open = cx.entity().downgrade();
         let on_open_url = Rc::new(move |url: String, app: &mut App| {
             let weak = weak_open.clone();
@@ -1113,7 +1094,7 @@ impl VetraWindow {
             .detach();
         });
         let weak_toggle = cx.entity().downgrade();
-        let origin_for_toggle = source_origin.clone();
+        let origin_for_toggle = source_origin.to_string();
         let on_toggle_allow = Rc::new(move |allow: bool, app: &mut App| {
             let weak = weak_toggle.clone();
             let orig = origin_for_toggle.clone();
@@ -1144,6 +1125,58 @@ impl VetraWindow {
             })
             .detach();
         });
+        BlockedPopupsCallbacks {
+            open_url: on_open_url,
+            toggle_allow: on_toggle_allow,
+            manage: on_manage,
+            dismiss: on_dismiss,
+        }
+    }
+
+    fn open_blocked_popups_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_web_tab_id() else {
+            return;
+        };
+        let Some((source_origin, openable_urls, currently_allowed)) =
+            self.blocked_popups_snapshot(tab_id)
+        else {
+            return;
+        };
+
+        self.dismiss_all_popup_menus(cx);
+
+        let parent_bounds = window.bounds();
+        let area_bounds = window.display(cx).map_or(parent_bounds, |d| d.bounds());
+        let popup_w = BLOCKED_POPUPS_WIDTH_PX;
+        let popup_h = blocked_popups_popup_height(openable_urls.len(), self.is_anonymous);
+
+        let (anchor_left_logical, anchor_top_logical) =
+            if let Some(b) = self.address_bar_bounds_logical() {
+                let right_edge = f32::from(b.origin.x + b.size.width);
+                (
+                    (right_edge - popup_w).max(f32::from(b.origin.x)),
+                    f32::from(b.origin.y + b.size.height) + BLOCKED_POPUPS_GAP_BELOW_BAR_PX,
+                )
+            } else {
+                (12.0, DEFAULT_EXPANDED_CHROME_BOTTOM_Y)
+            };
+
+        let (clamped_x, clamped_y) = clamp_context_menu_origin(
+            f32::from(parent_bounds.origin.x) + anchor_left_logical,
+            f32::from(parent_bounds.origin.y) + anchor_top_logical,
+            popup_w,
+            popup_h,
+            f32::from(area_bounds.origin.x),
+            f32::from(area_bounds.origin.y),
+            f32::from(area_bounds.size.width),
+            f32::from(area_bounds.size.height),
+        );
+        let popup_bounds = bounds(
+            point(px(clamped_x), px(clamped_y)),
+            size(px(popup_w), px(popup_h)),
+        );
+
+        let callbacks = Self::build_blocked_popups_callbacks(tab_id, &source_origin, cx);
 
         self.blocked_popups.open_gen = self.blocked_popups.open_gen.wrapping_add(1);
         let open_gen = self.blocked_popups.open_gen;
@@ -1156,7 +1189,6 @@ impl VetraWindow {
         let is_anonymous = self.is_anonymous;
         let animations_enabled = self.settings.animations;
         let bg_test = is_background_test_mode();
-        let origin_clone = source_origin.clone();
 
         let open_task = cx.open_window(
             popup_overlay_window_options(popup_bounds, "vetra-blocked-popups", false, None),
@@ -1165,15 +1197,15 @@ impl VetraWindow {
                     BlockedPopupsPopupView::new(
                         &palette,
                         language,
-                        &origin_clone,
+                        &source_origin,
                         currently_allowed,
                         openable_urls,
                         is_anonymous,
                         animations_enabled,
-                        on_open_url,
-                        on_toggle_allow,
-                        on_manage,
-                        on_dismiss,
+                        callbacks.open_url,
+                        callbacks.toggle_allow,
+                        callbacks.manage,
+                        callbacks.dismiss,
                     )
                 })
             },
@@ -1183,12 +1215,47 @@ impl VetraWindow {
         let parent_scale = window.scale_factor();
         let anchor_screen_px = client_point_to_screen_px(
             parent_hwnd_raw,
-            anchor_x_logical,
-            anchor_y_logical,
+            anchor_left_logical,
+            anchor_top_logical,
             parent_scale,
         );
         let area_px = PopupAreaPx::from_logical_bounds(area_bounds, parent_scale);
 
+        Self::spawn_blocked_popups_present(
+            open_task,
+            tab_id,
+            open_gen,
+            parent_hwnd_raw,
+            parent_scale,
+            anchor_screen_px,
+            (clamped_x, clamped_y),
+            (popup_w, popup_h),
+            area_px,
+            animations_enabled,
+            bg_test,
+            cx,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards precomputed popup geometry, anchor, and open task to async presenter"
+    )]
+    fn spawn_blocked_popups_present(
+        open_task: gpui::Task<gpui::Result<WindowHandle<BlockedPopupsPopupView>>>,
+        tab_id: TabId,
+        open_gen: u64,
+        parent_hwnd_raw: usize,
+        parent_scale: f32,
+        anchor_screen_px: Option<(i32, i32)>,
+        fallback_logical_origin: (f32, f32),
+        popup_size: (f32, f32),
+        area_px: PopupAreaPx,
+        animations_enabled: bool,
+        bg_test: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (popup_w, popup_h) = popup_size;
         cx.spawn(async move |this, cx| match open_task.await {
             Ok(handle) => {
                 let (popup_hwnd, sf) = handle
@@ -1220,7 +1287,7 @@ impl VetraWindow {
                     popup_hwnd,
                     style: PopupHwndStyle::OwnedFloatingPanel { parent_hwnd_raw },
                     anchor_screen_px,
-                    fallback_logical_origin: (clamped_x, clamped_y),
+                    fallback_logical_origin,
                     width_logical: popup_w,
                     height_logical: popup_h,
                     area_px,
@@ -1229,9 +1296,9 @@ impl VetraWindow {
                     animations_enabled,
                     background_test: bg_test,
                 };
-                let (final_tx, final_ty) = prepare_popup_hwnd_for_enter(&spec);
+                let (target_left_px, target_top_px) = prepare_popup_hwnd_for_enter(&spec);
                 let _ = handle.update(cx, |view, win, cx| {
-                    view.begin_enter(popup_hwnd, final_tx, final_ty, sf, cx);
+                    view.begin_enter(popup_hwnd, target_left_px, target_top_px, sf, cx);
                     win.refresh();
                 });
                 present_prepared_popup_hwnd(&spec);
@@ -1257,7 +1324,7 @@ impl VetraWindow {
             &mut self.blocked_popups.hwnd,
             &mut self.blocked_popups.closing_window,
             &mut self.blocked_popups.closing_hwnd,
-            &mut self.active_popup_hwnds,
+            &mut self.close_confirm.active_popup_hwnds,
             immediate,
             self.settings.animations,
         );
@@ -1271,7 +1338,7 @@ impl VetraWindow {
                     let ch = view.blocked_popups.closing_hwnd;
                     view.blocked_popups.closing_hwnd = 0;
                     if ch != 0 {
-                        view.active_popup_hwnds.retain(|&h| h != ch);
+                        view.close_confirm.active_popup_hwnds.retain(|&h| h != ch);
                     }
                 }
             },
@@ -1291,8 +1358,9 @@ impl VetraWindow {
         initial_urls: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        let popup_w = spec.width.unwrap_or(800).clamp(240, 3840) as f32;
-        let popup_h = (spec.height.unwrap_or(600).clamp(180, 2160) as f32) + 46.0;
+        let popup_w = vetra_core::num::u32_to_f32(spec.width.unwrap_or(800).clamp(240, 3840));
+        let popup_h =
+            vetra_core::num::u32_to_f32(spec.height.unwrap_or(600).clamp(180, 2160)) + 46.0;
         let background_test = is_background_test_mode();
         let persist_window_test = is_persist_window_test_mode();
         let resolved_initial_window = if background_test && !persist_window_test {
@@ -1306,21 +1374,22 @@ impl VetraWindow {
             }
         } else {
             let base_x = self
+                .session
                 .tracked_window_placement
                 .as_ref()
-                .map(|p| p.x + 32.0)
-                .unwrap_or(160.0);
+                .map_or(160.0, |p| p.x + 32.0);
             let base_y = self
+                .session
                 .tracked_window_placement
                 .as_ref()
-                .map(|p| p.y + 32.0)
-                .unwrap_or(120.0);
+                .map_or(120.0, |p| p.y + 32.0);
             let display_uuid = self
+                .session
                 .tracked_window_placement
                 .as_ref()
                 .and_then(|p| p.display_uuid.clone());
-            let x = spec.x.map(|v| v as f32).unwrap_or(base_x);
-            let y = spec.y.map(|v| v as f32).unwrap_or(base_y);
+            let x = spec.x.map_or(base_x, vetra_core::num::i32_to_f32);
+            let y = spec.y.map_or(base_y, vetra_core::num::i32_to_f32);
             let placement = SavedWindowPlacement::new(x, y, popup_w, popup_h, false, display_uuid);
             resolve_initial_window_for_app(placement.as_ref(), cx)
         };
@@ -1328,19 +1397,21 @@ impl VetraWindow {
         let is_anonymous = self.is_anonymous;
         open_browser_window(
             &hub,
-            None,
-            adopted_tab.map(|t| (t, true)),
-            initial_urls,
-            resolved_initial_window,
-            background_test,
-            persist_window_test,
-            !background_test,
-            !background_test,
-            false,
-            false,
-            true,
-            is_anonymous,
-            false,
+            OpenBrowserWindowSpec {
+                restored_window: None,
+                adopted_tab: adopted_tab.map(|t| (t, true)),
+                initial_urls,
+                resolved_initial_window,
+                background_test,
+                persist_window_test,
+                focus_window: !background_test,
+                paint_immediately: !background_test,
+                focus_after_restart: false,
+                focus_address_bar: false,
+                is_popup_window: true,
+                is_anonymous,
+                defer_show: false,
+            },
             cx,
         )
         .detach();

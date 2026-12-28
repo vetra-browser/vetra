@@ -49,6 +49,7 @@ impl HistoryRetention {
         Self::Forever,
     ];
 
+    #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::Never => "never",
@@ -64,6 +65,7 @@ impl HistoryRetention {
         }
     }
 
+    #[must_use]
     pub fn parse_config_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "never" | "none" | "off" | "false" | "0" | "0d" => Some(Self::Never),
@@ -80,6 +82,7 @@ impl HistoryRetention {
         }
     }
 
+    #[must_use]
     pub const fn retention_days(self) -> Option<u32> {
         match self {
             Self::Never => Some(0),
@@ -97,6 +100,7 @@ impl HistoryRetention {
 
     /// Entries strictly older than `cutoff_ms` (`visited_at_ms < cutoff`) are expired.
     /// Returns `None` for `Forever` (nothing expires) and `Some(i64::MAX)` for `Never` (everything).
+    #[must_use]
     pub fn cutoff_ms(self, now_ms: i64) -> Option<i64> {
         match self.retention_days() {
             None => None,
@@ -177,6 +181,7 @@ impl Default for BrowsingHistory {
 }
 
 impl BrowsingHistory {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             next_id: 1,
@@ -185,6 +190,7 @@ impl BrowsingHistory {
         }
     }
 
+    #[must_use]
     pub fn suppressed_autocomplete_urls(&self) -> &HashSet<String> {
         &self.suppressed_autocomplete_urls
     }
@@ -197,19 +203,23 @@ impl BrowsingHistory {
         self.suppressed_autocomplete_urls.insert(key)
     }
 
+    #[must_use]
     pub fn is_autocomplete_suppressed(&self, url: &str) -> bool {
         let key = suggestions::canonical_dedup_key(url);
         !key.is_empty() && self.suppressed_autocomplete_urls.contains(&key)
     }
 
+    #[must_use]
     pub fn entries(&self) -> &[HistoryEntry] {
         &self.entries
     }
 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -364,6 +374,7 @@ impl BrowsingHistory {
         before - self.entries.len()
     }
 
+    #[must_use]
     pub fn count_in_clear_range(
         &self,
         range: HistoryClearRange,
@@ -397,6 +408,7 @@ impl BrowsingHistory {
         before - self.entries.len()
     }
 
+    #[must_use]
     pub fn count_affected_by_retention(&self, retention: HistoryRetention, now_ms: i64) -> usize {
         let Some(cutoff) = retention.cutoff_ms(now_ms) else {
             return 0;
@@ -425,6 +437,7 @@ impl BrowsingHistory {
         before - self.entries.len()
     }
 
+    #[must_use]
     pub fn query_grouped(
         &self,
         search_query: &str,
@@ -485,6 +498,7 @@ impl BrowsingHistory {
         out
     }
 
+    #[must_use]
     pub fn parse(content: &str) -> Self {
         let mut entries = Vec::new();
         let mut suppressed_autocomplete_urls = HashSet::new();
@@ -547,6 +561,7 @@ impl BrowsingHistory {
         history
     }
 
+    #[must_use]
     pub fn load_from_file(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(content) => Self::parse(&content),
@@ -554,6 +569,11 @@ impl BrowsingHistory {
         }
     }
 
+    /// Persists the browsing history atomically to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing the history file to `path` fails.
     pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
         write_atomic(path, self.serialize(), "history.cfg.tmp")
     }
@@ -856,7 +876,7 @@ mod tests {
         //    reloading Twitch while it is on top updates its timestamp without duplicating,
         //    whereas loading/reloading Google after Twitch appends a new Google entry at the top
         //    while keeping the older Google entry below Twitch.
-        let id_g1 = h
+        let first_google_id = h
             .record_visit(
                 "https://google.com/",
                 "Google",
@@ -864,7 +884,7 @@ mod tests {
                 HistoryRetention::Forever,
             )
             .unwrap();
-        let id_t1 = h
+        let first_twitch_id = h
             .record_visit(
                 "https://twitch.tv/",
                 "Twitch",
@@ -872,15 +892,15 @@ mod tests {
                 HistoryRetention::Forever,
             )
             .unwrap();
-        let id_t1_reload = h
+        let reloaded_twitch_id = h
             .record_visit("https://twitch.tv/", "", 2_500, HistoryRetention::Forever)
             .unwrap();
-        assert_eq!(id_t1, id_t1_reload);
+        assert_eq!(first_twitch_id, reloaded_twitch_id);
         assert_eq!(h.len(), 2);
         assert_eq!(h.entries()[0].visited_at_ms, 2_500);
         assert_eq!(h.entries()[0].title, "Twitch");
 
-        let id_g2 = h
+        let second_google_id = h
             .record_visit(
                 "https://google.com/",
                 "Google",
@@ -888,7 +908,7 @@ mod tests {
                 HistoryRetention::Forever,
             )
             .unwrap();
-        assert_ne!(id_g2, id_g1);
+        assert_ne!(second_google_id, first_google_id);
         assert_eq!(
             h.entries()
                 .iter()
@@ -909,7 +929,7 @@ mod tests {
         let merged_above = h
             .update_entry_redirect_url(temp_above, "https://google.com/", 3_600)
             .unwrap();
-        assert_eq!(merged_above, id_g2);
+        assert_eq!(merged_above, second_google_id);
         assert_eq!(h.len(), 3);
         assert_eq!(h.entries()[0].visited_at_ms, 3_600);
 

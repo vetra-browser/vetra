@@ -9,18 +9,22 @@ pub const PAGE_ZOOM_PRESETS: &[u16] = &[
     25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500,
 ];
 
+#[must_use]
 pub fn clamp_page_zoom_percent(percent: u16) -> u16 {
     percent.clamp(MIN_PAGE_ZOOM_PERCENT, MAX_PAGE_ZOOM_PERCENT)
 }
 
+#[must_use]
 pub const fn can_step_page_zoom_in(current: u16) -> bool {
     current < MAX_PAGE_ZOOM_PERCENT
 }
 
+#[must_use]
 pub const fn can_step_page_zoom_out(current: u16) -> bool {
     current > MIN_PAGE_ZOOM_PERCENT
 }
 
+#[must_use]
 pub fn step_page_zoom_in(current: u16) -> u16 {
     PAGE_ZOOM_PRESETS
         .iter()
@@ -29,6 +33,7 @@ pub fn step_page_zoom_in(current: u16) -> u16 {
         .unwrap_or(MAX_PAGE_ZOOM_PERCENT)
 }
 
+#[must_use]
 pub fn step_page_zoom_out(current: u16) -> u16 {
     PAGE_ZOOM_PRESETS
         .iter()
@@ -38,6 +43,7 @@ pub fn step_page_zoom_out(current: u16) -> u16 {
         .unwrap_or(MIN_PAGE_ZOOM_PERCENT)
 }
 
+#[must_use]
 pub fn zoom_percent_to_cef_level(percent: u16) -> f64 {
     let clamped = clamp_page_zoom_percent(percent);
     if clamped == DEFAULT_PAGE_ZOOM_PERCENT {
@@ -48,6 +54,7 @@ pub fn zoom_percent_to_cef_level(percent: u16) -> f64 {
     }
 }
 
+#[must_use]
 pub fn cef_level_to_zoom_percent(level: f64) -> u16 {
     if !level.is_finite() {
         return DEFAULT_PAGE_ZOOM_PERCENT;
@@ -61,16 +68,18 @@ pub fn cef_level_to_zoom_percent(level: f64) -> u16 {
             return preset;
         }
     }
-    (raw_pct.round() as i32).clamp(
+    crate::num::i32_to_u16(crate::num::f64_to_i32(raw_pct.round()).clamp(
         i32::from(MIN_PAGE_ZOOM_PERCENT),
         i32::from(MAX_PAGE_ZOOM_PERCENT),
-    ) as u16
+    ))
 }
 
+#[must_use]
 pub fn format_zoom_percent(percent: u16) -> String {
     format!("{}%", clamp_page_zoom_percent(percent))
 }
 
+#[must_use]
 pub fn resolve_zoom_origin(url: &str) -> Option<String> {
     let inner = strip_view_source_prefix(url).unwrap_or(url);
     normalize_permission_origin(inner)

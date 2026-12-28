@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-/// Maximum heap memory a user `init.js` script may allocate in QuickJS (16 MiB).
+/// Maximum heap memory a user `init.js` script may allocate in `QuickJS` (16 MiB).
 pub const SCRIPT_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum call stack size for QuickJS execution (256 KiB).
+/// Maximum call stack size for `QuickJS` execution (256 KiB).
 pub const SCRIPT_MAX_STACK_BYTES: usize = 256 * 1024;
 /// Maximum wall-clock duration for a single `init.js` load, hotkey, or event callback
-/// before QuickJS interrupts execution so an infinite loop cannot freeze the browser UI.
+/// before `QuickJS` interrupts execution so an infinite loop cannot freeze the browser UI.
 pub const SCRIPT_EXECUTION_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub const DEFAULT_INIT_JS: &str = include_str!("../../../assets/default_init.js");
@@ -137,6 +137,7 @@ fn normalize_script_for_comparison(src: &str) -> String {
     src.replace("\r\n", "\n").trim().to_string()
 }
 
+#[must_use]
 pub fn migrate_or_seed_user_script_js(existing: Option<&str>) -> Option<String> {
     let Some(raw) = existing else {
         return Some(DEFAULT_INIT_JS.to_string());
@@ -154,6 +155,12 @@ pub fn migrate_or_seed_user_script_js(existing: Option<&str>) -> Option<String> 
     None
 }
 
+/// Ensures `path` exists as an up-to-date `init.js` script file, seeding or migrating
+/// untouched legacy defaults as needed. Returns `Ok(true)` if the file was created or updated.
+///
+/// # Errors
+///
+/// Returns an error if reading or writing `path` fails.
 pub fn ensure_user_script_file(path: &Path) -> std::io::Result<bool> {
     ensure_seeded_profile_file(path, migrate_or_seed_user_script_js)
 }
@@ -220,7 +227,192 @@ pub struct ScriptEngine {
     deadline_ns: Arc<AtomicU64>,
 }
 
+const VETRA_BOOTSTRAP_JS: &str = r#"
+(() => {
+    globalThis.__vetra_hotkeys = Object.create(null);
+    globalThis.__vetra_events = Object.create(null);
+
+    const formatLogArgs = (args) => args.map(String).join(" ");
+    const vetraLog = (...args) => {
+        __vetra_native.log("info", formatLogArgs(args));
+    };
+    vetraLog.trace = (...args) => {
+        __vetra_native.log("trace", formatLogArgs(args));
+    };
+    vetraLog.debug = (...args) => {
+        __vetra_native.log("debug", formatLogArgs(args));
+    };
+    vetraLog.info = (...args) => {
+        __vetra_native.log("info", formatLogArgs(args));
+    };
+    vetraLog.warn = (...args) => {
+        __vetra_native.log("warn", formatLogArgs(args));
+    };
+    vetraLog.error = (...args) => {
+        __vetra_native.log("error", formatLogArgs(args));
+    };
+
+    globalThis.vetra = {
+        bind(shortcut, handler) {
+            const key = __vetra_native.normalizeShortcut(String(shortcut));
+            if (key) {
+                globalThis.__vetra_hotkeys[key] = handler;
+            }
+        },
+        on(eventName, handler) {
+            const key = String(eventName);
+            if (!globalThis.__vetra_events[key]) {
+                globalThis.__vetra_events[key] = [];
+            }
+            globalThis.__vetra_events[key].push(handler);
+        },
+        ui: {
+            setPanelVisible(panel, visible) {
+                __vetra_native.setPanelVisible(String(panel), Boolean(visible));
+            }
+        },
+        tabs: {
+            unloadInactive() {
+                __vetra_native.unloadInactive();
+            },
+            open(url) {
+                __vetra_native.openTab(String(url));
+            },
+            closeActive() {
+                __vetra_native.closeActiveTab();
+            },
+            navigate(url) {
+                __vetra_native.navigate(String(url));
+            },
+            activate(index) {
+                __vetra_native.activateTab(Number(index) | 0);
+            }
+        },
+        log: vetraLog
+    };
+})();
+
+globalThis.__vetra_dispatch_hotkey = function(shortcut) {
+    const key = __vetra_native.normalizeShortcut(String(shortcut));
+    const fn = key ? globalThis.__vetra_hotkeys[key] : undefined;
+    if (typeof fn === "function") {
+        fn();
+        return true;
+    }
+    return false;
+};
+
+globalThis.__vetra_dispatch_event = function(eventName, payload) {
+    const list = globalThis.__vetra_events[String(eventName)];
+    if (!Array.isArray(list)) return;
+    for (const fn of list) {
+        fn(payload);
+    }
+};
+"#;
+
+fn build_native_api_object<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    queue: &Rc<RefCell<Vec<BrowserCommand>>>,
+) -> Result<Object<'js>, ScriptError> {
+    let q_panel = queue.clone();
+    let set_panel = Function::new(ctx.clone(), move |panel: String, visible: bool| {
+        q_panel
+            .borrow_mut()
+            .push(BrowserCommand::SetPanelVisible { panel, visible });
+    })
+    .map_err(|e| ScriptError::Js(e.to_string()))?;
+
+    let q_unload = queue.clone();
+    let unload_inactive = Function::new(ctx.clone(), move || {
+        q_unload
+            .borrow_mut()
+            .push(BrowserCommand::UnloadInactiveTabs);
+    })
+    .map_err(|e| ScriptError::Js(e.to_string()))?;
+
+    let q_open = queue.clone();
+    let open_tab = Function::new(ctx.clone(), move |url: String| {
+        q_open.borrow_mut().push(BrowserCommand::OpenTab { url });
+    })
+    .map_err(|e| ScriptError::Js(e.to_string()))?;
+
+    let q_close = queue.clone();
+    let close_active = Function::new(ctx.clone(), move || {
+        q_close.borrow_mut().push(BrowserCommand::CloseActiveTab);
+    })
+    .map_err(|e| ScriptError::Js(e.to_string()))?;
+
+    let q_nav = queue.clone();
+    let navigate_fn = Function::new(ctx.clone(), move |url: String| {
+        q_nav.borrow_mut().push(BrowserCommand::Navigate { url });
+    })
+    .map_err(|e| ScriptError::Js(e.to_string()))?;
+
+    let q_activate = queue.clone();
+    let activate_fn = Function::new(ctx.clone(), move |index: u32| {
+        q_activate.borrow_mut().push(BrowserCommand::ActivateTab {
+            index: index as usize,
+        });
+    })
+    .map_err(|e| ScriptError::Js(e.to_string()))?;
+
+    let q_log = queue.clone();
+    let log_fn = Function::new(ctx.clone(), move |level: String, message: String| {
+        let parsed_level = match level.as_str() {
+            "trace" => ScriptLogLevel::Trace,
+            "debug" => ScriptLogLevel::Debug,
+            "warn" => ScriptLogLevel::Warn,
+            "error" => ScriptLogLevel::Error,
+            _ => ScriptLogLevel::Info,
+        };
+        q_log.borrow_mut().push(BrowserCommand::Log {
+            level: parsed_level,
+            message,
+        });
+    })
+    .map_err(|e| ScriptError::Js(e.to_string()))?;
+
+    let normalize_fn = Function::new(ctx.clone(), |shortcut: String| {
+        normalize_shortcut(&shortcut).unwrap_or_default()
+    })
+    .map_err(|e| ScriptError::Js(e.to_string()))?;
+
+    let native = Object::new(ctx.clone()).map_err(|e| ScriptError::Js(e.to_string()))?;
+    native
+        .set("setPanelVisible", set_panel)
+        .map_err(|e| ScriptError::Js(e.to_string()))?;
+    native
+        .set("unloadInactive", unload_inactive)
+        .map_err(|e| ScriptError::Js(e.to_string()))?;
+    native
+        .set("openTab", open_tab)
+        .map_err(|e| ScriptError::Js(e.to_string()))?;
+    native
+        .set("closeActiveTab", close_active)
+        .map_err(|e| ScriptError::Js(e.to_string()))?;
+    native
+        .set("navigate", navigate_fn)
+        .map_err(|e| ScriptError::Js(e.to_string()))?;
+    native
+        .set("activateTab", activate_fn)
+        .map_err(|e| ScriptError::Js(e.to_string()))?;
+    native
+        .set("log", log_fn)
+        .map_err(|e| ScriptError::Js(e.to_string()))?;
+    native
+        .set("normalizeShortcut", normalize_fn)
+        .map_err(|e| ScriptError::Js(e.to_string()))?;
+    Ok(native)
+}
+
 impl ScriptEngine {
+    /// Creates a new `QuickJS` runtime and installs the `vetra` scripting API.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScriptError::Js`] if initializing the `QuickJS` runtime, context,
+    /// or bootstrap script fails.
     pub fn new() -> Result<Self, ScriptError> {
         let runtime = Runtime::new().map_err(|e| ScriptError::Js(e.to_string()))?;
         runtime.set_memory_limit(SCRIPT_MEMORY_LIMIT_BYTES);
@@ -233,7 +425,7 @@ impl ScriptEngine {
             if limit == 0 {
                 return false;
             }
-            epoch.elapsed().as_nanos() as u64 >= limit
+            crate::num::u128_to_u64(epoch.elapsed().as_nanos()) >= limit
         })));
         let context = Context::full(&runtime).map_err(|e| ScriptError::Js(e.to_string()))?;
         let queue = Rc::new(RefCell::new(Vec::new()));
@@ -250,8 +442,8 @@ impl ScriptEngine {
     }
 
     fn arm_timeout(&self) -> ExecutionDeadlineGuard {
-        let now_ns = self.epoch.elapsed().as_nanos() as u64;
-        let timeout_ns = SCRIPT_EXECUTION_TIMEOUT.as_nanos() as u64;
+        let now_ns = crate::num::u128_to_u64(self.epoch.elapsed().as_nanos());
+        let timeout_ns = crate::num::u128_to_u64(SCRIPT_EXECUTION_TIMEOUT.as_nanos());
         let limit = now_ns.saturating_add(timeout_ns).max(1);
         self.deadline_ns.store(limit, Ordering::Release);
         ExecutionDeadlineGuard {
@@ -262,192 +454,23 @@ impl ScriptEngine {
     fn install_api(&self) -> Result<(), ScriptError> {
         let queue = self.queue.clone();
         self.context.with(|ctx| -> Result<(), ScriptError> {
-            let globals = ctx.globals();
-
-            let q_panel = queue.clone();
-            let set_panel = Function::new(ctx.clone(), move |panel: String, visible: bool| {
-                q_panel
-                    .borrow_mut()
-                    .push(BrowserCommand::SetPanelVisible { panel, visible });
-            })
-            .map_err(|e| ScriptError::Js(e.to_string()))?;
-
-            let q_unload = queue.clone();
-            let unload_inactive = Function::new(ctx.clone(), move || {
-                q_unload
-                    .borrow_mut()
-                    .push(BrowserCommand::UnloadInactiveTabs);
-            })
-            .map_err(|e| ScriptError::Js(e.to_string()))?;
-
-            let q_open = queue.clone();
-            let open_tab = Function::new(ctx.clone(), move |url: String| {
-                q_open.borrow_mut().push(BrowserCommand::OpenTab { url });
-            })
-            .map_err(|e| ScriptError::Js(e.to_string()))?;
-
-            let q_close = queue.clone();
-            let close_active = Function::new(ctx.clone(), move || {
-                q_close.borrow_mut().push(BrowserCommand::CloseActiveTab);
-            })
-            .map_err(|e| ScriptError::Js(e.to_string()))?;
-
-            let q_nav = queue.clone();
-            let navigate_fn = Function::new(ctx.clone(), move |url: String| {
-                q_nav.borrow_mut().push(BrowserCommand::Navigate { url });
-            })
-            .map_err(|e| ScriptError::Js(e.to_string()))?;
-
-            let q_activate = queue.clone();
-            let activate_fn = Function::new(ctx.clone(), move |index: u32| {
-                q_activate.borrow_mut().push(BrowserCommand::ActivateTab {
-                    index: index as usize,
-                });
-            })
-            .map_err(|e| ScriptError::Js(e.to_string()))?;
-
-            let q_log = queue.clone();
-            let log_fn = Function::new(ctx.clone(), move |level: String, message: String| {
-                let parsed_level = match level.as_str() {
-                    "trace" => ScriptLogLevel::Trace,
-                    "debug" => ScriptLogLevel::Debug,
-                    "warn" => ScriptLogLevel::Warn,
-                    "error" => ScriptLogLevel::Error,
-                    _ => ScriptLogLevel::Info,
-                };
-                q_log.borrow_mut().push(BrowserCommand::Log {
-                    level: parsed_level,
-                    message,
-                });
-            })
-            .map_err(|e| ScriptError::Js(e.to_string()))?;
-
-            let normalize_fn = Function::new(ctx.clone(), |shortcut: String| {
-                normalize_shortcut(&shortcut).unwrap_or_default()
-            })
-            .map_err(|e| ScriptError::Js(e.to_string()))?;
-
-            let native = Object::new(ctx.clone()).map_err(|e| ScriptError::Js(e.to_string()))?;
-            native
-                .set("setPanelVisible", set_panel)
-                .map_err(|e| ScriptError::Js(e.to_string()))?;
-            native
-                .set("unloadInactive", unload_inactive)
-                .map_err(|e| ScriptError::Js(e.to_string()))?;
-            native
-                .set("openTab", open_tab)
-                .map_err(|e| ScriptError::Js(e.to_string()))?;
-            native
-                .set("closeActiveTab", close_active)
-                .map_err(|e| ScriptError::Js(e.to_string()))?;
-            native
-                .set("navigate", navigate_fn)
-                .map_err(|e| ScriptError::Js(e.to_string()))?;
-            native
-                .set("activateTab", activate_fn)
-                .map_err(|e| ScriptError::Js(e.to_string()))?;
-            native
-                .set("log", log_fn)
-                .map_err(|e| ScriptError::Js(e.to_string()))?;
-            native
-                .set("normalizeShortcut", normalize_fn)
-                .map_err(|e| ScriptError::Js(e.to_string()))?;
-
-            globals
+            let native = build_native_api_object(&ctx, &queue)?;
+            ctx.globals()
                 .set("__vetra_native", native)
                 .map_err(|e| ScriptError::Js(e.to_string()))?;
-
-            ctx.eval::<(), _>(
-                r#"
-                (() => {
-                    globalThis.__vetra_hotkeys = Object.create(null);
-                    globalThis.__vetra_events = Object.create(null);
-
-                    const formatLogArgs = (args) => args.map(String).join(" ");
-                    const vetraLog = (...args) => {
-                        __vetra_native.log("info", formatLogArgs(args));
-                    };
-                    vetraLog.trace = (...args) => {
-                        __vetra_native.log("trace", formatLogArgs(args));
-                    };
-                    vetraLog.debug = (...args) => {
-                        __vetra_native.log("debug", formatLogArgs(args));
-                    };
-                    vetraLog.info = (...args) => {
-                        __vetra_native.log("info", formatLogArgs(args));
-                    };
-                    vetraLog.warn = (...args) => {
-                        __vetra_native.log("warn", formatLogArgs(args));
-                    };
-                    vetraLog.error = (...args) => {
-                        __vetra_native.log("error", formatLogArgs(args));
-                    };
-
-                    globalThis.vetra = {
-                        bind(shortcut, handler) {
-                            const key = __vetra_native.normalizeShortcut(String(shortcut));
-                            if (key) {
-                                globalThis.__vetra_hotkeys[key] = handler;
-                            }
-                        },
-                        on(eventName, handler) {
-                            const key = String(eventName);
-                            if (!globalThis.__vetra_events[key]) {
-                                globalThis.__vetra_events[key] = [];
-                            }
-                            globalThis.__vetra_events[key].push(handler);
-                        },
-                        ui: {
-                            setPanelVisible(panel, visible) {
-                                __vetra_native.setPanelVisible(String(panel), Boolean(visible));
-                            }
-                        },
-                        tabs: {
-                            unloadInactive() {
-                                __vetra_native.unloadInactive();
-                            },
-                            open(url) {
-                                __vetra_native.openTab(String(url));
-                            },
-                            closeActive() {
-                                __vetra_native.closeActiveTab();
-                            },
-                            navigate(url) {
-                                __vetra_native.navigate(String(url));
-                            },
-                            activate(index) {
-                                __vetra_native.activateTab(Number(index) | 0);
-                            }
-                        },
-                        log: vetraLog
-                    };
-                })();
-
-                globalThis.__vetra_dispatch_hotkey = function(shortcut) {
-                    const key = __vetra_native.normalizeShortcut(String(shortcut));
-                    const fn = key ? globalThis.__vetra_hotkeys[key] : undefined;
-                    if (typeof fn === "function") {
-                        fn();
-                        return true;
-                    }
-                    return false;
-                };
-
-                globalThis.__vetra_dispatch_event = function(eventName, payload) {
-                    const list = globalThis.__vetra_events[String(eventName)];
-                    if (!Array.isArray(list)) return;
-                    for (const fn of list) {
-                        fn(payload);
-                    }
-                };
-                "#,
-            )
-            .map_err(|e| ScriptError::Js(e.to_string()))?;
-
+            ctx.eval::<(), _>(VETRA_BOOTSTRAP_JS)
+                .map_err(|e| ScriptError::Js(e.to_string()))?;
             Ok(())
         })
     }
 
+    /// Evaluates `source` in the script engine after resetting registered hotkeys and listeners,
+    /// returning any queued [`BrowserCommand`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScriptError::Js`] if evaluating `source` throws a JS exception or hits the
+    /// execution timeout or memory limit.
     pub fn load_script(&mut self, source: &str) -> Result<Vec<BrowserCommand>, ScriptError> {
         let _guard = self.arm_timeout();
         self.context.with(|ctx| -> Result<(), ScriptError> {
@@ -462,6 +485,12 @@ impl ScriptEngine {
         Ok(self.drain_commands())
     }
 
+    /// Dispatches a normalized hotkey to any bound JS callback and returns whether a handler
+    /// ran along with any queued [`BrowserCommand`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScriptError::Js`] if invoking the hotkey dispatcher throws or times out.
     pub fn trigger_hotkey(
         &mut self,
         shortcut: &str,
@@ -478,6 +507,12 @@ impl ScriptEngine {
         Ok((handled, self.drain_commands()))
     }
 
+    /// Dispatches a [`BrowserEvent`] to registered JS listeners and returns any queued
+    /// [`BrowserCommand`]s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScriptError::Js`] if invoking the event dispatcher throws or times out.
     pub fn emit_event(&mut self, event: BrowserEvent) -> Result<Vec<BrowserCommand>, ScriptError> {
         let _guard = self.arm_timeout();
         self.context.with(|ctx| -> Result<(), ScriptError> {
@@ -491,7 +526,7 @@ impl ScriptEngine {
                         .map_err(|e| ScriptError::Js(e.to_string()))?;
                 }
                 BrowserEvent::TabActivated(tab_id) => {
-                    func.call::<_, ()>(("tab_activated", tab_id as f64))
+                    func.call::<_, ()>(("tab_activated", crate::num::u64_to_f64(tab_id)))
                         .map_err(|e| ScriptError::Js(e.to_string()))?;
                 }
             }
@@ -500,6 +535,11 @@ impl ScriptEngine {
         Ok(self.drain_commands())
     }
 
+    /// Returns the list of currently bound hotkey strings registered by the loaded script.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScriptError::Js`] if querying the JS runtime fails.
     pub fn bound_hotkeys(&self) -> Result<Vec<String>, ScriptError> {
         self.context
             .with(|ctx| -> Result<Vec<String>, ScriptError> {

@@ -5,9 +5,9 @@ use gpui::{
 use std::rc::Rc;
 use std::time::Instant;
 use vetra_core::{
-    JS_DIALOG_MAX_MESSAGE_VIEWPORT_HEIGHT_PX, JsDialogFocusTarget, JsDialogKeyOutcome,
-    JsDialogKind, JsDialogLayoutMetrics, JsDialogRequest, JsDialogResponse, Language,
-    TextInputState, compute_js_dialog_layout, format_js_dialog_title, format_shortcut,
+    JS_DIALOG_MAX_MESSAGE_VIEWPORT_HEIGHT_PX, JsDialogFocusTarget, JsDialogKeyModifiers,
+    JsDialogKeyOutcome, JsDialogKind, JsDialogLayoutMetrics, JsDialogRequest, JsDialogResponse,
+    Language, TextInputState, compute_js_dialog_layout, format_js_dialog_title, format_shortcut,
     initial_js_dialog_focus, js_dialog_focus_order, map_key_to_us_qwerty,
     resolve_js_dialog_fallback_shortcut, resolve_js_dialog_key,
 };
@@ -39,10 +39,10 @@ pub type JsDialogWindowCloseHandler = Rc<dyn Fn(&mut App)>;
 
 #[derive(Clone)]
 pub struct JsDialogHostCallbacks {
-    pub on_respond: JsDialogResponseHandler,
-    pub on_shortcut: JsDialogShortcutHandler,
-    pub on_activated: JsDialogActivatedHandler,
-    pub on_close_window: JsDialogWindowCloseHandler,
+    pub respond: JsDialogResponseHandler,
+    pub shortcut: JsDialogShortcutHandler,
+    pub activated: JsDialogActivatedHandler,
+    pub close_window: JsDialogWindowCloseHandler,
 }
 
 fn resolve_state_from_draft(
@@ -75,7 +75,7 @@ fn resolve_state_from_draft(
         JsDialogKind::Alert | JsDialogKind::Confirm => None,
     };
     let suppress_additional = request.can_suppress && draft.suppress_additional;
-    let scroll_top_px = (draft.message_scroll_top_px.max(0)) as f32;
+    let scroll_top_px = vetra_core::num::i32_to_f32(draft.message_scroll_top_px.max(0));
     (
         focused_target,
         prompt_ctrl,
@@ -146,7 +146,7 @@ fn measure_wrapped_message_height(window: &Window, message: &str, wrap_width_px:
                 }
                 if word_w > wrap_w {
                     let span = (word_end_x - line_start_x).max(0.0);
-                    let wrapped = (span / wrap_w).ceil().max(1.0) as usize;
+                    let wrapped = vetra_core::num::f32_to_usize((span / wrap_w).ceil().max(1.0));
                     lines_in_para += wrapped.saturating_sub(1);
                     let rem = span % wrap_w;
                     line_start_x = if rem > 0.01 {
@@ -160,7 +160,7 @@ fn measure_wrapped_message_height(window: &Window, message: &str, wrap_width_px:
         total_lines += lines_in_para.max(1);
     }
 
-    (total_lines as f32) * JS_DIALOG_MESSAGE_LINE_HEIGHT_PX
+    vetra_core::num::usize_to_f32(total_lines) * JS_DIALOG_MESSAGE_LINE_HEIGHT_PX
 }
 
 pub fn resolve_js_dialog_metrics_for_window(
@@ -210,7 +210,10 @@ pub struct JsDialogView {
 }
 
 impl JsDialogView {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "JS dialog view wires dialog state, host anchor geometry, and callbacks"
+    )]
     pub fn new(
         palette: &UiPalette,
         language: Language,
@@ -235,7 +238,7 @@ impl JsDialogView {
         let overlay =
             ModalOverlayDriver::with_top_slide(window, cx.reduce_motion(), slide_from_top);
 
-        let on_close_win = callbacks.on_close_window.clone();
+        let on_close_win = callbacks.close_window.clone();
         window.on_window_should_close(cx, move |_win, cx| {
             (on_close_win)(cx);
             false
@@ -250,7 +253,7 @@ impl JsDialogView {
                     ctrl.focused = true;
                     ctrl.caret_active_at = Instant::now();
                 }
-                (this.callbacks.on_activated)(cx);
+                (this.callbacks.activated)(cx);
                 if was_override {
                     cx.notify();
                 }
@@ -302,7 +305,7 @@ impl JsDialogView {
 
     pub fn snapshot_draft(&self) -> JsDialogDraft {
         let scroll_top_px = if self.metrics.message_needs_scroll {
-            (-f32::from(self.msg_scroll.offset().y)).round().max(0.0) as i32
+            vetra_core::num::f32_to_i32((-f32::from(self.msg_scroll.offset().y)).round().max(0.0))
         } else {
             0
         };
@@ -327,7 +330,10 @@ impl JsDialogView {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "JS dialog view wires dialog state, host anchor geometry, and callbacks"
+    )]
     pub fn replace_dialog(
         &mut self,
         palette: &UiPalette,
@@ -337,8 +343,8 @@ impl JsDialogView {
         metrics: JsDialogLayoutMetrics,
         prefers_overlay_scrollbars: bool,
         on_respond: JsDialogResponseHandler,
-        target_x_px: i32,
-        target_y_px: i32,
+        target_left_px: i32,
+        target_top_px: i32,
         scale_factor: f32,
         slide_from_top: bool,
         window: &mut Window,
@@ -359,13 +365,13 @@ impl JsDialogView {
         self.chrome_focus_override = false;
         self.metrics = metrics;
         self.prefers_overlay_scrollbars = prefers_overlay_scrollbars;
-        self.callbacks.on_respond = on_respond;
+        self.callbacks.respond = on_respond;
         self.msg_smooth_scroll = SmoothScrollHandle::default();
         self.msg_scroll
             .set_offset(gpui::point(px(0.0), px(-scroll_top_px)));
         let (y_px, scrim_factor) = self.overlay.reopen_at_anchor(
-            target_x_px,
-            target_y_px,
+            target_left_px,
+            target_top_px,
             scale_factor,
             slide_from_top,
             cx.reduce_motion(),
@@ -376,13 +382,16 @@ impl JsDialogView {
         Some((y_px, scrim_factor))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "JS dialog view wires dialog state, host anchor geometry, and callbacks"
+    )]
     pub fn attach_host_overlay(
         &mut self,
         popup_hwnd_raw: usize,
         scrim_hwnd_raw: usize,
-        target_x_px: i32,
-        target_y_px: i32,
+        target_left_px: i32,
+        target_top_px: i32,
         scale_factor: f32,
         background_test: bool,
         cx: &mut Context<Self>,
@@ -390,19 +399,22 @@ impl JsDialogView {
         self.overlay.attach_host(
             popup_hwnd_raw,
             scrim_hwnd_raw,
-            target_x_px,
-            target_y_px,
+            target_left_px,
+            target_top_px,
             scale_factor,
             background_test,
             cx.reduce_motion(),
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "JS dialog view wires dialog state, host anchor geometry, and callbacks"
+    )]
     pub fn sync_host_anchor(
         &mut self,
-        target_x_px: i32,
-        target_y_px: i32,
+        target_left_px: i32,
+        target_top_px: i32,
         scale_factor: f32,
         slide_from_top: bool,
         animate_y: bool,
@@ -411,8 +423,8 @@ impl JsDialogView {
     ) {
         self.metrics = metrics;
         self.overlay.update_host_anchor_with_direction(
-            target_x_px,
-            target_y_px,
+            target_left_px,
+            target_top_px,
             scale_factor,
             slide_from_top,
             animate_y,
@@ -475,7 +487,7 @@ impl JsDialogView {
                 ctrl.blur();
             }
             let resp = self.build_response(true);
-            (self.callbacks.on_respond)(resp, cx);
+            (self.callbacks.respond)(resp, cx);
         }
     }
 
@@ -485,7 +497,7 @@ impl JsDialogView {
                 ctrl.blur();
             }
             let resp = self.build_response(false);
-            (self.callbacks.on_respond)(resp, cx);
+            (self.callbacks.respond)(resp, cx);
         }
     }
 
@@ -503,6 +515,84 @@ impl JsDialogView {
         self.msg_scroll
             .set_offset(gpui::point(px(0.0), px(-next_y)));
         window.refresh();
+    }
+
+    fn try_handle_message_scroll_key(
+        &mut self,
+        canonical: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let page_step = (self.metrics.message_viewport_height_px - 24.0).max(40.0);
+        let delta = match canonical {
+            "up" => -28.0,
+            "down" => 28.0,
+            "pageup" => -page_step,
+            "pagedown" => page_step,
+            _ => return false,
+        };
+        cx.stop_propagation();
+        self.scroll_message_by(delta, cx.reduce_motion(), window);
+        cx.notify();
+        true
+    }
+
+    fn handle_dialog_key_outcome(
+        &mut self,
+        outcome: JsDialogKeyOutcome,
+        event: &KeyDownEvent,
+        canonical: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match outcome {
+            JsDialogKeyOutcome::PassToTextInput => {
+                let Some(ref mut ctrl_input) = self.prompt_ctrl else {
+                    return false;
+                };
+                match ctrl_input.handle_key_down(event, canonical, cx) {
+                    TextInputKeyOutcome::Ignored => false,
+                    TextInputKeyOutcome::Handled | TextInputKeyOutcome::TextChanged => {
+                        cx.stop_propagation();
+                        cx.notify();
+                        true
+                    }
+                    TextInputKeyOutcome::Submitted => {
+                        cx.stop_propagation();
+                        self.dispatch_confirm(cx);
+                        true
+                    }
+                    TextInputKeyOutcome::Escaped => {
+                        cx.stop_propagation();
+                        self.dispatch_cancel(cx);
+                        true
+                    }
+                }
+            }
+            JsDialogKeyOutcome::Focus(next) => {
+                cx.stop_propagation();
+                self.set_focused_target(next);
+                cx.notify();
+                true
+            }
+            JsDialogKeyOutcome::ToggleSuppress => {
+                cx.stop_propagation();
+                if self.request.can_suppress {
+                    self.suppress_additional = !self.suppress_additional;
+                    cx.notify();
+                }
+                true
+            }
+            JsDialogKeyOutcome::Confirm => {
+                cx.stop_propagation();
+                self.dispatch_confirm(cx);
+                true
+            }
+            JsDialogKeyOutcome::Cancel => {
+                cx.stop_propagation();
+                self.dispatch_cancel(cx);
+                true
+            }
+        }
     }
 
     fn handle_key_down(
@@ -526,35 +616,9 @@ impl JsDialogView {
             && self.focused_target != JsDialogFocusTarget::PromptInput
             && !has_mods
             && !ks.modifiers.shift
+            && self.try_handle_message_scroll_key(&canonical, window, cx)
         {
-            let page_step = (self.metrics.message_viewport_height_px - 24.0).max(40.0);
-            match canonical.as_str() {
-                "up" => {
-                    cx.stop_propagation();
-                    self.scroll_message_by(-28.0, cx.reduce_motion(), window);
-                    cx.notify();
-                    return;
-                }
-                "down" => {
-                    cx.stop_propagation();
-                    self.scroll_message_by(28.0, cx.reduce_motion(), window);
-                    cx.notify();
-                    return;
-                }
-                "pageup" => {
-                    cx.stop_propagation();
-                    self.scroll_message_by(-page_step, cx.reduce_motion(), window);
-                    cx.notify();
-                    return;
-                }
-                "pagedown" => {
-                    cx.stop_propagation();
-                    self.scroll_message_by(page_step, cx.reduce_motion(), window);
-                    cx.notify();
-                    return;
-                }
-                _ => {}
-            }
+            return;
         }
 
         if let Some(outcome) = resolve_js_dialog_key(
@@ -564,124 +628,59 @@ impl JsDialogView {
             &ks.key,
             ks.modifiers.shift,
             has_mods,
-        ) {
-            match outcome {
-                JsDialogKeyOutcome::PassToTextInput => {
-                    if let Some(ref mut ctrl_input) = self.prompt_ctrl {
-                        match ctrl_input.handle_key_down(event, &canonical, cx) {
-                            TextInputKeyOutcome::Ignored => {}
-                            TextInputKeyOutcome::Handled | TextInputKeyOutcome::TextChanged => {
-                                cx.stop_propagation();
-                                cx.notify();
-                                return;
-                            }
-                            TextInputKeyOutcome::Submitted => {
-                                cx.stop_propagation();
-                                self.dispatch_confirm(cx);
-                                return;
-                            }
-                            TextInputKeyOutcome::Escaped => {
-                                cx.stop_propagation();
-                                self.dispatch_cancel(cx);
-                                return;
-                            }
-                        }
-                    }
-                }
-                JsDialogKeyOutcome::Focus(next) => {
-                    cx.stop_propagation();
-                    self.set_focused_target(next);
-                    cx.notify();
-                    return;
-                }
-                JsDialogKeyOutcome::ToggleSuppress => {
-                    cx.stop_propagation();
-                    if self.request.can_suppress {
-                        self.suppress_additional = !self.suppress_additional;
-                        cx.notify();
-                    }
-                    return;
-                }
-                JsDialogKeyOutcome::Confirm => {
-                    cx.stop_propagation();
-                    self.dispatch_confirm(cx);
-                    return;
-                }
-                JsDialogKeyOutcome::Cancel => {
-                    cx.stop_propagation();
-                    self.dispatch_cancel(cx);
-                    return;
-                }
-            }
+        ) && self.handle_dialog_key_outcome(outcome, event, &canonical, cx)
+        {
+            return;
         }
 
         if format_shortcut(ctrl, ks.modifiers.shift, ks.modifiers.alt, &ks.key).is_some() {
             cx.stop_propagation();
             if let Some(shortcut) = resolve_js_dialog_fallback_shortcut(
-                ctrl,
-                ks.modifiers.shift,
-                ks.modifiers.alt,
+                JsDialogKeyModifiers {
+                    ctrl_or_platform: ctrl,
+                    shift: ks.modifiers.shift,
+                    alt: ks.modifiers.alt,
+                },
                 &ks.key,
                 event.is_held,
             ) {
-                (self.callbacks.on_shortcut)(shortcut, cx);
+                (self.callbacks.shortcut)(shortcut, cx);
             }
         }
     }
-}
 
-impl Render for JsDialogView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.overlay.can_accept_input() && !self.focus_handle.is_focused(window) {
-            self.focus_handle.focus(window, cx);
+    fn render_message_section(&self) -> Option<impl IntoElement> {
+        if self.request.message.is_empty() || self.metrics.message_viewport_height_px <= 0.0 {
+            return None;
         }
-        let frame = self.overlay.step_in_render(window, cx);
-        let closing = !self.overlay.can_accept_input();
-        let show_focus = !closing && !self.chrome_focus_override;
         let p = self.palette;
-        let strings = self.language.strings();
-        let title = format_js_dialog_title(&self.request.origin_url, self.language);
-        let focused_target = self.focused_target;
-
-        let weak_key = cx.entity().downgrade();
-        let mut shell = DialogShell::new("js-dialog", self.focus_handle.clone(), title)
-            .body_gap(10.0)
-            .palette(p)
-            .phase(frame.phase)
-            .closing(closing)
-            .on_key_down(move |event: &KeyDownEvent, win, cx| {
-                let _ = weak_key.update(cx, |this, cx| {
-                    this.handle_key_down(event, win, cx);
-                });
-            });
-
-        if !self.request.message.is_empty() && self.metrics.message_viewport_height_px > 0.0 {
-            let mut paragraphs = div().w_full().flex().flex_col();
-            for raw_para in self.request.message.split('\n') {
-                let para = raw_para.strip_suffix('\r').unwrap_or(raw_para);
-                if para.is_empty() {
-                    paragraphs =
-                        paragraphs.child(div().w_full().h(px(JS_DIALOG_MESSAGE_LINE_HEIGHT_PX)));
-                } else {
-                    paragraphs = paragraphs.child(
-                        div()
-                            .w_full()
-                            .text_size(px(JS_DIALOG_MESSAGE_FONT_SIZE_PX))
-                            .line_height(px(JS_DIALOG_MESSAGE_LINE_HEIGHT_PX))
-                            .text_color(p.text_muted)
-                            .child(UiLabel::new(para.to_string())),
-                    );
-                }
+        let mut paragraphs = div().w_full().flex().flex_col();
+        for raw_para in self.request.message.split('\n') {
+            let para = raw_para.strip_suffix('\r').unwrap_or(raw_para);
+            if para.is_empty() {
+                paragraphs =
+                    paragraphs.child(div().w_full().h(px(JS_DIALOG_MESSAGE_LINE_HEIGHT_PX)));
+            } else {
+                paragraphs = paragraphs.child(
+                    div()
+                        .w_full()
+                        .text_size(px(JS_DIALOG_MESSAGE_FONT_SIZE_PX))
+                        .line_height(px(JS_DIALOG_MESSAGE_LINE_HEIGHT_PX))
+                        .text_color(p.text_muted)
+                        .child(UiLabel::new(para.to_string())),
+                );
             }
+        }
 
-            let msg_h = self.metrics.message_viewport_height_px;
-            if self.metrics.message_needs_scroll {
-                let gutter = if self.prefers_overlay_scrollbars {
-                    0.0
-                } else {
-                    FLUENT_SCROLLBAR_THICKNESS_PX + 4.0
-                };
-                let scroll_box = div()
+        let msg_h = self.metrics.message_viewport_height_px;
+        if self.metrics.message_needs_scroll {
+            let gutter = if self.prefers_overlay_scrollbars {
+                0.0
+            } else {
+                FLUENT_SCROLLBAR_THICKNESS_PX + 4.0
+            };
+            Some(
+                div()
                     .relative()
                     .w_full()
                     .h(px(msg_h))
@@ -703,32 +702,41 @@ impl Render for JsDialogView {
                         .smooth_scroll(self.msg_smooth_scroll.clone())
                         .overlay(self.prefers_overlay_scrollbars)
                         .palette(p),
-                    );
-                shell = shell.child(scroll_box);
-            } else {
-                shell = shell.child(
-                    div()
-                        .w_full()
-                        .h(px(msg_h))
-                        .overflow_hidden()
-                        .child(paragraphs),
-                );
-            }
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            Some(
+                div()
+                    .w_full()
+                    .h(px(msg_h))
+                    .overflow_hidden()
+                    .child(paragraphs)
+                    .into_any_element(),
+            )
         }
+    }
 
-        if let Some(ref ctrl) = self.prompt_ctrl {
-            let prompt_focused =
-                show_focus && focused_target == JsDialogFocusTarget::PromptInput && ctrl.focused;
-            let val: SharedString = ctrl.input.text().to_string().into();
-            let cursor = ctrl.input.cursor();
-            let selection = ctrl.input.selected_range();
-            let caret_at = ctrl.caret_active_at;
-            let line_cell = ctrl.shaped_line.clone();
-            let origin_cell = ctrl.text_origin_x.clone();
+    fn render_prompt_field(
+        &self,
+        show_focus: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let ctrl = self.prompt_ctrl.as_ref()?;
+        let p = self.palette;
+        let prompt_focused =
+            show_focus && self.focused_target == JsDialogFocusTarget::PromptInput && ctrl.focused;
+        let val: SharedString = ctrl.input.text().to_string().into();
+        let cursor = ctrl.input.cursor();
+        let selection = ctrl.input.selected_range();
+        let caret_at = ctrl.caret_active_at;
+        let line_cell = ctrl.shaped_line.clone();
+        let origin_cell = ctrl.text_origin_x.clone();
 
-            let weak_md = cx.entity().downgrade();
-            let weak_clr = cx.entity().downgrade();
-            let field = TextField::new("js-dialog-prompt-input", val)
+        let weak_md = cx.entity().downgrade();
+        let weak_clr = cx.entity().downgrade();
+        Some(
+            TextField::new("js-dialog-prompt-input", val)
                 .surface_control(true)
                 .focused(prompt_focused)
                 .cursor(cursor)
@@ -770,22 +778,51 @@ impl Render for JsDialogView {
                         }
                         cx.notify();
                     });
-                });
-            shell = shell.child(field);
-        }
+                }),
+        )
+    }
 
-        if self.request.can_suppress {
-            let checked = self.suppress_additional;
-            let checkbox_focused =
-                show_focus && focused_target == JsDialogFocusTarget::SuppressCheckbox;
-            let suppress_text = strings.js_dialog_suppress_additional;
-            let weak_cb = cx.entity().downgrade();
-            let weak_lbl = cx.entity().downgrade();
-            let checkbox = Checkbox::new("js-dialog-suppress-checkbox", checked)
-                .focused(checkbox_focused)
-                .palette(p)
+    fn render_suppress_checkbox_row(
+        &self,
+        show_focus: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if !self.request.can_suppress {
+            return None;
+        }
+        let p = self.palette;
+        let checked = self.suppress_additional;
+        let checkbox_focused =
+            show_focus && self.focused_target == JsDialogFocusTarget::SuppressCheckbox;
+        let suppress_text = self.language.strings().js_dialog_suppress_additional;
+        let weak_cb = cx.entity().downgrade();
+        let weak_lbl = cx.entity().downgrade();
+        let checkbox = Checkbox::new("js-dialog-suppress-checkbox", checked)
+            .focused(checkbox_focused)
+            .palette(p)
+            .on_click(move |_, _win, cx| {
+                let _ = weak_cb.update(cx, |this, cx| {
+                    if this.overlay.can_accept_input() {
+                        this.chrome_focus_override = false;
+                        this.set_focused_target(JsDialogFocusTarget::SuppressCheckbox);
+                        this.suppress_additional = !this.suppress_additional;
+                        cx.notify();
+                    }
+                });
+            });
+        let label = InteractiveMotion::new("js-dialog-suppress-label", move |lbl_frame| {
+            let blend = lbl_frame.hover.max(lbl_frame.active);
+            let color = lerp_hsla(p.text_primary, p.text_strong, blend);
+            let weak_click = weak_lbl.clone();
+            div()
+                .id("js-dialog-suppress-label")
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .text_color(color)
+                .cursor_default()
                 .on_click(move |_, _win, cx| {
-                    let _ = weak_cb.update(cx, |this, cx| {
+                    let _ = weak_click.update(cx, |this, cx| {
                         if this.overlay.can_accept_input() {
                             this.chrome_focus_override = false;
                             this.set_focused_target(JsDialogFocusTarget::SuppressCheckbox);
@@ -793,35 +830,15 @@ impl Render for JsDialogView {
                             cx.notify();
                         }
                     });
-                });
-            let label = InteractiveMotion::new("js-dialog-suppress-label", move |lbl_frame| {
-                let blend = lbl_frame.hover.max(lbl_frame.active);
-                let color = lerp_hsla(p.text_primary, p.text_strong, blend);
-                let weak_click = weak_lbl.clone();
-                div()
-                    .id("js-dialog-suppress-label")
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_size(px(13.0))
-                    .text_color(color)
-                    .cursor_default()
-                    .on_click(move |_, _win, cx| {
-                        let _ = weak_click.update(cx, |this, cx| {
-                            if this.overlay.can_accept_input() {
-                                this.chrome_focus_override = false;
-                                this.set_focused_target(JsDialogFocusTarget::SuppressCheckbox);
-                                this.suppress_additional = !this.suppress_additional;
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .child(UiLabel::new(suppress_text))
-            })
-            .active(checkbox_focused)
-            .pressable(false)
-            .hover_spring(Some(effects_fast_spring()))
-            .active_spring(Some(effects_fast_spring()));
-            let row = div()
+                })
+                .child(UiLabel::new(suppress_text))
+        })
+        .active(checkbox_focused)
+        .pressable(false)
+        .hover_spring(Some(effects_fast_spring()))
+        .active_spring(Some(effects_fast_spring()));
+        Some(
+            div()
                 .w_full()
                 .h(px(22.0))
                 .flex()
@@ -829,7 +846,120 @@ impl Render for JsDialogView {
                 .items_center()
                 .gap(px(8.0))
                 .child(checkbox)
-                .child(label);
+                .child(label),
+        )
+    }
+
+    fn render_drag_capture_layer(cx: &mut Context<Self>) -> impl IntoElement {
+        let weak_move = cx.entity().downgrade();
+        let weak_up = cx.entity().downgrade();
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .size(px(0.0))
+            .child(text_drag_capture_canvas(
+                move |ev, _win, cx| {
+                    let ex = f32::from(ev.position.x);
+                    let ey = f32::from(ev.position.y);
+                    if ev.pressed_button.is_none()
+                        && ex == crate::widgets::OFF_WINDOW_CURSOR_COORD
+                        && ey == crate::widgets::OFF_WINDOW_CURSOR_COORD
+                    {
+                        return;
+                    }
+                    let _ = weak_move.update(cx, |this, cx| {
+                        if let Some(ref mut ctrl) = this.prompt_ctrl {
+                            if ev.pressed_button == Some(MouseButton::Left) {
+                                if ctrl.handle_drag_move(ex, Instant::now()) {
+                                    cx.notify();
+                                }
+                            } else {
+                                ctrl.stop_dragging();
+                            }
+                        }
+                    });
+                },
+                move |_ev, _win, cx| {
+                    let _ = weak_up.update(cx, |this, _cx| {
+                        if let Some(ref mut ctrl) = this.prompt_ctrl {
+                            ctrl.stop_dragging();
+                        }
+                    });
+                },
+            ))
+    }
+    fn attach_prompt_drag_handlers(root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        root.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _win, cx| {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                if let Some(ref mut ctrl) = this.prompt_ctrl
+                    && ctrl.handle_drag_move(f32::from(ev.position.x), Instant::now())
+                {
+                    cx.notify();
+                }
+            } else if let Some(ref mut ctrl) = this.prompt_ctrl
+                && ctrl.is_dragging()
+            {
+                let ex = f32::from(ev.position.x);
+                let ey = f32::from(ev.position.y);
+                if ex != crate::widgets::OFF_WINDOW_CURSOR_COORD
+                    || ey != crate::widgets::OFF_WINDOW_CURSOR_COORD
+                {
+                    ctrl.stop_dragging();
+                }
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _win, _cx| {
+                if let Some(ref mut ctrl) = this.prompt_ctrl {
+                    ctrl.stop_dragging();
+                }
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _, _win, _cx| {
+                if let Some(ref mut ctrl) = this.prompt_ctrl {
+                    ctrl.stop_dragging();
+                }
+            }),
+        )
+    }
+}
+
+impl Render for JsDialogView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.overlay.can_accept_input() && !self.focus_handle.is_focused(window) {
+            self.focus_handle.focus(window, cx);
+        }
+        let frame = self.overlay.step_in_render(window, cx);
+        let closing = !self.overlay.can_accept_input();
+        let show_focus = !closing && !self.chrome_focus_override;
+        let p = self.palette;
+        let strings = self.language.strings();
+        let title = format_js_dialog_title(&self.request.origin_url, self.language);
+        let focused_target = self.focused_target;
+
+        let weak_key = cx.entity().downgrade();
+        let mut shell = DialogShell::new("js-dialog", self.focus_handle.clone(), title)
+            .body_gap(10.0)
+            .palette(p)
+            .phase(frame.phase)
+            .closing(closing)
+            .on_key_down(move |event: &KeyDownEvent, win, cx| {
+                let _ = weak_key.update(cx, |this, cx| {
+                    this.handle_key_down(event, win, cx);
+                });
+            });
+
+        if let Some(message) = self.render_message_section() {
+            shell = shell.child(message);
+        }
+        if let Some(field) = self.render_prompt_field(show_focus, cx) {
+            shell = shell.child(field);
+        }
+        if let Some(row) = self.render_suppress_checkbox_row(show_focus, cx) {
             shell = shell.child(row);
         }
 
@@ -859,82 +989,12 @@ impl Render for JsDialogView {
             .prompt_ctrl
             .as_ref()
             .is_some_and(TextInputController::is_dragging);
-        let mut root = div()
-            .relative()
-            .size_full()
-            .rounded(px(8.0))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _win, cx| {
-                if ev.pressed_button == Some(MouseButton::Left) {
-                    if let Some(ref mut ctrl) = this.prompt_ctrl
-                        && ctrl.handle_drag_move(f32::from(ev.position.x), Instant::now())
-                    {
-                        cx.notify();
-                    }
-                } else if let Some(ref mut ctrl) = this.prompt_ctrl
-                    && ctrl.is_dragging()
-                {
-                    let ex = f32::from(ev.position.x);
-                    let ey = f32::from(ev.position.y);
-                    if ex != crate::widgets::OFF_WINDOW_CURSOR_COORD
-                        || ey != crate::widgets::OFF_WINDOW_CURSOR_COORD
-                    {
-                        ctrl.stop_dragging();
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _win, _cx| {
-                    if let Some(ref mut ctrl) = this.prompt_ctrl {
-                        ctrl.stop_dragging();
-                    }
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _win, _cx| {
-                    if let Some(ref mut ctrl) = this.prompt_ctrl {
-                        ctrl.stop_dragging();
-                    }
-                }),
-            )
-            .child(shell);
+        let mut root =
+            Self::attach_prompt_drag_handlers(div().relative().size_full().rounded(px(8.0)), cx)
+                .child(shell);
 
         if prompt_dragging {
-            let weak_move = cx.entity().downgrade();
-            let weak_up = cx.entity().downgrade();
-            root = root.child(div().absolute().left_0().top_0().size(px(0.0)).child(
-                text_drag_capture_canvas(
-                    move |ev, _win, cx| {
-                        let ex = f32::from(ev.position.x);
-                        let ey = f32::from(ev.position.y);
-                        if ev.pressed_button.is_none()
-                            && ex == crate::widgets::OFF_WINDOW_CURSOR_COORD
-                            && ey == crate::widgets::OFF_WINDOW_CURSOR_COORD
-                        {
-                            return;
-                        }
-                        let _ = weak_move.update(cx, |this, cx| {
-                            if let Some(ref mut ctrl) = this.prompt_ctrl {
-                                if ev.pressed_button == Some(MouseButton::Left) {
-                                    if ctrl.handle_drag_move(ex, Instant::now()) {
-                                        cx.notify();
-                                    }
-                                } else {
-                                    ctrl.stop_dragging();
-                                }
-                            }
-                        });
-                    },
-                    move |_ev, _win, cx| {
-                        let _ = weak_up.update(cx, |this, _cx| {
-                            if let Some(ref mut ctrl) = this.prompt_ctrl {
-                                ctrl.stop_dragging();
-                            }
-                        });
-                    },
-                ),
-            ));
+            root = root.child(Self::render_drag_capture_layer(cx));
         }
 
         root

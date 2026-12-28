@@ -14,12 +14,14 @@ use crate::motion::{CollapseMotionState, InteractiveMotion, apply_press_tint, le
 pub const DISCLOSURE_CARD_OUTER_RADIUS_PX: f32 = 10.0;
 pub const DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX: f32 = 9.0;
 
+#[must_use]
 pub fn disclosure_header_corner_radii_for_body_height(body_height_px: f32) -> (f32, f32, f32, f32) {
     let r = DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX;
     let bottom = (r - body_height_px.max(0.0)).clamp(0.0, r);
     (r, r, bottom, bottom)
 }
 
+#[must_use]
 pub fn disclosure_divider_docking_metrics(body_height_px: f32) -> (f32, f32) {
     let r = DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX;
     let h = body_height_px.max(0.0);
@@ -33,6 +35,7 @@ pub fn disclosure_divider_docking_metrics(body_height_px: f32) -> (f32, f32) {
     (inset_px, opacity)
 }
 
+#[must_use]
 pub fn disclosure_header_corner_radii_px(expanded: bool) -> (f32, f32, f32, f32) {
     disclosure_header_corner_radii_for_body_height(if expanded {
         DISCLOSURE_CARD_HEADER_INNER_RADIUS_PX
@@ -41,6 +44,7 @@ pub fn disclosure_header_corner_radii_px(expanded: bool) -> (f32, f32, f32, f32)
     })
 }
 
+#[must_use]
 pub fn disclosure_header_fill(
     palette: UiPalette,
     hover: f32,
@@ -129,6 +133,7 @@ impl Element for BoundsProbe {
 
 /// Critically damped vertical height + opacity spring container that smoothly expands (`0 -> H`)
 /// and collapses (`H -> 0`) arbitrary content without mounting children when settled closed.
+#[must_use]
 pub struct AnimatedCollapse {
     id: ElementId,
     open: bool,
@@ -318,6 +323,7 @@ impl Element for AnimatedCollapse {
 
 /// Critically damped horizontal width + opacity spring container for inline action controls
 /// (such as per-row shortcut `↻` reset buttons and `"Press keys..."` append chips).
+#[must_use]
 pub struct AnimatedHorizontalReveal {
     id: ElementId,
     open: bool,
@@ -497,6 +503,7 @@ impl Element for AnimatedHorizontalReveal {
     }
 }
 
+#[must_use]
 pub struct DisclosureCard {
     id: ElementId,
     title: SharedString,
@@ -555,6 +562,175 @@ struct DisclosureCardElementState {
     collapse: CollapseMotionState,
     divider_height_cell: Rc<Cell<f32>>,
     body_height_cell: Rc<Cell<Option<f32>>>,
+}
+
+struct DisclosureHeaderSpec {
+    header_id: ElementId,
+    title: SharedString,
+    badge: Option<SharedString>,
+    phase: f32,
+    radii: (f32, f32, f32, f32),
+    palette: UiPalette,
+}
+
+impl DisclosureHeaderSpec {
+    fn build<F>(self, on_toggle: Option<F>) -> impl IntoElement
+    where
+        F: Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    {
+        let Self {
+            header_id,
+            title,
+            badge,
+            phase,
+            radii: (tl, tr, br, bl),
+            palette: p,
+        } = self;
+
+        InteractiveMotion::new(header_id.clone(), move |frame| {
+            let header_bg = disclosure_header_fill(p, frame.hover, phase, frame.press);
+            let chevron_color = lerp_hsla(p.text_secondary, p.text_strong, frame.hover);
+            let chevron_angle = phase * std::f32::consts::PI;
+
+            let mut row = div()
+                .id(header_id)
+                .w_full()
+                .px(px(16.0))
+                .py(px(13.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .rounded_tl(px(tl))
+                .rounded_tr(px(tr))
+                .rounded_br(px(br))
+                .rounded_bl(px(bl))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(15.0))
+                        .line_height(px(22.0))
+                        .text_color(p.text_strong)
+                        .child(title),
+                );
+
+            if let Some(bg_color) = header_bg {
+                row = row.bg(bg_color);
+            }
+
+            if let Some(badge_str) = badge {
+                row = row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(p.control_bg)
+                        .border_1()
+                        .border_color(p.control_border)
+                        .text_size(px(14.0))
+                        .line_height(px(20.0))
+                        .text_color(p.text_secondary)
+                        .child(badge_str),
+                );
+            }
+
+            row = row.child(
+                VectorIcon::new(IconGlyph::ChevronDown)
+                    .size(16.0)
+                    .color(chevron_color)
+                    .rotate(chevron_angle),
+            );
+
+            if let Some(handler) = on_toggle {
+                row = row.on_click(handler);
+            }
+            row
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DisclosureBodySpec {
+    div_inset_px: f32,
+    div_opacity: f32,
+    settled: bool,
+    content_opacity: f32,
+    explicit_extent_px: Option<f32>,
+    slide_offset_px: f32,
+}
+
+impl DisclosureCardElementState {
+    fn build_body(&self, body: AnyElement, spec: DisclosureBodySpec, p: &UiPalette) -> AnyElement {
+        let divider_wrap = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(spec.div_inset_px))
+            .opacity(spec.div_opacity)
+            .child(Divider::dialog().palette(*p));
+        let div_h_probe = self.divider_height_cell.clone();
+        let probed_divider = BoundsProbe::new(divider_wrap, move |b| {
+            let dh = f32::from(b.size.height);
+            if dh > 0.1 {
+                div_h_probe.set(dh);
+            }
+        });
+
+        let mut content_div = div().w_full().flex_shrink_0().p(px(16.0)).child(body);
+        if !spec.settled {
+            content_div = content_div.opacity(spec.content_opacity);
+        }
+
+        let cell_probe = self.body_height_cell.clone();
+        let div_h_for_total = self.divider_height_cell.clone();
+        let probed_content = BoundsProbe::new(content_div, move |b| {
+            let ch = f32::from(b.size.height);
+            if ch > 0.5 {
+                cell_probe.set(Some(div_h_for_total.get() + ch));
+            }
+        });
+
+        if let Some(h_px) = spec.explicit_extent_px {
+            let shifted_content = if spec.slide_offset_px > 0.01 {
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .mt(px(-spec.slide_offset_px))
+                            .child(probed_content),
+                    )
+                    .into_any_element()
+            } else {
+                probed_content.into_any_element()
+            };
+            div()
+                .w_full()
+                .h(px(h_px))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(probed_divider)
+                .child(shifted_content)
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .child(probed_divider)
+                .child(probed_content)
+                .into_any_element()
+        }
+    }
 }
 
 impl Element for DisclosureCard {
@@ -620,73 +796,19 @@ impl Element for DisclosureCard {
                 };
 
                 let border_color = lerp_hsla(p.card_border, p.card_hover_border, phase);
-                let (tl, tr, br, bl) =
-                    disclosure_header_corner_radii_for_body_height(current_body_height_px);
+                let radii = disclosure_header_corner_radii_for_body_height(current_body_height_px);
                 let (div_inset_px, div_opacity) =
                     disclosure_divider_docking_metrics(current_body_height_px);
 
-                let header = InteractiveMotion::new(header_id.clone(), move |frame| {
-                    let header_bg = disclosure_header_fill(p, frame.hover, phase, frame.press);
-                    let chevron_color = lerp_hsla(p.text_secondary, p.text_strong, frame.hover);
-                    let chevron_angle = phase * std::f32::consts::PI;
-
-                    let mut row = div()
-                        .id(header_id)
-                        .w_full()
-                        .px(px(16.0))
-                        .py(px(13.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .rounded_tl(px(tl))
-                        .rounded_tr(px(tr))
-                        .rounded_br(px(br))
-                        .rounded_bl(px(bl))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(15.0))
-                                .line_height(px(22.0))
-                                .text_color(p.text_strong)
-                                .child(title),
-                        );
-
-                    if let Some(bg_color) = header_bg {
-                        row = row.bg(bg_color);
-                    }
-
-                    if let Some(badge_str) = badge {
-                        row = row.child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(p.control_bg)
-                                .border_1()
-                                .border_color(p.control_border)
-                                .text_size(px(14.0))
-                                .line_height(px(20.0))
-                                .text_color(p.text_secondary)
-                                .child(badge_str),
-                        );
-                    }
-
-                    row = row.child(
-                        VectorIcon::new(IconGlyph::ChevronDown)
-                            .size(16.0)
-                            .color(chevron_color)
-                            .rotate(chevron_angle),
-                    );
-
-                    if let Some(handler) = on_toggle {
-                        row = row.on_click(handler);
-                    }
-                    row
-                });
+                let header = DisclosureHeaderSpec {
+                    header_id,
+                    title,
+                    badge,
+                    phase,
+                    radii,
+                    palette: p,
+                }
+                .build(on_toggle);
 
                 let mut card = div()
                     .id(base_id)
@@ -703,73 +825,18 @@ impl Element for DisclosureCard {
                 if collapse_frame.should_render
                     && let Some(body_fn) = body_builder
                 {
-                    let divider_wrap = div()
-                        .w_full()
-                        .flex_shrink_0()
-                        .px(px(div_inset_px))
-                        .opacity(div_opacity)
-                        .child(Divider::dialog().palette(p));
-                    let div_h_probe = st.divider_height_cell.clone();
-                    let probed_divider = BoundsProbe::new(divider_wrap, move |b| {
-                        let dh = f32::from(b.size.height);
-                        if dh > 0.1 {
-                            div_h_probe.set(dh);
-                        }
-                    });
-
-                    let mut content_div =
-                        div().w_full().flex_shrink_0().p(px(16.0)).child(body_fn());
-                    if !collapse_frame.settled {
-                        content_div = content_div.opacity(collapse_frame.content_opacity);
-                    }
-
-                    let cell_probe = st.body_height_cell.clone();
-                    let div_h_for_total = st.divider_height_cell.clone();
-                    let probed_content = BoundsProbe::new(content_div, move |b| {
-                        let ch = f32::from(b.size.height);
-                        if ch > 0.5 {
-                            cell_probe.set(Some(div_h_for_total.get() + ch));
-                        }
-                    });
-
-                    let body_el = if let Some(h_px) = collapse_frame.explicit_extent_px {
-                        let shifted_content = if collapse_frame.slide_offset_px > 0.01 {
-                            div()
-                                .w_full()
-                                .flex_shrink_0()
-                                .flex()
-                                .flex_col()
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex_shrink_0()
-                                        .mt(px(-collapse_frame.slide_offset_px))
-                                        .child(probed_content),
-                                )
-                                .into_any_element()
-                        } else {
-                            probed_content.into_any_element()
-                        };
-                        div()
-                            .w_full()
-                            .h(px(h_px))
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .child(probed_divider)
-                            .child(shifted_content)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .child(probed_divider)
-                            .child(probed_content)
-                            .into_any_element()
-                    };
+                    let body_el = st.build_body(
+                        body_fn(),
+                        DisclosureBodySpec {
+                            div_inset_px,
+                            div_opacity,
+                            settled: collapse_frame.settled,
+                            content_opacity: collapse_frame.content_opacity,
+                            explicit_extent_px: collapse_frame.explicit_extent_px,
+                            slide_offset_px: collapse_frame.slide_offset_px,
+                        },
+                        &p,
+                    );
                     card = card.child(body_el);
                 }
 

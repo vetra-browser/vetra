@@ -23,6 +23,7 @@ impl SitePermissionGroup {
         Self::ContentAndAdvanced,
     ];
 
+    #[must_use]
     pub const fn id_suffix(self) -> &'static str {
         match self {
             Self::DevicesAndPrivacy => "devices",
@@ -32,6 +33,7 @@ impl SitePermissionGroup {
         }
     }
 
+    #[must_use]
     pub const fn title(self, language: Language) -> &'static str {
         let s = language.strings();
         match self {
@@ -141,6 +143,7 @@ impl SitePermission {
         Self::ArSession,
     ];
 
+    #[must_use]
     pub const fn group(self) -> SitePermissionGroup {
         match self {
             Self::Geolocation
@@ -190,6 +193,7 @@ impl SitePermission {
     }
 
     /// Chromium / Vetra factory default when the user has not customized this category.
+    #[must_use]
     pub const fn factory_default(self) -> PermissionDecision {
         match self {
             Self::Sound
@@ -238,6 +242,7 @@ impl SitePermission {
     }
 
     /// Valid choices for the global default policy of this category.
+    #[must_use]
     pub const fn default_choices(self) -> &'static [PermissionDecision] {
         match self.factory_default() {
             PermissionDecision::Ask => &[PermissionDecision::Ask, PermissionDecision::Block],
@@ -247,6 +252,7 @@ impl SitePermission {
     }
 
     /// Valid explicit per-site override choices (in addition to inheriting the global default).
+    #[must_use]
     pub const fn site_override_choices(self) -> &'static [PermissionDecision] {
         if matches!(self, Self::ScreenCapture) {
             return &[PermissionDecision::Ask, PermissionDecision::Block];
@@ -271,6 +277,7 @@ impl SitePermission {
 
     /// Whether a permanent per-site "Allow" rule is allowed to be persisted.
     /// Screen capture and device-chooser guards never persist blanket Allow.
+    #[must_use]
     pub const fn is_persistable_allow(self) -> bool {
         !matches!(
             self,
@@ -283,6 +290,7 @@ impl SitePermission {
         )
     }
 
+    #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::Geolocation => "geolocation",
@@ -328,6 +336,7 @@ impl SitePermission {
         }
     }
 
+    #[must_use]
     pub fn from_config_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "geolocation" | "location" => Some(Self::Geolocation),
@@ -378,6 +387,7 @@ impl SitePermission {
         }
     }
 
+    #[must_use]
     pub const fn label(self, language: Language) -> &'static str {
         let s = language.strings();
         match self {
@@ -435,6 +445,7 @@ pub enum PermissionDecision {
 }
 
 impl PermissionDecision {
+    #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::Ask => "ask",
@@ -443,6 +454,7 @@ impl PermissionDecision {
         }
     }
 
+    #[must_use]
     pub fn from_config_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "ask" | "default" => Some(Self::Ask),
@@ -452,6 +464,7 @@ impl PermissionDecision {
         }
     }
 
+    #[must_use]
     pub const fn label(self, language: Language) -> &'static str {
         let s = language.strings();
         match self {
@@ -472,6 +485,7 @@ pub enum DefaultPermissionPolicy {
 }
 
 impl DefaultPermissionPolicy {
+    #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::Ask => "ask",
@@ -480,6 +494,7 @@ impl DefaultPermissionPolicy {
         }
     }
 
+    #[must_use]
     pub fn from_config_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "ask" | "default" => Some(Self::Ask),
@@ -489,6 +504,7 @@ impl DefaultPermissionPolicy {
         }
     }
 
+    #[must_use]
     pub const fn to_decision(self) -> PermissionDecision {
         match self {
             Self::Ask => PermissionDecision::Ask,
@@ -497,6 +513,7 @@ impl DefaultPermissionPolicy {
         }
     }
 
+    #[must_use]
     pub const fn from_decision(decision: PermissionDecision) -> Self {
         match decision {
             PermissionDecision::Ask => Self::Ask,
@@ -579,10 +596,7 @@ pub fn parse_user_site_origin(raw: &str) -> Option<String> {
     let lower = trimmed.to_ascii_lowercase();
     let host_part = lower.split(['/', '?', '#']).next().unwrap_or("");
     let host_only = if host_part.starts_with('[') {
-        host_part
-            .find(']')
-            .map(|i| &host_part[..=i])
-            .unwrap_or(host_part)
+        host_part.find(']').map_or(host_part, |i| &host_part[..=i])
     } else {
         host_part.split(':').next().unwrap_or(host_part)
     };
@@ -597,6 +611,7 @@ pub fn parse_user_site_origin(raw: &str) -> Option<String> {
 /// Formats a normalized permission origin for UI display using Vetra's IDN homograph guard.
 /// Standard `https://` origins display just the host (e.g. `developer.mozilla.org`), while
 /// insecure `http://` origins keep their scheme visible.
+#[must_use]
 pub fn format_permission_origin_for_display(origin: &str) -> String {
     let normalized =
         normalize_permission_origin(origin).unwrap_or_else(|| origin.trim().to_string());
@@ -610,6 +625,7 @@ pub fn format_permission_origin_for_display(origin: &str) -> String {
 
 /// Formats a list of requested permissions as a natural localized phrase (e.g.
 /// `"Camera and Microphone"` / `"Камера и микрофон"`).
+#[must_use]
 pub fn format_permission_list(permissions: &[SitePermission], language: Language) -> String {
     let labels: Vec<&str> = permissions.iter().map(|p| p.label(language)).collect();
     match labels.as_slice() {
@@ -657,6 +673,7 @@ impl Default for SitePermissions {
 }
 
 impl SitePermissions {
+    #[must_use]
     pub fn default_zoom(&self) -> u16 {
         clamp_page_zoom_percent(self.default_zoom_percent)
     }
@@ -680,6 +697,7 @@ impl SitePermissions {
             .map(clamp_page_zoom_percent)
     }
 
+    #[must_use]
     pub fn effective_zoom_percent(&self, origin: Option<&str>) -> u16 {
         origin
             .and_then(|o| self.site_zoom_override(o))
@@ -712,10 +730,12 @@ impl SitePermissions {
         self.set_site_zoom_override(origin, None)
     }
 
+    #[must_use]
     pub fn has_any_site_rules(&self) -> bool {
         !self.sites.is_empty() || !self.site_zoom.is_empty()
     }
 
+    #[must_use]
     pub fn all_site_origins(&self) -> BTreeSet<String> {
         let mut out: BTreeSet<String> = self.sites.keys().cloned().collect();
         for origin in self.site_zoom.keys() {
@@ -724,6 +744,7 @@ impl SitePermissions {
         out
     }
 
+    #[must_use]
     pub fn default_policy(&self, permission: SitePermission) -> DefaultPermissionPolicy {
         self.defaults
             .get(&permission)
@@ -731,10 +752,12 @@ impl SitePermissions {
             .unwrap_or_else(|| DefaultPermissionPolicy::from_decision(permission.factory_default()))
     }
 
+    #[must_use]
     pub fn has_custom_defaults(&self) -> bool {
         !self.defaults.is_empty() || self.default_zoom() != DEFAULT_PAGE_ZOOM_PERCENT
     }
 
+    #[must_use]
     pub fn custom_defaults_count_in_group(&self, group: SitePermissionGroup) -> usize {
         self.defaults
             .keys()
@@ -772,6 +795,7 @@ impl SitePermissions {
         reset
     }
 
+    #[must_use]
     pub fn site_override(
         &self,
         origin: &str,
@@ -781,6 +805,7 @@ impl SitePermissions {
         self.sites.get(&key)?.get(&permission).copied()
     }
 
+    #[must_use]
     pub fn effective_decision(
         &self,
         origin: &str,
@@ -797,6 +822,7 @@ impl SitePermissions {
 
     /// Evaluates whether a prompt for `permissions` on `origin` can be answered automatically
     /// from stored rules (`Some(Allow)` / `Some(Block)`), or needs user confirmation (`None`).
+    #[must_use]
     pub fn resolve_prompt(
         &self,
         origin: &str,
@@ -887,6 +913,7 @@ impl SitePermissions {
         true
     }
 
+    #[must_use]
     pub fn load_from_file(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(content) => Self::parse(&content),
@@ -894,10 +921,16 @@ impl SitePermissions {
         }
     }
 
+    /// Persists site permissions and per-origin zoom settings atomically to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing the permissions file to `path` fails.
     pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
         write_atomic(path, self.serialize(), "permissions.cfg.tmp")
     }
 
+    #[must_use]
     pub fn parse(content: &str) -> Self {
         let mut out = Self::default();
         for raw_line in content.lines() {
@@ -958,6 +991,7 @@ impl SitePermissions {
         out
     }
 
+    #[must_use]
     pub fn serialize(&self) -> String {
         use std::fmt::Write as _;
         let mut out = String::from("# Vetra site permissions\n");

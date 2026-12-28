@@ -191,11 +191,11 @@ impl ViewportTransitionGuard {
             self.awaiting_window_size = None;
             return None;
         }
-        if current_window_size != monitor_size {
+        if current_window_size == monitor_size {
+            self.awaiting_window_size = None;
+        } else {
             self.awaiting_window_size =
                 Some((monitor_size, now + WINDOW_VIEWPORT_TRANSITION_TIMEOUT));
-        } else {
-            self.awaiting_window_size = None;
         }
         Some(ViewportRect {
             x: 0,
@@ -243,8 +243,8 @@ pub(crate) fn window_physical_size(window: &Window) -> (u32, u32) {
     let scale = window.scale_factor();
     let vp = window.viewport_size();
     (
-        (f32::from(vp.width) * scale).max(1.0).round() as u32,
-        (f32::from(vp.height) * scale).max(1.0).round() as u32,
+        vetra_core::num::f32_to_u32((f32::from(vp.width) * scale).max(1.0).round()),
+        vetra_core::num::f32_to_u32((f32::from(vp.height) * scale).max(1.0).round()),
     )
 }
 
@@ -252,8 +252,8 @@ pub(crate) fn window_monitor_physical_size(window: &Window, cx: &App) -> Option<
     let display = window.display(cx)?;
     let scale = window.scale_factor();
     let bounds = display.bounds();
-    let w = (f32::from(bounds.size.width) * scale).round() as u32;
-    let h = (f32::from(bounds.size.height) * scale).round() as u32;
+    let w = vetra_core::num::f32_to_u32((f32::from(bounds.size.width) * scale).round());
+    let h = vetra_core::num::f32_to_u32((f32::from(bounds.size.height) * scale).round());
     (w > 0 && h > 0).then_some((w, h))
 }
 
@@ -376,8 +376,8 @@ pub(crate) fn resolve_initial_window_placement(
         };
     }
 
-    let saved_cx = win.x + win.width * 0.5;
-    let saved_cy = win.y + win.height * 0.5;
+    let saved_center_x = win.x + win.width * 0.5;
+    let saved_center_y = win.y + win.height * 0.5;
     let matched_by_uuid = win
         .display_uuid
         .as_deref()
@@ -388,7 +388,7 @@ pub(crate) fn resolve_initial_window_placement(
             let top = d.bounds.origin.y.as_f32();
             let right = left + d.bounds.size.width.as_f32();
             let bottom = top + d.bounds.size.height.as_f32();
-            (left..right).contains(&saved_cx) && (top..bottom).contains(&saved_cy)
+            (left..right).contains(&saved_center_x) && (top..bottom).contains(&saved_center_y)
         })
     });
     let matched_same_display = matched_by_center.is_some();
@@ -414,10 +414,10 @@ pub(crate) fn resolve_initial_window_placement(
     let work_w = target.visible_bounds.size.width.as_f32().max(1.0);
     let work_h = target.visible_bounds.size.height.as_f32().max(1.0);
 
-    let min_w = MIN_SAVED_WINDOW_WIDTH.min(work_w);
-    let min_h = MIN_SAVED_WINDOW_HEIGHT.min(work_h);
-    let w = win.width.clamp(min_w, work_w);
-    let h = win.height.clamp(min_h, work_h);
+    let min_width = MIN_SAVED_WINDOW_WIDTH.min(work_w);
+    let min_height = MIN_SAVED_WINDOW_HEIGHT.min(work_h);
+    let w = win.width.clamp(min_width, work_w);
+    let h = win.height.clamp(min_height, work_h);
 
     let clamp_into_work = |raw_x: f32, raw_y: f32| -> (f32, f32) {
         let max_x = (work_left + work_w - w).max(work_left);
@@ -425,9 +425,7 @@ pub(crate) fn resolve_initial_window_placement(
         (raw_x.clamp(work_left, max_x), raw_y.clamp(work_top, max_y))
     };
 
-    let (x, y) = if !matched_same_display {
-        clamp_into_work(win.x, win.y)
-    } else {
+    let (x, y) = if matched_same_display {
         let max_titlebar_y = (work_top + work_h - TITLEBAR_VISIBLE_FLOOR_PX).max(work_top);
         let candidate_x = win.x;
         let candidate_y = win.y.clamp(work_top, max_titlebar_y);
@@ -444,6 +442,8 @@ pub(crate) fn resolve_initial_window_placement(
         } else {
             clamp_into_work(candidate_x, candidate_y)
         }
+    } else {
+        clamp_into_work(win.x, win.y)
     };
 
     ResolvedInitialWindow {
@@ -566,14 +566,28 @@ pub(crate) struct PreFullscreenGeometry {
     pub(crate) monitor_rect: PhysicalRect,
 }
 
-pub(crate) fn browser_window_options(
-    resolved_initial_window: ResolvedInitialWindow,
-    system_window_frame: bool,
-    background_test: bool,
-    focus_window: bool,
-    defer_show: bool,
-    title: impl Into<SharedString>,
-) -> WindowOptions {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent initial browser window creation flags"
+)]
+pub(crate) struct BrowserWindowOptionsSpec {
+    pub(crate) resolved_initial_window: ResolvedInitialWindow,
+    pub(crate) system_window_frame: bool,
+    pub(crate) background_test: bool,
+    pub(crate) focus_window: bool,
+    pub(crate) defer_show: bool,
+    pub(crate) title: SharedString,
+}
+
+pub(crate) fn browser_window_options(spec: BrowserWindowOptionsSpec) -> WindowOptions {
+    let BrowserWindowOptionsSpec {
+        resolved_initial_window,
+        system_window_frame,
+        background_test,
+        focus_window,
+        defer_show,
+        title,
+    } = spec;
     let initial_window_bounds = resolved_initial_window.window_bounds;
     let open_maximized = matches!(initial_window_bounds, WindowBounds::Maximized(_));
     let open_minimized = resolved_initial_window.minimized;
@@ -588,7 +602,7 @@ pub(crate) fn browser_window_options(
         window_bounds: Some(initial_window_bounds),
         display_id: resolved_initial_window.display_id,
         titlebar: Some(TitlebarOptions {
-            title: Some(title.into()),
+            title: Some(title),
             appears_transparent: !system_window_frame,
             ..Default::default()
         }),

@@ -115,7 +115,7 @@ fn notify_windows_taskbar_fullscreen_hwnd(
                     std::ptr::null_mut(),
                     CLSCTX_INPROC_SERVER,
                     &IID_ITASKBAR_LIST2,
-                    &mut raw_ptr,
+                    &raw mut raw_ptr,
                 );
                 if hr < 0 || raw_ptr.is_null() {
                     return;
@@ -172,12 +172,16 @@ pub(crate) fn finalize_win32_fullscreen_transition(
                 // window was maximized beforehand; clear it while fullscreen so Windows Shell
                 // treats the window as a true full-monitor surface rather than a maximized frame.
                 let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                if (style & (WS_MAXIMIZE as isize)) != 0 {
-                    let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_MAXIMIZE as isize));
+                if (style & vetra_core::num::u32_to_isize(WS_MAXIMIZE)) != 0 {
+                    let _ = SetWindowLongPtrW(
+                        hwnd,
+                        GWL_STYLE,
+                        style & !vetra_core::num::u32_to_isize(WS_MAXIMIZE),
+                    );
                     let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                     let mut info: MONITORINFO = std::mem::zeroed();
-                    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                    if GetMonitorInfoW(monitor, &mut info) != 0 {
+                    info.cbSize = vetra_core::num::usize_to_u32(std::mem::size_of::<MONITORINFO>());
+                    if GetMonitorInfoW(monitor, &raw mut info) != 0 {
                         let rc = info.rcMonitor;
                         let monitor_w = rc.right - rc.left;
                         let monitor_h = rc.bottom - rc.top;
@@ -187,7 +191,7 @@ pub(crate) fn finalize_win32_fullscreen_transition(
                             right: 0,
                             bottom: 0,
                         };
-                        let already_sized = GetClientRect(hwnd, &mut client_rc) != 0
+                        let already_sized = GetClientRect(hwnd, &raw mut client_rc) != 0
                             && (client_rc.right - client_rc.left) == monitor_w
                             && (client_rc.bottom - client_rc.top) == monitor_h;
                         let flags = if already_sized {
@@ -249,7 +253,7 @@ pub(crate) fn apply_background_test_window_fullscreen(
                     right: 0,
                     bottom: 0,
                 };
-                if GetWindowRect(hwnd, &mut rc) != 0 {
+                if GetWindowRect(hwnd, &raw mut rc) != 0 {
                     saved_slot
                         .lock()
                         .expect("background test fullscreen placement lock")
@@ -263,16 +267,18 @@ pub(crate) fn apply_background_test_window_fullscreen(
                 }
                 let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
                 let mut info: MONITORINFO = std::mem::zeroed();
-                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                if GetMonitorInfoW(monitor, &mut info) != 0 {
+                info.cbSize = vetra_core::num::usize_to_u32(std::mem::size_of::<MONITORINFO>());
+                if GetMonitorInfoW(monitor, &raw mut info) != 0 {
                     let monitor_w = info.rcMonitor.right - info.rcMonitor.left;
                     let monitor_h = info.rcMonitor.bottom - info.rcMonitor.top;
-                    let strip_mask = (WS_CAPTION
-                        | WS_THICKFRAME
-                        | WS_SYSMENU
-                        | WS_MINIMIZEBOX
-                        | WS_MAXIMIZEBOX
-                        | WS_MAXIMIZE) as isize;
+                    let strip_mask = vetra_core::num::u32_to_isize(
+                        WS_CAPTION
+                            | WS_THICKFRAME
+                            | WS_SYSMENU
+                            | WS_MINIMIZEBOX
+                            | WS_MAXIMIZEBOX
+                            | WS_MAXIMIZE,
+                    );
                     let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style & !strip_mask);
                     let _ = SetWindowPos(
                         hwnd,
@@ -327,11 +333,11 @@ pub(crate) fn show_window_in_background_test_mode(hwnd_raw: usize) {
                 return;
             }
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let new_ex_style = (ex_style & !(WS_EX_APPWINDOW as isize))
-                | (WS_EX_TOOLWINDOW as isize)
-                | (WS_EX_NOACTIVATE as isize);
+            let new_ex_style = (ex_style & !vetra_core::num::u32_to_isize(WS_EX_APPWINDOW))
+                | vetra_core::num::u32_to_isize(WS_EX_TOOLWINDOW)
+                | vetra_core::num::u32_to_isize(WS_EX_NOACTIVATE);
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
-            let slot = ((std::process::id() / 4) % 64) as i32;
+            let slot = ((std::process::id() / 4) % 64).cast_signed();
             let tile_x = -31_000 + (slot % 8) * 2_800;
             let tile_y = -31_000 + (slot / 8) * 1_700;
             let _ = SetWindowPos(
@@ -384,8 +390,8 @@ pub(crate) fn set_window_cloaked(hwnd_raw: usize, cloaked: bool) {
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_CLOAK as u32,
-                    &value as *const u32 as *const core::ffi::c_void,
-                    std::mem::size_of::<u32>() as u32,
+                    (&raw const value).cast::<core::ffi::c_void>(),
+                    vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
                 );
             }
         }
@@ -416,8 +422,8 @@ unsafe fn compute_win32_outer_rect(
         bottom: 0,
     };
     unsafe {
-        let _ = GetWindowRect(hwnd, &mut win_rc);
-        let _ = GetClientRect(hwnd, &mut client_rc);
+        let _ = GetWindowRect(hwnd, &raw mut win_rc);
+        let _ = GetClientRect(hwnd, &raw mut client_rc);
     }
     let border_w = ((win_rc.right - win_rc.left) - (client_rc.right - client_rc.left)).max(0);
     let border_h = ((win_rc.bottom - win_rc.top) - (client_rc.bottom - client_rc.top)).max(0);
@@ -429,10 +435,10 @@ unsafe fn compute_win32_outer_rect(
     } else {
         1.0
     };
-    let client_x = (bounds.origin.x.as_f32() * s).round() as i32;
-    let client_y = (bounds.origin.y.as_f32() * s).round() as i32;
-    let client_w = (bounds.size.width.as_f32() * s).round().max(1.0) as i32;
-    let client_h = (bounds.size.height.as_f32() * s).round().max(1.0) as i32;
+    let client_x = vetra_core::num::f32_to_i32((bounds.origin.x.as_f32() * s).round());
+    let client_y = vetra_core::num::f32_to_i32((bounds.origin.y.as_f32() * s).round());
+    let client_w = vetra_core::num::f32_to_i32((bounds.size.width.as_f32() * s).round().max(1.0));
+    let client_h = vetra_core::num::f32_to_i32((bounds.size.height.as_f32() * s).round().max(1.0));
     let outer_x = client_x - left_off;
     let outer_y = client_y - top_off;
     RECT {
@@ -469,19 +475,19 @@ pub(crate) fn ensure_initial_window_maximized(
                     right: 0,
                     bottom: 0,
                 };
-                let _ = GetWindowRect(hwnd, &mut before);
+                let _ = GetWindowRect(hwnd, &raw mut before);
                 let normal_rc =
                     compute_win32_outer_rect(hwnd, resolved_bounds.get_bounds(), scale_factor);
                 let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
-                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                wp.length = vetra_core::num::usize_to_u32(std::mem::size_of::<WINDOWPLACEMENT>());
                 let mut ok = 0;
-                if GetWindowPlacement(hwnd, &mut wp) != 0 {
+                if GetWindowPlacement(hwnd, &raw mut wp) != 0 {
                     if !was_zoomed {
                         wp.rcNormalPosition = normal_rc;
                     }
                     wp.flags = 0;
                     wp.showCmd = SW_SHOWMAXIMIZED as u32;
-                    ok = SetWindowPlacement(hwnd, &wp);
+                    ok = SetWindowPlacement(hwnd, &raw const wp);
                 }
                 if IsZoomed(hwnd) == 0 {
                     let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
@@ -492,7 +498,7 @@ pub(crate) fn ensure_initial_window_maximized(
                     right: 0,
                     bottom: 0,
                 };
-                let _ = GetWindowRect(hwnd, &mut after);
+                let _ = GetWindowRect(hwnd, &raw mut after);
                 tracing::debug!(
                     hwnd = hwnd_raw,
                     ok,
@@ -513,6 +519,143 @@ pub(crate) fn ensure_initial_window_maximized(
     }
 }
 
+#[cfg(target_os = "windows")]
+unsafe fn activate_initial_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(hwnd);
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn stage_hidden_normal_placement(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    normal_rc: windows_sys::Win32::Foundation::RECT,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, SW_HIDE, SetWindowPlacement, WINDOWPLACEMENT,
+    };
+
+    unsafe {
+        let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
+        wp.length = vetra_core::num::usize_to_u32(std::mem::size_of::<WINDOWPLACEMENT>());
+        if GetWindowPlacement(hwnd, &raw mut wp) != 0 {
+            wp.rcNormalPosition = normal_rc;
+            wp.flags = 0;
+            wp.showCmd = SW_HIDE as u32;
+            let _ = SetWindowPlacement(hwnd, &raw const wp);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn show_maximized_hwnd_at_z_order(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    insert_after: windows_sys::Win32::Foundation::HWND,
+    normal_rc: windows_sys::Win32::Foundation::RECT,
+    activate: bool,
+) -> i32 {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
+        WS_MAXIMIZE,
+    };
+
+    unsafe {
+        stage_hidden_normal_placement(hwnd, normal_rc);
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let _ = SetWindowLongPtrW(
+            hwnd,
+            GWL_STYLE,
+            style | vetra_core::num::u32_to_isize(WS_MAXIMIZE),
+        );
+
+        let mut win_rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let mut client_rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let _ = GetWindowRect(hwnd, &raw mut win_rc);
+        let _ = GetClientRect(hwnd, &raw mut client_rc);
+        let border_w = ((win_rc.right - win_rc.left) - (client_rc.right - client_rc.left)).max(0);
+        let border_h = ((win_rc.bottom - win_rc.top) - (client_rc.bottom - client_rc.top)).max(0);
+
+        let monitor = MonitorFromRect(&raw const normal_rc, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = vetra_core::num::usize_to_u32(std::mem::size_of::<MONITORINFO>());
+        let mut flags = SWP_FRAMECHANGED | SWP_SHOWWINDOW;
+        if !activate {
+            flags |= SWP_NOACTIVATE;
+        }
+        if GetMonitorInfoW(monitor, &raw mut info) != 0 {
+            let work = info.rcWork;
+            SetWindowPos(
+                hwnd,
+                insert_after,
+                work.left - border_w / 2,
+                work.top - border_h / 2,
+                (work.right - work.left) + border_w,
+                (work.bottom - work.top) + border_h,
+                flags,
+            )
+        } else {
+            SetWindowPos(
+                hwnd,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                flags | SWP_NOMOVE | SWP_NOSIZE,
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn show_windowed_hwnd_at_z_order(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    insert_after: windows_sys::Win32::Foundation::HWND,
+    normal_rc: windows_sys::Win32::Foundation::RECT,
+    activate: bool,
+) -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+    };
+
+    unsafe {
+        stage_hidden_normal_placement(hwnd, normal_rc);
+        let mut flags = SWP_SHOWWINDOW;
+        if !activate {
+            flags |= SWP_NOACTIVATE;
+        }
+        SetWindowPos(
+            hwnd,
+            insert_after,
+            normal_rc.left,
+            normal_rc.top,
+            (normal_rc.right - normal_rc.left).max(1),
+            (normal_rc.bottom - normal_rc.top).max(1),
+            flags,
+        )
+    }
+}
+
 pub(crate) fn show_initial_window_at_z_order(
     hwnd_raw: usize,
     resolved_bounds: WindowBounds,
@@ -523,17 +666,8 @@ pub(crate) fn show_initial_window_at_z_order(
 ) {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Foundation::{HWND, RECT};
-        use windows_sys::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
-        };
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-            HWND_TOP, IsWindow, SW_HIDE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement,
-            SetWindowPos, WINDOWPLACEMENT, WS_MAXIMIZE,
-        };
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_TOP, IsWindow};
 
         if hwnd_raw == 0 {
             return;
@@ -543,9 +677,7 @@ pub(crate) fn show_initial_window_at_z_order(
             let hwnd = hwnd_raw as HWND;
             unsafe {
                 if IsWindow(hwnd) != 0 {
-                    let _ = SetForegroundWindow(hwnd);
-                    let _ = SetActiveWindow(hwnd);
-                    let _ = SetFocus(hwnd);
+                    activate_initial_hwnd(hwnd);
                 }
             }
             return;
@@ -554,125 +686,29 @@ pub(crate) fn show_initial_window_at_z_order(
         let hwnd = hwnd_raw as HWND;
         let insert_after = insert_after_hwnd
             .filter(|&h| h != 0 && h != hwnd_raw)
-            .map(|h| h as HWND)
-            .unwrap_or(HWND_TOP);
+            .map_or(HWND_TOP, |h| h as HWND);
         unsafe {
             if IsWindow(hwnd) == 0 {
                 return;
             }
-            if maximized {
-                let normal_rc =
-                    compute_win32_outer_rect(hwnd, resolved_bounds.get_bounds(), scale_factor);
-                let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
-                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-                if GetWindowPlacement(hwnd, &mut wp) != 0 {
-                    wp.rcNormalPosition = normal_rc;
-                    wp.flags = 0;
-                    wp.showCmd = SW_HIDE as u32;
-                    let _ = SetWindowPlacement(hwnd, &wp);
-                }
-                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style | (WS_MAXIMIZE as isize));
-
-                let mut win_rc = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                let mut client_rc = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                let _ = GetWindowRect(hwnd, &mut win_rc);
-                let _ = GetClientRect(hwnd, &mut client_rc);
-                let border_w =
-                    ((win_rc.right - win_rc.left) - (client_rc.right - client_rc.left)).max(0);
-                let border_h =
-                    ((win_rc.bottom - win_rc.top) - (client_rc.bottom - client_rc.top)).max(0);
-                let left_off = border_w / 2;
-                let top_off = border_h / 2;
-
-                let monitor = MonitorFromRect(&normal_rc, MONITOR_DEFAULTTONEAREST);
-                let mut info: MONITORINFO = std::mem::zeroed();
-                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                let mut flags = SWP_FRAMECHANGED | SWP_SHOWWINDOW;
-                if !activate {
-                    flags |= SWP_NOACTIVATE;
-                }
-                let ok = if GetMonitorInfoW(monitor, &mut info) != 0 {
-                    let work = info.rcWork;
-                    let max_x = work.left - left_off;
-                    let max_y = work.top - top_off;
-                    let max_w = (work.right - work.left) + border_w;
-                    let max_h = (work.bottom - work.top) + border_h;
-                    SetWindowPos(hwnd, insert_after, max_x, max_y, max_w, max_h, flags)
-                } else {
-                    SetWindowPos(
-                        hwnd,
-                        insert_after,
-                        0,
-                        0,
-                        0,
-                        0,
-                        flags | SWP_NOMOVE | SWP_NOSIZE,
-                    )
-                };
-                if activate {
-                    let _ = SetForegroundWindow(hwnd);
-                    let _ = SetActiveWindow(hwnd);
-                    let _ = SetFocus(hwnd);
-                }
-                tracing::debug!(
-                    hwnd = hwnd_raw,
-                    insert_after = insert_after_hwnd,
-                    activate,
-                    maximized = true,
-                    ok,
-                    "Showed initial window directly at target Z-order"
-                );
+            let normal_rc =
+                compute_win32_outer_rect(hwnd, resolved_bounds.get_bounds(), scale_factor);
+            let ok = if maximized {
+                show_maximized_hwnd_at_z_order(hwnd, insert_after, normal_rc, activate)
             } else {
-                let normal_rc =
-                    compute_win32_outer_rect(hwnd, resolved_bounds.get_bounds(), scale_factor);
-                let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
-                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-                if GetWindowPlacement(hwnd, &mut wp) != 0 {
-                    wp.rcNormalPosition = normal_rc;
-                    wp.flags = 0;
-                    wp.showCmd = SW_HIDE as u32;
-                    let _ = SetWindowPlacement(hwnd, &wp);
-                }
-                let mut flags = SWP_SHOWWINDOW;
-                if !activate {
-                    flags |= SWP_NOACTIVATE;
-                }
-                let win_w = (normal_rc.right - normal_rc.left).max(1);
-                let win_h = (normal_rc.bottom - normal_rc.top).max(1);
-                let ok = SetWindowPos(
-                    hwnd,
-                    insert_after,
-                    normal_rc.left,
-                    normal_rc.top,
-                    win_w,
-                    win_h,
-                    flags,
-                );
-                if activate {
-                    let _ = SetForegroundWindow(hwnd);
-                    let _ = SetActiveWindow(hwnd);
-                    let _ = SetFocus(hwnd);
-                }
-                tracing::debug!(
-                    hwnd = hwnd_raw,
-                    insert_after = insert_after_hwnd,
-                    activate,
-                    maximized = false,
-                    ok,
-                    "Showed initial window directly at target Z-order"
-                );
+                show_windowed_hwnd_at_z_order(hwnd, insert_after, normal_rc, activate)
+            };
+            if activate {
+                activate_initial_hwnd(hwnd);
             }
+            tracing::debug!(
+                hwnd = hwnd_raw,
+                insert_after = insert_after_hwnd,
+                activate,
+                maximized,
+                ok,
+                "Showed initial window directly at target Z-order"
+            );
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -754,7 +790,7 @@ pub(crate) fn apply_window_z_order(hwnds_top_to_bottom: &[usize], bring_to_front
                     let fg = GetForegroundWindow();
                     let mut fg_pid = 0u32;
                     if !fg.is_null() {
-                        let _ = GetWindowThreadProcessId(fg, &mut fg_pid);
+                        let _ = GetWindowThreadProcessId(fg, &raw mut fg_pid);
                     }
                     let app_owns_foreground = !fg.is_null() && fg_pid == std::process::id();
                     let fg_is_top = fg == top;
@@ -833,8 +869,8 @@ pub(crate) fn ensure_initial_window_minimized(
                 let normal_rc =
                     compute_win32_outer_rect(hwnd, resolved_bounds.get_bounds(), scale_factor);
                 let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
-                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-                if GetWindowPlacement(hwnd, &mut wp) != 0 {
+                wp.length = vetra_core::num::usize_to_u32(std::mem::size_of::<WINDOWPLACEMENT>());
+                if GetWindowPlacement(hwnd, &raw mut wp) != 0 {
                     wp.rcNormalPosition = normal_rc;
                     wp.flags = if restore_to_maximized {
                         WPF_RESTORETOMAXIMIZED
@@ -842,7 +878,7 @@ pub(crate) fn ensure_initial_window_minimized(
                         0
                     };
                     wp.showCmd = SW_SHOWMINNOACTIVE as u32;
-                    let ok = SetWindowPlacement(hwnd, &wp);
+                    let ok = SetWindowPlacement(hwnd, &raw const wp);
                     tracing::debug!(
                         hwnd = hwnd_raw,
                         restore_to_maximized,
@@ -872,8 +908,8 @@ pub(crate) fn query_hwnd_minimized_state(hwnd_raw: usize) -> Option<bool> {
         unsafe {
             if IsWindow(hwnd) != 0 && IsIconic(hwnd) != 0 {
                 let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
-                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-                let restore_to_maximized = GetWindowPlacement(hwnd, &mut wp) != 0
+                wp.length = vetra_core::num::usize_to_u32(std::mem::size_of::<WINDOWPLACEMENT>());
+                let restore_to_maximized = GetWindowPlacement(hwnd, &raw mut wp) != 0
                     && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0;
                 return Some(restore_to_maximized);
             }
@@ -905,7 +941,7 @@ pub(crate) fn get_window_outer_rect_px(hwnd_raw: usize) -> Option<(i32, i32, i32
             bottom: 0,
         };
         unsafe {
-            if IsWindow(hwnd) == 0 || GetWindowRect(hwnd, &mut wr) == 0 {
+            if IsWindow(hwnd) == 0 || GetWindowRect(hwnd, &raw mut wr) == 0 {
                 return None;
             }
         }
@@ -940,8 +976,8 @@ pub(crate) fn get_window_client_origin_offset_px(hwnd_raw: usize) -> (i32, i32) 
         let mut pt = POINT { x: 0, y: 0 };
         unsafe {
             if IsWindow(hwnd) == 0
-                || GetWindowRect(hwnd, &mut wr) == 0
-                || ClientToScreen(hwnd, &mut pt) == 0
+                || GetWindowRect(hwnd, &raw mut wr) == 0
+                || ClientToScreen(hwnd, &raw mut pt) == 0
             {
                 return (0, 0);
             }
@@ -1057,7 +1093,7 @@ pub(crate) fn find_visible_dock_target_hwnd(
             while !cur.is_null() {
                 let raw = cur as usize;
                 if raw != exclude_hwnd && IsWindowVisible(cur) != 0 && IsIconic(cur) == 0 {
-                    let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
+                    let ex = vetra_core::num::isize_to_u32_low(GetWindowLongPtrW(cur, GWL_EXSTYLE));
                     let is_passthrough = (ex & WS_EX_TRANSPARENT) != 0;
                     let is_tool = (ex & WS_EX_TOOLWINDOW) != 0;
                     if !is_passthrough && (!is_tool || candidates.contains(&raw)) {
@@ -1065,8 +1101,8 @@ pub(crate) fn find_visible_dock_target_hwnd(
                         let _ = DwmGetWindowAttribute(
                             cur,
                             DWMWA_CLOAKED as u32,
-                            (&mut cloaked as *mut u32).cast(),
-                            std::mem::size_of::<u32>() as u32,
+                            (&raw mut cloaked).cast(),
+                            vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
                         );
                         if cloaked == 0 {
                             let mut wr = RECT {
@@ -1075,7 +1111,7 @@ pub(crate) fn find_visible_dock_target_hwnd(
                                 right: 0,
                                 bottom: 0,
                             };
-                            if GetWindowRect(cur, &mut wr) != 0
+                            if GetWindowRect(cur, &raw mut wr) != 0
                                 && wr.right > wr.left
                                 && wr.bottom > wr.top
                                 && sx >= wr.left
@@ -1169,7 +1205,7 @@ pub(crate) fn activate_browser_window(hwnd_raw: usize) {
 }
 
 /// Synchronously forces an immediate `WM_PAINT` on `hwnd_raw` so a newly created or maximized
-/// window presents its first DirectComposition frame before heavy CEF tab loads begin.
+/// window presents its first `DirectComposition` frame before heavy CEF tab loads begin.
 /// Must only be called outside GPUI's `App` / `Window` borrow.
 pub(crate) fn flush_window_paint_now(hwnd_raw: usize) {
     #[cfg(target_os = "windows")]
@@ -1315,14 +1351,14 @@ pub(crate) fn apply_hidden_test_window_bounds(
                 return;
             }
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let new_ex_style = (ex_style & !(WS_EX_APPWINDOW as isize))
-                | (WS_EX_TOOLWINDOW as isize)
-                | (WS_EX_NOACTIVATE as isize);
+            let new_ex_style = (ex_style & !vetra_core::num::u32_to_isize(WS_EX_APPWINDOW))
+                | vetra_core::num::u32_to_isize(WS_EX_TOOLWINDOW)
+                | vetra_core::num::u32_to_isize(WS_EX_NOACTIVATE);
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
 
             // Ensure `WS_MAXIMIZE` and `WS_MINIMIZE` are cleared first so frame metrics and `rcNormalPosition` reflect normal style.
-            let base_style =
-                GetWindowLongPtrW(hwnd, GWL_STYLE) & !((WS_MAXIMIZE | WS_MINIMIZE) as isize);
+            let base_style = GetWindowLongPtrW(hwnd, GWL_STYLE)
+                & !vetra_core::num::u32_to_isize(WS_MAXIMIZE | WS_MINIMIZE);
             let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, base_style);
             let _ = SetWindowPos(
                 hwnd,
@@ -1347,7 +1383,11 @@ pub(crate) fn apply_hidden_test_window_bounds(
 
             let want_max = matches!(resolved_bounds, WindowBounds::Maximized(_));
             if minimized {
-                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, base_style | (WS_MINIMIZE as isize));
+                let _ = SetWindowLongPtrW(
+                    hwnd,
+                    GWL_STYLE,
+                    base_style | vetra_core::num::u32_to_isize(WS_MINIMIZE),
+                );
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_BOTTOM,
@@ -1358,14 +1398,18 @@ pub(crate) fn apply_hidden_test_window_bounds(
                     SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE,
                 );
                 let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
-                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-                if GetWindowPlacement(hwnd, &mut wp) != 0 {
+                wp.length = vetra_core::num::usize_to_u32(std::mem::size_of::<WINDOWPLACEMENT>());
+                if GetWindowPlacement(hwnd, &raw mut wp) != 0 {
                     wp.flags = if want_max { WPF_RESTORETOMAXIMIZED } else { 0 };
                     wp.showCmd = SW_HIDE as u32;
-                    let _ = SetWindowPlacement(hwnd, &wp);
+                    let _ = SetWindowPlacement(hwnd, &raw const wp);
                 }
             } else if want_max {
-                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, base_style | (WS_MAXIMIZE as isize));
+                let _ = SetWindowLongPtrW(
+                    hwnd,
+                    GWL_STYLE,
+                    base_style | vetra_core::num::u32_to_isize(WS_MAXIMIZE),
+                );
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_BOTTOM,
@@ -1390,7 +1434,7 @@ pub(crate) fn raw_window_hwnd_usize(window: &Window) -> usize {
         if let Ok(wh) = HasWindowHandle::window_handle(window)
             && let raw_window_handle::RawWindowHandle::Win32(win32) = wh.as_raw()
         {
-            return win32.hwnd.get() as usize;
+            return win32.hwnd.get().cast_unsigned();
         }
     }
     let _ = window;
@@ -1493,8 +1537,14 @@ pub(crate) fn update_window_controls_hit_rect(
     #[cfg(target_os = "windows")]
     {
         WIN_CTRL_ACTIVE.store(active, Ordering::Relaxed);
-        WIN_CTRL_HEIGHT_PX.store(height_px.round().max(0.0) as i32, Ordering::Relaxed);
-        WIN_CTRL_BTN_WIDTH_PX.store(btn_width_px.round().max(0.0) as i32, Ordering::Relaxed);
+        WIN_CTRL_HEIGHT_PX.store(
+            vetra_core::num::f32_to_i32(height_px.round().max(0.0)),
+            Ordering::Relaxed,
+        );
+        WIN_CTRL_BTN_WIDTH_PX.store(
+            vetra_core::num::f32_to_i32(btn_width_px.round().max(0.0)),
+            Ordering::Relaxed,
+        );
         WIN_CTRL_ON_LEFT.store(on_left, Ordering::Relaxed);
     }
     #[cfg(not(target_os = "windows"))]
@@ -1568,47 +1618,54 @@ fn ht_name(code: isize) -> &'static str {
 }
 
 #[cfg(target_os = "windows")]
-unsafe extern "system" fn window_controls_diag_wndproc(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    msg: u32,
-    wparam: windows_sys::Win32::Foundation::WPARAM,
-    lparam: windows_sys::Win32::Foundation::LPARAM,
-) -> windows_sys::Win32::Foundation::LRESULT {
-    use windows_sys::Win32::Foundation::{POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+unsafe fn handle_start_window_move_msg(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, ReleaseCapture, VK_LBUTTON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, GetClientRect, GetCursorPos, GetPropW, IDC_SIZEALL,
-        IsIconic, IsZoomed, LoadCursorW, RemovePropW, SetCursor, WM_CLOSE, WM_EXITSIZEMOVE,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-        WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_SETCURSOR, WM_SYSCOMMAND,
+        DefWindowProcW, GetCursorPos, IDC_SIZEALL, LoadCursorW, SetCursor, WM_NCLBUTTONDOWN,
     };
 
-    if msg == WM_APP_START_WINDOW_MOVE {
-        let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
-        if lbutton_down {
-            let mut pt = POINT { x: 0, y: 0 };
-            unsafe {
-                let _ = ReleaseCapture();
-                if GetCursorPos(&mut pt) != 0 {
-                    let move_lparam =
-                        (((pt.y as i16 as u16) as u32) << 16) | ((pt.x as i16 as u16) as u32);
-                    WINDOW_CAPTION_DRAGGING.store(true, Ordering::Relaxed);
-                    let move_cursor = LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL);
-                    if !move_cursor.is_null() {
-                        SetCursor(move_cursor);
-                    }
-                    // Call DefWindowProcW directly (bypassing gpui's handle_nc_mouse_down_msg)
-                    // so gpui does not re-dispatch this synthetic press as click_count == 2.
-                    DefWindowProcW(hwnd, WM_NCLBUTTONDOWN, 2, move_lparam as isize);
-                    WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
-                }
-            }
+    unsafe {
+        let lbutton_down = (GetAsyncKeyState(i32::from(VK_LBUTTON)).cast_unsigned() & 0x8000) != 0;
+        if !lbutton_down {
+            return;
         }
-        return 0;
+        let mut pt = POINT { x: 0, y: 0 };
+        let _ = ReleaseCapture();
+        if GetCursorPos(&raw mut pt) != 0 {
+            let lo_u16 = |v: i32| u16::try_from(v.cast_unsigned() & 0xFFFF).unwrap_or(0);
+            let move_lparam = (u32::from(lo_u16(pt.y)) << 16) | u32::from(lo_u16(pt.x));
+            WINDOW_CAPTION_DRAGGING.store(true, Ordering::Relaxed);
+            let move_cursor = LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL);
+            if !move_cursor.is_null() {
+                SetCursor(move_cursor);
+            }
+            // Call DefWindowProcW directly (bypassing gpui's handle_nc_mouse_down_msg)
+            // so gpui does not re-dispatch this synthetic press as click_count == 2.
+            DefWindowProcW(
+                hwnd,
+                WM_NCLBUTTONDOWN,
+                2,
+                vetra_core::num::u32_to_isize(move_lparam),
+            );
+            WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
+        }
     }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn handle_caption_drag_cursor_msg(
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> Option<windows_sys::Win32::Foundation::LRESULT> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDC_SIZEALL, LoadCursorW, SetCursor, WM_EXITSIZEMOVE, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+        WM_SETCURSOR,
+    };
 
     if msg == WM_EXITSIZEMOVE || msg == WM_NCLBUTTONUP {
         WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
@@ -1626,144 +1683,169 @@ unsafe extern "system" fn window_controls_diag_wndproc(
         && (lparam & 0xffff) == 2
         && WINDOW_CAPTION_DRAGGING.load(Ordering::Relaxed)
     {
-        let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+        let lbutton_down =
+            unsafe { (GetAsyncKeyState(i32::from(VK_LBUTTON)).cast_unsigned() & 0x8000) != 0 };
         if lbutton_down {
             unsafe {
                 let move_cursor = LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL);
                 if !move_cursor.is_null() {
                     SetCursor(move_cursor);
-                    return 1;
+                    return Some(1);
                 }
             }
         } else {
             WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
         }
     }
+    None
+}
 
-    let orig = unsafe { GetPropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr()) };
-    if msg == WM_NCDESTROY && !orig.is_null() {
-        unsafe {
-            let _ = RemovePropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr());
-        }
+#[cfg(target_os = "windows")]
+unsafe fn override_window_controls_nchittest(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    mut ret: windows_sys::Win32::Foundation::LRESULT,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+    // `gpui` checks window-control hitboxes by monotonically increasing `HitboxId`
+    // against a potentially stale `mouse_hit_test`, so animations on hover/press can
+    // momentarily flip `WM_NCHITTEST` back to `HTCLIENT` mid-click. Also in windowed mode
+    // `gpui_platform_windows` returns `HTTOP`/`HTTOPRIGHT` across the top `frame_y` pixels
+    // right over the buttons. Resolve caption buttons directly from their anchored box.
+    let sx = vetra_core::num::lparam_lo_i16(lparam);
+    let sy = vetra_core::num::lparam_hi_i16(lparam);
+    let mut pt = POINT { x: sx, y: sy };
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { ScreenToClient(hwnd, &raw mut pt) != 0 && GetClientRect(hwnd, &raw mut rc) != 0 }
+        && let Some(ht) = hit_test_window_controls_from_client_rect(pt.x, pt.y, rc.right - rc.left)
+    {
+        ret = ht;
     }
-    let mut ret = if !orig.is_null() {
-        let orig_fn: unsafe extern "system" fn(
-            windows_sys::Win32::Foundation::HWND,
-            u32,
-            windows_sys::Win32::Foundation::WPARAM,
-            windows_sys::Win32::Foundation::LPARAM,
-        ) -> windows_sys::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
-        unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) }
-    } else {
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    LAST_NCHITTEST_RET.store(ret, Ordering::Relaxed);
+    ret
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn log_window_controls_nc_msg(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    ret: windows_sys::Win32::Foundation::LRESULT,
+) {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsIconic, IsZoomed, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
     };
 
-    if msg == WM_NCLBUTTONDOWN && wparam == 2 {
-        // CallWindowProcW runs the modal SC_MOVE loop until mouse-up, so clear the flag once it returns.
-        WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
+    let name = match msg {
+        WM_NCLBUTTONDOWN => "WM_NCLBUTTONDOWN",
+        WM_NCLBUTTONDBLCLK => "WM_NCLBUTTONDBLCLK",
+        WM_NCLBUTTONUP => "WM_NCLBUTTONUP",
+        _ => "WM_NCMOUSELEAVE",
+    };
+    let sx = vetra_core::num::lparam_lo_i16(lparam);
+    let sy = vetra_core::num::lparam_hi_i16(lparam);
+    let mut pt = POINT { x: sx, y: sy };
+    unsafe {
+        let _ = ScreenToClient(hwnd, &raw mut pt);
     }
-    if msg == WM_NCLBUTTONDOWN && matches!(wparam, 8 | 9 | 20) {
-        // DefWindowProcW runs a modal non-client button tracking loop that consumes WM_LBUTTONUP
-        // without forwarding a client MouseUpEvent to GPUI. Invalidate once it returns so
-        // InteractiveMotion reconciles `pressed` even if the cursor did not move after release.
-        unsafe {
-            if windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd) != 0 {
-                let _ =
-                    windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, std::ptr::null(), 0);
-            }
-        }
+    let last_ht = LAST_NCHITTEST_RET.load(Ordering::Relaxed);
+    let zoomed = unsafe { IsZoomed(hwnd) != 0 };
+    let iconic = unsafe { IsIconic(hwnd) != 0 };
+    tracing::debug!(
+        target: "vetra::window_controls",
+        msg = name,
+        ht = wparam,
+        ht_name = ht_name(wparam.cast_signed()),
+        last_ht = last_ht,
+        last_ht_name = ht_name(last_ht),
+        screen_x = sx,
+        screen_y = sy,
+        client_x = pt.x,
+        client_y = pt.y,
+        zoomed,
+        iconic,
+        ret,
+        "window control NC message"
+    );
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn log_window_controls_client_click_msg(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    ret: windows_sys::Win32::Foundation::LRESULT,
+) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, IsIconic, IsZoomed, WM_LBUTTONDOWN,
+    };
+
+    let cx = vetra_core::num::lparam_lo_i16(lparam);
+    let cy = vetra_core::num::lparam_hi_i16(lparam);
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let has_rc = unsafe { GetClientRect(hwnd, &raw mut rc) != 0 };
+    if !has_rc || cy > 64 || cx < (rc.right - rc.left) - 180 {
+        return;
     }
+    let name = if msg == WM_LBUTTONDOWN {
+        "WM_LBUTTONDOWN"
+    } else {
+        "WM_LBUTTONUP"
+    };
+    let last_ht = LAST_NCHITTEST_RET.load(Ordering::Relaxed);
+    let zoomed = unsafe { IsZoomed(hwnd) != 0 };
+    let iconic = unsafe { IsIconic(hwnd) != 0 };
+    tracing::debug!(
+        target: "vetra::window_controls",
+        msg = name,
+        client_x = cx,
+        client_y = cy,
+        client_w = rc.right - rc.left,
+        last_ht = last_ht,
+        last_ht_name = ht_name(last_ht),
+        zoomed,
+        iconic,
+        ret,
+        "client click near window controls"
+    );
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn log_window_controls_diag_msg(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    ret: windows_sys::Win32::Foundation::LRESULT,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+        WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_SYSCOMMAND,
+    };
 
     match msg {
-        WM_NCHITTEST => {
-            // `gpui` checks window-control hitboxes by monotonically increasing `HitboxId`
-            // against a potentially stale `mouse_hit_test`, so animations on hover/press can
-            // momentarily flip `WM_NCHITTEST` back to `HTCLIENT` mid-click. Also in windowed mode
-            // `gpui_platform_windows` returns `HTTOP`/`HTTOPRIGHT` across the top `frame_y` pixels
-            // right over the buttons. Resolve caption buttons directly from their anchored box.
-            let sx = (lparam & 0xffff) as i16 as i32;
-            let sy = ((lparam >> 16) & 0xffff) as i16 as i32;
-            let mut pt = POINT { x: sx, y: sy };
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if unsafe { ScreenToClient(hwnd, &mut pt) != 0 && GetClientRect(hwnd, &mut rc) != 0 }
-                && let Some(ht) =
-                    hit_test_window_controls_from_client_rect(pt.x, pt.y, rc.right - rc.left)
-            {
-                ret = ht;
-            }
-            LAST_NCHITTEST_RET.store(ret, Ordering::Relaxed);
-        }
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK | WM_NCLBUTTONUP | WM_NCMOUSELEAVE => {
-            let name = match msg {
-                WM_NCLBUTTONDOWN => "WM_NCLBUTTONDOWN",
-                WM_NCLBUTTONDBLCLK => "WM_NCLBUTTONDBLCLK",
-                WM_NCLBUTTONUP => "WM_NCLBUTTONUP",
-                _ => "WM_NCMOUSELEAVE",
-            };
-            let sx = (lparam & 0xffff) as i16 as i32;
-            let sy = ((lparam >> 16) & 0xffff) as i16 as i32;
-            let mut pt = POINT { x: sx, y: sy };
-            unsafe {
-                let _ = ScreenToClient(hwnd, &mut pt);
-            }
-            let last_ht = LAST_NCHITTEST_RET.load(Ordering::Relaxed);
-            let zoomed = unsafe { IsZoomed(hwnd) != 0 };
-            let iconic = unsafe { IsIconic(hwnd) != 0 };
-            tracing::debug!(
-                target: "vetra::window_controls",
-                msg = name,
-                ht = wparam,
-                ht_name = ht_name(wparam as isize),
-                last_ht = last_ht,
-                last_ht_name = ht_name(last_ht),
-                screen_x = sx,
-                screen_y = sy,
-                client_x = pt.x,
-                client_y = pt.y,
-                zoomed,
-                iconic,
-                ret,
-                "window control NC message"
-            );
+            unsafe { log_window_controls_nc_msg(hwnd, msg, wparam, lparam, ret) };
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP => {
-            let cx = (lparam & 0xffff) as i16 as i32;
-            let cy = ((lparam >> 16) & 0xffff) as i16 as i32;
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            let has_rc = unsafe { GetClientRect(hwnd, &mut rc) != 0 };
-            if has_rc && cy <= 64 && cx >= (rc.right - rc.left) - 180 {
-                let name = if msg == WM_LBUTTONDOWN {
-                    "WM_LBUTTONDOWN"
-                } else {
-                    "WM_LBUTTONUP"
-                };
-                let last_ht = LAST_NCHITTEST_RET.load(Ordering::Relaxed);
-                let zoomed = unsafe { IsZoomed(hwnd) != 0 };
-                let iconic = unsafe { IsIconic(hwnd) != 0 };
-                tracing::debug!(
-                    target: "vetra::window_controls",
-                    msg = name,
-                    client_x = cx,
-                    client_y = cy,
-                    client_w = rc.right - rc.left,
-                    last_ht = last_ht,
-                    last_ht_name = ht_name(last_ht),
-                    zoomed,
-                    iconic,
-                    ret,
-                    "client click near window controls"
-                );
-            }
+            unsafe { log_window_controls_client_click_msg(hwnd, msg, lparam, ret) };
         }
         WM_SYSCOMMAND => {
             let cmd = wparam & 0xfff0;
@@ -1793,6 +1875,67 @@ unsafe extern "system" fn window_controls_diag_wndproc(
             );
         }
         _ => {}
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn window_controls_diag_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GetPropW, RemovePropW, WM_NCDESTROY, WM_NCHITTEST,
+        WM_NCLBUTTONDOWN,
+    };
+
+    if msg == WM_APP_START_WINDOW_MOVE {
+        unsafe { handle_start_window_move_msg(hwnd) };
+        return 0;
+    }
+    if let Some(cursor_ret) = unsafe { handle_caption_drag_cursor_msg(msg, wparam, lparam) } {
+        return cursor_ret;
+    }
+
+    let orig = unsafe { GetPropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr()) };
+    if msg == WM_NCDESTROY && !orig.is_null() {
+        unsafe {
+            let _ = RemovePropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr());
+        }
+    }
+    let mut ret = if orig.is_null() {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    } else {
+        let orig_fn: unsafe extern "system" fn(
+            windows_sys::Win32::Foundation::HWND,
+            u32,
+            windows_sys::Win32::Foundation::WPARAM,
+            windows_sys::Win32::Foundation::LPARAM,
+        ) -> windows_sys::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
+        unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) }
+    };
+
+    if msg == WM_NCLBUTTONDOWN && wparam == 2 {
+        // CallWindowProcW runs the modal SC_MOVE loop until mouse-up, so clear the flag once it returns.
+        WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
+    }
+    if msg == WM_NCLBUTTONDOWN && matches!(wparam, 8 | 9 | 20) {
+        // DefWindowProcW runs a modal non-client button tracking loop that consumes WM_LBUTTONUP
+        // without forwarding a client MouseUpEvent to GPUI. Invalidate once it returns so
+        // InteractiveMotion reconciles `pressed` even if the cursor did not move after release.
+        unsafe {
+            if windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd) != 0 {
+                let _ =
+                    windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+        }
+    }
+
+    if msg == WM_NCHITTEST {
+        ret = unsafe { override_window_controls_nchittest(hwnd, lparam, ret) };
+    } else {
+        unsafe { log_window_controls_diag_msg(hwnd, msg, wparam, lparam, ret) };
     }
     ret
 }
@@ -1824,7 +1967,7 @@ pub(crate) fn ensure_window_controls_diag_hook(hwnd_raw: usize) {
             windows_sys::Win32::Foundation::WPARAM,
             windows_sys::Win32::Foundation::LPARAM,
         ) -> windows_sys::Win32::Foundation::LRESULT = window_controls_diag_wndproc;
-        let hook_addr = hook_fn as usize as isize;
+        let hook_addr = (hook_fn as usize).cast_signed();
         let cur_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
         if cur_proc != 0
             && cur_proc != hook_addr
@@ -1865,44 +2008,10 @@ const ANON_PRIVACY_ORIG_WNDPROC_PROP: &[u16] = &[
 ];
 
 #[cfg(target_os = "windows")]
-unsafe fn create_anonymous_preview_dib(
-    width: i32,
-    height: i32,
-) -> windows_sys::Win32::Graphics::Gdi::HBITMAP {
-    use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS,
-    };
-
-    let w = width.clamp(1, 1920);
-    let h = height.clamp(1, 1080);
-    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
-    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h; // top-down DIB
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-    let hbitmap = unsafe {
-        CreateDIBSection(
-            std::ptr::null_mut(),
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits_ptr,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if hbitmap.is_null() || bits_ptr.is_null() {
-        return std::ptr::null_mut();
-    }
-
-    let len = (w as usize) * (h as usize) * 4;
-    let pixels = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), len) };
-    let cx = w as f32 * 0.5;
-    let cy = h as f32 * 0.5;
-    let min_dim = (w.min(h) as f32).max(16.0);
+fn paint_anonymous_preview_pixels(pixels: &mut [u8], dib_width: i32, dib_height: i32) {
+    let cx = vetra_core::num::i32_to_f32(dib_width) * 0.5;
+    let cy = vetra_core::num::i32_to_f32(dib_height) * 0.5;
+    let min_dim = vetra_core::num::i32_to_f32(dib_width.min(dib_height)).max(16.0);
     let badge_r = (min_dim * 0.22).clamp(10.0, 56.0);
     let glass_r = badge_r * 0.28;
     let glass_dx = badge_r * 0.36;
@@ -1913,43 +2022,43 @@ unsafe fn create_anonymous_preview_dib(
     let crown_top = cy - badge_r * 0.62;
     let stroke = (min_dim * 0.022).clamp(1.2, 3.2);
 
-    for y in 0..h {
-        let ty = if h > 1 {
-            y as f32 / (h - 1) as f32
+    for y in 0..dib_height {
+        let ty = if dib_height > 1 {
+            vetra_core::num::i32_to_f32(y) / vetra_core::num::i32_to_f32(dib_height - 1)
         } else {
             0.0
         };
         // Deep plum vertical gradient (#251a38 -> #171320)
-        let bg_r = (37.0 + (23.0 - 37.0) * ty) as u8;
-        let bg_g = (26.0 + (19.0 - 26.0) * ty) as u8;
-        let bg_b = (56.0 + (32.0 - 56.0) * ty) as u8;
+        let bg_r = vetra_core::num::f32_to_u8(37.0 + (23.0 - 37.0) * ty);
+        let bg_g = vetra_core::num::f32_to_u8(26.0 + (19.0 - 26.0) * ty);
+        let bg_b = vetra_core::num::f32_to_u8(56.0 + (32.0 - 56.0) * ty);
 
-        for x in 0..w {
-            let mut r = bg_r;
-            let mut g = bg_g;
-            let mut b = bg_b;
+        for x in 0..dib_width {
+            let mut red = bg_r;
+            let mut green = bg_g;
+            let mut blue = bg_b;
 
             // Subtle 1px outer frame (#433261)
-            if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
-                r = 0x43;
-                g = 0x32;
-                b = 0x61;
+            if x == 0 || y == 0 || x == dib_width - 1 || y == dib_height - 1 {
+                red = 0x43;
+                green = 0x32;
+                blue = 0x61;
             } else {
-                let fx = x as f32 + 0.5;
-                let fy = y as f32 + 0.5;
-                let dx_c = fx - cx;
-                let dy_c = fy - cy;
-                let dist_c = (dx_c * dx_c + dy_c * dy_c).sqrt();
+                let fx = vetra_core::num::i32_to_f32(x) + 0.5;
+                let fy = vetra_core::num::i32_to_f32(y) + 0.5;
+                let delta_x = fx - cx;
+                let delta_y = fy - cy;
+                let dist_c = (delta_x * delta_x + delta_y * delta_y).sqrt();
 
                 // Soft circular badge behind the emblem
                 if dist_c <= badge_r {
-                    r = 0x2e;
-                    g = 0x22;
-                    b = 0x46;
+                    red = 0x2e;
+                    green = 0x22;
+                    blue = 0x46;
                     if (badge_r - dist_c) <= 1.2 {
-                        r = 0x52;
-                        g = 0x3c;
-                        b = 0x77;
+                        red = 0x52;
+                        green = 0x3c;
+                        blue = 0x77;
                     }
                 }
 
@@ -1959,28 +2068,70 @@ unsafe fn create_anonymous_preview_dib(
                 let on_glasses = (left_d - glass_r).abs() <= stroke
                     || (right_d - glass_r).abs() <= stroke
                     || ((fy - glass_y).abs() <= stroke * 0.85
-                        && dx_c.abs() <= (glass_dx - glass_r * 0.7));
-                let on_brim = (fy - brim_y).abs() <= stroke && dx_c.abs() <= brim_half_w;
+                        && delta_x.abs() <= (glass_dx - glass_r * 0.7));
+                let on_brim = (fy - brim_y).abs() <= stroke && delta_x.abs() <= brim_half_w;
                 let on_crown = fy >= crown_top
                     && fy <= brim_y
-                    && (dx_c.abs() <= crown_half_w
-                        && ((fy - crown_top) <= stroke || (crown_half_w - dx_c.abs()) <= stroke));
+                    && (delta_x.abs() <= crown_half_w
+                        && ((fy - crown_top) <= stroke
+                            || (crown_half_w - delta_x.abs()) <= stroke));
 
                 if on_glasses || on_brim || on_crown {
-                    r = 0xa7;
-                    g = 0x8b;
-                    b = 0xfa;
+                    red = 0xa7;
+                    green = 0x8b;
+                    blue = 0xfa;
                 }
             }
 
-            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
-            pixels[idx] = b;
-            pixels[idx + 1] = g;
-            pixels[idx + 2] = r;
+            let idx = (vetra_core::num::i32_to_usize(y) * vetra_core::num::i32_to_usize(dib_width)
+                + vetra_core::num::i32_to_usize(x))
+                * 4;
+            pixels[idx] = blue;
+            pixels[idx + 1] = green;
+            pixels[idx + 2] = red;
             pixels[idx + 3] = 0xff;
         }
     }
+}
 
+#[cfg(target_os = "windows")]
+unsafe fn create_anonymous_preview_dib(
+    width: i32,
+    height: i32,
+) -> windows_sys::Win32::Graphics::Gdi::HBITMAP {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS,
+    };
+
+    let dib_width = width.clamp(1, 1920);
+    let dib_height = height.clamp(1, 1080);
+    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bmi.bmiHeader.biSize = vetra_core::num::usize_to_u32(std::mem::size_of::<BITMAPINFOHEADER>());
+    bmi.bmiHeader.biWidth = dib_width;
+    bmi.bmiHeader.biHeight = -dib_height; // top-down DIB
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let hbitmap = unsafe {
+        CreateDIBSection(
+            std::ptr::null_mut(),
+            &raw const bmi,
+            DIB_RGB_COLORS,
+            &raw mut bits_ptr,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if hbitmap.is_null() || bits_ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+
+    let len =
+        vetra_core::num::i32_to_usize(dib_width) * vetra_core::num::i32_to_usize(dib_height) * 4;
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), len) };
+    paint_anonymous_preview_pixels(pixels, dib_width, dib_height);
     hbitmap
 }
 
@@ -2002,8 +2153,8 @@ unsafe extern "system" fn anonymous_privacy_wndproc(
     const WM_DWMSENDICONICLIVEPREVIEWBITMAP: u32 = 0x0326;
 
     if msg == WM_DWMSENDICONICTHUMBNAIL {
-        let max_w = (((lparam as usize) >> 16) & 0xffff) as i32;
-        let max_h = ((lparam as usize) & 0xffff) as i32;
+        let max_w = i32::from(u16::try_from((lparam.cast_unsigned() >> 16) & 0xffff).unwrap_or(0));
+        let max_h = i32::from(u16::try_from(lparam.cast_unsigned() & 0xffff).unwrap_or(0));
         if max_w > 0 && max_h > 0 {
             let mut client = RECT {
                 left: 0,
@@ -2011,7 +2162,7 @@ unsafe extern "system" fn anonymous_privacy_wndproc(
                 right: 0,
                 bottom: 0,
             };
-            let (cw, ch) = if unsafe { GetClientRect(hwnd, &mut client) } != 0
+            let (cw, ch) = if unsafe { GetClientRect(hwnd, &raw mut client) } != 0
                 && client.right > client.left
                 && client.bottom > client.top
             {
@@ -2019,11 +2170,15 @@ unsafe extern "system" fn anonymous_privacy_wndproc(
             } else {
                 (max_w, max_h)
             };
-            let scale = (max_w as f32 / cw as f32)
-                .min(max_h as f32 / ch as f32)
+            let scale = (vetra_core::num::i32_to_f32(max_w) / vetra_core::num::i32_to_f32(cw))
+                .min(vetra_core::num::i32_to_f32(max_h) / vetra_core::num::i32_to_f32(ch))
                 .min(1.0);
-            let thumb_w = ((cw as f32 * scale).round() as i32).clamp(1, max_w);
-            let thumb_h = ((ch as f32 * scale).round() as i32).clamp(1, max_h);
+            let thumb_w =
+                vetra_core::num::f32_to_i32((vetra_core::num::i32_to_f32(cw) * scale).round())
+                    .clamp(1, max_w);
+            let thumb_h =
+                vetra_core::num::f32_to_i32((vetra_core::num::i32_to_f32(ch) * scale).round())
+                    .clamp(1, max_h);
             let hbm = unsafe { create_anonymous_preview_dib(thumb_w, thumb_h) };
             if !hbm.is_null() {
                 let _ = unsafe { DwmSetIconicThumbnail(hwnd, hbm, 0) };
@@ -2040,7 +2195,7 @@ unsafe extern "system" fn anonymous_privacy_wndproc(
             right: 0,
             bottom: 0,
         };
-        let (cw, ch) = if unsafe { GetClientRect(hwnd, &mut client) } != 0
+        let (cw, ch) = if unsafe { GetClientRect(hwnd, &raw mut client) } != 0
             && client.right > client.left
             && client.bottom > client.top
         {
@@ -2110,7 +2265,7 @@ pub(crate) fn apply_anonymous_window_privacy(hwnd_raw: usize) {
                 windows_sys::Win32::Foundation::LPARAM,
             )
                 -> windows_sys::Win32::Foundation::LRESULT = anonymous_privacy_wndproc;
-            let hook_addr = hook_fn as usize as isize;
+            let hook_addr = (hook_fn as usize).cast_signed();
             let cur_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
             if GetPropW(hwnd, ANON_PRIVACY_ORIG_WNDPROC_PROP.as_ptr()).is_null()
                 && cur_proc != 0
@@ -2128,14 +2283,14 @@ pub(crate) fn apply_anonymous_window_privacy(hwnd_raw: usize) {
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_FORCE_ICONIC_REPRESENTATION as u32,
-                (&enabled as *const i32).cast(),
-                std::mem::size_of::<i32>() as u32,
+                (&raw const enabled).cast(),
+                vetra_core::num::usize_to_u32(std::mem::size_of::<i32>()),
             );
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_HAS_ICONIC_BITMAP as u32,
-                (&enabled as *const i32).cast(),
-                std::mem::size_of::<i32>() as u32,
+                (&raw const enabled).cast(),
+                vetra_core::num::usize_to_u32(std::mem::size_of::<i32>()),
             );
             let _ = DwmInvalidateIconicBitmaps(hwnd);
         }
@@ -2327,14 +2482,14 @@ mod tests {
                 lpszClassName: HOST_CLASS_NAME.as_ptr(),
                 ..std::mem::zeroed()
             };
-            let _ = RegisterClassW(&host_wc);
+            let _ = RegisterClassW(&raw const host_wc);
             let child_wc = WNDCLASSW {
                 lpfnWndProc: Some(unvalidated_cef_child_wndproc),
                 hInstance: hinst,
                 lpszClassName: CHILD_CLASS_NAME.as_ptr(),
                 ..std::mem::zeroed()
             };
-            let _ = RegisterClassW(&child_wc);
+            let _ = RegisterClassW(&raw const child_wc);
         });
     }
 
@@ -2349,26 +2504,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn update_non_minimized_windows_paints_lower_z_order_window_despite_unvalidated_cef_child() {
-        ensure_test_window_classes();
-        let fg_paints = AtomicUsize::new(0);
-        let bg_paints = AtomicUsize::new(0);
-        let child_paints = AtomicUsize::new(0);
-
+    unsafe fn create_test_host_hwnd(x: i32, y: i32, style: u32, label: &str) -> HWND {
         unsafe {
             let hinst = GetModuleHandleW(std::ptr::null());
-            let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-            // Intentionally omit `WS_CLIPCHILDREN` to match Vetra's unclipped GPUI host backdrop.
-            let host_style = WS_POPUP | WS_VISIBLE;
-
-            let hwnd_bg = CreateWindowExW(
-                ex_style,
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 HOST_CLASS_NAME.as_ptr(),
                 HOST_CLASS_NAME.as_ptr(),
-                host_style,
-                -28_000,
-                -28_000,
+                style,
+                x,
+                y,
                 320,
                 200,
                 std::ptr::null_mut(),
@@ -2376,27 +2521,15 @@ mod tests {
                 hinst,
                 std::ptr::null(),
             );
-            assert!(!hwnd_bg.is_null(), "failed to create background test HWND");
-            let _bg_guard = DestroyHwndGuard(hwnd_bg);
+            assert!(!hwnd.is_null(), "failed to create {label} test HWND");
+            hwnd
+        }
+    }
 
-            let hwnd_fg = CreateWindowExW(
-                ex_style,
-                HOST_CLASS_NAME.as_ptr(),
-                HOST_CLASS_NAME.as_ptr(),
-                host_style,
-                -27_500,
-                -28_000,
-                320,
-                200,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                hinst,
-                std::ptr::null(),
-            );
-            assert!(!hwnd_fg.is_null(), "failed to create foreground test HWND");
-            let _fg_guard = DestroyHwndGuard(hwnd_fg);
-
-            let hwnd_child = CreateWindowExW(
+    unsafe fn create_test_child_hwnd(parent: HWND) -> HWND {
+        unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let hwnd = CreateWindowExW(
                 0,
                 CHILD_CLASS_NAME.as_ptr(),
                 CHILD_CLASS_NAME.as_ptr(),
@@ -2405,34 +2538,48 @@ mod tests {
                 40,
                 320,
                 160,
-                hwnd_fg,
+                parent,
                 std::ptr::null_mut(),
                 hinst,
                 std::ptr::null(),
             );
-            assert!(!hwnd_child.is_null(), "failed to create child test HWND");
+            assert!(!hwnd.is_null(), "failed to create child test HWND");
+            hwnd
+        }
+    }
 
-            // Place `hwnd_fg` strictly above `hwnd_bg` in Z-order.
+    #[test]
+    fn update_non_minimized_windows_paints_lower_z_order_window_despite_unvalidated_cef_child() {
+        ensure_test_window_classes();
+        let fg_paints = AtomicUsize::new(0);
+        let bg_paints = AtomicUsize::new(0);
+        let child_paints = AtomicUsize::new(0);
+
+        unsafe {
+            // Intentionally omit `WS_CLIPCHILDREN` to match Vetra's unclipped GPUI host backdrop.
+            let host_style = WS_POPUP | WS_VISIBLE;
+            let lower_hwnd = create_test_host_hwnd(-28_000, -28_000, host_style, "background");
+            let _bg_guard = DestroyHwndGuard(lower_hwnd);
+            let upper_hwnd = create_test_host_hwnd(-27_500, -28_000, host_style, "foreground");
+            let _fg_guard = DestroyHwndGuard(upper_hwnd);
+            let hwnd_child = create_test_child_hwnd(upper_hwnd);
+
+            // Place `upper_hwnd` strictly above `lower_hwnd` in Z-order.
             let swp = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
-            let _ = SetWindowPos(hwnd_fg, HWND_TOP, 0, 0, 0, 0, swp);
-            let _ = SetWindowPos(hwnd_bg, hwnd_fg, 0, 0, 0, 0, swp);
+            let _ = SetWindowPos(upper_hwnd, HWND_TOP, 0, 0, 0, 0, swp);
+            let _ = SetWindowPos(lower_hwnd, upper_hwnd, 0, 0, 0, 0, swp);
 
             // Clear any initial creation invalidations before attaching counters.
-            let _ = ValidateRect(hwnd_fg, std::ptr::null());
-            let _ = ValidateRect(hwnd_child, std::ptr::null());
-            let _ = ValidateRect(hwnd_bg, std::ptr::null());
-
-            let _ = SetWindowLongPtrW(hwnd_fg, GWLP_USERDATA, &fg_paints as *const _ as isize);
-            let _ = SetWindowLongPtrW(hwnd_bg, GWLP_USERDATA, &bg_paints as *const _ as isize);
-            let _ = SetWindowLongPtrW(
-                hwnd_child,
-                GWLP_USERDATA,
-                &child_paints as *const _ as isize,
-            );
+            for hwnd in [upper_hwnd, hwnd_child, lower_hwnd] {
+                let _ = ValidateRect(hwnd, std::ptr::null());
+            }
+            let _ = SetWindowLongPtrW(upper_hwnd, GWLP_USERDATA, &raw const fg_paints as isize);
+            let _ = SetWindowLongPtrW(lower_hwnd, GWLP_USERDATA, &raw const bg_paints as isize);
+            let _ = SetWindowLongPtrW(hwnd_child, GWLP_USERDATA, &raw const child_paints as isize);
 
             // 1. A forced host flush (`pending_paint_flush = true`) must repaint the GPUI host
             //    without recursively invalidating or forcing `WM_PAINT` onto child CEF HWNDs.
-            update_non_minimized_windows(&[(hwnd_fg as usize, true)]);
+            update_non_minimized_windows(&[(upper_hwnd as usize, true)]);
             assert_eq!(fg_paints.load(Ordering::Relaxed), 1);
             assert_eq!(
                 child_paints.load(Ordering::Relaxed),
@@ -2442,28 +2589,28 @@ mod tests {
 
             // 2. Across 10 simulated `VSyncProvider` VBlanks (where `gpui_platform_windows` calls
             //    `RedrawWindow(hwnd, None, None, RDW_INVALIDATE)` without `RDW_NOCHILDREN`,
-            //    leaving `hwnd_child` dirty above `hwnd_bg`), BOTH `hwnd_fg` AND `hwnd_bg` must
-            //    receive `WM_PAINT` on every single frame with zero Z-order starvation.
+            //    leaving `hwnd_child` dirty above `lower_hwnd`), BOTH `upper_hwnd` AND `lower_hwnd`
+            //    must receive `WM_PAINT` on every single frame with zero Z-order starvation.
             fg_paints.store(0, Ordering::Relaxed);
             bg_paints.store(0, Ordering::Relaxed);
             child_paints.store(0, Ordering::Relaxed);
 
             for frame in 1..=10 {
                 let _ = RedrawWindow(
-                    hwnd_fg,
+                    upper_hwnd,
                     std::ptr::null(),
                     std::ptr::null_mut(),
                     RDW_INVALIDATE,
                 );
                 let _ = RedrawWindow(
-                    hwnd_bg,
+                    lower_hwnd,
                     std::ptr::null(),
                     std::ptr::null_mut(),
                     RDW_INVALIDATE,
                 );
                 update_non_minimized_windows(&[
-                    (hwnd_bg as usize, false),
-                    (hwnd_fg as usize, false),
+                    (lower_hwnd as usize, false),
+                    (upper_hwnd as usize, false),
                 ]);
                 assert_eq!(
                     fg_paints.load(Ordering::Relaxed),
@@ -2479,7 +2626,10 @@ mod tests {
 
             // 3. Between VBlanks (when neither host HWND has been invalidated again), calling
             //    `update_non_minimized_windows` with `force_flush = false` must be a pure no-op.
-            update_non_minimized_windows(&[(hwnd_bg as usize, false), (hwnd_fg as usize, false)]);
+            update_non_minimized_windows(&[
+                (lower_hwnd as usize, false),
+                (upper_hwnd as usize, false),
+            ]);
             assert_eq!(fg_paints.load(Ordering::Relaxed), 10);
             assert_eq!(bg_paints.load(Ordering::Relaxed), 10);
         }
@@ -2526,7 +2676,7 @@ mod tests {
                 right: 0,
                 bottom: 0,
             };
-            assert_ne!(GetWindowRect(hwnd, &mut rc), 0);
+            assert_ne!(GetWindowRect(hwnd, &raw mut rc), 0);
             assert_eq!(rc.left, -27_400);
             assert_eq!(rc.top, -27_100);
             assert_eq!(rc.right - rc.left, 640);
@@ -2564,8 +2714,8 @@ mod tests {
                 let hr = DwmGetWindowAttribute(
                     hwnd,
                     DWMWA_CLOAKED as u32,
-                    &mut val as *mut u32 as *mut core::ffi::c_void,
-                    std::mem::size_of::<u32>() as u32,
+                    (&raw mut val).cast::<core::ffi::c_void>(),
+                    vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
                 );
                 assert_eq!(
                     hr, 0,

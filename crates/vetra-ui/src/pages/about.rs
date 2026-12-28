@@ -24,9 +24,9 @@ pub struct AboutPageData {
 }
 
 pub struct AboutPageActions {
-    pub on_open_author_url: LinkClickHandler,
-    pub on_open_profile_dir: ClickHandler,
-    pub on_open_credits: LinkClickHandler,
+    pub author_url: LinkClickHandler,
+    pub profile_dir: ClickHandler,
+    pub credits: LinkClickHandler,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,31 +74,56 @@ pub(super) fn about_page_row_specs(data: &AboutPageData) -> Vec<AboutRowSpec> {
     ]
 }
 
-pub fn render_about_page(data: AboutPageData, actions: AboutPageActions) -> impl IntoElement {
-    let row_specs = about_page_row_specs(&data);
-    let AboutPageData {
-        palette,
-        language,
-        scroll_handle,
-        smooth_scroll,
-        overlay_scrollbars,
-        app_name,
-        ..
-    } = data;
-    let AboutPageActions {
-        on_open_author_url,
-        on_open_profile_dir,
-        on_open_credits,
-    } = actions;
+fn render_about_header(
+    app_name: String,
+    subtitle: &'static str,
+    palette: &UiPalette,
+) -> impl IntoElement + use<> {
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(16.0))
+        .child(about_header_app_icon())
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(28.0))
+                        .line_height(px(36.0))
+                        .text_color(palette.text_strong)
+                        .child(app_name),
+                )
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .line_height(px(22.0))
+                        .text_color(palette.text_secondary)
+                        .child(subtitle),
+                ),
+        )
+}
+
+fn render_about_rows(
+    row_specs: Vec<AboutRowSpec>,
+    palette: &UiPalette,
+    on_open_author_url: LinkClickHandler,
+    on_open_profile_dir: ClickHandler,
+) -> impl IntoElement + use<> {
     let mut on_author = Some(on_open_author_url);
     let mut on_profile = Some(on_open_profile_dir);
-    let s = language.strings();
 
     let mut rows_col = div().w_full().flex().flex_col().gap(px(10.0));
     for spec in row_specs {
         let base_row = KeyValueRow::new(spec.label, spec.value)
             .label_width(ABOUT_KEY_VALUE_LABEL_WIDTH_PX)
-            .palette(palette);
+            .palette(*palette);
         let row = match spec.action {
             AboutRowAction::None => base_row,
             AboutRowAction::AuthorUrl => {
@@ -118,45 +143,40 @@ pub fn render_about_page(data: AboutPageData, actions: AboutPageActions) -> impl
         };
         rows_col = rows_col.child(row);
     }
+    rows_col
+}
+
+pub fn render_about_page(data: AboutPageData, actions: AboutPageActions) -> impl IntoElement {
+    let row_specs = about_page_row_specs(&data);
+    let AboutPageData {
+        palette,
+        language,
+        scroll_handle,
+        smooth_scroll,
+        overlay_scrollbars,
+        app_name,
+        ..
+    } = data;
+    let AboutPageActions {
+        author_url,
+        profile_dir,
+        credits,
+    } = actions;
+    let s = language.strings();
 
     let body = div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(16.0))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(16.0))
-                .child(about_header_app_icon())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(28.0))
-                                .line_height(px(36.0))
-                                .text_color(palette.text_strong)
-                                .child(app_name),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(15.0))
-                                .line_height(px(22.0))
-                                .text_color(palette.text_secondary)
-                                .child(s.about_subtitle),
-                        ),
-                ),
-        )
+        .child(render_about_header(app_name, s.about_subtitle, &palette))
         .child(Divider::dialog().palette(palette))
-        .child(rows_col)
+        .child(render_about_rows(
+            row_specs,
+            &palette,
+            author_url,
+            profile_dir,
+        ))
         .child(Divider::dialog().palette(palette))
         .child(
             div()
@@ -168,7 +188,7 @@ pub fn render_about_page(data: AboutPageData, actions: AboutPageActions) -> impl
                 .child(
                     TextLink::new("about-credits-link", s.about_credits_link)
                         .palette(palette)
-                        .on_link_click(on_open_credits),
+                        .on_link_click(credits),
                 ),
         );
 

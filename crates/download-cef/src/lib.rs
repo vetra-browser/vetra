@@ -11,8 +11,6 @@
 //! caches verified `.tar.bz2` archives in the user's local OS cache directory
 //! (`%LOCALAPPDATA%\Vetra\cef-cache` on Windows).
 
-#![allow(clippy::result_large_err)]
-
 mod archive;
 #[cfg(test)]
 mod tests;
@@ -203,6 +201,13 @@ fn requires_pinned_sha256() -> bool {
     requires_proprietary_codecs() && env::var("VETRA_ALLOW_UNPINNED_CEF").as_deref() != Ok("1")
 }
 
+/// Returns the configured `<owner>/<repo>` GitHub slug from `VETRA_CEF_GITHUB_REPO`, or
+/// [`DEFAULT_CEF_GITHUB_REPO`] when unset or blank.
+///
+/// # Errors
+///
+/// Returns `Error::InvalidGithubRepo` if `VETRA_CEF_GITHUB_REPO` is not a valid `<owner>/<repo>`
+/// slug.
 pub fn configured_github_repo() -> Result<String> {
     let raw = match env::var("VETRA_CEF_GITHUB_REPO") {
         Ok(val) if !val.trim().is_empty() => val,
@@ -222,6 +227,7 @@ pub fn configured_github_repo() -> Result<String> {
     }
 }
 
+#[must_use]
 pub fn lookup_pinned_release(cef_version: &str) -> Option<&'static PinnedCefRelease> {
     PINNED_CEF_RELEASES.iter().find(|rel| {
         rel.short_version == cef_version
@@ -232,6 +238,7 @@ pub fn lookup_pinned_release(cef_version: &str) -> Option<&'static PinnedCefRele
     })
 }
 
+#[must_use]
 pub fn lookup_pinned_sha256(cef_version: &str, platform_name: &str) -> Option<&'static str> {
     let rel = lookup_pinned_release(cef_version)?;
     rel.assets
@@ -254,6 +261,7 @@ fn github_release_asset_download_url(repo: &str, tag: &str, file_name: &str) -> 
 
 /// Persistent local SSD cache directory for downloaded CEF `.tar.bz2` archives so `debug`/`release`
 /// builds and `cargo clean` reuse verified archives without re-downloading ~180 MB.
+#[must_use]
 pub fn default_archive_cache_dir() -> Option<PathBuf> {
     if let Some(custom) = env::var_os("VETRA_CEF_CACHE_DIR")
         && !custom.is_empty()
@@ -342,6 +350,7 @@ fn evict_stale_stock_cef_in_build_env(cef_version: &str) {
     }
 }
 
+#[must_use]
 pub fn default_version(version: &str) -> String {
     let resolved = unwrap_cef_version(version).unwrap_or_else(|_| version.to_string());
     evict_stale_stock_cef_in_build_env(&resolved);
@@ -366,6 +375,15 @@ fn unwrap_cef_version(version: &str) -> Result<String> {
         .clone())
 }
 
+/// Validates `archive.json` inside `location` against `version` and the active codec/pinning
+/// policy.
+///
+/// # Errors
+///
+/// Returns an error if `version` or the recorded archive version is invalid semver,
+/// `archive.json` cannot be read or parsed, the archive version is newer than `version`,
+/// proprietary codecs are required but absent, the version is not pinned, or the recorded
+/// SHA-256 hash does not match the pinned checksum.
 pub fn check_archive_json(version: &str, location: &str) -> Result<()> {
     check_archive_json_with_policy(
         version,
@@ -381,10 +399,11 @@ fn check_archive_json_with_policy(
     require_codecs: bool,
     require_pinned: bool,
 ) -> Result<()> {
+    static PATTERN: OnceLock<core::result::Result<Regex, regex::Error>> = OnceLock::new();
+
     let expected_raw = unwrap_cef_version(version)?;
     let expected = Version::parse(&expected_raw)?;
 
-    static PATTERN: OnceLock<core::result::Result<Regex, regex::Error>> = OnceLock::new();
     let pattern = PATTERN
         .get_or_init(|| Regex::new(r"^cef_binary_([^+]+)(:?\+.+)?$"))
         .as_ref()
@@ -440,6 +459,7 @@ where
     std::path::absolute(&location).unwrap_or(location)
 }
 
+#[must_use]
 pub fn default_download_url() -> String {
     if let Ok(custom) = env::var("CEF_DOWNLOAD_URL") {
         return custom;
@@ -534,11 +554,78 @@ fn fetch_sha256_sidecar(url: &str) -> Result<Option<String>> {
     Ok(normalize_sha256_hex(first_token))
 }
 
+fn download_to_part_file(
+    url: &str,
+    part_file_path: &Path,
+    has_sha256: bool,
+    show_progress: bool,
+) -> Result<()> {
+    let resp = ureq::get(url).header("User-Agent", USER_AGENT).call()?;
+
+    let expected = match resp.headers().get("Content-Length") {
+        Some(raw) => {
+            let raw_str = raw.to_str()?;
+            let parsed = raw_str
+                .parse::<u64>()
+                .map_err(|_| Error::InvalidContentLength(raw_str.to_owned()))?;
+            Some(parsed)
+        }
+        None if has_sha256 => None,
+        None => return Err(Error::MissingContentLength),
+    };
+
+    let mut part_file = File::create(part_file_path)?;
+    let downloaded = if let Some(total) = expected
+        && show_progress
+        && io::stdout().is_terminal()
+    {
+        const DOWNLOAD_TEMPLATE: &str = "{msg} {spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({eta})";
+        let bar = indicatif::ProgressBar::new(total);
+        bar.set_style(
+            indicatif::ProgressStyle::with_template(DOWNLOAD_TEMPLATE)
+                .expect("invalid template")
+                .progress_chars("##-"),
+        );
+        bar.set_message("Downloading");
+        std::io::copy(
+            &mut bar.wrap_read(resp.into_body().into_reader()),
+            &mut part_file,
+        )?
+    } else {
+        let mut reader = resp.into_body().into_reader();
+        std::io::copy(&mut reader, &mut part_file)?
+    };
+    part_file.flush()?;
+
+    if let Some(expected) = expected
+        && downloaded != expected
+    {
+        let _ = fs_err::remove_file(part_file_path);
+        return Err(Error::UnexpectedFileSize {
+            downloaded,
+            expected,
+        });
+    }
+    Ok(())
+}
+
 impl CefIndex {
+    /// Downloads or constructs the CEF release index from the default download URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if [`Self::download_from`] fails.
     pub fn download() -> Result<Self> {
         Self::download_from(&default_download_url())
     }
 
+    /// Downloads or constructs the CEF release index from `url`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configured GitHub repository slug is invalid, the HTTP request fails
+    /// (with no usable cached index), the response JSON cannot be parsed, or a release asset is
+    /// missing a cryptographic checksum.
     pub fn download_from(url: &str) -> Result<Self> {
         if requires_pinned_sha256() && is_github_releases_api_url(url) {
             let repo = configured_github_repo()?;
@@ -562,6 +649,7 @@ impl CefIndex {
     /// Builds a deterministic offline [`CefIndex`] strictly from [`PINNED_CEF_RELEASES`],
     /// avoiding unauthenticated `api.github.com` rate limits and rejecting any unpinned
     /// CEF upgrade until audited.
+    #[must_use]
     pub fn from_pinned_releases(github_repo: &str) -> Self {
         Self::from_pinned_releases_slice(github_repo, PINNED_CEF_RELEASES)
     }
@@ -721,6 +809,11 @@ impl CefIndex {
         Ok(index)
     }
 
+    /// Returns the platform index entry matching the Rust target triple `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::UnsupportedTarget` if `target` is not a supported CEF target triple.
     pub fn platform(&self, target: &str) -> Result<&CefPlatform> {
         match target {
             "aarch64-apple-darwin" => Ok(&self.macosarm64),
@@ -751,6 +844,12 @@ impl CefPlatform {
         }
     }
 
+    /// Looks up `cef_version` (exact match or `<short>+...` prefix) in this platform's release list.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::UnpinnedCefVersion` when the index is pinned-only and `cef_version` is not in
+    /// `PINNED_CEF_RELEASES`, or `Error::VersionNotFound` if no matching version exists.
     pub fn version(&self, cef_version: &str) -> Result<&CefVersion> {
         let version_prefix = format!("{cef_version}+");
         self.versions
@@ -765,6 +864,12 @@ impl CefPlatform {
             })
     }
 
+    /// Returns the highest semver release available for `channel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::VersionNotFound` if no version matches `channel`, or
+    /// `Error::InvalidRegexPattern` if internal version regex initialization fails.
     pub fn latest(&self, channel: Channel) -> Result<&CefVersion> {
         static PATTERN: OnceLock<core::result::Result<Regex, regex::Error>> = OnceLock::new();
         let pattern = PATTERN
@@ -796,6 +901,11 @@ pub struct CefVersion {
 }
 
 impl CefVersion {
+    /// Downloads and verifies the minimal archive for this version from the default download URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if [`Self::download_archive_from`] fails.
     pub fn download_archive<P>(&self, location: P, show_progress: bool) -> Result<PathBuf>
     where
         P: AsRef<Path>,
@@ -803,6 +913,14 @@ impl CefVersion {
         self.download_archive_from(&default_download_url(), location, show_progress)
     }
 
+    /// Downloads and verifies the minimal archive for this version from `url` into `location` (or
+    /// the shared local archive cache).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no minimal archive entry exists, the HTTP download or `Content-Length`
+    /// check fails, checksum verification fails (`Error::CorruptedFile` or `Error::MissingChecksum`),
+    /// or local filesystem I/O fails.
     pub fn download_archive_from<P>(
         &self,
         url: &str,
@@ -863,57 +981,12 @@ impl CefVersion {
         }
 
         let part_file_path = store_dir.join(format!("{file_name}.part.{}", std::process::id()));
-        let resp = ureq::get(&cef_url)
-            .header("User-Agent", USER_AGENT)
-            .call()?;
-
-        let expected = match resp.headers().get("Content-Length") {
-            Some(raw) => {
-                let raw_str = raw.to_str()?;
-                let parsed = raw_str
-                    .parse::<u64>()
-                    .map_err(|_| Error::InvalidContentLength(raw_str.to_owned()))?;
-                Some(parsed)
-            }
-            None if entry.sha256.is_some() => None,
-            None => return Err(Error::MissingContentLength),
-        };
-
-        let downloaded = {
-            let mut part_file = File::create(&part_file_path)?;
-            let bytes = if let Some(total) = expected
-                && show_progress
-                && io::stdout().is_terminal()
-            {
-                const DOWNLOAD_TEMPLATE: &str = "{msg} {spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({eta})";
-                let bar = indicatif::ProgressBar::new(total);
-                bar.set_style(
-                    indicatif::ProgressStyle::with_template(DOWNLOAD_TEMPLATE)
-                        .expect("invalid template")
-                        .progress_chars("##-"),
-                );
-                bar.set_message("Downloading");
-                std::io::copy(
-                    &mut bar.wrap_read(resp.into_body().into_reader()),
-                    &mut part_file,
-                )?
-            } else {
-                let mut reader = resp.into_body().into_reader();
-                std::io::copy(&mut reader, &mut part_file)?
-            };
-            part_file.flush()?;
-            bytes
-        };
-
-        if let Some(expected) = expected
-            && downloaded != expected
-        {
-            let _ = fs_err::remove_file(&part_file_path);
-            return Err(Error::UnexpectedFileSize {
-                downloaded,
-                expected,
-            });
-        }
+        download_to_part_file(
+            &cef_url,
+            &part_file_path,
+            entry.sha256.is_some(),
+            show_progress,
+        )?;
 
         if !verify_archive_checksum(&part_file_path, entry)? {
             let _ = fs_err::remove_file(&part_file_path);
@@ -934,6 +1007,13 @@ impl CefVersion {
         Ok(target_file)
     }
 
+    /// Downloads and verifies the minimal archive from the default download URL, retrying transient
+    /// I/O and HTTP errors up to `max_retries` times.
+    ///
+    /// # Errors
+    ///
+    /// Returns the last error from [`Self::download_archive_with_retry_from`] if all attempts fail
+    /// or a non-retryable error occurs.
     pub fn download_archive_with_retry<P>(
         &self,
         location: P,
@@ -953,6 +1033,13 @@ impl CefVersion {
         )
     }
 
+    /// Downloads and verifies the minimal archive from `url`, retrying transient `Error::Io` and
+    /// `Error::Request` failures up to `max_retries` times with linear backoff (`retry_delay`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the last error from [`Self::download_archive_from`] once retries are exhausted or
+    /// when a non-retryable error occurs.
     pub fn download_archive_with_retry_from<P>(
         &self,
         url: &str,
@@ -979,6 +1066,11 @@ impl CefVersion {
         result
     }
 
+    /// Returns the `"minimal"` distribution file metadata for this CEF version.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::VersionNotFound` if this version has no `"minimal"` file entry.
     pub fn minimal(&self) -> Result<&CefFile> {
         self.files
             .iter()
@@ -986,6 +1078,11 @@ impl CefVersion {
             .ok_or_else(|| Error::VersionNotFound(self.cef_version.clone()))
     }
 
+    /// Writes the `"minimal"` distribution metadata to `archive.json` inside `location`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no `"minimal"` entry exists or if writing `archive.json` fails.
     pub fn write_archive_json<P>(&self, location: P) -> Result<()>
     where
         P: AsRef<Path>,
@@ -1010,6 +1107,12 @@ pub struct CefFile {
 }
 
 impl CefFile {
+    /// Serializes this archive metadata as pretty-printed JSON to `archive.json` inside `location`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Json` if serialization fails or `Error::Io` if creating/writing
+    /// `archive.json` fails.
     pub fn write_archive_json<P>(&self, location: P) -> Result<()>
     where
         P: AsRef<Path>,

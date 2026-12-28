@@ -16,6 +16,10 @@ pub enum PageContextMediaKind {
     Audio,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat mirror of Chromium media context-menu capability and state flags"
+)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PageContextMediaFlags {
     pub in_error: bool,
@@ -33,6 +37,10 @@ pub struct PageContextMediaFlags {
     pub can_save_video_frame: bool,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat mirror of Chromium editable context-menu capability flags"
+)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PageContextEditFlags {
     pub can_undo: bool,
@@ -45,6 +53,10 @@ pub struct PageContextEditFlags {
     pub can_select_all: bool,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat snapshot of independent Chromium context-menu hit-test flags"
+)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PageContextMenuRequest {
     pub menu_id: u64,
@@ -67,6 +79,10 @@ pub struct PageContextMenuRequest {
     pub dictionary_suggestions: Vec<String>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat snapshot of independent tab navigation and privacy state flags"
+)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PageContextTabSnapshot {
     pub is_loading: bool,
@@ -214,6 +230,7 @@ pub enum PageMenuEntrySpec {
     Divider,
 }
 
+#[must_use]
 pub fn is_safe_openable_link_url(url: &str) -> bool {
     let trimmed = url.trim();
     let Some((scheme, rest)) = trimmed.split_once("://") else {
@@ -223,6 +240,7 @@ pub fn is_safe_openable_link_url(url: &str) -> bool {
         && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
 }
 
+#[must_use]
 pub fn is_safe_openable_media_url(url: &str) -> bool {
     if is_safe_openable_link_url(url) {
         return true;
@@ -233,6 +251,7 @@ pub fn is_safe_openable_media_url(url: &str) -> bool {
         || lower.starts_with("data:audio/")
 }
 
+#[must_use]
 pub fn truncate_menu_quote(text: &str, max_chars: usize) -> String {
     let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let limit = max_chars.max(4);
@@ -290,6 +309,7 @@ fn push_section_divider(entries: &mut Vec<PageMenuEntrySpec>) {
     }
 }
 
+#[must_use]
 pub fn resolve_effective_page_url(req_page_url: &str, tab_url: &str) -> String {
     let req_u = req_page_url.trim();
     let tab_u = tab_url.trim();
@@ -299,183 +319,255 @@ pub fn resolve_effective_page_url(req_page_url: &str, tab_url: &str) -> String {
         }
         return tab_u.to_string();
     }
-    if !req_u.is_empty() {
-        req_u.to_string()
-    } else {
+    if req_u.is_empty() {
         tab_u.to_string()
+    } else {
+        req_u.to_string()
     }
 }
 
-pub fn build_page_context_menu(
-    req: &PageContextMenuRequest,
-    tab: &PageContextTabSnapshot,
+struct PageMenuBuilder<'a> {
+    req: &'a PageContextMenuRequest,
+    tab: &'a PageContextTabSnapshot,
     language: Language,
-    hints: &PageMenuShortcutHints,
-) -> Vec<PageMenuEntrySpec> {
-    let s = language.strings();
-    let mut entries: Vec<PageMenuEntrySpec> = Vec::with_capacity(16);
+    s: &'static crate::i18n::UiStrings,
+    hints: &'a PageMenuShortcutHints,
+    effective_page_url: String,
+    has_selection: bool,
+    entries: Vec<PageMenuEntrySpec>,
+}
 
-    let effective_page_url_owned = resolve_effective_page_url(&req.page_url, &tab.tab_url);
-    let effective_page_url = effective_page_url_owned.as_str();
-    let has_selection = !req.selection_text.trim().is_empty();
-
-    if req.is_editable {
-        let misspelled = req.misspelled_word.trim();
-        if !misspelled.is_empty() {
-            if req.dictionary_suggestions.is_empty() {
-                entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec {
-                    id: "page-ctx-spell-empty".to_string(),
-                    label: s.page_menu_no_spelling_suggestions.to_string(),
-                    hint: None,
-                    enabled: false,
-                    checked: None,
-                    kind: PageMenuRowKind::LabelOnly,
-                }));
-            } else {
-                for (idx, word) in req.dictionary_suggestions.iter().take(5).enumerate() {
-                    entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-                        format!("page-ctx-spell-{idx}"),
-                        word.clone(),
-                        None,
-                        true,
-                        PageMenuAction::ReplaceMisspelling(idx),
-                    )));
-                }
-            }
-            entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-                "page-ctx-spell-add",
-                s.page_menu_add_to_dictionary,
-                None,
-                true,
-                PageMenuAction::AddToDictionary,
-            )));
-            push_section_divider(&mut entries);
+impl<'a> PageMenuBuilder<'a> {
+    fn new(
+        req: &'a PageContextMenuRequest,
+        tab: &'a PageContextTabSnapshot,
+        language: Language,
+        hints: &'a PageMenuShortcutHints,
+    ) -> Self {
+        Self {
+            req,
+            tab,
+            language,
+            s: language.strings(),
+            hints,
+            effective_page_url: resolve_effective_page_url(&req.page_url, &tab.tab_url),
+            has_selection: !req.selection_text.trim().is_empty(),
+            entries: Vec::with_capacity(16),
         }
-
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-            "page-ctx-undo",
-            s.page_menu_undo,
-            hints.undo.clone(),
-            req.edit_flags.can_undo,
-            PageMenuAction::Undo,
-        )));
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-            "page-ctx-redo",
-            s.page_menu_redo,
-            hints.redo.clone(),
-            req.edit_flags.can_redo,
-            PageMenuAction::Redo,
-        )));
-        push_section_divider(&mut entries);
-
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-            "page-ctx-cut",
-            s.page_menu_cut,
-            hints.cut.clone(),
-            req.edit_flags.can_cut,
-            PageMenuAction::Cut,
-        )));
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-            "page-ctx-copy",
-            s.page_menu_copy,
-            hints.copy.clone(),
-            req.edit_flags.can_copy || has_selection,
-            PageMenuAction::Copy,
-        )));
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-            "page-ctx-paste",
-            s.page_menu_paste,
-            hints.paste.clone(),
-            req.edit_flags.can_paste,
-            PageMenuAction::Paste,
-        )));
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-            "page-ctx-paste-plain",
-            s.page_menu_paste_plain,
-            hints.paste_plain.clone(),
-            req.edit_flags.can_paste_plain || req.edit_flags.can_paste,
-            PageMenuAction::PastePlain,
-        )));
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-            "page-ctx-delete",
-            s.page_menu_delete,
-            None,
-            req.edit_flags.can_delete || has_selection,
-            PageMenuAction::Delete,
-        )));
-        push_section_divider(&mut entries);
-
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-            "page-ctx-select-all",
-            s.page_menu_select_all,
-            hints.select_all.clone(),
-            req.edit_flags.can_select_all,
-            PageMenuAction::SelectAll,
-        )));
-
-        if has_selection {
-            push_section_divider(&mut entries);
-            if let Some(sel_url) = extract_plain_text_url(&req.selection_text) {
-                let snippet = truncate_menu_quote(&sel_url, 32);
-                entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-                    "page-ctx-selection-goto",
-                    language.format_page_menu_go_to_url(&snippet),
-                    None,
-                    true,
-                    PageMenuAction::OpenSelectionUrlInNewTab,
-                )));
-            }
-            let snippet = truncate_menu_quote(&req.selection_text, 28);
-            entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-                "page-ctx-selection-search",
-                language.format_page_menu_search_web_entry(&tab.search_engine, &snippet),
-                None,
-                true,
-                PageMenuAction::SearchSelectionInNewTab,
-            )));
-        }
-
-        push_section_divider(&mut entries);
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-            "page-ctx-inspect",
-            s.page_menu_inspect,
-            hints.inspect.clone(),
-            true,
-            PageMenuAction::InspectElement,
-        )));
-        return entries;
     }
 
-    let has_link = !req.link_url.trim().is_empty();
-    let has_image = req.media_kind == PageContextMediaKind::Image;
-    let has_av = matches!(
-        req.media_kind,
-        PageContextMediaKind::Video | PageContextMediaKind::Audio
-    );
+    fn push_action(
+        &mut self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        hint: Option<String>,
+        enabled: bool,
+        action: PageMenuAction,
+    ) {
+        self.entries
+            .push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
+                id, label, hint, enabled, action,
+            )));
+    }
 
-    // 1. Link section
-    if has_link {
-        let can_open_link = is_safe_openable_link_url(&req.link_url);
+    fn push_check(
+        &mut self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        enabled: bool,
+        checked: bool,
+        action: PageMenuAction,
+    ) {
+        self.entries
+            .push(PageMenuEntrySpec::Item(PageMenuRowSpec::check_action(
+                id, label, enabled, checked, action,
+            )));
+    }
+
+    fn push_divider(&mut self) {
+        push_section_divider(&mut self.entries);
+    }
+
+    fn build(mut self) -> Vec<PageMenuEntrySpec> {
+        if self.req.is_editable {
+            self.build_editable_menu();
+            return self.entries;
+        }
+        if !self.req.link_url.trim().is_empty() {
+            self.append_link_section();
+        }
+        if self.has_selection {
+            self.append_selection_section();
+        }
+        if self.req.media_kind == PageContextMediaKind::Image {
+            self.append_image_section();
+        }
+        if matches!(
+            self.req.media_kind,
+            PageContextMediaKind::Video | PageContextMediaKind::Audio
+        ) {
+            self.append_media_section();
+        }
+        self.append_page_navigation_section();
+        if self.req.is_subframe {
+            self.append_subframe_section();
+        }
+        self.append_developer_section();
+        self.entries
+    }
+
+    fn build_editable_menu(&mut self) {
+        self.append_spellcheck_section();
+        self.push_action(
+            "page-ctx-undo",
+            self.s.page_menu_undo,
+            self.hints.undo.clone(),
+            self.req.edit_flags.can_undo,
+            PageMenuAction::Undo,
+        );
+        self.push_action(
+            "page-ctx-redo",
+            self.s.page_menu_redo,
+            self.hints.redo.clone(),
+            self.req.edit_flags.can_redo,
+            PageMenuAction::Redo,
+        );
+        self.push_divider();
+        self.push_action(
+            "page-ctx-cut",
+            self.s.page_menu_cut,
+            self.hints.cut.clone(),
+            self.req.edit_flags.can_cut,
+            PageMenuAction::Cut,
+        );
+        self.push_action(
+            "page-ctx-copy",
+            self.s.page_menu_copy,
+            self.hints.copy.clone(),
+            self.req.edit_flags.can_copy || self.has_selection,
+            PageMenuAction::Copy,
+        );
+        self.push_action(
+            "page-ctx-paste",
+            self.s.page_menu_paste,
+            self.hints.paste.clone(),
+            self.req.edit_flags.can_paste,
+            PageMenuAction::Paste,
+        );
+        self.push_action(
+            "page-ctx-paste-plain",
+            self.s.page_menu_paste_plain,
+            self.hints.paste_plain.clone(),
+            self.req.edit_flags.can_paste_plain || self.req.edit_flags.can_paste,
+            PageMenuAction::PastePlain,
+        );
+        self.push_action(
+            "page-ctx-delete",
+            self.s.page_menu_delete,
+            None,
+            self.req.edit_flags.can_delete || self.has_selection,
+            PageMenuAction::Delete,
+        );
+        self.push_divider();
+        self.push_action(
+            "page-ctx-select-all",
+            self.s.page_menu_select_all,
+            self.hints.select_all.clone(),
+            self.req.edit_flags.can_select_all,
+            PageMenuAction::SelectAll,
+        );
+        if self.has_selection {
+            self.push_divider();
+            self.append_selection_lookup_items();
+        }
+        self.push_divider();
+        self.push_action(
+            "page-ctx-inspect",
+            self.s.page_menu_inspect,
+            self.hints.inspect.clone(),
+            true,
+            PageMenuAction::InspectElement,
+        );
+    }
+
+    fn append_spellcheck_section(&mut self) {
+        if self.req.misspelled_word.trim().is_empty() {
+            return;
+        }
+        if self.req.dictionary_suggestions.is_empty() {
+            self.entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec {
+                id: "page-ctx-spell-empty".to_string(),
+                label: self.s.page_menu_no_spelling_suggestions.to_string(),
+                hint: None,
+                enabled: false,
+                checked: None,
+                kind: PageMenuRowKind::LabelOnly,
+            }));
+        } else {
+            for (idx, word) in self.req.dictionary_suggestions.iter().take(5).enumerate() {
+                self.push_action(
+                    format!("page-ctx-spell-{idx}"),
+                    word.clone(),
+                    None,
+                    true,
+                    PageMenuAction::ReplaceMisspelling(idx),
+                );
+            }
+        }
+        self.push_action(
+            "page-ctx-spell-add",
+            self.s.page_menu_add_to_dictionary,
+            None,
+            true,
+            PageMenuAction::AddToDictionary,
+        );
+        self.push_divider();
+    }
+
+    fn append_selection_lookup_items(&mut self) {
+        if let Some(sel_url) = extract_plain_text_url(&self.req.selection_text) {
+            let snippet = truncate_menu_quote(&sel_url, 32);
+            self.push_action(
+                "page-ctx-selection-goto",
+                self.language.format_page_menu_go_to_url(&snippet),
+                None,
+                true,
+                PageMenuAction::OpenSelectionUrlInNewTab,
+            );
+        }
+        let snippet = truncate_menu_quote(&self.req.selection_text, 28);
+        self.push_action(
+            "page-ctx-selection-search",
+            self.language
+                .format_page_menu_search_web_entry(&self.tab.search_engine, &snippet),
+            None,
+            true,
+            PageMenuAction::SearchSelectionInNewTab,
+        );
+    }
+
+    fn append_link_section(&mut self) {
+        let can_open_link = is_safe_openable_link_url(&self.req.link_url);
         let mut sub_items = vec![
             PageMenuRowSpec::action(
                 "page-ctx-open-link-new-tab",
-                s.page_menu_open_link_new_tab,
+                self.s.page_menu_open_link_new_tab,
                 None,
                 can_open_link,
                 PageMenuAction::OpenLinkNewTab,
             ),
             PageMenuRowSpec::action(
                 "page-ctx-open-link-bg-tab",
-                s.page_menu_open_link_bg_tab,
+                self.s.page_menu_open_link_bg_tab,
                 None,
                 can_open_link,
                 PageMenuAction::OpenLinkBackgroundTab,
             ),
         ];
-        if !tab.is_anonymous {
+        if !self.tab.is_anonymous {
             sub_items.push(PageMenuRowSpec::action(
                 "page-ctx-open-link-new-window",
-                s.page_menu_open_link_new_window,
+                self.s.page_menu_open_link_new_window,
                 None,
                 can_open_link,
                 PageMenuAction::OpenLinkNewWindow,
@@ -483,15 +575,15 @@ pub fn build_page_context_menu(
         }
         sub_items.push(PageMenuRowSpec::action(
             "page-ctx-open-link-anon-window",
-            s.page_menu_open_link_anon_window,
+            self.s.page_menu_open_link_anon_window,
             None,
             can_open_link,
             PageMenuAction::OpenLinkAnonymousWindow,
         ));
 
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec {
+        self.entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec {
             id: "page-ctx-open-link".to_string(),
-            label: s.page_menu_open_link.to_string(),
+            label: self.s.page_menu_open_link.to_string(),
             hint: None,
             enabled: can_open_link,
             checked: None,
@@ -500,320 +592,305 @@ pub fn build_page_context_menu(
                 items: sub_items,
             },
         }));
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
+        self.push_action(
             "page-ctx-copy-link-url",
-            s.page_menu_copy_link_url,
+            self.s.page_menu_copy_link_url,
             None,
             true,
             PageMenuAction::CopyLinkUrl,
-        )));
-        if !req.link_text.trim().is_empty() {
-            entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
+        );
+        if !self.req.link_text.trim().is_empty() {
+            self.push_action(
                 "page-ctx-copy-link-text",
-                s.page_menu_copy_link_text,
+                self.s.page_menu_copy_link_text,
                 None,
                 true,
                 PageMenuAction::CopyLinkText,
-            )));
+            );
         }
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
+        self.push_action(
             "page-ctx-save-link-as",
-            s.page_menu_save_link_as,
+            self.s.page_menu_save_link_as,
             None,
             can_open_link,
             PageMenuAction::SaveLinkAs,
-        )));
+        );
     }
 
-    // 2. Selected text section
-    if has_selection {
-        push_section_divider(&mut entries);
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
+    fn append_selection_section(&mut self) {
+        self.push_divider();
+        self.push_action(
             "page-ctx-copy",
-            s.page_menu_copy,
-            hints.copy.clone(),
+            self.s.page_menu_copy,
+            self.hints.copy.clone(),
             true,
             PageMenuAction::Copy,
-        )));
-        if req.can_copy_link_to_text {
-            entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
+        );
+        if self.req.can_copy_link_to_text {
+            self.push_action(
                 "page-ctx-copy-link-to-text",
-                s.page_menu_copy_link_to_text,
+                self.s.page_menu_copy_link_to_text,
                 None,
                 true,
                 PageMenuAction::CopyLinkToText,
-            )));
+            );
         }
-        if let Some(sel_url) = extract_plain_text_url(&req.selection_text) {
-            let snippet = truncate_menu_quote(&sel_url, 32);
-            entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-                "page-ctx-selection-goto",
-                language.format_page_menu_go_to_url(&snippet),
-                None,
-                true,
-                PageMenuAction::OpenSelectionUrlInNewTab,
-            )));
-        }
-        let snippet = truncate_menu_quote(&req.selection_text, 28);
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-            "page-ctx-selection-search",
-            language.format_page_menu_search_web_entry(&tab.search_engine, &snippet),
-            None,
-            true,
-            PageMenuAction::SearchSelectionInNewTab,
-        )));
+        self.append_selection_lookup_items();
     }
 
-    // 3. Image section
-    if has_image {
-        push_section_divider(&mut entries);
-        let has_src = !req.source_url.trim().is_empty();
-        let can_open_img = is_safe_openable_media_url(&req.source_url);
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
+    fn append_image_section(&mut self) {
+        self.push_divider();
+        let has_src = !self.req.source_url.trim().is_empty();
+        let can_open_img = is_safe_openable_media_url(&self.req.source_url);
+        self.push_action(
             "page-ctx-open-image-new-tab",
-            s.page_menu_open_image_new_tab,
+            self.s.page_menu_open_image_new_tab,
             None,
             can_open_img,
             PageMenuAction::OpenImageInNewTab,
-        )));
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
+        );
+        self.push_action(
             "page-ctx-copy-image",
-            s.page_menu_copy_image,
+            self.s.page_menu_copy_image,
             None,
-            req.has_image_contents,
+            self.req.has_image_contents,
             PageMenuAction::CopyImage,
-        )));
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
+        );
+        self.push_action(
             "page-ctx-copy-image-url",
-            s.page_menu_copy_image_url,
+            self.s.page_menu_copy_image_url,
             None,
             has_src,
             PageMenuAction::CopyImageUrl,
-        )));
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
+        );
+        self.push_action(
             "page-ctx-save-image-as",
-            s.page_menu_save_image_as,
+            self.s.page_menu_save_image_as,
             None,
-            req.has_image_contents || can_open_img,
+            self.req.has_image_contents || can_open_img,
             PageMenuAction::SaveImageAs,
-        )));
+        );
     }
 
-    // 4. Video & Audio section
-    if has_av {
-        push_section_divider(&mut entries);
-        let mf = req.media_flags;
-        let is_video = req.media_kind == PageContextMediaKind::Video;
+    fn append_media_section(&mut self) {
+        self.push_divider();
+        let mf = self.req.media_flags;
+        let is_video = self.req.media_kind == PageContextMediaKind::Video;
         let play_label = if mf.paused {
-            s.page_menu_media_play
+            self.s.page_menu_media_play
         } else {
-            s.page_menu_media_pause
+            self.s.page_menu_media_pause
         };
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
+        self.push_action(
             "page-ctx-media-play",
             play_label,
             None,
             !mf.in_error,
             PageMenuAction::MediaTogglePlay,
-        )));
+        );
         let mute_label = if mf.muted {
-            s.page_menu_media_unmute
+            self.s.page_menu_media_unmute
         } else {
-            s.page_menu_media_mute
+            self.s.page_menu_media_mute
         };
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
+        self.push_action(
             "page-ctx-media-mute",
             mute_label,
             None,
             !mf.in_error && (mf.has_audio || mf.muted),
             PageMenuAction::MediaToggleMute,
-        )));
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::check_action(
+        );
+        self.push_check(
             "page-ctx-media-loop",
-            s.page_menu_media_loop,
+            self.s.page_menu_media_loop,
             !mf.in_error && mf.can_loop,
             mf.looping,
             PageMenuAction::MediaToggleLoop,
-        )));
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::check_action(
+        );
+        self.push_check(
             "page-ctx-media-controls",
-            s.page_menu_media_controls,
+            self.s.page_menu_media_controls,
             !mf.in_error && mf.can_toggle_controls,
             mf.controls_visible,
             PageMenuAction::MediaToggleControls,
-        )));
+        );
         if is_video {
-            entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::check_action(
+            self.push_check(
                 "page-ctx-media-pip",
-                s.page_menu_media_pip,
+                self.s.page_menu_media_pip,
                 !mf.in_error && (mf.can_picture_in_picture || mf.in_picture_in_picture),
                 mf.in_picture_in_picture,
                 PageMenuAction::MediaTogglePictureInPicture,
-            )));
-            push_section_divider(&mut entries);
-            entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
+            );
+            self.push_divider();
+            self.push_action(
                 "page-ctx-copy-video-frame",
-                s.page_menu_copy_video_frame,
+                self.s.page_menu_copy_video_frame,
                 None,
                 !mf.in_error && mf.can_copy_video_frame,
                 PageMenuAction::CopyVideoFrame,
-            )));
-            entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
+            );
+            self.push_action(
                 "page-ctx-save-video-frame-as",
-                s.page_menu_save_video_frame_as,
+                self.s.page_menu_save_video_frame_as,
                 None,
                 !mf.in_error && mf.can_save_video_frame,
                 PageMenuAction::SaveVideoFrameAs,
-            )));
+            );
         }
-
-        let has_media_src =
-            !req.source_url.trim().is_empty() && !req.source_url.trim_start().starts_with("blob:");
-        let can_open_media = has_media_src && is_safe_openable_media_url(&req.source_url);
-        if has_media_src || mf.can_save {
-            push_section_divider(&mut entries);
-            let (open_lbl, copy_lbl, save_lbl) = if is_video {
-                (
-                    s.page_menu_open_video_new_tab,
-                    s.page_menu_copy_video_url,
-                    s.page_menu_save_video_as,
-                )
-            } else {
-                (
-                    s.page_menu_open_audio_new_tab,
-                    s.page_menu_copy_audio_url,
-                    s.page_menu_save_audio_as,
-                )
-            };
-            entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-                "page-ctx-open-media-new-tab",
-                open_lbl,
-                None,
-                can_open_media,
-                PageMenuAction::OpenMediaInNewTab,
-            )));
-            entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-                "page-ctx-copy-media-url",
-                copy_lbl,
-                None,
-                has_media_src,
-                PageMenuAction::CopyMediaUrl,
-            )));
-            entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-                "page-ctx-save-media-as",
-                save_lbl,
-                None,
-                mf.can_save && can_open_media,
-                PageMenuAction::SaveMediaAs,
-            )));
-        }
+        self.append_media_source_section(is_video);
     }
 
-    // 5. Page navigation & page-level tools (always kept below element-specific sections on
-    //    non-editable content so users never have to hunt for blank background pixels).
-    push_section_divider(&mut entries);
-    entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-        "page-ctx-back",
-        s.page_menu_back,
-        hints.back.clone(),
-        tab.can_go_back,
-        PageMenuAction::GoBack,
-    )));
-    entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-        "page-ctx-forward",
-        s.page_menu_forward,
-        hints.forward.clone(),
-        tab.can_go_forward,
-        PageMenuAction::GoForward,
-    )));
-    if tab.is_loading {
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-            "page-ctx-stop",
-            s.page_menu_stop,
+    fn append_media_source_section(&mut self, is_video: bool) {
+        let mf = self.req.media_flags;
+        let has_media_src = !self.req.source_url.trim().is_empty()
+            && !self.req.source_url.trim_start().starts_with("blob:");
+        let can_open_media = has_media_src && is_safe_openable_media_url(&self.req.source_url);
+        if !(has_media_src || mf.can_save) {
+            return;
+        }
+        self.push_divider();
+        let (open_lbl, copy_lbl, save_lbl) = if is_video {
+            (
+                self.s.page_menu_open_video_new_tab,
+                self.s.page_menu_copy_video_url,
+                self.s.page_menu_save_video_as,
+            )
+        } else {
+            (
+                self.s.page_menu_open_audio_new_tab,
+                self.s.page_menu_copy_audio_url,
+                self.s.page_menu_save_audio_as,
+            )
+        };
+        self.push_action(
+            "page-ctx-open-media-new-tab",
+            open_lbl,
             None,
-            true,
-            PageMenuAction::Stop,
-        )));
-    } else {
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-            "page-ctx-reload",
-            s.page_menu_reload,
-            hints.reload.clone(),
-            true,
-            PageMenuAction::Reload,
-        )));
+            can_open_media,
+            PageMenuAction::OpenMediaInNewTab,
+        );
+        self.push_action(
+            "page-ctx-copy-media-url",
+            copy_lbl,
+            None,
+            has_media_src,
+            PageMenuAction::CopyMediaUrl,
+        );
+        self.push_action(
+            "page-ctx-save-media-as",
+            save_lbl,
+            None,
+            mf.can_save && can_open_media,
+            PageMenuAction::SaveMediaAs,
+        );
     }
-    push_section_divider(&mut entries);
 
-    let has_url = !effective_page_url.is_empty();
-    entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-        "page-ctx-copy-page-url",
-        s.page_menu_copy_page_url,
-        None,
-        has_url,
-        PageMenuAction::CopyPageUrl,
-    )));
-    entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-        "page-ctx-save-as",
-        s.page_menu_save_as,
-        hints.save_as.clone(),
-        has_url,
-        PageMenuAction::SavePageAs,
-    )));
-    entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-        "page-ctx-print",
-        s.page_menu_print,
-        hints.print.clone(),
-        true,
-        PageMenuAction::Print,
-    )));
-    entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-        "page-ctx-select-all",
-        s.page_menu_select_all,
-        hints.select_all.clone(),
-        req.edit_flags.can_select_all,
-        PageMenuAction::SelectAll,
-    )));
+    fn append_page_navigation_section(&mut self) {
+        // Always kept below element-specific sections on non-editable content so users
+        // never have to hunt for blank background pixels.
+        self.push_divider();
+        self.push_action(
+            "page-ctx-back",
+            self.s.page_menu_back,
+            self.hints.back.clone(),
+            self.tab.can_go_back,
+            PageMenuAction::GoBack,
+        );
+        self.push_action(
+            "page-ctx-forward",
+            self.s.page_menu_forward,
+            self.hints.forward.clone(),
+            self.tab.can_go_forward,
+            PageMenuAction::GoForward,
+        );
+        if self.tab.is_loading {
+            self.push_action(
+                "page-ctx-stop",
+                self.s.page_menu_stop,
+                None,
+                true,
+                PageMenuAction::Stop,
+            );
+        } else {
+            self.push_action(
+                "page-ctx-reload",
+                self.s.page_menu_reload,
+                self.hints.reload.clone(),
+                true,
+                PageMenuAction::Reload,
+            );
+        }
+        self.push_divider();
+        let has_url = !self.effective_page_url.is_empty();
+        self.push_action(
+            "page-ctx-copy-page-url",
+            self.s.page_menu_copy_page_url,
+            None,
+            has_url,
+            PageMenuAction::CopyPageUrl,
+        );
+        self.push_action(
+            "page-ctx-save-as",
+            self.s.page_menu_save_as,
+            self.hints.save_as.clone(),
+            has_url,
+            PageMenuAction::SavePageAs,
+        );
+        self.push_action(
+            "page-ctx-print",
+            self.s.page_menu_print,
+            self.hints.print.clone(),
+            true,
+            PageMenuAction::Print,
+        );
+        self.push_action(
+            "page-ctx-select-all",
+            self.s.page_menu_select_all,
+            self.hints.select_all.clone(),
+            self.req.edit_flags.can_select_all,
+            PageMenuAction::SelectAll,
+        );
+    }
 
-    // 6. Subframe ("This frame") submenu
-    if req.is_subframe {
-        push_section_divider(&mut entries);
-        let can_open_frame = is_safe_openable_link_url(&req.frame_url);
+    fn append_subframe_section(&mut self) {
+        self.push_divider();
+        let can_open_frame = is_safe_openable_link_url(&self.req.frame_url);
         let can_view_frame_source =
-            can_open_frame && strip_view_source_prefix(&req.frame_url).is_none();
+            can_open_frame && strip_view_source_prefix(&self.req.frame_url).is_none();
         let frame_items = vec![
             PageMenuRowSpec::action(
                 "page-ctx-frame-reload",
-                s.page_menu_reload_frame,
+                self.s.page_menu_reload_frame,
                 None,
                 true,
                 PageMenuAction::ReloadFrame,
             ),
             PageMenuRowSpec::action(
                 "page-ctx-frame-open-new-tab",
-                s.page_menu_open_frame_new_tab,
+                self.s.page_menu_open_frame_new_tab,
                 None,
                 can_open_frame,
                 PageMenuAction::OpenFrameInNewTab,
             ),
             PageMenuRowSpec::action(
                 "page-ctx-frame-copy-url",
-                s.page_menu_copy_frame_url,
+                self.s.page_menu_copy_frame_url,
                 None,
                 can_open_frame,
                 PageMenuAction::CopyFrameUrl,
             ),
             PageMenuRowSpec::action(
                 "page-ctx-frame-view-source",
-                s.page_menu_view_frame_source,
+                self.s.page_menu_view_frame_source,
                 None,
                 can_view_frame_source,
                 PageMenuAction::ViewFrameSource,
             ),
         ];
-        entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec {
+        self.entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec {
             id: "page-ctx-this-frame".to_string(),
-            label: s.page_menu_this_frame.to_string(),
+            label: self.s.page_menu_this_frame.to_string(),
             hint: None,
             enabled: true,
             checked: None,
@@ -824,26 +901,35 @@ pub fn build_page_context_menu(
         }));
     }
 
-    // 7. Developer tools
-    push_section_divider(&mut entries);
-    let can_view_source = strip_view_source_prefix(effective_page_url).is_none()
-        && is_safe_openable_link_url(effective_page_url);
-    entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-        "page-ctx-view-source",
-        s.page_menu_view_source,
-        hints.view_source.clone(),
-        can_view_source,
-        PageMenuAction::ViewPageSource,
-    )));
-    entries.push(PageMenuEntrySpec::Item(PageMenuRowSpec::action(
-        "page-ctx-inspect",
-        s.page_menu_inspect,
-        hints.inspect.clone(),
-        true,
-        PageMenuAction::InspectElement,
-    )));
+    fn append_developer_section(&mut self) {
+        self.push_divider();
+        let can_view_source = strip_view_source_prefix(&self.effective_page_url).is_none()
+            && is_safe_openable_link_url(&self.effective_page_url);
+        self.push_action(
+            "page-ctx-view-source",
+            self.s.page_menu_view_source,
+            self.hints.view_source.clone(),
+            can_view_source,
+            PageMenuAction::ViewPageSource,
+        );
+        self.push_action(
+            "page-ctx-inspect",
+            self.s.page_menu_inspect,
+            self.hints.inspect.clone(),
+            true,
+            PageMenuAction::InspectElement,
+        );
+    }
+}
 
-    entries
+#[must_use]
+pub fn build_page_context_menu(
+    req: &PageContextMenuRequest,
+    tab: &PageContextTabSnapshot,
+    language: Language,
+    hints: &PageMenuShortcutHints,
+) -> Vec<PageMenuEntrySpec> {
+    PageMenuBuilder::new(req, tab, language, hints).build()
 }
 
 #[cfg(test)]
@@ -870,6 +956,17 @@ mod tests {
         })
     }
 
+    fn assert_contains_actions(
+        entries: &[PageMenuEntrySpec],
+        expected: &[PageMenuAction],
+        ctx: &str,
+    ) {
+        let actions = collect_actions(entries);
+        for action in expected {
+            assert!(actions.contains(action), "{ctx} missing {action:?}");
+        }
+    }
+
     #[test]
     fn plain_page_menu_swaps_reload_and_stop_and_includes_save_print_and_frame_submenu() {
         let req = PageContextMenuRequest {
@@ -894,17 +991,22 @@ mod tests {
         let hints = PageMenuShortcutHints::default();
 
         let entries_idle = build_page_context_menu(&req, &idle_tab, Language::Russian, &hints);
-        let actions_idle = collect_actions(&entries_idle);
-        assert!(actions_idle.contains(&PageMenuAction::GoBack));
-        assert!(actions_idle.contains(&PageMenuAction::GoForward));
-        assert!(actions_idle.contains(&PageMenuAction::Reload));
-        assert!(!actions_idle.contains(&PageMenuAction::Stop));
-        assert!(actions_idle.contains(&PageMenuAction::SavePageAs));
-        assert!(actions_idle.contains(&PageMenuAction::Print));
-        assert!(actions_idle.contains(&PageMenuAction::CopyPageUrl));
-        assert!(actions_idle.contains(&PageMenuAction::SelectAll));
-        assert!(actions_idle.contains(&PageMenuAction::ViewPageSource));
-        assert!(actions_idle.contains(&PageMenuAction::InspectElement));
+        assert_contains_actions(
+            &entries_idle,
+            &[
+                PageMenuAction::GoBack,
+                PageMenuAction::GoForward,
+                PageMenuAction::Reload,
+                PageMenuAction::SavePageAs,
+                PageMenuAction::Print,
+                PageMenuAction::CopyPageUrl,
+                PageMenuAction::SelectAll,
+                PageMenuAction::ViewPageSource,
+                PageMenuAction::InspectElement,
+            ],
+            "idle page menu",
+        );
+        assert!(!collect_actions(&entries_idle).contains(&PageMenuAction::Stop));
 
         let back_row = find_row(&entries_idle, "page-ctx-back").expect("back row");
         assert!(back_row.enabled);
@@ -939,19 +1041,29 @@ mod tests {
         // While loading, Reload becomes Stop ("Остановить").
         let loading_tab = PageContextTabSnapshot {
             is_loading: true,
-            ..idle_tab.clone()
+            ..idle_tab
         };
         let entries_loading =
             build_page_context_menu(&req, &loading_tab, Language::Russian, &hints);
         let stop_row = find_row(&entries_loading, "page-ctx-stop").expect("stop row");
         assert_eq!(stop_row.label, "Остановить");
         assert!(find_row(&entries_loading, "page-ctx-reload").is_none());
+    }
 
-        // Main frame (`is_subframe == false`) must NOT show "This frame" even when `frame_url` is populated.
+    #[test]
+    fn subframe_submenu_hidden_on_main_frame_and_restricted_on_srcdoc() {
+        let idle_tab = PageContextTabSnapshot {
+            tab_url: "https://example.com/docs".to_string(),
+            ..Default::default()
+        };
+        let hints = PageMenuShortcutHints::default();
+
         let main_frame_req = PageContextMenuRequest {
-            is_subframe: false,
+            menu_id: 1,
+            page_url: "https://example.com/docs".to_string(),
             frame_url: "https://example.com/docs".to_string(),
-            ..req.clone()
+            is_subframe: false,
+            ..Default::default()
         };
         let main_entries =
             build_page_context_menu(&main_frame_req, &idle_tab, Language::Russian, &hints);
@@ -960,11 +1072,10 @@ mod tests {
             "main frame must never include 'This frame' submenu"
         );
 
-        // Synthetic `about:srcdoc` subframe keeps Reload Frame enabled while disabling external URL actions.
         let srcdoc_req = PageContextMenuRequest {
             is_subframe: true,
             frame_url: "about:srcdoc".to_string(),
-            ..req
+            ..main_frame_req
         };
         let srcdoc_entries =
             build_page_context_menu(&srcdoc_req, &idle_tab, Language::Russian, &hints);
@@ -972,17 +1083,14 @@ mod tests {
             find_row(&srcdoc_entries, "page-ctx-this-frame").expect("srcdoc frame submenu");
         if let PageMenuRowKind::Submenu { items, .. } = &srcdoc_frame_row.kind {
             assert!(items[0].enabled, "Reload frame must stay enabled on srcdoc");
-            assert!(
-                !items[1].enabled,
-                "Open frame in new tab must be disabled on about:srcdoc"
-            );
+            assert!(!items[1].enabled, "Open frame must be disabled on srcdoc");
             assert!(
                 !items[2].enabled,
-                "Copy frame address must be disabled on about:srcdoc"
+                "Copy frame URL must be disabled on srcdoc"
             );
             assert!(
                 !items[3].enabled,
-                "View frame source must be disabled on about:srcdoc"
+                "View frame source must be disabled on srcdoc"
             );
         } else {
             panic!("expected Submenu");
@@ -1003,8 +1111,12 @@ mod tests {
             tab_url: "https://example.com".to_string(),
             ..Default::default()
         };
-        let entries =
-            build_page_context_menu(&req, &regular_tab, Language::Russian, &Default::default());
+        let entries = build_page_context_menu(
+            &req,
+            &regular_tab,
+            Language::Russian,
+            &PageMenuShortcutHints::default(),
+        );
         let open_row = find_row(&entries, "page-ctx-open-link").expect("open link submenu");
         match &open_row.kind {
             PageMenuRowKind::Submenu { kind, items } => {
@@ -1038,8 +1150,12 @@ mod tests {
             is_anonymous: true,
             ..regular_tab
         };
-        let anon_entries =
-            build_page_context_menu(&req, &anon_tab, Language::Russian, &Default::default());
+        let anon_entries = build_page_context_menu(
+            &req,
+            &anon_tab,
+            Language::Russian,
+            &PageMenuShortcutHints::default(),
+        );
         let anon_open = find_row(&anon_entries, "page-ctx-open-link").expect("anon open link");
         if let PageMenuRowKind::Submenu { items, .. } = &anon_open.kind {
             let sub_actions: Vec<PageMenuAction> = items
@@ -1076,8 +1192,9 @@ mod tests {
             can_copy_link_to_text: true,
             ..Default::default()
         };
+        let hints = PageMenuShortcutHints::default();
         let tab = PageContextTabSnapshot::default();
-        let entries = build_page_context_menu(&req, &tab, Language::English, &Default::default());
+        let entries = build_page_context_menu(&req, &tab, Language::English, &hints);
         let actions = collect_actions(&entries);
 
         // Link actions (without CopyLinkText since link_text is empty):
@@ -1101,8 +1218,7 @@ mod tests {
             search_engine: crate::SearchEngineEntry::from_builtin(crate::SearchEngine::Yandex),
             ..Default::default()
         };
-        let ru_entries =
-            build_page_context_menu(&req, &yandex_tab, Language::Russian, &Default::default());
+        let ru_entries = build_page_context_menu(&req, &yandex_tab, Language::Russian, &hints);
         let ru_search_row =
             find_row(&ru_entries, "page-ctx-selection-search").expect("ru selection search row");
         assert_eq!(
@@ -1120,8 +1236,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let custom_entries =
-            build_page_context_menu(&req, &custom_tab, Language::Russian, &Default::default());
+        let custom_entries = build_page_context_menu(&req, &custom_tab, Language::Russian, &hints);
         let custom_search_row = find_row(&custom_entries, "page-ctx-selection-search")
             .expect("custom selection search row");
         assert_eq!(
@@ -1178,7 +1293,6 @@ mod tests {
         };
         let hints = PageMenuShortcutHints::default();
 
-        // Image inside an embedded iframe keeps image items, general page items, and "This frame".
         let img_in_iframe_req = PageContextMenuRequest {
             menu_id: 10,
             page_url: "https://example.com/gallery".to_string(),
@@ -1195,33 +1309,30 @@ mod tests {
         };
         let img_entries =
             build_page_context_menu(&img_in_iframe_req, &tab, Language::Russian, &hints);
-        let img_actions = collect_actions(&img_entries);
-        for expected in [
-            PageMenuAction::OpenImageInNewTab,
-            PageMenuAction::SaveImageAs,
-            PageMenuAction::CopyImage,
-            PageMenuAction::CopyImageUrl,
-            PageMenuAction::GoBack,
-            PageMenuAction::GoForward,
-            PageMenuAction::Reload,
-            PageMenuAction::SavePageAs,
-            PageMenuAction::Print,
-            PageMenuAction::CopyPageUrl,
-            PageMenuAction::SelectAll,
-            PageMenuAction::ViewPageSource,
-            PageMenuAction::InspectElement,
-        ] {
-            assert!(
-                img_actions.contains(&expected),
-                "image menu missing {expected:?}"
-            );
-        }
+        assert_contains_actions(
+            &img_entries,
+            &[
+                PageMenuAction::OpenImageInNewTab,
+                PageMenuAction::SaveImageAs,
+                PageMenuAction::CopyImage,
+                PageMenuAction::CopyImageUrl,
+                PageMenuAction::GoBack,
+                PageMenuAction::GoForward,
+                PageMenuAction::Reload,
+                PageMenuAction::SavePageAs,
+                PageMenuAction::Print,
+                PageMenuAction::CopyPageUrl,
+                PageMenuAction::SelectAll,
+                PageMenuAction::ViewPageSource,
+                PageMenuAction::InspectElement,
+            ],
+            "image menu",
+        );
         assert!(
             find_row(&img_entries, "page-ctx-this-frame").is_some(),
             "image inside an <iframe> must still offer 'This frame' submenu"
         );
 
-        // Link while page is loading keeps link items plus 'Stop', 'Save page as...', etc.
         let loading_tab = PageContextTabSnapshot {
             is_loading: true,
             ..tab.clone()
@@ -1235,28 +1346,37 @@ mod tests {
         };
         let link_entries =
             build_page_context_menu(&link_req, &loading_tab, Language::Russian, &hints);
-        let link_actions = collect_actions(&link_entries);
-        for expected in [
-            PageMenuAction::CopyLinkUrl,
-            PageMenuAction::CopyLinkText,
-            PageMenuAction::SaveLinkAs,
-            PageMenuAction::GoBack,
-            PageMenuAction::GoForward,
-            PageMenuAction::Stop,
-            PageMenuAction::SavePageAs,
-            PageMenuAction::Print,
-            PageMenuAction::CopyPageUrl,
-            PageMenuAction::SelectAll,
-            PageMenuAction::ViewPageSource,
-            PageMenuAction::InspectElement,
-        ] {
-            assert!(
-                link_actions.contains(&expected),
-                "link menu while loading missing {expected:?}"
-            );
-        }
+        assert_contains_actions(
+            &link_entries,
+            &[
+                PageMenuAction::CopyLinkUrl,
+                PageMenuAction::CopyLinkText,
+                PageMenuAction::SaveLinkAs,
+                PageMenuAction::GoBack,
+                PageMenuAction::GoForward,
+                PageMenuAction::Stop,
+                PageMenuAction::SavePageAs,
+                PageMenuAction::Print,
+                PageMenuAction::CopyPageUrl,
+                PageMenuAction::SelectAll,
+                PageMenuAction::ViewPageSource,
+                PageMenuAction::InspectElement,
+            ],
+            "link menu while loading",
+        );
+    }
 
-        // Video element also retains general page actions below media controls.
+    #[test]
+    fn video_element_menu_keeps_general_page_items() {
+        let tab = PageContextTabSnapshot {
+            is_loading: false,
+            can_go_back: true,
+            can_go_forward: true,
+            is_anonymous: false,
+            tab_url: "https://example.com/gallery".to_string(),
+            ..Default::default()
+        };
+        let hints = PageMenuShortcutHints::default();
         let video_req = PageContextMenuRequest {
             menu_id: 12,
             page_url: "https://example.com/watch".to_string(),
@@ -1265,22 +1385,20 @@ mod tests {
             ..Default::default()
         };
         let video_entries = build_page_context_menu(&video_req, &tab, Language::English, &hints);
-        let video_actions = collect_actions(&video_entries);
-        for expected in [
-            PageMenuAction::MediaTogglePlay,
-            PageMenuAction::GoBack,
-            PageMenuAction::Reload,
-            PageMenuAction::SavePageAs,
-            PageMenuAction::Print,
-            PageMenuAction::CopyPageUrl,
-            PageMenuAction::ViewPageSource,
-            PageMenuAction::InspectElement,
-        ] {
-            assert!(
-                video_actions.contains(&expected),
-                "video menu missing {expected:?}"
-            );
-        }
+        assert_contains_actions(
+            &video_entries,
+            &[
+                PageMenuAction::MediaTogglePlay,
+                PageMenuAction::GoBack,
+                PageMenuAction::Reload,
+                PageMenuAction::SavePageAs,
+                PageMenuAction::Print,
+                PageMenuAction::CopyPageUrl,
+                PageMenuAction::ViewPageSource,
+                PageMenuAction::InspectElement,
+            ],
+            "video menu",
+        );
     }
 
     #[test]
@@ -1311,7 +1429,7 @@ mod tests {
             &video_req,
             &PageContextTabSnapshot::default(),
             Language::Russian,
-            &Default::default(),
+            &PageMenuShortcutHints::default(),
         );
         let play_row = find_row(&entries, "page-ctx-media-play").expect("play/pause row");
         assert_eq!(play_row.label, "Пауза");
@@ -1457,7 +1575,7 @@ mod tests {
             &req,
             &PageContextTabSnapshot::default(),
             Language::Russian,
-            &Default::default(),
+            &PageMenuShortcutHints::default(),
         );
         let actions = collect_actions(&entries);
         assert!(actions.contains(&PageMenuAction::ReplaceMisspelling(0)));

@@ -255,8 +255,7 @@ wrap_display_handler! {
         ) {
             let mut browser = browser;
             let candidates = icon_urls
-                .map(|list| normalize_favicon_candidates(collect_cef_string_list(list)))
-                .unwrap_or_default();
+                .map_or_default(|list| normalize_favicon_candidates(collect_cef_string_list(list)));
             if candidates.is_empty() {
                 return;
             }

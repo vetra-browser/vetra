@@ -144,17 +144,16 @@ pub(crate) fn sync_browser_zoom_for_url(
         if state.shutting_down || state.pending_closes.contains(&tab_id) {
             return;
         }
-        match explicit_percent {
-            Some(pct) => vetra_core::clamp_page_zoom_percent(pct),
-            None => {
-                let is_anon = state.is_tab_anonymous(tab_id);
-                let store = if is_anon {
-                    &state.anonymous_site_permissions
-                } else {
-                    &state.site_permissions
-                };
-                store.effective_zoom_percent(live_origin.as_deref())
-            }
+        if let Some(pct) = explicit_percent {
+            vetra_core::clamp_page_zoom_percent(pct)
+        } else {
+            let is_anon = state.is_tab_anonymous(tab_id);
+            let store = if is_anon {
+                &state.anonymous_site_permissions
+            } else {
+                &state.site_permissions
+            };
+            store.effective_zoom_percent(live_origin.as_deref())
         }
     };
     let Some(host) = browser.host() else {

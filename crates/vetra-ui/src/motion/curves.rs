@@ -41,6 +41,7 @@ pub struct IconSwapSample {
 }
 
 /// Evaluates overlapping outgoing/incoming channels for a directional icon morph.
+#[must_use]
 pub fn sample_icon_swap(t: f32, clockwise: bool) -> IconSwapSample {
     let t = t.clamp(0.0, 1.0);
     let dir = if clockwise { 1.0 } else { -1.0 };
@@ -92,36 +93,42 @@ pub const FULLSCREEN_TOAST_HEIGHT_PX: f32 = 40.0;
 pub const FULLSCREEN_TOP_TRIGGER_Y_PX: f32 = 6.0;
 
 /// Critically damped ($\zeta = 1.0$, ~105ms settle) spring for hover, press tint, and focus borders.
+#[must_use]
 pub const fn effects_fast_spring() -> SpringConfig {
     // omega_0 = 70.8 -> settle ~= 7.43 / 70.8 ~= 105ms, c = 2 * 1.0 * 70.8 = 141.6
     SpringConfig::new(5012.64, 141.6, 1.0)
 }
 
 /// Critically damped ($\zeta = 1.0$, ~148ms settle) spring for active state and track fills.
+#[must_use]
 pub const fn effects_standard_spring() -> SpringConfig {
     // omega_0 = 50.2 -> settle ~= 7.43 / 50.2 ~= 148ms, c = 2 * 1.0 * 50.2 = 100.4
     SpringConfig::new(2520.04, 100.4, 1.0)
 }
 
 /// Fast spatial spring ($\zeta \approx 0.94$, ~135ms settle) for switch thumbs, chevrons, and press response.
+#[must_use]
 pub const fn spatial_fast_spring() -> SpringConfig {
     // omega_0 = 49.0, zeta = 0.94 -> k = 2401.0, c = 2 * 0.94 * 49.0 = 92.12
     SpringConfig::new(2401.0, 92.12, 1.0)
 }
 
 /// Standard spatial spring ($\zeta \approx 0.94$, ~175ms settle) for tab reveal and panel slide.
+#[must_use]
 pub const fn spatial_standard_spring() -> SpringConfig {
     // omega_0 = 38.0, zeta = 0.94 -> k = 1444.0, c = 2 * 0.94 * 38.0 = 71.44
     SpringConfig::new(1444.0, 71.44, 1.0)
 }
 
 /// Critically damped ($\zeta = 1.0$, ~165ms settle) spring for modal dialog and scrim entrances.
+#[must_use]
 pub const fn modal_enter_spring() -> SpringConfig {
     // omega_0 = 45.0 -> settle ~= 7.43 / 45.0 ~= 165ms, c = 2 * 1.0 * 45.0 = 90.0
     SpringConfig::new(2025.0, 90.0, 1.0)
 }
 
 /// Critically damped ($\zeta = 1.0$, ~125ms settle) spring for crisp modal dialog and scrim exits.
+#[must_use]
 pub const fn modal_exit_spring() -> SpringConfig {
     // omega_0 = 59.4 -> settle ~= 7.43 / 59.4 ~= 125ms, c = 2 * 1.0 * 59.4 = 118.8
     SpringConfig::new(3528.36, 118.8, 1.0)
@@ -129,18 +136,20 @@ pub const fn modal_exit_spring() -> SpringConfig {
 
 /// Builds a physical `SpringConfig` calibrated to settle within `duration_ms` at `SPRING_SETTLE_EPSILON`.
 /// Returns `None` when `duration_ms == 0` (instant snap).
+#[must_use]
 pub fn spring_for_duration_ms(duration_ms: u32, damping_ratio: f32) -> Option<SpringConfig> {
     if duration_ms == 0 {
         return None;
     }
-    let duration_s = (duration_ms as f32 / 1000.0).clamp(0.03, 5.0);
+    let duration_secs = (vetra_core::num::u32_to_f32(duration_ms) / 1000.0).clamp(0.03, 5.0);
     let zeta = damping_ratio.clamp(0.50, 1.0);
     let settle_factor = if zeta >= 0.999 { 7.43 } else { 6.25 / zeta };
-    let omega = settle_factor / duration_s;
+    let omega = settle_factor / duration_secs;
     Some(SpringConfig::new(omega * omega, 2.0 * zeta * omega, 1.0))
 }
 
 /// Evaluates a CSS `cubic-bezier(x1, y1, x2, y2)` curve at normalized time `t` (`0.0..=1.0`).
+#[must_use]
 pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
     if t <= 0.0 {
         return 0.0;
@@ -155,7 +164,7 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
         let inv = 1.0 - u;
         3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u
     };
-    let sample_dx = |u: f32| -> f32 {
+    let sample_slope_x = |u: f32| -> f32 {
         let inv = 1.0 - u;
         3.0 * inv * inv * x1 + 6.0 * inv * u * (x2 - x1) + 3.0 * u * u * (1.0 - x2)
     };
@@ -172,7 +181,7 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
             solved = true;
             break;
         }
-        let dx = sample_dx(u);
+        let dx = sample_slope_x(u);
         if dx.abs() < 1e-5 {
             break;
         }
@@ -197,7 +206,7 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
             } else {
                 hi = u;
             }
-            u = 0.5 * (lo + hi);
+            u = f32::midpoint(lo, hi);
         }
     }
 
@@ -205,16 +214,19 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
 }
 
 /// Material Design 3 Standard curve: `cubic-bezier(0.2, 0.0, 0.0, 1.0)`.
+#[must_use]
 pub fn m3_standard(t: f32) -> f32 {
     cubic_bezier(0.2, 0.0, 0.0, 1.0, t)
 }
 
 /// Material Design 3 Emphasized Decelerate curve: `cubic-bezier(0.05, 0.7, 0.1, 1.0)`.
+#[must_use]
 pub fn m3_emphasized_decelerate(t: f32) -> f32 {
     cubic_bezier(0.05, 0.7, 0.1, 1.0, t)
 }
 
 /// Material Design 3 Emphasized Accelerate curve: `cubic-bezier(0.3, 0.0, 0.8, 0.15)`.
+#[must_use]
 pub fn m3_emphasized_accelerate(t: f32) -> f32 {
     cubic_bezier(0.3, 0.0, 0.8, 0.15, t)
 }
@@ -255,6 +267,7 @@ fn damping_ratio_for_css_easing(easing: &str) -> f32 {
 /// - Returns `None` when `transition: none` or `0ms` is declared (instant snap).
 /// - Returns `Some(calibrated_spring)` when a CSS transition matches `property` or `all`.
 /// - Falls back to `Some(default_spring)` when `decl` leaves `transition` unspecified.
+#[must_use]
 pub fn spring_from_css_declaration(
     decl: &StyleDeclaration,
     property: &str,
@@ -272,21 +285,23 @@ pub fn spring_from_css_declaration(
 
 /// Computes the address-bar caret alpha (`0.14..=1.0`), staying solid right after typing/cursor moves
 /// and smoothly breathing while idle. Always returns `1.0` when `reduce_motion` is active.
+#[must_use]
 pub fn caret_blink_alpha(elapsed_since_interaction: Duration, reduce_motion: bool) -> f32 {
-    if reduce_motion || elapsed_since_interaction < CARET_SOLID_HOLD {
+    if reduce_motion {
         return 1.0;
     }
-    let idle = elapsed_since_interaction
-        .checked_sub(CARET_SOLID_HOLD)
-        .unwrap();
+    let Some(idle) = elapsed_since_interaction.checked_sub(CARET_SOLID_HOLD) else {
+        return 1.0;
+    };
     let phase = (idle.as_secs_f32() / CARET_BLINK_PERIOD.as_secs_f32()) % 1.0;
     // Cosine wave starting at peak (1.0) at phase=0, dipping smoothly to 0.14 at phase=0.5.
-    let wave = 0.5 * (1.0 + (phase * std::f32::consts::TAU).cos());
+    let wave = f32::midpoint(1.0, (phase * std::f32::consts::TAU).cos());
     0.14 + 0.86 * wave
 }
 
 /// Computes `(phase, settled)` in `0.0..=1.0` for sliding `#chrome` smoothly back into view
 /// after exiting fullscreen without altering `#chrome`'s outer layout box height.
+#[must_use]
 pub fn fullscreen_chrome_reveal_phase(
     started_at: Option<Instant>,
     now: Instant,
@@ -307,6 +322,7 @@ pub fn fullscreen_chrome_reveal_phase(
 
 /// Computes `(phase, should_close)` in `0.0..=1.0` for the floating fullscreen hint capsule
 /// (smooth M3 decelerate slide-in -> steady hold -> fast M3 accelerate slide-out).
+#[must_use]
 pub fn fullscreen_toast_phase(elapsed: Duration, reduce_motion: bool) -> (f32, bool) {
     let exit_start = FULLSCREEN_TOAST_ENTER + FULLSCREEN_TOAST_HOLD;
     if reduce_motion {
@@ -319,10 +335,7 @@ pub fn fullscreen_toast_phase(elapsed: Duration, reduce_motion: bool) -> (f32, b
     if elapsed < FULLSCREEN_TOAST_ENTER {
         let raw = (elapsed.as_secs_f32() / FULLSCREEN_TOAST_ENTER.as_secs_f32()).clamp(0.0, 1.0);
         (m3_emphasized_decelerate(raw), false)
-    } else if elapsed < exit_start {
-        (1.0, false)
-    } else {
-        let exit_elapsed = elapsed.checked_sub(exit_start).unwrap();
+    } else if let Some(exit_elapsed) = elapsed.checked_sub(exit_start) {
         if exit_elapsed >= FULLSCREEN_TOAST_EXIT {
             (0.0, true)
         } else {
@@ -330,6 +343,8 @@ pub fn fullscreen_toast_phase(elapsed: Duration, reduce_motion: bool) -> (f32, b
                 (exit_elapsed.as_secs_f32() / FULLSCREEN_TOAST_EXIT.as_secs_f32()).clamp(0.0, 1.0);
             (1.0 - m3_emphasized_accelerate(raw), false)
         }
+    } else {
+        (1.0, false)
     }
 }
 
@@ -342,6 +357,7 @@ fn fullscreen_top_center_trigger_width(client_width: f32, toast_width: f32) -> f
 
 /// Returns `true` when the cursor hits the top-center edge of a fullscreen monitor to reveal
 /// the fullscreen exit banner (ignoring top-left and top-right corners).
+#[must_use]
 pub fn is_fullscreen_top_center_trigger(
     x: f32,
     y: f32,
@@ -362,6 +378,7 @@ pub fn is_fullscreen_top_center_trigger(
 
 /// Returns `true` while the cursor remains in the padded top-center region spanning from the
 /// top bezel down across the fullscreen exit banner (`trigger_zone` is strictly inside this zone).
+#[must_use]
 pub fn is_fullscreen_toast_keep_zone(
     x: f32,
     y: f32,

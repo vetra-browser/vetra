@@ -20,6 +20,10 @@ pub(super) const USER_THEME_REFERENCE_DIVIDER: &str =
 const LEGACY_SEEDED_THEME_PREFIX: &str = "/* Vetra default theme";
 
 /// Parses user override CSS and layers it on top of `StyleSheet::default_theme()`.
+///
+/// # Errors
+///
+/// Returns [`StyleError`] if parsing `user_css` fails.
 pub fn parse_theme_with_defaults(user_css: &str) -> Result<StyleSheet, StyleError> {
     let overrides = parse_stylesheet(user_css)?;
     Ok(StyleSheet::default_theme().with_overrides(&overrides))
@@ -27,6 +31,7 @@ pub fn parse_theme_with_defaults(user_css: &str) -> Result<StyleSheet, StyleErro
 
 /// Builds the default `profile/theme.css` template containing no active rules and a
 /// per-block commented cheat-sheet generated directly from `DEFAULT_THEME_CSS`.
+#[must_use]
 pub fn default_user_theme_template() -> String {
     format!(
         "{USER_THEME_HEADER}\n{}",
@@ -40,6 +45,7 @@ pub fn default_user_theme_template() -> String {
 ///
 /// Returns `Some(new_contents)` when `theme.css` on disk should be written/updated, or `None`
 /// when the existing file on disk is already current and must be left untouched.
+#[must_use]
 pub fn migrate_or_seed_user_theme_css(existing: Option<&str>) -> Option<String> {
     let Some(raw) = existing else {
         return Some(default_user_theme_template());
@@ -107,6 +113,10 @@ pub fn migrate_or_seed_user_theme_css(existing: Option<&str>) -> Option<String> 
 
 /// Ensures `path` exists as a modern overrides-only `theme.css` (migrating legacy seeded copies
 /// in place when needed). Returns `Ok(true)` if the file was created or updated.
+///
+/// # Errors
+///
+/// Returns an error if reading or writing `path` fails.
 pub fn ensure_user_theme_file(path: &Path) -> std::io::Result<bool> {
     ensure_seeded_profile_file(path, migrate_or_seed_user_theme_css)
 }
@@ -122,7 +132,16 @@ fn build_commented_reference_section() -> String {
         if line_idx == 0 && trimmed.starts_with(LEGACY_SEEDED_THEME_PREFIX) {
             continue;
         }
-        if !in_rule {
+        if in_rule {
+            current_rule.push_str(raw_line.trim_end());
+            current_rule.push('\n');
+            if trimmed.ends_with('}') {
+                out.push_str("\n/*\n");
+                out.push_str(&current_rule);
+                out.push_str("*/\n");
+                in_rule = false;
+            }
+        } else {
             if trimmed.is_empty() {
                 continue;
             }
@@ -133,15 +152,6 @@ fn build_commented_reference_section() -> String {
             }
             in_rule = true;
             current_rule.clear();
-            current_rule.push_str(raw_line.trim_end());
-            current_rule.push('\n');
-            if trimmed.ends_with('}') {
-                out.push_str("\n/*\n");
-                out.push_str(&current_rule);
-                out.push_str("*/\n");
-                in_rule = false;
-            }
-        } else {
             current_rule.push_str(raw_line.trim_end());
             current_rule.push('\n');
             if trimmed.ends_with('}') {

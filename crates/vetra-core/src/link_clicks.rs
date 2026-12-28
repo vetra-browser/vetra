@@ -13,6 +13,7 @@ pub enum LinkOpenAction {
 impl LinkOpenAction {
     pub const ALL: &'static [Self] = &[Self::BackgroundTab, Self::ForegroundTab, Self::NewWindow];
 
+    #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::BackgroundTab => "background_tab",
@@ -21,6 +22,7 @@ impl LinkOpenAction {
         }
     }
 
+    #[must_use]
     pub fn parse_config_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "background_tab" | "background-tab" | "background" => Some(Self::BackgroundTab),
@@ -40,6 +42,7 @@ impl LinkOpenAction {
         }
     }
 
+    #[must_use]
     pub const fn default_gestures(self) -> &'static [LinkClickGesture] {
         match self {
             Self::BackgroundTab => &[LinkClickGesture::MiddleClick, LinkClickGesture::CtrlClick],
@@ -51,6 +54,7 @@ impl LinkOpenAction {
         }
     }
 
+    #[must_use]
     pub const fn title(self, language: Language) -> &'static str {
         let s = language.strings();
         match self {
@@ -81,6 +85,7 @@ impl LinkClickGesture {
         Self::CtrlShiftClick,
     ];
 
+    #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::MiddleClick => "link_middle_click",
@@ -91,6 +96,7 @@ impl LinkClickGesture {
         }
     }
 
+    #[must_use]
     pub fn parse_config_key(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "link_middle_click" => Some(Self::MiddleClick),
@@ -102,6 +108,7 @@ impl LinkClickGesture {
         }
     }
 
+    #[must_use]
     pub const fn short_key(self) -> &'static str {
         match self {
             Self::MiddleClick => "middle_click",
@@ -112,6 +119,7 @@ impl LinkClickGesture {
         }
     }
 
+    #[must_use]
     pub fn parse_token(raw: &str) -> Option<Self> {
         match raw.trim().to_lowercase().as_str() {
             "middle_click" | "middle-click" | "mmb" | "link_middle_click" | "скм" => {
@@ -147,6 +155,7 @@ impl LinkClickGesture {
         }
     }
 
+    #[must_use]
     pub const fn default_action(self) -> LinkOpenAction {
         match self {
             Self::MiddleClick | Self::CtrlClick => LinkOpenAction::BackgroundTab,
@@ -155,6 +164,7 @@ impl LinkClickGesture {
         }
     }
 
+    #[must_use]
     pub const fn display_label(self, language: Language) -> &'static str {
         let s = language.strings();
         match self {
@@ -229,6 +239,7 @@ impl LinkClickBindings {
         }
     }
 
+    #[must_use]
     pub fn gestures_for(&self, action: LinkOpenAction) -> &[LinkClickGesture] {
         match action {
             LinkOpenAction::BackgroundTab => &self.background_tab,
@@ -237,6 +248,7 @@ impl LinkClickBindings {
         }
     }
 
+    #[must_use]
     pub fn action_for(&self, gesture: LinkClickGesture) -> Option<LinkOpenAction> {
         LinkOpenAction::ALL
             .iter()
@@ -262,10 +274,12 @@ impl LinkClickBindings {
         true
     }
 
+    #[must_use]
     pub fn is_action_default(&self, action: LinkOpenAction) -> bool {
         self.gestures_for(action) == action.default_gestures()
     }
 
+    #[must_use]
     pub fn is_all_default(&self) -> bool {
         LinkOpenAction::ALL
             .iter()
@@ -273,6 +287,7 @@ impl LinkClickBindings {
             .all(|action| self.is_action_default(action))
     }
 
+    #[must_use]
     pub fn find_conflict(
         &self,
         target_action: LinkOpenAction,
@@ -284,6 +299,12 @@ impl LinkClickBindings {
             .find(|&action| action != target_action && self.gestures_for(action).contains(&gesture))
     }
 
+    /// Assigns `gesture` to `action`, optionally replacing an existing slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(conflicting)` when `gesture` is already bound to another
+    /// [`LinkOpenAction`] and `force_steal` is `false`.
     pub fn assign_gesture(
         &mut self,
         action: LinkOpenAction,
@@ -327,6 +348,7 @@ impl LinkClickBindings {
         }
     }
 
+    #[must_use]
     pub fn find_reset_conflict(
         &self,
         action: LinkOpenAction,
@@ -339,6 +361,13 @@ impl LinkClickBindings {
         None
     }
 
+    /// Restores `action` to its default gestures.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err((gesture, conflicting))` when one of `action`'s default
+    /// gestures is currently bound to another [`LinkOpenAction`] and
+    /// `force_steal` is `false`.
     pub fn reset_action(
         &mut self,
         action: LinkOpenAction,

@@ -360,17 +360,11 @@ mod tests {
         assert_eq!(ctx_defaults.new_tab_right, None);
 
         let move_defaults = super::resolve_tab_move_submenu_hints(&bindings);
-        assert_eq!(
-            move_defaults.move_left.as_deref(),
-            Some("Ctrl+Shift+PageUp")
-        );
-        assert_eq!(
-            move_defaults.move_right.as_deref(),
-            Some("Ctrl+Shift+PageDown")
-        );
-        assert_eq!(move_defaults.move_to_beginning, None);
-        assert_eq!(move_defaults.move_to_end, None);
-        assert_eq!(move_defaults.move_to_new_window, None);
+        assert_eq!(move_defaults.left.as_deref(), Some("Ctrl+Shift+PageUp"));
+        assert_eq!(move_defaults.right.as_deref(), Some("Ctrl+Shift+PageDown"));
+        assert_eq!(move_defaults.to_beginning, None);
+        assert_eq!(move_defaults.to_end, None);
+        assert_eq!(move_defaults.to_new_window, None);
 
         bindings
             .assign_shortcut(ShortcutAction::MoveTabToBeginning, None, "Alt+Home", true)
@@ -398,11 +392,8 @@ mod tests {
         assert_eq!(ctx_custom.new_tab_right.as_deref(), Some("Alt+]"));
 
         let move_custom = super::resolve_tab_move_submenu_hints(&bindings);
-        assert_eq!(move_custom.move_to_beginning.as_deref(), Some("Alt+Home"));
-        assert_eq!(move_custom.move_to_end.as_deref(), Some("Alt+End"));
-        assert_eq!(
-            move_custom.move_to_new_window.as_deref(),
-            Some("Ctrl+Shift+M")
-        );
+        assert_eq!(move_custom.to_beginning.as_deref(), Some("Alt+Home"));
+        assert_eq!(move_custom.to_end.as_deref(), Some("Alt+End"));
+        assert_eq!(move_custom.to_new_window.as_deref(), Some("Ctrl+Shift+M"));
     }
 }

@@ -287,7 +287,8 @@ impl VetraWindow {
         {
             let catalog = &self.settings.search_engines;
             let language = self.settings.language;
-            self.settings_tabs
+            self.internal_pages
+                .settings_tabs
                 .entry(tab_id)
                 .or_insert_with(|| {
                     SettingsTabState::new(
@@ -308,7 +309,7 @@ impl VetraWindow {
             return;
         }
         if let Some(tab_id) = self.active_settings_tab_id()
-            && let Some(st) = self.settings_tabs.get_mut(&tab_id)
+            && let Some(st) = self.internal_pages.settings_tabs.get_mut(&tab_id)
             && !st.search_engine_editor.is_adding
             && !st.search_engine_editor.is_dirty()
             && st.search_engine_editor.inspected_id != id
@@ -343,7 +344,7 @@ impl VetraWindow {
 
     pub(super) fn cancel_search_engine_edit(&mut self, cx: &mut Context<Self>) {
         if let Some(tab_id) = self.active_settings_tab_id()
-            && let Some(st) = self.settings_tabs.get_mut(&tab_id)
+            && let Some(st) = self.internal_pages.settings_tabs.get_mut(&tab_id)
         {
             st.search_engine_editor
                 .cancel_or_revert(&self.settings.search_engines, self.settings.language);
@@ -355,99 +356,95 @@ impl VetraWindow {
         let Some(tab_id) = self.active_settings_tab_id() else {
             return false;
         };
-        let Some((draft, is_adding, inspected_id)) = self.settings_tabs.get(&tab_id).map(|st| {
-            (
-                st.search_engine_editor.draft(),
-                st.search_engine_editor.is_adding,
-                st.search_engine_editor.inspected_id.clone(),
-            )
-        }) else {
+        let Some((draft, is_adding, inspected_id)) =
+            self.internal_pages.settings_tabs.get(&tab_id).map(|st| {
+                (
+                    st.search_engine_editor.draft(),
+                    st.search_engine_editor.is_adding,
+                    st.search_engine_editor.inspected_id.clone(),
+                )
+            })
+        else {
             return false;
         };
         let reduce_motion = should_reduce_motion(&self.settings);
         let now = Instant::now();
 
         if is_adding {
-            match self
+            if let Ok(new_id) = self
                 .settings
                 .search_engines
                 .add_custom(&draft, self.settings.language)
             {
-                Ok(new_id) => {
-                    if let Some(st) = self.settings_tabs.get_mut(&tab_id) {
-                        if !reduce_motion {
-                            st.search_engine_editor
-                                .opening_rows
-                                .insert(new_id.clone(), now);
-                        }
-                        st.search_engine_editor.inspect_entry(
-                            &new_id,
-                            &self.settings.search_engines,
-                            self.settings.language,
-                        );
-                        let count = self.settings.search_engines.entries().len();
-                        let content_h = 2.0 * crate::widgets::SEARCH_ENGINE_LIST_PADDING_PX
-                            + (count as f32)
-                                * (crate::widgets::SEARCH_ENGINE_ROW_HEIGHT_PX
-                                    + crate::widgets::SEARCH_ENGINE_ROW_GAP_PX);
-                        let max_scroll = (content_h
-                            - crate::widgets::SEARCH_ENGINE_LIST_VIEWPORT_HEIGHT_PX)
-                            .max(0.0);
-                        let cur_top = (-f32::from(st.search_engine_list_scroll.offset().y))
-                            .clamp(0.0, max_scroll);
-                        let out = st
-                            .search_engine_list_smooth_scroll
-                            .borrow_mut()
-                            .animate_to_target(max_scroll, cur_top, max_scroll, reduce_motion);
-                        if reduce_motion {
-                            st.search_engine_list_scroll
-                                .set_offset(point(px(0.0), px(-out)));
-                        }
-                    }
+                if let Some(st) = self.internal_pages.settings_tabs.get_mut(&tab_id) {
                     if !reduce_motion {
-                        self.bump_animation_pacing();
+                        st.search_engine_editor
+                            .opening_rows
+                            .insert(new_id.clone(), now);
                     }
-                    self.failed_standalone_favicons.clear();
-                    self.persist_and_sync_settings(cx);
-                    cx.notify();
-                    true
-                }
-                Err(_) => {
-                    if let Some(st) = self.settings_tabs.get_mut(&tab_id) {
-                        st.search_engine_editor.submit_attempted = true;
+                    st.search_engine_editor.inspect_entry(
+                        &new_id,
+                        &self.settings.search_engines,
+                        self.settings.language,
+                    );
+                    let count = self.settings.search_engines.entries().len();
+                    let content_h = 2.0 * crate::widgets::SEARCH_ENGINE_LIST_PADDING_PX
+                        + vetra_core::num::usize_to_f32(count)
+                            * (crate::widgets::SEARCH_ENGINE_ROW_HEIGHT_PX
+                                + crate::widgets::SEARCH_ENGINE_ROW_GAP_PX);
+                    let max_scroll = (content_h
+                        - crate::widgets::SEARCH_ENGINE_LIST_VIEWPORT_HEIGHT_PX)
+                        .max(0.0);
+                    let cur_top = (-f32::from(st.search_engine_list_scroll.offset().y))
+                        .clamp(0.0, max_scroll);
+                    let out = st
+                        .search_engine_list_smooth_scroll
+                        .borrow_mut()
+                        .animate_to_target(max_scroll, cur_top, max_scroll, reduce_motion);
+                    if reduce_motion {
+                        st.search_engine_list_scroll
+                            .set_offset(point(px(0.0), px(-out)));
                     }
-                    cx.notify();
-                    false
                 }
+                if !reduce_motion {
+                    self.bump_animation_pacing();
+                }
+                self.favicons.failed_standalone.clear();
+                self.persist_and_sync_settings(cx);
+                cx.notify();
+                true
+            } else {
+                if let Some(st) = self.internal_pages.settings_tabs.get_mut(&tab_id) {
+                    st.search_engine_editor.submit_attempted = true;
+                }
+                cx.notify();
+                false
             }
         } else {
-            match self.settings.search_engines.update_entry(
+            if let Ok(changed) = self.settings.search_engines.update_entry(
                 &inspected_id,
                 &draft,
                 self.settings.language,
             ) {
-                Ok(changed) => {
-                    if let Some(st) = self.settings_tabs.get_mut(&tab_id) {
-                        st.search_engine_editor.inspect_entry(
-                            &inspected_id,
-                            &self.settings.search_engines,
-                            self.settings.language,
-                        );
-                    }
-                    if changed {
-                        self.failed_standalone_favicons.clear();
-                        self.persist_and_sync_settings(cx);
-                    }
-                    cx.notify();
-                    true
+                if let Some(st) = self.internal_pages.settings_tabs.get_mut(&tab_id) {
+                    st.search_engine_editor.inspect_entry(
+                        &inspected_id,
+                        &self.settings.search_engines,
+                        self.settings.language,
+                    );
                 }
-                Err(_) => {
-                    if let Some(st) = self.settings_tabs.get_mut(&tab_id) {
-                        st.search_engine_editor.submit_attempted = true;
-                    }
-                    cx.notify();
-                    false
+                if changed {
+                    self.favicons.failed_standalone.clear();
+                    self.persist_and_sync_settings(cx);
                 }
+                cx.notify();
+                true
+            } else {
+                if let Some(st) = self.internal_pages.settings_tabs.get_mut(&tab_id) {
+                    st.search_engine_editor.submit_attempted = true;
+                }
+                cx.notify();
+                false
             }
         }
     }
@@ -504,7 +501,7 @@ impl VetraWindow {
                 self.settings.search_engines.get(victim_id).map(|entry| {
                     let favicon = entry
                         .origin_url()
-                        .and_then(|orig| self.site_favicons.get(&orig).cloned());
+                        .and_then(|orig| self.favicons.site_favicons.get(&orig).cloned());
                     (
                         entry.display_name(self.settings.language).to_string(),
                         entry.keyword.clone(),
@@ -520,7 +517,7 @@ impl VetraWindow {
 
         let active_settings_id = self.active_settings_tab_id();
         let mut bumped = false;
-        for (&tab_id, st) in self.settings_tabs.iter_mut() {
+        for (&tab_id, st) in &mut self.internal_pages.settings_tabs {
             let was_inspecting_victim = !st.search_engine_editor.is_adding
                 && st.search_engine_editor.inspected_id == victim_id;
             if Some(tab_id) == active_settings_id
@@ -579,7 +576,7 @@ impl VetraWindow {
         let active_settings_id = self.active_settings_tab_id();
         let mut bumped = false;
         let now = Instant::now();
-        for (&tab_id, st) in self.settings_tabs.iter_mut() {
+        for (&tab_id, st) in &mut self.internal_pages.settings_tabs {
             if !reduce_motion && Some(tab_id) == active_settings_id {
                 for entry in self.settings.search_engines.entries() {
                     if !existing_ids.contains(&entry.id) {
@@ -613,7 +610,7 @@ impl VetraWindow {
         if bumped {
             self.bump_animation_pacing();
         }
-        self.failed_standalone_favicons.clear();
+        self.favicons.failed_standalone.clear();
         self.persist_and_sync_settings(cx);
         cx.notify();
     }
@@ -632,25 +629,28 @@ impl VetraWindow {
         let candidates = entry.favicon_candidate_urls();
         let entry_id = entry.id.as_str();
         let origin = origin.as_str();
-        let mut favicon = self.site_favicons.get(origin).cloned();
+        let mut favicon = self.favicons.site_favicons.get(origin).cloned();
         if favicon.is_none()
-            && let Some(bytes) = self.favicon_cache.get(origin)
+            && let Some(bytes) = self.favicons.cache.get(origin)
             && let Some(decoded) = decode_favicon_render_image(&bytes, cx)
         {
-            self.site_favicons
+            self.favicons
+                .site_favicons
                 .insert(origin.to_string(), decoded.clone());
             favicon = Some(decoded);
         }
         if should_fetch_missing
             && favicon.is_none()
             && !candidates.is_empty()
-            && !self.in_flight_standalone_favicons.contains(origin)
+            && !self.favicons.in_flight_standalone.contains(origin)
             && self
-                .failed_standalone_favicons
+                .favicons
+                .failed_standalone
                 .get(origin)
                 .is_none_or(|&retry_at| now >= retry_at)
         {
-            self.in_flight_standalone_favicons
+            self.favicons
+                .in_flight_standalone
                 .insert(origin.to_string());
             if let Some(base) = std::env::var("VETRA_TEST_SEARCH_FAVICON_BASE_URL")
                 .ok()
@@ -669,7 +669,7 @@ impl VetraWindow {
 
         let favicon_opacity = if reduce_motion {
             1.0
-        } else if let Some(&started) = self.site_favicon_fade_in.get(origin) {
+        } else if let Some(&started) = self.favicons.site_favicon_fade_in.get(origin) {
             let raw = (now.saturating_duration_since(started).as_secs_f32()
                 / STANDALONE_FAVICON_FADE_DURATION.as_secs_f32())
             .clamp(0.0, 1.0);
@@ -678,6 +678,94 @@ impl VetraWindow {
             1.0
         };
         (favicon, favicon_opacity)
+    }
+
+    fn sync_search_engine_editor_for_render(
+        &mut self,
+        tab_id: TabId,
+        now: Instant,
+        reduce_motion: bool,
+    ) {
+        let language = self.settings.language;
+        let _ = self.settings_tab_state_mut(tab_id);
+        let st = self
+            .internal_pages
+            .settings_tabs
+            .get_mut(&tab_id)
+            .expect("settings tab state");
+        st.search_engine_editor
+            .reconcile_with_catalog(&self.settings.search_engines, language);
+
+        let search_q = st.settings_search.input.text().trim();
+        if !search_q.is_empty()
+            && !st.search_engine_editor.is_adding
+            && !st.search_engine_editor.is_dirty()
+            && !st.search_engine_editor.has_focus()
+        {
+            let matches = crate::pages::collect_settings_search_matches_with_links_and_engines(
+                search_q,
+                language,
+                "",
+                &self.settings.shortcuts,
+                &self.settings.link_clicks,
+                &self.settings.search_engines,
+            );
+            if let Some(first_id) = matches.search_engine_ids.first()
+                && !matches
+                    .search_engine_ids
+                    .contains(&st.search_engine_editor.inspected_id)
+            {
+                st.search_engine_editor.inspect_entry(
+                    first_id,
+                    &self.settings.search_engines,
+                    language,
+                );
+            }
+        }
+
+        if reduce_motion {
+            self.favicons.site_favicon_fade_in.clear();
+            st.search_engine_editor.clear_animations();
+        } else {
+            self.favicons.site_favicon_fade_in.retain(|_, started| {
+                now.saturating_duration_since(*started) < STANDALONE_FAVICON_FADE_DURATION
+            });
+            st.search_engine_editor.opening_rows.retain(|_, started| {
+                now.saturating_duration_since(*started) < SEARCH_ENGINE_ROW_ENTER_DURATION
+            });
+            st.search_engine_editor.closing_rows.retain(|ghost| {
+                now.saturating_duration_since(ghost.started_at) < SEARCH_ENGINE_ROW_EXIT_DURATION
+            });
+        }
+    }
+
+    fn resolve_add_mode_preview_favicon(
+        &mut self,
+        typed_url: &str,
+        cx: &App,
+    ) -> (Option<Arc<RenderImage>>, f32) {
+        let candidate_origin = vetra_core::url_origin_key(typed_url)
+            .map(|o| format!("{o}/"))
+            .or_else(|| {
+                let trimmed = typed_url.trim();
+                (!trimmed.is_empty() && !trimmed.contains("://"))
+                    .then(|| format!("https://{trimmed}"))
+                    .and_then(|u| vetra_core::url_origin_key(&u))
+                    .map(|o| format!("{o}/"))
+            });
+        let Some(orig) = candidate_origin else {
+            return (None, 1.0);
+        };
+        if let Some(cached) = self.favicons.site_favicons.get(&orig).cloned() {
+            return (Some(cached), 1.0);
+        }
+        if let Some(bytes) = self.favicons.cache.get(&orig)
+            && let Some(decoded) = decode_favicon_render_image(&bytes, cx)
+        {
+            self.favicons.site_favicons.insert(orig, decoded.clone());
+            return (Some(decoded), 1.0);
+        }
+        (None, 1.0)
     }
 
     pub(super) fn collect_search_engine_items_and_editor(
@@ -689,61 +777,7 @@ impl VetraWindow {
         let now = Instant::now();
         let reduce_motion = should_reduce_motion(&self.settings);
         let language = self.settings.language;
-
-        {
-            let _ = self.settings_tab_state_mut(tab_id);
-        }
-        {
-            let st = self
-                .settings_tabs
-                .get_mut(&tab_id)
-                .expect("settings tab state");
-            st.search_engine_editor
-                .reconcile_with_catalog(&self.settings.search_engines, language);
-
-            let search_q = st.settings_search.input.text().trim();
-            if !search_q.is_empty()
-                && !st.search_engine_editor.is_adding
-                && !st.search_engine_editor.is_dirty()
-                && !st.search_engine_editor.has_focus()
-            {
-                let matches = crate::pages::collect_settings_search_matches_with_links_and_engines(
-                    search_q,
-                    language,
-                    "",
-                    &self.settings.shortcuts,
-                    &self.settings.link_clicks,
-                    &self.settings.search_engines,
-                );
-                if let Some(first_id) = matches.search_engine_ids.first()
-                    && !matches
-                        .search_engine_ids
-                        .contains(&st.search_engine_editor.inspected_id)
-                {
-                    st.search_engine_editor.inspect_entry(
-                        first_id,
-                        &self.settings.search_engines,
-                        language,
-                    );
-                }
-            }
-
-            if reduce_motion {
-                self.site_favicon_fade_in.clear();
-                st.search_engine_editor.clear_animations();
-            } else {
-                self.site_favicon_fade_in.retain(|_, started| {
-                    now.saturating_duration_since(*started) < STANDALONE_FAVICON_FADE_DURATION
-                });
-                st.search_engine_editor.opening_rows.retain(|_, started| {
-                    now.saturating_duration_since(*started) < SEARCH_ENGINE_ROW_ENTER_DURATION
-                });
-                st.search_engine_editor.closing_rows.retain(|ghost| {
-                    now.saturating_duration_since(ghost.started_at)
-                        < SEARCH_ENGINE_ROW_EXIT_DURATION
-                });
-            }
-        }
+        self.sync_search_engine_editor_for_render(tab_id, now, reduce_motion);
 
         let entries_snapshot: Vec<SearchEngineEntry> =
             self.settings.search_engines.entries().to_vec();
@@ -751,7 +785,7 @@ impl VetraWindow {
         let mut inspected_favicon: (Option<Arc<RenderImage>>, f32) = (None, 1.0);
 
         let (is_adding, inspected_id, typed_url_for_preview) = {
-            let st = &self.settings_tabs[&tab_id];
+            let st = &self.internal_pages.settings_tabs[&tab_id];
             (
                 st.search_engine_editor.is_adding,
                 st.search_engine_editor.inspected_id.clone(),
@@ -762,12 +796,10 @@ impl VetraWindow {
         for entry in &entries_snapshot {
             let (favicon, favicon_opacity) =
                 self.resolve_favicon_for_entry(entry, should_fetch_missing, reduce_motion, now, cx);
-
             if !is_adding && entry.id == inspected_id {
                 inspected_favicon = (favicon.clone(), favicon_opacity);
             }
-
-            let transition_phase = self.settings_tabs[&tab_id]
+            let transition_phase = self.internal_pages.settings_tabs[&tab_id]
                 .search_engine_editor
                 .opening_rows
                 .get(&entry.id)
@@ -777,7 +809,6 @@ impl VetraWindow {
                     .clamp(0.0, 1.0);
                     m3_emphasized_decelerate(raw)
                 });
-
             live_items.push(SearchEngineItemView {
                 id: entry.id.clone(),
                 title: entry.display_name(language).to_string(),
@@ -789,39 +820,13 @@ impl VetraWindow {
             });
         }
 
-        // In Add mode, preview a cached favicon if the typed URL already matches a known origin
-        // without firing live network requests on every half-typed keystroke.
         let (preview_favicon, preview_favicon_opacity) = if is_adding {
-            let typed_url = typed_url_for_preview.as_str();
-            let candidate_origin = vetra_core::url_origin_key(typed_url)
-                .map(|o| format!("{o}/"))
-                .or_else(|| {
-                    let trimmed = typed_url.trim();
-                    (!trimmed.is_empty() && !trimmed.contains("://"))
-                        .then(|| format!("https://{trimmed}"))
-                        .and_then(|u| vetra_core::url_origin_key(&u))
-                        .map(|o| format!("{o}/"))
-                });
-            if let Some(orig) = candidate_origin {
-                if let Some(cached) = self.site_favicons.get(&orig).cloned() {
-                    (Some(cached), 1.0)
-                } else if let Some(bytes) = self.favicon_cache.get(&orig)
-                    && let Some(decoded) = decode_favicon_render_image(&bytes, cx)
-                {
-                    self.site_favicons.insert(orig, decoded.clone());
-                    (Some(decoded), 1.0)
-                } else {
-                    (None, 1.0)
-                }
-            } else {
-                (None, 1.0)
-            }
+            self.resolve_add_mode_preview_favicon(&typed_url_for_preview, cx)
         } else {
             inspected_favicon
         };
 
-        let st = &self.settings_tabs[&tab_id];
-        // Splice closing row ghosts at their original indices so deleted rows smoothly collapse.
+        let st = &self.internal_pages.settings_tabs[&tab_id];
         for ghost in &st.search_engine_editor.closing_rows {
             let raw = (now
                 .saturating_duration_since(ghost.started_at)

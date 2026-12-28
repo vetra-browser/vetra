@@ -38,6 +38,7 @@ pub enum AddressBarSuggestion {
 }
 
 impl AddressBarSuggestion {
+    #[must_use]
     pub fn target_url(&self) -> &str {
         match self {
             Self::History(item) => &item.url,
@@ -45,6 +46,7 @@ impl AddressBarSuggestion {
         }
     }
 
+    #[must_use]
     pub fn address_bar_text(&self) -> &str {
         match self {
             Self::History(item) => &item.url,
@@ -52,6 +54,7 @@ impl AddressBarSuggestion {
         }
     }
 
+    #[must_use]
     pub fn is_history(&self) -> bool {
         matches!(self, Self::History(_))
     }
@@ -175,8 +178,9 @@ fn push_sanitized_suggestion(
     }
 }
 
-/// Parses OpenSearch JSON (`["query", ["s1", ...]]`), object (`{"suggestions": [...]}`),
+/// Parses `OpenSearch` JSON (`["query", ["s1", ...]]`), object (`{"suggestions": [...]}`),
 /// or phrase-object arrays (`[{"phrase": "..."}]`) into deduplicated suggestion strings.
+#[must_use]
 pub fn parse_search_suggestions_response(body: &[u8], max_results: usize) -> Vec<String> {
     if body.is_empty() || max_results == 0 {
         return Vec::new();
@@ -230,6 +234,7 @@ pub fn parse_search_suggestions_response(body: &[u8], max_results: usize) -> Vec
     out
 }
 
+#[must_use]
 pub fn build_search_suggestion_items(
     request: &SearchSuggestionRequest,
     suggestions: &[String],
@@ -446,7 +451,7 @@ mod tests {
                 title: format!("Rust {i}"),
                 display_url: format!("rust-example-{i}.org"),
                 visit_count: 1,
-                last_visited_at_ms: 1000 + i as i64,
+                last_visited_at_ms: 1000 + i64::from(i),
             })
             .collect();
 

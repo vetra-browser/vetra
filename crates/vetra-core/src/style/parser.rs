@@ -4,6 +4,12 @@ use super::types::{
 };
 use cssparser::{ParseError, Parser, SourcePosition, Token};
 
+/// Parses a Vetra theme CSS subset string into a [`StyleSheet`].
+///
+/// # Errors
+///
+/// Currently never returns an error (malformed rules and declarations are skipped),
+/// keeping `Result<StyleSheet, StyleError>` for forward-compatible diagnostics.
 pub fn parse_stylesheet(css: &str) -> Result<StyleSheet, StyleError> {
     let mut parser = Parser::new(css);
     let mut rules = Vec::new();
@@ -130,9 +136,7 @@ fn collect_value_slice(parser: &mut Parser<'_>, start: SourcePosition) -> String
         let before = parser.position();
         match parser.next() {
             Ok(Token::Semicolon) => return parser.slice(start..before).to_string(),
-            Ok(Token::Function(_))
-            | Ok(Token::ParenthesisBlock)
-            | Ok(Token::SquareBracketBlock) => {
+            Ok(Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock) => {
                 let _ = parser.parse_nested_block(|nested| {
                     while nested.next().is_ok() {}
                     Ok::<_, ParseError<()>>(())
@@ -268,27 +272,27 @@ fn parse_length(s: &str) -> Option<Length> {
     parse_px(s).map(Length::Px)
 }
 
-fn parse_edges(s: &str) -> Option<Edges> {
-    let vals: Vec<f32> = s.split_whitespace().filter_map(parse_px).collect();
+fn parse_edges(input: &str) -> Option<Edges> {
+    let vals: Vec<f32> = input.split_whitespace().filter_map(parse_px).collect();
     match vals.as_slice() {
-        [a] => Some(Edges::uniform(*a)),
-        [v, h] => Some(Edges {
-            top: *v,
-            right: *h,
-            bottom: *v,
-            left: *h,
+        [all] => Some(Edges::uniform(*all)),
+        [vertical, horizontal] => Some(Edges {
+            top: *vertical,
+            right: *horizontal,
+            bottom: *vertical,
+            left: *horizontal,
         }),
-        [t, h, b] => Some(Edges {
-            top: *t,
-            right: *h,
-            bottom: *b,
-            left: *h,
+        [top, horizontal, bottom] => Some(Edges {
+            top: *top,
+            right: *horizontal,
+            bottom: *bottom,
+            left: *horizontal,
         }),
-        [t, r, b, l] => Some(Edges {
-            top: *t,
-            right: *r,
-            bottom: *b,
-            left: *l,
+        [top, right, bottom, left] => Some(Edges {
+            top: *top,
+            right: *right,
+            bottom: *bottom,
+            left: *left,
         }),
         _ => None,
     }
@@ -342,7 +346,8 @@ fn parse_linear_gradient(inner: &str) -> Option<LinearGradient> {
         let raw = raw.trim();
         let (color_str, pos) = split_color_and_percent(raw);
         let color = parse_color(color_str)?;
-        let position = pos.unwrap_or_else(|| idx as f32 / (total - 1) as f32);
+        let position = pos
+            .unwrap_or_else(|| crate::num::usize_to_f32(idx) / crate::num::usize_to_f32(total - 1));
         stops.push(ColorStop { color, position });
     }
 
@@ -493,44 +498,47 @@ fn parse_transitions(s: &str) -> Vec<TransitionSpec> {
 fn parse_duration_ms(s: &str) -> Option<u32> {
     let s = s.trim();
     if let Some(ms) = s.strip_suffix("ms") {
-        return ms.parse::<f32>().ok().map(|v| v.max(0.0) as u32);
+        return ms.parse::<f32>().ok().map(crate::num::f32_to_u32);
     }
     if let Some(sec) = s.strip_suffix('s') {
         return sec
             .parse::<f32>()
             .ok()
-            .map(|v| (v.max(0.0) * 1000.0) as u32);
+            .map(|v| crate::num::f32_to_u32(v.max(0.0) * 1000.0));
     }
     None
 }
 
-pub fn parse_color(s: &str) -> Option<Color> {
-    let s = s.trim();
-    if let Some(hex) = s.strip_prefix('#') {
+pub fn parse_color(input: &str) -> Option<Color> {
+    let trimmed = input.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
         return parse_hex_color(hex);
     }
-    let lower = s.to_ascii_lowercase();
+    let lower = trimmed.to_ascii_lowercase();
     if let Some(inner) = lower
         .strip_prefix("rgba(")
-        .and_then(|x| x.strip_suffix(')'))
+        .and_then(|rest| rest.strip_suffix(')'))
     {
         let nums: Vec<&str> = inner.split(',').map(str::trim).collect();
         if nums.len() == 4 {
-            let r = nums[0].parse::<u8>().ok()?;
-            let g = nums[1].parse::<u8>().ok()?;
-            let b = nums[2].parse::<u8>().ok()?;
-            let a_f = nums[3].parse::<f32>().ok()?;
-            let a = (a_f.clamp(0.0, 1.0) * 255.0).round() as u8;
-            return Some(Color::rgba(r, g, b, a));
+            let red = nums[0].parse::<u8>().ok()?;
+            let green = nums[1].parse::<u8>().ok()?;
+            let blue = nums[2].parse::<u8>().ok()?;
+            let alpha_f = nums[3].parse::<f32>().ok()?;
+            let alpha = crate::num::f32_to_u8((alpha_f.clamp(0.0, 1.0) * 255.0).round());
+            return Some(Color::rgba(red, green, blue, alpha));
         }
     }
-    if let Some(inner) = lower.strip_prefix("rgb(").and_then(|x| x.strip_suffix(')')) {
+    if let Some(inner) = lower
+        .strip_prefix("rgb(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
         let nums: Vec<&str> = inner.split(',').map(str::trim).collect();
         if nums.len() == 3 {
-            let r = nums[0].parse::<u8>().ok()?;
-            let g = nums[1].parse::<u8>().ok()?;
-            let b = nums[2].parse::<u8>().ok()?;
-            return Some(Color::rgb(r, g, b));
+            let red = nums[0].parse::<u8>().ok()?;
+            let green = nums[1].parse::<u8>().ok()?;
+            let blue = nums[2].parse::<u8>().ok()?;
+            return Some(Color::rgb(red, green, blue));
         }
     }
     match lower.as_str() {

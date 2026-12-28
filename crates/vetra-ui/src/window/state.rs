@@ -1,0 +1,424 @@
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui::{App, Bounds, Pixels, RenderImage, ScrollHandle, Window, WindowHandle};
+use vetra_core::{
+    AppSettings, AwakeClock, BrowserState, FaviconCache, HistoryClearRange, HistoryEntryId,
+    SavedSession, SavedWindowPlacement, SavedWindowSession, Tab, TabId, ToolbarItem,
+};
+use vetra_engine::NavigationHistoryEntry;
+
+use crate::dialogs::{
+    CloseConfirmDialogView, CustomizeToolbarBarView, DownloadsPopupView, FullscreenToastView,
+    MenuPopupView, NavHistoryDirection, NavHistoryMenuView, SubmenuPopupView, TabContextMenuFlags,
+    TabContextMenuView, ToolbarContextMenuView, ToolbarDragGhostView,
+};
+use crate::fullscreen_anim::DwmFullscreenAnimator;
+use crate::motion::{
+    CollapseMotionState, TabBarSlideState, TabFaviconOpacityState, TabScrollButtonsState,
+};
+use crate::platform::{ModalScrimGeometry, SavedWin32Placement};
+use crate::text_input::TextInputController;
+use crate::toolbar_drag::{
+    ChromeBarDragState, PaletteDragState, ToolbarDragState, ToolbarFadeGhost, ToolbarItemKey,
+    ToolbarSlideOffset, WindowControlsDragState,
+};
+use crate::widgets::{SmoothScrollHandle, new_smooth_scroll_handle};
+use crate::window_placement::{FullscreenState, PreFullscreenGeometry};
+
+use super::drag::{CustomizeParentGeometryKey, CustomizeToolbarSnapshot};
+use super::settings::SettingsTabState;
+use super::tab_drag::DetachedTabDragState;
+use super::{
+    CloseBatch, ClosingTabVisual, DEFAULT_EXPANDED_CHROME_BOTTOM_Y, DEFAULT_TAB_BAR_HEIGHT_PX,
+    DEFAULT_URL_BAR_HEIGHT_PX, DecodedFaviconCache, HISTORY_PAGE_INITIAL_LIMIT, HistoryQueryCache,
+    NavButtonPressState, ReloadIconAnim, TabFadeGhost, build_persisted_window_session,
+    decode_initial_tab_favicons, resolve_initial_tracked_window_placement,
+};
+use crate::tab_layout::TabDragState;
+
+#[derive(Default)]
+pub(super) struct MainMenuPopupState {
+    pub(super) btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(super) opening: bool,
+    pub(super) open_gen: u64,
+    pub(super) window: Option<WindowHandle<MenuPopupView>>,
+    pub(super) closing_window: Option<WindowHandle<MenuPopupView>>,
+    pub(super) hwnd: usize,
+    pub(super) closing_hwnd: usize,
+    pub(super) closed_at: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(super) struct DownloadsPopupState {
+    pub(super) opening: bool,
+    pub(super) open_gen: u64,
+    pub(super) window: Option<WindowHandle<DownloadsPopupView>>,
+    pub(super) closing_window: Option<WindowHandle<DownloadsPopupView>>,
+    pub(super) hwnd: usize,
+    pub(super) closing_hwnd: usize,
+    pub(super) closed_at: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(super) struct TabContextMenuState {
+    pub(super) right_pressed_tab: Option<TabId>,
+    pub(super) middle_pressed_tab: Option<TabId>,
+    pub(super) opening: bool,
+    pub(super) open_gen: u64,
+    pub(super) window: Option<WindowHandle<TabContextMenuView>>,
+    pub(super) closing_window: Option<WindowHandle<TabContextMenuView>>,
+    pub(super) hwnd: usize,
+    pub(super) closing_hwnd: usize,
+    pub(super) rect_px: Option<(i32, i32, i32, i32, f32)>,
+    pub(super) area_px: Option<(i32, i32, i32, i32)>,
+    pub(super) target: Option<(TabId, TabContextMenuFlags)>,
+    pub(super) submenu_opening: bool,
+    pub(super) submenu_window: Option<WindowHandle<SubmenuPopupView>>,
+    pub(super) closing_submenu_window: Option<WindowHandle<SubmenuPopupView>>,
+    pub(super) submenu_hwnd: usize,
+    pub(super) submenu_timer_gen: u64,
+}
+
+#[derive(Default)]
+pub(super) struct NavHistoryMenuState {
+    pub(super) back_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(super) fwd_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(super) right_pressed_nav: Option<NavHistoryDirection>,
+    pub(super) press_state: Option<NavButtonPressState>,
+    pub(super) press_generation: u64,
+    pub(super) hold_task: Rc<RefCell<Option<gpui::Task<()>>>>,
+    pub(super) opening: bool,
+    pub(super) open_gen: u64,
+    pub(super) window: Option<WindowHandle<NavHistoryMenuView>>,
+    pub(super) closing_window: Option<WindowHandle<NavHistoryMenuView>>,
+    pub(super) hwnd: usize,
+    pub(super) closing_hwnd: usize,
+    pub(super) context: Option<(Option<TabId>, NavHistoryDirection)>,
+    pub(super) closed_at: Option<(NavHistoryDirection, Instant)>,
+    pub(super) cache: HashMap<TabId, (Vec<NavigationHistoryEntry>, Vec<NavigationHistoryEntry>)>,
+}
+
+#[derive(Default)]
+pub(super) struct CloseConfirmState {
+    pub(super) opening: bool,
+    pub(super) window: Option<WindowHandle<CloseConfirmDialogView>>,
+    pub(super) hwnd: usize,
+    pub(super) scrim_hwnd: usize,
+    pub(super) closing_window: Option<WindowHandle<CloseConfirmDialogView>>,
+    pub(super) closing_hwnd: usize,
+    pub(super) closing_scrim_cell: Option<Rc<Cell<usize>>>,
+    pub(super) active_before_unload_tab: Option<TabId>,
+    pub(super) active_close_batch: Option<CloseBatch>,
+    pub(super) exit_approved_tabs: Vec<TabId>,
+    pub(super) confirmed_single_window_close: bool,
+    pub(super) popup_dismiss_watcher_gen: u64,
+    pub(super) active_popup_hwnds: Vec<usize>,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "tracks independent toolbar customize, popup-opening, and pointer-press flags"
+)]
+#[derive(Default)]
+pub(super) struct ToolbarCustomizeState {
+    pub(super) customize_active: bool,
+    pub(super) customize_started_at: Option<Instant>,
+    pub(super) customize_snapshot: Option<CustomizeToolbarSnapshot>,
+    pub(super) drag: Option<ToolbarDragState>,
+    pub(super) drag_generation: u64,
+    pub(super) palette_drag: Option<PaletteDragState>,
+    pub(super) palette_drag_generation: u64,
+    pub(super) window_controls_drag: Option<WindowControlsDragState>,
+    pub(super) chrome_bar_drag: Option<ChromeBarDragState>,
+    pub(super) item_bounds: HashMap<ToolbarItemKey, Rc<RefCell<Option<Bounds<Pixels>>>>>,
+    pub(super) slide_offsets: HashMap<ToolbarItemKey, ToolbarSlideOffset>,
+    pub(super) slide_last_step: Option<Instant>,
+    pub(super) fade_ghosts: Vec<ToolbarFadeGhost>,
+    pub(super) item_fade_in: HashMap<ToolbarItemKey, Instant>,
+    pub(super) context_menu_opening: bool,
+    pub(super) context_menu_open_gen: u64,
+    pub(super) context_menu_window: Option<WindowHandle<ToolbarContextMenuView>>,
+    pub(super) closing_context_menu_window: Option<WindowHandle<ToolbarContextMenuView>>,
+    pub(super) context_menu_hwnd: usize,
+    pub(super) closing_context_menu_hwnd: usize,
+    pub(super) bar_opening: bool,
+    pub(super) bar_window: Option<WindowHandle<CustomizeToolbarBarView>>,
+    pub(super) bar_hwnd: usize,
+    pub(super) bar_last_anchor: Option<(i32, i32, i32, i32, f32)>,
+    pub(super) last_parent_geom: Option<CustomizeParentGeometryKey>,
+    pub(super) scrim_hwnd: usize,
+    pub(super) scrim_last_rect: Option<ModalScrimGeometry>,
+    pub(super) drag_ghost_opening: bool,
+    pub(super) drag_ghost_window: Option<WindowHandle<ToolbarDragGhostView>>,
+    pub(super) drag_ghost_hwnd: usize,
+    pub(super) drag_ghost_item: Option<ToolbarItem>,
+    pub(super) drag_ghost_last_screen_pos: Option<(i32, i32, f32)>,
+    pub(super) right_pressed_toolbar: bool,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "tracks independent fullscreen toast, viewport-pretarget, and applied-mode flags"
+)]
+pub(super) struct FullscreenUiState {
+    pub(super) toast_opening: bool,
+    pub(super) toast_dismissed_in_trigger: bool,
+    pub(super) toast_width_px: f32,
+    pub(super) toast_window: Option<WindowHandle<FullscreenToastView>>,
+    pub(super) dwm_animator: DwmFullscreenAnimator,
+    pub(super) transition_pending_apply: Option<bool>,
+    pub(super) transition_generation: u64,
+    pub(super) viewport_pretargeted: bool,
+    pub(super) saved_pre_geometry: Option<PreFullscreenGeometry>,
+    pub(super) chrome_reveal_started_at: Option<Instant>,
+    pub(super) state: FullscreenState,
+    pub(super) applied_window_fullscreen: bool,
+    pub(super) applied_was_html5: bool,
+}
+
+impl FullscreenUiState {
+    pub(super) fn new(allow_dwm: bool) -> Self {
+        Self {
+            toast_opening: false,
+            toast_dismissed_in_trigger: false,
+            toast_width_px: 280.0,
+            toast_window: None,
+            dwm_animator: DwmFullscreenAnimator::new(allow_dwm),
+            transition_pending_apply: None,
+            transition_generation: 0,
+            viewport_pretargeted: false,
+            saved_pre_geometry: None,
+            chrome_reveal_started_at: None,
+            state: FullscreenState::default(),
+            applied_window_fullscreen: false,
+            applied_was_html5: false,
+        }
+    }
+}
+
+pub(super) struct FaviconUiState {
+    pub(super) tab_favicons: HashMap<TabId, Arc<RenderImage>>,
+    pub(super) tab_favicon_opacity: RefCell<HashMap<TabId, TabFaviconOpacityState>>,
+    pub(super) site_favicons: HashMap<String, Arc<RenderImage>>,
+    pub(super) site_favicon_fade_in: HashMap<String, Instant>,
+    pub(super) in_flight_standalone: HashSet<String>,
+    pub(super) failed_standalone: HashMap<String, Instant>,
+    pub(super) tab_audio_reveal: RefCell<HashMap<TabId, CollapseMotionState>>,
+    pub(super) cache: FaviconCache,
+    pub(super) decoded_cache: RefCell<DecodedFaviconCache<Arc<RenderImage>>>,
+    pub(super) dirty_since: Option<Instant>,
+    pub(super) unsaved: Arc<Mutex<Option<FaviconCache>>>,
+}
+
+impl FaviconUiState {
+    pub(super) fn from_tabs(
+        tabs: &[Tab],
+        cache: FaviconCache,
+        unsaved: Arc<Mutex<Option<FaviconCache>>>,
+        now: Instant,
+        cx: &App,
+    ) -> Self {
+        let (tab_favicons, tab_favicon_opacity) = decode_initial_tab_favicons(tabs, now, cx);
+        Self {
+            tab_favicons,
+            tab_favicon_opacity: RefCell::new(tab_favicon_opacity),
+            site_favicons: HashMap::new(),
+            site_favicon_fade_in: HashMap::new(),
+            in_flight_standalone: HashSet::new(),
+            failed_standalone: HashMap::new(),
+            tab_audio_reveal: RefCell::new(HashMap::new()),
+            cache,
+            decoded_cache: RefCell::new(DecodedFaviconCache::default()),
+            dirty_since: None,
+            unsaved,
+        }
+    }
+}
+
+pub(super) struct TabStripUiState {
+    pub(super) scroll: ScrollHandle,
+    pub(super) smooth_scroll: SmoothScrollHandle,
+    pub(super) scroll_buttons: RefCell<TabScrollButtonsState>,
+    pub(super) pending_reveal_tab: Cell<Option<TabId>>,
+    pub(super) scroll_hold_task: Rc<RefCell<Option<gpui::Task<()>>>>,
+    pub(super) slide: TabBarSlideState,
+    pub(super) widths: Rc<RefCell<HashMap<TabId, f32>>>,
+    pub(super) bounds: Rc<RefCell<HashMap<TabId, Bounds<Pixels>>>>,
+    pub(super) bar_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) viewport_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(super) drag: Option<TabDragState>,
+    pub(super) drag_generation: u64,
+    pub(super) detached_drag: Option<DetachedTabDragState>,
+    pub(super) detached_drag_generation: u64,
+    pub(super) slide_offsets: HashMap<TabId, ToolbarSlideOffset>,
+    pub(super) extra_width: ToolbarSlideOffset,
+    pub(super) slide_last_step: Option<Instant>,
+    pub(super) fade_ghosts: Vec<TabFadeGhost>,
+    pub(super) item_fade_in: HashMap<TabId, Instant>,
+    pub(super) opening_tabs: HashMap<TabId, Option<Instant>>,
+    pub(super) closing_tabs: Vec<ClosingTabVisual>,
+}
+
+impl TabStripUiState {
+    pub(super) fn new(tab_bar_visible: bool, active_tab: Option<TabId>, now: Instant) -> Self {
+        Self {
+            scroll: ScrollHandle::new(),
+            smooth_scroll: new_smooth_scroll_handle(),
+            scroll_buttons: RefCell::new(TabScrollButtonsState::new(now)),
+            pending_reveal_tab: Cell::new(active_tab),
+            scroll_hold_task: Rc::new(RefCell::new(None)),
+            slide: TabBarSlideState::new(tab_bar_visible, now),
+            widths: Rc::new(RefCell::new(HashMap::new())),
+            bounds: Rc::new(RefCell::new(HashMap::new())),
+            bar_bounds: Rc::new(Cell::new(None)),
+            viewport_bounds: Rc::new(RefCell::new(None)),
+            drag: None,
+            drag_generation: 0,
+            detached_drag: None,
+            detached_drag_generation: 0,
+            slide_offsets: HashMap::new(),
+            extra_width: ToolbarSlideOffset::default(),
+            slide_last_step: None,
+            fade_ghosts: Vec::new(),
+            item_fade_in: HashMap::new(),
+            opening_tabs: HashMap::new(),
+            closing_tabs: Vec::new(),
+        }
+    }
+}
+
+pub(super) struct ChromeMetricsState {
+    pub(super) pointer_near_top: bool,
+    pub(super) expanded_chrome_bottom_y: Rc<RefCell<f32>>,
+    pub(super) measured_tab_bar_height: Rc<Cell<f32>>,
+    pub(super) measured_url_bar_height: Rc<Cell<f32>>,
+    pub(super) tab_bar_width_sample: Rc<Cell<(f32, f32)>>,
+    pub(super) measured_new_tab_btn_width: Rc<Cell<f32>>,
+    pub(super) reload_spin_nonce: u64,
+    pub(super) reload_btn_was_stop: Cell<bool>,
+    pub(super) reload_btn_swap_nonce: Cell<u64>,
+    pub(super) reload_last_anim: Cell<ReloadIconAnim>,
+}
+
+impl Default for ChromeMetricsState {
+    fn default() -> Self {
+        Self {
+            pointer_near_top: false,
+            expanded_chrome_bottom_y: Rc::new(RefCell::new(DEFAULT_EXPANDED_CHROME_BOTTOM_Y)),
+            measured_tab_bar_height: Rc::new(Cell::new(DEFAULT_TAB_BAR_HEIGHT_PX)),
+            measured_url_bar_height: Rc::new(Cell::new(DEFAULT_URL_BAR_HEIGHT_PX)),
+            tab_bar_width_sample: Rc::new(Cell::new((0.0, 0.0))),
+            measured_new_tab_btn_width: Rc::new(Cell::new(0.0)),
+            reload_spin_nonce: 0,
+            reload_btn_was_stop: Cell::new(false),
+            reload_btn_swap_nonce: Cell::new(0),
+            reload_last_anim: Cell::new(ReloadIconAnim::None),
+        }
+    }
+}
+
+pub(super) struct InternalPagesUiState {
+    pub(super) settings_tabs: HashMap<TabId, SettingsTabState>,
+    pub(super) settings_slider_dragging: bool,
+    pub(super) history_search: TextInputController,
+    pub(super) history_scroll: ScrollHandle,
+    pub(super) history_smooth_scroll: SmoothScrollHandle,
+    pub(super) history_clear_range: HistoryClearRange,
+    pub(super) history_selected_ids: HashSet<HistoryEntryId>,
+    pub(super) history_selection_anchor: Option<HistoryEntryId>,
+    pub(super) history_visible_limit: usize,
+    pub(super) history_query_cache: Option<HistoryQueryCache>,
+    pub(super) tab_active_visit: HashMap<TabId, (usize, HistoryEntryId, bool)>,
+    pub(super) downloads_search: TextInputController,
+    pub(super) downloads_scroll: ScrollHandle,
+    pub(super) downloads_smooth_scroll: SmoothScrollHandle,
+    pub(super) downloads_filter: vetra_core::DownloadFilter,
+    pub(super) about_scroll: ScrollHandle,
+    pub(super) about_smooth_scroll: SmoothScrollHandle,
+    pub(super) credits_scroll: ScrollHandle,
+    pub(super) credits_smooth_scroll: SmoothScrollHandle,
+    pub(super) credits_expanded: HashSet<String>,
+}
+
+impl InternalPagesUiState {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            settings_tabs: HashMap::new(),
+            settings_slider_dragging: false,
+            history_search: TextInputController::new("", now),
+            history_scroll: ScrollHandle::new(),
+            history_smooth_scroll: new_smooth_scroll_handle(),
+            history_clear_range: HistoryClearRange::default(),
+            history_selected_ids: HashSet::new(),
+            history_selection_anchor: None,
+            history_visible_limit: HISTORY_PAGE_INITIAL_LIMIT,
+            history_query_cache: None,
+            tab_active_visit: HashMap::new(),
+            downloads_search: TextInputController::new("", now),
+            downloads_scroll: ScrollHandle::new(),
+            downloads_smooth_scroll: new_smooth_scroll_handle(),
+            downloads_filter: vetra_core::DownloadFilter::All,
+            about_scroll: ScrollHandle::new(),
+            about_smooth_scroll: new_smooth_scroll_handle(),
+            credits_scroll: ScrollHandle::new(),
+            credits_smooth_scroll: new_smooth_scroll_handle(),
+            credits_expanded: HashSet::new(),
+        }
+    }
+}
+
+pub(super) struct SessionPersistenceState {
+    pub(super) background_test_saved_window: Arc<Mutex<Option<SavedWin32Placement>>>,
+    pub(super) tracked_window_placement: Option<SavedWindowPlacement>,
+    pub(super) last_saved_session: SavedSession,
+    pub(super) pending_session: SavedSession,
+    pub(super) dirty_since: Option<Instant>,
+    pub(super) last_periodic_stage_at: Option<Instant>,
+    pub(super) awake_clock: AwakeClock,
+    pub(super) last_sweep_awake: Duration,
+}
+
+impl SessionPersistenceState {
+    pub(super) fn load_and_init(
+        state: &BrowserState,
+        settings: &AppSettings,
+        session_path: &std::path::Path,
+        restored_window: Option<&SavedWindowSession>,
+        is_anonymous: bool,
+        window: &Window,
+        cx: &App,
+    ) -> Self {
+        let existing_disk_session = SavedSession::load_from_file(session_path).unwrap_or_default();
+        let tracked_window_placement = resolve_initial_tracked_window_placement(
+            restored_window,
+            &existing_disk_session,
+            window,
+            cx,
+        );
+        let now = Instant::now();
+        let initial_session = SavedSession::from_windows(vec![build_persisted_window_session(
+            state,
+            tracked_window_placement.clone(),
+            settings,
+        )]);
+        let dirty_since = if !is_anonymous && initial_session != existing_disk_session {
+            Some(now)
+        } else {
+            None
+        };
+        Self {
+            background_test_saved_window: Arc::new(Mutex::new(None)),
+            tracked_window_placement,
+            last_saved_session: existing_disk_session,
+            pending_session: initial_session,
+            dirty_since,
+            last_periodic_stage_at: Some(now),
+            awake_clock: AwakeClock::new(now),
+            last_sweep_awake: Duration::ZERO,
+        }
+    }
+}

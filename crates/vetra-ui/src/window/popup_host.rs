@@ -11,10 +11,14 @@ pub(super) struct PopupAreaPx {
 impl PopupAreaPx {
     pub(super) fn from_logical_bounds(bounds: Bounds<Pixels>, scale: f32) -> Self {
         Self {
-            left: (f32::from(bounds.origin.x) * scale).round() as i32,
-            top: (f32::from(bounds.origin.y) * scale).round() as i32,
-            right: (f32::from(bounds.origin.x + bounds.size.width) * scale).round() as i32,
-            bottom: (f32::from(bounds.origin.y + bounds.size.height) * scale).round() as i32,
+            left: vetra_core::num::f32_to_i32((f32::from(bounds.origin.x) * scale).round()),
+            top: vetra_core::num::f32_to_i32((f32::from(bounds.origin.y) * scale).round()),
+            right: vetra_core::num::f32_to_i32(
+                (f32::from(bounds.origin.x + bounds.size.width) * scale).round(),
+            ),
+            bottom: vetra_core::num::f32_to_i32(
+                (f32::from(bounds.origin.y + bounds.size.height) * scale).round(),
+            ),
         }
     }
 }
@@ -45,13 +49,15 @@ pub(super) struct PopupPresentSpec {
 /// target physical `(x, y)` coordinates to pass into `view.begin_enter(...)`.
 pub(super) fn prepare_popup_hwnd_for_enter(spec: &PopupPresentSpec) -> (i32, i32) {
     let sf = spec.scale_factor;
-    let fallback_tx = (spec.fallback_logical_origin.0 * sf).round() as i32;
-    let fallback_ty = (spec.fallback_logical_origin.1 * sf).round() as i32;
+    let fallback_left_px =
+        vetra_core::num::f32_to_i32((spec.fallback_logical_origin.0 * sf).round());
+    let fallback_top_px =
+        vetra_core::num::f32_to_i32((spec.fallback_logical_origin.1 * sf).round());
     if spec.popup_hwnd == 0 {
-        return (fallback_tx, fallback_ty);
+        return (fallback_left_px, fallback_top_px);
     }
-    let w_px = (spec.width_logical * sf).round().max(1.0) as i32;
-    let h_px = (spec.height_logical * sf).round().max(1.0) as i32;
+    let w_px = vetra_core::num::f32_to_i32((spec.width_logical * sf).round().max(1.0));
+    let h_px = vetra_core::num::f32_to_i32((spec.height_logical * sf).round().max(1.0));
     let (tx, ty) = if let Some((ax, ay)) = spec.anchor_screen_px {
         align_popup_hwnd_origin_for_anchor(
             ax,
@@ -64,10 +70,10 @@ pub(super) fn prepare_popup_hwnd_for_enter(spec: &PopupPresentSpec) -> (i32, i32
             spec.area_px.bottom,
         )
     } else {
-        (fallback_tx, fallback_ty)
+        (fallback_left_px, fallback_top_px)
     };
     let initial_ty = if spec.animations_enabled {
-        ty - (spec.slide_offset_px * sf).round() as i32
+        ty - vetra_core::num::f32_to_i32((spec.slide_offset_px * sf).round())
     } else {
         ty
     };

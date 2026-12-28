@@ -43,19 +43,20 @@ pub(crate) fn classify_popup_request_with_gesture(
     let is_popup_window = target_disposition == WindowOpenDisposition::NEW_POPUP
         || features.is_some_and(|f| f.is_popup != 0 || f.width_set != 0 || f.height_set != 0);
     if is_popup_window {
-        let spec = features
-            .map(|f| PopupWindowSpec {
-                x: (f.x_set != 0).then_some(f.x),
-                y: (f.y_set != 0).then_some(f.y),
-                width: (f.width_set != 0 && f.width > 0).then_some(f.width as u32),
-                height: (f.height_set != 0 && f.height > 0).then_some(f.height as u32),
-            })
-            .unwrap_or(PopupWindowSpec {
+        let spec = features.map_or(
+            PopupWindowSpec {
                 x: None,
                 y: None,
                 width: None,
                 height: None,
-            });
+            },
+            |f| PopupWindowSpec {
+                x: (f.x_set != 0).then_some(f.x),
+                y: (f.y_set != 0).then_some(f.y),
+                width: (f.width_set != 0 && f.width > 0).then_some(f.width.cast_unsigned()),
+                height: (f.height_set != 0 && f.height > 0).then_some(f.height.cast_unsigned()),
+            },
+        );
         (true, None, Some(spec))
     } else if target_disposition == WindowOpenDisposition::NEW_WINDOW {
         (true, Some(LinkClickGesture::ShiftClick), None)
@@ -102,7 +103,7 @@ wrap_life_span_handler! {
             extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
-            let url = target_url.map(std::string::ToString::to_string).unwrap_or_default();
+            let url = target_url.map_or_default(std::string::ToString::to_string);
             if !is_allowed_popup_url(&url) {
                 tracing::debug!(
                     tab_id = ?self.tab_id,
@@ -230,14 +231,14 @@ wrap_life_span_handler! {
                 Some(spec) => Rect {
                     x: 0,
                     y: 0,
-                    width: spec.width.unwrap_or(800).clamp(100, 3840) as i32,
-                    height: spec.height.unwrap_or(600).clamp(100, 2160) as i32,
+                    width: spec.width.unwrap_or(800).clamp(100, 3840).cast_signed(),
+                    height: spec.height.unwrap_or(600).clamp(100, 2160).cast_signed(),
                 },
                 None => Rect {
                     x: viewport.x,
                     y: viewport.y,
-                    width: viewport.width.max(1) as i32,
-                    height: viewport.height.max(1) as i32,
+                    width: viewport.width.max(1).cast_signed(),
+                    height: viewport.height.max(1).cast_signed(),
                 },
             };
             *window_info = WindowInfo::default().set_as_child(parent_cef, &init_rect);

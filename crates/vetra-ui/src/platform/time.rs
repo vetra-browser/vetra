@@ -6,10 +6,10 @@ pub(crate) fn local_utc_offset_minutes_for_unix_ms(unix_ms: i64) -> i32 {
         use windows_sys::Win32::Foundation::SYSTEMTIME;
         use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
         let utc = civil_datetime_from_unix_ms(unix_ms, 0);
-        let sec = (unix_ms.rem_euclid(60_000) / 1_000) as u16;
-        let ms = unix_ms.rem_euclid(1_000) as u16;
+        let sec = u16::try_from(unix_ms.rem_euclid(60_000) / 1_000).unwrap_or(0);
+        let ms = u16::try_from(unix_ms.rem_euclid(1_000)).unwrap_or(0);
         let utc_st = SYSTEMTIME {
-            wYear: utc.date.year.clamp(1601, 30827) as u16,
+            wYear: vetra_core::num::i32_to_u16(utc.date.year.clamp(1601, 30827)),
             wMonth: u16::from(utc.date.month),
             wDayOfWeek: 0,
             wDay: u16::from(utc.date.day),
@@ -19,20 +19,21 @@ pub(crate) fn local_utc_offset_minutes_for_unix_ms(unix_ms: i64) -> i32 {
             wMilliseconds: ms,
         };
         let mut local_st = utc_st;
-        let ok =
-            unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut local_st) };
+        let ok = unsafe {
+            SystemTimeToTzSpecificLocalTime(std::ptr::null(), &raw const utc_st, &raw mut local_st)
+        };
         if ok != 0 {
             let utc_mins =
                 days_from_civil(utc.date) * 1440 + i64::from(utc.hour) * 60 + i64::from(utc.minute);
             let local_date = CivilDate {
                 year: i32::from(local_st.wYear),
-                month: (local_st.wMonth as u8).clamp(1, 12),
-                day: (local_st.wDay as u8).clamp(1, 31),
+                month: u8::try_from(local_st.wMonth).unwrap_or(12).clamp(1, 12),
+                day: u8::try_from(local_st.wDay).unwrap_or(31).clamp(1, 31),
             };
             let local_mins = days_from_civil(local_date) * 1440
                 + i64::from(local_st.wHour) * 60
                 + i64::from(local_st.wMinute);
-            return (local_mins - utc_mins).clamp(-1440, 1440) as i32;
+            return i32::try_from((local_mins - utc_mins).clamp(-1440, 1440)).unwrap_or(0);
         }
         0
     }
@@ -74,7 +75,7 @@ pub(crate) fn local_utc_offset_minutes_for_unix_ms(unix_ms: i64) -> i32 {
             let local_mins = days_from_civil(local_date) * 1440
                 + i64::from(tm.tm_hour) * 60
                 + i64::from(tm.tm_min);
-            return (local_mins - utc_mins).clamp(-1440, 1440) as i32;
+            return i32::try_from((local_mins - utc_mins).clamp(-1440, 1440)).unwrap_or(0);
         }
         0
     }

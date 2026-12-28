@@ -19,20 +19,27 @@ pub struct Color {
 }
 
 impl Color {
+    #[must_use]
     pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
     }
 
+    #[must_use]
     pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b, a: 255 }
     }
 
+    #[must_use]
     pub fn to_rgba_u32(self) -> u32 {
-        ((self.r as u32) << 24) | ((self.g as u32) << 16) | ((self.b as u32) << 8) | (self.a as u32)
+        (u32::from(self.r) << 24)
+            | (u32::from(self.g) << 16)
+            | (u32::from(self.b) << 8)
+            | u32::from(self.a)
     }
 
+    #[must_use]
     pub fn to_rgb_u32(self) -> u32 {
-        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+        (u32::from(self.r) << 16) | (u32::from(self.g) << 8) | u32::from(self.b)
     }
 }
 
@@ -87,6 +94,7 @@ pub struct Edges {
 }
 
 impl Edges {
+    #[must_use]
     pub const fn uniform(v: f32) -> Self {
         Self {
             top: v,
@@ -111,6 +119,7 @@ pub struct TransitionSpec {
 }
 
 impl TransitionSpec {
+    #[must_use]
     pub fn is_none(&self) -> bool {
         self.property.eq_ignore_ascii_case("none")
     }
@@ -228,6 +237,7 @@ impl StyleDeclaration {
         }
     }
 
+    #[must_use]
     pub fn effective_transition_for(&self, property: &str) -> Option<&TransitionSpec> {
         if let Some(none_spec) = self.transitions.iter().rev().find(|t| t.is_none()) {
             return Some(none_spec);
@@ -277,18 +287,22 @@ impl Selector {
         cls
     }
 
+    #[must_use]
     pub fn same_target(&self, other: &Self) -> bool {
         self.hover == other.hover
             && self.id == other.id
             && self.canonical_classes() == other.canonical_classes()
     }
 
+    #[must_use]
     pub fn specificity(&self) -> (u8, u8, u8) {
-        let id_score = if self.id.is_some() { 1 } else { 0 };
-        let class_score = self.classes.len() as u8 + if self.hover { 1 } else { 0 };
+        let id_score = u8::from(self.id.is_some());
+        let class_score =
+            u8::try_from(self.classes.len()).unwrap_or(u8::MAX) + u8::from(self.hover);
         (id_score, class_score, 0)
     }
 
+    #[must_use]
     pub fn matches(&self, id: Option<&str>, classes: &[&str], hovered: bool) -> bool {
         if self.hover != hovered {
             return false;
@@ -320,6 +334,7 @@ pub struct StyleSheet {
 
 impl StyleSheet {
     /// Returns the built-in standard browser theme compiled from `assets/default_theme.css`.
+    #[must_use]
     pub fn default_theme() -> Self {
         parse_stylesheet(DEFAULT_THEME_CSS).unwrap_or_default()
     }
@@ -328,6 +343,7 @@ impl StyleSheet {
     /// relative state-rule ordering (so overriding `.tab` does not clobber `.active` highlights,
     /// and overriding `.tab` vertical padding/radius keeps `#new-tab-btn` aligned unless
     /// `#new-tab-btn` itself was explicitly overridden).
+    #[must_use]
     pub fn with_overrides(&self, overrides: &StyleSheet) -> Self {
         let mut slots = expand_single_selector_slots(self);
         let tab_sel = Selector {
@@ -404,11 +420,13 @@ impl StyleSheet {
     }
 
     /// Resolves base (non-hover) style for an element with optional `#id` and `.class` list.
+    #[must_use]
     pub fn resolve(&self, id: Option<&str>, classes: &[&str]) -> StyleDeclaration {
         self.resolve_for_state(id, classes, false)
     }
 
     /// Resolves `:hover`-only overrides for an element so GPUI `.hover(|s| ...)` can apply them.
+    #[must_use]
     pub fn resolve_hover(&self, id: Option<&str>, classes: &[&str]) -> StyleDeclaration {
         self.resolve_for_state(id, classes, true)
     }

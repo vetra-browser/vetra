@@ -30,7 +30,10 @@ pub(super) struct ChromeTooltipState {
     pub(super) active_anchor_screen_px: Option<(i32, i32, i32, i32)>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tooltip clamping takes explicit anchor rect, tooltip size, and work-area bounds"
+)]
 fn clamp_tooltip_origin_px(
     anchor_center_x_px: i32,
     anchor_bottom_y_px: i32,
@@ -88,7 +91,19 @@ impl VetraWindow {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn should_suppress_chrome_tooltip(&self, cx: &App) -> bool {
+        self.toolbar.customize_active
+            || self.toolbar.drag.is_some()
+            || self.tab_strip.drag.is_some()
+            || self.tab_strip.detached_drag.is_some()
+            || self.is_any_popup_menu_open(cx)
+            || any_mouse_button_down()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hover handler receives tooltip identity, text, shortcut, anchor, and GPUI handles"
+    )]
     pub(super) fn set_chrome_tooltip_hover(
         &mut self,
         key: &SharedString,
@@ -110,18 +125,10 @@ impl VetraWindow {
             }
             return;
         }
-
-        if self.customize_toolbar_active
-            || self.toolbar_drag.is_some()
-            || self.tab_drag.is_some()
-            || self.detached_tab_drag.is_some()
-            || self.is_any_popup_menu_open(cx)
-            || any_mouse_button_down()
-        {
+        if self.should_suppress_chrome_tooltip(cx) {
             self.close_chrome_tooltip(false, cx);
             return;
         }
-
         let Some(anchor_bounds) = anchor_bounds else {
             return;
         };
@@ -132,7 +139,6 @@ impl VetraWindow {
             shortcut,
             anchor_bounds,
         };
-
         let parent_hwnd = raw_window_hwnd_usize(window);
         let scale = window.scale_factor();
         self.chrome_tooltip.active_anchor_screen_px = client_point_to_screen_px(
@@ -154,14 +160,14 @@ impl VetraWindow {
         if let Some(existing) = self.chrome_tooltip.window {
             self.chrome_tooltip.hovered = Some(spec.clone());
             self.chrome_tooltip.delay_task = None;
-            let (target_x_px, target_y_px, width_logical) =
+            let (target_left_px, target_top_px, width_logical) =
                 Self::compute_chrome_tooltip_geometry(&spec, window, cx);
             let _ = existing.update(cx, |view, _win, cx| {
                 view.update_content(
                     spec.label,
                     spec.shortcut,
-                    target_x_px,
-                    target_y_px,
+                    target_left_px,
+                    target_top_px,
                     width_logical,
                     scale,
                     cx,
@@ -193,13 +199,7 @@ impl VetraWindow {
                 if this.chrome_tooltip.open_gen != open_gen {
                     return;
                 }
-                if this.customize_toolbar_active
-                    || this.toolbar_drag.is_some()
-                    || this.tab_drag.is_some()
-                    || this.detached_tab_drag.is_some()
-                    || this.is_any_popup_menu_open(cx)
-                    || any_mouse_button_down()
-                {
+                if this.should_suppress_chrome_tooltip(cx) {
                     this.close_chrome_tooltip(false, cx);
                     return;
                 }
@@ -226,10 +226,13 @@ impl VetraWindow {
         let scale = window.scale_factor();
         let width_logical =
             measure_chrome_tooltip_width(spec.label.as_ref(), spec.shortcut.as_deref(), window);
-        let width_px = (width_logical * scale).round().max(1.0) as i32;
-        let height_px = (CHROME_TOOLTIP_HEIGHT_PX * scale).round().max(1.0) as i32;
-        let gap_px = (CHROME_TOOLTIP_GAP_BELOW_ANCHOR_PX * scale).round() as i32;
-        let margin_px = (CHROME_TOOLTIP_SCREEN_MARGIN_PX * scale).round() as i32;
+        let width_px = vetra_core::num::f32_to_i32((width_logical * scale).round().max(1.0));
+        let height_px =
+            vetra_core::num::f32_to_i32((CHROME_TOOLTIP_HEIGHT_PX * scale).round().max(1.0));
+        let gap_px =
+            vetra_core::num::f32_to_i32((CHROME_TOOLTIP_GAP_BELOW_ANCHOR_PX * scale).round());
+        let margin_px =
+            vetra_core::num::f32_to_i32((CHROME_TOOLTIP_SCREEN_MARGIN_PX * scale).round());
 
         let parent_bounds = window.bounds();
         let (anchor_cx_px, anchor_bottom_px) = client_point_to_screen_px(
@@ -240,25 +243,33 @@ impl VetraWindow {
         )
         .unwrap_or_else(|| {
             (
-                ((f32::from(parent_bounds.origin.x) + f32::from(spec.anchor_bounds.center().x))
-                    * scale)
-                    .round() as i32,
-                ((f32::from(parent_bounds.origin.y) + f32::from(spec.anchor_bounds.bottom()))
-                    * scale)
-                    .round() as i32,
+                vetra_core::num::f32_to_i32(
+                    ((f32::from(parent_bounds.origin.x)
+                        + f32::from(spec.anchor_bounds.center().x))
+                        * scale)
+                        .round(),
+                ),
+                vetra_core::num::f32_to_i32(
+                    ((f32::from(parent_bounds.origin.y) + f32::from(spec.anchor_bounds.bottom()))
+                        * scale)
+                        .round(),
+                ),
             )
         });
 
         let area_bounds = window
             .display(cx)
-            .map(|d| d.bounds())
-            .unwrap_or_else(|| window.bounds());
-        let area_left_px = (f32::from(area_bounds.origin.x) * scale).round() as i32;
-        let area_top_px = (f32::from(area_bounds.origin.y) * scale).round() as i32;
-        let area_right_px =
-            (f32::from(area_bounds.origin.x + area_bounds.size.width) * scale).round() as i32;
-        let area_bottom_px =
-            (f32::from(area_bounds.origin.y + area_bounds.size.height) * scale).round() as i32;
+            .map_or_else(|| window.bounds(), |d| d.bounds());
+        let area_left_px =
+            vetra_core::num::f32_to_i32((f32::from(area_bounds.origin.x) * scale).round());
+        let area_top_px =
+            vetra_core::num::f32_to_i32((f32::from(area_bounds.origin.y) * scale).round());
+        let area_right_px = vetra_core::num::f32_to_i32(
+            (f32::from(area_bounds.origin.x + area_bounds.size.width) * scale).round(),
+        );
+        let area_bottom_px = vetra_core::num::f32_to_i32(
+            (f32::from(area_bounds.origin.y + area_bounds.size.height) * scale).round(),
+        );
 
         let (x, y) = clamp_tooltip_origin_px(
             anchor_cx_px,
@@ -287,12 +298,12 @@ impl VetraWindow {
         let parent_hwnd = raw_window_hwnd_usize(window);
         let scale = window.scale_factor();
         let display_id = window.display(cx).map(|d| d.id());
-        let (target_x_px, target_y_px, width_logical) =
+        let (target_left_px, target_top_px, width_logical) =
             Self::compute_chrome_tooltip_geometry(&spec, window, cx);
         let popup_bounds = gpui::Bounds {
             origin: gpui::point(
-                px(target_x_px as f32 / scale.max(0.01)),
-                px(target_y_px as f32 / scale.max(0.01)),
+                px(vetra_core::num::i32_to_f32(target_left_px) / scale.max(0.01)),
+                px(vetra_core::num::i32_to_f32(target_top_px) / scale.max(0.01)),
             ),
             size: gpui::size(px(width_logical), px(CHROME_TOOLTIP_HEIGHT_PX)),
         };
@@ -362,8 +373,8 @@ impl VetraWindow {
             configure_owned_floating_panel_hwnd_hidden(
                 popup_hwnd,
                 parent_hwnd,
-                target_x_px,
-                target_y_px,
+                target_left_px,
+                target_top_px,
                 width_logical,
                 CHROME_TOOLTIP_HEIGHT_PX,
                 scale,
@@ -372,7 +383,7 @@ impl VetraWindow {
             make_popup_hwnd_clickthrough(popup_hwnd);
 
             let _ = handle.update(cx, |view, win, cx| {
-                view.begin_enter(popup_hwnd, target_x_px, target_y_px, scale, cx);
+                view.begin_enter(popup_hwnd, target_left_px, target_top_px, scale, cx);
                 win.refresh();
             });
             show_noactivate_popup_hwnd(popup_hwnd, false, false);
@@ -404,10 +415,10 @@ impl VetraWindow {
                         }
                         let should_dismiss = any_mouse_button_down()
                             || this.is_any_popup_menu_open(cx)
-                            || this.customize_toolbar_active
-                            || this.toolbar_drag.is_some()
-                            || this.tab_drag.is_some()
-                            || this.detached_tab_drag.is_some()
+                            || this.toolbar.customize_active
+                            || this.toolbar.drag.is_some()
+                            || this.tab_strip.drag.is_some()
+                            || this.tab_strip.detached_drag.is_some()
                             || this.chrome_tooltip.active_anchor_screen_px.is_some_and(
                                 |(l, t, r, b)| {
                                     capture_cursor_screen_pos()

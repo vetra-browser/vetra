@@ -43,34 +43,9 @@ windows-sys = "0.101.0"
 opt-level = 2
 debug = false
 
-# Selected high-signal `clippy::pedantic` lints enforced across all workspace crates.
-# Deliberately excluded noisy/stylistic pedantic categories:
-# - numeric casts in UI/Win32 coords (`cast_possible_truncation`, `cast_possible_wrap`,
-#   `cast_precision_loss`, `cast_sign_loss`, `cast_lossless`)
-# - mandatory `#[must_use]` (`must_use_candidate`, `return_self_not_must_use`)
-# - library doc requirements (`missing_errors_doc`, `missing_panics_doc`, `doc_markdown`)
-# - stylistic preferences (`too_many_lines`, `borrow_as_ptr`, `map_unwrap_or`,
-#   `similar_names`, `items_after_statements`, `unreadable_literal`, `if_not_else`,
-#   `struct_excessive_bools`, `fn_params_excessive_bools`, `default_trait_access`,
-#   `single_match_else`, `many_single_char_names`)
+# Full `clippy::pedantic` lint suite enforced across all workspace crates, plus
+# `allow_attributes*` so suppressions always use `#[expect(..., reason = "...")]`.
 [workspace.lints.clippy]
-assigning_clones = "warn"
-assert_is_empty = "warn"
-duration_suboptimal_units = "warn"
-format_push_string = "warn"
-implicit_clone = "warn"
-large_stack_arrays = "warn"
-large_types_passed_by_value = "warn"
-manual_assert_eq = "warn"
-manual_let_else = "warn"
-match_same_arms = "warn"
-needless_pass_by_value = "warn"
-needless_raw_string_hashes = "warn"
-redundant_closure_for_method_calls = "warn"
-semicolon_if_nothing_returned = "warn"
-trivially_copy_pass_by_ref = "warn"
-unchecked_time_subtraction = "warn"
-uninlined_format_args = "warn"
-unnecessary_wraps = "warn"
-unused_self = "warn"
-used_underscore_binding = "warn"
+pedantic = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"

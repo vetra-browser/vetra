@@ -14,7 +14,7 @@ pub(crate) fn capture_cursor_screen_pos() -> Option<(i32, i32)> {
         use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
         let mut pt = POINT { x: 0, y: 0 };
-        if unsafe { GetCursorPos(&mut pt) } != 0 {
+        if unsafe { GetCursorPos(&raw mut pt) } != 0 {
             return Some((pt.x, pt.y));
         }
         None
@@ -47,11 +47,11 @@ pub(crate) fn client_point_to_screen_px(
             1.0
         };
         let mut pt = POINT {
-            x: (x_logical * s).round() as i32,
-            y: (y_logical * s).round() as i32,
+            x: vetra_core::num::f32_to_i32((x_logical * s).round()),
+            y: vetra_core::num::f32_to_i32((y_logical * s).round()),
         };
         unsafe {
-            if IsWindow(hwnd) == 0 || ClientToScreen(hwnd, &mut pt) == 0 {
+            if IsWindow(hwnd) == 0 || ClientToScreen(hwnd, &raw mut pt) == 0 {
                 return None;
             }
         }
@@ -81,7 +81,7 @@ pub(crate) fn is_point_inside_hwnd_rect(hwnd_raw: usize, x: i32, y: i32) -> bool
             bottom: 0,
         };
         unsafe {
-            if IsWindow(hwnd) == 0 || GetWindowRect(hwnd, &mut wr) == 0 {
+            if IsWindow(hwnd) == 0 || GetWindowRect(hwnd, &raw mut wr) == 0 {
                 return false;
             }
         }
@@ -120,11 +120,14 @@ pub(crate) fn screen_point_to_client_logical(
             y: screen_y,
         };
         unsafe {
-            if IsWindow(hwnd) == 0 || ScreenToClient(hwnd, &mut pt) == 0 {
+            if IsWindow(hwnd) == 0 || ScreenToClient(hwnd, &raw mut pt) == 0 {
                 return None;
             }
         }
-        Some((pt.x as f32 / s, pt.y as f32 / s))
+        Some((
+            vetra_core::num::i32_to_f32(pt.x) / s,
+            vetra_core::num::i32_to_f32(pt.y) / s,
+        ))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -137,7 +140,7 @@ pub(crate) fn left_mouse_button_down() -> bool {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-        unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
+        unsafe { (GetAsyncKeyState(i32::from(VK_LBUTTON)).cast_unsigned() & 0x8000) != 0 }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -149,7 +152,7 @@ pub(crate) fn escape_key_down() -> bool {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
-        unsafe { (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0 }
+        unsafe { (GetAsyncKeyState(i32::from(VK_ESCAPE)).cast_unsigned() & 0x8000) != 0 }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -161,7 +164,7 @@ pub(crate) fn middle_mouse_button_down() -> bool {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MBUTTON};
-        unsafe { (GetAsyncKeyState(VK_MBUTTON as i32) as u16 & 0x8000) != 0 }
+        unsafe { (GetAsyncKeyState(i32::from(VK_MBUTTON)).cast_unsigned() & 0x8000) != 0 }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -177,9 +180,9 @@ pub(crate) fn any_mouse_button_down() -> bool {
         };
 
         unsafe {
-            (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0
-                || (GetAsyncKeyState(VK_RBUTTON as i32) as u16 & 0x8000) != 0
-                || (GetAsyncKeyState(VK_MBUTTON as i32) as u16 & 0x8000) != 0
+            (GetAsyncKeyState(i32::from(VK_LBUTTON)).cast_unsigned() & 0x8000) != 0
+                || (GetAsyncKeyState(i32::from(VK_RBUTTON)).cast_unsigned() & 0x8000) != 0
+                || (GetAsyncKeyState(i32::from(VK_MBUTTON)).cast_unsigned() & 0x8000) != 0
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -206,10 +209,10 @@ pub(crate) fn poll_client_cursor_logical(hwnd_raw: usize, scale: f32) -> Option<
                 return None;
             }
             let mut pt = POINT { x: 0, y: 0 };
-            if GetCursorPos(&mut pt) == 0 {
+            if GetCursorPos(&raw mut pt) == 0 {
                 return None;
             }
-            if ScreenToClient(hwnd, &mut pt) == 0 {
+            if ScreenToClient(hwnd, &raw mut pt) == 0 {
                 return None;
             }
             let mut rc = RECT {
@@ -218,13 +221,13 @@ pub(crate) fn poll_client_cursor_logical(hwnd_raw: usize, scale: f32) -> Option<
                 right: 0,
                 bottom: 0,
             };
-            if GetClientRect(hwnd, &mut rc) == 0 {
+            if GetClientRect(hwnd, &raw mut rc) == 0 {
                 return None;
             }
             let fg = GetForegroundWindow();
             let mut fg_pid: u32 = 0;
             let app_foreground = (fg as usize) != 0
-                && GetWindowThreadProcessId(fg, &mut fg_pid) != 0
+                && GetWindowThreadProcessId(fg, &raw mut fg_pid) != 0
                 && fg_pid == std::process::id();
             let s = if scale.is_finite() && scale > 0.01 {
                 scale
@@ -232,10 +235,10 @@ pub(crate) fn poll_client_cursor_logical(hwnd_raw: usize, scale: f32) -> Option<
                 1.0
             };
             Some(ClientCursorPoll {
-                x: pt.x as f32 / s,
-                y: pt.y as f32 / s,
-                client_width: ((rc.right - rc.left).max(1) as f32) / s,
-                client_height: ((rc.bottom - rc.top).max(1) as f32) / s,
+                x: vetra_core::num::i32_to_f32(pt.x) / s,
+                y: vetra_core::num::i32_to_f32(pt.y) / s,
+                client_width: vetra_core::num::i32_to_f32((rc.right - rc.left).max(1)) / s,
+                client_height: vetra_core::num::i32_to_f32((rc.bottom - rc.top).max(1)) / s,
                 app_foreground,
             })
         }

@@ -97,6 +97,48 @@ impl CachedFreezeBuffer {
         self.height = 0;
     }
 
+    unsafe fn ensure_allocated(
+        &mut self,
+        screen_dc: HDC,
+        width: i32,
+        height: i32,
+    ) -> Result<bool, ()> {
+        if !self.mem_dc.is_null()
+            && !self.bmp.is_null()
+            && self.width == width
+            && self.height == height
+        {
+            return Ok(false);
+        }
+        self.release();
+        unsafe {
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                tracing::debug!(
+                    err = GetLastError(),
+                    "fs_anim freeze CreateCompatibleDC failed"
+                );
+                return Err(());
+            }
+            let bmp = CreateCompatibleBitmap(screen_dc, width, height);
+            if bmp.is_null() {
+                let _ = DeleteDC(mem_dc);
+                tracing::debug!(
+                    err = GetLastError(),
+                    "fs_anim freeze CreateCompatibleBitmap failed"
+                );
+                return Err(());
+            }
+            let old_obj = SelectObject(mem_dc, bmp.cast());
+            self.mem_dc = mem_dc;
+            self.bmp = bmp;
+            self.old_obj = old_obj;
+            self.width = width;
+            self.height = height;
+            Ok(true)
+        }
+    }
+
     fn capture_and_show(&mut self, freeze_hwnd: HWND, mon_rect: PhysicalRect) -> bool {
         let t0 = Instant::now();
         if freeze_hwnd.is_null() || mon_rect.width <= 0 || mon_rect.height <= 0 {
@@ -110,40 +152,11 @@ impl CachedFreezeBuffer {
                 return false;
             }
 
-            let mut reallocated = false;
-            if self.mem_dc.is_null()
-                || self.bmp.is_null()
-                || self.width != mon_rect.width
-                || self.height != mon_rect.height
-            {
-                reallocated = true;
-                self.release();
-                let mem_dc = CreateCompatibleDC(screen_dc);
-                if mem_dc.is_null() {
-                    let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
-                    tracing::debug!(
-                        err = GetLastError(),
-                        "fs_anim freeze CreateCompatibleDC failed"
-                    );
-                    return false;
-                }
-                let bmp = CreateCompatibleBitmap(screen_dc, mon_rect.width, mon_rect.height);
-                if bmp.is_null() {
-                    let _ = DeleteDC(mem_dc);
-                    let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
-                    tracing::debug!(
-                        err = GetLastError(),
-                        "fs_anim freeze CreateCompatibleBitmap failed"
-                    );
-                    return false;
-                }
-                let old_obj = SelectObject(mem_dc, bmp.cast());
-                self.mem_dc = mem_dc;
-                self.bmp = bmp;
-                self.old_obj = old_obj;
-                self.width = mon_rect.width;
-                self.height = mon_rect.height;
-            }
+            let Ok(reallocated) = self.ensure_allocated(screen_dc, mon_rect.width, mon_rect.height)
+            else {
+                let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return false;
+            };
 
             let t_blt = Instant::now();
             let ok_blt = BitBlt(
@@ -175,7 +188,7 @@ impl CachedFreezeBuffer {
             };
             let pt_src = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
+                BlendOp: vetra_core::num::u32_to_u8(AC_SRC_OVER),
                 BlendFlags: 0,
                 SourceConstantAlpha: 255,
                 AlphaFormat: 0,
@@ -184,12 +197,12 @@ impl CachedFreezeBuffer {
             let ok_ulw = UpdateLayeredWindow(
                 freeze_hwnd,
                 screen_dc,
-                &pt_dst,
-                &size,
+                &raw const pt_dst,
+                &raw const size,
                 self.mem_dc,
-                &pt_src,
+                &raw const pt_src,
                 0,
-                &blend,
+                &raw const blend,
                 ULW_ALPHA,
             );
             let ulw_ms = t_ulw.elapsed().as_secs_f32() * 1000.0;
@@ -260,8 +273,8 @@ pub fn query_window_visual_geometry(hwnd_raw: usize) -> Option<WindowVisualGeome
         }
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(monitor, &mut info) == 0 {
+        info.cbSize = vetra_core::num::usize_to_u32(std::mem::size_of::<MONITORINFO>());
+        if GetMonitorInfoW(monitor, &raw mut info) == 0 {
             return None;
         }
         let mon_rect = PhysicalRect::from_ltrb(
@@ -283,12 +296,12 @@ pub fn query_window_visual_geometry(hwnd_raw: usize) -> Option<WindowVisualGeome
             right: 0,
             bottom: 0,
         };
-        let has_win = GetWindowRect(hwnd, &mut win_rc) != 0;
+        let has_win = GetWindowRect(hwnd, &raw mut win_rc) != 0;
         let has_ext = DwmGetWindowAttribute(
             hwnd,
             DWMWA_EXTENDED_FRAME_BOUNDS as u32,
             (&raw mut ext_rc).cast(),
-            std::mem::size_of::<RECT>() as u32,
+            vetra_core::num::usize_to_u32(std::mem::size_of::<RECT>()),
         ) == 0;
 
         if has_win
@@ -305,9 +318,9 @@ pub fn query_window_visual_geometry(hwnd_raw: usize) -> Option<WindowVisualGeome
             let src_bottom = ((visible.top + visible.height) - win_rect.top).min(win_rect.height);
             let source_rect = PhysicalRect::from_ltrb(src_left, src_top, src_right, src_bottom);
             return Some(WindowVisualGeometry {
-                visible_rect: visible,
-                source_rect,
-                monitor_rect: mon_rect,
+                visible,
+                source: source_rect,
+                monitor: mon_rect,
             });
         }
 
@@ -318,7 +331,7 @@ pub fn query_window_visual_geometry(hwnd_raw: usize) -> Option<WindowVisualGeome
             right: 0,
             bottom: 0,
         };
-        if GetClientRect(hwnd, &mut client_rc) == 0 {
+        if GetClientRect(hwnd, &raw mut client_rc) == 0 {
             return None;
         }
         let mut tl = POINT {
@@ -329,15 +342,15 @@ pub fn query_window_visual_geometry(hwnd_raw: usize) -> Option<WindowVisualGeome
             x: client_rc.right,
             y: client_rc.bottom,
         };
-        if ClientToScreen(hwnd, &mut tl) == 0 || ClientToScreen(hwnd, &mut br) == 0 {
+        if ClientToScreen(hwnd, &raw mut tl) == 0 || ClientToScreen(hwnd, &raw mut br) == 0 {
             return None;
         }
         let client_screen = PhysicalRect::from_ltrb(tl.x, tl.y, br.x, br.y)?;
         let visible = client_screen.intersect(mon_rect)?;
         Some(WindowVisualGeometry {
-            visible_rect: visible,
-            source_rect: None,
-            monitor_rect: mon_rect,
+            visible,
+            source: None,
+            monitor: mon_rect,
         })
     }
 }
@@ -349,12 +362,12 @@ unsafe extern "system" fn overlay_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_MOUSEACTIVATE => vetra_core::num::u32_to_isize(MA_NOACTIVATE),
         WM_ERASEBKGND => 1,
         WM_PAINT => unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let _ = BeginPaint(hwnd, &mut ps);
-            let _ = EndPaint(hwnd, &ps);
+            let _ = BeginPaint(hwnd, &raw mut ps);
+            let _ = EndPaint(hwnd, &raw const ps);
             0
         },
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -365,7 +378,7 @@ pub(super) fn create_overlay_hwnd() -> HWND {
     let class_name: Vec<u16> = "VetraFsDwmOverlay\0".encode_utf16().collect();
     unsafe {
         let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            cbSize: vetra_core::num::usize_to_u32(std::mem::size_of::<WNDCLASSEXW>()),
             style: 0,
             lpfnWndProc: Some(overlay_wndproc),
             cbClsExtra: 0,
@@ -378,7 +391,7 @@ pub(super) fn create_overlay_hwnd() -> HWND {
             lpszClassName: class_name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
-        let _ = RegisterClassExW(&wc);
+        let _ = RegisterClassExW(&raw const wc);
 
         let ex_style = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
         let hwnd = CreateWindowExW(
@@ -405,21 +418,21 @@ pub(super) fn create_overlay_hwnd() -> HWND {
             cyTopHeight: -1,
             cyBottomHeight: -1,
         };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &raw const margins);
 
         let corner_pref = DWMWCP_DONOTROUND as u32;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
             (&raw const corner_pref).cast(),
-            std::mem::size_of::<u32>() as u32,
+            vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
         );
         let nc_policy = DWMNCRP_DISABLED as u32;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_NCRENDERING_POLICY as u32,
             (&raw const nc_policy).cast(),
-            std::mem::size_of::<u32>() as u32,
+            vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
         );
         hwnd
     }
@@ -429,7 +442,7 @@ fn create_freeze_hwnd() -> HWND {
     let class_name: Vec<u16> = "VetraFsFreezeOverlay\0".encode_utf16().collect();
     unsafe {
         let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            cbSize: vetra_core::num::usize_to_u32(std::mem::size_of::<WNDCLASSEXW>()),
             style: 0,
             lpfnWndProc: Some(overlay_wndproc),
             cbClsExtra: 0,
@@ -442,7 +455,7 @@ fn create_freeze_hwnd() -> HWND {
             lpszClassName: class_name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
-        let _ = RegisterClassExW(&wc);
+        let _ = RegisterClassExW(&raw const wc);
 
         let ex_style =
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
@@ -469,14 +482,14 @@ fn create_freeze_hwnd() -> HWND {
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
             (&raw const corner_pref).cast(),
-            std::mem::size_of::<u32>() as u32,
+            vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
         );
         let nc_policy = DWMNCRP_DISABLED as u32;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_NCRENDERING_POLICY as u32,
             (&raw const nc_policy).cast(),
-            std::mem::size_of::<u32>() as u32,
+            vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
         );
         hwnd
     }
@@ -507,7 +520,7 @@ struct GpuMipChain {
 }
 
 /// Downsamples full-monitor VRAM textures on the GPU via `GenerateMips` and copies only the
-/// compact target mip sub-rectangle (~60–130 KB instead of 15–33 MB) across PCIe into system
+/// compact target mip sub-rectangle (~60–130 KB instead of 15–33 MB) across `PCIe` into system
 /// RAM for final bilinear resampling.
 pub(super) struct GpuTextureDownsampler {
     mip_chain: Option<GpuMipChain>,
@@ -577,17 +590,19 @@ impl GpuTextureDownsampler {
         };
         let mut tex: Option<ID3D11Texture2D> = None;
         unsafe {
-            device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
+            device
+                .CreateTexture2D(&raw const desc, None, Some(&raw mut tex))
+                .ok()?;
         }
         let tex = tex?;
         let mut actual_desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { tex.GetDesc(&mut actual_desc) };
+        unsafe { tex.GetDesc(&raw mut actual_desc) };
         let mip_levels = actual_desc.MipLevels.max(1);
 
         let mut srv: Option<ID3D11ShaderResourceView> = None;
         unsafe {
             device
-                .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                .CreateShaderResourceView(&tex, None, Some(&raw mut srv))
                 .ok()?;
         }
         let srv = srv?;
@@ -630,14 +645,122 @@ impl GpuTextureDownsampler {
         };
         let mut tex: Option<ID3D11Texture2D> = None;
         unsafe {
-            device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
+            device
+                .CreateTexture2D(&raw const desc, None, Some(&raw mut tex))
+                .ok()?;
         }
         let tex = tex?;
         self.staging = Some((width, height, tex.clone()));
         Some(tex)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn copy_to_staging(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src_tex: &ID3D11Texture2D,
+        tex_desc: &D3D11_TEXTURE2D_DESC,
+        region: &DownsampleRegion,
+        on_src_copied: impl FnOnce(),
+    ) -> Result<(u32, D3D11_BOX, ID3D11Texture2D), ()> {
+        let want_gpu_mips = select_gpu_mip_level(
+            region.rel_w,
+            region.rel_h,
+            region.dst_w,
+            region.dst_h,
+            u32::MAX,
+        ) > 0;
+        let gpu_mip = if want_gpu_mips {
+            self.ensure_mip_chain(device, tex_desc.Width, tex_desc.Height)
+        } else {
+            None
+        };
+
+        if let Some((mip_count, mip_tex, mip_srv)) = gpu_mip {
+            let mip_level = select_gpu_mip_level(
+                region.rel_w,
+                region.rel_h,
+                region.dst_w,
+                region.dst_h,
+                mip_count,
+            );
+            unsafe {
+                context.CopySubresourceRegion(&mip_tex, 0, 0, 0, 0, src_tex, 0, None);
+            }
+            // Release the DXGI desktop duplication frame immediately once copied in VRAM.
+            on_src_copied();
+            if mip_level > 0 {
+                unsafe {
+                    context.GenerateMips(&mip_srv);
+                }
+            }
+            let src_box = compute_mip_crop_box(
+                tex_desc.Width,
+                tex_desc.Height,
+                mip_level,
+                region.rel_x,
+                region.rel_y,
+                region.rel_w,
+                region.rel_h,
+            );
+            let staging = self
+                .ensure_staging(
+                    device,
+                    src_box.right - src_box.left,
+                    src_box.bottom - src_box.top,
+                )
+                .ok_or(())?;
+            unsafe {
+                context.CopySubresourceRegion(
+                    &staging,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &mip_tex,
+                    mip_level,
+                    Some(&raw const src_box),
+                );
+            }
+            Ok((mip_level, src_box, staging))
+        } else {
+            let src_box = compute_mip_crop_box(
+                tex_desc.Width,
+                tex_desc.Height,
+                0,
+                region.rel_x,
+                region.rel_y,
+                region.rel_w,
+                region.rel_h,
+            );
+            let staging = self
+                .ensure_staging(
+                    device,
+                    src_box.right - src_box.left,
+                    src_box.bottom - src_box.top,
+                )
+                .ok_or(())?;
+            unsafe {
+                context.CopySubresourceRegion(
+                    &staging,
+                    0,
+                    0,
+                    0,
+                    0,
+                    src_tex,
+                    0,
+                    Some(&raw const src_box),
+                );
+            }
+            on_src_copied();
+            Ok((0, src_box, staging))
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Win32 D3D11/DWM transition pipeline passes explicit surface geometry and handles"
+    )]
     pub(super) fn downsample_to_bgra(
         &mut self,
         device: &ID3D11Device,
@@ -654,7 +777,7 @@ impl GpuTextureDownsampler {
             return Err(());
         }
         let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { src_tex.GetDesc(&mut tex_desc) };
+        unsafe { src_tex.GetDesc(&raw mut tex_desc) };
         if tex_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
             || tex_desc.Width == 0
             || tex_desc.Height == 0
@@ -662,141 +785,138 @@ impl GpuTextureDownsampler {
             return Err(());
         }
 
-        let tex_w = tex_desc.Width as usize;
-        let tex_h = tex_desc.Height as usize;
-        let rel_x = (rel_rect.left.max(0) as usize).min(tex_w - 1);
-        let rel_y = (rel_rect.top.max(0) as usize).min(tex_h - 1);
-        let rel_w = (rel_rect.width.max(1) as usize).min(tex_w - rel_x);
-        let rel_h = (rel_rect.height.max(1) as usize).min(tex_h - rel_y);
-
-        let want_gpu_mips = select_gpu_mip_level(rel_w, rel_h, dst_w, dst_h, u32::MAX) > 0;
-        let gpu_mip = if want_gpu_mips {
-            self.ensure_mip_chain(device, tex_desc.Width, tex_desc.Height)
-        } else {
-            None
-        };
-
-        let (active_mip, src_box, staging) = if let Some((mip_count, mip_tex, mip_srv)) = gpu_mip {
-            let mip_level = select_gpu_mip_level(rel_w, rel_h, dst_w, dst_h, mip_count);
-            unsafe {
-                context.CopySubresourceRegion(&mip_tex, 0, 0, 0, 0, src_tex, 0, None);
-            }
-            // Release the DXGI desktop duplication frame immediately once copied in VRAM.
-            on_src_copied();
-            if mip_level > 0 {
-                unsafe {
-                    context.GenerateMips(&mip_srv);
-                }
-            }
-            let src_box = compute_mip_crop_box(
-                tex_desc.Width,
-                tex_desc.Height,
-                mip_level,
-                rel_x,
-                rel_y,
-                rel_w,
-                rel_h,
-            );
-            let stage_w = src_box.right - src_box.left;
-            let stage_h = src_box.bottom - src_box.top;
-            let staging = self.ensure_staging(device, stage_w, stage_h).ok_or(())?;
-            unsafe {
-                context.CopySubresourceRegion(
-                    &staging,
-                    0,
-                    0,
-                    0,
-                    0,
-                    &mip_tex,
-                    mip_level,
-                    Some(&src_box),
-                );
-            }
-            (mip_level, src_box, staging)
-        } else {
-            let src_box = compute_mip_crop_box(
-                tex_desc.Width,
-                tex_desc.Height,
-                0,
-                rel_x,
-                rel_y,
-                rel_w,
-                rel_h,
-            );
-            let stage_w = src_box.right - src_box.left;
-            let stage_h = src_box.bottom - src_box.top;
-            let staging = self.ensure_staging(device, stage_w, stage_h).ok_or(())?;
-            unsafe {
-                context.CopySubresourceRegion(&staging, 0, 0, 0, 0, src_tex, 0, Some(&src_box));
-            }
-            on_src_copied();
-            (0, src_box, staging)
-        };
+        let region = DownsampleRegion::new(&tex_desc, rel_rect, dst_w, dst_h);
+        let (active_mip, src_box, staging) =
+            self.copy_to_staging(device, context, src_tex, &tex_desc, &region, on_src_copied)?;
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         let map_ok = unsafe {
             context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
                 .is_ok()
         };
         if !map_ok || mapped.pData.is_null() {
             return Err(());
         }
 
-        let stage_w = (src_box.right - src_box.left) as usize;
-        let stage_h = (src_box.bottom - src_box.top) as usize;
-        let mip_tex_w = (tex_desc.Width >> active_mip).max(1) as f32;
-        let mip_tex_h = (tex_desc.Height >> active_mip).max(1) as f32;
-        let row_pitch = mapped.RowPitch as usize;
-        let base = mapped.pData as *const u8;
-
-        // Precompute horizontal bilinear taps once across columns.
-        let mut x_taps = Vec::with_capacity(dst_w);
-        let scale_x = mip_tex_w / tex_w as f32;
-        let max_u = (stage_w.saturating_sub(1)) as f32;
-        for dx in 0..dst_w {
-            let src_cx = rel_x as f32 + (dx as f32 + 0.5) * (rel_w as f32 / dst_w as f32);
-            let u = (src_cx * scale_x - src_box.left as f32 - 0.5).clamp(0.0, max_u);
-            let x0 = u as usize;
-            let x1 = (x0 + 1).min(stage_w - 1);
-            let wx1 = ((u - x0 as f32) * 256.0 + 0.5) as u32;
-            let wx0 = 256u32.saturating_sub(wx1);
-            x_taps.push((x0 * 4, x1 * 4, wx0, wx1));
-        }
-
-        let scale_y = mip_tex_h / tex_h as f32;
-        let max_v = (stage_h.saturating_sub(1)) as f32;
-        for dy in 0..dst_h {
-            let src_cy = rel_y as f32 + (dy as f32 + 0.5) * (rel_h as f32 / dst_h as f32);
-            let v = (src_cy * scale_y - src_box.top as f32 - 0.5).clamp(0.0, max_v);
-            let y0 = v as usize;
-            let y1 = (y0 + 1).min(stage_h - 1);
-            let wy1 = ((v - y0 as f32) * 256.0 + 0.5) as u32;
-            let wy0 = 256u32.saturating_sub(wy1);
-
-            let row0 = unsafe { base.add(y0 * row_pitch) };
-            let row1 = unsafe { base.add(y1 * row_pitch) };
-            let dst_row = dy * dst_w * 4;
-
-            for (dx, &(x0_off, x1_off, wx0, wx1)) in x_taps.iter().enumerate() {
-                let p00 = unsafe { std::slice::from_raw_parts(row0.add(x0_off), 3) };
-                let p10 = unsafe { std::slice::from_raw_parts(row0.add(x1_off), 3) };
-                let p01 = unsafe { std::slice::from_raw_parts(row1.add(x0_off), 3) };
-                let p11 = unsafe { std::slice::from_raw_parts(row1.add(x1_off), 3) };
-                let out = &mut dst[dst_row + dx * 4..dst_row + dx * 4 + 4];
-                for c in 0..3 {
-                    let top_mix = p00[c] as u32 * wx0 + p10[c] as u32 * wx1;
-                    let bot_mix = p01[c] as u32 * wx0 + p11[c] as u32 * wx1;
-                    out[c] = ((top_mix * wy0 + bot_mix * wy1 + 32_768) >> 16) as u8;
-                }
-                out[3] = 255;
-            }
-        }
-
+        let mip_dims = (
+            vetra_core::num::u32_to_f32((tex_desc.Width >> active_mip).max(1)),
+            vetra_core::num::u32_to_f32((tex_desc.Height >> active_mip).max(1)),
+        );
         unsafe {
+            bilinear_resample_staged_bgra(
+                mapped.pData as *const u8,
+                mapped.RowPitch as usize,
+                &region,
+                &src_box,
+                mip_dims,
+                dst,
+            );
             context.Unmap(&staging, 0);
         }
         Ok(())
+    }
+}
+
+struct DownsampleRegion {
+    tex_w: usize,
+    tex_h: usize,
+    rel_x: usize,
+    rel_y: usize,
+    rel_w: usize,
+    rel_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+}
+
+impl DownsampleRegion {
+    fn new(
+        tex_desc: &D3D11_TEXTURE2D_DESC,
+        rel_rect: PhysicalRect,
+        dst_w: usize,
+        dst_h: usize,
+    ) -> Self {
+        let tex_w = tex_desc.Width as usize;
+        let tex_h = tex_desc.Height as usize;
+        let rel_x = vetra_core::num::i32_to_usize(rel_rect.left.max(0)).min(tex_w - 1);
+        let rel_y = vetra_core::num::i32_to_usize(rel_rect.top.max(0)).min(tex_h - 1);
+        let rel_w = vetra_core::num::i32_to_usize(rel_rect.width.max(1)).min(tex_w - rel_x);
+        let rel_h = vetra_core::num::i32_to_usize(rel_rect.height.max(1)).min(tex_h - rel_y);
+        Self {
+            tex_w,
+            tex_h,
+            rel_x,
+            rel_y,
+            rel_w,
+            rel_h,
+            dst_w,
+            dst_h,
+        }
+    }
+}
+
+unsafe fn bilinear_resample_staged_bgra(
+    base: *const u8,
+    row_pitch: usize,
+    region: &DownsampleRegion,
+    src_box: &D3D11_BOX,
+    (mip_tex_w, mip_tex_h): (f32, f32),
+    dst: &mut [u8],
+) {
+    let stage_w = (src_box.right - src_box.left) as usize;
+    let stage_h = (src_box.bottom - src_box.top) as usize;
+
+    // Precompute horizontal bilinear taps once across columns.
+    let mut x_taps = Vec::with_capacity(region.dst_w);
+    let scale_x = mip_tex_w / vetra_core::num::usize_to_f32(region.tex_w);
+    let max_u = vetra_core::num::usize_to_f32(stage_w.saturating_sub(1));
+    for dx in 0..region.dst_w {
+        let src_cx = vetra_core::num::usize_to_f32(region.rel_x)
+            + (vetra_core::num::usize_to_f32(dx) + 0.5)
+                * (vetra_core::num::usize_to_f32(region.rel_w)
+                    / vetra_core::num::usize_to_f32(region.dst_w));
+        let u =
+            (src_cx * scale_x - vetra_core::num::u32_to_f32(src_box.left) - 0.5).clamp(0.0, max_u);
+        let x0 = vetra_core::num::f32_to_usize(u);
+        let x1 = (x0 + 1).min(stage_w - 1);
+        let wx1 =
+            vetra_core::num::f32_to_u32((u - vetra_core::num::usize_to_f32(x0)) * 256.0 + 0.5);
+        let wx0 = 256u32.saturating_sub(wx1);
+        x_taps.push((x0 * 4, x1 * 4, wx0, wx1));
+    }
+
+    let scale_y = mip_tex_h / vetra_core::num::usize_to_f32(region.tex_h);
+    let max_v = vetra_core::num::usize_to_f32(stage_h.saturating_sub(1));
+    for dy in 0..region.dst_h {
+        let src_cy = vetra_core::num::usize_to_f32(region.rel_y)
+            + (vetra_core::num::usize_to_f32(dy) + 0.5)
+                * (vetra_core::num::usize_to_f32(region.rel_h)
+                    / vetra_core::num::usize_to_f32(region.dst_h));
+        let v =
+            (src_cy * scale_y - vetra_core::num::u32_to_f32(src_box.top) - 0.5).clamp(0.0, max_v);
+        let y0 = vetra_core::num::f32_to_usize(v);
+        let y1 = (y0 + 1).min(stage_h - 1);
+        let wy1 =
+            vetra_core::num::f32_to_u32((v - vetra_core::num::usize_to_f32(y0)) * 256.0 + 0.5);
+        let wy0 = 256u32.saturating_sub(wy1);
+
+        let row0 = unsafe { base.add(y0 * row_pitch) };
+        let row1 = unsafe { base.add(y1 * row_pitch) };
+        let dst_row = dy * region.dst_w * 4;
+
+        for (dx, &(x0_off, x1_off, wx0, wx1)) in x_taps.iter().enumerate() {
+            let p00 = unsafe { std::slice::from_raw_parts(row0.add(x0_off), 3) };
+            let p10 = unsafe { std::slice::from_raw_parts(row0.add(x1_off), 3) };
+            let p01 = unsafe { std::slice::from_raw_parts(row1.add(x0_off), 3) };
+            let p11 = unsafe { std::slice::from_raw_parts(row1.add(x1_off), 3) };
+            let out = &mut dst[dst_row + dx * 4..dst_row + dx * 4 + 4];
+            for c in 0..3 {
+                let top_mix = u32::from(p00[c]) * wx0 + u32::from(p10[c]) * wx1;
+                let bot_mix = u32::from(p01[c]) * wx0 + u32::from(p11[c]) * wx1;
+                out[c] = vetra_core::num::u32_to_u8((top_mix * wy0 + bot_mix * wy1 + 32_768) >> 16);
+            }
+            out[3] = 255;
+        }
     }
 }
 
@@ -811,12 +931,19 @@ fn compute_mip_crop_box(
 ) -> D3D11_BOX {
     let mip_tex_w = (tex_w >> mip_level).max(1);
     let mip_tex_h = (tex_h >> mip_level).max(1);
-    let left = (((rel_x as u64 * mip_tex_w as u64) / tex_w as u64) as u32).min(mip_tex_w - 1);
-    let top = (((rel_y as u64 * mip_tex_h as u64) / tex_h as u64) as u32).min(mip_tex_h - 1);
-    let right = (((rel_x + rel_w) as u64 * mip_tex_w as u64).div_ceil(tex_w as u64) as u32)
-        .clamp(left + 1, mip_tex_w);
-    let bottom = (((rel_y + rel_h) as u64 * mip_tex_h as u64).div_ceil(tex_h as u64) as u32)
-        .clamp(top + 1, mip_tex_h);
+    let left =
+        vetra_core::num::u64_to_u32((rel_x as u64 * u64::from(mip_tex_w)) / u64::from(tex_w))
+            .min(mip_tex_w - 1);
+    let top = vetra_core::num::u64_to_u32((rel_y as u64 * u64::from(mip_tex_h)) / u64::from(tex_h))
+        .min(mip_tex_h - 1);
+    let right = vetra_core::num::u64_to_u32(
+        ((rel_x + rel_w) as u64 * u64::from(mip_tex_w)).div_ceil(u64::from(tex_w)),
+    )
+    .clamp(left + 1, mip_tex_w);
+    let bottom = vetra_core::num::u64_to_u32(
+        ((rel_y + rel_h) as u64 * u64::from(mip_tex_h)).div_ceil(u64::from(tex_h)),
+    )
+    .clamp(top + 1, mip_tex_h);
     D3D11_BOX {
         left,
         top,
@@ -873,13 +1000,13 @@ impl DxgiMonitorDuplicator {
                     D3D11CreateDevice(
                         &adapter_base,
                         D3D_DRIVER_TYPE_UNKNOWN,
-                        Default::default(),
+                        windows::Win32::Foundation::HMODULE::default(),
                         D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                         None,
                         D3D11_SDK_VERSION,
-                        Some(&mut device),
+                        Some(&raw mut device),
                         None,
-                        Some(&mut context),
+                        Some(&raw mut context),
                     )
                     .ok()?;
                 }
@@ -898,8 +1025,8 @@ impl DxgiMonitorDuplicator {
                 };
                 this.downsampler.preallocate(
                     &this.device,
-                    monitor_rect.width as u32,
-                    monitor_rect.height as u32,
+                    monitor_rect.width.cast_unsigned(),
+                    monitor_rect.height.cast_unsigned(),
                     SCRIM_BLUR_WIDTH as usize,
                     SCRIM_BLUR_HEIGHT as usize,
                 );
@@ -954,7 +1081,7 @@ impl DxgiMonitorDuplicator {
         let mut resource = None;
         let acquire_res = unsafe {
             self.duplication
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
+                .AcquireNextFrame(timeout_ms, &raw mut frame_info, &raw mut resource)
         };
         match acquire_res {
             Ok(()) => {
@@ -1062,7 +1189,7 @@ impl CachedScrimBlur {
             }
             let mut bmi: BITMAPINFO = std::mem::zeroed();
             bmi.bmiHeader = BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biSize: vetra_core::num::usize_to_u32(std::mem::size_of::<BITMAPINFOHEADER>()),
                 biWidth: SCRIM_BLUR_WIDTH,
                 biHeight: -SCRIM_BLUR_HEIGHT, // top-down DIB
                 biPlanes: 1,
@@ -1077,9 +1204,9 @@ impl CachedScrimBlur {
             let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
             let bmp = CreateDIBSection(
                 mem_dc,
-                &bmi,
+                &raw const bmi,
                 DIB_RGB_COLORS,
-                &mut bits,
+                &raw mut bits,
                 std::ptr::null_mut(),
                 0,
             );
@@ -1101,6 +1228,81 @@ impl CachedScrimBlur {
         }
     }
 
+    unsafe fn capture_source_pixels(
+        &mut self,
+        screen_dc: HDC,
+        monitor_rect: PhysicalRect,
+        from_rect: PhysicalRect,
+        dxgi_dupl: &mut Option<DxgiMonitorDuplicator>,
+        slice: &mut [u8],
+    ) -> Option<&'static str> {
+        if let Some(dupl) = dxgi_dupl.as_mut()
+            && dupl.monitor_rect == monitor_rect
+        {
+            match dupl.capture_downsampled_bgra(
+                slice,
+                vetra_core::num::i32_to_usize(self.width),
+                vetra_core::num::i32_to_usize(self.height),
+                from_rect,
+                0,
+            ) {
+                Ok(fresh) => return Some(if fresh { "dxgi_live" } else { "dxgi_cached" }),
+                Err(()) => {
+                    // Drop stale/lost duplication session and fall back to GDI.
+                    *dxgi_dupl = None;
+                }
+            }
+        }
+        unsafe {
+            let _ = SetStretchBltMode(self.mem_dc, COLORONCOLOR);
+            let ok = StretchBlt(
+                self.mem_dc,
+                0,
+                0,
+                self.width,
+                self.height,
+                screen_dc,
+                monitor_rect.left + from_rect.left,
+                monitor_rect.top + from_rect.top,
+                from_rect.width,
+                from_rect.height,
+                SRCCOPY,
+            );
+            (ok != 0).then_some("gdi")
+        }
+    }
+
+    unsafe fn upload_blur_surface(&self, blur_src_hwnd: HWND, screen_dc: HDC) -> bool {
+        let pt_dst = POINT {
+            x: BLUR_SRC_OFFSCREEN_POS,
+            y: BLUR_SRC_OFFSCREEN_POS,
+        };
+        let size = SIZE {
+            cx: self.width,
+            cy: self.height,
+        };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: vetra_core::num::u32_to_u8(AC_SRC_OVER),
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: 0,
+        };
+        unsafe {
+            UpdateLayeredWindow(
+                blur_src_hwnd,
+                screen_dc,
+                &raw const pt_dst,
+                &raw const size,
+                self.mem_dc,
+                &raw const pt_src,
+                0,
+                &raw const blend,
+                ULW_ALPHA,
+            ) != 0
+        }
+    }
+
     pub(super) fn capture_blur_and_upload(
         &mut self,
         blur_src_hwnd: HWND,
@@ -1111,12 +1313,6 @@ impl CachedScrimBlur {
         if blur_src_hwnd.is_null() || from_rect.width <= 0 || from_rect.height <= 0 {
             return false;
         }
-        let src_screen_rect = PhysicalRect {
-            left: monitor_rect.left + from_rect.left,
-            top: monitor_rect.top + from_rect.top,
-            width: from_rect.width,
-            height: from_rect.height,
-        };
         let t0 = Instant::now();
         unsafe {
             let screen_dc = GetDC(std::ptr::null_mut());
@@ -1128,94 +1324,35 @@ impl CachedScrimBlur {
                 return false;
             }
 
-            let len = (self.width as usize) * (self.height as usize) * 4;
+            let len = vetra_core::num::i32_to_usize(self.width)
+                * vetra_core::num::i32_to_usize(self.height)
+                * 4;
             let slice = std::slice::from_raw_parts_mut(self.bits, len);
 
             let t_cap = Instant::now();
-            let mut source_kind = "gdi";
-            let mut captured = false;
-            if let Some(dupl) = dxgi_dupl.as_mut()
-                && dupl.monitor_rect == monitor_rect
-            {
-                match dupl.capture_downsampled_bgra(
-                    slice,
-                    self.width as usize,
-                    self.height as usize,
-                    from_rect,
-                    0,
-                ) {
-                    Ok(fresh) => {
-                        captured = true;
-                        source_kind = if fresh { "dxgi_live" } else { "dxgi_cached" };
-                    }
-                    Err(()) => {
-                        // Drop stale/lost duplication session and fall back to GDI.
-                        *dxgi_dupl = None;
-                    }
-                }
-            }
-            if !captured {
-                let _ = SetStretchBltMode(self.mem_dc, COLORONCOLOR);
-                let ok = StretchBlt(
-                    self.mem_dc,
-                    0,
-                    0,
-                    self.width,
-                    self.height,
-                    screen_dc,
-                    src_screen_rect.left,
-                    src_screen_rect.top,
-                    src_screen_rect.width,
-                    src_screen_rect.height,
-                    SRCCOPY,
-                );
-                if ok == 0 {
-                    let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
-                    return false;
-                }
-            }
+            let Some(source_kind) =
+                self.capture_source_pixels(screen_dc, monitor_rect, from_rect, dxgi_dupl, slice)
+            else {
+                let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return false;
+            };
             let cap_ms = t_cap.elapsed().as_secs_f32() * 1000.0;
 
             let t_blur = Instant::now();
             box_blur_bgra_in_place(
                 slice,
-                self.width as usize,
-                self.height as usize,
+                vetra_core::num::i32_to_usize(self.width),
+                vetra_core::num::i32_to_usize(self.height),
                 SCRIM_BLUR_RADIUS,
                 SCRIM_BLUR_PASSES,
             );
             let blur_ms = t_blur.elapsed().as_secs_f32() * 1000.0;
 
-            let pt_dst = POINT {
-                x: BLUR_SRC_OFFSCREEN_POS,
-                y: BLUR_SRC_OFFSCREEN_POS,
-            };
-            let size = SIZE {
-                cx: self.width,
-                cy: self.height,
-            };
-            let pt_src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: 0,
-            };
             let t_ulw = Instant::now();
-            let ok_ulw = UpdateLayeredWindow(
-                blur_src_hwnd,
-                screen_dc,
-                &pt_dst,
-                &size,
-                self.mem_dc,
-                &pt_src,
-                0,
-                &blend,
-                ULW_ALPHA,
-            );
+            let ok_ulw = self.upload_blur_surface(blur_src_hwnd, screen_dc);
             let ulw_ms = t_ulw.elapsed().as_secs_f32() * 1000.0;
             let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
-            if ok_ulw == 0 {
+            if !ok_ulw {
                 return false;
             }
             let _ = ShowWindow(blur_src_hwnd, SW_SHOWNOACTIVATE);
@@ -1262,7 +1399,7 @@ pub(super) fn create_blur_src_hwnd() -> HWND {
     let class_name: Vec<u16> = "VetraFsBlurSource\0".encode_utf16().collect();
     unsafe {
         let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            cbSize: vetra_core::num::usize_to_u32(std::mem::size_of::<WNDCLASSEXW>()),
             style: 0,
             lpfnWndProc: Some(overlay_wndproc),
             cbClsExtra: 0,
@@ -1275,7 +1412,7 @@ pub(super) fn create_blur_src_hwnd() -> HWND {
             lpszClassName: class_name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
-        let _ = RegisterClassExW(&wc);
+        let _ = RegisterClassExW(&raw const wc);
 
         let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
         let hwnd = CreateWindowExW(
@@ -1300,14 +1437,14 @@ pub(super) fn create_blur_src_hwnd() -> HWND {
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
             (&raw const corner_pref).cast(),
-            std::mem::size_of::<u32>() as u32,
+            vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
         );
         let nc_policy = DWMNCRP_DISABLED as u32;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_NCRENDERING_POLICY as u32,
             (&raw const nc_policy).cast(),
-            std::mem::size_of::<u32>() as u32,
+            vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
         );
         hwnd
     }
@@ -1320,25 +1457,25 @@ unsafe extern "system" fn scrim_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_MOUSEACTIVATE => vetra_core::num::u32_to_isize(MA_NOACTIVATE),
         WM_ERASEBKGND => 1,
         WM_PAINT => unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
+            let hdc = BeginPaint(hwnd, &raw mut ps);
             if !hdc.is_null() {
                 let mut client_rc: RECT = std::mem::zeroed();
-                let paint_rc = if GetClientRect(hwnd, &mut client_rc) != 0 {
+                let paint_rc = if GetClientRect(hwnd, &raw mut client_rc) != 0 {
                     client_rc
                 } else {
                     ps.rcPaint
                 };
                 let brush = CreateSolidBrush(SCRIM_BG_COLORREF.load(Ordering::Relaxed));
                 if !brush.is_null() {
-                    let _ = FillRect(hdc, &paint_rc, brush);
+                    let _ = FillRect(hdc, &raw const paint_rc, brush);
                     let _ = DeleteObject(brush.cast());
                 }
             }
-            let _ = EndPaint(hwnd, &ps);
+            let _ = EndPaint(hwnd, &raw const ps);
             0
         },
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -1350,7 +1487,7 @@ fn create_scrim_hwnd() -> (HWND, HBRUSH) {
     unsafe {
         let brush = CreateSolidBrush(DEFAULT_SCRIM_BG_COLORREF);
         let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            cbSize: vetra_core::num::usize_to_u32(std::mem::size_of::<WNDCLASSEXW>()),
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(scrim_wndproc),
             cbClsExtra: 0,
@@ -1363,7 +1500,7 @@ fn create_scrim_hwnd() -> (HWND, HBRUSH) {
             lpszClassName: class_name.as_ptr(),
             hIconSm: std::ptr::null_mut(),
         };
-        let _ = RegisterClassExW(&wc);
+        let _ = RegisterClassExW(&raw const wc);
 
         let ex_style =
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED;
@@ -1390,14 +1527,14 @@ fn create_scrim_hwnd() -> (HWND, HBRUSH) {
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
             (&raw const corner_pref).cast(),
-            std::mem::size_of::<u32>() as u32,
+            vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
         );
         let nc_policy = DWMNCRP_DISABLED as u32;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_NCRENDERING_POLICY as u32,
             (&raw const nc_policy).cast(),
-            std::mem::size_of::<u32>() as u32,
+            vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
         );
         let _ = SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
         (hwnd, brush)
@@ -1417,12 +1554,12 @@ fn drain_overlay_messages(overlay_hwnd: HWND) -> bool {
         // `scrim_hwnd`), not just `overlay_hwnd`. Filtering `PeekMessageW`/`GetMessageW` to
         // one HWND leaves queued messages for `scrim_hwnd` unread, triggering Windows' 5-second
         // ghost-window ("Not Responding") replacement after repeated fullscreen toggles.
-        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+        while PeekMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
             if msg.message == WM_APP_QUIT || (msg.message == WM_CLOSE && msg.hwnd == overlay_hwnd) {
                 return false;
             }
-            let _ = TranslateMessage(&msg);
-            let _ = DispatchMessageW(&msg);
+            let _ = TranslateMessage(&raw const msg);
+            let _ = DispatchMessageW(&raw const msg);
         }
     }
     true
@@ -1524,7 +1661,7 @@ fn update_thumbnail(
         fSourceClientAreaOnly: client_only,
     };
     unsafe {
-        let _ = DwmUpdateThumbnailProperties(thumb, &props);
+        let _ = DwmUpdateThumbnailProperties(thumb, &raw const props);
     }
 }
 
@@ -1678,39 +1815,67 @@ fn animate_blur_thumb_fade_out(
     frames
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_scrim_zoom_transition(
+struct ScrimZoomContext<'a, F: Fn() -> bool> {
     overlay_hwnd: HWND,
     scrim_hwnd: HWND,
     blur_src_hwnd: HWND,
     main_hwnd: HWND,
-    scrim_blur: &mut CachedScrimBlur,
-    dxgi_dupl: &mut Option<DxgiMonitorDuplicator>,
-    scrim_color_rgb: (u8, u8, u8),
     monitor_rect: PhysicalRect,
     from_rect: PhysicalRect,
     to_rect: PhysicalRect,
     entering: bool,
-    on_scrim_opaque: &mut Option<Box<dyn FnOnce() + Send + 'static>>,
-    on_apply: &mut Option<Box<dyn FnOnce() + Send + 'static>>,
+    on_scrim_opaque: &'a mut Option<Box<dyn FnOnce() + Send + 'static>>,
+    on_apply: &'a mut Option<Box<dyn FnOnce() + Send + 'static>>,
     t0: Instant,
-    is_current: &impl Fn() -> bool,
-) {
-    // Capture and intentionally blur the current source frame into a compact 128×72 layered
-    // off-screen window, then scale and fade it on the GPU via `DwmRegisterThumbnail` on
-    // `overlay_hwnd` (0.05 ms/frame, native refresh rate, smooth hardware filtering).
-    SCRIM_BG_COLORREF.store(rgb_to_colorref(scrim_color_rgb), Ordering::Relaxed);
-    let blur_ready =
-        scrim_blur.capture_blur_and_upload(blur_src_hwnd, monitor_rect, from_rect, dxgi_dupl);
-    let mut blur_thumb: isize = 0;
-    if blur_ready && is_current() {
-        let hr = unsafe { DwmRegisterThumbnail(overlay_hwnd, blur_src_hwnd, &mut blur_thumb) };
-        if hr < 0 {
-            blur_thumb = 0;
+    is_current: &'a F,
+}
+
+impl<F: Fn() -> bool> ScrimZoomContext<'_, F> {
+    fn notify_scrim_opaque(&mut self, mode: &'static str) {
+        tracing::debug!(
+            t_ms = format_args!("{:.1}", self.t0.elapsed().as_secs_f32() * 1000.0),
+            entering = self.entering,
+            mode,
+            "fs_anim scrim opaque"
+        );
+        if (self.is_current)()
+            && let Some(f) = self.on_scrim_opaque.take()
+        {
+            f();
         }
     }
 
-    if blur_thumb != 0 {
+    fn apply_and_hold(&mut self, hold_hwnd: HWND, duration: Duration) {
+        if !(self.is_current)() {
+            return;
+        }
+        if let Some(f) = self.on_apply.take() {
+            f();
+        }
+        wait_vsync_hold(
+            self.overlay_hwnd,
+            duration,
+            Some(hold_hwnd),
+            self.is_current,
+        );
+        tracing::debug!(
+            t_ms = format_args!("{:.1}", self.t0.elapsed().as_secs_f32() * 1000.0),
+            entering = self.entering,
+            main_above_scrim = is_hwnd_above(self.main_hwnd, hold_hwnd),
+            "fs_anim scrim hold_done"
+        );
+    }
+
+    fn resolve_exit_target_rect(&self) -> PhysicalRect {
+        match query_window_visual_geometry(self.main_hwnd as usize) {
+            Some(geom) if geom.monitor == self.monitor_rect => {
+                geom.visible.relative_to(self.monitor_rect)
+            }
+            _ => self.to_rect,
+        }
+    }
+
+    fn run_dwm_blur(&mut self, blur_thumb: isize) {
         let blur_src_rect = Some(PhysicalRect {
             left: 0,
             top: 0,
@@ -1719,107 +1884,58 @@ fn execute_scrim_zoom_transition(
         });
         // 1. Show the blurred thumbnail over `from_rect` immediately opaque so Chromium's
         //    async HTML5 fullscreen layout change cannot flash through.
-        update_thumbnail(blur_thumb, from_rect, blur_src_rect, 255);
+        update_thumbnail(blur_thumb, self.from_rect, blur_src_rect, 255);
         unsafe {
             let _ = SetWindowPos(
-                overlay_hwnd,
+                self.overlay_hwnd,
                 HWND_TOPMOST,
-                monitor_rect.left,
-                monitor_rect.top,
-                monitor_rect.width,
-                monitor_rect.height,
+                self.monitor_rect.left,
+                self.monitor_rect.top,
+                self.monitor_rect.width,
+                self.monitor_rect.height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
             );
             let _ = DwmFlush();
         }
-        tracing::debug!(
-            t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-            entering,
-            mode = "dwm_blur",
-            "fs_anim scrim opaque"
-        );
-        if is_current()
-            && let Some(f) = on_scrim_opaque.take()
-        {
-            f();
-        }
+        self.notify_scrim_opaque("dwm_blur");
 
-        let final_rect = if entering {
+        let final_rect = if self.entering {
             // 2a. ENTER: smoothly expand the blurred glass from windowed bounds to full
             //     monitor on the GPU at native refresh rate.
             let morph_frames = animate_blur_thumb_morph(
-                overlay_hwnd,
+                self.overlay_hwnd,
                 blur_thumb,
                 blur_src_rect,
-                from_rect,
-                to_rect,
-                is_current,
+                self.from_rect,
+                self.to_rect,
+                self.is_current,
             );
             tracing::debug!(
-                t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-                entering,
+                t_ms = format_args!("{:.1}", self.t0.elapsed().as_secs_f32() * 1000.0),
+                entering = true,
                 morph_frames,
                 "fs_anim scrim morph_done"
             );
-
             // 3a. Resize the real browser + CEF behind the full-monitor blurred glass.
-            if is_current() {
-                if let Some(f) = on_apply.take() {
-                    f();
-                }
-                wait_vsync_hold(
-                    overlay_hwnd,
-                    SCRIM_ENTER_SETTLE_HOLD,
-                    Some(overlay_hwnd),
-                    is_current,
-                );
-                tracing::debug!(
-                    t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-                    entering,
-                    main_above_scrim = is_hwnd_above(main_hwnd, overlay_hwnd),
-                    "fs_anim scrim hold_done"
-                );
-            }
-            to_rect
+            self.apply_and_hold(self.overlay_hwnd, SCRIM_ENTER_SETTLE_HOLD);
+            self.to_rect
         } else {
             // 2b. EXIT: restore the real browser + CEF behind the full-monitor blurred glass.
-            if is_current() {
-                if let Some(f) = on_apply.take() {
-                    f();
-                }
-                wait_vsync_hold(
-                    overlay_hwnd,
-                    SCRIM_EXIT_SETTLE_HOLD,
-                    Some(overlay_hwnd),
-                    is_current,
-                );
-                tracing::debug!(
-                    t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-                    entering,
-                    main_above_scrim = is_hwnd_above(main_hwnd, overlay_hwnd),
-                    "fs_anim scrim hold_done"
-                );
-            }
-
+            self.apply_and_hold(self.overlay_hwnd, SCRIM_EXIT_SETTLE_HOLD);
             // 3b. Query actual restored window bounds and smoothly shrink the blurred glass
             //     to land 1:1 on the restored frame.
-            let target_rect = match query_window_visual_geometry(main_hwnd as usize) {
-                Some(geom) if geom.monitor_rect == monitor_rect => {
-                    geom.visible_rect.relative_to(monitor_rect)
-                }
-                _ => to_rect,
-            };
+            let target_rect = self.resolve_exit_target_rect();
             let morph_frames = animate_blur_thumb_morph(
-                overlay_hwnd,
+                self.overlay_hwnd,
                 blur_thumb,
                 blur_src_rect,
-                from_rect,
+                self.from_rect,
                 target_rect,
-                is_current,
+                self.is_current,
             );
             tracing::debug!(
-                t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-                entering,
+                t_ms = format_args!("{:.1}", self.t0.elapsed().as_secs_f32() * 1000.0),
+                entering = false,
                 morph_frames,
                 ?target_rect,
                 "fs_anim scrim morph_done"
@@ -1829,150 +1945,447 @@ fn execute_scrim_zoom_transition(
 
         // 4. Symmetrically fade out the blurred glass on the GPU over the settled target.
         let fade_out_frames = animate_blur_thumb_fade_out(
-            overlay_hwnd,
+            self.overlay_hwnd,
             blur_thumb,
             blur_src_rect,
             final_rect,
-            is_current,
+            self.is_current,
         );
         unsafe {
             let _ = DwmUnregisterThumbnail(blur_thumb);
-            let _ = ShowWindow(overlay_hwnd, SW_HIDE);
-            let _ = ShowWindow(blur_src_hwnd, SW_HIDE);
+            let _ = ShowWindow(self.overlay_hwnd, SW_HIDE);
+            let _ = ShowWindow(self.blur_src_hwnd, SW_HIDE);
         }
         tracing::debug!(
-            t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-            entering,
+            t_ms = format_args!("{:.1}", self.t0.elapsed().as_secs_f32() * 1000.0),
+            entering = self.entering,
             fade_out_frames,
             "fs_anim scrim reveal_done"
         );
-        return;
     }
 
-    // Fallback: solid theme-colored `scrim_hwnd` if screen capture or DWM thumbnail failed.
-    if !blur_src_hwnd.is_null() {
+    fn run_solid_fallback(&mut self) {
+        if !self.blur_src_hwnd.is_null() {
+            unsafe {
+                let _ = ShowWindow(self.blur_src_hwnd, SW_HIDE);
+            }
+        }
+        if self.scrim_hwnd.is_null() {
+            if let Some(f) = self.on_apply.take() {
+                f();
+            }
+            return;
+        }
+
         unsafe {
-            let _ = ShowWindow(blur_src_hwnd, SW_HIDE);
+            let _ = SetLayeredWindowAttributes(self.scrim_hwnd, 0, 255, LWA_ALPHA);
+            let _ = InvalidateRect(self.scrim_hwnd, std::ptr::null(), 0);
         }
-    }
-    if scrim_hwnd.is_null() {
-        if let Some(f) = on_apply.take() {
-            f();
-        }
-        return;
-    }
+        place_scrim_rect(self.scrim_hwnd, self.monitor_rect, self.from_rect, true);
+        self.notify_scrim_opaque("solid_fallback");
 
-    unsafe {
-        let _ = SetLayeredWindowAttributes(scrim_hwnd, 0, 255, LWA_ALPHA);
-        let _ = InvalidateRect(scrim_hwnd, std::ptr::null(), 0);
-    }
-    place_scrim_rect(scrim_hwnd, monitor_rect, from_rect, true);
-    tracing::debug!(
-        t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-        entering,
-        mode = "solid_fallback",
-        "fs_anim scrim opaque"
-    );
-    if is_current()
-        && let Some(f) = on_scrim_opaque.take()
-    {
-        f();
-    }
-
-    if entering {
-        let morph_frames = animate_scrim_morph(
-            overlay_hwnd,
-            scrim_hwnd,
-            monitor_rect,
-            from_rect,
-            to_rect,
-            is_current,
-        );
-        tracing::debug!(
-            t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-            entering,
-            morph_frames,
-            "fs_anim scrim morph_done"
-        );
-
-        if is_current() {
-            if let Some(f) = on_apply.take() {
-                f();
-            }
-            wait_vsync_hold(
-                overlay_hwnd,
-                SCRIM_ENTER_SETTLE_HOLD,
-                Some(scrim_hwnd),
-                is_current,
+        if self.entering {
+            let morph_frames = animate_scrim_morph(
+                self.overlay_hwnd,
+                self.scrim_hwnd,
+                self.monitor_rect,
+                self.from_rect,
+                self.to_rect,
+                self.is_current,
             );
             tracing::debug!(
-                t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-                entering,
-                main_above_scrim = is_hwnd_above(main_hwnd, scrim_hwnd),
-                "fs_anim scrim hold_done"
+                t_ms = format_args!("{:.1}", self.t0.elapsed().as_secs_f32() * 1000.0),
+                entering = true,
+                morph_frames,
+                "fs_anim scrim morph_done"
             );
-        }
-    } else {
-        if is_current() {
-            if let Some(f) = on_apply.take() {
-                f();
-            }
-            wait_vsync_hold(
-                overlay_hwnd,
-                SCRIM_EXIT_SETTLE_HOLD,
-                Some(scrim_hwnd),
-                is_current,
+            self.apply_and_hold(self.scrim_hwnd, SCRIM_ENTER_SETTLE_HOLD);
+        } else {
+            self.apply_and_hold(self.scrim_hwnd, SCRIM_EXIT_SETTLE_HOLD);
+            let target_rect = self.resolve_exit_target_rect();
+            let morph_frames = animate_scrim_morph(
+                self.overlay_hwnd,
+                self.scrim_hwnd,
+                self.monitor_rect,
+                self.from_rect,
+                target_rect,
+                self.is_current,
             );
             tracing::debug!(
-                t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-                entering,
-                main_above_scrim = is_hwnd_above(main_hwnd, scrim_hwnd),
-                "fs_anim scrim hold_done"
+                t_ms = format_args!("{:.1}", self.t0.elapsed().as_secs_f32() * 1000.0),
+                entering = false,
+                morph_frames,
+                ?target_rect,
+                "fs_anim scrim morph_done"
             );
         }
 
-        let target_rect = match query_window_visual_geometry(main_hwnd as usize) {
-            Some(geom) if geom.monitor_rect == monitor_rect => {
-                geom.visible_rect.relative_to(monitor_rect)
-            }
-            _ => to_rect,
-        };
-        let morph_frames = animate_scrim_morph(
-            overlay_hwnd,
-            scrim_hwnd,
-            monitor_rect,
-            from_rect,
-            target_rect,
-            is_current,
+        let fade_out_frames = animate_scrim_alpha(
+            self.overlay_hwnd,
+            self.scrim_hwnd,
+            SCRIM_FADE_OUT_DURATION,
+            false,
+            self.is_current,
         );
+        unsafe {
+            let _ = ShowWindow(self.scrim_hwnd, SW_HIDE);
+        }
         tracing::debug!(
-            t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-            entering,
-            morph_frames,
-            ?target_rect,
-            "fs_anim scrim morph_done"
+            t_ms = format_args!("{:.1}", self.t0.elapsed().as_secs_f32() * 1000.0),
+            entering = self.entering,
+            fade_out_frames,
+            "fs_anim scrim reveal_done"
         );
     }
-
-    let fade_out_frames = animate_scrim_alpha(
-        overlay_hwnd,
-        scrim_hwnd,
-        SCRIM_FADE_OUT_DURATION,
-        false,
-        is_current,
-    );
-    unsafe {
-        let _ = ShowWindow(scrim_hwnd, SW_HIDE);
-    }
-    tracing::debug!(
-        t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-        entering,
-        fade_out_frames,
-        "fs_anim scrim reveal_done"
-    );
 }
 
-#[allow(clippy::too_many_arguments)]
+fn execute_scrim_zoom_transition<F: Fn() -> bool>(
+    ctx: &mut ScrimZoomContext<'_, F>,
+    scrim_blur: &mut CachedScrimBlur,
+    dxgi_dupl: &mut Option<DxgiMonitorDuplicator>,
+    scrim_color_rgb: (u8, u8, u8),
+) {
+    // Capture and intentionally blur the current source frame into a compact 128×72 layered
+    // off-screen window, then scale and fade it on the GPU via `DwmRegisterThumbnail` on
+    // `overlay_hwnd` (0.05 ms/frame, native refresh rate, smooth hardware filtering).
+    SCRIM_BG_COLORREF.store(rgb_to_colorref(scrim_color_rgb), Ordering::Relaxed);
+    let blur_ready = scrim_blur.capture_blur_and_upload(
+        ctx.blur_src_hwnd,
+        ctx.monitor_rect,
+        ctx.from_rect,
+        dxgi_dupl,
+    );
+    let mut blur_thumb: isize = 0;
+    if blur_ready && (ctx.is_current)() {
+        let hr = unsafe {
+            DwmRegisterThumbnail(ctx.overlay_hwnd, ctx.blur_src_hwnd, &raw mut blur_thumb)
+        };
+        if hr < 0 {
+            blur_thumb = 0;
+        }
+    }
+
+    if blur_thumb != 0 {
+        ctx.run_dwm_blur(blur_thumb);
+    } else {
+        ctx.run_solid_fallback();
+    }
+}
+
+fn run_dwm_thumb_morph(
+    overlay_hwnd: HWND,
+    thumb: isize,
+    from_rect: PhysicalRect,
+    to_rect: PhysicalRect,
+    source_rect: Option<PhysicalRect>,
+    is_current: &impl Fn() -> bool,
+) -> u32 {
+    let morph_start = Instant::now();
+    let mut morph_frames = 0u32;
+    while is_current() && drain_overlay_messages(overlay_hwnd) {
+        let elapsed = morph_start.elapsed();
+        let cur = sample_dwm_morph_rect(from_rect, to_rect, elapsed);
+        update_thumbnail(thumb, cur, source_rect, 255);
+        morph_frames += 1;
+        if elapsed >= DWM_MORPH_DURATION {
+            break;
+        }
+        unsafe {
+            let _ = DwmFlush();
+        }
+    }
+    morph_frames
+}
+
+fn run_dwm_thumb_fade_out(
+    overlay_hwnd: HWND,
+    thumb: isize,
+    target_rect: PhysicalRect,
+    source_rect: Option<PhysicalRect>,
+    is_current: &impl Fn() -> bool,
+) {
+    let fade_start = Instant::now();
+    while is_current() && drain_overlay_messages(overlay_hwnd) {
+        let elapsed = fade_start.elapsed();
+        let t =
+            (elapsed.as_secs_f32() / DWM_SETTLE_FADE_OUT_DURATION.as_secs_f32()).clamp(0.0, 1.0);
+        let opacity = vetra_core::num::f32_to_u8(((1.0 - t) * 255.0).round().clamp(0.0, 255.0));
+        update_thumbnail(thumb, target_rect, source_rect, opacity);
+        if elapsed >= DWM_SETTLE_FADE_OUT_DURATION {
+            break;
+        }
+        unsafe {
+            let _ = DwmFlush();
+        }
+    }
+}
+
+struct DwmTransitionRunner<'a, F: Fn() -> bool> {
+    overlay_hwnd: HWND,
+    freeze_hwnd: HWND,
+    main_hwnd: HWND,
+    monitor_rect: PhysicalRect,
+    from_rect: PhysicalRect,
+    to_rect: PhysicalRect,
+    source_rect: Option<PhysicalRect>,
+    on_apply: &'a mut Option<Box<dyn FnOnce() + Send + 'static>>,
+    t0: Instant,
+    is_current: &'a F,
+}
+
+impl<F: Fn() -> bool> DwmTransitionRunner<'_, F> {
+    fn apply_behind_freeze(
+        &mut self,
+        freeze_active: bool,
+        hold_duration: Duration,
+        phase_label: &'static str,
+    ) {
+        if !(self.is_current)() {
+            return;
+        }
+        if let Some(f) = self.on_apply.take() {
+            f();
+        }
+        tracing::debug!(
+            t_ms = format_args!("{:.1}", self.t0.elapsed().as_secs_f32() * 1000.0),
+            freeze_active,
+            phase = phase_label,
+            "fs_anim apply_sent"
+        );
+        wait_vsync_hold(
+            self.overlay_hwnd,
+            hold_duration,
+            freeze_active.then_some(self.freeze_hwnd),
+            self.is_current,
+        );
+        tracing::debug!(
+            t_ms = format_args!("{:.1}", self.t0.elapsed().as_secs_f32() * 1000.0),
+            main_above_freeze = freeze_active && is_hwnd_above(self.main_hwnd, self.freeze_hwnd),
+            phase = phase_label,
+            "fs_anim hold_done"
+        );
+    }
+
+    fn execute_enter(&mut self, freeze_buf: &mut CachedFreezeBuffer) {
+        // 1. Freeze the current full-monitor frame (desktop + taskbar + windowed Vetra) onto
+        //    `freeze_hwnd` atomically via `UpdateLayeredWindow` BEFORE resizing `main_hwnd`.
+        let freeze_active = freeze_buf.capture_and_show(self.freeze_hwnd, self.monitor_rect);
+
+        // 2. Apply the real Win32 fullscreen toggle + CEF viewport resize behind `freeze_hwnd`
+        //    and wait briefly so Blink renders at full monitor resolution before the morph starts.
+        self.apply_behind_freeze(freeze_active, DWM_ENTER_SETTLE_HOLD, "enter");
+
+        // 3. Place `overlay_hwnd` ABOVE `freeze_hwnd` and morph the live fullscreen DWM thumbnail.
+        let mut thumb: isize = 0;
+        let hr = if (self.is_current)() {
+            unsafe { DwmRegisterThumbnail(self.overlay_hwnd, self.main_hwnd, &raw mut thumb) }
+        } else {
+            -1
+        };
+        tracing::debug!(
+            t_ms = format_args!("{:.1}", self.t0.elapsed().as_secs_f32() * 1000.0),
+            hr,
+            thumb,
+            "fs_anim enter thumb_register"
+        );
+
+        if hr < 0 || thumb == 0 {
+            if freeze_active {
+                hide_freeze_overlay(self.freeze_hwnd);
+            }
+            return;
+        }
+
+        // Start fully opaque right over `from_rect` so the expanding surface never
+        // double-exposes over the frozen windowed frame underneath.
+        update_thumbnail(thumb, self.from_rect, None, 255);
+        unsafe {
+            let _ = SetWindowPos(
+                self.overlay_hwnd,
+                HWND_TOPMOST,
+                self.monitor_rect.left,
+                self.monitor_rect.top,
+                self.monitor_rect.width,
+                self.monitor_rect.height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            );
+            if freeze_active {
+                // Anchor `freeze_hwnd` immediately underneath `overlay_hwnd` so both sit
+                // strictly above `main_hwnd` for the entire morph.
+                let _ = SetWindowPos(
+                    self.freeze_hwnd,
+                    self.overlay_hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+            let _ = DwmFlush();
+        }
+
+        let morph_frames = run_dwm_thumb_morph(
+            self.overlay_hwnd,
+            thumb,
+            self.from_rect,
+            self.to_rect,
+            None,
+            self.is_current,
+        );
+        tracing::debug!(
+            t_ms = format_args!("{:.1}", self.t0.elapsed().as_secs_f32() * 1000.0),
+            morph_frames,
+            main_above_freeze = freeze_active && is_hwnd_above(self.main_hwnd, self.freeze_hwnd),
+            "fs_anim enter morph_done"
+        );
+
+        // 4. Ensure DWM composites the final full-monitor opaque frame before hiding
+        //    `freeze_hwnd` underneath, then briefly blend `overlay_hwnd` onto `main_hwnd`.
+        if (self.is_current)() {
+            update_thumbnail(thumb, self.to_rect, None, 255);
+            unsafe {
+                let _ = DwmFlush();
+            }
+        }
+        if freeze_active {
+            hide_freeze_overlay(self.freeze_hwnd);
+        }
+
+        run_dwm_thumb_fade_out(
+            self.overlay_hwnd,
+            thumb,
+            self.to_rect,
+            None,
+            self.is_current,
+        );
+        unsafe {
+            let _ = DwmUnregisterThumbnail(thumb);
+            let _ = ShowWindow(self.overlay_hwnd, SW_HIDE);
+        }
+    }
+
+    fn execute_exit(&mut self, freeze_buf: &mut CachedFreezeBuffer, main_hwnd_raw: usize) {
+        // 1. Freeze the current full-monitor frame atomically via `UpdateLayeredWindow`.
+        let freeze_active = freeze_buf.capture_and_show(self.freeze_hwnd, self.monitor_rect);
+
+        // 2. Restore `main_hwnd` (with full chrome already rendered) + CEF behind `freeze_hwnd`.
+        self.apply_behind_freeze(freeze_active, DWM_EXIT_SETTLE_HOLD, "exit");
+
+        // 3. Query the actual restored window geometry (including title bar, excluding invisible
+        //    7px DWM borders) so the shrink morph lands 1:1 on the real restored frame.
+        let (target_rect, exit_source_rect) = match query_window_visual_geometry(main_hwnd_raw) {
+            Some(geom) if geom.monitor == self.monitor_rect => {
+                (geom.visible.relative_to(self.monitor_rect), geom.source)
+            }
+            _ => (self.to_rect, self.source_rect),
+        };
+
+        // 4. Show `overlay_hwnd`'s live DWM thumbnail of the already-restored `main_hwnd`,
+        //    drop `freeze_hwnd`, and smoothly shrink `full -> target_rect`.
+        let mut thumb: isize = 0;
+        let hr = if (self.is_current)() {
+            unsafe { DwmRegisterThumbnail(self.overlay_hwnd, self.main_hwnd, &raw mut thumb) }
+        } else {
+            -1
+        };
+        tracing::debug!(
+            t_ms = format_args!("{:.1}", self.t0.elapsed().as_secs_f32() * 1000.0),
+            hr,
+            thumb,
+            ?target_rect,
+            "fs_anim exit thumb_register"
+        );
+
+        if hr < 0 || thumb == 0 {
+            if freeze_active {
+                hide_freeze_overlay(self.freeze_hwnd);
+            }
+            return;
+        }
+
+        update_thumbnail(thumb, self.from_rect, exit_source_rect, 255);
+        unsafe {
+            let _ = SetWindowPos(
+                self.overlay_hwnd,
+                HWND_TOPMOST,
+                self.monitor_rect.left,
+                self.monitor_rect.top,
+                self.monitor_rect.width,
+                self.monitor_rect.height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            );
+            let _ = DwmFlush();
+        }
+        // Drop `freeze_hwnd` cleanly once the opaque `overlay_hwnd` frame is composited so
+        // the shrink morph never double-exposes over the frozen fullscreen frame.
+        if freeze_active {
+            hide_freeze_overlay(self.freeze_hwnd);
+        }
+
+        let morph_frames = run_dwm_thumb_morph(
+            self.overlay_hwnd,
+            thumb,
+            self.from_rect,
+            target_rect,
+            exit_source_rect,
+            self.is_current,
+        );
+        tracing::debug!(
+            t_ms = format_args!("{:.1}", self.t0.elapsed().as_secs_f32() * 1000.0),
+            morph_frames,
+            "fs_anim exit morph_done"
+        );
+
+        run_dwm_thumb_fade_out(
+            self.overlay_hwnd,
+            thumb,
+            target_rect,
+            exit_source_rect,
+            self.is_current,
+        );
+        unsafe {
+            let _ = DwmUnregisterThumbnail(thumb);
+            let _ = ShowWindow(self.overlay_hwnd, SW_HIDE);
+        }
+    }
+}
+
+fn update_dxgi_duplicator_after_scrim_zoom(
+    dxgi_dupl: &mut Option<DxgiMonitorDuplicator>,
+    monitor_rect: PhysicalRect,
+    entering: bool,
+    is_current: &impl Fn() -> bool,
+) {
+    if entering {
+        // Prepare DXGI desktop duplication only while in HTML5 fullscreen so exiting
+        // fullscreen captures the live frame in ~1–3 ms instead of 30–43 ms GDI readback.
+        unsafe {
+            let _ = DwmFlush();
+        }
+        if is_current() {
+            let needs_open = dxgi_dupl
+                .as_ref()
+                .is_none_or(|d| d.monitor_rect != monitor_rect);
+            if needs_open {
+                *dxgi_dupl = DxgiMonitorDuplicator::open(monitor_rect);
+            }
+            if let Some(dupl) = dxgi_dupl.as_mut() {
+                let primed = dupl.prime(SCRIM_BLUR_WIDTH as usize, SCRIM_BLUR_HEIGHT as usize);
+                tracing::debug!(primed, "fs_anim dxgi duplicator ready for exit");
+            }
+        }
+    } else {
+        // Release DXGI duplication once back in windowed mode so normal browsing
+        // holds zero background capture sessions.
+        *dxgi_dupl = None;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Win32 D3D11/DWM transition pipeline passes explicit surface geometry and handles"
+)]
 fn execute_transition(
     overlay_hwnd: HWND,
     freeze_hwnd: HWND,
@@ -2016,23 +2429,21 @@ fn execute_transition(
     );
 
     if req.style == DwmTransitionStyle::ScrimZoom {
-        execute_scrim_zoom_transition(
+        let mut scrim_ctx = ScrimZoomContext {
             overlay_hwnd,
             scrim_hwnd,
             blur_src_hwnd,
             main_hwnd,
-            scrim_blur,
-            dxgi_dupl,
-            req.scrim_color_rgb,
-            req.monitor_rect,
-            req.from_rect,
-            req.to_rect,
-            req.entering,
-            &mut on_scrim_opaque,
-            &mut on_apply,
+            monitor_rect: req.monitor_rect,
+            from_rect: req.from_rect,
+            to_rect: req.to_rect,
+            entering: req.entering,
+            on_scrim_opaque: &mut on_scrim_opaque,
+            on_apply: &mut on_apply,
             t0,
-            &is_current,
-        );
+            is_current: &is_current,
+        };
+        execute_scrim_zoom_transition(&mut scrim_ctx, scrim_blur, dxgi_dupl, req.scrim_color_rgb);
         tracing::debug!(
             t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
             gen = req.generation,
@@ -2048,289 +2459,32 @@ fn execute_transition(
             if let Some(f) = on_complete.take() {
                 f();
             }
-            if req.entering {
-                // Prepare DXGI desktop duplication only while in HTML5 fullscreen so exiting
-                // fullscreen captures the live frame in ~1–3 ms instead of 30–43 ms GDI readback.
-                unsafe {
-                    let _ = DwmFlush();
-                }
-                if is_current() {
-                    let needs_open = dxgi_dupl
-                        .as_ref()
-                        .is_none_or(|d| d.monitor_rect != req.monitor_rect);
-                    if needs_open {
-                        *dxgi_dupl = DxgiMonitorDuplicator::open(req.monitor_rect);
-                    }
-                    if let Some(dupl) = dxgi_dupl.as_mut() {
-                        let primed =
-                            dupl.prime(SCRIM_BLUR_WIDTH as usize, SCRIM_BLUR_HEIGHT as usize);
-                        tracing::debug!(primed, "fs_anim dxgi duplicator ready for exit");
-                    }
-                }
-            } else {
-                // Release DXGI duplication once back in windowed mode so normal browsing
-                // holds zero background capture sessions.
-                *dxgi_dupl = None;
-            }
+            update_dxgi_duplicator_after_scrim_zoom(
+                dxgi_dupl,
+                req.monitor_rect,
+                req.entering,
+                &is_current,
+            );
         }
         return;
     }
 
+    let mut runner = DwmTransitionRunner {
+        overlay_hwnd,
+        freeze_hwnd,
+        main_hwnd,
+        monitor_rect: req.monitor_rect,
+        from_rect: req.from_rect,
+        to_rect: req.to_rect,
+        source_rect: req.source_rect,
+        on_apply: &mut on_apply,
+        t0,
+        is_current: &is_current,
+    };
     if req.entering {
-        // ENTER (`small -> full`):
-        // 1. Freeze the current full-monitor frame (desktop + taskbar + windowed Vetra) onto
-        //    `freeze_hwnd` atomically via `UpdateLayeredWindow` BEFORE resizing `main_hwnd`.
-        let freeze_active = freeze_buf.capture_and_show(freeze_hwnd, req.monitor_rect);
-
-        // 2. Apply the real Win32 fullscreen toggle + CEF viewport resize behind `freeze_hwnd`
-        //    and wait briefly so Blink renders at full monitor resolution before the morph
-        //    starts. Keep re-asserting `HWND_TOPMOST` on `freeze_hwnd` during the hold so
-        //    entering fullscreen cannot promote `main_hwnd` above the frozen backdrop.
-        if is_current() {
-            if let Some(f) = on_apply.take() {
-                f();
-            }
-            tracing::debug!(
-                t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-                freeze_active,
-                "fs_anim enter apply_sent"
-            );
-            wait_vsync_hold(
-                overlay_hwnd,
-                DWM_ENTER_SETTLE_HOLD,
-                freeze_active.then_some(freeze_hwnd),
-                &is_current,
-            );
-            tracing::debug!(
-                t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-                main_above_freeze = freeze_active && is_hwnd_above(main_hwnd, freeze_hwnd),
-                "fs_anim enter hold_done"
-            );
-        }
-
-        // 3. Place `overlay_hwnd` ABOVE `freeze_hwnd` and morph the live, already-sharp
-        //    fullscreen DWM thumbnail of `main_hwnd` from `from_rect` to `to_rect`, cross-fading
-        //    it in over the first `DWM_ENTER_CROSSFADE_DURATION` so the windowed chrome blends
-        //    smoothly into the expanding fullscreen surface while `freeze_hwnd` keeps the
-        //    surrounding desktop visible.
-        let mut thumb: isize = 0;
-        let hr = if is_current() {
-            unsafe { DwmRegisterThumbnail(overlay_hwnd, main_hwnd, &mut thumb) }
-        } else {
-            -1
-        };
-        tracing::debug!(
-            t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-            hr,
-            thumb,
-            "fs_anim enter thumb_register"
-        );
-
-        if hr >= 0 && thumb != 0 {
-            // Start fully opaque right over `from_rect` so the expanding surface never
-            // double-exposes over the frozen windowed frame underneath.
-            update_thumbnail(thumb, req.from_rect, None, 255);
-            unsafe {
-                let _ = SetWindowPos(
-                    overlay_hwnd,
-                    HWND_TOPMOST,
-                    req.monitor_rect.left,
-                    req.monitor_rect.top,
-                    req.monitor_rect.width,
-                    req.monitor_rect.height,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
-                );
-                if freeze_active {
-                    // Anchor `freeze_hwnd` immediately underneath `overlay_hwnd` so both sit
-                    // strictly above `main_hwnd` for the entire morph.
-                    let _ = SetWindowPos(
-                        freeze_hwnd,
-                        overlay_hwnd,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                    );
-                }
-                let _ = DwmFlush();
-            }
-
-            let morph_start = Instant::now();
-            let mut morph_frames = 0u32;
-            while is_current() && drain_overlay_messages(overlay_hwnd) {
-                let elapsed = morph_start.elapsed();
-                let cur = sample_dwm_morph_rect(req.from_rect, req.to_rect, elapsed);
-                update_thumbnail(thumb, cur, None, 255);
-                morph_frames += 1;
-                if elapsed >= DWM_MORPH_DURATION {
-                    break;
-                }
-                unsafe {
-                    let _ = DwmFlush();
-                }
-            }
-            tracing::debug!(
-                t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-                morph_frames,
-                main_above_freeze = freeze_active && is_hwnd_above(main_hwnd, freeze_hwnd),
-                "fs_anim enter morph_done"
-            );
-
-            // 4. Ensure DWM composites the final full-monitor opaque frame before hiding
-            //    `freeze_hwnd` underneath, then briefly blend `overlay_hwnd` onto `main_hwnd`.
-            if is_current() {
-                update_thumbnail(thumb, req.to_rect, None, 255);
-                unsafe {
-                    let _ = DwmFlush();
-                }
-            }
-            if freeze_active {
-                hide_freeze_overlay(freeze_hwnd);
-            }
-
-            let fade_start = Instant::now();
-            while is_current() && drain_overlay_messages(overlay_hwnd) {
-                let elapsed = fade_start.elapsed();
-                let t = (elapsed.as_secs_f32() / DWM_SETTLE_FADE_OUT_DURATION.as_secs_f32())
-                    .clamp(0.0, 1.0);
-                let opacity = ((1.0 - t) * 255.0).round().clamp(0.0, 255.0) as u8;
-                update_thumbnail(thumb, req.to_rect, None, opacity);
-                if elapsed >= DWM_SETTLE_FADE_OUT_DURATION {
-                    break;
-                }
-                unsafe {
-                    let _ = DwmFlush();
-                }
-            }
-
-            unsafe {
-                let _ = DwmUnregisterThumbnail(thumb);
-                let _ = ShowWindow(overlay_hwnd, SW_HIDE);
-            }
-        } else if freeze_active {
-            hide_freeze_overlay(freeze_hwnd);
-        }
+        runner.execute_enter(freeze_buf);
     } else {
-        // EXIT (`full -> small`):
-        // 1. Freeze the current full-monitor frame atomically via `UpdateLayeredWindow`.
-        let freeze_active = freeze_buf.capture_and_show(freeze_hwnd, req.monitor_rect);
-
-        // 2. Restore `main_hwnd` (with full chrome already rendered) + CEF behind `freeze_hwnd`
-        //    and wait until the restored window settles so the shrink morph has zero black
-        //    bars or cropped intermediate frames.
-        if is_current() {
-            if let Some(f) = on_apply.take() {
-                f();
-            }
-            tracing::debug!(
-                t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-                freeze_active,
-                "fs_anim exit apply_sent"
-            );
-            wait_vsync_hold(
-                overlay_hwnd,
-                DWM_EXIT_SETTLE_HOLD,
-                freeze_active.then_some(freeze_hwnd),
-                &is_current,
-            );
-            tracing::debug!(
-                t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-                main_above_freeze = freeze_active && is_hwnd_above(main_hwnd, freeze_hwnd),
-                "fs_anim exit hold_done"
-            );
-        }
-
-        // 3. Query the actual restored window geometry (including title bar, excluding invisible
-        //    7px DWM borders) so the shrink morph lands 1:1 on the real restored frame.
-        let (target_rect, exit_source_rect) = match query_window_visual_geometry(req.main_hwnd_raw)
-        {
-            Some(geom) if geom.monitor_rect == req.monitor_rect => (
-                geom.visible_rect.relative_to(req.monitor_rect),
-                geom.source_rect,
-            ),
-            _ => (req.to_rect, req.source_rect),
-        };
-
-        // 4. Show `overlay_hwnd`'s live DWM thumbnail of the already-restored `main_hwnd`
-        //    underneath `freeze_hwnd`, then smoothly shrink `full -> target_rect` while
-        //    cross-fading `freeze_hwnd` out over the first `DWM_EXIT_CROSSFADE_DURATION`.
-        let mut thumb: isize = 0;
-        let hr = if is_current() {
-            unsafe { DwmRegisterThumbnail(overlay_hwnd, main_hwnd, &mut thumb) }
-        } else {
-            -1
-        };
-        tracing::debug!(
-            t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-            hr,
-            thumb,
-            ?target_rect,
-            "fs_anim exit thumb_register"
-        );
-
-        if hr >= 0 && thumb != 0 {
-            update_thumbnail(thumb, req.from_rect, exit_source_rect, 255);
-            unsafe {
-                let _ = SetWindowPos(
-                    overlay_hwnd,
-                    HWND_TOPMOST,
-                    req.monitor_rect.left,
-                    req.monitor_rect.top,
-                    req.monitor_rect.width,
-                    req.monitor_rect.height,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
-                );
-                let _ = DwmFlush();
-            }
-            // Drop `freeze_hwnd` cleanly once the opaque `overlay_hwnd` frame is composited so
-            // the shrink morph never double-exposes over the frozen fullscreen frame.
-            if freeze_active {
-                hide_freeze_overlay(freeze_hwnd);
-            }
-
-            let morph_start = Instant::now();
-            let mut morph_frames = 0u32;
-            while is_current() && drain_overlay_messages(overlay_hwnd) {
-                let elapsed = morph_start.elapsed();
-                let cur = sample_dwm_morph_rect(req.from_rect, target_rect, elapsed);
-                update_thumbnail(thumb, cur, exit_source_rect, 255);
-                morph_frames += 1;
-                if elapsed >= DWM_MORPH_DURATION {
-                    break;
-                }
-                unsafe {
-                    let _ = DwmFlush();
-                }
-            }
-            tracing::debug!(
-                t_ms = format_args!("{:.1}", t0.elapsed().as_secs_f32() * 1000.0),
-                morph_frames,
-                "fs_anim exit morph_done"
-            );
-
-            let fade_start = Instant::now();
-            while is_current() && drain_overlay_messages(overlay_hwnd) {
-                let elapsed = fade_start.elapsed();
-                let t = (elapsed.as_secs_f32() / DWM_SETTLE_FADE_OUT_DURATION.as_secs_f32())
-                    .clamp(0.0, 1.0);
-                let opacity = ((1.0 - t) * 255.0).round().clamp(0.0, 255.0) as u8;
-                update_thumbnail(thumb, target_rect, exit_source_rect, opacity);
-                if elapsed >= DWM_SETTLE_FADE_OUT_DURATION {
-                    break;
-                }
-                unsafe {
-                    let _ = DwmFlush();
-                }
-            }
-
-            unsafe {
-                let _ = DwmUnregisterThumbnail(thumb);
-                let _ = ShowWindow(overlay_hwnd, SW_HIDE);
-            }
-        } else if freeze_active {
-            hide_freeze_overlay(freeze_hwnd);
-        }
+        runner.execute_exit(freeze_buf, req.main_hwnd_raw);
     }
 
     tracing::debug!(
@@ -2370,12 +2524,12 @@ pub fn run_dwm_overlay_thread(
 
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+        while GetMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             if msg.message == WM_APP_QUIT || (msg.message == WM_CLOSE && msg.hwnd == overlay_hwnd) {
                 break;
             }
-            let _ = TranslateMessage(&msg);
-            let _ = DispatchMessageW(&msg);
+            let _ = TranslateMessage(&raw const msg);
+            let _ = DispatchMessageW(&raw const msg);
 
             // Drain queued requests, keeping only the latest generation.
             let mut latest: Option<DwmTransitionRequest> = None;

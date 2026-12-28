@@ -145,10 +145,10 @@ fn init_logging(log_path: &Path) {
         .init();
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let location = info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_else(|| "<unknown>".to_string());
+        let location = info.location().map_or_else(
+            || "<unknown>".to_string(),
+            |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
+        );
         let payload = info
             .payload()
             .downcast_ref::<&str>()
@@ -172,7 +172,13 @@ fn init_logging(log_path: &Path) {
     }
 }
 
-#[cfg_attr(not(feature = "cef"), allow(clippy::unnecessary_wraps))]
+#[cfg_attr(
+    not(feature = "cef"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "CEF feature path returns None when another instance already owns the profile"
+    )
+)]
 fn build_engine(profile_dir: &Path, sandbox_info: *mut u8) -> Option<Box<dyn WebEngine>> {
     #[cfg(feature = "cef")]
     {

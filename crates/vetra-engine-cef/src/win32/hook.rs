@@ -1,4 +1,15 @@
-use super::*;
+use super::{
+    AtomicBool, Browser, CallNextHookEx, Cell, Duration, GWL_STYLE, GetActiveWindow, GetClassNameW,
+    GetCurrentThreadId, GetFocus, GetKeyState, GetKeyboardState, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND, ImplRunContextMenuCallback, Instant, IsChild,
+    IsWindow, LPARAM, LRESULT, MSG, Mutex, Ordering, PM_REMOVE, PostMessageW, PumpWakeSlot,
+    RecordedMouseGesture, RefCell, SetFocus, SetKeyboardState, SetWindowsHookExW, SharedState,
+    UnhookWindowsHookEx, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL,
+    VK_RMENU, VK_RSHIFT, VK_SHIFT, WH_GETMESSAGE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WPARAM, WS_CHILD, Weak,
+    browser_child_hwnd, host_should_hold_win32_focus, notify_pump_wake_ui, trigger_ui_work,
+};
 
 #[cfg(target_os = "windows")]
 const MK_SHIFT_FLAG: usize = 0x0004;
@@ -30,13 +41,6 @@ thread_local! {
 
 #[cfg(target_os = "windows")]
 pub(super) fn is_top_level_gpui_window(hwnd: HWND) -> bool {
-    if hwnd.is_null() {
-        return false;
-    }
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
-    if (style & (WS_CHILD as isize)) != 0 {
-        return false;
-    }
     const ZED_WINDOW_UTF16: &[u16] = &[
         b'Z' as u16,
         b'e' as u16,
@@ -50,9 +54,24 @@ pub(super) fn is_top_level_gpui_window(hwnd: HWND) -> bool {
         b'o' as u16,
         b'w' as u16,
     ];
+
+    if hwnd.is_null() {
+        return false;
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+    if (style & vetra_core::num::u32_to_isize(WS_CHILD)) != 0 {
+        return false;
+    }
     let mut buf = [0u16; 16];
-    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-    len as usize == ZED_WINDOW_UTF16.len() && &buf[..ZED_WINDOW_UTF16.len()] == ZED_WINDOW_UTF16
+    let len = unsafe {
+        GetClassNameW(
+            hwnd,
+            buf.as_mut_ptr(),
+            vetra_core::num::usize_to_i32(buf.len()),
+        )
+    };
+    vetra_core::num::i32_to_usize(len) == ZED_WINDOW_UTF16.len()
+        && &buf[..ZED_WINDOW_UTF16.len()] == ZED_WINDOW_UTF16
 }
 
 /// Guards `cef::do_message_loop_work()` so keyboard messages (`WM_KEYDOWN`/`WM_SYSKEYDOWN` and
@@ -235,7 +254,7 @@ fn sanitize_background_test_thread_modifiers(msg: &MSG) {
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
             let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
-            let vk = msg.wParam as u16;
+            let vk = u16::try_from(msg.wParam & 0xFFFF).unwrap_or(0);
             let bit = if vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT {
                 0x01
             } else if vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL {
@@ -271,164 +290,185 @@ unsafe extern "system" fn mouse_gesture_getmsg_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code == HC_ACTION as i32 && (wparam as u32 & PM_REMOVE) != 0 && lparam != 0 {
+    if code == HC_ACTION.cast_signed()
+        && (vetra_core::num::usize_to_u32(wparam) & PM_REMOVE) != 0
+        && lparam != 0
+    {
         let msg = unsafe { &*(lparam as *const MSG) };
         if is_background_test_mode() {
             sanitize_background_test_thread_modifiers(msg);
         }
         if msg.message == WM_LBUTTONUP || msg.message == WM_MBUTTONUP {
-            let is_middle = msg.message == WM_MBUTTONUP;
-            let bg_test = is_background_test_mode();
-            let ctrl = (msg.wParam & MK_CONTROL_FLAG) != 0
-                || (!bg_test && unsafe { GetKeyState(VK_CONTROL as i32) } < 0);
-            let shift = (msg.wParam & MK_SHIFT_FLAG) != 0
-                || (!bg_test && unsafe { GetKeyState(VK_SHIFT as i32) } < 0);
-            if let Ok(mut slot) = LAST_MOUSE_CLICK.lock() {
-                *slot = Some((
-                    msg.hwnd as usize,
-                    RecordedMouseGesture {
-                        is_middle,
-                        ctrl,
-                        shift,
-                    },
-                    Instant::now(),
-                ));
-            }
+            record_mouse_gesture_button_up(msg);
         } else if matches!(
             msg.message,
             WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN
         ) && !msg.hwnd.is_null()
         {
-            let style = unsafe { GetWindowLongPtrW(msg.hwnd, GWL_STYLE) };
-            if (style & (WS_CHILD as isize)) != 0 {
-                if let Ok(mut slot) = LAST_CHILD_POINTER_DOWN.lock() {
-                    *slot = Some((msg.hwnd as usize, Instant::now()));
-                }
-                let shared = CONTEXT_MENU_SHARED_STATE
-                    .with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade));
-                if let Some(shared) = shared {
-                    let mut notify_focus = false;
-                    let stale = shared.try_lock().ok().map(|mut state| {
-                        let menus = if msg.message == WM_RBUTTONDOWN {
-                            state
-                                .active_context_menus
-                                .drain()
-                                .map(|(_, m)| m)
-                                .collect::<Vec<_>>()
-                        } else {
-                            Vec::new()
-                        };
-                        for host in state.hosts.values_mut() {
-                            if let Some(act_tab) = host.active_tab
-                                && host.chrome_claims_focus
-                                && let Some(host_hwnd) = raw_handle_hwnd(host.handle)
-                                && unsafe { IsChild(host_hwnd, msg.hwnd) != 0 }
-                            {
-                                host.chrome_claims_focus = false;
-                                host.events.push(vetra_engine::EngineEvent::WebViewFocused {
-                                    tab_id: act_tab,
-                                });
-                                notify_focus = true;
-                                break;
-                            }
-                        }
-                        menus
-                    });
-                    if let Some(menus) = stale {
-                        for menu in menus {
-                            menu.callback.cancel();
-                        }
-                    }
-                    if notify_focus {
-                        CONTEXT_MENU_PUMP_WAKE.with(|slot| {
-                            if let Some(ref wake) = *slot.borrow() {
-                                notify_pump_wake_ui(wake);
-                            }
-                        });
-                    }
-                }
-            }
+            handle_child_pointer_down(msg);
         } else if msg.message == WM_MOUSEWHEEL && !msg.hwnd.is_null() {
-            let bg_test = is_background_test_mode();
-            let ctrl = (msg.wParam & MK_CONTROL_FLAG) != 0
-                || (!bg_test && unsafe { GetKeyState(VK_CONTROL as i32) } < 0);
-            if ctrl {
-                let style = unsafe { GetWindowLongPtrW(msg.hwnd, GWL_STYLE) };
-                if (style & (WS_CHILD as isize)) != 0 {
-                    RECENT_CTRL_WHEEL.store(true, Ordering::Release);
-                    let ui_sched = CONTEXT_MENU_SHARED_STATE
-                        .with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade))
-                        .and_then(|shared| {
-                            shared
-                                .try_lock()
-                                .ok()
-                                .and_then(|state| state.ui_work_scheduler())
-                        });
-                    trigger_ui_work(ui_sched);
-                }
-            }
+            handle_ctrl_mouse_wheel(msg);
         } else if matches!(
             msg.message,
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR
         ) {
-            if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
-                let vk = msg.wParam as u16;
-                if !is_modifier_vk(vk)
-                    && let Ok(mut slot) = LAST_MOUSE_CLICK.lock()
-                {
-                    *slot = None;
-                }
-            }
-            let mut target_hwnd = msg.hwnd;
-            if !target_hwnd.is_null() && !is_top_level_gpui_window(target_hwnd) {
-                let style = unsafe { GetWindowLongPtrW(target_hwnd, GWL_STYLE) };
-                if (style & (WS_CHILD as isize)) != 0
-                    && let Some(host_hwnd) = resolve_claiming_gpui_host_for_child(target_hwnd)
-                {
-                    let child_tid =
-                        unsafe { GetWindowThreadProcessId(target_hwnd, std::ptr::null_mut()) };
-                    let host_tid =
-                        unsafe { GetWindowThreadProcessId(host_hwnd, std::ptr::null_mut()) };
-                    let msg_mut = unsafe { &mut *(lparam as *mut MSG) };
-                    if child_tid != 0 && host_tid != 0 && child_tid != host_tid {
-                        // In `multi_threaded_message_loop` mode, `host_hwnd` belongs to GPUI's
-                        // main thread while this hook runs on `TID_UI`; post cross-thread instead
-                        // of rewriting `msg.hwnd` in place (which would dispatch GPUI's wndproc on
-                        // the wrong thread).
-                        unsafe {
-                            let _ = PostMessageW(host_hwnd, msg.message, msg.wParam, msg.lParam);
-                        }
-                        msg_mut.message = WM_NULL;
-                        return unsafe {
-                            CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
-                        };
-                    }
-                    msg_mut.hwnd = host_hwnd;
-                    target_hwnd = host_hwnd;
-                    if !IN_CEF_MESSAGE_LOOP_WORK.with(Cell::get) {
-                        unsafe {
-                            if GetActiveWindow() == host_hwnd && GetFocus() != host_hwnd {
-                                SetFocus(host_hwnd);
-                            }
-                        }
-                    }
-                }
-            }
-            if IN_CEF_MESSAGE_LOOP_WORK.with(Cell::get) && is_top_level_gpui_window(target_hwnd) {
-                DEFERRED_GPUI_KEY_MSGS.with(|slot| {
-                    slot.borrow_mut().push((
-                        target_hwnd as usize,
-                        msg.message,
-                        msg.wParam,
-                        msg.lParam,
-                    ));
-                });
-                let msg_mut = unsafe { &mut *(lparam as *mut MSG) };
-                msg_mut.message = WM_NULL;
-            }
+            let msg_mut = unsafe { &mut *(lparam as *mut MSG) };
+            route_keyboard_message_in_hook(msg_mut);
         }
     }
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+#[cfg(target_os = "windows")]
+fn record_mouse_gesture_button_up(msg: &MSG) {
+    let is_middle = msg.message == WM_MBUTTONUP;
+    let bg_test = is_background_test_mode();
+    let ctrl = (msg.wParam & MK_CONTROL_FLAG) != 0
+        || (!bg_test && unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0);
+    let shift = (msg.wParam & MK_SHIFT_FLAG) != 0
+        || (!bg_test && unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0);
+    if let Ok(mut slot) = LAST_MOUSE_CLICK.lock() {
+        *slot = Some((
+            msg.hwnd as usize,
+            RecordedMouseGesture {
+                is_middle,
+                ctrl,
+                shift,
+            },
+            Instant::now(),
+        ));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn handle_child_pointer_down(msg: &MSG) {
+    let style = unsafe { GetWindowLongPtrW(msg.hwnd, GWL_STYLE) };
+    if (style & vetra_core::num::u32_to_isize(WS_CHILD)) == 0 {
+        return;
+    }
+    if let Ok(mut slot) = LAST_CHILD_POINTER_DOWN.lock() {
+        *slot = Some((msg.hwnd as usize, Instant::now()));
+    }
+    let shared =
+        CONTEXT_MENU_SHARED_STATE.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade));
+    let Some(shared) = shared else {
+        return;
+    };
+    let mut notify_focus = false;
+    let stale_menus = shared.try_lock().ok().map(|mut state| {
+        let menus = if msg.message == WM_RBUTTONDOWN {
+            state
+                .active_context_menus
+                .drain()
+                .map(|(_, m)| m)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        for host in state.hosts.values_mut() {
+            if let Some(act_tab) = host.active_tab
+                && host.chrome_claims_focus
+                && let Some(host_hwnd) = raw_handle_hwnd(host.handle)
+                && unsafe { IsChild(host_hwnd, msg.hwnd) != 0 }
+            {
+                host.chrome_claims_focus = false;
+                host.events
+                    .push(vetra_engine::EngineEvent::WebViewFocused { tab_id: act_tab });
+                notify_focus = true;
+                break;
+            }
+        }
+        menus
+    });
+    if let Some(menus) = stale_menus {
+        for menu in menus {
+            menu.callback.cancel();
+        }
+    }
+    if notify_focus {
+        CONTEXT_MENU_PUMP_WAKE.with(|slot| {
+            if let Some(ref wake) = *slot.borrow() {
+                notify_pump_wake_ui(wake);
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn handle_ctrl_mouse_wheel(msg: &MSG) {
+    let bg_test = is_background_test_mode();
+    let ctrl = (msg.wParam & MK_CONTROL_FLAG) != 0
+        || (!bg_test && unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0);
+    if !ctrl {
+        return;
+    }
+    let style = unsafe { GetWindowLongPtrW(msg.hwnd, GWL_STYLE) };
+    if (style & vetra_core::num::u32_to_isize(WS_CHILD)) == 0 {
+        return;
+    }
+    RECENT_CTRL_WHEEL.store(true, Ordering::Release);
+    let ui_sched = CONTEXT_MENU_SHARED_STATE
+        .with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade))
+        .and_then(|shared| {
+            shared
+                .try_lock()
+                .ok()
+                .and_then(|state| state.ui_work_scheduler())
+        });
+    trigger_ui_work(ui_sched);
+}
+
+#[cfg(target_os = "windows")]
+fn route_keyboard_message_in_hook(msg_mut: &mut MSG) {
+    if msg_mut.message == WM_KEYDOWN || msg_mut.message == WM_SYSKEYDOWN {
+        let vk = u16::try_from(msg_mut.wParam & 0xFFFF).unwrap_or(0);
+        if !is_modifier_vk(vk)
+            && let Ok(mut slot) = LAST_MOUSE_CLICK.lock()
+        {
+            *slot = None;
+        }
+    }
+    let mut target_hwnd = msg_mut.hwnd;
+    if !target_hwnd.is_null() && !is_top_level_gpui_window(target_hwnd) {
+        let style = unsafe { GetWindowLongPtrW(target_hwnd, GWL_STYLE) };
+        if (style & vetra_core::num::u32_to_isize(WS_CHILD)) != 0
+            && let Some(host_hwnd) = resolve_claiming_gpui_host_for_child(target_hwnd)
+        {
+            let child_tid = unsafe { GetWindowThreadProcessId(target_hwnd, std::ptr::null_mut()) };
+            let host_tid = unsafe { GetWindowThreadProcessId(host_hwnd, std::ptr::null_mut()) };
+            if child_tid != 0 && host_tid != 0 && child_tid != host_tid {
+                // In `multi_threaded_message_loop` mode, `host_hwnd` belongs to GPUI's main thread
+                // while this hook runs on `TID_UI`; post cross-thread instead of rewriting
+                // `msg.hwnd` in place (which would dispatch GPUI's wndproc on the wrong thread).
+                unsafe {
+                    let _ =
+                        PostMessageW(host_hwnd, msg_mut.message, msg_mut.wParam, msg_mut.lParam);
+                }
+                msg_mut.message = WM_NULL;
+                return;
+            }
+            msg_mut.hwnd = host_hwnd;
+            target_hwnd = host_hwnd;
+            if !IN_CEF_MESSAGE_LOOP_WORK.with(Cell::get) {
+                unsafe {
+                    if GetActiveWindow() == host_hwnd && GetFocus() != host_hwnd {
+                        SetFocus(host_hwnd);
+                    }
+                }
+            }
+        }
+    }
+    if IN_CEF_MESSAGE_LOOP_WORK.with(Cell::get) && is_top_level_gpui_window(target_hwnd) {
+        DEFERRED_GPUI_KEY_MSGS.with(|slot| {
+            slot.borrow_mut().push((
+                target_hwnd as usize,
+                msg_mut.message,
+                msg_mut.wParam,
+                msg_mut.lParam,
+            ));
+        });
+        msg_mut.message = WM_NULL;
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -437,7 +477,10 @@ unsafe extern "system" fn bg_test_getmsg_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code == HC_ACTION as i32 && (wparam as u32 & PM_REMOVE) != 0 && lparam != 0 {
+    if code == HC_ACTION.cast_signed()
+        && (vetra_core::num::usize_to_u32(wparam) & PM_REMOVE) != 0
+        && lparam != 0
+    {
         let msg = unsafe { &*(lparam as *const MSG) };
         sanitize_background_test_thread_modifiers(msg);
     }

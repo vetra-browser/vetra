@@ -5,6 +5,7 @@ pub mod i18n;
 pub mod js_dialog;
 pub mod link_clicks;
 pub mod logging;
+pub mod num;
 pub mod page_menu;
 pub mod paths;
 pub mod permissions;
@@ -39,13 +40,14 @@ pub use i18n::{Language, UiStrings};
 pub use js_dialog::{
     JS_DIALOG_FULLSCREEN_TOP_MARGIN_PX, JS_DIALOG_MAX_MESSAGE_VIEWPORT_HEIGHT_PX,
     JS_DIALOG_MAX_WIDTH_PX, JS_DIALOG_MIN_WIDTH_PX, JS_DIALOG_TOP_MARGIN_PX, JsDialogFocusTarget,
-    JsDialogKeyOutcome, JsDialogKind, JsDialogLayoutMetrics, JsDialogRequest, JsDialogResponse,
-    compute_js_dialog_layout, compute_js_dialog_local_y, format_js_dialog_title,
+    JsDialogKeyModifiers, JsDialogKeyOutcome, JsDialogKind, JsDialogLayoutMetrics, JsDialogRequest,
+    JsDialogResponse, compute_js_dialog_layout, compute_js_dialog_local_y, format_js_dialog_title,
     initial_js_dialog_focus, is_system_close_window_shortcut, js_dialog_focus_order,
     resolve_js_dialog_fallback_shortcut, resolve_js_dialog_key,
 };
 pub use link_clicks::{LinkClickBindings, LinkClickGesture, LinkOpenAction};
 /// Checks whether a boolean environment variable is enabled (`1`, `true`, `TRUE`, `yes`).
+#[must_use]
 pub fn is_env_flag_enabled(name: &str) -> bool {
     matches!(
         std::env::var(name).as_deref(),

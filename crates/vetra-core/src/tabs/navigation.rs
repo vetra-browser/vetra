@@ -116,10 +116,10 @@ impl Tab {
         let prev_title = self.nav_entries[index].title.clone();
         if let Some(page) = InternalPage::parse(&raw_url) {
             self.nav_entries[index].url = page.url().to_string();
-            if !raw_title.trim().is_empty() {
-                self.nav_entries[index].title = raw_title;
-            } else {
+            if raw_title.trim().is_empty() {
                 self.nav_entries[index].title.clone_from(&page.title());
+            } else {
+                self.nav_entries[index].title = raw_title;
             }
         } else {
             self.nav_entries[index].url.clone_from(&raw_url);
@@ -149,11 +149,11 @@ impl Tab {
         if self.nav_entries.is_empty() || delta == 0 {
             return None;
         }
-        let target = self.nav_index as isize + delta;
-        if target < 0 || (target as usize) >= self.nav_entries.len() {
+        let target = self.nav_index.cast_signed() + delta;
+        if target < 0 || target.cast_unsigned() >= self.nav_entries.len() {
             return None;
         }
-        self.nav_index = target as usize;
+        self.nav_index = target.cast_unsigned();
         let item = self.nav_entries[self.nav_index].clone();
         let _ = self.set_url(item.url.clone());
         self.title.clone_from(&item.title);
@@ -161,6 +161,7 @@ impl Tab {
         Some(item)
     }
 
+    #[must_use]
     pub fn back_nav_entries(&self) -> Vec<(isize, &TabHistoryItem)> {
         if self.nav_entries.is_empty() {
             return Vec::new();
@@ -168,17 +169,18 @@ impl Tab {
         let cur = self.nav_index.min(self.nav_entries.len() - 1);
         (0..cur)
             .rev()
-            .map(|i| (i as isize - cur as isize, &self.nav_entries[i]))
+            .map(|i| (i.cast_signed() - cur.cast_signed(), &self.nav_entries[i]))
             .collect()
     }
 
+    #[must_use]
     pub fn forward_nav_entries(&self) -> Vec<(isize, &TabHistoryItem)> {
         if self.nav_entries.is_empty() {
             return Vec::new();
         }
         let cur = self.nav_index.min(self.nav_entries.len() - 1);
         ((cur + 1)..self.nav_entries.len())
-            .map(|i| (i as isize - cur as isize, &self.nav_entries[i]))
+            .map(|i| (i.cast_signed() - cur.cast_signed(), &self.nav_entries[i]))
             .collect()
     }
 
@@ -222,6 +224,7 @@ impl Tab {
 
     /// Returns `true` when an engine-reported URL (`""` or `about:blank`) is a transient
     /// startup placeholder that should not overwrite a real pending/saved URL or favicon.
+    #[must_use]
     pub fn should_ignore_placeholder_url(&self, url: &str) -> bool {
         self.engine_bridge
             .as_ref()
@@ -322,7 +325,8 @@ impl Tab {
                 .iter()
                 .position(|&mapped| mapped == target_tab_idx)
             {
-                let engine_delta = target_engine_idx as isize - bridge.current_engine_idx as isize;
+                let engine_delta =
+                    target_engine_idx.cast_signed() - bridge.current_engine_idx.cast_signed();
                 bridge.current_engine_idx = target_engine_idx;
                 bridge.pending_bind_tab_idx = None;
                 Some(TabHistoryDeltaPlan::EngineDelta(engine_delta))
@@ -347,8 +351,7 @@ impl Tab {
         {
             return;
         }
-        let engine_total = ordered_engine_entries.len();
-        let engine_cur = current_engine_idx.min(engine_total - 1);
+        let engine_cur = current_engine_idx.min(ordered_engine_entries.len() - 1);
         if self.engine_bridge.is_none() {
             self.begin_engine_session();
         }
@@ -359,46 +362,12 @@ impl Tab {
         if let Some(bind_tab_idx) = bridge.pending_bind_tab_idx
             && bind_tab_idx < self.nav_entries.len()
         {
-            let is_initial_single = bridge.engine_to_tab.len() == 1
-                && bridge.engine_to_tab[0] == bind_tab_idx
-                && engine_cur == 0
-                && engine_total == 1;
-            let expected_url = &self.nav_entries[bind_tab_idx].url;
-            let moved_or_matched = engine_cur != bridge.current_engine_idx
-                || &ordered_engine_entries[engine_cur].url == expected_url;
-
-            let cur_item = &ordered_engine_entries[engine_cur];
-            let ignore_placeholder = is_initial_single
-                && is_placeholder_engine_url(&cur_item.url)
-                && !is_placeholder_engine_url(expected_url);
-
-            if !ignore_placeholder && (is_initial_single || moved_or_matched) {
-                if bridge.engine_to_tab.len() > engine_cur {
-                    bridge.engine_to_tab.truncate(engine_cur);
-                } else {
-                    while bridge.engine_to_tab.len() < engine_cur {
-                        bridge.engine_to_tab.push(usize::MAX);
-                    }
-                }
-                bridge.engine_to_tab.push(bind_tab_idx);
-                while bridge.engine_to_tab.len() < engine_total {
-                    bridge.engine_to_tab.push(usize::MAX);
-                }
-                bridge.current_engine_idx = engine_cur;
-                self.nav_index = bind_tab_idx;
-                self.replace_nav_entry_at(
-                    bind_tab_idx,
-                    cur_item.url.clone(),
-                    cur_item.title.clone(),
-                );
-                if let Some(updated) = self.nav_entries.get(bind_tab_idx).cloned() {
-                    let _ = self.set_url(updated.url);
-                    self.title = updated.title;
-                }
-                if !self.is_loading {
-                    bridge.pending_bind_tab_idx = None;
-                }
-            }
+            self.reconcile_pending_bind(
+                &mut bridge,
+                ordered_engine_entries,
+                engine_cur,
+                bind_tab_idx,
+            );
             self.sync_nav_flags();
             self.engine_bridge = Some(bridge);
             return;
@@ -406,7 +375,7 @@ impl Tab {
         bridge.pending_bind_tab_idx = None;
 
         if engine_cur < bridge.engine_to_tab.len()
-            && engine_total == bridge.engine_to_tab.len()
+            && ordered_engine_entries.len() == bridge.engine_to_tab.len()
             && bridge.engine_to_tab[engine_cur] < self.nav_entries.len()
         {
             let mapped = bridge.engine_to_tab[engine_cur];
@@ -415,61 +384,7 @@ impl Tab {
             self.replace_nav_entry_at(mapped, cur_item.url.clone(), cur_item.title.clone());
             bridge.current_engine_idx = engine_cur;
         } else {
-            let anchor = (0..engine_cur)
-                .rev()
-                .find(|&k| {
-                    k < bridge.engine_to_tab.len()
-                        && bridge.engine_to_tab[k] < self.nav_entries.len()
-                })
-                .map(|k| (k, bridge.engine_to_tab[k]));
-
-            if let Some((anchor_engine, mut anchor_tab)) = anchor {
-                let anchor_item = &ordered_engine_entries[anchor_engine];
-                self.replace_nav_entry_at(
-                    anchor_tab,
-                    anchor_item.url.clone(),
-                    anchor_item.title.clone(),
-                );
-                self.nav_entries.truncate(anchor_tab + 1);
-                bridge.engine_to_tab.truncate(anchor_engine + 1);
-                for slot in &mut bridge.engine_to_tab {
-                    if *slot > anchor_tab {
-                        *slot = usize::MAX;
-                    }
-                }
-                for item in ordered_engine_entries.iter().skip(anchor_engine + 1) {
-                    let title = if item.title.trim().is_empty() {
-                        item.url.clone()
-                    } else {
-                        item.title.clone()
-                    };
-                    self.nav_entries.push(TabHistoryItem {
-                        url: item.url.clone(),
-                        title,
-                    });
-                    if self.nav_entries.len() > MAX_TAB_HISTORY_ENTRIES {
-                        self.nav_entries.remove(0);
-                        anchor_tab = anchor_tab.saturating_sub(1);
-                        for slot in &mut bridge.engine_to_tab {
-                            if *slot != usize::MAX {
-                                if *slot == 0 {
-                                    *slot = usize::MAX;
-                                } else {
-                                    *slot -= 1;
-                                }
-                            }
-                        }
-                    }
-                    bridge.engine_to_tab.push(self.nav_entries.len() - 1);
-                }
-                let _ = anchor_tab;
-                if let Some(&mapped) = bridge.engine_to_tab.get(engine_cur)
-                    && mapped < self.nav_entries.len()
-                {
-                    self.nav_index = mapped;
-                }
-                bridge.current_engine_idx = engine_cur;
-            }
+            self.reconcile_from_anchor(&mut bridge, ordered_engine_entries, engine_cur);
         }
 
         if let Some(cur) = self.nav_entries.get(self.nav_index).cloned() {
@@ -478,6 +393,109 @@ impl Tab {
         }
         self.sync_nav_flags();
         self.engine_bridge = Some(bridge);
+    }
+
+    fn reconcile_pending_bind(
+        &mut self,
+        bridge: &mut TabEngineNavBridge,
+        ordered_engine_entries: &[TabHistoryItem],
+        engine_cur: usize,
+        bind_tab_idx: usize,
+    ) {
+        let engine_total = ordered_engine_entries.len();
+        let is_initial_single = bridge.engine_to_tab.len() == 1
+            && bridge.engine_to_tab[0] == bind_tab_idx
+            && engine_cur == 0
+            && engine_total == 1;
+        let expected_url = &self.nav_entries[bind_tab_idx].url;
+        let moved_or_matched = engine_cur != bridge.current_engine_idx
+            || &ordered_engine_entries[engine_cur].url == expected_url;
+
+        let cur_item = &ordered_engine_entries[engine_cur];
+        let ignore_placeholder = is_initial_single
+            && is_placeholder_engine_url(&cur_item.url)
+            && !is_placeholder_engine_url(expected_url);
+
+        if ignore_placeholder || !(is_initial_single || moved_or_matched) {
+            return;
+        }
+
+        if bridge.engine_to_tab.len() > engine_cur {
+            bridge.engine_to_tab.truncate(engine_cur);
+        } else {
+            bridge.engine_to_tab.resize(engine_cur, usize::MAX);
+        }
+        bridge.engine_to_tab.push(bind_tab_idx);
+        bridge.engine_to_tab.resize(engine_total, usize::MAX);
+        bridge.current_engine_idx = engine_cur;
+        self.nav_index = bind_tab_idx;
+        self.replace_nav_entry_at(bind_tab_idx, cur_item.url.clone(), cur_item.title.clone());
+        if let Some(updated) = self.nav_entries.get(bind_tab_idx).cloned() {
+            let _ = self.set_url(updated.url);
+            self.title = updated.title;
+        }
+        if !self.is_loading {
+            bridge.pending_bind_tab_idx = None;
+        }
+    }
+
+    fn reconcile_from_anchor(
+        &mut self,
+        bridge: &mut TabEngineNavBridge,
+        ordered_engine_entries: &[TabHistoryItem],
+        engine_cur: usize,
+    ) {
+        let Some((anchor_engine, mut anchor_tab)) = (0..engine_cur)
+            .rev()
+            .find(|&k| {
+                k < bridge.engine_to_tab.len() && bridge.engine_to_tab[k] < self.nav_entries.len()
+            })
+            .map(|k| (k, bridge.engine_to_tab[k]))
+        else {
+            return;
+        };
+
+        let anchor_item = &ordered_engine_entries[anchor_engine];
+        self.replace_nav_entry_at(
+            anchor_tab,
+            anchor_item.url.clone(),
+            anchor_item.title.clone(),
+        );
+        self.nav_entries.truncate(anchor_tab + 1);
+        bridge.engine_to_tab.truncate(anchor_engine + 1);
+        for slot in &mut bridge.engine_to_tab {
+            if *slot > anchor_tab {
+                *slot = usize::MAX;
+            }
+        }
+        for item in ordered_engine_entries.iter().skip(anchor_engine + 1) {
+            let title = if item.title.trim().is_empty() {
+                item.url.clone()
+            } else {
+                item.title.clone()
+            };
+            self.nav_entries.push(TabHistoryItem {
+                url: item.url.clone(),
+                title,
+            });
+            if self.nav_entries.len() > MAX_TAB_HISTORY_ENTRIES {
+                self.nav_entries.remove(0);
+                anchor_tab = anchor_tab.saturating_sub(1);
+                for slot in &mut bridge.engine_to_tab {
+                    if *slot != usize::MAX {
+                        *slot = if *slot == 0 { usize::MAX } else { *slot - 1 };
+                    }
+                }
+            }
+            bridge.engine_to_tab.push(self.nav_entries.len() - 1);
+        }
+        let _ = anchor_tab;
+        if let Some(&mapped) = bridge.engine_to_tab.get(engine_cur)
+            && mapped < self.nav_entries.len()
+        {
+            self.nav_index = mapped;
+        }
+        bridge.current_engine_idx = engine_cur;
     }
 }
 

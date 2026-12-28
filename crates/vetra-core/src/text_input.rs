@@ -22,22 +22,27 @@ impl TextInputState {
         }
     }
 
+    #[must_use]
     pub fn text(&self) -> &str {
         &self.text
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
 
+    #[must_use]
     pub fn cursor(&self) -> usize {
         self.cursor
     }
 
+    #[must_use]
     pub fn anchor(&self) -> usize {
         self.anchor
     }
 
+    #[must_use]
     pub fn selected_range(&self) -> Range<usize> {
         if self.anchor <= self.cursor {
             self.anchor..self.cursor
@@ -46,10 +51,12 @@ impl TextInputState {
         }
     }
 
+    #[must_use]
     pub fn has_selection(&self) -> bool {
         self.anchor != self.cursor
     }
 
+    #[must_use]
     pub fn selected_text(&self) -> &str {
         let range = self.selected_range();
         &self.text[range]
@@ -100,16 +107,14 @@ impl TextInputState {
         } else {
             idx
         };
-        let target_is_word = self.text[probe..]
-            .chars()
-            .next()
-            .map(is_word_char)
-            .unwrap_or(false);
+        let target_is_word = self.text[probe..].chars().next().is_some_and(is_word_char);
 
         let mut start = probe;
         while start > 0 {
             let prev = self.prev_char_boundary(start);
-            let ch = self.text[prev..start].chars().next().unwrap();
+            let Some(ch) = self.text[prev..start].chars().next() else {
+                break;
+            };
             if is_word_char(ch) != target_is_word {
                 break;
             }
@@ -117,8 +122,7 @@ impl TextInputState {
         }
 
         let mut end = probe;
-        while end < self.text.len() {
-            let ch = self.text[end..].chars().next().unwrap();
+        while let Some(ch) = self.text[end..].chars().next() {
             if is_word_char(ch) != target_is_word {
                 break;
             }

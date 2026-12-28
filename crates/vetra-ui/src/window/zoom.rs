@@ -73,7 +73,7 @@ impl VetraWindow {
     }
 
     pub(super) fn sync_open_zoom_controls(&mut self, cx: &mut Context<Self>) {
-        if let Some(menu) = self.menu_window {
+        if let Some(menu) = self.main_menu.window {
             let menu_zoom = self.current_menu_zoom_state();
             let _ = menu.update(cx, |view, _win, cx| {
                 view.set_zoom_state(menu_zoom, cx);
@@ -90,7 +90,7 @@ impl VetraWindow {
         let (origin, zoom_pct, default_pct, has_custom) = self.active_tab_zoom_snapshot();
         let active_web_tab = self.active_web_tab_id();
         if self.is_fullscreen()
-            || self.customize_toolbar_active
+            || self.toolbar.customize_active
             || active_web_tab.is_none()
             || origin.is_none()
             || self.page_zoom.displayed_tab != active_web_tab
@@ -138,7 +138,7 @@ impl VetraWindow {
             store.site_zoom_override(&origin).is_some()
         };
         if has_override_after {
-            for st in self.settings_tabs.values_mut() {
+            for st in self.internal_pages.settings_tabs.values_mut() {
                 st.sites_settings_ui
                     .added_empty_sites
                     .retain(|o| o != &origin);
@@ -192,7 +192,7 @@ impl VetraWindow {
             store.set_site_zoom_override(origin, zoom)
         };
         if zoom.is_some() {
-            for st in self.settings_tabs.values_mut() {
+            for st in self.internal_pages.settings_tabs.values_mut() {
                 st.sites_settings_ui
                     .added_empty_sites
                     .retain(|o| o != origin);
@@ -244,7 +244,7 @@ impl VetraWindow {
             (changed, store.site_zoom_override(&origin).is_some())
         };
         if has_override_after {
-            for st in self.settings_tabs.values_mut() {
+            for st in self.internal_pages.settings_tabs.values_mut() {
                 st.sites_settings_ui
                     .added_empty_sites
                     .retain(|o| o != &origin);
@@ -278,69 +278,12 @@ impl VetraWindow {
         self.open_page_zoom_popup(window, cx);
     }
 
-    pub(super) fn open_page_zoom_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab_id) = self.active_web_tab_id() else {
-            return;
-        };
-        let (Some(origin), zoom_pct, default_pct, has_custom) = self.active_tab_zoom_snapshot()
-        else {
-            return;
-        };
-
-        self.dismiss_all_popup_menus(cx);
-
-        let parent_bounds = window.bounds();
-        let area_bounds = window
-            .display(cx)
-            .map(|d| d.bounds())
-            .unwrap_or(parent_bounds);
-        let bar_bounds = self.address_bar_bounds_logical();
-        let btn_bounds = *self.page_zoom.btn_bounds.borrow();
-        let popup_w = PAGE_ZOOM_POPUP_WIDTH_PX;
-        let popup_h = page_zoom_popup_height(self.is_anonymous);
-
-        let (anchor_x_logical, anchor_y_logical) = match (btn_bounds, bar_bounds) {
-            (Some(btn_b), Some(bar_b)) => {
-                let right_edge = f32::from(btn_b.origin.x + btn_b.size.width);
-                (
-                    (right_edge - popup_w).max(f32::from(bar_b.origin.x)),
-                    f32::from(bar_b.origin.y + bar_b.size.height) + PAGE_ZOOM_GAP_BELOW_BAR_PX,
-                )
-            }
-            (_, Some(bar_b)) => {
-                let right_edge = f32::from(bar_b.origin.x + bar_b.size.width);
-                (
-                    (right_edge - popup_w).max(f32::from(bar_b.origin.x)),
-                    f32::from(bar_b.origin.y + bar_b.size.height) + PAGE_ZOOM_GAP_BELOW_BAR_PX,
-                )
-            }
-            _ => (12.0, DEFAULT_EXPANDED_CHROME_BOTTOM_Y),
-        };
-
-        let raw_x = f32::from(parent_bounds.origin.x) + anchor_x_logical;
-        let raw_y = f32::from(parent_bounds.origin.y) + anchor_y_logical;
-        let (clamped_x, clamped_y) = clamp_context_menu_origin(
-            raw_x,
-            raw_y,
-            popup_w,
-            popup_h,
-            f32::from(area_bounds.origin.x),
-            f32::from(area_bounds.origin.y),
-            f32::from(area_bounds.size.width),
-            f32::from(area_bounds.size.height),
-        );
-        let popup_bounds = bounds(
-            point(px(clamped_x), px(clamped_y)),
-            size(px(popup_w), px(popup_h)),
-        );
-
+    fn build_page_zoom_callbacks(window: &Window, cx: &Context<Self>) -> PageZoomCallbacks {
         let weak_out = cx.entity().downgrade();
         let on_zoom_out = Rc::new(move |app: &mut App| {
             let weak = weak_out.clone();
             app.spawn(async move |cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.step_active_tab_zoom(false, cx);
-                });
+                let _ = weak.update(cx, |this, cx| this.step_active_tab_zoom(false, cx));
             })
             .detach();
         });
@@ -348,9 +291,7 @@ impl VetraWindow {
         let on_zoom_in = Rc::new(move |app: &mut App| {
             let weak = weak_in.clone();
             app.spawn(async move |cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.step_active_tab_zoom(true, cx);
-                });
+                let _ = weak.update(cx, |this, cx| this.step_active_tab_zoom(true, cx));
             })
             .detach();
         });
@@ -358,9 +299,7 @@ impl VetraWindow {
         let on_reset = Rc::new(move |app: &mut App| {
             let weak = weak_reset.clone();
             app.spawn(async move |cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.reset_active_tab_zoom(cx);
-                });
+                let _ = weak.update(cx, Self::reset_active_tab_zoom);
             })
             .detach();
         });
@@ -389,12 +328,67 @@ impl VetraWindow {
             })
             .detach();
         });
+        PageZoomCallbacks {
+            zoom_out: on_zoom_out,
+            zoom_in: on_zoom_in,
+            reset: on_reset,
+            dismiss: on_dismiss,
+            shortcut: on_shortcut,
+        }
+    }
+
+    pub(super) fn open_page_zoom_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_web_tab_id() else {
+            return;
+        };
+        let (Some(origin), zoom_pct, default_pct, has_custom) = self.active_tab_zoom_snapshot()
+        else {
+            return;
+        };
+
+        self.dismiss_all_popup_menus(cx);
+
+        let parent_bounds = window.bounds();
+        let area_bounds = window.display(cx).map_or(parent_bounds, |d| d.bounds());
+        let popup_w = PAGE_ZOOM_POPUP_WIDTH_PX;
+        let popup_h = page_zoom_popup_height(self.is_anonymous);
+        let (anchor_left_logical, anchor_top_logical) = match (
+            *self.page_zoom.btn_bounds.borrow(),
+            self.address_bar_bounds_logical(),
+        ) {
+            (btn_opt, Some(bar_b)) => {
+                let anchor_b = btn_opt.unwrap_or(bar_b);
+                let right_edge = f32::from(anchor_b.origin.x + anchor_b.size.width);
+                (
+                    (right_edge - popup_w).max(f32::from(bar_b.origin.x)),
+                    f32::from(bar_b.origin.y + bar_b.size.height) + PAGE_ZOOM_GAP_BELOW_BAR_PX,
+                )
+            }
+            _ => (12.0, DEFAULT_EXPANDED_CHROME_BOTTOM_Y),
+        };
+
+        let (clamped_x, clamped_y) = clamp_context_menu_origin(
+            f32::from(parent_bounds.origin.x) + anchor_left_logical,
+            f32::from(parent_bounds.origin.y) + anchor_top_logical,
+            popup_w,
+            popup_h,
+            f32::from(area_bounds.origin.x),
+            f32::from(area_bounds.origin.y),
+            f32::from(area_bounds.size.width),
+            f32::from(area_bounds.size.height),
+        );
+        let popup_bounds = bounds(
+            point(px(clamped_x), px(clamped_y)),
+            size(px(popup_w), px(popup_h)),
+        );
+
+        let callbacks = Self::build_page_zoom_callbacks(window, cx);
 
         self.page_zoom.open_gen = self.page_zoom.open_gen.wrapping_add(1);
         let open_gen = self.page_zoom.open_gen;
         self.page_zoom.opening = true;
         self.page_zoom.displayed_tab = Some(tab_id);
-        self.page_zoom.displayed_origin = Some(origin.clone());
+        self.page_zoom.displayed_origin = Some(origin);
         self.bump_animation_pacing();
         cx.notify();
 
@@ -416,11 +410,11 @@ impl VetraWindow {
                         has_custom,
                         is_anonymous,
                         animations_enabled,
-                        on_zoom_out,
-                        on_zoom_in,
-                        on_reset,
-                        on_dismiss,
-                        on_shortcut,
+                        callbacks.zoom_out,
+                        callbacks.zoom_in,
+                        callbacks.reset,
+                        callbacks.dismiss,
+                        callbacks.shortcut,
                     )
                 })
             },
@@ -430,12 +424,47 @@ impl VetraWindow {
         let parent_scale = window.scale_factor();
         let anchor_screen_px = client_point_to_screen_px(
             parent_hwnd_raw,
-            anchor_x_logical,
-            anchor_y_logical,
+            anchor_left_logical,
+            anchor_top_logical,
             parent_scale,
         );
         let area_px = PopupAreaPx::from_logical_bounds(area_bounds, parent_scale);
 
+        Self::spawn_page_zoom_popup_present(
+            open_task,
+            tab_id,
+            open_gen,
+            parent_hwnd_raw,
+            parent_scale,
+            anchor_screen_px,
+            (clamped_x, clamped_y),
+            (popup_w, popup_h),
+            area_px,
+            animations_enabled,
+            bg_test,
+            cx,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards precomputed popup geometry, anchor, and open task to async presenter"
+    )]
+    fn spawn_page_zoom_popup_present(
+        open_task: gpui::Task<gpui::Result<WindowHandle<PageZoomPopupView>>>,
+        tab_id: TabId,
+        open_gen: u64,
+        parent_hwnd_raw: usize,
+        parent_scale: f32,
+        anchor_screen_px: Option<(i32, i32)>,
+        fallback_logical_origin: (f32, f32),
+        popup_size: (f32, f32),
+        area_px: PopupAreaPx,
+        animations_enabled: bool,
+        bg_test: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (popup_w, popup_h) = popup_size;
         cx.spawn(async move |this, cx| match open_task.await {
             Ok(handle) => {
                 let (popup_hwnd, sf) = handle
@@ -468,7 +497,7 @@ impl VetraWindow {
                     popup_hwnd,
                     style: PopupHwndStyle::OwnedFloatingPanel { parent_hwnd_raw },
                     anchor_screen_px,
-                    fallback_logical_origin: (clamped_x, clamped_y),
+                    fallback_logical_origin,
                     width_logical: popup_w,
                     height_logical: popup_h,
                     area_px,
@@ -477,9 +506,9 @@ impl VetraWindow {
                     animations_enabled,
                     background_test: bg_test,
                 };
-                let (final_tx, final_ty) = prepare_popup_hwnd_for_enter(&spec);
+                let (target_left_px, target_top_px) = prepare_popup_hwnd_for_enter(&spec);
                 let _ = handle.update(cx, |view, win, cx| {
-                    view.begin_enter(popup_hwnd, final_tx, final_ty, sf, cx);
+                    view.begin_enter(popup_hwnd, target_left_px, target_top_px, sf, cx);
                     win.refresh();
                 });
                 present_prepared_popup_hwnd(&spec);
@@ -508,7 +537,7 @@ impl VetraWindow {
             &mut self.page_zoom.hwnd,
             &mut self.page_zoom.closing_window,
             &mut self.page_zoom.closing_hwnd,
-            &mut self.active_popup_hwnds,
+            &mut self.close_confirm.active_popup_hwnds,
             immediate,
             self.settings.animations,
         );
@@ -522,7 +551,7 @@ impl VetraWindow {
                     let ch = view.page_zoom.closing_hwnd;
                     view.page_zoom.closing_hwnd = 0;
                     if ch != 0 {
-                        view.active_popup_hwnds.retain(|&h| h != ch);
+                        view.close_confirm.active_popup_hwnds.retain(|&h| h != ch);
                     }
                 }
             },
@@ -534,4 +563,14 @@ impl VetraWindow {
             cx,
         );
     }
+}
+
+type PageZoomShortcutCallback = Rc<dyn Fn(String, &mut App)>;
+
+struct PageZoomCallbacks {
+    zoom_out: Rc<dyn Fn(&mut App)>,
+    zoom_in: Rc<dyn Fn(&mut App)>,
+    reset: Rc<dyn Fn(&mut App)>,
+    dismiss: Rc<dyn Fn(&mut App)>,
+    shortcut: PageZoomShortcutCallback,
 }
