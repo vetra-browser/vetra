@@ -485,9 +485,9 @@ fn reload_ignore_cache_works_via_reload_button_context_menu_and_cef_shortcut() {
 #[test]
 fn tab_movement_and_new_window_shortcuts_intercept_in_cef() {
     use crate::common::describe_child_hwnds;
+    use crate::common::read_window_title;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowTextLengthW, GetWindowTextW, IsWindow, PostMessageW, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT,
+        IsWindow, PostMessageW, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT,
     };
 
     fn strip_ansi(raw: &str) -> String {
@@ -506,18 +506,6 @@ fn tab_movement_and_new_window_shortcuts_intercept_in_cef() {
             }
         }
         out
-    }
-
-    fn read_window_title(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
-        unsafe {
-            let len = GetWindowTextLengthW(hwnd);
-            if len <= 0 {
-                return String::new();
-            }
-            let mut buf = vec![0u16; (len as usize) + 1];
-            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-            String::from_utf16_lossy(&buf[..copied.max(0) as usize])
-        }
     }
 
     let _live_guard = lock_live_smoke();

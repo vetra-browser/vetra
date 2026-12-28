@@ -987,3 +987,92 @@ pub fn run_smoke_ext(
 
     (!exited_early, stdout, stderr)
 }
+
+#[cfg(target_os = "windows")]
+pub fn post_vk_key(hwnd: windows_sys::Win32::Foundation::HWND, vk: u16) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MAPVK_VK_TO_VSC, MapVirtualKeyW, VK_DOWN, VK_LEFT, VK_RIGHT, VK_UP,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_KEYUP};
+
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
+    let ext = if matches!(vk, VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN) {
+        0x0100_0000u32
+    } else {
+        0
+    };
+    let down_lparam = (1u32 | (scan << 16) | ext) as isize;
+    let up_lparam = (0xC000_0001u32 | (scan << 16) | ext) as isize;
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_KEYDOWN, vk as usize, down_lparam);
+        let _ = PostMessageW(hwnd, WM_KEYUP, vk as usize, up_lparam);
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn switch_window_to_english_keyboard_layout(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_INPUTLANGCHANGEREQUEST};
+
+    const US_ENGLISH_HKL: isize = 0x0409_0409;
+    const LANG_ENGLISH_PRIMARY: usize = 0x09;
+
+    unsafe {
+        let mut hkl = US_ENGLISH_HKL;
+        let count = GetKeyboardLayoutList(0, std::ptr::null_mut());
+        if count > 0 {
+            let mut list = vec![std::ptr::null_mut(); count as usize];
+            let got = GetKeyboardLayoutList(count, list.as_mut_ptr());
+            if got > 0 {
+                let layouts = &list[..got as usize];
+                if let Some(&exact) = layouts.iter().find(|&&l| (l as isize) == US_ENGLISH_HKL) {
+                    hkl = exact as isize;
+                } else if let Some(&english) = layouts
+                    .iter()
+                    .find(|&&l| ((l as usize) & 0x3FF) == LANG_ENGLISH_PRIMARY)
+                {
+                    hkl = english as isize;
+                }
+            }
+        }
+        let _ = SendMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, hkl);
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn post_ascii_text(hwnd: windows_sys::Win32::Foundation::HWND, text: &str) {
+    for ch in text.bytes() {
+        let vk = ch.to_ascii_uppercase() as u16;
+        post_vk_key(hwnd, vk);
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn child_window_rect_in_parent(
+    parent: windows_sys::Win32::Foundation::HWND,
+    child: windows_sys::Win32::Foundation::HWND,
+) -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe {
+        if GetWindowRect(child, &mut rc) == 0 {
+            return None;
+        }
+        let mut pt = POINT {
+            x: rc.left,
+            y: rc.top,
+        };
+        if ScreenToClient(parent, &mut pt) == 0 {
+            return None;
+        }
+        Some((pt.x, pt.y, rc.right - rc.left, rc.bottom - rc.top))
+    }
+}

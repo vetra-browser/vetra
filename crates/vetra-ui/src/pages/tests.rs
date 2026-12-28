@@ -952,40 +952,10 @@ fn settings_search_finds_address_bar_section_and_autocomplete_toggles() {
 fn downloads_page_renders_and_dispatches_filter_header_and_card_actions(
     cx: &mut gpui::TestAppContext,
 ) {
-    use gpui::{Context, Modifiers, Render, Window, px, size};
+    use crate::test_support::{click_selector, sample_download_record as make_record};
+    use gpui::{Context, Render, Window, px, size};
     use std::cell::Cell;
     use vetra_core::{DownloadFilter, DownloadId, DownloadRecord, DownloadState};
-
-    fn make_record(id: u64, filename: &str, state: DownloadState) -> DownloadRecord {
-        DownloadRecord {
-            id: DownloadId(id),
-            url: format!("https://example.com/{filename}"),
-            original_url: format!("https://example.com/{filename}"),
-            filename: filename.to_string(),
-            full_path: std::path::PathBuf::new(),
-            mime_type: "application/octet-stream".to_string(),
-            total_bytes: 4096,
-            received_bytes: if state == DownloadState::Completed {
-                4096
-            } else {
-                1024
-            },
-            current_speed_bps: if state == DownloadState::InProgress {
-                512
-            } else {
-                0
-            },
-            state,
-            started_at_ms: 1_700_000_000_000,
-            finished_at_ms: if state.is_finished() {
-                Some(1_700_000_005_000)
-            } else {
-                None
-            },
-            opened_or_acknowledged: false,
-            can_resume: state == DownloadState::Paused,
-        }
-    }
 
     struct DownloadsPageHarness {
         filter: DownloadFilter,
@@ -1129,11 +1099,7 @@ fn downloads_page_renders_and_dispatches_filter_header_and_card_actions(
         "dl-page-resume:5",
         "dl-page-retry:6",
     ] {
-        let bounds = vcx
-            .debug_bounds(sel)
-            .unwrap_or_else(|| panic!("expected downloads page element {sel:?}"));
-        vcx.simulate_click(bounds.center(), Modifiers::default());
-        vcx.run_until_parked();
+        click_selector(vcx, sel);
     }
 
     assert_eq!(opened_folder.get(), 1);

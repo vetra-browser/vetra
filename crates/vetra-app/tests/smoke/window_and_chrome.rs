@@ -1194,36 +1194,8 @@ vetra.log("smoke-overflow-collapsed-back");
 #[cfg(all(feature = "cef", target_os = "windows"))]
 #[test]
 fn toolbar_customize_mode_keeps_cef_viewport_stationary() {
-    use windows_sys::Win32::Foundation::{POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, IsWindow, PostMessageW, WM_PAINT,
-    };
-
-    fn child_rect_in_parent(
-        parent: windows_sys::Win32::Foundation::HWND,
-        child: windows_sys::Win32::Foundation::HWND,
-    ) -> Option<(i32, i32, i32, i32)> {
-        let mut rc = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        unsafe {
-            if GetWindowRect(child, &mut rc) == 0 {
-                return None;
-            }
-            let mut pt = POINT {
-                x: rc.left,
-                y: rc.top,
-            };
-            if ScreenToClient(parent, &mut pt) == 0 {
-                return None;
-            }
-            Some((pt.x, pt.y, rc.right - rc.left, rc.bottom - rc.top))
-        }
-    }
+    use crate::common::child_window_rect_in_parent as child_rect_in_parent;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_PAINT};
 
     let _live_guard = lock_live_smoke();
     let work_dir = SmokeWorkDir::new("customize-viewport-steady");

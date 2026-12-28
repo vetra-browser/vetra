@@ -6,6 +6,8 @@ mod pages;
 mod platform;
 pub mod style_bridge;
 mod tab_layout;
+#[cfg(test)]
+pub(crate) mod test_support;
 mod text_input;
 mod toolbar_drag;
 pub mod widgets;
