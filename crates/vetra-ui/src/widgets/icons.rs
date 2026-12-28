@@ -57,6 +57,8 @@ pub enum IconGlyph {
     ExternalLink,
     ZoomIn,
     ZoomOut,
+    AppWindow,
+    LogOut,
 }
 
 impl IconGlyph {
@@ -108,6 +110,8 @@ impl IconGlyph {
         Self::ExternalLink,
         Self::ZoomIn,
         Self::ZoomOut,
+        Self::AppWindow,
+        Self::LogOut,
     ];
 
     pub const fn cache_key(self) -> &'static str {
@@ -159,6 +163,8 @@ impl IconGlyph {
             Self::ExternalLink => "vetra://icons/external-link.svg",
             Self::ZoomIn => "vetra://icons/zoom-in.svg",
             Self::ZoomOut => "vetra://icons/zoom-out.svg",
+            Self::AppWindow => "vetra://icons/app-window.svg",
+            Self::LogOut => "vetra://icons/log-out.svg",
         }
     }
 
@@ -211,6 +217,8 @@ impl IconGlyph {
             Self::ExternalLink => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>"##,
             Self::ZoomIn => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="11" x2="11" y1="8" y2="14"/><line x1="8" x2="14" y1="11" y2="11"/></svg>"##,
             Self::ZoomOut => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="8" x2="14" y1="11" y2="11"/></svg>"##,
+            Self::AppWindow => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 4v4"/><path d="M2 8h20"/><path d="M6 4v4"/></svg>"##,
+            Self::LogOut => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>"##,
         }
     }
 }

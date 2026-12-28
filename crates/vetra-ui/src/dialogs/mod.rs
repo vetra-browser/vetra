@@ -90,6 +90,91 @@ mod tests {
     }
 
     #[test]
+    fn main_menu_assigns_distinct_leading_icons_to_every_row_and_reserves_zoom_gutter() {
+        use super::menus::{
+            MAIN_MENU_HAS_LEADING_ICONS, MainMenuActionRow, build_main_menu_item,
+            compute_main_menu_zoom_row_width, main_menu_zoom_icon,
+        };
+        use crate::widgets::{
+            IconGlyph, MENU_ITEM_GAP_PX, MENU_ITEM_HORIZONTAL_PADDING_PX,
+            MENU_ITEM_LEADING_SLOT_PX, MENU_POPUP_BORDER_PX, MENU_POPUP_PADDING_PX, UiPalette,
+            menu_should_reserve_leading_slot,
+        };
+        use std::collections::HashSet;
+
+        const {
+            assert!(
+                MAIN_MENU_HAS_LEADING_ICONS,
+                "measure_main_menu_width must reserve the leading icon gutter"
+            );
+        }
+        assert_eq!(
+            main_menu_zoom_icon(),
+            Some(IconGlyph::Search),
+            "Zoom row must display a leading magnifying-glass icon aligned with sibling items"
+        );
+
+        let palette = UiPalette::dark();
+        let default_items: Vec<_> = MainMenuActionRow::ALL
+            .into_iter()
+            .map(|row| build_main_menu_item(row, "id", "Label", None, false, palette))
+            .collect();
+        assert!(menu_should_reserve_leading_slot(&default_items));
+
+        let expected_default = [
+            IconGlyph::AppWindow,
+            IconGlyph::HatGlasses,
+            IconGlyph::SlidersHorizontal,
+            IconGlyph::History,
+            IconGlyph::Settings,
+            IconGlyph::Info,
+            IconGlyph::Close,
+            IconGlyph::RotateCw,
+            IconGlyph::LogOut,
+        ];
+        let actual_default: Vec<_> = default_items
+            .iter()
+            .map(|item| {
+                item.leading_icon()
+                    .expect("every main-menu action row must carry a leading icon")
+            })
+            .collect();
+        assert_eq!(actual_default, expected_default);
+
+        let mut all_ten_icons: HashSet<IconGlyph> = actual_default.into_iter().collect();
+        all_ten_icons.insert(main_menu_zoom_icon().unwrap());
+        assert_eq!(
+            all_ten_icons.len(),
+            10,
+            "all 10 rows of the main menu (9 items + Zoom) must have distinct leading icons"
+        );
+
+        let customizing_item = build_main_menu_item(
+            MainMenuActionRow::CustomizeToolbar,
+            "menu-customize-toolbar",
+            "Done",
+            None,
+            true,
+            palette,
+        );
+        assert_eq!(customizing_item.leading_icon(), Some(IconGlyph::Check));
+
+        // Zoom row width must include leading icon slot (14px) + gap (8px) = 22px.
+        let zoom_label_w = 56.0_f32;
+        let expected_zoom_w = MENU_ITEM_LEADING_SLOT_PX
+            + MENU_ITEM_GAP_PX
+            + zoom_label_w
+            + 18.0
+            + 102.0
+            + 2.0
+                * (MENU_POPUP_BORDER_PX + MENU_POPUP_PADDING_PX + MENU_ITEM_HORIZONTAL_PADDING_PX);
+        assert_eq!(
+            compute_main_menu_zoom_row_width(zoom_label_w),
+            expected_zoom_w
+        );
+    }
+
+    #[test]
     fn page_zoom_and_blocked_popups_dimensions_match_headerless_layout() {
         assert_eq!(super::PAGE_ZOOM_POPUP_WIDTH_PX, 252.0);
         // 2px border + 20px vertical padding + 32px controls = 54px

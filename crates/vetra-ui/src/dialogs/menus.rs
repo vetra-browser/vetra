@@ -12,15 +12,105 @@ use vetra_core::{
 use super::popup_motion::{PopupAppCallback, PopupWindowMotion};
 use crate::motion::{InteractiveMotion, apply_press_tint, effects_fast_spring, lerp_optional_hsla};
 use crate::widgets::{
-    IconButton, IconGlyph, MENU_DIVIDER_HEIGHT_PX, MENU_DIVIDER_MARGIN_Y_PX, MENU_ITEM_HEIGHT_PX,
-    MENU_POPUP_BORDER_PX, MENU_POPUP_DEFAULT_MAX_WIDTH, MENU_POPUP_PADDING_PX, MenuItem,
-    MenuItemSubtitle, MenuRowMeasure, PopupShell, UiPalette, measure_menu_popup_width,
-    measure_menu_popup_width_with_submenus, measure_menu_rows_width, menu_popup_height,
-    menu_popup_height_with_two_line, sync_window_hover_state,
+    IconButton, IconGlyph, MENU_DIVIDER_HEIGHT_PX, MENU_DIVIDER_MARGIN_Y_PX, MENU_ITEM_GAP_PX,
+    MENU_ITEM_HEIGHT_PX, MENU_ITEM_HORIZONTAL_PADDING_PX, MENU_ITEM_ICON_SIZE_PX,
+    MENU_ITEM_LEADING_SLOT_PX, MENU_POPUP_BORDER_PX, MENU_POPUP_DEFAULT_MAX_WIDTH,
+    MENU_POPUP_PADDING_PX, MenuItem, MenuItemSubtitle, MenuRowMeasure, PopupShell, UiLabel,
+    UiPalette, VectorIcon, measure_menu_popup_width, measure_menu_popup_width_with_submenus,
+    measure_menu_rows_width, menu_popup_height, menu_popup_height_with_two_line,
+    sync_window_hover_state,
 };
 
 pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(10, 4);
 pub const MENU_POPUP_SLIDE_OFFSET_PX: f32 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainMenuActionRow {
+    NewWindow,
+    NewAnonymousWindow,
+    CustomizeToolbar,
+    History,
+    Settings,
+    About,
+    CloseWindow,
+    Restart,
+    Exit,
+}
+
+impl MainMenuActionRow {
+    #[cfg(test)]
+    pub const ALL: [Self; 9] = [
+        Self::NewWindow,
+        Self::NewAnonymousWindow,
+        Self::CustomizeToolbar,
+        Self::History,
+        Self::Settings,
+        Self::About,
+        Self::CloseWindow,
+        Self::Restart,
+        Self::Exit,
+    ];
+
+    pub const fn icon(self, customizing_toolbar: bool) -> IconGlyph {
+        match self {
+            Self::NewWindow => IconGlyph::AppWindow,
+            Self::NewAnonymousWindow => IconGlyph::HatGlasses,
+            Self::CustomizeToolbar => {
+                if customizing_toolbar {
+                    IconGlyph::Check
+                } else {
+                    IconGlyph::SlidersHorizontal
+                }
+            }
+            Self::History => IconGlyph::History,
+            Self::Settings => IconGlyph::Settings,
+            Self::About => IconGlyph::Info,
+            Self::CloseWindow => IconGlyph::Close,
+            Self::Restart => IconGlyph::RotateCw,
+            Self::Exit => IconGlyph::LogOut,
+        }
+    }
+}
+
+pub(crate) const MAIN_MENU_HAS_LEADING_ICONS: bool = true;
+
+pub(crate) const fn main_menu_zoom_icon() -> Option<IconGlyph> {
+    Some(IconGlyph::Search)
+}
+
+pub(crate) fn build_main_menu_item(
+    row: MainMenuActionRow,
+    id: &'static str,
+    label: &'static str,
+    hint: Option<&SharedString>,
+    customizing_toolbar: bool,
+    palette: UiPalette,
+) -> MenuItem {
+    let mut item = MenuItem::new(id, label)
+        .palette(palette)
+        .icon(row.icon(customizing_toolbar));
+    if let Some(h) = hint {
+        item = item.hint(h.clone());
+    }
+    item
+}
+
+pub(crate) fn compute_main_menu_zoom_row_width(zoom_label_w: f32) -> f32 {
+    // Zoom controls width: 22px minus + 4px + 50px pill + 4px + 22px plus = 102px,
+    // + 18px gap + leading icon slot (14px + 8px) + 2*(border+pad+10).
+    let leading_px = if main_menu_zoom_icon().is_some() {
+        MENU_ITEM_LEADING_SLOT_PX + MENU_ITEM_GAP_PX
+    } else {
+        0.0
+    };
+    (leading_px
+        + zoom_label_w
+        + 18.0
+        + 102.0
+        + 2.0 * (MENU_POPUP_BORDER_PX + MENU_POPUP_PADDING_PX + MENU_ITEM_HORIZONTAL_PADDING_PX))
+        .ceil()
+        .min(MENU_POPUP_DEFAULT_MAX_WIDTH)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MenuZoomState {
@@ -71,7 +161,12 @@ pub fn measure_main_menu_width(
         (strings.menu_restart, restart_hint),
         (strings.menu_exit, exit_hint),
     ];
-    let base_w = measure_menu_popup_width(&rows, false, MENU_POPUP_DEFAULT_MAX_WIDTH, window);
+    let base_w = measure_menu_popup_width(
+        &rows,
+        MAIN_MENU_HAS_LEADING_ICONS,
+        MENU_POPUP_DEFAULT_MAX_WIDTH,
+        window,
+    );
     let text_style = window.text_style();
     let zoom_label: SharedString = strings.menu_zoom.into();
     let zoom_run = TextRun {
@@ -89,11 +184,7 @@ pub fn measure_main_menu_width(
             .width,
     )
     .ceil();
-    // Zoom controls width: 22px minus + 4px + 50px pill + 4px + 22px plus = 102px, + 18px gap + 2*(border+pad+10).
-    let zoom_row_w =
-        (zoom_label_w + 18.0 + 102.0 + 2.0 * (MENU_POPUP_BORDER_PX + MENU_POPUP_PADDING_PX + 10.0))
-            .ceil()
-            .min(MENU_POPUP_DEFAULT_MAX_WIDTH);
+    let zoom_row_w = compute_main_menu_zoom_row_width(zoom_label_w);
     base_w.max(zoom_row_w)
 }
 
@@ -470,59 +561,78 @@ impl MenuPopupView {
         .hover_spring(Some(effects_fast_spring()))
         .disabled(!can_reset);
 
-        div()
+        let label_fg = if can_zoom {
+            p.text_primary
+        } else {
+            p.text_muted
+        };
+        let mut row = div()
             .id("menu-zoom-row")
             .w_full()
             .h(px(MENU_ITEM_HEIGHT_PX))
-            .px(px(10.0))
+            .px(px(MENU_ITEM_HORIZONTAL_PADDING_PX))
             .flex()
+            .flex_row()
             .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
+            .gap(px(MENU_ITEM_GAP_PX));
+
+        if let Some(zoom_glyph) = main_menu_zoom_icon() {
+            row = row.child(
                 div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_size(px(13.0))
-                    .text_color(if can_zoom {
-                        p.text_primary
-                    } else {
-                        p.text_muted
-                    })
-                    .when(!can_zoom, |el| el.opacity(0.55))
-                    .truncate()
-                    .child(strings.menu_zoom),
-            )
-            .child(
-                div()
+                    .w(px(MENU_ITEM_LEADING_SLOT_PX))
+                    .h(px(MENU_ITEM_LEADING_SLOT_PX))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        IconButton::new("menu-zoom-out", IconGlyph::Minus)
-                            .palette(p)
-                            .box_size(22.0)
-                            .icon_size(12.5)
-                            .ghost()
-                            .disabled(!can_out)
-                            .on_click(cx.listener(move |_this, _, _win, cx| {
-                                on_out(cx);
-                            })),
-                    )
-                    .child(pct_pill)
-                    .child(
-                        IconButton::new("menu-zoom-in", IconGlyph::Plus)
-                            .palette(p)
-                            .box_size(22.0)
-                            .icon_size(12.5)
-                            .ghost()
-                            .disabled(!can_in)
-                            .on_click(cx.listener(move |_this, _, _win, cx| {
-                                on_in(cx);
-                            })),
-                    ),
-            )
+                    .justify_center()
+                    .text_color(label_fg)
+                    .when(!can_zoom, |el| el.opacity(0.55))
+                    .child(VectorIcon::new(zoom_glyph).size(MENU_ITEM_ICON_SIZE_PX)),
+            );
+        }
+
+        row.child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .line_height(px(18.0))
+                .text_color(label_fg)
+                .when(!can_zoom, |el| el.opacity(0.55))
+                .truncate()
+                .child(UiLabel::new(strings.menu_zoom)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .ml(px(2.0))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    IconButton::new("menu-zoom-out", IconGlyph::Minus)
+                        .palette(p)
+                        .box_size(22.0)
+                        .icon_size(12.5)
+                        .ghost()
+                        .disabled(!can_out)
+                        .on_click(cx.listener(move |_this, _, _win, cx| {
+                            on_out(cx);
+                        })),
+                )
+                .child(pct_pill)
+                .child(
+                    IconButton::new("menu-zoom-in", IconGlyph::Plus)
+                        .palette(p)
+                        .box_size(22.0)
+                        .icon_size(12.5)
+                        .ghost()
+                        .disabled(!can_in)
+                        .on_click(cx.listener(move |_this, _, _win, cx| {
+                            on_in(cx);
+                        })),
+                ),
+        )
     }
 }
 
@@ -549,68 +659,105 @@ impl Render for MenuPopupView {
         } else {
             strings.menu_customize_toolbar
         };
-        let mut new_window_item = MenuItem::new("menu-new-window", strings.menu_new_window)
-            .palette(p)
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                this.dispatch_terminal(&on_new_window, cx);
-            }));
-        if let Some(ref hint) = self.new_window_hint {
-            new_window_item = new_window_item.hint(hint.clone());
-        }
-        let mut new_anonymous_window_item = MenuItem::new(
+        let new_window_item = build_main_menu_item(
+            MainMenuActionRow::NewWindow,
+            "menu-new-window",
+            strings.menu_new_window,
+            self.new_window_hint.as_ref(),
+            self.customizing_toolbar,
+            p,
+        )
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            this.dispatch_terminal(&on_new_window, cx);
+        }));
+        let new_anonymous_window_item = build_main_menu_item(
+            MainMenuActionRow::NewAnonymousWindow,
             "menu-new-anonymous-window",
             strings.menu_new_anonymous_window,
+            self.new_anonymous_window_hint.as_ref(),
+            self.customizing_toolbar,
+            p,
         )
-        .palette(p)
         .on_click(cx.listener(move |this, _, _window, cx| {
             this.dispatch_terminal(&on_new_anonymous_window, cx);
         }));
-        if let Some(ref hint) = self.new_anonymous_window_hint {
-            new_anonymous_window_item = new_anonymous_window_item.hint(hint.clone());
-        }
-        let mut history_item = MenuItem::new("menu-history", strings.menu_history)
-            .palette(p)
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                this.dispatch_terminal(&on_history, cx);
-            }));
-        if let Some(ref hint) = self.history_hint {
-            history_item = history_item.hint(hint.clone());
-        }
-        let mut settings_item = MenuItem::new("menu-settings", strings.menu_settings)
-            .palette(p)
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                this.dispatch_terminal(&on_settings, cx);
-            }));
-        if let Some(ref hint) = self.settings_hint {
-            settings_item = settings_item.hint(hint.clone());
-        }
-
-        let mut close_window_item = MenuItem::new("menu-close-window", strings.menu_close_window)
-            .palette(p)
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                this.dispatch_terminal(&on_close_window, cx);
-            }));
-        if let Some(ref hint) = self.close_window_hint {
-            close_window_item = close_window_item.hint(hint.clone());
-        }
-
-        let mut restart_item = MenuItem::new("menu-restart", strings.menu_restart)
-            .palette(p)
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                this.dispatch_terminal(&on_restart, cx);
-            }));
-        if let Some(ref hint) = self.restart_hint {
-            restart_item = restart_item.hint(hint.clone());
-        }
-
-        let mut exit_item = MenuItem::new("menu-exit", strings.menu_exit)
-            .palette(p)
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                this.dispatch_terminal(&on_exit, cx);
-            }));
-        if let Some(ref hint) = self.exit_hint {
-            exit_item = exit_item.hint(hint.clone());
-        }
+        let customize_item = build_main_menu_item(
+            MainMenuActionRow::CustomizeToolbar,
+            "menu-customize-toolbar",
+            customize_label,
+            None,
+            self.customizing_toolbar,
+            p,
+        )
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            this.dispatch_terminal(&on_customize, cx);
+        }));
+        let history_item = build_main_menu_item(
+            MainMenuActionRow::History,
+            "menu-history",
+            strings.menu_history,
+            self.history_hint.as_ref(),
+            self.customizing_toolbar,
+            p,
+        )
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            this.dispatch_terminal(&on_history, cx);
+        }));
+        let settings_item = build_main_menu_item(
+            MainMenuActionRow::Settings,
+            "menu-settings",
+            strings.menu_settings,
+            self.settings_hint.as_ref(),
+            self.customizing_toolbar,
+            p,
+        )
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            this.dispatch_terminal(&on_settings, cx);
+        }));
+        let about_item = build_main_menu_item(
+            MainMenuActionRow::About,
+            "menu-about",
+            strings.menu_about,
+            None,
+            self.customizing_toolbar,
+            p,
+        )
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            this.dispatch_terminal(&on_about, cx);
+        }));
+        let close_window_item = build_main_menu_item(
+            MainMenuActionRow::CloseWindow,
+            "menu-close-window",
+            strings.menu_close_window,
+            self.close_window_hint.as_ref(),
+            self.customizing_toolbar,
+            p,
+        )
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            this.dispatch_terminal(&on_close_window, cx);
+        }));
+        let restart_item = build_main_menu_item(
+            MainMenuActionRow::Restart,
+            "menu-restart",
+            strings.menu_restart,
+            self.restart_hint.as_ref(),
+            self.customizing_toolbar,
+            p,
+        )
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            this.dispatch_terminal(&on_restart, cx);
+        }));
+        let exit_item = build_main_menu_item(
+            MainMenuActionRow::Exit,
+            "menu-exit",
+            strings.menu_exit,
+            self.exit_hint.as_ref(),
+            self.customizing_toolbar,
+            p,
+        )
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            this.dispatch_terminal(&on_exit, cx);
+        }));
 
         div().size_full().opacity(opacity).child(
             PopupShell::new(self.focus_handle.clone())
@@ -628,23 +775,11 @@ impl Render for MenuPopupView {
                 .divider()
                 .child(self.render_zoom_row(cx))
                 .divider()
-                .item(
-                    MenuItem::new("menu-customize-toolbar", customize_label)
-                        .palette(p)
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.dispatch_terminal(&on_customize, cx);
-                        })),
-                )
+                .item(customize_item)
                 .divider()
                 .item(history_item)
                 .item(settings_item)
-                .item(
-                    MenuItem::new("menu-about", strings.menu_about)
-                        .palette(p)
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.dispatch_terminal(&on_about, cx);
-                        })),
-                )
+                .item(about_item)
                 .divider()
                 .item(close_window_item)
                 .item(restart_item)

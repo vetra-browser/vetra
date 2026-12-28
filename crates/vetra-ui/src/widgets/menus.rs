@@ -19,9 +19,10 @@ use crate::motion::{
     m3_emphasized_decelerate,
 };
 
-const MENU_ITEM_LEADING_SLOT_PX: f32 = 14.0;
-const MENU_ITEM_HORIZONTAL_PADDING_PX: f32 = 10.0;
-const MENU_ITEM_GAP_PX: f32 = 8.0;
+pub const MENU_ITEM_LEADING_SLOT_PX: f32 = 14.0;
+pub const MENU_ITEM_ICON_SIZE_PX: f32 = 13.0;
+pub const MENU_ITEM_HORIZONTAL_PADDING_PX: f32 = 10.0;
+pub const MENU_ITEM_GAP_PX: f32 = 8.0;
 const MENU_ITEM_LABEL_TEXT_SIZE_PX: f32 = 13.0;
 const MENU_ITEM_HINT_TEXT_SIZE_PX: f32 = 11.0;
 const MENU_ITEM_HINT_MIN_GAP_PX: f32 = 24.0;
@@ -356,6 +357,14 @@ impl MenuItem {
         self.leading.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn leading_icon(&self) -> Option<IconGlyph> {
+        match self.leading {
+            Some(MenuItemLeading::Icon(glyph)) => Some(glyph),
+            _ => None,
+        }
+    }
+
     pub fn reserve_leading_slot(mut self, reserve: bool) -> Self {
         self.reserve_leading_slot = reserve;
         self
@@ -489,7 +498,7 @@ impl RenderOnce for MenuItem {
                     .justify_center();
                 match leading.clone() {
                     Some(MenuItemLeading::Icon(glyph)) => {
-                        slot = slot.child(VectorIcon::new(glyph).size(13.0));
+                        slot = slot.child(VectorIcon::new(glyph).size(MENU_ITEM_ICON_SIZE_PX));
                     }
                     Some(MenuItemLeading::Image(image)) => {
                         slot = slot.child(
@@ -500,7 +509,8 @@ impl RenderOnce for MenuItem {
                         );
                     }
                     Some(MenuItemLeading::Check(true)) => {
-                        slot = slot.child(VectorIcon::new(IconGlyph::Check).size(13.0));
+                        slot = slot
+                            .child(VectorIcon::new(IconGlyph::Check).size(MENU_ITEM_ICON_SIZE_PX));
                     }
                     Some(MenuItemLeading::Check(false)) | None => {}
                 }

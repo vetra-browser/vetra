@@ -130,6 +130,8 @@ fn palette_inherits_solid_colors_from_stylesheet_and_keeps_accent_for_gradients(
 fn all_vector_icon_svgs_parse_and_rasterize_cleanly() {
     assert!(IconGlyph::ALL.contains(&IconGlyph::ChevronDown));
     assert!(IconGlyph::ALL.contains(&IconGlyph::ChevronUp));
+    assert!(IconGlyph::ALL.contains(&IconGlyph::AppWindow));
+    assert!(IconGlyph::ALL.contains(&IconGlyph::LogOut));
     let renderer = gpui::SvgRenderer::new(std::sync::Arc::new(()));
     let mut seen_keys = std::collections::HashSet::new();
 
