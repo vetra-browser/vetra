@@ -517,6 +517,10 @@ impl VetraWindow {
             self.engine
                 .set_defer_background_tab_media(self.settings.defer_background_tab_media);
         }
+        self.engine.set_download_preferences(
+            self.settings.downloads_dir.clone(),
+            self.settings.ask_where_to_save_downloads,
+        );
 
         if animations_changed {
             if !self.settings.animations {
@@ -552,6 +556,9 @@ impl VetraWindow {
             self.state.set_language(language);
             if let Some(menu) = self.menu_window {
                 let _ = menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+            }
+            if let Some(dl) = self.downloads_window {
+                let _ = dl.update(cx, |view, _win, cx| view.set_language(language, cx));
             }
             if let Some(tab_menu) = self.tab_context_menu_window {
                 let _ = tab_menu.update(cx, |view, _win, cx| view.set_language(language, cx));

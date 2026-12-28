@@ -237,6 +237,9 @@ pub struct SettingsPageData {
     pub unload_background_tabs_on_startup: bool,
     pub defer_background_tab_media: bool,
     pub history_retention: HistoryRetention,
+    pub downloads_dir_display: String,
+    pub downloads_dir_is_custom: bool,
+    pub ask_where_to_save_downloads: bool,
     pub auto_load_unloaded_tabs: bool,
     pub idle_unload_timeout: IdleUnloadTimeout,
     pub alt_click_toggle_tab_load: bool,
@@ -304,6 +307,9 @@ pub struct SettingsPageActions {
     pub on_toggle_history_retention_select: ClickHandler,
     pub on_dismiss_history_retention_select: SelectDismissHandler,
     pub on_select_history_retention: HistoryRetentionSelectHandler,
+    pub on_choose_downloads_dir: ClickHandler,
+    pub on_reset_downloads_dir: ClickHandler,
+    pub on_toggle_ask_where_to_save_downloads: ClickHandler,
     pub on_toggle_auto_load_unloaded: ClickHandler,
     pub on_toggle_idle_unload_select: ClickHandler,
     pub on_dismiss_idle_unload_select: SelectDismissHandler,
@@ -379,6 +385,7 @@ fn build_shortcut_action_row(
         action.title(language),
     )
     .recording_active(is_recording_row)
+    .remove_tooltip(s.tooltip_remove)
     .palette(palette);
 
     if assigned.is_empty() {
@@ -457,6 +464,7 @@ fn build_shortcut_action_row(
                 .box_size(28.0)
                 .icon_size(13.0)
                 .palette(palette)
+                .tooltip(s.tooltip_add_shortcut)
                 .on_click(move |_, window, cx| {
                     if is_recording_any_append {
                         cb_cancel_add(window, cx);
@@ -478,9 +486,11 @@ fn build_shortcut_action_row(
             move || {
                 IconButton::new(reset_btn_id, IconGlyph::RotateCw)
                     .ghost()
+                    .danger_on_hover()
                     .box_size(28.0)
                     .icon_size(13.0)
                     .palette(palette)
+                    .tooltip(s.settings_downloads_folder_reset)
                     .on_click(move |_, window, cx| cb_reset(&action, window, cx))
             },
         )
@@ -600,6 +610,7 @@ fn build_link_click_action_row(
         action.title(language),
     )
     .recording_active(is_selecting_row)
+    .remove_tooltip(s.tooltip_remove)
     .palette(palette);
 
     if assigned.is_empty() {
@@ -674,6 +685,7 @@ fn build_link_click_action_row(
                     .icon_size(13.0)
                     .active(is_add_open)
                     .palette(palette)
+                    .tooltip(s.tooltip_add_gesture)
                     .on_click(move |_, window, cx| cb_add(&(action, None), window, cx));
                 if let Some(dd) = add_dropdown {
                     div()
@@ -705,9 +717,11 @@ fn build_link_click_action_row(
             move || {
                 IconButton::new(reset_btn_id, IconGlyph::RotateCw)
                     .ghost()
+                    .danger_on_hover()
                     .box_size(28.0)
                     .icon_size(13.0)
                     .palette(palette)
+                    .tooltip(s.settings_downloads_folder_reset)
                     .on_click(move |_, window, cx| cb_reset(&action, window, cx))
             },
         )
@@ -816,6 +830,9 @@ pub fn render_settings_page(
         unload_background_tabs_on_startup,
         defer_background_tab_media,
         history_retention,
+        downloads_dir_display,
+        downloads_dir_is_custom,
+        ask_where_to_save_downloads,
         auto_load_unloaded_tabs,
         idle_unload_timeout,
         alt_click_toggle_tab_load,
@@ -882,6 +899,9 @@ pub fn render_settings_page(
         on_toggle_history_retention_select,
         on_dismiss_history_retention_select,
         on_select_history_retention,
+        on_choose_downloads_dir,
+        on_reset_downloads_dir,
+        on_toggle_ask_where_to_save_downloads,
         on_toggle_auto_load_unloaded,
         on_toggle_idle_unload_select,
         on_dismiss_idle_unload_select,
@@ -1061,6 +1081,8 @@ pub fn render_settings_page(
                 general_animations: active_section == SettingsSection::General,
                 general_system_frame: active_section == SettingsSection::General,
                 general_history_retention: active_section == SettingsSection::General,
+                general_downloads_folder: active_section == SettingsSection::General,
+                general_downloads_ask: active_section == SettingsSection::General,
                 general_file: active_section == SettingsSection::General,
                 search_engine_ids: if active_section == SettingsSection::Search {
                     search_engines
@@ -1263,6 +1285,78 @@ pub fn render_settings_page(
                                     )
                                     .description(s.settings_history_retention_description)
                                     .palette(palette),
+                                )
+                            },
+                        )
+                        .fast(true),
+                    )
+                    .child(
+                        AnimatedCollapse::new(
+                            "search-row-downloads-folder",
+                            matches.general_downloads_folder,
+                            move || {
+                                let controls = div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .child(
+                                        Button::new(
+                                            "setting-downloads-folder-choose",
+                                            s.settings_downloads_folder_choose,
+                                        )
+                                        .size(ButtonSize::Lg)
+                                        .icon(IconGlyph::FolderOpen)
+                                        .palette(palette)
+                                        .on_click(on_choose_downloads_dir),
+                                    )
+                                    .child(
+                                        AnimatedHorizontalReveal::new(
+                                            "setting-downloads-folder-reset-reveal",
+                                            downloads_dir_is_custom,
+                                            move || {
+                                                IconButton::new(
+                                                    "setting-downloads-folder-reset",
+                                                    IconGlyph::RotateCw,
+                                                )
+                                                .ghost()
+                                                .danger_on_hover()
+                                                .box_size(34.0)
+                                                .icon_size(14.0)
+                                                .palette(palette)
+                                                .tooltip(s.settings_downloads_folder_reset)
+                                                .on_click(on_reset_downloads_dir)
+                                            },
+                                        )
+                                        .leading_gap_px(6.0),
+                                    );
+                                div().w_full().pb(px(16.0)).child(
+                                    SettingRow::new(
+                                        "setting-downloads-folder",
+                                        s.settings_downloads_folder,
+                                        controls,
+                                    )
+                                    .description(SharedString::from(downloads_dir_display))
+                                    .palette(palette),
+                                )
+                            },
+                        )
+                        .fast(true),
+                    )
+                    .child(
+                        AnimatedCollapse::new(
+                            "search-row-downloads-ask",
+                            matches.general_downloads_ask,
+                            move || {
+                                div().w_full().pb(px(16.0)).child(
+                                    SettingToggleRow::new(
+                                        "setting-downloads-ask-where-to-save",
+                                        s.settings_downloads_ask_where_to_save,
+                                        ask_where_to_save_downloads,
+                                    )
+                                    .description(s.settings_downloads_ask_where_to_save_desc)
+                                    .palette(palette)
+                                    .on_click(on_toggle_ask_where_to_save_downloads),
                                 )
                             },
                         )
@@ -1839,6 +1933,7 @@ pub fn render_settings_page(
                                 )
                                 .size(ButtonSize::Sm)
                                 .icon(IconGlyph::RotateCw)
+                                .danger_on_hover()
                                 .disabled(all_shortcuts_default)
                                 .palette(palette)
                                 .on_click(on_reset_all_shortcuts),

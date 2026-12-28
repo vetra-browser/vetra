@@ -556,6 +556,7 @@ pub(super) fn render_sites_settings_section(
                                     .size(ButtonSize::Md)
                                     .variant(ButtonVariant::Secondary)
                                     .icon(IconGlyph::Trash2)
+                                    .danger_on_hover()
                                     .on_click(move |ev, win, cx| on_clear(ev, win, cx))
                                 },
                             )
@@ -650,6 +651,7 @@ pub(super) fn render_sites_settings_section(
                                                 .box_size(34.0)
                                                 .icon_size(15.0)
                                                 .ghost()
+                                                .tooltip(s.tooltip_close)
                                                 .on_click(move |ev, win, cx| x_cb(ev, win, cx)),
                                             ),
                                     );
@@ -858,6 +860,8 @@ pub(super) fn render_sites_settings_section(
                                                 .box_size(28.0)
                                                 .icon_size(14.0)
                                                 .ghost()
+                                                .danger_on_hover()
+                                                .tooltip(s.tooltip_remove)
                                                 .on_click(move |_, win, cx| {
                                                     on_remove_card(&remove_origin, win, cx);
                                                 }),
@@ -1252,6 +1256,7 @@ pub(super) fn render_sites_settings_section(
                             .size(ButtonSize::Md)
                             .variant(ButtonVariant::Secondary)
                             .icon(IconGlyph::RotateCw)
+                            .danger_on_hover()
                             .on_click(move |ev, win, cx| on_reset(ev, win, cx))
                         },
                     ));

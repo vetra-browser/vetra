@@ -33,6 +33,7 @@ const TAB_STRIP_SLIDER_TRACK_WIDTH_PX: f32 = 310.0;
 pub enum ToolbarWidgetSettingsState {
     Menu(MenuButtonIconConfig),
     NavHideWhenEmpty(bool),
+    DownloadsHideWhenEmpty(bool),
     TabStrip {
         auto_hide_tabs: bool,
         tab_min_width_lower_px: u16,
@@ -64,7 +65,7 @@ pub struct ToolbarWidgetPopoverCallbacks {
 pub fn toolbar_widget_popover_width(item: ToolbarItem) -> f32 {
     match item {
         ToolbarItem::Menu => 232.0,
-        ToolbarItem::Back | ToolbarItem::Forward => 256.0,
+        ToolbarItem::Back | ToolbarItem::Forward | ToolbarItem::Downloads => 256.0,
         ToolbarItem::TabStrip => TAB_STRIP_POPOVER_WIDTH_PX,
         ToolbarItem::Reload
         | ToolbarItem::AddressBar
@@ -86,7 +87,7 @@ pub fn toolbar_widget_popover_height(
                 base
             }
         }
-        (ToolbarItem::Back | ToolbarItem::Forward, _) => 126.0,
+        (ToolbarItem::Back | ToolbarItem::Forward | ToolbarItem::Downloads, _) => 126.0,
         (ToolbarItem::TabStrip, _) => 286.0,
         _ => 84.0,
     }
@@ -437,6 +438,34 @@ impl Render for ToolbarWidgetPopoverView {
                     ))
                     .child(make_divider());
             }
+            ToolbarWidgetSettingsState::DownloadsHideWhenEmpty(checked) => {
+                let on_toggle = self.callbacks.on_toggle_hide_when_empty.clone();
+                let on_click = cx.listener(move |this, _, _window, cx| {
+                    if !this.motion.can_accept_input() {
+                        return;
+                    }
+                    if let ToolbarWidgetSettingsState::DownloadsHideWhenEmpty(ref mut cur) =
+                        this.settings
+                    {
+                        *cur = !*cur;
+                    }
+                    cx.notify();
+                    if let Some(ref cb) = on_toggle {
+                        let cb = cb.clone();
+                        this.motion.dispatch_live(move |cx| cb(cx), cx);
+                    }
+                });
+                content = content
+                    .child(render_checkbox_setting_row(
+                        "widget-downloads-hide-empty-row",
+                        "widget-downloads-hide-empty",
+                        checked,
+                        strings.widget_popover_hide_downloads_when_empty,
+                        p,
+                        on_click,
+                    ))
+                    .child(make_divider());
+            }
             ToolbarWidgetSettingsState::TabStrip {
                 auto_hide_tabs,
                 tab_min_width_lower_px,
@@ -768,44 +797,48 @@ impl Render for ToolbarWidgetPopoverView {
             let cb = on_remove.clone();
             this.motion.dispatch_terminal(move |cx| cb(cx), cx);
         });
-        let remove_row = InteractiveMotion::new("widget-popover-remove", move |frame| {
-            let hover_bg = p.popup_item_hover_bg.opacity(frame.hover);
-            let bg = apply_press_tint(hover_bg, frame.press);
-            let fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
-            div()
-                .id("widget-popover-remove")
-                .w_full()
-                .h(px(28.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .bg(bg)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .text_color(fg)
-                .cursor_default()
-                .on_click(on_remove_click)
-                .child(
+        let remove_row = div()
+            .w_full()
+            .flex()
+            .justify_start()
+            .child(InteractiveMotion::new(
+                "widget-popover-remove",
+                move |frame| {
+                    let hover_bg = p.danger_bg.opacity(0.85 * frame.hover);
+                    let bg = apply_press_tint(hover_bg, frame.press);
+                    let fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
                     div()
-                        .w(px(14.0))
-                        .h(px(14.0))
-                        .flex_shrink_0()
+                        .id("widget-popover-remove")
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(bg)
                         .flex()
+                        .flex_row()
                         .items_center()
-                        .justify_center()
-                        .child(VectorIcon::new(IconGlyph::Trash2).size(13.0)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(13.0))
-                        .line_height(px(18.0))
-                        .truncate()
-                        .child(UiLabel::new(strings.menu_remove_toolbar_item)),
-                )
-        });
+                        .gap(px(7.0))
+                        .text_color(fg)
+                        .cursor_default()
+                        .on_click(on_remove_click)
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(VectorIcon::new(IconGlyph::Trash2).size(13.0)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .line_height(px(18.0))
+                                .whitespace_nowrap()
+                                .child(UiLabel::new(strings.menu_remove_toolbar_item)),
+                        )
+                },
+            ));
 
         div()
             .size_full()
@@ -822,33 +855,38 @@ fn render_checkbox_setting_row(
     p: UiPalette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    InteractiveMotion::new(row_id, move |frame| {
-        let hover_bg = p.popup_item_hover_bg.opacity(0.75 * frame.hover);
-        let bg = apply_press_tint(hover_bg, frame.press * 0.65);
-        let fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
-        div()
-            .id(row_id)
-            .w_full()
-            .h(px(30.0))
-            .px(px(6.0))
-            .rounded(px(6.0))
-            .bg(bg)
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .cursor_default()
-            .on_click(on_click)
-            .child(Checkbox::new(checkbox_id, checked).palette(p))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(13.0))
-                    .line_height(px(18.0))
-                    .text_color(fg)
-                    .truncate()
-                    .child(UiLabel::new(label)),
-            )
-    })
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .justify_start()
+        .child(InteractiveMotion::new(row_id, move |frame| {
+            let hover_bg = p.popup_item_hover_bg.opacity(0.75 * frame.hover);
+            let bg = apply_press_tint(hover_bg, frame.press * 0.65);
+            let fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
+            div()
+                .id(row_id)
+                .max_w_full()
+                .h(px(30.0))
+                .pl(px(6.0))
+                .pr(px(10.0))
+                .rounded(px(6.0))
+                .bg(bg)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .cursor_default()
+                .on_click(on_click)
+                .child(Checkbox::new(checkbox_id, checked).palette(p))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(13.0))
+                        .line_height(px(18.0))
+                        .text_color(fg)
+                        .truncate()
+                        .child(UiLabel::new(label)),
+                )
+        }))
 }

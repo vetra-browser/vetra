@@ -409,6 +409,16 @@ impl VetraWindow {
                     .unwrap_or(0.0)
             };
 
+            let tab_strings = self.settings.language.strings();
+            let close_bounds = Rc::new(RefCell::new(None));
+            let close_bounds_probe = close_bounds.clone();
+            let on_close_hover = self.chrome_tooltip_hover_listener(
+                SharedString::from(format!("tab-close-{}", tab_id.0)),
+                tab_strings.shortcut_close_tab,
+                self.chrome_tooltip_shortcut_hint(ShortcutAction::CloseTab),
+                close_bounds,
+                cx,
+            );
             let on_close = cx.listener(move |this, _, _, cx| {
                 this.close_tab(tab_id, cx);
             });
@@ -425,12 +435,16 @@ impl VetraWindow {
                     .items_center()
                     .justify_center()
                     .rounded(px(4.0))
+                    .on_hover(on_close_hover)
                     .on_click(on_close)
                     .child(VectorIcon::new(IconGlyph::Close).size(12.0));
                 if let Some(bg_c) = close_bg {
                     btn = btn.bg(bg_c);
                 }
                 btn
+            })
+            .on_bounds(move |b| {
+                *close_bounds_probe.borrow_mut() = Some(b);
             });
             let close_wrapper = div()
                 .flex_shrink_0()
@@ -440,6 +454,20 @@ impl VetraWindow {
                 .child(close_btn);
 
             let audio_wrapper = show_audio.then(|| {
+                let audio_bounds = Rc::new(RefCell::new(None));
+                let audio_bounds_probe = audio_bounds.clone();
+                let audio_tip = if is_audio_muted {
+                    tab_strings.page_menu_media_unmute
+                } else {
+                    tab_strings.page_menu_media_mute
+                };
+                let on_audio_hover = self.chrome_tooltip_hover_listener(
+                    SharedString::from(format!("tab-audio-{}", tab_id.0)),
+                    audio_tip,
+                    self.chrome_tooltip_shortcut_hint(ShortcutAction::MuteTab),
+                    audio_bounds,
+                    cx,
+                );
                 let on_toggle_mute = cx.listener(move |this, _, _, cx| {
                     this.toggle_tab_mute(tab_id, cx);
                 });
@@ -466,12 +494,16 @@ impl VetraWindow {
                         .justify_center()
                         .rounded(px(4.0))
                         .opacity(icon_opacity)
+                        .on_hover(on_audio_hover)
                         .on_click(on_toggle_mute)
                         .child(VectorIcon::new(audio_glyph).size(13.5));
                     if let Some(bg_c) = audio_bg {
                         btn = btn.bg(bg_c);
                     }
                     btn
+                })
+                .on_bounds(move |b| {
+                    *audio_bounds_probe.borrow_mut() = Some(b);
                 });
                 let mut wrap = div()
                     .flex_shrink_0()
@@ -697,6 +729,15 @@ impl VetraWindow {
         if layout.show_scroll_buttons {
             let left_style = new_tab_style.clone();
             let max_s = layout.settled_max_scroll_px;
+            let left_bounds = Rc::new(RefCell::new(None));
+            let left_bounds_probe = left_bounds.clone();
+            let on_left_hover = self.chrome_tooltip_hover_listener(
+                "tab-scroll-left",
+                self.settings.language.strings().tooltip_scroll_tabs_left,
+                None,
+                left_bounds,
+                cx,
+            );
             let on_left_down = cx.listener(move |this, _, _, cx| {
                 this.start_tab_bar_scroll_hold(-1.0, scroll_step_px, max_s, cx);
                 cx.stop_propagation();
@@ -715,6 +756,7 @@ impl VetraWindow {
                     frame,
                 )
                 .opacity(left_enabled_opacity)
+                .on_hover(on_left_hover)
                 .child(
                     div()
                         .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
@@ -729,7 +771,10 @@ impl VetraWindow {
                 btn
             })
             .disabled(!can_scroll_left)
-            .hover_spring(nt_hover_spring);
+            .hover_spring(nt_hover_spring)
+            .on_bounds(move |b| {
+                *left_bounds_probe.borrow_mut() = Some(b);
+            });
             let left_slot = div()
                 .w(px(layout.arrow_button_clip_width_px))
                 .mr(px(layout.arrow_button_neg_margin_px))
@@ -851,6 +896,15 @@ impl VetraWindow {
         if layout.show_scroll_buttons {
             let right_style = new_tab_style.clone();
             let max_s = layout.settled_max_scroll_px;
+            let right_bounds = Rc::new(RefCell::new(None));
+            let right_bounds_probe = right_bounds.clone();
+            let on_right_hover = self.chrome_tooltip_hover_listener(
+                "tab-scroll-right",
+                self.settings.language.strings().tooltip_scroll_tabs_right,
+                None,
+                right_bounds,
+                cx,
+            );
             let on_right_down = cx.listener(move |this, _, _, cx| {
                 this.start_tab_bar_scroll_hold(1.0, scroll_step_px, max_s, cx);
                 cx.stop_propagation();
@@ -869,6 +923,7 @@ impl VetraWindow {
                     frame,
                 )
                 .opacity(right_enabled_opacity)
+                .on_hover(on_right_hover)
                 .child(
                     div()
                         .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
@@ -883,7 +938,10 @@ impl VetraWindow {
                 btn
             })
             .disabled(!can_scroll_right)
-            .hover_spring(nt_hover_spring);
+            .hover_spring(nt_hover_spring)
+            .on_bounds(move |b| {
+                *right_bounds_probe.borrow_mut() = Some(b);
+            });
             let right_slot = div()
                 .w(px(layout.arrow_button_clip_width_px))
                 .ml(px(layout.arrow_button_neg_margin_px))
@@ -900,6 +958,15 @@ impl VetraWindow {
             this.open_new_tab(InternalPage::NewTab.url().to_string(), cx);
             this.focus_address_bar(window, cx);
         });
+        let nt_bounds = Rc::new(RefCell::new(None));
+        let nt_bounds_probe = nt_bounds.clone();
+        let on_nt_hover = self.chrome_tooltip_hover_listener(
+            "new-tab-btn",
+            self.settings.language.strings().shortcut_new_tab,
+            self.chrome_tooltip_shortcut_hint(ShortcutAction::NewTab),
+            nt_bounds,
+            cx,
+        );
         let nt_width_slot = self.measured_new_tab_btn_width.clone();
         let new_tab_btn = InteractiveMotion::new("new-tab-btn", move |frame| {
             apply_animated_interactive_style(
@@ -913,6 +980,7 @@ impl VetraWindow {
                 None,
                 frame,
             )
+            .on_hover(on_nt_hover)
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -921,6 +989,7 @@ impl VetraWindow {
         })
         .hover_spring(nt_hover_spring)
         .on_bounds(move |bounds| {
+            *nt_bounds_probe.borrow_mut() = Some(bounds);
             let w = f32::from(bounds.size.width);
             if w > 4.0 {
                 nt_width_slot.set(w);
@@ -1187,9 +1256,11 @@ impl VetraWindow {
                 customize_border.opacity(0.42 + 0.44 * customize_pulse)
             };
 
+            let show_downloads = self.should_show_downloads_button(cx);
             let item_visible = match item {
                 ToolbarItem::Back => show_back,
                 ToolbarItem::Forward => show_forward,
+                ToolbarItem::Downloads => show_downloads,
                 ToolbarItem::TabStrip
                 | ToolbarItem::Reload
                 | ToolbarItem::AddressBar
@@ -1433,6 +1504,20 @@ impl VetraWindow {
                     let btn_border_insets = style_border_widths(&st.base);
                     let btn_radius = st.base.border_radius.unwrap_or(6.0);
                     let badge_bg = self.ui_palette().popup_bg.opacity(0.85);
+                    let nav_tip_bounds = Rc::new(RefCell::new(None));
+                    let nav_tip_bounds_probe = nav_tip_bounds.clone();
+                    let (nav_tip_label, nav_tip_action) = if item == ToolbarItem::Back {
+                        (strings.toolbar_item_back, ShortcutAction::GoBack)
+                    } else {
+                        (strings.toolbar_item_forward, ShortcutAction::GoForward)
+                    };
+                    let on_nav_hover = self.chrome_tooltip_hover_listener(
+                        id,
+                        nav_tip_label,
+                        self.chrome_tooltip_shortcut_hint(nav_tip_action),
+                        nav_tip_bounds,
+                        cx,
+                    );
                     let btn = InteractiveMotion::new(id, move |frame| {
                         let mut el = apply_animated_interactive_style(
                             div()
@@ -1458,6 +1543,7 @@ impl VetraWindow {
                                 .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
                         } else {
                             el = el
+                                .on_hover(on_nav_hover)
                                 .on_mouse_down(gpui::MouseButton::Left, on_left_down)
                                 .on_mouse_up(gpui::MouseButton::Left, on_left_up)
                                 .on_mouse_down(gpui::MouseButton::Right, on_right_down)
@@ -1486,7 +1572,10 @@ impl VetraWindow {
                             })
                     })
                     .disabled(!customizing && !can_nav)
-                    .hover_spring(btn_hover_spring);
+                    .hover_spring(btn_hover_spring)
+                    .on_bounds(move |b| {
+                        *nav_tip_bounds_probe.borrow_mut() = Some(b);
+                    });
 
                     let revealed =
                         AnimatedHorizontalReveal::new(reveal_id, item_visible, move || btn)
@@ -1540,6 +1629,23 @@ impl VetraWindow {
                                 }
                             }
                         }));
+                    let reload_tip_bounds = Rc::new(RefCell::new(None));
+                    let reload_tip_bounds_probe = reload_tip_bounds.clone();
+                    let (reload_tip_label, reload_tip_sc) = if is_stop {
+                        (strings.tooltip_stop_loading, None)
+                    } else {
+                        (
+                            strings.toolbar_item_reload,
+                            self.chrome_tooltip_shortcut_hint(ShortcutAction::ReloadTab),
+                        )
+                    };
+                    let on_reload_hover = self.chrome_tooltip_hover_listener(
+                        "nav-reload",
+                        reload_tip_label,
+                        reload_tip_sc,
+                        reload_tip_bounds,
+                        cx,
+                    );
                     let btn = InteractiveMotion::new("nav-reload", move |frame| {
                         let icon_slot = if customizing {
                             nav_icon_slot(IconGlyph::RotateCw)
@@ -1648,6 +1754,7 @@ impl VetraWindow {
                                 .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
                         } else {
                             el = el
+                                .on_hover(on_reload_hover)
                                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
@@ -1667,7 +1774,10 @@ impl VetraWindow {
                                 ))
                             })
                     })
-                    .hover_spring(btn_hover_spring);
+                    .hover_spring(btn_hover_spring)
+                    .on_bounds(move |b| {
+                        *reload_tip_bounds_probe.borrow_mut() = Some(b);
+                    });
 
                     let slot = div().flex_shrink_0().pl(px(leading_gap)).child(btn);
                     bar_items.push(wrap_item(slot.into_any_element(), false));
@@ -1712,6 +1822,15 @@ impl VetraWindow {
                     }));
                     let hist_border_insets = style_border_widths(&inactive_st.base);
                     let hist_radius = inactive_st.base.border_radius.unwrap_or(6.0);
+                    let hist_tip_bounds = Rc::new(RefCell::new(None));
+                    let hist_tip_bounds_probe = hist_tip_bounds.clone();
+                    let on_hist_hover = self.chrome_tooltip_hover_listener(
+                        "nav-history",
+                        strings.toolbar_item_history,
+                        self.chrome_tooltip_shortcut_hint(ShortcutAction::OpenHistory),
+                        hist_tip_bounds,
+                        cx,
+                    );
                     let btn = InteractiveMotion::new("nav-history", move |frame| {
                         let on_click_cb = on_click.clone();
                         let mut el = apply_animated_interactive_style(
@@ -1738,6 +1857,7 @@ impl VetraWindow {
                                 .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
                         } else {
                             el = el
+                                .on_hover(on_hist_hover)
                                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation()
                                 })
@@ -1759,10 +1879,167 @@ impl VetraWindow {
                     })
                     .active(is_history_active)
                     .hover_spring(btn_hover_spring)
-                    .active_spring(btn_active_spring);
+                    .active_spring(btn_active_spring)
+                    .on_bounds(move |b| {
+                        *hist_tip_bounds_probe.borrow_mut() = Some(b);
+                    });
 
                     let slot = div().flex_shrink_0().pl(px(leading_gap)).child(btn);
                     bar_items.push(wrap_item(slot.into_any_element(), false));
+                }
+                ToolbarItem::Downloads => {
+                    let inactive_st = menu_inactive_style.clone();
+                    let active_st = menu_active_style.clone();
+                    let is_downloads_active = !customizing
+                        && (self.is_downloads_popup_open(cx)
+                            || self.state.active_tab().and_then(|t| t.internal_page())
+                                == Some(InternalPage::Downloads));
+                    let (dl_progress, dl_has_active, dl_has_unack) = self.downloads_button_state();
+                    let dl_palette = self.ui_palette();
+                    let bounds_probe = make_bounds_probe(key, visual_dx, None);
+                    let drag_start =
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                            this.begin_toolbar_drag(
+                                current_panel,
+                                item_idx,
+                                f32::from(event.position.x),
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        });
+                    let tb_right_down =
+                        cx.listener(|this, _event: &gpui::MouseDownEvent, _window, cx| {
+                            this.right_pressed_toolbar = true;
+                            cx.stop_propagation();
+                        });
+                    let tb_right_up =
+                        cx.listener(move |this, event: &gpui::MouseUpEvent, window, cx| {
+                            if this.right_pressed_toolbar {
+                                this.right_pressed_toolbar = false;
+                                this.open_toolbar_context_menu(
+                                    event.position,
+                                    Some((current_panel, item_idx)),
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }
+                        });
+                    let on_click = Rc::new(cx.listener(|this, _, window, cx| {
+                        this.toggle_downloads_popup(window, cx);
+                    }));
+                    let dl_border_insets = style_border_widths(&inactive_st.base);
+                    let dl_radius = inactive_st.base.border_radius.unwrap_or(6.0);
+                    let badge_bg = dl_palette.window_bg;
+                    let dl_tip_bounds = Rc::new(RefCell::new(None));
+                    let dl_tip_bounds_probe = dl_tip_bounds.clone();
+                    let on_dl_hover = self.chrome_tooltip_hover_listener(
+                        "nav-downloads",
+                        strings.toolbar_item_downloads,
+                        self.chrome_tooltip_shortcut_hint(ShortcutAction::OpenDownloads),
+                        dl_tip_bounds,
+                        cx,
+                    );
+                    let btn = InteractiveMotion::new("nav-downloads", move |frame| {
+                        let on_click_cb = on_click.clone();
+                        let mut el = apply_animated_interactive_style(
+                            div()
+                                .id("nav-downloads")
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center(),
+                            &inactive_st,
+                            Some(&active_st),
+                            frame,
+                        )
+                        .relative();
+                        if customizing {
+                            el = el.border_color(gpui::transparent_black());
+                            if is_dragged {
+                                el = el.bg(customize_border.opacity(0.12));
+                            }
+                            el = el
+                                .cursor_grab()
+                                .on_mouse_down(gpui::MouseButton::Left, drag_start)
+                                .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
+                                .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
+                        } else {
+                            el = el
+                                .on_hover(on_dl_hover)
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
+                                .on_mouse_up(gpui::MouseButton::Right, tb_right_up)
+                                .on_click(move |ev, win, cx| on_click_cb(ev, win, cx));
+                        }
+                        el.child(bounds_probe)
+                            .child(nav_icon_slot(IconGlyph::Download))
+                            .when(!customizing && dl_has_active, |el| {
+                                let frac = dl_progress.unwrap_or(0.35).clamp(0.08, 1.0);
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(5.0))
+                                        .right(px(5.0))
+                                        .bottom(px(3.0))
+                                        .h(px(2.0))
+                                        .rounded(px(1.0))
+                                        .bg(dl_palette.control_bg)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(gpui::relative(frac))
+                                                .rounded(px(1.0))
+                                                .bg(dl_palette.accent_border),
+                                        ),
+                                )
+                            })
+                            .when(!customizing && !dl_has_active && dl_has_unack, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(4.0))
+                                        .right(px(4.0))
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded(px(3.0))
+                                        .bg(dl_palette.accent_border),
+                                )
+                            })
+                            .when(customizing, |el| {
+                                el.child(customize_outline_overlay(
+                                    dl_border_insets,
+                                    dl_radius,
+                                    item_customize_border,
+                                    !is_dragged,
+                                    None,
+                                ))
+                                .child(
+                                    customize_settings_badge_overlay(
+                                        dl_border_insets,
+                                        item_customize_border,
+                                        badge_bg,
+                                    ),
+                                )
+                            })
+                    })
+                    .active(is_downloads_active)
+                    .hover_spring(btn_hover_spring)
+                    .active_spring(btn_active_spring)
+                    .on_bounds(move |b| {
+                        *dl_tip_bounds_probe.borrow_mut() = Some(b);
+                    });
+
+                    let revealed = AnimatedHorizontalReveal::new(
+                        "toolbar-reveal-downloads",
+                        item_visible,
+                        move || btn,
+                    )
+                    .leading_gap_px(leading_gap);
+                    bar_items.push(wrap_item(revealed.into_any_element(), false));
                 }
                 ToolbarItem::Menu => {
                     let inactive_st = menu_inactive_style.clone();
@@ -1806,6 +2083,15 @@ impl VetraWindow {
                     let menu_radius = inactive_st.base.border_radius.unwrap_or(6.0);
                     let menu_icon_cfg = MenuButtonIconConfig::from_settings(&self.settings);
                     let badge_bg = self.ui_palette().popup_bg.opacity(0.85);
+                    let menu_tip_bounds = Rc::new(RefCell::new(None));
+                    let menu_tip_bounds_probe = menu_tip_bounds.clone();
+                    let on_menu_hover = self.chrome_tooltip_hover_listener(
+                        "nav-menu",
+                        strings.toolbar_item_menu,
+                        None,
+                        menu_tip_bounds,
+                        cx,
+                    );
                     let btn = InteractiveMotion::new("nav-menu", move |frame| {
                         let mut el = apply_animated_interactive_style(
                             div()
@@ -1831,6 +2117,7 @@ impl VetraWindow {
                                 .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
                         } else {
                             el = el
+                                .on_hover(on_menu_hover)
                                 .on_mouse_down(gpui::MouseButton::Left, on_menu_down)
                                 .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
                                 .on_mouse_up(gpui::MouseButton::Right, tb_right_up);
@@ -1860,7 +2147,10 @@ impl VetraWindow {
                     })
                     .active(menu_open)
                     .hover_spring(btn_hover_spring)
-                    .active_spring(btn_active_spring);
+                    .active_spring(btn_active_spring)
+                    .on_bounds(move |b| {
+                        *menu_tip_bounds_probe.borrow_mut() = Some(b);
+                    });
 
                     let slot = div().flex_shrink_0().pl(px(leading_gap)).child(btn);
                     bar_items.push(wrap_item(slot.into_any_element(), false));
@@ -2539,6 +2829,7 @@ pub(super) fn window_control_pill_margins(slot_index: usize) -> (f32, f32) {
 }
 
 impl VetraWindow {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_window_controls(
         &self,
         height_px: f32,
@@ -2594,12 +2885,47 @@ impl VetraWindow {
             (raw_pt, raw_pb)
         };
 
+        let strings = self.settings.language.strings();
         let make_btn = |id: &'static str,
                         glyph: IconGlyph,
                         area: WindowControlArea,
                         is_close: bool,
-                        slot_index: usize| {
+                        slot_index: usize,
+                        tooltip_label: Option<&'static str>,
+                        cx: &mut Context<Self>| {
             let (pill_ml, pill_mr) = window_control_pill_margins(slot_index);
+            // On Windows, Minimize and Close are handled as regular client-area GPUI buttons
+            // (paired with `HTCLIENT` in `hit_test_window_controls_from_client_rect`) so Windows
+            // never shows its legacy yellow non-client tooltip. Maximize/Restore keeps
+            // `WindowControlArea::Max` (`HTMAXBUTTON`) for Windows 11 Snap Layouts.
+            let use_native_control_area = if cfg!(target_os = "windows") {
+                matches!(area, WindowControlArea::Max)
+            } else {
+                true
+            };
+            let handle_click_in_gpui = !customizing
+                && (!cfg!(target_os = "windows") || !matches!(area, WindowControlArea::Max));
+            let bounds_slot = Rc::new(RefCell::new(None));
+            let bounds_probe = bounds_slot.clone();
+            let on_hover = tooltip_label
+                .filter(|_| !customizing)
+                .map(|label| self.chrome_tooltip_hover_listener(id, label, None, bounds_slot, cx));
+            let on_click = handle_click_in_gpui.then(|| {
+                cx.listener(move |this, _, window, cx| {
+                    this.close_chrome_tooltip(true, cx);
+                    match area {
+                        WindowControlArea::Min => window.minimize_window(),
+                        WindowControlArea::Max => window.zoom_window(),
+                        WindowControlArea::Close => {
+                            if this.handle_window_close_requested(window, cx) {
+                                remove_gpui_window_cleanly(window);
+                            }
+                        }
+                        WindowControlArea::Drag => {}
+                    }
+                })
+            });
+
             InteractiveMotion::new(id, move |frame| {
                 let target_hover_bg = if is_close {
                     close_hover_bg
@@ -2633,7 +2959,6 @@ impl VetraWindow {
                         frame.hover.max(frame.press),
                     )
                 };
-                #[allow(unused_mut)]
                 let mut btn = div()
                     .id(id)
                     .w(px(WINDOW_CONTROL_BTN_WIDTH_PX))
@@ -2642,7 +2967,9 @@ impl VetraWindow {
                     .flex()
                     .pt(px(eff_pt))
                     .pb(px(eff_pb))
-                    .when(!customizing, |el| el.window_control_area(area))
+                    .when(!customizing && use_native_control_area, |el| {
+                        el.window_control_area(area)
+                    })
                     .child(
                         div()
                             .w(px(WINDOW_CONTROL_PILL_WIDTH_PX))
@@ -2657,22 +2984,22 @@ impl VetraWindow {
                             .text_color(fg)
                             .child(VectorIcon::new(glyph).size(12.0)),
                     );
-                #[cfg(not(target_os = "windows"))]
-                if !customizing {
+                if let Some(hover_cb) = on_hover {
+                    btn = btn.on_hover(hover_cb);
+                }
+                if let Some(click_cb) = on_click {
                     btn = btn
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .on_click(move |_, window, _| match area {
-                            WindowControlArea::Min => window.minimize_window(),
-                            WindowControlArea::Max => window.zoom_window(),
-                            WindowControlArea::Close => window.remove_window(),
-                            WindowControlArea::Drag => {}
-                        });
+                        .on_click(click_cb);
                 }
                 btn
             })
             .hover_spring(Some(hover_spring))
+            .on_bounds(move |bounds| {
+                *bounds_probe.borrow_mut() = Some(bounds);
+            })
         };
 
         let (min_slot, max_slot, close_slot) = match side {
@@ -2685,7 +3012,14 @@ impl VetraWindow {
             WindowControlArea::Min,
             false,
             min_slot,
+            Some(strings.tooltip_window_minimize),
+            cx,
         );
+        let max_tooltip = (!cfg!(target_os = "windows")).then_some(if is_maximized {
+            strings.tooltip_window_restore
+        } else {
+            strings.tooltip_window_maximize
+        });
         let btn_max = make_btn(
             "window-btn-max",
             if is_maximized {
@@ -2696,6 +3030,8 @@ impl VetraWindow {
             WindowControlArea::Max,
             false,
             max_slot,
+            max_tooltip,
+            cx,
         );
         let btn_close = make_btn(
             "window-btn-close",
@@ -2703,6 +3039,8 @@ impl VetraWindow {
             WindowControlArea::Close,
             true,
             close_slot,
+            Some(strings.tooltip_close),
+            cx,
         );
 
         let mut container = div()

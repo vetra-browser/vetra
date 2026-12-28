@@ -365,6 +365,7 @@ pub(crate) fn toolbar_item_label(item: ToolbarItem, language: Language) -> &'sta
         ToolbarItem::Reload => s.toolbar_item_reload,
         ToolbarItem::AddressBar => s.toolbar_item_address_bar,
         ToolbarItem::History => s.toolbar_item_history,
+        ToolbarItem::Downloads => s.toolbar_item_downloads,
         ToolbarItem::Menu => s.toolbar_item_menu,
         ToolbarItem::Spacer => s.toolbar_item_spacer,
     }
@@ -378,6 +379,7 @@ pub(crate) fn toolbar_item_icon(item: ToolbarItem) -> IconGlyph {
         ToolbarItem::Reload => IconGlyph::RotateCw,
         ToolbarItem::AddressBar => IconGlyph::Search,
         ToolbarItem::History => IconGlyph::History,
+        ToolbarItem::Downloads => IconGlyph::Download,
         ToolbarItem::Menu => IconGlyph::Menu,
         ToolbarItem::Spacer => IconGlyph::Spacer,
     }
@@ -495,6 +497,7 @@ impl Render for CustomizeToolbarBarView {
             .palette(p)
             .variant(ButtonVariant::Secondary)
             .size(ButtonSize::Sm)
+            .danger_on_hover()
             .disabled(self.is_default_order);
         if !self.is_default_order {
             reset_btn = reset_btn.on_click(cx.listener(move |_this, _, _window, cx| {
@@ -777,6 +780,7 @@ pub fn toolbar_drag_ghost_size_for(
         | ToolbarItem::Forward
         | ToolbarItem::Reload
         | ToolbarItem::History
+        | ToolbarItem::Downloads
         | ToolbarItem::Menu => (34.0, 30.0),
         ToolbarItem::Spacer => (28.0, 28.0),
         ToolbarItem::AddressBar | ToolbarItem::TabStrip => (148.0, 30.0),
@@ -843,6 +847,7 @@ impl Render for ToolbarDragGhostView {
             | ToolbarItem::Forward
             | ToolbarItem::Reload
             | ToolbarItem::History
+            | ToolbarItem::Downloads
             | ToolbarItem::Menu => div()
                 .id("toolbar-drag-ghost")
                 .size_full()

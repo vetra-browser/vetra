@@ -6,6 +6,9 @@ impl VetraWindow {
         if let Some(menu) = self.menu_window {
             let _ = menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
+        if let Some(dl) = self.downloads_window {
+            let _ = dl.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+        }
         if let Some(tab_menu) = self.tab_context_menu_window {
             let _ = tab_menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
         }
@@ -413,6 +416,7 @@ impl VetraWindow {
     pub(super) fn chrome_claims_keyboard_focus(&self) -> bool {
         self.address.focused
             || self.history_search.focused
+            || self.downloads_search.focused
             || self.active_settings_state().is_some_and(|st| {
                 st.settings_search.focused
                     || st.search_engine_editor.has_focus()
@@ -565,7 +569,10 @@ impl VetraWindow {
             }
             ShortcutAction::FindInPage => {
                 if let Some(page) = self.state.active_tab().and_then(|t| t.internal_page())
-                    && matches!(page, InternalPage::Settings(_) | InternalPage::History)
+                    && matches!(
+                        page,
+                        InternalPage::Settings(_) | InternalPage::History | InternalPage::Downloads
+                    )
                 {
                     self.address.blur();
                     self.select_state.dismiss();
@@ -573,11 +580,17 @@ impl VetraWindow {
                     let now = Instant::now();
                     if page.is_settings() {
                         self.history_search.blur();
+                        self.downloads_search.blur();
                         if let Some(st) = self.active_settings_state_mut() {
                             st.settings_search.focus_select_all(now);
                         }
+                    } else if page == InternalPage::Downloads {
+                        self.blur_active_settings_inputs();
+                        self.history_search.blur();
+                        self.downloads_search.focus_select_all(now);
                     } else {
                         self.blur_active_settings_inputs();
+                        self.downloads_search.blur();
                         self.history_search.focus_select_all(now);
                     }
                     self.focus_handle.focus(window, cx);
@@ -608,6 +621,9 @@ impl VetraWindow {
             }
             ShortcutAction::OpenHistory => {
                 self.open_internal_tab(InternalPage::History, cx);
+            }
+            ShortcutAction::OpenDownloads => {
+                self.open_internal_tab(InternalPage::Downloads, cx);
             }
             ShortcutAction::OpenSettings => {
                 self.open_settings_tab(None, cx);
@@ -995,6 +1011,32 @@ impl VetraWindow {
             }
         }
 
+        if self.downloads_search.focused {
+            let outcome = self
+                .downloads_search
+                .handle_key_down(event, &key_canonical, cx);
+            match outcome {
+                TextInputKeyOutcome::Escaped => {
+                    if !self.downloads_search.input.is_empty() {
+                        self.downloads_search.input.set_text("");
+                    } else {
+                        self.downloads_search.blur();
+                    }
+                    cx.notify();
+                    return;
+                }
+                TextInputKeyOutcome::TextChanged | TextInputKeyOutcome::Handled => {
+                    cx.notify();
+                    return;
+                }
+                TextInputKeyOutcome::Submitted => {
+                    cx.notify();
+                    return;
+                }
+                TextInputKeyOutcome::Ignored => {}
+            }
+        }
+
         if self.history_search.focused {
             let outcome = self
                 .history_search
@@ -1079,6 +1121,7 @@ impl VetraWindow {
             let (scroll_handle, smooth_scroll) = match internal_page {
                 InternalPage::NewTab => return,
                 InternalPage::History => (&self.history_scroll, &self.history_smooth_scroll),
+                InternalPage::Downloads => (&self.downloads_scroll, &self.downloads_smooth_scroll),
                 InternalPage::Settings(_) => {
                     let Some(st) = self.active_settings_state() else {
                         return;
@@ -1141,6 +1184,7 @@ impl VetraWindow {
                     || st.sites_settings_ui.add_site_input.is_dragging()
             })
             || self.history_search.is_dragging()
+            || self.downloads_search.is_dragging()
     }
 
     pub(super) fn stop_all_text_input_drags(&mut self) {
@@ -1151,6 +1195,7 @@ impl VetraWindow {
             st.sites_settings_ui.add_site_input.stop_dragging();
         }
         self.history_search.stop_dragging();
+        self.downloads_search.stop_dragging();
     }
 
     pub(super) fn update_text_input_drag(&mut self, drag_x: f32, drag_now: Instant) -> bool {
@@ -1164,6 +1209,7 @@ impl VetraWindow {
                         .handle_drag_move(drag_x, drag_now)
             })
             || self.history_search.handle_drag_move(drag_x, drag_now)
+            || self.downloads_search.handle_drag_move(drag_x, drag_now)
     }
 
     pub(super) fn handle_mouse_move(

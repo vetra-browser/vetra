@@ -1,7 +1,7 @@
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, ElementId, Hsla, IntoElement,
-    MouseButton, MouseDownEvent, RenderOnce, ShapedLine, SharedString, TextAlign, TextRun, Window,
-    anchored, canvas, deferred, div, fill, point, prelude::*, px, size,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, Context, ElementId, Hsla,
+    IntoElement, MouseButton, MouseDownEvent, Render, RenderOnce, ShapedLine, SharedString,
+    TextAlign, TextRun, Window, anchored, canvas, deferred, div, fill, point, prelude::*, px, size,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -90,6 +90,7 @@ pub struct Button {
     icon: Option<IconGlyph>,
     variant: ButtonVariant,
     size: ButtonSize,
+    danger_hover: bool,
     disabled: bool,
     focused: bool,
     palette: UiPalette,
@@ -104,6 +105,7 @@ impl Button {
             icon: None,
             variant: ButtonVariant::Secondary,
             size: ButtonSize::Md,
+            danger_hover: false,
             disabled: false,
             focused: false,
             palette: UiPalette::default(),
@@ -128,6 +130,11 @@ impl Button {
 
     pub fn danger(mut self) -> Self {
         self.variant = ButtonVariant::Danger;
+        self
+    }
+
+    pub fn danger_on_hover(mut self) -> Self {
+        self.danger_hover = true;
         self
     }
 
@@ -172,6 +179,14 @@ impl RenderOnce for Button {
         let radius_px = m.radius_px;
 
         let (bg, hover_bg, border, hover_border, fg, hover_fg) = match self.variant {
+            ButtonVariant::Secondary if self.danger_hover => (
+                Some(p.control_bg),
+                p.danger_bg.opacity(0.85),
+                Some(p.control_border),
+                Some(p.danger_border.opacity(0.85)),
+                p.text_primary,
+                p.text_strong,
+            ),
             ButtonVariant::Secondary => (
                 Some(p.control_bg),
                 p.control_hover_bg,
@@ -186,6 +201,14 @@ impl RenderOnce for Button {
                 Some(p.accent_border),
                 Some(p.accent_border),
                 p.text_strong,
+                p.text_strong,
+            ),
+            ButtonVariant::Ghost if self.danger_hover => (
+                None,
+                p.danger_bg.opacity(0.85),
+                None,
+                None,
+                p.text_primary,
                 p.text_strong,
             ),
             ButtonVariant::Ghost => (
@@ -283,6 +306,56 @@ impl RenderOnce for Button {
     }
 }
 
+struct IconTooltipView {
+    text: SharedString,
+    palette: UiPalette,
+    created_at: Instant,
+}
+
+impl Render for IconTooltipView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let opacity = if cx.reduce_motion() {
+            1.0
+        } else {
+            let elapsed = self.created_at.elapsed().as_secs_f32();
+            let raw = (elapsed / 0.11).clamp(0.0, 1.0);
+            if raw < 1.0 {
+                window.request_animation_frame();
+            }
+            crate::motion::m3_emphasized_decelerate(raw)
+        };
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(self.palette.popup_bg)
+            .border_1()
+            .border_color(self.palette.popup_border)
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(self.palette.text_primary)
+            .whitespace_nowrap()
+            .shadow_md()
+            .opacity(opacity)
+            .child(UiLabel::new(self.text.clone()))
+    }
+}
+
+pub(crate) fn make_icon_tooltip(
+    text: SharedString,
+    palette: UiPalette,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    move |_window, cx| {
+        let text = text.clone();
+        cx.new(move |_| IconTooltipView {
+            text,
+            palette,
+            created_at: Instant::now(),
+        })
+        .into()
+    }
+}
+
 #[derive(IntoElement)]
 pub struct IconButton {
     id: ElementId,
@@ -290,9 +363,11 @@ pub struct IconButton {
     box_size_px: f32,
     icon_size_px: f32,
     ghost: bool,
+    danger_hover: bool,
     active: bool,
     disabled: bool,
     palette: UiPalette,
+    tooltip: Option<SharedString>,
     on_click: Option<ClickHandler>,
 }
 
@@ -304,9 +379,11 @@ impl IconButton {
             box_size_px: 28.0,
             icon_size_px: 14.0,
             ghost: false,
+            danger_hover: false,
             active: false,
             disabled: false,
             palette: UiPalette::default(),
+            tooltip: None,
             on_click: None,
         }
     }
@@ -326,6 +403,11 @@ impl IconButton {
         self
     }
 
+    pub fn danger_on_hover(mut self) -> Self {
+        self.danger_hover = true;
+        self
+    }
+
     pub fn active(mut self, active: bool) -> Self {
         self.active = active;
         self
@@ -338,6 +420,11 @@ impl IconButton {
 
     pub fn palette(mut self, palette: UiPalette) -> Self {
         self.palette = palette;
+        self
+    }
+
+    pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(text.into());
         self
     }
 
@@ -358,14 +445,21 @@ impl RenderOnce for IconButton {
         let box_size_px = self.box_size_px;
         let icon_size_px = self.icon_size_px;
         let ghost = self.ghost;
+        let danger_hover = self.danger_hover;
         let active = self.active;
         let disabled = self.disabled;
+        let tooltip = self.tooltip;
         let on_click = self.on_click;
 
         InteractiveMotion::new(id.clone(), move |frame| {
             let emph = frame.hover.max(frame.active);
             let base_bg = if ghost { None } else { Some(p.control_bg) };
-            let cur_bg = lerp_optional_hsla(base_bg, Some(p.control_hover_bg), emph)
+            let target_hover_bg = if danger_hover {
+                p.danger_bg.opacity(0.85)
+            } else {
+                p.control_hover_bg
+            };
+            let cur_bg = lerp_optional_hsla(base_bg, Some(target_hover_bg), emph)
                 .map(|c| apply_press_tint(c, frame.press));
             let cur_fg = lerp_hsla(p.text_primary, p.text_strong, emph);
 
@@ -386,9 +480,17 @@ impl RenderOnce for IconButton {
                 el = el.bg(bg_color);
             }
             if !ghost {
-                let closed_border = lerp_hsla(p.control_border, p.card_hover_border, frame.hover);
+                let target_hover_border = if danger_hover {
+                    p.danger_border.opacity(0.85)
+                } else {
+                    p.card_hover_border
+                };
+                let closed_border = lerp_hsla(p.control_border, target_hover_border, frame.hover);
                 let border_color = lerp_hsla(closed_border, p.accent_border, frame.active);
                 el = el.border_1().border_color(border_color);
+            }
+            if let Some(tip) = tooltip {
+                el = el.tooltip(make_icon_tooltip(tip, p));
             }
 
             if disabled {

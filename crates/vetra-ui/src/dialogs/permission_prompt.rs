@@ -230,6 +230,7 @@ impl Render for PermissionPromptPopupView {
                                     .box_size(24.0)
                                     .icon_size(14.0)
                                     .ghost()
+                                    .tooltip(strings.tooltip_close)
                                     .on_click(cx.listener(move |this, _ev, _win, cx| {
                                         this.dispatch_once(&on_dismiss, cx);
                                     })),

@@ -267,6 +267,7 @@ pub fn render_history_page(data: HistoryPageData, actions: HistoryPageActions) -
             Button::new("history-clear-range-btn", s.history_clear_button)
                 .size(ButtonSize::Lg)
                 .icon(IconGlyph::Trash2)
+                .danger_on_hover()
                 .disabled(total_entries_count == 0)
                 .palette(palette)
                 .on_click(on_request_clear_range),

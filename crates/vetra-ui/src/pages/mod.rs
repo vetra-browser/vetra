@@ -1,5 +1,6 @@
 mod about;
 mod credits;
+mod downloads;
 mod history;
 mod settings;
 mod settings_search;
@@ -23,6 +24,7 @@ use crate::widgets::{
 
 pub use about::*;
 pub use credits::*;
+pub use downloads::*;
 pub use history::*;
 pub use settings::*;
 pub use settings_search::*;

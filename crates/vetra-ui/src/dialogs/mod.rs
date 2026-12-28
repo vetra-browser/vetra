@@ -1,6 +1,7 @@
 mod address_suggestions;
 mod blocked_popups;
 mod customize;
+mod downloads_popup;
 mod js_dialog;
 mod menus;
 mod modal;
@@ -9,6 +10,7 @@ mod page_zoom;
 mod permission_prompt;
 mod popup_motion;
 mod toast;
+mod tooltip;
 mod widget_popover;
 
 pub use address_suggestions::{
@@ -28,6 +30,10 @@ pub use customize::{
 };
 pub(crate) use customize::{
     render_menu_button_content, render_static_menu_button_content, toolbar_item_icon,
+};
+pub use downloads_popup::{
+    DOWNLOADS_POPUP_GAP_BELOW_BAR_PX, DOWNLOADS_POPUP_SLIDE_OFFSET_PX, DOWNLOADS_POPUP_WIDTH_PX,
+    DownloadsPopupCallbacks, DownloadsPopupView, downloads_popup_height, format_download_subtitle,
 };
 pub use js_dialog::{
     JsDialogActivatedHandler, JsDialogDraft, JsDialogHostCallbacks, JsDialogResponseHandler,
@@ -73,6 +79,10 @@ pub use toast::{
     FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, fullscreen_toast_copy,
     measure_fullscreen_toast_width,
 };
+pub use tooltip::{
+    CHROME_TOOLTIP_GAP_BELOW_ANCHOR_PX, CHROME_TOOLTIP_HEIGHT_PX, ChromeTooltipPopupView,
+    measure_chrome_tooltip_width,
+};
 pub use widget_popover::{
     ToolbarWidgetPopoverCallbacks, ToolbarWidgetPopoverView, ToolbarWidgetSettingsState,
     WIDGET_POPOVER_GAP_BELOW_ITEM_PX, toolbar_widget_popover_height, toolbar_widget_popover_width,
@@ -85,8 +95,8 @@ mod tests {
     use crate::widgets::menu_popup_height;
 
     #[test]
-    fn main_menu_popup_height_accounts_for_ten_items_and_four_dividers() {
-        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(10, 4));
+    fn main_menu_popup_height_accounts_for_eleven_items_and_four_dividers() {
+        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(11, 4));
     }
 
     #[test]
@@ -126,6 +136,7 @@ mod tests {
             IconGlyph::HatGlasses,
             IconGlyph::SlidersHorizontal,
             IconGlyph::History,
+            IconGlyph::Download,
             IconGlyph::Settings,
             IconGlyph::Info,
             IconGlyph::Close,
@@ -141,12 +152,12 @@ mod tests {
             .collect();
         assert_eq!(actual_default, expected_default);
 
-        let mut all_ten_icons: HashSet<IconGlyph> = actual_default.into_iter().collect();
-        all_ten_icons.insert(main_menu_zoom_icon().unwrap());
+        let mut all_eleven_icons: HashSet<IconGlyph> = actual_default.into_iter().collect();
+        all_eleven_icons.insert(main_menu_zoom_icon().unwrap());
         assert_eq!(
-            all_ten_icons.len(),
-            10,
-            "all 10 rows of the main menu (9 items + Zoom) must have distinct leading icons"
+            all_eleven_icons.len(),
+            11,
+            "all 11 rows of the main menu (10 items + Zoom) must have distinct leading icons"
         );
 
         let customizing_item = build_main_menu_item(

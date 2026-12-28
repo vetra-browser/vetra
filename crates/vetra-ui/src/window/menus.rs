@@ -135,6 +135,7 @@ impl VetraWindow {
 
     pub(super) fn is_any_popup_menu_open(&self, cx: &App) -> bool {
         self.is_menu_popup_open(cx)
+            || self.is_downloads_popup_open(cx)
             || self.is_tab_context_menu_open(cx)
             || self.is_tab_submenu_open(cx)
             || self.is_page_context_menu_open(cx)
@@ -556,6 +557,7 @@ impl VetraWindow {
         self.popup_dismiss_watcher_gen = self.popup_dismiss_watcher_gen.wrapping_add(1);
         self.active_popup_hwnds.clear();
         self.close_menu_popup(immediate, cx);
+        self.close_downloads_popup(immediate, cx);
         self.close_tab_context_menu(immediate, cx);
         self.close_page_context_menu(!immediate, cx);
         self.close_nav_history_menu(immediate, cx);
@@ -564,12 +566,16 @@ impl VetraWindow {
         self.close_address_suggestions(immediate, cx);
         self.close_blocked_popups_popup(immediate, cx);
         self.close_page_zoom_popup(immediate, cx);
+        self.close_chrome_tooltip(immediate, cx);
     }
 
     pub(super) fn dismiss_all_popup_menus_from_outside_click(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         if self.is_menu_popup_open(cx) {
             self.menu_popup_closed_at = Some(now);
+        }
+        if self.is_downloads_popup_open(cx) {
+            self.downloads_popup_closed_at = Some(now);
         }
         if let Some((_, dir)) = self.nav_history_menu_context
             && self.is_nav_history_menu_open(cx)
@@ -1714,6 +1720,11 @@ impl VetraWindow {
             .shortcuts
             .primary_display(ShortcutAction::OpenHistory)
             .map(SharedString::from);
+        let downloads_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::OpenDownloads)
+            .map(SharedString::from);
         let settings_hint = self
             .settings
             .shortcuts
@@ -1737,6 +1748,7 @@ impl VetraWindow {
             new_anonymous_window_hint.as_deref(),
             close_window_hint.as_deref(),
             history_hint.as_deref(),
+            downloads_hint.as_deref(),
             settings_hint.as_deref(),
             restart_hint.as_deref(),
             exit_hint.as_deref(),
@@ -1804,6 +1816,18 @@ impl VetraWindow {
                 let _ = weak.update(cx, |this, cx| {
                     this.close_menu_popup(false, cx);
                     this.open_internal_tab(InternalPage::History, cx);
+                });
+            })
+            .detach();
+        });
+
+        let weak_for_downloads = cx.entity().downgrade();
+        let on_open_downloads = Rc::new(move |app: &mut App| {
+            let weak = weak_for_downloads.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.close_menu_popup(false, cx);
+                    this.open_internal_tab(InternalPage::Downloads, cx);
                 });
             })
             .detach();
@@ -1963,6 +1987,7 @@ impl VetraWindow {
                         new_anonymous_window_hint,
                         close_window_hint,
                         history_hint,
+                        downloads_hint,
                         settings_hint,
                         restart_hint,
                         exit_hint,
@@ -1978,6 +2003,7 @@ impl VetraWindow {
                         on_close_window,
                         on_toggle_customize,
                         on_open_history,
+                        on_open_downloads,
                         on_open_settings,
                         on_open_about,
                         on_restart,

@@ -65,6 +65,24 @@ impl PopupWindowMotion {
         self.last_synced_rect_px = None;
     }
 
+    pub(super) fn set_anchor_and_size(
+        &mut self,
+        target_x_px: i32,
+        target_y_px: i32,
+        width_logical: f32,
+        height_logical: f32,
+        scale_factor: f32,
+    ) {
+        self.target_x_px = target_x_px;
+        self.target_y_px = target_y_px;
+        self.width_logical = width_logical;
+        self.height_logical = height_logical;
+        if scale_factor.is_finite() && scale_factor > 0.01 {
+            self.scale_factor = scale_factor;
+        }
+        self.last_synced_rect_px = None;
+    }
+
     fn current_rect_px(&self) -> (i32, i32, i32, i32) {
         let phase = self.state.opacity();
         let slide_px = if self.state.animations_enabled() {

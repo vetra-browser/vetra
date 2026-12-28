@@ -817,8 +817,8 @@ impl Render for AddressSuggestionsPopupView {
                         .text_color(palette.text_muted)
                         .opacity(actions_opacity)
                         .hover(move |s| {
-                            s.bg(palette.danger_bg.opacity(0.45))
-                                .text_color(palette.danger_text)
+                            s.bg(palette.danger_bg.opacity(0.85))
+                                .text_color(palette.text_strong)
                         })
                         .child(VectorIcon::new(IconGlyph::Trash2).size(13.0));
 

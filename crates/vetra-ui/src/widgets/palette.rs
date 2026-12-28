@@ -190,6 +190,7 @@ impl UiPalette {
         if p.window_bg.l > 0.55 {
             p.link = rgba(0x2563ebff).into();
             p.link_hover = rgba(0x1d4ed8ff).into();
+            p.danger_text = rgba(0xb91c1cff).into();
         }
 
         p

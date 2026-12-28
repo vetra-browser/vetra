@@ -1,4 +1,5 @@
 mod address_suggestions;
+mod downloads;
 mod drag;
 mod hub;
 mod input;
@@ -17,9 +18,11 @@ mod tab_drag;
 mod tabs;
 #[cfg(test)]
 mod tests;
+mod tooltip;
 mod zoom;
 
 use address_suggestions::AddressSuggestionsState;
+use downloads::{SharedDownloadsStore, downloads_file_path, flush_shared_downloads_slot};
 #[cfg(test)]
 use drag::CustomizeParentGeometryKey;
 use hub::*;
@@ -33,6 +36,7 @@ use settings::{PendingSettingsLeaveAction, SettingsTabState};
 use startup::*;
 use tab_drag::DetachedTabDragState;
 use tabs::should_reload_button_click_ignore_cache;
+use tooltip::ChromeTooltipState;
 use zoom::PageZoomPopupUiState;
 
 use crate::platform::*;
@@ -264,6 +268,7 @@ const fn internal_page_icon(page: InternalPage) -> IconGlyph {
     match page {
         InternalPage::NewTab => IconGlyph::Plus,
         InternalPage::History => IconGlyph::History,
+        InternalPage::Downloads => IconGlyph::Download,
         InternalPage::Settings(_) => IconGlyph::Settings,
         InternalPage::About => IconGlyph::Info,
         InternalPage::Credits => IconGlyph::FileText,
@@ -444,6 +449,7 @@ fn resolve_tab_leading_visual(
     match tab.internal_page() {
         Some(InternalPage::NewTab) => TabLeadingVisual::Internal(IconGlyph::Plus),
         Some(InternalPage::History) => TabLeadingVisual::Internal(IconGlyph::History),
+        Some(InternalPage::Downloads) => TabLeadingVisual::Internal(IconGlyph::Download),
         Some(InternalPage::Settings(_)) => TabLeadingVisual::Internal(IconGlyph::Settings),
         Some(InternalPage::About) => TabLeadingVisual::Internal(IconGlyph::Info),
         Some(InternalPage::Credits) => TabLeadingVisual::Internal(IconGlyph::FileText),
@@ -1042,6 +1048,10 @@ struct VetraWindow {
     history_clear_range: HistoryClearRange,
     history_selected_ids: HashSet<HistoryEntryId>,
     history_selection_anchor: Option<HistoryEntryId>,
+    downloads_search: TextInputController,
+    downloads_scroll: ScrollHandle,
+    downloads_smooth_scroll: SmoothScrollHandle,
+    downloads_filter: vetra_core::DownloadFilter,
     history_visible_limit: usize,
     shared_history: Arc<Mutex<SharedHistoryStore>>,
     history_path: PathBuf,
@@ -1064,6 +1074,13 @@ struct VetraWindow {
     menu_popup_hwnd: usize,
     closing_menu_hwnd: usize,
     menu_popup_closed_at: Option<Instant>,
+    downloads_popup_opening: bool,
+    downloads_popup_open_gen: u64,
+    downloads_window: Option<WindowHandle<crate::dialogs::DownloadsPopupView>>,
+    closing_downloads_window: Option<WindowHandle<crate::dialogs::DownloadsPopupView>>,
+    downloads_popup_hwnd: usize,
+    closing_downloads_hwnd: usize,
+    downloads_popup_closed_at: Option<Instant>,
     close_confirm_opening: bool,
     close_confirm_window: Option<WindowHandle<CloseConfirmDialogView>>,
     close_confirm_hwnd: usize,
@@ -1099,6 +1116,7 @@ struct VetraWindow {
     js_dialogs: JsDialogUiState,
     blocked_popups: BlockedPopupsUiState,
     page_zoom: PageZoomPopupUiState,
+    chrome_tooltip: ChromeTooltipState,
     pending_adopt_transfer_tab: Rc<Cell<Option<TabId>>>,
     startup_load_queue: Rc<RefCell<StartupLoadQueue>>,
     is_popup_window: bool,
@@ -1628,6 +1646,10 @@ impl VetraWindow {
             history_clear_range: HistoryClearRange::default(),
             history_selected_ids: HashSet::new(),
             history_selection_anchor: None,
+            downloads_search: TextInputController::new("", initial_now),
+            downloads_scroll: ScrollHandle::new(),
+            downloads_smooth_scroll: new_smooth_scroll_handle(),
+            downloads_filter: vetra_core::DownloadFilter::All,
             history_visible_limit: HISTORY_PAGE_INITIAL_LIMIT,
             shared_history,
             history_path,
@@ -1650,6 +1672,13 @@ impl VetraWindow {
             menu_popup_hwnd: 0,
             closing_menu_hwnd: 0,
             menu_popup_closed_at: None,
+            downloads_popup_opening: false,
+            downloads_popup_open_gen: 0,
+            downloads_window: None,
+            closing_downloads_window: None,
+            downloads_popup_hwnd: 0,
+            closing_downloads_hwnd: 0,
+            downloads_popup_closed_at: None,
             close_confirm_opening: false,
             close_confirm_window: None,
             close_confirm_hwnd: 0,
@@ -1685,6 +1714,7 @@ impl VetraWindow {
             js_dialogs: JsDialogUiState::default(),
             blocked_popups: BlockedPopupsUiState::default(),
             page_zoom: PageZoomPopupUiState::default(),
+            chrome_tooltip: ChromeTooltipState::default(),
             pending_adopt_transfer_tab: Rc::new(Cell::new(pending_adopt_transfer_tab_id)),
             startup_load_queue,
             is_popup_window,

@@ -183,6 +183,87 @@ impl VetraWindow {
                     };
                     container.child(page_overlay.child(render_new_tab_page(data)))
                 }
+                InternalPage::Downloads => {
+                    let entries = self.downloads_entries_snapshot();
+                    let has_finished = entries.iter().any(|e| e.state.is_finished());
+                    let data = crate::pages::DownloadsPageData {
+                        palette,
+                        language: self.settings.language,
+                        scroll_handle: self.downloads_scroll.clone(),
+                        smooth_scroll: self.downloads_smooth_scroll.clone(),
+                        overlay_scrollbars: self.prefers_overlay_scrollbars,
+                        is_anonymous: self.is_anonymous,
+                        filter: self.downloads_filter,
+                        entries,
+                        has_finished,
+                        search_query: self.downloads_search.input.text().to_string(),
+                        search_focused: self.downloads_search.focused,
+                        search_cursor: self.downloads_search.input.cursor(),
+                        search_selection: self.downloads_search.input.selected_range(),
+                        search_caret_active_at: self.downloads_search.caret_active_at,
+                        search_text_line: self.downloads_search.shaped_line.clone(),
+                        search_text_origin_x: self.downloads_search.text_origin_x.clone(),
+                    };
+                    let actions = crate::pages::DownloadsPageActions {
+                        on_search_mouse_down: Box::new(cx.listener(
+                            |this, event: &gpui::MouseDownEvent, window, cx| {
+                                this.address.blur();
+                                this.history_search.blur();
+                                this.blur_active_settings_inputs();
+                                this.downloads_search.handle_mouse_down(
+                                    f32::from(event.position.x),
+                                    event.click_count,
+                                    event.modifiers.shift,
+                                    Instant::now(),
+                                );
+                                this.focus_handle.focus(window, cx);
+                                this.sync_engine_keyboard_focus_claim();
+                                cx.notify();
+                            },
+                        )),
+                        on_clear_search: Box::new(cx.listener(|this, _, _, cx| {
+                            this.downloads_search.input.set_text("");
+                            cx.notify();
+                        })),
+                        on_select_filter: Rc::new(cx.listener(|this, &filter, _, cx| {
+                            this.downloads_filter = filter;
+                            cx.notify();
+                        })),
+                        on_open_downloads_folder: Box::new(cx.listener(|this, _, _, _| {
+                            this.open_downloads_folder_in_os();
+                        })),
+                        on_clear_finished: Box::new(cx.listener(|this, _, _, cx| {
+                            this.clear_finished_downloads(cx);
+                        })),
+                        on_open_file: Rc::new(cx.listener(|this, &id, _, cx| {
+                            this.open_download_file(id, cx);
+                        })),
+                        on_show_in_folder: Rc::new(cx.listener(|this, &id, _, cx| {
+                            this.show_download_in_folder(id, cx);
+                        })),
+                        on_pause: Rc::new(cx.listener(|this, &id, _, cx| {
+                            this.pause_download_by_id(id, cx);
+                        })),
+                        on_resume: Rc::new(cx.listener(|this, &id, _, cx| {
+                            this.resume_download_by_id(id, cx);
+                        })),
+                        on_cancel: Rc::new(cx.listener(|this, &id, _, cx| {
+                            this.cancel_download_by_id(id, cx);
+                        })),
+                        on_retry: Rc::new(cx.listener(|this, &id, _, cx| {
+                            this.retry_download_by_id(id, cx);
+                        })),
+                        on_copy_link: Rc::new(cx.listener(|this, &id, _, cx| {
+                            this.copy_download_link(id, cx);
+                        })),
+                        on_remove: Rc::new(cx.listener(|this, &id, _, cx| {
+                            this.remove_download_by_id(id, cx);
+                        })),
+                    };
+                    container.child(
+                        page_overlay.child(crate::pages::render_downloads_page(data, actions)),
+                    )
+                }
                 InternalPage::History => {
                     let now_ms = current_unix_ms();
                     let offset_min = local_utc_offset_minutes_for_unix_ms(now_ms);
@@ -522,6 +603,9 @@ impl VetraWindow {
                             .unload_background_tabs_on_startup,
                         defer_background_tab_media: self.settings.defer_background_tab_media,
                         history_retention: self.settings.history_retention,
+                        downloads_dir_display: self.effective_downloads_dir_display(),
+                        downloads_dir_is_custom: self.settings.downloads_dir.is_some(),
+                        ask_where_to_save_downloads: self.settings.ask_where_to_save_downloads,
                         auto_load_unloaded_tabs: self.settings.auto_load_unloaded_tabs,
                         idle_unload_timeout: self.settings.idle_unload_timeout,
                         alt_click_toggle_tab_load: self.settings.alt_click_toggle_tab_load,
@@ -932,6 +1016,17 @@ impl VetraWindow {
                                 this.select_state.dismiss();
                                 this.request_set_history_retention(retention, window, cx);
                                 cx.notify();
+                            },
+                        )),
+                        on_choose_downloads_dir: Box::new(cx.listener(|this, _, window, cx| {
+                            this.choose_downloads_dir(window, cx);
+                        })),
+                        on_reset_downloads_dir: Box::new(cx.listener(|this, _, _, cx| {
+                            this.reset_downloads_dir(cx);
+                        })),
+                        on_toggle_ask_where_to_save_downloads: Box::new(cx.listener(
+                            |this, _, _, cx| {
+                                this.toggle_ask_where_to_save_downloads(cx);
                             },
                         )),
                         on_toggle_auto_load_unloaded: Box::new(cx.listener(|this, _, _, cx| {

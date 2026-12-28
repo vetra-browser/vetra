@@ -11,6 +11,7 @@ pub(super) struct CustomizeToolbarSnapshot {
     pub(super) menu_button_logo_chevron: bool,
     pub(super) hide_back_when_empty: bool,
     pub(super) hide_forward_when_empty: bool,
+    pub(super) hide_downloads_when_empty: bool,
     pub(super) auto_hide_tabs: bool,
     pub(super) tab_min_width: vetra_core::TabMinWidth,
     pub(super) tab_max_width_px: u16,
@@ -29,6 +30,7 @@ impl CustomizeToolbarSnapshot {
             menu_button_logo_chevron: settings.menu_button_logo_chevron,
             hide_back_when_empty: settings.hide_back_when_empty,
             hide_forward_when_empty: settings.hide_forward_when_empty,
+            hide_downloads_when_empty: settings.hide_downloads_when_empty,
             auto_hide_tabs: settings.auto_hide_tabs,
             tab_min_width: settings.tab_min_width,
             tab_max_width_px: settings.tab_max_width_px,
@@ -46,6 +48,7 @@ impl CustomizeToolbarSnapshot {
             || settings.menu_button_logo_chevron != self.menu_button_logo_chevron
             || settings.hide_back_when_empty != self.hide_back_when_empty
             || settings.hide_forward_when_empty != self.hide_forward_when_empty
+            || settings.hide_downloads_when_empty != self.hide_downloads_when_empty
             || settings.auto_hide_tabs != self.auto_hide_tabs
             || settings.tab_min_width != self.tab_min_width
             || settings.tab_max_width_px != self.tab_max_width_px
@@ -62,6 +65,7 @@ impl CustomizeToolbarSnapshot {
         settings.menu_button_logo_chevron = self.menu_button_logo_chevron;
         settings.hide_back_when_empty = self.hide_back_when_empty;
         settings.hide_forward_when_empty = self.hide_forward_when_empty;
+        settings.hide_downloads_when_empty = self.hide_downloads_when_empty;
         settings.auto_hide_tabs = self.auto_hide_tabs;
         settings.tab_min_width = self.tab_min_width;
         settings.tab_max_width_px = self.tab_max_width_px;
@@ -263,6 +267,9 @@ impl VetraWindow {
             ToolbarItem::Forward => {
                 ToolbarWidgetSettingsState::NavHideWhenEmpty(self.settings.hide_forward_when_empty)
             }
+            ToolbarItem::Downloads => ToolbarWidgetSettingsState::DownloadsHideWhenEmpty(
+                self.settings.hide_downloads_when_empty,
+            ),
             ToolbarItem::TabStrip => ToolbarWidgetSettingsState::TabStrip {
                 auto_hide_tabs: self.settings.auto_hide_tabs,
                 tab_min_width_lower_px: resolve_theme_min_tab_width_px(&self.stylesheet),
@@ -1663,21 +1670,35 @@ impl VetraWindow {
         });
         let weak_hide = cx.entity().downgrade();
         let on_toggle_hide_when_empty = match item {
-            ToolbarItem::Back => Some(NavHistoryDirection::Back),
-            ToolbarItem::Forward => Some(NavHistoryDirection::Forward),
-            _ => None,
-        }
-        .map(|dir| {
-            Rc::new(move |app: &mut App| {
+            ToolbarItem::Back => Some(Rc::new(move |app: &mut App| {
                 let weak = weak_hide.clone();
                 app.spawn(async move |cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        this.toggle_hide_nav_when_empty(dir, cx);
+                        this.toggle_hide_nav_when_empty(NavHistoryDirection::Back, cx);
                     });
                 })
                 .detach();
-            }) as Rc<dyn Fn(&mut App)>
-        });
+            }) as Rc<dyn Fn(&mut App)>),
+            ToolbarItem::Forward => Some(Rc::new(move |app: &mut App| {
+                let weak = weak_hide.clone();
+                app.spawn(async move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.toggle_hide_nav_when_empty(NavHistoryDirection::Forward, cx);
+                    });
+                })
+                .detach();
+            }) as Rc<dyn Fn(&mut App)>),
+            ToolbarItem::Downloads => Some(Rc::new(move |app: &mut App| {
+                let weak = weak_hide.clone();
+                app.spawn(async move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.toggle_hide_downloads_when_empty(cx);
+                    });
+                })
+                .detach();
+            }) as Rc<dyn Fn(&mut App)>),
+            _ => None,
+        };
         let weak_auto_hide = cx.entity().downgrade();
         let on_toggle_auto_hide_tabs = (item == ToolbarItem::TabStrip).then(|| {
             Rc::new(move |app: &mut App| {

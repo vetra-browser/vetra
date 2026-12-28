@@ -21,7 +21,7 @@ use crate::widgets::{
     sync_window_hover_state,
 };
 
-pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(10, 4);
+pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(11, 4);
 pub const MENU_POPUP_SLIDE_OFFSET_PX: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +30,7 @@ pub enum MainMenuActionRow {
     NewAnonymousWindow,
     CustomizeToolbar,
     History,
+    Downloads,
     Settings,
     About,
     CloseWindow,
@@ -39,11 +40,12 @@ pub enum MainMenuActionRow {
 
 impl MainMenuActionRow {
     #[cfg(test)]
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::NewWindow,
         Self::NewAnonymousWindow,
         Self::CustomizeToolbar,
         Self::History,
+        Self::Downloads,
         Self::Settings,
         Self::About,
         Self::CloseWindow,
@@ -63,6 +65,7 @@ impl MainMenuActionRow {
                 }
             }
             Self::History => IconGlyph::History,
+            Self::Downloads => IconGlyph::Download,
             Self::Settings => IconGlyph::Settings,
             Self::About => IconGlyph::Info,
             Self::CloseWindow => IconGlyph::Close,
@@ -139,6 +142,7 @@ pub fn measure_main_menu_width(
     new_anonymous_window_hint: Option<&str>,
     close_window_hint: Option<&str>,
     history_hint: Option<&str>,
+    downloads_hint: Option<&str>,
     settings_hint: Option<&str>,
     restart_hint: Option<&str>,
     exit_hint: Option<&str>,
@@ -155,6 +159,7 @@ pub fn measure_main_menu_width(
         (strings.menu_new_anonymous_window, new_anonymous_window_hint),
         (customize_label, None),
         (strings.menu_history, history_hint),
+        (strings.menu_downloads, downloads_hint),
         (strings.menu_settings, settings_hint),
         (strings.menu_about, None),
         (strings.menu_close_window, close_window_hint),
@@ -336,6 +341,7 @@ pub struct MenuPopupView {
     new_anonymous_window_hint: Option<SharedString>,
     close_window_hint: Option<SharedString>,
     history_hint: Option<SharedString>,
+    downloads_hint: Option<SharedString>,
     settings_hint: Option<SharedString>,
     restart_hint: Option<SharedString>,
     exit_hint: Option<SharedString>,
@@ -349,6 +355,7 @@ pub struct MenuPopupView {
     on_close_window: MenuPopupCallback,
     on_toggle_customize_toolbar: MenuPopupCallback,
     on_open_history: MenuPopupCallback,
+    on_open_downloads: MenuPopupCallback,
     on_open_settings: MenuPopupCallback,
     on_open_about: MenuPopupCallback,
     on_restart: MenuPopupCallback,
@@ -366,6 +373,7 @@ impl MenuPopupView {
         new_anonymous_window_hint: Option<SharedString>,
         close_window_hint: Option<SharedString>,
         history_hint: Option<SharedString>,
+        downloads_hint: Option<SharedString>,
         settings_hint: Option<SharedString>,
         restart_hint: Option<SharedString>,
         exit_hint: Option<SharedString>,
@@ -381,6 +389,7 @@ impl MenuPopupView {
         on_close_window: MenuPopupCallback,
         on_toggle_customize_toolbar: MenuPopupCallback,
         on_open_history: MenuPopupCallback,
+        on_open_downloads: MenuPopupCallback,
         on_open_settings: MenuPopupCallback,
         on_open_about: MenuPopupCallback,
         on_restart: MenuPopupCallback,
@@ -400,6 +409,7 @@ impl MenuPopupView {
             new_anonymous_window_hint,
             close_window_hint,
             history_hint,
+            downloads_hint,
             settings_hint,
             restart_hint,
             exit_hint,
@@ -418,6 +428,7 @@ impl MenuPopupView {
             on_close_window,
             on_toggle_customize_toolbar,
             on_open_history,
+            on_open_downloads,
             on_open_settings,
             on_open_about,
             on_restart,
@@ -616,6 +627,7 @@ impl MenuPopupView {
                         .icon_size(12.5)
                         .ghost()
                         .disabled(!can_out)
+                        .tooltip(strings.shortcut_zoom_out)
                         .on_click(cx.listener(move |_this, _, _win, cx| {
                             on_out(cx);
                         })),
@@ -628,6 +640,7 @@ impl MenuPopupView {
                         .icon_size(12.5)
                         .ghost()
                         .disabled(!can_in)
+                        .tooltip(strings.shortcut_zoom_in)
                         .on_click(cx.listener(move |_this, _, _win, cx| {
                             on_in(cx);
                         })),
@@ -649,6 +662,7 @@ impl Render for MenuPopupView {
         let on_close_window = self.on_close_window.clone();
         let on_customize = self.on_toggle_customize_toolbar.clone();
         let on_history = self.on_open_history.clone();
+        let on_downloads = self.on_open_downloads.clone();
         let on_settings = self.on_open_settings.clone();
         let on_about = self.on_open_about.clone();
         let on_restart = self.on_restart.clone();
@@ -702,6 +716,17 @@ impl Render for MenuPopupView {
         )
         .on_click(cx.listener(move |this, _, _window, cx| {
             this.dispatch_terminal(&on_history, cx);
+        }));
+        let downloads_item = build_main_menu_item(
+            MainMenuActionRow::Downloads,
+            "menu-downloads",
+            strings.menu_downloads,
+            self.downloads_hint.as_ref(),
+            self.customizing_toolbar,
+            p,
+        )
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            this.dispatch_terminal(&on_downloads, cx);
         }));
         let settings_item = build_main_menu_item(
             MainMenuActionRow::Settings,
@@ -778,6 +803,7 @@ impl Render for MenuPopupView {
                 .item(customize_item)
                 .divider()
                 .item(history_item)
+                .item(downloads_item)
                 .item(settings_item)
                 .item(about_item)
                 .divider()

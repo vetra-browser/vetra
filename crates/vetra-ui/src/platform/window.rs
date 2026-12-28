@@ -1504,20 +1504,23 @@ pub(crate) fn hit_test_window_controls_from_client_rect(
         return None;
     }
     let rel_x = client_x - left;
+    // Minimize and Close return `HTCLIENT` (1) instead of `HTMINBUTTON` (8) / `HTCLOSE` (20) so
+    // Windows never renders its legacy yellow Win95 non-client tooltip or hijacks mouse-up in a
+    // modal tracking loop (clicks and Fluent tooltips are handled directly by GPUI), while still
+    // overriding `gpui_platform_windows`'s top resize border (`HTTOP`/`HTTOPRIGHT`) over them.
+    // Maximize/Restore keeps `HTMAXBUTTON` (9) so Windows 11 Snap Layouts continues to work.
     if on_left {
-        if rel_x < btn_w {
-            Some(20) // HTCLOSE
-        } else if rel_x < btn_w * 2 {
-            Some(8) // HTMINBUTTON
+        if rel_x < btn_w * 2 {
+            Some(1) // HTCLIENT (Close / Minimize)
         } else {
             Some(9) // HTMAXBUTTON
         }
     } else if rel_x < btn_w {
-        Some(8) // HTMINBUTTON
+        Some(1) // HTCLIENT (Minimize)
     } else if rel_x < btn_w * 2 {
         Some(9) // HTMAXBUTTON
     } else {
-        Some(20) // HTCLOSE
+        Some(1) // HTCLIENT (Close)
     }
 }
 

@@ -405,6 +405,7 @@ impl Render for FullscreenToastView {
                     .box_size(28.0)
                     .icon_size(14.0)
                     .palette(p)
+                    .tooltip(self.language.strings().tooltip_close)
                     .on_click(cx.listener(|this, _, _window, cx| {
                         this.dismiss(cx);
                     })),

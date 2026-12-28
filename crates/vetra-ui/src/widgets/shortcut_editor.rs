@@ -725,6 +725,7 @@ pub struct ShortcutChip {
     menu_open: bool,
     muted: bool,
     palette: UiPalette,
+    remove_tooltip: Option<SharedString>,
     on_click: Option<ClickHandler>,
     on_remove: Option<(ElementId, ClickHandler)>,
 }
@@ -738,6 +739,7 @@ impl ShortcutChip {
             menu_open: false,
             muted: false,
             palette: UiPalette::default(),
+            remove_tooltip: None,
             on_click: None,
             on_remove: None,
         }
@@ -760,6 +762,11 @@ impl ShortcutChip {
 
     pub fn palette(mut self, palette: UiPalette) -> Self {
         self.palette = palette;
+        self
+    }
+
+    pub fn remove_tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.remove_tooltip = Some(text.into());
         self
     }
 
@@ -809,6 +816,7 @@ impl Element for ShortcutChip {
         let muted = self.muted;
         let on_click = self.on_click.take();
         let on_remove = self.on_remove.take();
+        let remove_tooltip = self.remove_tooltip.clone();
         let has_remove_action = on_remove.is_some();
         let keep_remove_when_active = menu_open && !recording;
         let reduce_motion = cx.reduce_motion();
@@ -924,13 +932,14 @@ impl Element for ShortcutChip {
                     }
 
                     if show_rem_slot && let Some((rem_id, rem_handler)) = on_remove {
+                        let rem_tip = remove_tooltip.clone();
                         let rem_btn = InteractiveMotion::new(rem_id.clone(), move |rframe| {
                             let bg = apply_press_tint(
-                                lerp_hsla(p.control_bg, p.control_hover_bg, rframe.hover),
+                                lerp_hsla(p.control_bg, p.danger_bg.opacity(0.85), rframe.hover),
                                 rframe.press,
                             );
                             let fg = lerp_hsla(p.text_muted, p.text_strong, rframe.hover);
-                            div()
+                            let mut rem_el = div()
                                 .id(rem_id)
                                 .w(px(SHORTCUT_CHIP_REMOVE_WIDTH_PX))
                                 .h(px(28.0))
@@ -944,7 +953,11 @@ impl Element for ShortcutChip {
                                 .bg(bg)
                                 .text_color(fg.opacity(vis.remove_opacity))
                                 .child(VectorIcon::new(IconGlyph::Close).size(11.0))
-                                .on_click(rem_handler)
+                                .on_click(rem_handler);
+                            if let Some(tip) = rem_tip {
+                                rem_el = rem_el.tooltip(super::controls::make_icon_tooltip(tip, p));
+                            }
+                            rem_el
                         });
                         shell = shell.child(
                             div()
@@ -1068,6 +1081,7 @@ pub struct ShortcutActionRow {
     trailing_controls: Vec<AnyElement>,
     end_controls: Vec<AnyElement>,
     conflict: Option<ShortcutConflictBanner>,
+    remove_tooltip: Option<SharedString>,
     palette: UiPalette,
 }
 
@@ -1083,6 +1097,7 @@ impl ShortcutActionRow {
             trailing_controls: Vec::new(),
             end_controls: Vec::new(),
             conflict: None,
+            remove_tooltip: None,
             palette: UiPalette::default(),
         }
     }
@@ -1126,6 +1141,11 @@ impl ShortcutActionRow {
 
     pub fn palette(mut self, palette: UiPalette) -> Self {
         self.palette = palette;
+        self
+    }
+
+    pub fn remove_tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.remove_tooltip = Some(text.into());
         self
     }
 }
@@ -1227,6 +1247,7 @@ impl Element for ShortcutActionRow {
         let trailing_controls: Vec<AnyElement> = std::mem::take(&mut self.trailing_controls);
         let end_controls: Vec<AnyElement> = std::mem::take(&mut self.end_controls);
         let conflict = self.conflict.take();
+        let remove_tooltip = self.remove_tooltip.clone();
         let has_conflict = conflict.is_some();
         let reduce_motion = cx.reduce_motion();
 
@@ -1318,12 +1339,15 @@ impl Element for ShortcutActionRow {
                                         false,
                                         spec.recording,
                                     );
-                                    let chip = ShortcutChip::new(chip_id.clone(), spec.label)
+                                    let mut chip = ShortcutChip::new(chip_id.clone(), spec.label)
                                         .recording(spec.recording)
                                         .menu_open(spec.dropdown.is_some())
                                         .palette(p)
                                         .on_click(spec.on_click)
                                         .on_remove(rem_id, spec.on_remove);
+                                    if let Some(ref tip) = remove_tooltip {
+                                        chip = chip.remove_tooltip(tip.clone());
+                                    }
                                     if let Some(dd) = spec.dropdown {
                                         div()
                                             .relative()

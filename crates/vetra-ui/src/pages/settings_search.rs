@@ -79,6 +79,8 @@ pub(crate) struct SettingsSearchMatches {
     pub general_animations: bool,
     pub general_system_frame: bool,
     pub general_history_retention: bool,
+    pub general_downloads_folder: bool,
+    pub general_downloads_ask: bool,
     pub general_file: bool,
     pub search_engine_ids: Vec<String>,
     pub address_bar_history_suggestions: bool,
@@ -115,6 +117,8 @@ impl SettingsSearchMatches {
             || self.general_animations
             || self.general_system_frame
             || self.general_history_retention
+            || self.general_downloads_folder
+            || self.general_downloads_ask
             || self.general_file
     }
 
@@ -442,6 +446,25 @@ pub(crate) fn collect_settings_search_matches_full(
             }
             settings_search_matches(query, &fields)
         },
+        general_downloads_folder: settings_search_matches(
+            query,
+            &[
+                general_title,
+                s.settings_downloads_header,
+                s.settings_downloads_folder,
+                s.settings_downloads_folder_desc,
+                s.settings_downloads_folder_choose,
+            ],
+        ),
+        general_downloads_ask: settings_search_matches(
+            query,
+            &[
+                general_title,
+                s.settings_downloads_header,
+                s.settings_downloads_ask_where_to_save,
+                s.settings_downloads_ask_where_to_save_desc,
+            ],
+        ),
         general_file: settings_search_matches(
             query,
             &[general_title, s.settings_file_label, settings_path],

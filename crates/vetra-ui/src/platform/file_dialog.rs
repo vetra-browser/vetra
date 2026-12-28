@@ -11,10 +11,12 @@ pub(crate) struct SavePageDialogStrings {
 
 fn strip_known_save_extension(filename: &str) -> &str {
     for suffix in [".mhtml", ".mht", ".html", ".htm", ".pdf"] {
-        if filename.len() > suffix.len()
-            && filename[filename.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        if let Some(prefix_len) = filename.len().checked_sub(suffix.len())
+            && prefix_len > 0
+            && filename.is_char_boundary(prefix_len)
+            && filename[prefix_len..].eq_ignore_ascii_case(suffix)
         {
-            return &filename[..filename.len() - suffix.len()];
+            return &filename[..prefix_len];
         }
     }
     filename
@@ -387,6 +389,308 @@ fn show_windows_save_page_dialog(
     }
 }
 
+/// Opens the native OS folder picker dialog on a dedicated STA thread (or returns
+/// `VETRA_TEST_PICK_FOLDER_DIR` during automated tests).
+pub(crate) fn show_pick_folder_dialog_blocking(
+    owner_hwnd_raw: usize,
+    title: &str,
+) -> Option<PathBuf> {
+    if let Some(test_dir) = std::env::var_os("VETRA_TEST_PICK_FOLDER_DIR").filter(|v| !v.is_empty())
+    {
+        return Some(PathBuf::from(test_dir));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let title_owned = title.to_string();
+        std::thread::spawn(move || show_windows_pick_folder_dialog(owner_hwnd_raw, &title_owned))
+            .join()
+            .ok()
+            .flatten()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (owner_hwnd_raw, title);
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn show_windows_pick_folder_dialog(owner_hwnd_raw: usize, title: &str) -> Option<PathBuf> {
+    use core::ffi::c_void;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+    use windows_sys::core::{GUID, HRESULT};
+
+    #[repr(C)]
+    struct IShellItem {
+        lp_vtbl: *const IShellItemVtbl,
+    }
+
+    #[repr(C)]
+    struct IShellItemVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut IShellItem, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut IShellItem) -> u32,
+        release: unsafe extern "system" fn(*mut IShellItem) -> u32,
+        bind_to_handler: unsafe extern "system" fn(
+            *mut IShellItem,
+            *mut c_void,
+            *const GUID,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT,
+        get_parent: unsafe extern "system" fn(*mut IShellItem, *mut *mut IShellItem) -> HRESULT,
+        get_display_name: unsafe extern "system" fn(*mut IShellItem, i32, *mut *mut u16) -> HRESULT,
+        get_attributes: unsafe extern "system" fn(*mut IShellItem, u32, *mut u32) -> HRESULT,
+        compare:
+            unsafe extern "system" fn(*mut IShellItem, *mut IShellItem, u32, *mut i32) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IFileDialog {
+        lp_vtbl: *const IFileDialogVtbl,
+    }
+
+    #[repr(C)]
+    struct IFileDialogVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut IFileDialog, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut IFileDialog) -> u32,
+        release: unsafe extern "system" fn(*mut IFileDialog) -> u32,
+        show: unsafe extern "system" fn(*mut IFileDialog, HWND) -> HRESULT,
+        set_file_types: unsafe extern "system" fn(*mut IFileDialog, u32, *const c_void) -> HRESULT,
+        set_file_type_index: unsafe extern "system" fn(*mut IFileDialog, u32) -> HRESULT,
+        get_file_type_index: unsafe extern "system" fn(*mut IFileDialog, *mut u32) -> HRESULT,
+        advise: unsafe extern "system" fn(*mut IFileDialog, *mut c_void, *mut u32) -> HRESULT,
+        unadvise: unsafe extern "system" fn(*mut IFileDialog, u32) -> HRESULT,
+        set_options: unsafe extern "system" fn(*mut IFileDialog, u32) -> HRESULT,
+        get_options: unsafe extern "system" fn(*mut IFileDialog, *mut u32) -> HRESULT,
+        set_default_folder: unsafe extern "system" fn(*mut IFileDialog, *mut IShellItem) -> HRESULT,
+        set_folder: unsafe extern "system" fn(*mut IFileDialog, *mut IShellItem) -> HRESULT,
+        get_folder: unsafe extern "system" fn(*mut IFileDialog, *mut *mut IShellItem) -> HRESULT,
+        get_current_selection:
+            unsafe extern "system" fn(*mut IFileDialog, *mut *mut IShellItem) -> HRESULT,
+        set_file_name: unsafe extern "system" fn(*mut IFileDialog, *const u16) -> HRESULT,
+        get_file_name: unsafe extern "system" fn(*mut IFileDialog, *mut *mut u16) -> HRESULT,
+        set_title: unsafe extern "system" fn(*mut IFileDialog, *const u16) -> HRESULT,
+        set_ok_button_label: unsafe extern "system" fn(*mut IFileDialog, *const u16) -> HRESULT,
+        set_file_name_label: unsafe extern "system" fn(*mut IFileDialog, *const u16) -> HRESULT,
+        get_result: unsafe extern "system" fn(*mut IFileDialog, *mut *mut IShellItem) -> HRESULT,
+    }
+
+    // CLSID_FileOpenDialog: {DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}
+    const CLSID_FILE_OPEN_DIALOG: GUID = GUID {
+        data1: 0xDC1C_5A9C,
+        data2: 0xE88A,
+        data3: 0x4DDE,
+        data4: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7],
+    };
+    // IID_IFileDialog: {42F85136-DB7E-439C-85F1-E4075D135FC8}
+    const IID_IFILE_DIALOG: GUID = GUID {
+        data1: 0x42F8_5136,
+        data2: 0xDB7E,
+        data3: 0x439C,
+        data4: [0x85, 0xF1, 0xE4, 0x07, 0x5D, 0x13, 0x5F, 0xC8],
+    };
+    const FOS_NOCHANGEDIR: u32 = 0x0000_0008;
+    const FOS_PICKFOLDERS: u32 = 0x0000_0020;
+    const FOS_FORCEFILESYSTEM: u32 = 0x0000_0040;
+    const FOS_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const SIGDN_FILESYSPATH: i32 = 0x8005_8000_u32 as i32;
+
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+    struct DlgGuard(*mut IFileDialog);
+    impl Drop for DlgGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtbl = (*self.0).lp_vtbl;
+                    if !vtbl.is_null() {
+                        ((*vtbl).release)(self.0);
+                    }
+                }
+            }
+        }
+    }
+    struct ItemGuard(*mut IShellItem);
+    impl Drop for ItemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtbl = (*self.0).lp_vtbl;
+                    if !vtbl.is_null() {
+                        ((*vtbl).release)(self.0);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe {
+        if CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED as u32) < 0 {
+            return None;
+        }
+        let _com = ComGuard;
+
+        let mut dlg_ptr: *mut c_void = std::ptr::null_mut();
+        if CoCreateInstance(
+            &CLSID_FILE_OPEN_DIALOG,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_IFILE_DIALOG,
+            &mut dlg_ptr,
+        ) < 0
+            || dlg_ptr.is_null()
+        {
+            return None;
+        }
+        let dlg = dlg_ptr.cast::<IFileDialog>();
+        let _dlg_guard = DlgGuard(dlg);
+        let vtbl = (*dlg).lp_vtbl;
+        if vtbl.is_null() {
+            return None;
+        }
+
+        let mut opts: u32 = 0;
+        let _ = ((*vtbl).get_options)(dlg, &mut opts);
+        let _ = ((*vtbl).set_options)(
+            dlg,
+            opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR,
+        );
+        let title_w = encode_wide_null(title);
+        let _ = ((*vtbl).set_title)(dlg, title_w.as_ptr());
+
+        let owner_hwnd: HWND = if owner_hwnd_raw != 0 && IsWindow(owner_hwnd_raw as HWND) != 0 {
+            owner_hwnd_raw as HWND
+        } else {
+            std::ptr::null_mut()
+        };
+        if ((*vtbl).show)(dlg, owner_hwnd) < 0 {
+            return None;
+        }
+
+        let mut item_ptr: *mut IShellItem = std::ptr::null_mut();
+        if ((*vtbl).get_result)(dlg, &mut item_ptr) < 0 || item_ptr.is_null() {
+            return None;
+        }
+        let _item = ItemGuard(item_ptr);
+        let item_vtbl = (*item_ptr).lp_vtbl;
+        if item_vtbl.is_null() {
+            return None;
+        }
+        let mut raw_path_w: *mut u16 = std::ptr::null_mut();
+        if ((*item_vtbl).get_display_name)(item_ptr, SIGDN_FILESYSPATH, &mut raw_path_w) < 0
+            || raw_path_w.is_null()
+        {
+            return None;
+        }
+        let mut len = 0usize;
+        while *raw_path_w.add(len) != 0 {
+            len += 1;
+        }
+        let path_str = String::from_utf16_lossy(std::slice::from_raw_parts(raw_path_w, len));
+        CoTaskMemFree(raw_path_w.cast());
+        if path_str.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(path_str))
+        }
+    }
+}
+
+/// Opens a file or folder with the operating system's default application.
+pub(crate) fn open_path_in_os(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut core::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        const SW_SHOWNORMAL: i32 = 1;
+        let op = encode_wide_null("open");
+        let target = encode_wide_null(&path.to_string_lossy());
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+/// Opens the system file manager highlighting `path` (or opens its parent folder if unavailable).
+pub(crate) fn show_file_in_os_folder(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        if path.exists() {
+            let arg = format!("/select,\"{}\"", path.to_string_lossy());
+            // Use raw_arg so Windows preserves the /select,"<path>" syntax cleanly.
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("explorer.exe")
+                .raw_arg(arg)
+                .spawn();
+        } else if let Some(parent) = path.parent()
+            && parent.is_dir()
+        {
+            open_path_in_os(parent);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if path.exists() {
+            let _ = std::process::Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .spawn();
+        } else if let Some(parent) = path.parent()
+            && parent.is_dir()
+        {
+            open_path_in_os(parent);
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent()
+            && parent.is_dir()
+        {
+            open_path_in_os(parent);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +712,11 @@ mod tests {
             resolve_test_auto_save_target(dir, Some("PDF"), "Context Demo.mhtml");
         assert_eq!(pdf_fmt, PageSaveFormat::Pdf);
         assert_eq!(pdf_path, dir.join("Context Demo.pdf"));
+
+        // Non-ASCII names where `len - suffix.len()` lands inside a UTF-8 sequence must not panic.
+        assert_eq!(strip_known_save_extension("Отчёт!"), "Отчёт!");
+        assert_eq!(strip_known_save_extension("Страница…"), "Страница…");
+        assert_eq!(strip_known_save_extension("Отчёт!.mhtml"), "Отчёт!");
     }
 
     #[cfg(target_os = "windows")]

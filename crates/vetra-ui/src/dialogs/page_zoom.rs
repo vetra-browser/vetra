@@ -252,6 +252,7 @@ impl Render for PageZoomPopupView {
                                     .icon_size(13.5)
                                     .ghost()
                                     .disabled(!can_out)
+                                    .tooltip(strings.shortcut_zoom_out)
                                     .on_click(cx.listener(move |this, _ev, _win, cx| {
                                         this.dispatch_live(&on_zoom_out, cx);
                                     })),
@@ -278,6 +279,7 @@ impl Render for PageZoomPopupView {
                                     .icon_size(13.5)
                                     .ghost()
                                     .disabled(!can_in)
+                                    .tooltip(strings.shortcut_zoom_in)
                                     .on_click(cx.listener(move |this, _ev, _win, cx| {
                                         this.dispatch_live(&on_zoom_in, cx);
                                     })),
@@ -290,6 +292,7 @@ impl Render for PageZoomPopupView {
                             .box_size(PAGE_ZOOM_CONTROLS_HEIGHT_PX)
                             .icon_size(14.5)
                             .disabled(!can_reset)
+                            .tooltip(strings.settings_downloads_folder_reset)
                             .on_click(cx.listener(move |this, _ev, _win, cx| {
                                 this.dispatch_live(&on_reset, cx);
                             })),

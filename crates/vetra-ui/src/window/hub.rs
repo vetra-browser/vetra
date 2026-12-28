@@ -238,6 +238,8 @@ pub(super) struct WindowHub {
     pub(super) unsaved_session: Arc<Mutex<Option<SavedSession>>>,
     pub(super) unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
     pub(super) shared_history: Arc<Mutex<SharedHistoryStore>>,
+    pub(super) shared_downloads: Arc<Mutex<SharedDownloadsStore>>,
+    pub(super) anonymous_downloads: Arc<Mutex<SharedDownloadsStore>>,
     pub(super) settings_persistence: Arc<SettingsPersistence>,
     pub(super) pump_wake: Arc<PumpWakeSignal>,
     pub(super) ui_animation_boost_until: Option<Instant>,
@@ -722,6 +724,15 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     }
     let shared_history = Arc::new(Mutex::new(SharedHistoryStore::new(loaded_history)));
     let shared_history_for_app = shared_history.clone();
+    let downloads_path_after_run = downloads_file_path(&config.session_path);
+    let loaded_downloads = vetra_core::DownloadHistory::load_from_file(&downloads_path_after_run);
+    let shared_downloads = Arc::new(Mutex::new(SharedDownloadsStore::new(loaded_downloads)));
+    let shared_downloads_for_app = shared_downloads.clone();
+    let anonymous_downloads = Arc::new(Mutex::new(SharedDownloadsStore::default()));
+    engine_rc.set_download_preferences(
+        initial_history_settings.downloads_dir.clone(),
+        initial_history_settings.ask_where_to_save_downloads,
+    );
     let settings_persistence = SettingsPersistence::new(config.settings_path.clone());
     let settings_persistence_for_app = settings_persistence.clone();
 
@@ -749,6 +760,8 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             unsaved_session: unsaved_for_app.clone(),
             unsaved_favicons: unsaved_favicons_for_app.clone(),
             shared_history: shared_history_for_app.clone(),
+            shared_downloads: shared_downloads_for_app.clone(),
+            anonymous_downloads: anonymous_downloads.clone(),
             settings_persistence: settings_persistence_for_app.clone(),
             pump_wake: pump_wake.clone(),
             ui_animation_boost_until: None,
@@ -778,9 +791,11 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         let hub_for_close = hub.clone();
         let favicons_path_for_close = favicons_cache_path(&config.session_path);
         let history_path_for_close = history_file_path(&config.session_path);
+        let downloads_path_for_close = downloads_file_path(&config.session_path);
         let quitting_for_close = quitting_for_app.clone();
         let unsaved_fav_for_close = unsaved_favicons_for_app.clone();
         let shared_history_for_close = shared_history_for_app.clone();
+        let shared_downloads_for_close = shared_downloads_for_app.clone();
         let settings_persist_for_close = settings_persistence_for_app.clone();
         cx.on_window_closed(move |cx, window_id| {
             let (removed, remaining_browser_windows, exiting_all, shared_engine) = {
@@ -796,6 +811,9 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                     if remaining_anonymous == 0 {
                         inner.anonymous_recently_closed.clear();
                         inner.anonymous_site_permissions = SitePermissions::default();
+                        if let Ok(mut guard) = inner.anonymous_downloads.lock() {
+                            guard.clear_all();
+                        }
                         inner
                             .shared_engine
                             .sync_all_site_permissions(true, &SitePermissions::default());
@@ -887,6 +905,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                 settings_persist_for_close.flush_now(None);
                 flush_unsaved_favicons_slot(&unsaved_fav_for_close, &favicons_path_for_close);
                 flush_shared_history_slot(&shared_history_for_close, &history_path_for_close);
+                flush_shared_downloads_slot(&shared_downloads_for_close, &downloads_path_for_close);
             }
             let quitting_flag = quitting_for_close.clone();
             cx.spawn(async move |cx| {
@@ -1327,6 +1346,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     flush_unsaved_session_slot(&unsaved_session, &session_path_after_run);
     flush_unsaved_favicons_slot(&unsaved_favicons, &favicons_path_after_run);
     flush_shared_history_slot(&shared_history, &history_path_after_run);
+    flush_shared_downloads_slot(&shared_downloads, &downloads_path_after_run);
     engine_rc.shutdown();
     if let Ok(mut guard) = shutdown_guard.lock() {
         let _ = guard.take();

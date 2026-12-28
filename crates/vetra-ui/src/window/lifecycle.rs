@@ -1143,6 +1143,10 @@ impl VetraWindow {
                     self.handle_engine_zoom_changed(tab_id, zoom_percent, cx);
                     needs_redraw = true;
                 }
+                EngineEvent::DownloadUpdated(ev) => {
+                    self.handle_download_updated(ev, window, cx);
+                    needs_redraw = true;
+                }
             }
         }
 

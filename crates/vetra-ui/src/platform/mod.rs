@@ -6,7 +6,10 @@ mod scrim;
 mod window;
 
 pub(crate) use clipboard::write_image_to_clipboard;
-pub(crate) use file_dialog::{SavePageDialogStrings, show_save_page_dialog_blocking};
+pub(crate) use file_dialog::{
+    SavePageDialogStrings, open_path_in_os, show_file_in_os_folder,
+    show_pick_folder_dialog_blocking, show_save_page_dialog_blocking,
+};
 
 pub(crate) use input::{
     ClientCursorPoll, any_mouse_button_down, capture_cursor_screen_pos, client_point_to_screen_px,

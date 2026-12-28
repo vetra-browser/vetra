@@ -733,6 +733,7 @@ fn render_editor_pane(editor: SearchEngineEditorSpec, p: UiPalette) -> AnyElemen
                 Button::new("setting-search-engine-delete", delete_label)
                     .size(ButtonSize::Md)
                     .icon(IconGlyph::Trash2)
+                    .danger_on_hover()
                     .disabled(!can_delete)
                     .palette(p)
                     .on_click(on_delete),
@@ -858,6 +859,7 @@ impl RenderOnce for SearchEngineListCard {
         let mut restore_btn = Button::new("setting-search-engine-restore", self.restore_label)
             .size(ButtonSize::Md)
             .icon(IconGlyph::RotateCw)
+            .danger_on_hover()
             .disabled(!self.can_restore_defaults)
             .palette(p);
         if let Some(cb) = self.on_restore_defaults {
