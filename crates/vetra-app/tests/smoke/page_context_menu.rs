@@ -2,8 +2,8 @@
 use crate::common::{
     LocalHttpServer, SmokeWorkDir, VetraSession, assert_no_fatal_logs, click_popup_menu_item,
     find_all_gpui_window_hwnds, find_cef_widget_child_hwnd, find_live_gpui_window_hwnd,
-    find_secondary_gpui_window_hwnd, lock_live_smoke, post_right_click, read_popup_menu_snapshot,
-    read_window_title,
+    find_secondary_gpui_window_hwnd, lock_live_smoke, post_right_click, pump_window_paint,
+    read_popup_menu_snapshot, read_window_title,
 };
 #[cfg(all(feature = "cef", target_os = "windows"))]
 use std::sync::Arc;
@@ -586,6 +586,7 @@ fn page_context_menu_supports_open_link_submenu_image_save_stop_and_mhtml_export
     let png_deadline = Instant::now() + Duration::from_secs(6);
     let mut saved_png = Vec::new();
     while Instant::now() < png_deadline {
+        pump_window_paint(main_hwnd);
         if let Ok(bytes) = std::fs::read(&expected_png)
             && bytes == TINY_PNG
         {
@@ -600,6 +601,7 @@ fn page_context_menu_supports_open_link_submenu_image_save_stop_and_mhtml_export
         "expected Save Image As to write exact PNG bytes to {}",
         expected_png.display()
     );
+    pump_window_paint(main_hwnd);
     std::thread::sleep(Duration::from_millis(220));
 
     // 3b. Right-click image again and invoke 'Сохранить страницу как...' directly from the image menu.
@@ -637,8 +639,10 @@ fn page_context_menu_supports_open_link_submenu_image_save_stop_and_mhtml_export
     }
     assert!(
         img_mhtml_content.contains("Saved by Blink") || img_mhtml_content.contains("Multipart"),
-        "expected 'Сохранить страницу как...' clicked on an <img> to export full page .mhtml, got len={}",
-        img_mhtml_content.len()
+        "expected 'Сохранить страницу как...' clicked on an <img> to export full page .mhtml, got len={}\nSTDOUT:\n{}\nSTDERR:\n{}",
+        img_mhtml_content.len(),
+        session.stdout(),
+        session.stderr()
     );
     std::thread::sleep(Duration::from_millis(220));
 

@@ -299,7 +299,7 @@ impl VetraWindow {
         }
         self.broadcast_downloads_updated(cx);
 
-        if is_new && ev.is_anonymous == self.is_anonymous && !self.is_downloads_popup_open(cx) {
+        if is_new && ev.is_anonymous == self.is_anonymous && !self.is_any_popup_menu_open(cx) {
             self.open_downloads_popup(window, cx);
         }
     }
