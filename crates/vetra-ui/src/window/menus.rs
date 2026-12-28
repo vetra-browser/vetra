@@ -151,8 +151,7 @@ impl VetraWindow {
     pub(super) fn close_menu_popup(&mut self, immediate: bool, cx: &mut Context<Self>) {
         self.menu_popup_open_gen = self.menu_popup_open_gen.wrapping_add(1);
         self.menu_popup_opening = false;
-
-        match advance_popup_close_slots(
+        let disposition = advance_popup_close_slots(
             &mut self.menu_window,
             &mut self.menu_popup_hwnd,
             &mut self.closing_menu_window,
@@ -160,55 +159,28 @@ impl VetraWindow {
             &mut self.active_popup_hwnds,
             immediate,
             self.settings.animations,
-        ) {
-            PopupCloseDisposition::NothingToAnimate { flushed_closing } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+        );
+        self.finish_popup_close_disposition(
+            disposition,
+            None,
+            false,
+            |view, closing| {
+                if view.closing_menu_window == Some(closing) {
+                    view.closing_menu_window = None;
+                    let ch = view.closing_menu_hwnd;
+                    view.closing_menu_hwnd = 0;
+                    if ch != 0 {
+                        view.active_popup_hwnds.retain(|&h| h != ch);
+                    }
                 }
-            }
-            PopupCloseDisposition::CloseImmediate {
-                active,
-                flushed_closing,
-            } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-                }
-                let _ = active.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-            }
-            PopupCloseDisposition::AnimateExit {
-                closing,
-                replaced_closing,
-            } => {
-                if let Some(prev) = replaced_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-                }
-                self.bump_animation_pacing();
-                let weak_self = cx.entity().downgrade();
-                let on_done = Rc::new(move |app: &mut App| {
-                    let weak = weak_self.clone();
-                    app.spawn(async move |cx| {
-                        let _ = weak.update(cx, |view, cx| {
-                            if view.closing_menu_window == Some(closing) {
-                                view.closing_menu_window = None;
-                                let ch = view.closing_menu_hwnd;
-                                view.closing_menu_hwnd = 0;
-                                if ch != 0 {
-                                    view.active_popup_hwnds.retain(|&h| h != ch);
-                                }
-                            }
-                            let _ = closing.update(cx, |_, win, _| {
-                                remove_gpui_window_cleanly(win);
-                            });
-                        });
-                    })
-                    .detach();
-                });
-                let _ = closing.update(cx, |view, win, cx| {
-                    view.begin_exit(on_done, cx);
-                    win.refresh();
-                });
-            }
-        }
+            },
+            |view, win, on_done, cx| {
+                let started = view.begin_exit(on_done, cx);
+                win.refresh();
+                started
+            },
+            cx,
+        );
     }
 
     pub(super) fn close_tab_submenu_immediate(&mut self, cx: &mut Context<Self>) {
@@ -294,8 +266,7 @@ impl VetraWindow {
         self.tab_context_menu_rect_px = None;
         self.tab_context_menu_area_px = None;
         self.tab_context_menu_target = None;
-
-        match advance_popup_close_slots(
+        let disposition = advance_popup_close_slots(
             &mut self.tab_context_menu_window,
             &mut self.tab_context_menu_hwnd,
             &mut self.closing_tab_context_menu_window,
@@ -303,63 +274,35 @@ impl VetraWindow {
             &mut self.active_popup_hwnds,
             immediate,
             self.settings.animations,
-        ) {
-            PopupCloseDisposition::NothingToAnimate { flushed_closing } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+        );
+        self.finish_popup_close_disposition(
+            disposition,
+            None,
+            false,
+            |view, closing| {
+                if view.closing_tab_context_menu_window == Some(closing) {
+                    view.closing_tab_context_menu_window = None;
+                    let ch = view.closing_tab_context_menu_hwnd;
+                    view.closing_tab_context_menu_hwnd = 0;
+                    if ch != 0 {
+                        view.active_popup_hwnds.retain(|&h| h != ch);
+                    }
                 }
-            }
-            PopupCloseDisposition::CloseImmediate {
-                active,
-                flushed_closing,
-            } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-                }
-                let _ = active.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-            }
-            PopupCloseDisposition::AnimateExit {
-                closing,
-                replaced_closing,
-            } => {
-                if let Some(prev) = replaced_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-                }
-                self.bump_animation_pacing();
-                let weak_self = cx.entity().downgrade();
-                let on_done = Rc::new(move |app: &mut App| {
-                    let weak = weak_self.clone();
-                    app.spawn(async move |cx| {
-                        let _ = weak.update(cx, |view, cx| {
-                            if view.closing_tab_context_menu_window == Some(closing) {
-                                view.closing_tab_context_menu_window = None;
-                                let ch = view.closing_tab_context_menu_hwnd;
-                                view.closing_tab_context_menu_hwnd = 0;
-                                if ch != 0 {
-                                    view.active_popup_hwnds.retain(|&h| h != ch);
-                                }
-                            }
-                            let _ = closing.update(cx, |_, win, _| {
-                                remove_gpui_window_cleanly(win);
-                            });
-                        });
-                    })
-                    .detach();
-                });
-                let _ = closing.update(cx, |view, win, cx| {
-                    view.begin_exit(on_done, cx);
-                    win.refresh();
-                });
-            }
-        }
+            },
+            |view, win, on_done, cx| {
+                let started = view.begin_exit(on_done, cx);
+                win.refresh();
+                started
+            },
+            cx,
+        );
     }
 
     pub(super) fn close_nav_history_menu(&mut self, immediate: bool, cx: &mut Context<Self>) {
         self.nav_history_menu_open_gen = self.nav_history_menu_open_gen.wrapping_add(1);
         self.nav_history_menu_opening = false;
         self.nav_history_menu_context = None;
-
-        match advance_popup_close_slots(
+        let disposition = advance_popup_close_slots(
             &mut self.nav_history_menu_window,
             &mut self.nav_history_menu_hwnd,
             &mut self.closing_nav_history_menu_window,
@@ -367,62 +310,34 @@ impl VetraWindow {
             &mut self.active_popup_hwnds,
             immediate,
             self.settings.animations,
-        ) {
-            PopupCloseDisposition::NothingToAnimate { flushed_closing } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+        );
+        self.finish_popup_close_disposition(
+            disposition,
+            None,
+            false,
+            |view, closing| {
+                if view.closing_nav_history_menu_window == Some(closing) {
+                    view.closing_nav_history_menu_window = None;
+                    let ch = view.closing_nav_history_menu_hwnd;
+                    view.closing_nav_history_menu_hwnd = 0;
+                    if ch != 0 {
+                        view.active_popup_hwnds.retain(|&h| h != ch);
+                    }
                 }
-            }
-            PopupCloseDisposition::CloseImmediate {
-                active,
-                flushed_closing,
-            } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-                }
-                let _ = active.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-            }
-            PopupCloseDisposition::AnimateExit {
-                closing,
-                replaced_closing,
-            } => {
-                if let Some(prev) = replaced_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-                }
-                self.bump_animation_pacing();
-                let weak_self = cx.entity().downgrade();
-                let on_done = Rc::new(move |app: &mut App| {
-                    let weak = weak_self.clone();
-                    app.spawn(async move |cx| {
-                        let _ = weak.update(cx, |view, cx| {
-                            if view.closing_nav_history_menu_window == Some(closing) {
-                                view.closing_nav_history_menu_window = None;
-                                let ch = view.closing_nav_history_menu_hwnd;
-                                view.closing_nav_history_menu_hwnd = 0;
-                                if ch != 0 {
-                                    view.active_popup_hwnds.retain(|&h| h != ch);
-                                }
-                            }
-                            let _ = closing.update(cx, |_, win, _| {
-                                remove_gpui_window_cleanly(win);
-                            });
-                        });
-                    })
-                    .detach();
-                });
-                let _ = closing.update(cx, |view, win, cx| {
-                    view.begin_exit(on_done, cx);
-                    win.refresh();
-                });
-            }
-        }
+            },
+            |view, win, on_done, cx| {
+                let started = view.begin_exit(on_done, cx);
+                win.refresh();
+                started
+            },
+            cx,
+        );
     }
 
     pub(super) fn close_toolbar_context_menu(&mut self, immediate: bool, cx: &mut Context<Self>) {
         self.toolbar_context_menu_open_gen = self.toolbar_context_menu_open_gen.wrapping_add(1);
         self.toolbar_context_menu_opening = false;
-
-        match advance_popup_close_slots(
+        let disposition = advance_popup_close_slots(
             &mut self.toolbar_context_menu_window,
             &mut self.toolbar_context_menu_hwnd,
             &mut self.closing_toolbar_context_menu_window,
@@ -430,63 +345,35 @@ impl VetraWindow {
             &mut self.active_popup_hwnds,
             immediate,
             self.settings.animations,
-        ) {
-            PopupCloseDisposition::NothingToAnimate { flushed_closing } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+        );
+        self.finish_popup_close_disposition(
+            disposition,
+            None,
+            false,
+            |view, closing| {
+                if view.closing_toolbar_context_menu_window == Some(closing) {
+                    view.closing_toolbar_context_menu_window = None;
+                    let ch = view.closing_toolbar_context_menu_hwnd;
+                    view.closing_toolbar_context_menu_hwnd = 0;
+                    if ch != 0 {
+                        view.active_popup_hwnds.retain(|&h| h != ch);
+                    }
                 }
-            }
-            PopupCloseDisposition::CloseImmediate {
-                active,
-                flushed_closing,
-            } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-                }
-                let _ = active.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-            }
-            PopupCloseDisposition::AnimateExit {
-                closing,
-                replaced_closing,
-            } => {
-                if let Some(prev) = replaced_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-                }
-                self.bump_animation_pacing();
-                let weak_self = cx.entity().downgrade();
-                let on_done = Rc::new(move |app: &mut App| {
-                    let weak = weak_self.clone();
-                    app.spawn(async move |cx| {
-                        let _ = weak.update(cx, |view, cx| {
-                            if view.closing_toolbar_context_menu_window == Some(closing) {
-                                view.closing_toolbar_context_menu_window = None;
-                                let ch = view.closing_toolbar_context_menu_hwnd;
-                                view.closing_toolbar_context_menu_hwnd = 0;
-                                if ch != 0 {
-                                    view.active_popup_hwnds.retain(|&h| h != ch);
-                                }
-                            }
-                            let _ = closing.update(cx, |_, win, _| {
-                                remove_gpui_window_cleanly(win);
-                            });
-                        });
-                    })
-                    .detach();
-                });
-                let _ = closing.update(cx, |view, win, cx| {
-                    view.begin_exit(on_done, cx);
-                    win.refresh();
-                });
-            }
-        }
+            },
+            |view, win, on_done, cx| {
+                let started = view.begin_exit(on_done, cx);
+                win.refresh();
+                started
+            },
+            cx,
+        );
     }
 
     pub(super) fn close_widget_popover(&mut self, immediate: bool, cx: &mut Context<Self>) {
         self.widget_popover.open_gen = self.widget_popover.open_gen.wrapping_add(1);
         self.widget_popover.opening = false;
         self.widget_popover.target = None;
-
-        match advance_popup_close_slots(
+        let disposition = advance_popup_close_slots(
             &mut self.widget_popover.window,
             &mut self.widget_popover.hwnd,
             &mut self.widget_popover.closing_window,
@@ -494,55 +381,28 @@ impl VetraWindow {
             &mut self.active_popup_hwnds,
             immediate,
             self.settings.animations,
-        ) {
-            PopupCloseDisposition::NothingToAnimate { flushed_closing } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+        );
+        self.finish_popup_close_disposition(
+            disposition,
+            None,
+            false,
+            |view, closing| {
+                if view.widget_popover.closing_window == Some(closing) {
+                    view.widget_popover.closing_window = None;
+                    let ch = view.widget_popover.closing_hwnd;
+                    view.widget_popover.closing_hwnd = 0;
+                    if ch != 0 {
+                        view.active_popup_hwnds.retain(|&h| h != ch);
+                    }
                 }
-            }
-            PopupCloseDisposition::CloseImmediate {
-                active,
-                flushed_closing,
-            } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-                }
-                let _ = active.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-            }
-            PopupCloseDisposition::AnimateExit {
-                closing,
-                replaced_closing,
-            } => {
-                if let Some(prev) = replaced_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-                }
-                self.bump_animation_pacing();
-                let weak_self = cx.entity().downgrade();
-                let on_done = Rc::new(move |app: &mut App| {
-                    let weak = weak_self.clone();
-                    app.spawn(async move |cx| {
-                        let _ = weak.update(cx, |view, cx| {
-                            if view.widget_popover.closing_window == Some(closing) {
-                                view.widget_popover.closing_window = None;
-                                let ch = view.widget_popover.closing_hwnd;
-                                view.widget_popover.closing_hwnd = 0;
-                                if ch != 0 {
-                                    view.active_popup_hwnds.retain(|&h| h != ch);
-                                }
-                            }
-                            let _ = closing.update(cx, |_, win, _| {
-                                remove_gpui_window_cleanly(win);
-                            });
-                        });
-                    })
-                    .detach();
-                });
-                let _ = closing.update(cx, |view, win, cx| {
-                    view.begin_exit(on_done, cx);
-                    win.refresh();
-                });
-            }
-        }
+            },
+            |view, win, on_done, cx| {
+                let started = view.begin_exit(on_done, cx);
+                win.refresh();
+                started
+            },
+            cx,
+        );
     }
 
     pub(super) fn close_all_popup_menus(&mut self, cx: &mut Context<Self>) {
@@ -1972,39 +1832,43 @@ impl VetraWindow {
         let bg_test = is_background_test_mode();
         let open_task = cx.open_window(
             popup_overlay_window_options(popup_bounds, "vetra-menu", false, None),
-            move |win, cx| {
+            move |_win, cx| {
                 cx.new(|cx| {
                     MenuPopupView::new(
-                        palette,
-                        language,
-                        menu_zoom,
-                        new_window_hint,
-                        new_anonymous_window_hint,
-                        close_window_hint,
-                        history_hint,
-                        downloads_hint,
-                        settings_hint,
-                        restart_hint,
-                        exit_hint,
-                        customizing_toolbar,
-                        animations_enabled,
-                        popup_w,
-                        popup_h,
-                        on_new_window,
-                        on_new_anonymous_window,
-                        on_zoom_out,
-                        on_zoom_in,
-                        on_zoom_reset,
-                        on_close_window,
-                        on_toggle_customize,
-                        on_open_history,
-                        on_open_downloads,
-                        on_open_settings,
-                        on_open_about,
-                        on_restart,
-                        on_exit,
-                        on_dismiss,
-                        win,
+                        crate::dialogs::MenuPopupProps {
+                            palette,
+                            language,
+                            zoom: menu_zoom,
+                            hints: crate::dialogs::MenuPopupHints {
+                                new_window: new_window_hint,
+                                new_anonymous_window: new_anonymous_window_hint,
+                                close_window: close_window_hint,
+                                history: history_hint,
+                                downloads: downloads_hint,
+                                settings: settings_hint,
+                                restart: restart_hint,
+                                exit: exit_hint,
+                            },
+                            customizing_toolbar,
+                            animations_enabled,
+                            size_logical: (popup_w, popup_h),
+                        },
+                        crate::dialogs::MenuPopupCallbacks {
+                            on_new_window,
+                            on_new_anonymous_window,
+                            on_zoom_out,
+                            on_zoom_in,
+                            on_zoom_reset,
+                            on_close_window,
+                            on_toggle_customize_toolbar: on_toggle_customize,
+                            on_open_history,
+                            on_open_downloads,
+                            on_open_settings,
+                            on_open_about,
+                            on_restart,
+                            on_exit,
+                            on_dismiss,
+                        },
                         cx,
                     )
                 })

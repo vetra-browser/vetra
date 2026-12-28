@@ -307,82 +307,33 @@ impl VetraWindow {
     pub(super) fn close_downloads_popup(&mut self, immediate: bool, cx: &mut Context<Self>) {
         self.downloads_popup_open_gen = self.downloads_popup_open_gen.wrapping_add(1);
         self.downloads_popup_opening = false;
-        let animations = self.settings.animations;
-        match advance_popup_close_slots(
+        let disposition = advance_popup_close_slots(
             &mut self.downloads_window,
             &mut self.downloads_popup_hwnd,
             &mut self.closing_downloads_window,
             &mut self.closing_downloads_hwnd,
             &mut self.active_popup_hwnds,
             immediate,
-            animations,
-        ) {
-            PopupCloseDisposition::NothingToAnimate { flushed_closing } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| {
-                        remove_gpui_window_cleanly(win);
-                    });
+            self.settings.animations,
+        );
+        let closing_hwnd = self.closing_downloads_hwnd;
+        self.finish_popup_close_disposition(
+            disposition,
+            Some(closing_hwnd),
+            true,
+            |this, closing| {
+                if this.closing_downloads_window == Some(closing) {
+                    this.closing_downloads_window = None;
+                    let h = this.closing_downloads_hwnd;
+                    this.closing_downloads_hwnd = 0;
+                    if h != 0 {
+                        this.active_popup_hwnds.retain(|&x| x != h);
+                    }
                 }
-            }
-            PopupCloseDisposition::CloseImmediate {
-                active,
-                flushed_closing,
-            } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| {
-                        remove_gpui_window_cleanly(win);
-                    });
-                }
-                let _ = active.update(cx, |_, win, _| {
-                    remove_gpui_window_cleanly(win);
-                });
-            }
-            PopupCloseDisposition::AnimateExit {
-                closing,
-                replaced_closing,
-            } => {
-                if let Some(prev) = replaced_closing {
-                    let _ = prev.update(cx, |_, win, _| {
-                        remove_gpui_window_cleanly(win);
-                    });
-                }
-                let closing_hwnd = self.closing_downloads_hwnd;
-                if closing_hwnd != 0 {
-                    make_popup_hwnd_clickthrough(closing_hwnd);
-                }
-                self.bump_animation_pacing();
-                let parent_entity = cx.entity().downgrade();
-                let on_complete: Rc<dyn Fn(&mut App)> = Rc::new(move |app: &mut App| {
-                    let parent = parent_entity.clone();
-                    app.spawn(async move |cx| {
-                        let _ = parent.update(cx, |this, cx| {
-                            if let Some(done) = this.closing_downloads_window.take() {
-                                let h = this.closing_downloads_hwnd;
-                                this.closing_downloads_hwnd = 0;
-                                if h != 0 {
-                                    this.active_popup_hwnds.retain(|&x| x != h);
-                                }
-                                let _ = done.update(cx, |_, win, _| {
-                                    remove_gpui_window_cleanly(win);
-                                });
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                });
-                let started = closing
-                    .update(cx, |view, _win, cx| view.begin_exit(on_complete, cx))
-                    .unwrap_or(false);
-                if !started {
-                    let _ = self.closing_downloads_window.take();
-                    self.closing_downloads_hwnd = 0;
-                    let _ = closing.update(cx, |_, win, _| {
-                        remove_gpui_window_cleanly(win);
-                    });
-                }
-            }
-        }
+            },
+            |view, _win, on_done, cx| view.begin_exit(on_done, cx),
+            cx,
+        );
         cx.notify();
     }
 
@@ -622,41 +573,30 @@ impl VetraWindow {
                     });
                     return;
                 }
-                let w_px = (popup_w * sf).round().max(1.0) as i32;
-                let h_px = (popup_h * sf).round().max(1.0) as i32;
-                let (target_x_px, target_y_px) = if let Some((ax_px, ay_px)) = anchor_screen_px {
-                    align_popup_hwnd_origin_for_anchor(
-                        ax_px,
-                        ay_px,
-                        w_px,
-                        h_px,
-                        area_left_px,
-                        area_top_px,
-                        area_right_px,
-                        area_bottom_px,
-                    )
-                } else {
-                    ((popup_x * sf).round() as i32, (popup_y * sf).round() as i32)
-                };
-                let initial_ty = if animations_enabled {
-                    target_y_px - (DOWNLOADS_POPUP_SLIDE_OFFSET_PX * sf).round() as i32
-                } else {
-                    target_y_px
-                };
-                configure_frameless_popup_menu_hwnd_hidden(
+                let spec = PopupPresentSpec {
                     popup_hwnd,
-                    target_x_px,
-                    initial_ty,
-                    popup_w,
-                    popup_h,
-                    sf,
-                    bg_test,
-                );
+                    style: PopupHwndStyle::FramelessMenu { topmost: true },
+                    anchor_screen_px,
+                    fallback_logical_origin: (popup_x, popup_y),
+                    width_logical: popup_w,
+                    height_logical: popup_h,
+                    area_px: PopupAreaPx {
+                        left: area_left_px,
+                        top: area_top_px,
+                        right: area_right_px,
+                        bottom: area_bottom_px,
+                    },
+                    scale_factor: sf,
+                    slide_offset_px: DOWNLOADS_POPUP_SLIDE_OFFSET_PX,
+                    animations_enabled,
+                    background_test: bg_test,
+                };
+                let (target_x_px, target_y_px) = prepare_popup_hwnd_for_enter(&spec);
                 let _ = handle.update(cx, |view, win, cx| {
                     view.begin_enter(popup_hwnd, target_x_px, target_y_px, sf, cx);
                     win.refresh();
                 });
-                show_noactivate_popup_hwnd(popup_hwnd, true, bg_test);
+                present_prepared_popup_hwnd(&spec);
             }
             Err(err) => {
                 warn!(%err, "Failed to open downloads popup window");

@@ -509,14 +509,7 @@ impl VetraWindow {
             anchor_y_logical,
             parent_scale,
         );
-        let area_left_px = (f32::from(area_bounds.origin.x) * parent_scale).round() as i32;
-        let area_top_px = (f32::from(area_bounds.origin.y) * parent_scale).round() as i32;
-        let area_right_px = (f32::from(area_bounds.origin.x + area_bounds.size.width)
-            * parent_scale)
-            .round() as i32;
-        let area_bottom_px = (f32::from(area_bounds.origin.y + area_bounds.size.height)
-            * parent_scale)
-            .round() as i32;
+        let area_px = PopupAreaPx::from_logical_bounds(area_bounds, parent_scale);
 
         cx.spawn(async move |this, cx| match open_task.await {
             Ok(handle) => {
@@ -547,45 +540,25 @@ impl VetraWindow {
                     });
                     return;
                 }
-                let mut final_tx = (clamped_x * sf).round() as i32;
-                let mut final_ty = (clamped_y * sf).round() as i32;
-                if popup_hwnd != 0 {
-                    let win_w_px = (popup_w * sf).round().max(1.0) as i32;
-                    let win_h_px = (popup_h * sf).round().max(1.0) as i32;
-                    let (ax, ay) = anchor_screen_px.unwrap_or((final_tx, final_ty));
-                    let (tx, ty) = align_popup_hwnd_origin_for_anchor(
-                        ax,
-                        ay,
-                        win_w_px,
-                        win_h_px,
-                        area_left_px,
-                        area_top_px,
-                        area_right_px,
-                        area_bottom_px,
-                    );
-                    final_tx = tx;
-                    final_ty = ty;
-                    let initial_ty = if animations_enabled {
-                        ty - (PERMISSION_PROMPT_SLIDE_OFFSET_PX * sf).round() as i32
-                    } else {
-                        ty
-                    };
-                    configure_owned_floating_panel_hwnd_hidden(
-                        popup_hwnd,
-                        parent_hwnd_raw,
-                        tx,
-                        initial_ty,
-                        popup_w,
-                        popup_h,
-                        sf,
-                        bg_test,
-                    );
-                }
+                let spec = PopupPresentSpec {
+                    popup_hwnd,
+                    style: PopupHwndStyle::OwnedFloatingPanel { parent_hwnd_raw },
+                    anchor_screen_px,
+                    fallback_logical_origin: (clamped_x, clamped_y),
+                    width_logical: popup_w,
+                    height_logical: popup_h,
+                    area_px,
+                    scale_factor: sf,
+                    slide_offset_px: PERMISSION_PROMPT_SLIDE_OFFSET_PX,
+                    animations_enabled,
+                    background_test: bg_test,
+                };
+                let (final_tx, final_ty) = prepare_popup_hwnd_for_enter(&spec);
                 let _ = handle.update(cx, |view, win, cx| {
                     view.begin_enter(popup_hwnd, final_tx, final_ty, sf, cx);
                     win.refresh();
                 });
-                show_noactivate_popup_hwnd(popup_hwnd, false, bg_test);
+                present_prepared_popup_hwnd(&spec);
             }
             Err(_) => {
                 let _ = this.update(cx, |view, _| {
@@ -607,8 +580,7 @@ impl VetraWindow {
         self.permission_prompt.open_gen = self.permission_prompt.open_gen.wrapping_add(1);
         self.permission_prompt.opening = false;
         self.permission_prompt.displayed = None;
-
-        match advance_popup_close_slots(
+        let disposition = advance_popup_close_slots(
             &mut self.permission_prompt.window,
             &mut self.permission_prompt.hwnd,
             &mut self.permission_prompt.closing_window,
@@ -616,55 +588,28 @@ impl VetraWindow {
             &mut self.active_popup_hwnds,
             immediate,
             self.settings.animations,
-        ) {
-            PopupCloseDisposition::NothingToAnimate { flushed_closing } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+        );
+        self.finish_popup_close_disposition(
+            disposition,
+            None,
+            false,
+            |view, closing| {
+                if view.permission_prompt.closing_window == Some(closing) {
+                    view.permission_prompt.closing_window = None;
+                    let ch = view.permission_prompt.closing_hwnd;
+                    view.permission_prompt.closing_hwnd = 0;
+                    if ch != 0 {
+                        view.active_popup_hwnds.retain(|&h| h != ch);
+                    }
                 }
-            }
-            PopupCloseDisposition::CloseImmediate {
-                active,
-                flushed_closing,
-            } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-                }
-                let _ = active.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-            }
-            PopupCloseDisposition::AnimateExit {
-                closing,
-                replaced_closing,
-            } => {
-                if let Some(prev) = replaced_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-                }
-                self.bump_animation_pacing();
-                let weak_self = cx.entity().downgrade();
-                let on_done = Rc::new(move |app: &mut App| {
-                    let weak = weak_self.clone();
-                    app.spawn(async move |cx| {
-                        let _ = weak.update(cx, |view, cx| {
-                            if view.permission_prompt.closing_window == Some(closing) {
-                                view.permission_prompt.closing_window = None;
-                                let ch = view.permission_prompt.closing_hwnd;
-                                view.permission_prompt.closing_hwnd = 0;
-                                if ch != 0 {
-                                    view.active_popup_hwnds.retain(|&h| h != ch);
-                                }
-                            }
-                            let _ = closing.update(cx, |_, win, _| {
-                                remove_gpui_window_cleanly(win);
-                            });
-                        });
-                    })
-                    .detach();
-                });
-                let _ = closing.update(cx, |view, win, cx| {
-                    view.begin_exit(on_done, cx);
-                    win.refresh();
-                });
-            }
-        }
+            },
+            |view, win, on_done, cx| {
+                let started = view.begin_exit(on_done, cx);
+                win.refresh();
+                started
+            },
+            cx,
+        );
     }
 
     pub(super) fn respond_active_permission_prompt(
@@ -1246,14 +1191,7 @@ impl VetraWindow {
             anchor_y_logical,
             parent_scale,
         );
-        let area_left_px = (f32::from(area_bounds.origin.x) * parent_scale).round() as i32;
-        let area_top_px = (f32::from(area_bounds.origin.y) * parent_scale).round() as i32;
-        let area_right_px = (f32::from(area_bounds.origin.x + area_bounds.size.width)
-            * parent_scale)
-            .round() as i32;
-        let area_bottom_px = (f32::from(area_bounds.origin.y + area_bounds.size.height)
-            * parent_scale)
-            .round() as i32;
+        let area_px = PopupAreaPx::from_logical_bounds(area_bounds, parent_scale);
 
         cx.spawn(async move |this, cx| match open_task.await {
             Ok(handle) => {
@@ -1282,45 +1220,25 @@ impl VetraWindow {
                     });
                     return;
                 }
-                let mut final_tx = (clamped_x * sf).round() as i32;
-                let mut final_ty = (clamped_y * sf).round() as i32;
-                if popup_hwnd != 0 {
-                    let win_w_px = (popup_w * sf).round().max(1.0) as i32;
-                    let win_h_px = (popup_h * sf).round().max(1.0) as i32;
-                    let (ax, ay) = anchor_screen_px.unwrap_or((final_tx, final_ty));
-                    let (tx, ty) = align_popup_hwnd_origin_for_anchor(
-                        ax,
-                        ay,
-                        win_w_px,
-                        win_h_px,
-                        area_left_px,
-                        area_top_px,
-                        area_right_px,
-                        area_bottom_px,
-                    );
-                    final_tx = tx;
-                    final_ty = ty;
-                    let initial_ty = if animations_enabled {
-                        ty - (BLOCKED_POPUPS_SLIDE_OFFSET_PX * sf).round() as i32
-                    } else {
-                        ty
-                    };
-                    configure_owned_floating_panel_hwnd_hidden(
-                        popup_hwnd,
-                        parent_hwnd_raw,
-                        tx,
-                        initial_ty,
-                        popup_w,
-                        popup_h,
-                        sf,
-                        bg_test,
-                    );
-                }
+                let spec = PopupPresentSpec {
+                    popup_hwnd,
+                    style: PopupHwndStyle::OwnedFloatingPanel { parent_hwnd_raw },
+                    anchor_screen_px,
+                    fallback_logical_origin: (clamped_x, clamped_y),
+                    width_logical: popup_w,
+                    height_logical: popup_h,
+                    area_px,
+                    scale_factor: sf,
+                    slide_offset_px: BLOCKED_POPUPS_SLIDE_OFFSET_PX,
+                    animations_enabled,
+                    background_test: bg_test,
+                };
+                let (final_tx, final_ty) = prepare_popup_hwnd_for_enter(&spec);
                 let _ = handle.update(cx, |view, win, cx| {
                     view.begin_enter(popup_hwnd, final_tx, final_ty, sf, cx);
                     win.refresh();
                 });
-                show_noactivate_popup_hwnd(popup_hwnd, false, bg_test);
+                present_prepared_popup_hwnd(&spec);
             }
             Err(_) => {
                 let _ = this.update(cx, |view, _| {
@@ -1338,8 +1256,7 @@ impl VetraWindow {
         self.blocked_popups.open_gen = self.blocked_popups.open_gen.wrapping_add(1);
         self.blocked_popups.opening = false;
         self.blocked_popups.displayed_tab = None;
-
-        match advance_popup_close_slots(
+        let disposition = advance_popup_close_slots(
             &mut self.blocked_popups.window,
             &mut self.blocked_popups.hwnd,
             &mut self.blocked_popups.closing_window,
@@ -1347,55 +1264,28 @@ impl VetraWindow {
             &mut self.active_popup_hwnds,
             immediate,
             self.settings.animations,
-        ) {
-            PopupCloseDisposition::NothingToAnimate { flushed_closing } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+        );
+        self.finish_popup_close_disposition(
+            disposition,
+            None,
+            false,
+            |view, closing| {
+                if view.blocked_popups.closing_window == Some(closing) {
+                    view.blocked_popups.closing_window = None;
+                    let ch = view.blocked_popups.closing_hwnd;
+                    view.blocked_popups.closing_hwnd = 0;
+                    if ch != 0 {
+                        view.active_popup_hwnds.retain(|&h| h != ch);
+                    }
                 }
-            }
-            PopupCloseDisposition::CloseImmediate {
-                active,
-                flushed_closing,
-            } => {
-                if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-                }
-                let _ = active.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-            }
-            PopupCloseDisposition::AnimateExit {
-                closing,
-                replaced_closing,
-            } => {
-                if let Some(prev) = replaced_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-                }
-                self.bump_animation_pacing();
-                let weak_self = cx.entity().downgrade();
-                let on_done = Rc::new(move |app: &mut App| {
-                    let weak = weak_self.clone();
-                    app.spawn(async move |cx| {
-                        let _ = weak.update(cx, |view, cx| {
-                            if view.blocked_popups.closing_window == Some(closing) {
-                                view.blocked_popups.closing_window = None;
-                                let ch = view.blocked_popups.closing_hwnd;
-                                view.blocked_popups.closing_hwnd = 0;
-                                if ch != 0 {
-                                    view.active_popup_hwnds.retain(|&h| h != ch);
-                                }
-                            }
-                            let _ = closing.update(cx, |_, win, _| {
-                                remove_gpui_window_cleanly(win);
-                            });
-                        });
-                    })
-                    .detach();
-                });
-                let _ = closing.update(cx, |view, win, cx| {
-                    view.begin_exit(on_done, cx);
-                    win.refresh();
-                });
-            }
-        }
+            },
+            |view, win, on_done, cx| {
+                let started = view.begin_exit(on_done, cx);
+                win.refresh();
+                started
+            },
+            cx,
+        );
     }
 
     pub(super) fn open_popup_browser_window(

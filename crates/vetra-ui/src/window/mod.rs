@@ -9,6 +9,7 @@ mod menus;
 mod modals;
 mod page_menu;
 mod permissions;
+mod popup_host;
 mod render_chrome;
 mod render_viewport;
 mod search_engines;
@@ -31,6 +32,10 @@ use js_dialogs::{JsDialogUiState, PendingTabJsDialog};
 use menus::{PopupCloseDisposition, advance_popup_close_slots};
 use page_menu::PageContextMenuState;
 use permissions::{BlockedPopupsUiState, PermissionPromptUiState, SitesSettingsUiState};
+use popup_host::{
+    PopupAreaPx, PopupHwndStyle, PopupPresentSpec, prepare_popup_hwnd_for_enter,
+    present_prepared_popup_hwnd,
+};
 use search_engines::SearchEngineEditorState;
 use settings::{PendingSettingsLeaveAction, SettingsTabState};
 use startup::*;
