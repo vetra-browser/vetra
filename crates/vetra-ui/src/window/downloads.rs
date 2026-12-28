@@ -280,7 +280,7 @@ impl VetraWindow {
 
     pub(super) fn handle_download_updated(
         &mut self,
-        ev: DownloadUpdateEvent,
+        ev: &DownloadUpdateEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -292,7 +292,7 @@ impl VetraWindow {
         let now_ms = current_unix_ms();
         let (_id, is_new, needs_persist) = {
             let mut guard = store.lock().expect("downloads store lock");
-            guard.apply_engine_update(&ev, now_ms)
+            guard.apply_engine_update(ev, now_ms)
         };
         if needs_persist && !ev.is_anonymous {
             self.persist_downloads_if_regular();
@@ -535,7 +535,7 @@ impl VetraWindow {
             move |win, cx| {
                 cx.new(|cx| {
                     DownloadsPopupView::new(
-                        palette,
+                        &palette,
                         language,
                         entries,
                         all_downloads_hint,

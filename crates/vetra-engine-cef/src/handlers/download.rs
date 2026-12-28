@@ -88,7 +88,7 @@ wrap_download_handler! {
                 })
                 .unwrap_or_default();
             let safe_name = sanitize_download_filename(&raw_name, "download", None);
-            let engine_download_id = download_item.as_deref().map(|item| item.id());
+            let engine_download_id = download_item.as_deref().map(cef::ImplDownloadItem::id);
 
             let (allowed, configured_dir, ask_where_to_save, is_anonymous) = {
                 let mut state = self.shared.lock().expect("cef state lock");

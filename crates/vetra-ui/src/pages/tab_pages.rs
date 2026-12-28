@@ -233,7 +233,7 @@ pub fn render_new_tab_page(data: NewTabPageData) -> impl IntoElement {
             .flex_row()
             .items_center()
             .gap(px(14.0))
-            .when_some(about_header_app_icon(), |row, icon| row.child(icon))
+            .child(about_header_app_icon())
             .child(
                 div()
                     .text_size(px(30.0))

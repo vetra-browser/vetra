@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PopupCloseDisposition<W> {
     NothingToAnimate {
         flushed_closing: Option<W>,
@@ -730,7 +730,7 @@ impl VetraWindow {
             move |win, cx| {
                 cx.new(|cx| {
                     NavHistoryMenuView::new(
-                        palette,
+                        &palette,
                         language,
                         direction,
                         entries,
@@ -1189,7 +1189,7 @@ impl VetraWindow {
             move |win, cx| {
                 cx.new(|cx| {
                     SubmenuPopupView::new(
-                        palette,
+                        &palette,
                         entries,
                         opened_left,
                         Some(on_dismiss_self),
@@ -1403,7 +1403,7 @@ impl VetraWindow {
             move |win, cx| {
                 cx.new(|cx| {
                     TabContextMenuView::new(
-                        palette,
+                        &palette,
                         language,
                         flags,
                         hints,

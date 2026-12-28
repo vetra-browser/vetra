@@ -131,7 +131,7 @@ pub fn render_about_page(data: AboutPageData, actions: AboutPageActions) -> impl
                 .flex_row()
                 .items_center()
                 .gap(px(16.0))
-                .when_some(about_header_app_icon(), |row, icon| row.child(icon))
+                .child(about_header_app_icon())
                 .child(
                     div()
                         .flex_1()

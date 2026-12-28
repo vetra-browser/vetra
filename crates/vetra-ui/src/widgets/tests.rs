@@ -91,7 +91,7 @@ fn select_state_toggles_switches_active_dropdown_and_dismisses() {
 
 #[test]
 fn palette_inherits_solid_colors_from_stylesheet_and_keeps_accent_for_gradients() {
-    let css = r#"
+    let css = r"
             #root {
                 background: #101218;
                 color: #eef2ff;
@@ -106,7 +106,7 @@ fn palette_inherits_solid_colors_from_stylesheet_and_keeps_accent_for_gradients(
             .tab.active {
                 background: linear-gradient(135deg, #334066 0%, #273252 100%);
             }
-        "#;
+        ";
     let sheet = parse_stylesheet(css).expect("valid stylesheet");
     let palette = UiPalette::from_stylesheet(&sheet);
 
@@ -877,7 +877,7 @@ fn active_sidebar_nav_item_suppresses_click_press_and_hover_brightening() {
     );
 
     let active_rest = resolve_sidebar_nav_item_visuals(
-        palette,
+        &palette,
         MotionFrame {
             hover: 0.0,
             press: 0.0,
@@ -887,7 +887,7 @@ fn active_sidebar_nav_item_suppresses_click_press_and_hover_brightening() {
     for hover_t in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
         for press_t in [0.0_f32, 0.5, 1.0] {
             let sample = resolve_sidebar_nav_item_visuals(
-                palette,
+                &palette,
                 MotionFrame {
                     hover: hover_t,
                     press: press_t,
@@ -903,7 +903,7 @@ fn active_sidebar_nav_item_suppresses_click_press_and_hover_brightening() {
 
     // Inactive items still show subtle hover feedback when hovered.
     let idle_rest = resolve_sidebar_nav_item_visuals(
-        palette,
+        &palette,
         MotionFrame {
             hover: 0.0,
             press: 0.0,
@@ -911,7 +911,7 @@ fn active_sidebar_nav_item_suppresses_click_press_and_hover_brightening() {
         },
     );
     let idle_hovered = resolve_sidebar_nav_item_visuals(
-        palette,
+        &palette,
         MotionFrame {
             hover: 1.0,
             press: 0.0,
@@ -929,7 +929,7 @@ fn shortcut_chip_and_row_animate_recording_remove_slot_value_change_pulse_and_bo
 
     // 1. Mid-flight recording (`active = 0.5`) smoothly interpolates border and `×` width (`12px`).
     let mid = resolve_shortcut_chip_visuals(
-        p,
+        &p,
         false,
         true,
         MotionFrame {
@@ -950,7 +950,7 @@ fn shortcut_chip_and_row_animate_recording_remove_slot_value_change_pulse_and_bo
     // Dropdown-open chip (`keep_remove_when_active = true`) highlights border in accent while
     // keeping its `×` remove slot steady at full width so opening the menu never twitches width.
     let menu_vis = super::shortcut_editor::resolve_shortcut_chip_visuals_with_menu(
-        p,
+        &p,
         false,
         true,
         true,
@@ -983,7 +983,7 @@ fn shortcut_chip_and_row_animate_recording_remove_slot_value_change_pulse_and_bo
         "changing a shortcut value must trigger an animated confirmation pulse, got ({p_change}, {s_change})"
     );
     let pulsed_vis =
-        resolve_shortcut_chip_visuals(p, false, true, MotionFrame::default(), p_change);
+        resolve_shortcut_chip_visuals(&p, false, true, MotionFrame::default(), p_change);
     assert_ne!(pulsed_vis.outer_border, p.control_border);
 
     // Recording -> canceling with unchanged `"Ctrl+T"` must NOT false-pulse, whereas recording ->
@@ -1004,7 +1004,7 @@ fn shortcut_chip_and_row_animate_recording_remove_slot_value_change_pulse_and_bo
 
     // 3. Row border springs smoothly between resting, recording, and conflict colors.
     let mut row_border = ShortcutRowBorderMotionState::new(false, false, t0);
-    let (b_mid, b_settled) = row_border.step(p, true, false, t0 + Duration::from_secs(1), false);
+    let (b_mid, b_settled) = row_border.step(&p, true, false, t0 + Duration::from_secs(1), false);
     assert!(
         !b_settled && b_mid != p.card_border && b_mid != p.accent_border,
         "row border must animate smoothly into recording state instead of snapping"

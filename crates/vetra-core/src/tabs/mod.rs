@@ -64,7 +64,7 @@ impl Tab {
     pub fn new_localized(id: TabId, url: impl Into<String>, language: Language) -> Self {
         let raw_url = url.into();
         let (url, title) = if let Some(page) = InternalPage::parse(&raw_url) {
-            (page.url().to_string(), page.title_in(language).to_string())
+            (page.url().to_string(), page.title_in(language).clone())
         } else {
             let title = if raw_url.is_empty() {
                 language.strings().new_tab.to_string()
@@ -611,7 +611,7 @@ impl BrowserState {
         self.language = language;
         for tab in &mut self.tabs {
             if let Some(page) = tab.internal_page() {
-                tab.title = page.title_in(language).to_string();
+                tab.title.clone_from(&page.title_in(language));
             } else if tab.url.is_empty()
                 && Language::ALL
                     .iter()
@@ -621,7 +621,7 @@ impl BrowserState {
             }
             for entry in &mut tab.nav_entries {
                 if let Some(page) = InternalPage::parse(&entry.url) {
-                    entry.title = page.title_in(language).to_string();
+                    entry.title.clone_from(&page.title_in(language));
                 }
             }
         }
@@ -713,7 +713,7 @@ mod tests {
         assert_eq!(state.live_tab_count(), 1);
 
         let unloaded = state.unload_all_inactive();
-        assert!(unloaded.is_empty());
+        assert_eq!(unloaded, []);
         assert_eq!(
             state.tab_mut(credits).unwrap().lifecycle,
             TabLifecycle::Loaded
@@ -767,7 +767,7 @@ mod tests {
 
         state.advance_awake_time(Duration::from_secs(60));
         let swept = state.sweep_idle_tabs();
-        assert!(swept.is_empty());
+        assert_eq!(swept, []);
     }
 
     #[test]
@@ -957,7 +957,7 @@ mod tests {
         assert_eq!(state.tab_mut(t3).unwrap().lifecycle, TabLifecycle::Unloaded);
 
         let evicted = state.activate_tab_with_policy(t2, false);
-        assert!(evicted.is_empty());
+        assert_eq!(evicted, []);
         assert_eq!(state.active_tab, Some(t2));
         assert_eq!(state.tab_mut(t1).unwrap().lifecycle, TabLifecycle::Loaded);
         assert_eq!(state.tab_mut(t2).unwrap().lifecycle, TabLifecycle::Unloaded);

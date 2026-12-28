@@ -34,10 +34,11 @@ fn render_featured_component_card(
     spec: FeaturedComponentSpec,
     expanded: bool,
     show_license_label: &'static str,
-    palette: UiPalette,
+    palette: &UiPalette,
     on_open_url: &OpenUrlHandler,
     on_toggle_section: &ToggleSectionHandler,
 ) -> impl IntoElement {
+    let palette = *palette;
     let toggle_key = format!("featured-{}", spec.id);
     let toggle_btn_id = SharedString::from(format!("credits-toggle-{}", spec.id));
     let reveal_anim_id = SharedString::from(format!("credits-reveal-{}", spec.id));
@@ -59,7 +60,7 @@ fn render_featured_component_card(
         let link_el = TextLink::new(link.id, link.label)
             .palette(palette)
             .on_link_click(move |&disp, window, cx| {
-                open_cb(&(target_url.clone(), disp), window, cx)
+                open_cb(&(target_url.clone(), disp), window, cx);
             });
 
         if let Some(prefix) = link.prefix {
@@ -247,7 +248,7 @@ pub fn render_credits_page(data: CreditsPageData, actions: CreditsPageActions) -
             spec,
             is_open,
             s.credits_show_license,
-            palette,
+            &palette,
             &on_open_url,
             &on_toggle_section,
         ));
@@ -291,7 +292,7 @@ pub fn render_credits_page(data: CreditsPageData, actions: CreditsPageActions) -
                         TextLink::new(link_id, label)
                             .palette(palette)
                             .on_link_click(move |&disp, window, cx| {
-                                open_cb(&(pkg_url.to_string(), disp), window, cx)
+                                open_cb(&(pkg_url.to_string(), disp), window, cx);
                             }),
                     )
                     .child(

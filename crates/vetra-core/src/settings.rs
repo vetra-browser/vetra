@@ -697,39 +697,43 @@ impl AppSettings {
             self.menu_button_logo_color,
             self.menu_button_logo_chevron,
         );
+        use std::fmt::Write as _;
         for entry in self.search_engines.entries() {
-            out.push_str(&format!(
-                "search_engine.item = {}\n",
+            let _ = writeln!(
+                out,
+                "search_engine.item = {}",
                 SearchEngineCatalog::serialize_item_line(entry)
-            ));
+            );
         }
         for &action in crate::LinkOpenAction::ALL {
             let list = self.link_clicks.gestures_for(action);
             if list.is_empty() {
-                out.push_str(&format!("link_open.{} = none\n", action.config_key()));
+                let _ = writeln!(out, "link_open.{} = none", action.config_key());
             } else {
                 let formatted: Vec<&'static str> = list.iter().map(|g| g.short_key()).collect();
-                out.push_str(&format!(
-                    "link_open.{} = {}\n",
+                let _ = writeln!(
+                    out,
+                    "link_open.{} = {}",
                     action.config_key(),
                     formatted.join(" | ")
-                ));
+                );
             }
         }
         for &action in ShortcutAction::ALL {
             let list = self.shortcuts.shortcuts_for(action);
             if list.is_empty() {
-                out.push_str(&format!("shortcut.{} = none\n", action.config_key()));
+                let _ = writeln!(out, "shortcut.{} = none", action.config_key());
             } else {
                 let formatted: Vec<String> = list
                     .iter()
                     .map(|sc| format_shortcut_display(sc).unwrap_or_else(|| sc.clone()))
                     .collect();
-                out.push_str(&format!(
-                    "shortcut.{} = {}\n",
+                let _ = writeln!(
+                    out,
+                    "shortcut.{} = {}",
                     action.config_key(),
                     formatted.join(" | ")
-                ));
+                );
             }
         }
         out
@@ -1375,10 +1379,9 @@ mod tests {
             bindings.shortcuts_for(ShortcutAction::NewTab),
             &["ctrl+t".to_string()]
         );
-        assert!(
-            bindings
-                .shortcuts_for(ShortcutAction::DuplicateTab)
-                .is_empty()
+        assert_eq!(
+            bindings.shortcuts_for(ShortcutAction::DuplicateTab),
+            [] as [String; 0]
         );
 
         // Confirming replacement (force_steal = true) moves Ctrl+T from NewTab to DuplicateTab.
@@ -1386,7 +1389,10 @@ mod tests {
             bindings.assign_shortcut(ShortcutAction::DuplicateTab, None, "Ctrl+T", true),
             Ok(())
         );
-        assert!(bindings.shortcuts_for(ShortcutAction::NewTab).is_empty());
+        assert_eq!(
+            bindings.shortcuts_for(ShortcutAction::NewTab),
+            [] as [String; 0]
+        );
         assert_eq!(
             bindings.shortcuts_for(ShortcutAction::DuplicateTab),
             &["ctrl+t".to_string()]
@@ -1427,7 +1433,10 @@ mod tests {
             &["ctrl+f4".to_string()]
         );
         assert!(bindings.remove_shortcut_at(ShortcutAction::CloseTab, 0));
-        assert!(bindings.shortcuts_for(ShortcutAction::CloseTab).is_empty());
+        assert_eq!(
+            bindings.shortcuts_for(ShortcutAction::CloseTab),
+            [] as [String; 0]
+        );
 
         let settings = AppSettings {
             shortcuts: bindings.clone(),
@@ -1663,8 +1672,8 @@ mod tests {
             ]
         );
         let cleared = AppSettings::parse("tab_bar_items = \nurl_bar_items = \n");
-        assert!(cleared.tab_bar_items.is_empty());
-        assert!(cleared.url_bar_items.is_empty());
+        assert_eq!(cleared.tab_bar_items, []);
+        assert_eq!(cleared.url_bar_items, []);
     }
 
     #[test]
@@ -1893,7 +1902,7 @@ mod tests {
                 LinkClickGesture::CtrlShiftClick
             ]
         );
-        assert!(bindings.gestures_for(LinkOpenAction::NewWindow).is_empty());
+        assert_eq!(bindings.gestures_for(LinkOpenAction::NewWindow), []);
         assert_eq!(
             bindings.action_for(LinkClickGesture::ShiftMiddleClick),
             None
@@ -1919,11 +1928,7 @@ mod tests {
 
         // Removing the remaining gesture on ForegroundTab leaves it unbound (`none`) and round-trips.
         assert!(bindings.remove_gesture_at(LinkOpenAction::ForegroundTab, 0));
-        assert!(
-            bindings
-                .gestures_for(LinkOpenAction::ForegroundTab)
-                .is_empty()
-        );
+        assert_eq!(bindings.gestures_for(LinkOpenAction::ForegroundTab), []);
         assert_eq!(bindings.action_for(LinkClickGesture::CtrlShiftClick), None);
 
         let mut settings = AppSettings {

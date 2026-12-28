@@ -409,7 +409,7 @@ pub struct CustomizeToolbarBarView {
 impl CustomizeToolbarBarView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         language: Language,
         is_default_order: bool,
         available_items: Vec<ToolbarItem>,
@@ -423,7 +423,7 @@ impl CustomizeToolbarBarView {
     ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
-            palette,
+            palette: *palette,
             language,
             is_default_order,
             available_items,
@@ -436,8 +436,8 @@ impl CustomizeToolbarBarView {
         }
     }
 
-    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
-        self.palette = palette;
+    pub fn set_palette(&mut self, palette: &UiPalette, cx: &mut Context<Self>) {
+        self.palette = *palette;
         cx.notify();
     }
 
@@ -642,7 +642,7 @@ impl Render for CustomizeToolbarBarView {
             .p(px(12.0))
             .rounded(px(8.0))
             .border_1()
-            .when(self.drop_hover, |el| el.border_dashed())
+            .when(self.drop_hover, gpui::Styled::border_dashed)
             .border_color(drop_zone_border)
             .bg(drop_zone_bg)
             .flex()
@@ -740,9 +740,10 @@ pub(crate) fn render_logo_option_pill(
     checkbox_id: &'static str,
     checked: bool,
     label: &'static str,
-    p: UiPalette,
+    p: &UiPalette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let p = *p;
     InteractiveMotion::new(row_id, move |frame| {
         let hover_bg = p.popup_item_hover_bg.opacity(0.65 * frame.hover);
         let pill_bg = apply_press_tint(hover_bg, frame.press * 0.65);
@@ -805,13 +806,13 @@ pub struct ToolbarDragGhostView {
 
 impl ToolbarDragGhostView {
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         language: Language,
         item: ToolbarItem,
         menu_icon: MenuButtonIconConfig,
     ) -> Self {
         Self {
-            palette,
+            palette: *palette,
             language,
             item,
             menu_icon,
@@ -820,20 +821,20 @@ impl ToolbarDragGhostView {
 
     pub fn set_state(
         &mut self,
-        palette: UiPalette,
+        palette: &UiPalette,
         language: Language,
         item: ToolbarItem,
         menu_icon: MenuButtonIconConfig,
         cx: &mut Context<Self>,
     ) {
-        if self.palette == palette
+        if self.palette == *palette
             && self.language == language
             && self.item == item
             && self.menu_icon == menu_icon
         {
             return;
         }
-        self.palette = palette;
+        self.palette = *palette;
         self.language = language;
         self.item = item;
         self.menu_icon = menu_icon;

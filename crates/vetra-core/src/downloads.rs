@@ -262,34 +262,36 @@ impl DownloadHistory {
                 .finished_at_ms
                 .map(|v| v.to_string())
                 .unwrap_or_default();
+            use std::fmt::Write as _;
             out.push_str("\n[download]\n");
-            out.push_str(&format!("id = {}\n", entry.id.0));
-            out.push_str(&format!("state = {}\n", persisted_state.config_key()));
-            out.push_str(&format!(
-                "filename = {}\n",
+            let _ = writeln!(out, "id = {}", entry.id.0);
+            let _ = writeln!(out, "state = {}", persisted_state.config_key());
+            let _ = writeln!(
+                out,
+                "filename = {}",
                 crate::storage::escape_field(&entry.filename)
-            ));
-            out.push_str(&format!(
-                "full_path = {}\n",
+            );
+            let _ = writeln!(
+                out,
+                "full_path = {}",
                 crate::storage::escape_field(&full_path_str)
-            ));
-            out.push_str(&format!(
-                "url = {}\n",
-                crate::storage::escape_field(&entry.url)
-            ));
-            out.push_str(&format!(
-                "original_url = {}\n",
+            );
+            let _ = writeln!(out, "url = {}", crate::storage::escape_field(&entry.url));
+            let _ = writeln!(
+                out,
+                "original_url = {}",
                 crate::storage::escape_field(&entry.original_url)
-            ));
-            out.push_str(&format!(
-                "mime_type = {}\n",
+            );
+            let _ = writeln!(
+                out,
+                "mime_type = {}",
                 crate::storage::escape_field(&entry.mime_type)
-            ));
-            out.push_str(&format!("total_bytes = {}\n", entry.total_bytes));
-            out.push_str(&format!("received_bytes = {}\n", entry.received_bytes));
-            out.push_str(&format!("started_at_ms = {}\n", entry.started_at_ms));
+            );
+            let _ = writeln!(out, "total_bytes = {}", entry.total_bytes);
+            let _ = writeln!(out, "received_bytes = {}", entry.received_bytes);
+            let _ = writeln!(out, "started_at_ms = {}", entry.started_at_ms);
             if !finished.is_empty() {
-                out.push_str(&format!("finished_at_ms = {finished}\n"));
+                let _ = writeln!(out, "finished_at_ms = {finished}");
             }
         }
         out

@@ -91,6 +91,6 @@ pub(super) fn page_shell(cfg: PageShellConfig, content: impl IntoElement) -> imp
         )
 }
 
-pub(super) fn about_header_app_icon() -> Option<AppIcon> {
-    Some(AppIcon::new(ABOUT_APP_ICON_SIZE_PX))
+pub(super) fn about_header_app_icon() -> AppIcon {
+    AppIcon::new(ABOUT_APP_ICON_SIZE_PX)
 }

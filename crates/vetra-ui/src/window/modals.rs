@@ -291,7 +291,7 @@ impl VetraWindow {
         let open_task = cx.open_window(
             popup_overlay_window_options(popup_bounds, "vetra-dialog", false, parent_display_id),
             move |win, cx| {
-                cx.new(|cx| CloseConfirmDialogView::new(palette, spec, slide_from_top, win, cx))
+                cx.new(|cx| CloseConfirmDialogView::new(&palette, spec, slide_from_top, win, cx))
             },
         );
 
@@ -543,14 +543,14 @@ impl VetraWindow {
                                 }
                                 st.reset_scroll();
                             }
-                            this.navigate_tab_normalized(tab_id, url, Some(cx));
+                            this.navigate_tab_normalized(tab_id, &url, Some(cx));
                             if let Some(section) = this
                                 .state
                                 .tabs
                                 .iter()
                                 .find(|t| t.id == tab_id)
-                                .and_then(|t| t.internal_page())
-                                .and_then(|p| p.settings_section())
+                                .and_then(vetra_core::Tab::internal_page)
+                                .and_then(vetra_core::InternalPage::settings_section)
                                 && this.state.active_tab == Some(tab_id)
                             {
                                 this.sync_active_settings_view(section);

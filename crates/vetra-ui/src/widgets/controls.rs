@@ -358,8 +358,9 @@ impl Render for IconTooltipView {
 
 pub(crate) fn make_icon_tooltip(
     text: SharedString,
-    palette: UiPalette,
+    palette: &UiPalette,
 ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    let palette = *palette;
     move |_window, cx| {
         let text = text.clone();
         cx.new(move |_| IconTooltipView {
@@ -511,7 +512,7 @@ impl RenderOnce for IconButton {
                 el = el.border_1().border_color(border_color);
             }
             if let Some(tip) = tooltip {
-                el = el.tooltip(make_icon_tooltip(tip, p));
+                el = el.tooltip(make_icon_tooltip(tip, &p));
             }
 
             if disabled {
@@ -1141,7 +1142,7 @@ impl RenderOnce for Select {
             wrapper = wrapper.child(build_anchored_select_menu(
                 &self.id,
                 self.width_px,
-                p,
+                &p,
                 self.options,
                 self.on_dismiss,
             ));
@@ -1154,10 +1155,11 @@ impl RenderOnce for Select {
 pub(crate) fn build_anchored_select_menu(
     base_id: &ElementId,
     width_px: f32,
-    p: UiPalette,
+    p: &UiPalette,
     options: Vec<SelectOption>,
     on_dismiss: Option<DismissHandler>,
 ) -> gpui::Div {
+    let p = *p;
     let menu_id = ElementId::NamedChild(Arc::new(base_id.clone()), SharedString::from("menu"));
     let menu_scroll_id =
         ElementId::NamedChild(Arc::new(base_id.clone()), SharedString::from("menu-scroll"));
@@ -1615,7 +1617,7 @@ pub(super) struct SidebarNavItemVisuals {
 }
 
 pub(super) fn resolve_sidebar_nav_item_visuals(
-    p: UiPalette,
+    p: &UiPalette,
     frame: MotionFrame,
 ) -> SidebarNavItemVisuals {
     let active_t = frame.active.clamp(0.0, 1.0);
@@ -1659,7 +1661,7 @@ impl RenderOnce for SidebarNavItem {
 
         configure_sidebar_nav_motion(
             InteractiveMotion::new(id.clone(), move |frame| {
-                let vis = resolve_sidebar_nav_item_visuals(p, frame);
+                let vis = resolve_sidebar_nav_item_visuals(&p, frame);
 
                 let mut row = div()
                     .id(id)

@@ -22,7 +22,7 @@ mod tests {
 
     #[test]
     fn parses_default_theme_rules_gradients_hover_and_transitions() {
-        let css = r#"
+        let css = r"
             #tab-bar {
                 display: flex;
                 flex-direction: row;
@@ -43,7 +43,7 @@ mod tests {
                 background: linear-gradient(135deg, #334066 0%, #273252 100%);
                 color: #ffffff;
             }
-        "#;
+        ";
 
         let sheet = parse_stylesheet(css).expect("stylesheet must parse");
         let bar = sheet.resolve(Some("tab-bar"), &[]);
@@ -81,14 +81,14 @@ mod tests {
 
     #[test]
     fn parses_cubic_bezier_with_spaces_none_and_resolves_effective_transition() {
-        let css = r#"
+        let css = r"
             .tab {
                 transition: all 160ms cubic-bezier(0.2, 0, 0, 1), border-color 110ms ease-out;
             }
             .instant {
                 transition: none;
             }
-        "#;
+        ";
         let sheet = parse_stylesheet(css).expect("stylesheet must parse");
         let tab = sheet.resolve(None, &["tab"]);
         assert_eq!(tab.transitions.len(), 2);
@@ -137,12 +137,12 @@ mod tests {
     #[test]
     fn theme_cascade_merges_overrides_without_clobbering_active_state_or_border_none() {
         let sheet = parse_theme_with_defaults(
-            r#"
+            r"
             .tab {
                 background: #101520;
                 border: none;
             }
-            "#,
+            ",
         )
         .expect("parse overrides");
 

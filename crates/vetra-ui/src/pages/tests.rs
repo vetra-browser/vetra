@@ -13,8 +13,7 @@ use vetra_core::{
 
 #[test]
 fn about_page_header_includes_app_icon_matched_to_heading_block() {
-    let icon = about_header_app_icon()
-        .expect("expected About page header to include the application icon");
+    let icon = about_header_app_icon();
     // Heading block height is 36px title + 4px gap + 22px subtitle = 62px, paired with a 64px icon slot.
     assert_eq!(icon.size_px(), 64.0);
 

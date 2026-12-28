@@ -484,11 +484,11 @@ pub(crate) fn resolve_initial_window_for_app(
 pub(crate) fn next_tracked_window_placement(
     previous: Option<&SavedWindowPlacement>,
     sampled: SampledWindowState,
-    display_uuid: Option<String>,
+    display_uuid: Option<&str>,
 ) -> Option<SavedWindowPlacement> {
     let fallback_uuid = || {
         display_uuid
-            .clone()
+            .map(str::to_string)
             .or_else(|| previous.and_then(|p| p.display_uuid.clone()))
     };
     match sampled {

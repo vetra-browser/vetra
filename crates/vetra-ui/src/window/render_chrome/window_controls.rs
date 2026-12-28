@@ -101,7 +101,7 @@ impl VetraWindow {
             let bounds_probe = bounds_slot.clone();
             let on_hover = tooltip_label
                 .filter(|_| !customizing)
-                .map(|label| self.chrome_tooltip_hover_listener(id, label, None, bounds_slot, cx));
+                .map(|label| Self::chrome_tooltip_hover_listener(id, label, None, bounds_slot, cx));
             let on_click = handle_click_in_gpui.then(|| {
                 cx.listener(move |this, _, window, cx| {
                     this.close_chrome_tooltip(true, cx);
@@ -260,8 +260,8 @@ impl VetraWindow {
             };
             container = container
                 .rounded(px(6.0))
-                .when(is_dragging, |el| el.cursor_grabbing())
-                .when(!is_dragging, |el| el.cursor_grab())
+                .when(is_dragging, gpui::Styled::cursor_grabbing)
+                .when(!is_dragging, gpui::Styled::cursor_grab)
                 .child(customize_outline_overlay(
                     (0.0, 0.0, 0.0, 0.0),
                     6.0,
@@ -361,9 +361,10 @@ pub(super) fn render_address_inline_pill(
     label: SharedString,
     explicit_width_px: Option<f32>,
     is_active: bool,
-    palette: UiPalette,
+    palette: &UiPalette,
     on_mouse_down: AddressPillDownHandler,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
+    let palette = *palette;
     InteractiveMotion::new(id, move |frame| {
         let hover_bg = lerp_hsla(
             palette.control_bg,

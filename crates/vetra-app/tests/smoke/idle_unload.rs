@@ -34,7 +34,7 @@ fn idle_timer_unloads_clean_tab_while_protecting_beforeunload_and_playing_media_
             (
                 "200 OK",
                 "text/html; charset=utf-8",
-                br#"<!doctype html><html><head><title>Clean Idle Tab</title></head><body>clean</body></html>"#
+                br"<!doctype html><html><head><title>Clean Idle Tab</title></head><body>clean</body></html>"
                     .to_vec(),
             )
         }
@@ -62,7 +62,7 @@ window.addEventListener('beforeunload', (e) => {
         "/media" => (
             "200 OK",
             "text/html; charset=utf-8",
-            br#"<!doctype html>
+            br"<!doctype html>
 <html>
 <head><title>Playing Media Tab</title></head>
 <body>
@@ -104,7 +104,7 @@ window.addEventListener('beforeunload', (e) => {
 })();
 </script>
 </body>
-</html>"#
+</html>"
                 .to_vec(),
         ),
         "/media-playing" => {
@@ -128,7 +128,7 @@ window.addEventListener('beforeunload', (e) => {
             (
                 "200 OK",
                 "text/html; charset=utf-8",
-                br#"<!doctype html><html><head><title>Active Foreground Tab</title></head><body>active</body></html>"#
+                br"<!doctype html><html><head><title>Active Foreground Tab</title></head><body>active</body></html>"
                     .to_vec(),
             )
         }

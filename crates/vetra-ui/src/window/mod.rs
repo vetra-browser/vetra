@@ -1248,7 +1248,7 @@ impl VetraWindow {
         window_hub: Rc<RefCell<WindowHub>>,
         host_id: EngineHostId,
         tab_id_allocator: Arc<AtomicU64>,
-        restored_window: Option<SavedWindowSession>,
+        restored_window: Option<&SavedWindowSession>,
         adopted_tab: Option<(Tab, bool)>,
         is_popup_window: bool,
         is_anonymous: bool,
@@ -1286,7 +1286,7 @@ impl VetraWindow {
                 .display(cx)
                 .and_then(|d| d.uuid().ok())
                 .map(|u| u.to_string());
-            next_tracked_window_placement(None, sampled, display_uuid)
+            next_tracked_window_placement(None, sampled, display_uuid.as_deref())
         };
         let favicons_path = favicons_cache_path(&config.session_path);
         let history_path = history_file_path(&config.session_path);
@@ -1314,7 +1314,7 @@ impl VetraWindow {
                         let id = state.open_tab(saved.url.clone(), is_active);
                         if let Some(tab) = state.tab_mut(id) {
                             if !saved.title.trim().is_empty() {
-                                tab.title = saved.title.clone();
+                                tab.title.clone_from(&saved.title);
                             }
                             tab.restore_nav_history(
                                 saved.history.clone(),
@@ -1350,7 +1350,7 @@ impl VetraWindow {
                     &settings,
                     &config.session_path,
                     &config.initial_urls,
-                    restored_window.as_ref(),
+                    restored_window,
                 );
                 (cache, None)
             };
@@ -1449,9 +1449,9 @@ impl VetraWindow {
         let script_dirty = Arc::new(AtomicBool::new(false));
         let settings_dirty = Arc::new(AtomicBool::new(false));
         let watcher = start_file_watcher(
-            config.theme_path.clone(),
-            config.script_path.clone(),
-            config.settings_path.clone(),
+            &config.theme_path,
+            &config.script_path,
+            &config.settings_path,
             theme_dirty.clone(),
             script_dirty.clone(),
             settings_dirty.clone(),
@@ -1833,9 +1833,9 @@ fn customize_outline_overlay(
         .left(px(-bl))
         .rounded(px(radius_px.max(0.0)))
         .border_1()
-        .when(dashed, |el| el.border_dashed())
+        .when(dashed, gpui::Styled::border_dashed)
         .border_color(border_color)
-        .when_some(fill, |el, bg| el.bg(bg))
+        .when_some(fill, gpui::Styled::bg)
 }
 
 fn customize_settings_badge_overlay(
@@ -1952,9 +1952,9 @@ fn load_stylesheet_file(path: &PathBuf) -> StyleSheet {
 }
 
 fn start_file_watcher(
-    theme_path: PathBuf,
-    script_path: PathBuf,
-    settings_path: PathBuf,
+    theme_path: &Path,
+    script_path: &Path,
+    settings_path: &Path,
     theme_dirty: Arc<AtomicBool>,
     script_dirty: Arc<AtomicBool>,
     settings_dirty: Arc<AtomicBool>,
@@ -1963,14 +1963,14 @@ fn start_file_watcher(
         .parent()
         .or_else(|| settings_path.parent())?
         .to_path_buf();
-    let theme_name = theme_path.file_name().map(|n| n.to_os_string());
-    let script_name = script_path.file_name().map(|n| n.to_os_string());
-    let settings_name = settings_path.file_name().map(|n| n.to_os_string());
+    let theme_name = theme_path.file_name().map(std::ffi::OsStr::to_os_string);
+    let script_name = script_path.file_name().map(std::ffi::OsStr::to_os_string);
+    let settings_name = settings_path.file_name().map(std::ffi::OsStr::to_os_string);
 
     let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
         if let Ok(event) = res {
             for p in event.paths {
-                let name = p.file_name().map(|n| n.to_os_string());
+                let name = p.file_name().map(std::ffi::OsStr::to_os_string);
                 if name == theme_name {
                     theme_dirty.store(true, Ordering::Release);
                 }

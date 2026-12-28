@@ -61,7 +61,6 @@ pub fn parse_stylesheet(css: &str) -> Result<StyleSheet, StyleError> {
                         has_part = true;
                     }
                 }
-                Token::WhiteSpace(_) | Token::Comment(_) => {}
                 _ => {}
             }
         }

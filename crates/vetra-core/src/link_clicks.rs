@@ -149,11 +149,9 @@ impl LinkClickGesture {
 
     pub const fn default_action(self) -> LinkOpenAction {
         match self {
-            Self::MiddleClick => LinkOpenAction::BackgroundTab,
-            Self::ShiftMiddleClick => LinkOpenAction::ForegroundTab,
-            Self::CtrlClick => LinkOpenAction::BackgroundTab,
+            Self::MiddleClick | Self::CtrlClick => LinkOpenAction::BackgroundTab,
+            Self::ShiftMiddleClick | Self::CtrlShiftClick => LinkOpenAction::ForegroundTab,
             Self::ShiftClick => LinkOpenAction::NewWindow,
-            Self::CtrlShiftClick => LinkOpenAction::ForegroundTab,
         }
     }
 
@@ -213,7 +211,7 @@ impl LinkClickBindings {
 
         for &action in LinkOpenAction::ALL {
             if let Some((_, custom)) = deduped.iter().find(|(a, _)| *a == action) {
-                *result.slot_mut(action) = custom.clone();
+                result.slot_mut(action).clone_from(custom);
             } else if !explicit_actions.contains(&action) {
                 result
                     .slot_mut(action)
@@ -418,7 +416,7 @@ mod tests {
             bindings.gestures_for(LinkOpenAction::BackgroundTab),
             &[LinkClickGesture::CtrlClick]
         );
-        assert!(bindings.gestures_for(LinkOpenAction::NewWindow).is_empty());
+        assert_eq!(bindings.gestures_for(LinkOpenAction::NewWindow), []);
     }
 
     #[test]

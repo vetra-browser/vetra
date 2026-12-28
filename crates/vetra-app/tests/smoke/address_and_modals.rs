@@ -1,3 +1,4 @@
+#[cfg(all(feature = "cef", target_os = "windows"))]
 use crate::common::*;
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
@@ -160,8 +161,7 @@ fn address_suggestions_autocomplete_keyboard_nav_and_click_in_stub() {
     let (stdout, stderr) = session.finish_and_read_logs();
     assert!(
         navigated_docs,
-        "expected clicking first suggestion row to navigate to alpha.example.test/docs (popup={}x{}, click={},{}), STDOUT:\n{stdout}\nSTDERR:\n{stderr}",
-        pw, ph, click_x, click_y
+        "expected clicking first suggestion row to navigate to alpha.example.test/docs (popup={pw}x{ph}, click={click_x},{click_y}), STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert_no_fatal_logs("address suggestions smoke test", &stdout, &stderr);
 }
@@ -206,7 +206,7 @@ fn multi_window_close_confirm_modal_closes_one_or_exits_all_in_stub() {
 
     // 1. Open Window 2 via F9 (retry once if root focus settles after first paint).
     let open_win2_deadline = Instant::now() + Duration::from_secs(4);
-    let mut last_send = Instant::now() - Duration::from_secs(1);
+    let mut last_send = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
     let two_wins = loop {
         let wins = find_all_gpui_window_hwnds(pid);
         for &h in &wins {

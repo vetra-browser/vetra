@@ -563,7 +563,7 @@ impl Element for UiLabel {
             text_layout,
             window,
             cx,
-        )
+        );
     }
 
     fn paint(

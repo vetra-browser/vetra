@@ -180,7 +180,7 @@ impl StyleDeclaration {
             self.margin = other.margin;
         }
         if other.background.is_some() {
-            self.background = other.background.clone();
+            self.background.clone_from(&other.background);
         }
         if other.color.is_some() {
             self.color = other.color;
@@ -224,7 +224,7 @@ impl StyleDeclaration {
             self.font_size = other.font_size;
         }
         if !other.transitions.is_empty() {
-            self.transitions = other.transitions.clone();
+            self.transitions.clone_from(&other.transitions);
         }
     }
 

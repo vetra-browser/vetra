@@ -39,7 +39,7 @@ fn widget_popover_close_button_dismisses_and_ignores_second_click(cx: &mut TestA
     let removed_cb = removed.clone();
     let (_view, cx) = cx.add_window_view(move |window, cx| {
         ToolbarWidgetPopoverView::new(
-            UiPalette::dark(),
+            &UiPalette::dark(),
             Language::English,
             ToolbarItem::Menu,
             settings,
@@ -97,7 +97,7 @@ fn widget_popover_menu_icon_switch_and_remove_button_fire_callbacks(cx: &mut Tes
     let removed_cb = removed.clone();
     let (_view, cx) = cx.add_window_view(move |window, cx| {
         ToolbarWidgetPopoverView::new(
-            UiPalette::dark(),
+            &UiPalette::dark(),
             Language::English,
             ToolbarItem::Menu,
             settings,
@@ -149,7 +149,7 @@ fn customize_toolbar_bar_done_cancel_reset_and_palette_drag_work(cx: &mut TestAp
 
     let (view, cx) = cx.add_window_view(move |window, cx| {
         CustomizeToolbarBarView::new(
-            UiPalette::dark(),
+            &UiPalette::dark(),
             Language::English,
             true,
             items,
@@ -196,7 +196,7 @@ fn page_zoom_popup_buttons_fire_and_disable_reset_at_default(cx: &mut TestAppCon
     let reset_cb = reset.clone();
     let (view, cx) = cx.add_window_view(move |_window, _cx| {
         PageZoomPopupView::new(
-            UiPalette::dark(),
+            &UiPalette::dark(),
             Language::English,
             100,
             100,
@@ -239,7 +239,7 @@ fn blocked_popups_popup_opens_link_toggles_allow_and_opens_manage(cx: &mut TestA
     let opened_cb = opened.clone();
     let (_view, vcx) = cx.add_window_view(move |_w, _cx| {
         BlockedPopupsPopupView::new(
-            UiPalette::dark(),
+            &UiPalette::dark(),
             Language::English,
             "https://site.example",
             false,
@@ -260,7 +260,7 @@ fn blocked_popups_popup_opens_link_toggles_allow_and_opens_manage(cx: &mut TestA
     let toggled_cb = toggled.clone();
     let (_view2, vcx2) = cx.add_window_view(move |_w, _cx| {
         BlockedPopupsPopupView::new(
-            UiPalette::dark(),
+            &UiPalette::dark(),
             Language::English,
             "https://site.example",
             false,
@@ -284,7 +284,7 @@ fn blocked_popups_popup_opens_link_toggles_allow_and_opens_manage(cx: &mut TestA
     let managed_cb = managed.clone();
     let (_view3, vcx3) = cx.add_window_view(move |_w, _cx| {
         BlockedPopupsPopupView::new(
-            UiPalette::dark(),
+            &UiPalette::dark(),
             Language::English,
             "https://site.example",
             true,
@@ -314,7 +314,7 @@ fn permission_prompt_close_allow_and_block_buttons_dispatch_once(cx: &mut TestAp
     let dismissed_cb = dismissed.clone();
     let (_v1, vcx1) = cx.add_window_view(move |_w, _cx| {
         PermissionPromptPopupView::new(
-            UiPalette::dark(),
+            &UiPalette::dark(),
             Language::English,
             "https://maps.example",
             &[SitePermission::Geolocation],
@@ -335,7 +335,7 @@ fn permission_prompt_close_allow_and_block_buttons_dispatch_once(cx: &mut TestAp
     let allowed_cb = allowed.clone();
     let (_v2, vcx2) = cx.add_window_view(move |_w, _cx| {
         PermissionPromptPopupView::new(
-            UiPalette::dark(),
+            &UiPalette::dark(),
             Language::English,
             "https://maps.example",
             &[SitePermission::Geolocation],
@@ -355,7 +355,7 @@ fn permission_prompt_close_allow_and_block_buttons_dispatch_once(cx: &mut TestAp
     let blocked_cb = blocked.clone();
     let (_v3, vcx3) = cx.add_window_view(move |_w, _cx| {
         PermissionPromptPopupView::new(
-            UiPalette::dark(),
+            &UiPalette::dark(),
             Language::English,
             "https://maps.example",
             &[SitePermission::Geolocation],
@@ -408,7 +408,7 @@ fn downloads_popup_actions_dispatch_for_all_download_states(cx: &mut TestAppCont
 
     let (_view, vcx) = cx.add_window_view(move |window, cx| {
         DownloadsPopupView::new(
-            UiPalette::dark(),
+            &UiPalette::dark(),
             Language::English,
             entries,
             Some(SharedString::from("Ctrl+J")),
@@ -467,7 +467,7 @@ fn modal_confirm_dialog_clicks_cancel_and_confirm_once(cx: &mut TestAppContext) 
     let canceled_cb = canceled.clone();
     let (_v1, vcx1) = cx.add_window_view(move |window, cx| {
         ModalConfirmDialogView::new(
-            UiPalette::dark(),
+            &UiPalette::dark(),
             ModalConfirmSpec {
                 dialog_id: "test-confirm-modal",
                 title: SharedString::from("Close tab?"),
@@ -501,7 +501,7 @@ fn modal_confirm_dialog_clicks_cancel_and_confirm_once(cx: &mut TestAppContext) 
     let confirmed_cb = confirmed.clone();
     let (_v2, vcx2) = cx.add_window_view(move |window, cx| {
         ModalConfirmDialogView::new(
-            UiPalette::dark(),
+            &UiPalette::dark(),
             ModalConfirmSpec {
                 dialog_id: "test-confirm-modal-2",
                 title: SharedString::from("Close tab?"),
@@ -561,7 +561,7 @@ fn address_suggestions_popup_clicks_select_middle_delete_and_blocks_while_closin
 
     let (view, vcx) = cx.add_window_view(move |_window, _cx| {
         AddressSuggestionsPopupView::new(
-            UiPalette::dark(),
+            &UiPalette::dark(),
             items,
             Some(0),
             popup_w,
@@ -632,7 +632,7 @@ fn address_suggestions_popup_clicks_select_middle_delete_and_blocks_while_closin
     );
 
     // 4. Once closing starts, further row/delete clicks must be ignored.
-    view.update(vcx, |this, cx| this.begin_close(cx));
+    view.update(vcx, AddressSuggestionsPopupView::begin_close);
     vcx.run_until_parked();
     vcx.simulate_click(row1_bounds.center(), Modifiers::default());
     vcx.run_until_parked();
@@ -658,7 +658,7 @@ fn modal_confirm_close_multiple_windows_clicks_and_keyboard_navigation(cx: &mut 
                 Rc::new(move |_| ex.set(ex.get() + 1)),
                 Rc::new(move |_| ca.set(ca.get() + 1)),
             );
-            ModalConfirmDialogView::new(UiPalette::dark(), spec, false, window, cx)
+            ModalConfirmDialogView::new(&UiPalette::dark(), spec, false, window, cx)
         });
         vcx.simulate_resize(size(
             px(CLOSE_CONFIRM_DIALOG_WIDTH),
@@ -726,7 +726,7 @@ fn modal_confirm_before_unload_leave_reload_clicks_and_keys(cx: &mut TestAppCont
                 Rc::new(move |_| pr.set(pr.get() + 1)),
                 Rc::new(move |_| ca.set(ca.get() + 1)),
             );
-            ModalConfirmDialogView::new(UiPalette::dark(), spec, true, window, cx)
+            ModalConfirmDialogView::new(&UiPalette::dark(), spec, true, window, cx)
         });
         vcx.simulate_resize(size(
             px(CLOSE_CONFIRM_DIALOG_WIDTH),

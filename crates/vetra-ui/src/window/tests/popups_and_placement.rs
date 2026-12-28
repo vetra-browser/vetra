@@ -361,7 +361,7 @@ fn resolve_initial_window_placement_handles_multimonitor_dpi_taskbar_and_unplugg
     )
     .unwrap();
     let resolved_sec = resolve_initial_window_placement(Some(&on_secondary), &displays, true);
-    assert!(resolved_sec.display_id == Some(secondary_id));
+    assert_eq!(resolved_sec.display_id, Some(secondary_id));
     assert_eq!(
         resolved_sec.window_bounds,
         WindowBounds::Windowed(bounds(
@@ -382,7 +382,7 @@ fn resolve_initial_window_placement_handles_multimonitor_dpi_taskbar_and_unplugg
     )
     .unwrap();
     let resolved_top = resolve_initial_window_placement(Some(&top_taskbar_win), &displays, true);
-    assert!(resolved_top.display_id == Some(primary_id));
+    assert_eq!(resolved_top.display_id, Some(primary_id));
     assert_eq!(
         resolved_top.window_bounds,
         WindowBounds::Windowed(bounds(
@@ -402,7 +402,7 @@ fn resolve_initial_window_placement_handles_multimonitor_dpi_taskbar_and_unplugg
     )
     .unwrap();
     let resolved_max = resolve_initial_window_placement(Some(&max_secondary), &displays, true);
-    assert!(resolved_max.display_id == Some(secondary_id));
+    assert_eq!(resolved_max.display_id, Some(secondary_id));
     assert_eq!(
         resolved_max.window_bounds,
         WindowBounds::Maximized(bounds(
@@ -424,7 +424,7 @@ fn resolve_initial_window_placement_handles_multimonitor_dpi_taskbar_and_unplugg
     .unwrap();
     let resolved_unplugged =
         resolve_initial_window_placement(Some(&unplugged), &displays[..1], true);
-    assert!(resolved_unplugged.display_id == Some(primary_id));
+    assert_eq!(resolved_unplugged.display_id, Some(primary_id));
     assert_eq!(
         resolved_unplugged.window_bounds,
         WindowBounds::Windowed(bounds(
@@ -446,16 +446,13 @@ fn tracked_window_placement_preserves_pre_fullscreen_and_pre_minimize_states() {
         SampledWindowState::Windowed {
             bounds: (220.0, 140.0, 1360.0, 860.0),
         },
-        Some("m1".to_string()),
+        Some("m1"),
     );
     assert_eq!(tracked, Some(windowed.clone()));
 
     // Entering fullscreen must keep the pre-fullscreen windowed placement untouched.
-    let during_fs = next_tracked_window_placement(
-        tracked.as_ref(),
-        SampledWindowState::Fullscreen,
-        Some("m1".to_string()),
-    );
+    let during_fs =
+        next_tracked_window_placement(tracked.as_ref(), SampledWindowState::Fullscreen, Some("m1"));
     assert_eq!(during_fs, Some(windowed.clone()));
 
     // Maximizing updates `maximized = true` while keeping restore bounds; entering fullscreen
@@ -465,7 +462,7 @@ fn tracked_window_placement_preserves_pre_fullscreen_and_pre_minimize_states() {
         SampledWindowState::Maximized {
             restore_bounds: (220.0, 140.0, 1360.0, 860.0),
         },
-        Some("m1".to_string()),
+        Some("m1"),
     );
     assert_eq!(
         maximized,
@@ -474,7 +471,7 @@ fn tracked_window_placement_preserves_pre_fullscreen_and_pre_minimize_states() {
     let fs_from_max = next_tracked_window_placement(
         maximized.as_ref(),
         SampledWindowState::Fullscreen,
-        Some("m1".to_string()),
+        Some("m1"),
     );
     assert_eq!(fs_from_max, maximized);
 

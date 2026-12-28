@@ -182,7 +182,7 @@ where
 pub(super) fn calculate_file_sha1(path: &Path) -> Result<String> {
     let mut file = BufReader::new(File::open(path)?);
     let mut sha1 = Sha1::new();
-    let mut buffer = [0u8; 64 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
 
     loop {
         let count = file.read(&mut buffer)?;
@@ -198,7 +198,7 @@ pub(super) fn calculate_file_sha1(path: &Path) -> Result<String> {
 pub(super) fn calculate_file_sha256(path: &Path) -> Result<String> {
     let mut file = BufReader::new(File::open(path)?);
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
 
     loop {
         let count = file.read(&mut buffer)?;

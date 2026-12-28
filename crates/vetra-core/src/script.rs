@@ -196,7 +196,7 @@ pub enum BrowserCommand {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserEvent {
     PointerTopEdge(bool),
     TabActivated(u64),

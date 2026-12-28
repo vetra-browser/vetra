@@ -660,7 +660,7 @@ fn repeated_click_on_active_tab_and_background_tab_close_skip_redundant_activati
     assert_eq!(pending_reveal_tab.get(), None);
     assert_eq!(engine.ensure_calls.get(), 1);
     assert_eq!(engine.set_active_calls.get(), 1);
-    assert!(out_repeat_with_focus.script_commands.is_empty());
+    assert_eq!(out_repeat_with_focus.script_commands, []);
 
     // 3. Repeated click on already-active Tab 2 with no open dropdown and no address focus is a pure 0-work no-op.
     let out_idle_repeat = TabSwitchCtx {
@@ -682,7 +682,7 @@ fn repeated_click_on_active_tab_and_background_tab_close_skip_redundant_activati
     );
     assert_eq!(engine.ensure_calls.get(), 1);
     assert_eq!(engine.set_active_calls.get(), 1);
-    assert!(out_idle_repeat.script_commands.is_empty());
+    assert_eq!(out_idle_repeat.script_commands, []);
 
     // 4. Closing inactive background Tab 1 while Tab 2 is active does not re-activate Tab 2,
     //    does not wipe address-bar draft, and does not emit `Activated tab #2`.
@@ -705,7 +705,7 @@ fn repeated_click_on_active_tab_and_background_tab_close_skip_redundant_activati
     assert_eq!(engine.ensure_calls.get(), 1);
     assert_eq!(engine.set_active_calls.get(), 1);
     assert_eq!(address_input.text(), "https://draft.example");
-    assert!(out_bg_close.script_commands.is_empty());
+    assert_eq!(out_bg_close.script_commands, []);
 
     // 5. Closing active Tab 2 switches cleanly to Tab 3, reveals Tab 3, updates URL, and emits event once.
     let out_active_close = TabSwitchCtx {
@@ -791,7 +791,7 @@ fn default_init_js_is_silent_and_tab_switch_logs_at_debug_not_info() {
         }
         .activate(t2);
         assert!(out.switched);
-        assert!(out.script_commands.is_empty());
+        assert_eq!(out.script_commands, []);
 
         let captured = events.lock().expect("events lock").clone();
         assert!(

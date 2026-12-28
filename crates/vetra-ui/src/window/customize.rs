@@ -251,7 +251,7 @@ impl VetraWindow {
                     move |win, cx| {
                         cx.new(|cx| {
                             CustomizeToolbarBarView::new(
-                                palette,
+                                &palette,
                                 language,
                                 is_default_order,
                                 available_items,
@@ -341,7 +341,7 @@ impl VetraWindow {
             "reset-toolbar-confirm-cancel",
             "reset-toolbar-confirm-ok",
             s.toolbar_customize_reset_confirm_action,
-            |this, cx| this.reset_toolbar_items(cx),
+            super::VetraWindow::reset_toolbar_items,
             window,
             cx,
         );
@@ -599,7 +599,7 @@ impl VetraWindow {
             move |win, cx| {
                 cx.new(|cx| {
                     ToolbarWidgetPopoverView::new(
-                        palette,
+                        &palette,
                         language,
                         item,
                         settings_state,
@@ -811,7 +811,7 @@ impl VetraWindow {
             move |win, cx| {
                 cx.new(|cx| {
                     ToolbarContextMenuView::new(
-                        palette,
+                        &palette,
                         language,
                         customizing,
                         reload_ignore_cache,

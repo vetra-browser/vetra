@@ -457,7 +457,7 @@ fn is_github_releases_api_url(url: &str) -> bool {
     path_part.ends_with("/releases")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {
     Stable,
@@ -711,7 +711,7 @@ impl CefIndex {
                 };
 
                 target_platform.versions.push(CefVersion {
-                    channel: channel.clone(),
+                    channel,
                     cef_version: cef_version.to_string(),
                     files: vec![file],
                 });

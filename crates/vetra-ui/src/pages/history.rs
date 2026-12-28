@@ -582,7 +582,7 @@ pub fn render_history_page(data: HistoryPageData, actions: HistoryPageActions) -
                                 .flex_shrink_0()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_mouse_down(MouseButton::Middle, |_, _, cx| {
-                                    cx.stop_propagation()
+                                    cx.stop_propagation();
                                 })
                                 .child(
                                     Checkbox::new(cb_id.clone(), is_selected)

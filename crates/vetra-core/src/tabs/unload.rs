@@ -87,12 +87,12 @@ impl IdleUnloadTimeout {
     pub const fn duration(self) -> Option<Duration> {
         match self {
             Self::Never => None,
-            Self::Minutes10 => Some(Duration::from_secs(10 * 60)),
-            Self::Minutes30 => Some(Duration::from_secs(30 * 60)),
-            Self::Hour1 => Some(Duration::from_secs(60 * 60)),
-            Self::Hours3 => Some(Duration::from_secs(3 * 60 * 60)),
-            Self::Hours6 => Some(Duration::from_secs(6 * 60 * 60)),
-            Self::Hours12 => Some(Duration::from_secs(12 * 60 * 60)),
+            Self::Minutes10 => Some(Duration::from_mins(10)),
+            Self::Minutes30 => Some(Duration::from_mins(30)),
+            Self::Hour1 => Some(Duration::from_hours(1)),
+            Self::Hours3 => Some(Duration::from_hours(3)),
+            Self::Hours6 => Some(Duration::from_hours(6)),
+            Self::Hours12 => Some(Duration::from_hours(12)),
         }
     }
 }
@@ -310,7 +310,7 @@ mod tests {
         assert!(state.unload_policy.enabled);
         assert_eq!(
             state.unload_policy.idle_unload_after,
-            Duration::from_secs(30 * 60)
+            Duration::from_mins(30)
         );
 
         let mut opened = Vec::new();
@@ -327,12 +327,12 @@ mod tests {
             TabLifecycle::Active
         );
 
-        state.advance_awake_time(Duration::from_secs(29 * 60));
+        state.advance_awake_time(Duration::from_mins(29));
         let too_early = state.sweep_idle_tabs();
-        assert!(too_early.is_empty());
+        assert_eq!(too_early, []);
         assert_eq!(state.live_tab_count(), 8);
 
-        state.advance_awake_time(Duration::from_secs(2 * 60));
+        state.advance_awake_time(Duration::from_mins(2));
         let swept = state.sweep_idle_tabs();
         assert_eq!(swept.len(), 7);
         assert_eq!(state.live_tab_count(), 1);
@@ -347,9 +347,9 @@ mod tests {
             state.open_tab(format!("https://tab-{idx}.test"), true);
         }
 
-        state.advance_awake_time(Duration::from_secs(24 * 60 * 60));
+        state.advance_awake_time(Duration::from_hours(24));
         let swept = state.sweep_idle_tabs();
-        assert!(swept.is_empty());
+        assert_eq!(swept, []);
         assert_eq!(state.live_tab_count(), 6);
 
         let unloaded = state.unload_all_inactive();
@@ -383,7 +383,7 @@ mod tests {
         let t2 = state.open_tab("https://normal.test", true);
         let t3 = state.open_tab("https://active.test", true);
 
-        state.advance_awake_time(Duration::from_secs(11 * 60));
+        state.advance_awake_time(Duration::from_mins(11));
         let swept = state.sweep_idle_tabs();
         assert_eq!(swept, vec![t2]);
         assert_eq!(state.tab_mut(t1).unwrap().lifecycle, TabLifecycle::Loaded);
@@ -421,13 +421,13 @@ mod tests {
             cur += Duration::from_secs(1);
             state.set_awake_elapsed(clock.tick(cur));
         }
-        assert_eq!(clock.elapsed(), Duration::from_secs(20 * 60));
-        assert!(state.collect_idle_unload_candidates().is_empty());
+        assert_eq!(clock.elapsed(), Duration::from_mins(20));
+        assert_eq!(state.collect_idle_unload_candidates(), []);
 
         // Laptop sleeps for 3 hours in a single jump -> sleep must NOT count!
-        cur += Duration::from_secs(3 * 60 * 60);
+        cur += Duration::from_hours(3);
         state.set_awake_elapsed(clock.tick(cur));
-        assert_eq!(clock.elapsed(), Duration::from_secs(20 * 60));
+        assert_eq!(clock.elapsed(), Duration::from_mins(20));
         assert!(
             state.collect_idle_unload_candidates().is_empty(),
             "tab idle for 20m before 3h sleep must still have 10m awake budget remaining"
@@ -451,13 +451,13 @@ mod tests {
         assert!(state.set_tab_playing_media(media_tab, true));
 
         // 45 minutes of awake browsing pass: normal_tab is eligible, media_tab is protected!
-        state.advance_awake_time(Duration::from_secs(45 * 60));
+        state.advance_awake_time(Duration::from_mins(45));
         assert_eq!(state.collect_idle_unload_candidates(), vec![normal_tab]);
         assert!(state.unload_tab(normal_tab));
 
         // Music pauses at t = 45m -> idle timer for media_tab resets from 45m!
         assert!(state.set_tab_playing_media(media_tab, false));
-        state.advance_awake_time(Duration::from_secs(29 * 60));
+        state.advance_awake_time(Duration::from_mins(29));
         assert!(
             state.collect_idle_unload_candidates().is_empty(),
             "paused media tab must get a fresh 30m idle window after playback stops"
@@ -475,8 +475,8 @@ mod tests {
             .collect();
         assert_eq!(keys, vec!["never", "10m", "30m", "1h", "3h", "6h", "12h"]);
         assert_eq!(
-            IdleUnloadTimeout::parse_config_key("3h").and_then(|t| t.duration()),
-            Some(Duration::from_secs(3 * 60 * 60))
+            IdleUnloadTimeout::parse_config_key("3h").and_then(IdleUnloadTimeout::duration),
+            Some(Duration::from_hours(3))
         );
         assert_eq!(IdleUnloadTimeout::parse_config_key("2h"), None);
     }

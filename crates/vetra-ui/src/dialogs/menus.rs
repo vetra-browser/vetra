@@ -77,8 +77,8 @@ impl MainMenuActionRow {
 
 pub(crate) const MAIN_MENU_HAS_LEADING_ICONS: bool = true;
 
-pub(crate) const fn main_menu_zoom_icon() -> Option<IconGlyph> {
-    Some(IconGlyph::Search)
+pub(crate) const fn main_menu_zoom_icon() -> IconGlyph {
+    IconGlyph::Search
 }
 
 pub(crate) fn build_main_menu_item(
@@ -87,10 +87,10 @@ pub(crate) fn build_main_menu_item(
     label: &'static str,
     hint: Option<&SharedString>,
     customizing_toolbar: bool,
-    palette: UiPalette,
+    palette: &UiPalette,
 ) -> MenuItem {
     let mut item = MenuItem::new(id, label)
-        .palette(palette)
+        .palette(*palette)
         .icon(row.icon(customizing_toolbar));
     if let Some(h) = hint {
         item = item.hint(h.clone());
@@ -101,11 +101,7 @@ pub(crate) fn build_main_menu_item(
 pub(crate) fn compute_main_menu_zoom_row_width(zoom_label_w: f32) -> f32 {
     // Zoom controls width: 22px minus + 4px + 50px pill + 4px + 22px plus = 102px,
     // + 18px gap + leading icon slot (14px + 8px) + 2*(border+pad+10).
-    let leading_px = if main_menu_zoom_icon().is_some() {
-        MENU_ITEM_LEADING_SLOT_PX + MENU_ITEM_GAP_PX
-    } else {
-        0.0
-    };
+    let leading_px = MENU_ITEM_LEADING_SLOT_PX + MENU_ITEM_GAP_PX;
     (leading_px
         + zoom_label_w
         + 18.0
@@ -479,8 +475,8 @@ impl MenuPopupView {
         }
     }
 
-    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
-        self.palette = palette;
+    pub fn set_palette(&mut self, palette: &UiPalette, cx: &mut Context<Self>) {
+        self.palette = *palette;
         cx.notify();
     }
 
@@ -569,7 +565,7 @@ impl MenuPopupView {
                     p.text_muted
                 })
                 .whitespace_nowrap()
-                .when_some(bg, |el, c| el.bg(c))
+                .when_some(bg, gpui::Styled::bg)
                 .child(pct_label.clone());
             if can_reset {
                 let cb = on_reset.clone();
@@ -597,20 +593,19 @@ impl MenuPopupView {
             .items_center()
             .gap(px(MENU_ITEM_GAP_PX));
 
-        if let Some(zoom_glyph) = main_menu_zoom_icon() {
-            row = row.child(
-                div()
-                    .w(px(MENU_ITEM_LEADING_SLOT_PX))
-                    .h(px(MENU_ITEM_LEADING_SLOT_PX))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(label_fg)
-                    .when(!can_zoom, |el| el.opacity(0.55))
-                    .child(VectorIcon::new(zoom_glyph).size(MENU_ITEM_ICON_SIZE_PX)),
-            );
-        }
+        let zoom_glyph = main_menu_zoom_icon();
+        row = row.child(
+            div()
+                .w(px(MENU_ITEM_LEADING_SLOT_PX))
+                .h(px(MENU_ITEM_LEADING_SLOT_PX))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(label_fg)
+                .when(!can_zoom, |el| el.opacity(0.55))
+                .child(VectorIcon::new(zoom_glyph).size(MENU_ITEM_ICON_SIZE_PX)),
+        );
 
         row.child(
             div()
@@ -689,7 +684,7 @@ impl Render for MenuPopupView {
             strings.menu_new_window,
             self.new_window_hint.as_ref(),
             self.customizing_toolbar,
-            p,
+            &p,
         )
         .on_click(cx.listener(move |this, _, _window, cx| {
             this.dispatch_terminal(&on_new_window, cx);
@@ -700,7 +695,7 @@ impl Render for MenuPopupView {
             strings.menu_new_anonymous_window,
             self.new_anonymous_window_hint.as_ref(),
             self.customizing_toolbar,
-            p,
+            &p,
         )
         .on_click(cx.listener(move |this, _, _window, cx| {
             this.dispatch_terminal(&on_new_anonymous_window, cx);
@@ -711,7 +706,7 @@ impl Render for MenuPopupView {
             customize_label,
             None,
             self.customizing_toolbar,
-            p,
+            &p,
         )
         .on_click(cx.listener(move |this, _, _window, cx| {
             this.dispatch_terminal(&on_customize, cx);
@@ -722,7 +717,7 @@ impl Render for MenuPopupView {
             strings.menu_history,
             self.history_hint.as_ref(),
             self.customizing_toolbar,
-            p,
+            &p,
         )
         .on_click(cx.listener(move |this, _, _window, cx| {
             this.dispatch_terminal(&on_history, cx);
@@ -733,7 +728,7 @@ impl Render for MenuPopupView {
             strings.menu_downloads,
             self.downloads_hint.as_ref(),
             self.customizing_toolbar,
-            p,
+            &p,
         )
         .on_click(cx.listener(move |this, _, _window, cx| {
             this.dispatch_terminal(&on_downloads, cx);
@@ -744,7 +739,7 @@ impl Render for MenuPopupView {
             strings.menu_settings,
             self.settings_hint.as_ref(),
             self.customizing_toolbar,
-            p,
+            &p,
         )
         .on_click(cx.listener(move |this, _, _window, cx| {
             this.dispatch_terminal(&on_settings, cx);
@@ -755,7 +750,7 @@ impl Render for MenuPopupView {
             strings.menu_about,
             None,
             self.customizing_toolbar,
-            p,
+            &p,
         )
         .on_click(cx.listener(move |this, _, _window, cx| {
             this.dispatch_terminal(&on_about, cx);
@@ -766,7 +761,7 @@ impl Render for MenuPopupView {
             strings.menu_close_window,
             self.close_window_hint.as_ref(),
             self.customizing_toolbar,
-            p,
+            &p,
         )
         .on_click(cx.listener(move |this, _, _window, cx| {
             this.dispatch_terminal(&on_close_window, cx);
@@ -777,7 +772,7 @@ impl Render for MenuPopupView {
             strings.menu_restart,
             self.restart_hint.as_ref(),
             self.customizing_toolbar,
-            p,
+            &p,
         )
         .on_click(cx.listener(move |this, _, _window, cx| {
             this.dispatch_terminal(&on_restart, cx);
@@ -788,7 +783,7 @@ impl Render for MenuPopupView {
             strings.menu_exit,
             self.exit_hint.as_ref(),
             self.customizing_toolbar,
-            p,
+            &p,
         )
         .on_click(cx.listener(move |this, _, _window, cx| {
             this.dispatch_terminal(&on_exit, cx);
@@ -969,7 +964,7 @@ pub struct SubmenuPopupView {
 
 impl SubmenuPopupView {
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         entries: Vec<SubmenuEntry>,
         opened_left: bool,
         on_dismiss_self: Option<AppCallback>,
@@ -979,7 +974,7 @@ impl SubmenuPopupView {
         let enter_offset_x = if opened_left { 4.0 } else { -4.0 };
         Self {
             focus_handle: cx.focus_handle(),
-            palette,
+            palette: *palette,
             entries,
             enter_offset_x,
             closing: false,
@@ -996,8 +991,8 @@ impl SubmenuPopupView {
         true
     }
 
-    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
-        self.palette = palette;
+    pub fn set_palette(&mut self, palette: &UiPalette, cx: &mut Context<Self>) {
+        self.palette = *palette;
         cx.notify();
     }
 
@@ -1291,7 +1286,7 @@ pub struct TabContextMenuView {
 impl TabContextMenuView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         language: Language,
         flags: TabContextMenuFlags,
         hints: TabContextMenuHints,
@@ -1309,7 +1304,7 @@ impl TabContextMenuView {
 
         Self {
             focus_handle,
-            palette,
+            palette: *palette,
             language,
             flags,
             hints,
@@ -1350,8 +1345,8 @@ impl TabContextMenuView {
         }
     }
 
-    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
-        self.palette = palette;
+    pub fn set_palette(&mut self, palette: &UiPalette, cx: &mut Context<Self>) {
+        self.palette = *palette;
         cx.notify();
     }
 
@@ -1601,7 +1596,7 @@ pub struct NavHistoryMenuView {
 impl NavHistoryMenuView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         language: Language,
         direction: NavHistoryDirection,
         entries: Vec<NavHistoryMenuEntry>,
@@ -1617,7 +1612,7 @@ impl NavHistoryMenuView {
 
         Self {
             focus_handle,
-            palette,
+            palette: *palette,
             language,
             direction,
             entries,
@@ -1652,8 +1647,8 @@ impl NavHistoryMenuView {
         self.motion.set_logical_size(width_logical, height_logical);
     }
 
-    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
-        self.palette = palette;
+    pub fn set_palette(&mut self, palette: &UiPalette, cx: &mut Context<Self>) {
+        self.palette = *palette;
         cx.notify();
     }
 
@@ -1772,7 +1767,7 @@ pub struct ToolbarContextMenuView {
 impl ToolbarContextMenuView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         language: Language,
         customizing_toolbar: bool,
         reload_ignore_cache: Option<ToolbarReloadActionSpec>,
@@ -1786,7 +1781,7 @@ impl ToolbarContextMenuView {
     ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
-            palette,
+            palette: *palette,
             language,
             customizing_toolbar,
             reload_ignore_cache,
@@ -1817,8 +1812,8 @@ impl ToolbarContextMenuView {
         self.motion.begin_exit(on_complete, cx)
     }
 
-    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
-        self.palette = palette;
+    pub fn set_palette(&mut self, palette: &UiPalette, cx: &mut Context<Self>) {
+        self.palette = *palette;
         cx.notify();
     }
 

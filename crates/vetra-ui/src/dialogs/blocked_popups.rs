@@ -48,7 +48,7 @@ pub struct BlockedPopupsPopupView {
 impl BlockedPopupsPopupView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         language: Language,
         source_origin: &str,
         currently_allowed: bool,
@@ -63,7 +63,7 @@ impl BlockedPopupsPopupView {
         let has_origin = !source_origin.trim().is_empty();
         let height_logical = blocked_popups_popup_height(openable_urls.len(), is_anonymous);
         Self {
-            palette,
+            palette: *palette,
             language,
             has_origin,
             currently_allowed,
@@ -82,8 +82,8 @@ impl BlockedPopupsPopupView {
         }
     }
 
-    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
-        self.palette = palette;
+    pub fn set_palette(&mut self, palette: &UiPalette, cx: &mut Context<Self>) {
+        self.palette = *palette;
         cx.notify();
     }
 

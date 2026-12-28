@@ -573,7 +573,7 @@ pub(super) fn plan_startup_insert_after(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open_browser_window(
-    hub: Rc<RefCell<WindowHub>>,
+    hub: &Rc<RefCell<WindowHub>>,
     restored_window: Option<SavedWindowSession>,
     adopted_tab: Option<(Tab, bool)>,
     initial_urls: Vec<String>,
@@ -657,7 +657,7 @@ pub(super) fn open_browser_window(
                     hub_for_view,
                     host_id,
                     tab_id_allocator,
-                    restored_window,
+                    restored_window.as_ref(),
                     adopted_tab,
                     is_popup_window,
                     is_anonymous,
@@ -1296,7 +1296,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             let first_is_top = top_launch_idx == Some(0);
             let first_defer_show = is_multi_window && !background_test && !first_minimized;
             let first_task = open_browser_window(
-                hub.clone(),
+                &hub,
                 first_win,
                 None,
                 first_urls,
@@ -1355,7 +1355,7 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
                         let defer_show = !background_test && !is_minimized;
                         let next_task = cx.update(|app| {
                             open_browser_window(
-                                hub.clone(),
+                                &hub,
                                 restored_win,
                                 None,
                                 urls,

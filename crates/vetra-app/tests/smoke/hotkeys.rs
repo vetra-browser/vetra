@@ -685,7 +685,7 @@ fn tab_movement_and_new_window_shortcuts_intercept_in_cef() {
     //    then close remaining single Window 1 cleanly via WM_CLOSE.
     let mut win2_closed = false;
     let close2_deadline = Instant::now() + Duration::from_secs(6);
-    let mut last_f4 = Instant::now() - Duration::from_secs(1);
+    let mut last_f4 = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
     while Instant::now() < close2_deadline {
         if unsafe { IsWindow(win2_hwnd) } == 0 {
             win2_closed = true;

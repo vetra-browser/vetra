@@ -366,7 +366,7 @@ impl VetraWindow {
                     return;
                 }
                 self.close_permission_prompt_popup(true, cx);
-                self.open_permission_prompt_popup(tab_id, req, window, cx);
+                self.open_permission_prompt_popup(tab_id, &req, window, cx);
             }
             None => {
                 if self.permission_prompt.displayed.is_some()
@@ -382,7 +382,7 @@ impl VetraWindow {
     fn open_permission_prompt_popup(
         &mut self,
         tab_id: TabId,
-        request: PermissionPromptRequest,
+        request: &PermissionPromptRequest,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -487,7 +487,7 @@ impl VetraWindow {
             move |_win, cx| {
                 cx.new(|_cx| {
                     PermissionPromptPopupView::new(
-                        palette,
+                        &palette,
                         language,
                         &origin,
                         &perms,
@@ -633,7 +633,7 @@ impl VetraWindow {
             .permission_prompt
             .pending_by_tab
             .get(&tab_id)
-            .is_some_and(|q| q.is_empty())
+            .is_some_and(std::collections::VecDeque::is_empty)
         {
             self.permission_prompt.pending_by_tab.remove(&tab_id);
         }
@@ -686,7 +686,7 @@ impl VetraWindow {
 
     pub(super) fn set_site_permission_from_settings(
         &mut self,
-        origin: String,
+        origin: &str,
         permission: SitePermission,
         decision: Option<PermissionDecision>,
         cx: &mut Context<Self>,
@@ -698,22 +698,18 @@ impl VetraWindow {
             } else {
                 &mut hub.site_permissions
             };
-            store.set_site_override(&origin, permission, decision)
+            store.set_site_override(origin, permission, decision)
         };
         if decision.is_some() {
             for st in self.settings_tabs.values_mut() {
                 st.sites_settings_ui
                     .added_empty_sites
-                    .retain(|o| o != &origin);
+                    .retain(|o| o != origin);
             }
         }
         if changed {
-            self.engine.sync_site_permission(
-                self.is_anonymous,
-                Some(&origin),
-                permission,
-                decision,
-            );
+            self.engine
+                .sync_site_permission(self.is_anonymous, Some(origin), permission, decision);
             self.persist_and_broadcast_site_permissions(cx);
             cx.notify();
         }
@@ -721,7 +717,7 @@ impl VetraWindow {
 
     pub(super) fn remove_site_permissions_from_settings(
         &mut self,
-        origin: String,
+        origin: &str,
         cx: &mut Context<Self>,
     ) {
         let mut removed_empty = false;
@@ -729,8 +725,8 @@ impl VetraWindow {
             let before = st.sites_settings_ui.added_empty_sites.len();
             st.sites_settings_ui
                 .added_empty_sites
-                .retain(|o| o != &origin);
-            st.sites_settings_ui.expanded_site_origins.remove(&origin);
+                .retain(|o| o != origin);
+            st.sites_settings_ui.expanded_site_origins.remove(origin);
             if st.sites_settings_ui.added_empty_sites.len() != before {
                 removed_empty = true;
             }
@@ -744,17 +740,17 @@ impl VetraWindow {
             };
             let perms = store
                 .sites
-                .get(&origin)
+                .get(origin)
                 .map(|m| m.keys().copied().collect())
                 .unwrap_or_default();
-            let had_zoom = store.site_zoom.contains_key(&origin);
-            store.remove_site(&origin);
+            let had_zoom = store.site_zoom.contains_key(origin);
+            store.remove_site(origin);
             (perms, had_zoom)
         };
         if !removed_perms.is_empty() || had_zoom {
             for perm in removed_perms {
                 self.engine
-                    .sync_site_permission(self.is_anonymous, Some(&origin), perm, None);
+                    .sync_site_permission(self.is_anonymous, Some(origin), perm, None);
             }
             if had_zoom {
                 let snapshot = self.current_site_permissions();
@@ -1167,7 +1163,7 @@ impl VetraWindow {
             move |_win, cx| {
                 cx.new(|_cx| {
                     BlockedPopupsPopupView::new(
-                        palette,
+                        &palette,
                         language,
                         &origin_clone,
                         currently_allowed,
@@ -1331,7 +1327,7 @@ impl VetraWindow {
         let hub = self.window_hub.clone();
         let is_anonymous = self.is_anonymous;
         open_browser_window(
-            hub,
+            &hub,
             None,
             adopted_tab.map(|t| (t, true)),
             initial_urls,
@@ -1386,7 +1382,7 @@ impl VetraWindow {
             PermissionDecision::Block
         };
         self.set_site_permission_from_settings(
-            source_origin.to_string(),
+            source_origin,
             SitePermission::Popups,
             Some(decision),
             cx,

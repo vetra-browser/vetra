@@ -157,7 +157,7 @@ impl DwmFullscreenAnimator {
             let _ = std::thread::Builder::new()
                 .name("vetra-fs-dwm".to_string())
                 .spawn(move || {
-                    win32_impl::run_dwm_overlay_thread(rx, gen_clone, wake_clone);
+                    win32_impl::run_dwm_overlay_thread(&rx, &gen_clone, &wake_clone);
                 });
             Self {
                 generation,

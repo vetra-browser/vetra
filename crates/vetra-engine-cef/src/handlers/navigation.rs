@@ -48,9 +48,9 @@ pub(crate) fn resolve_navigation_entry_title(resolved_url: &str, raw_title: &str
 }
 
 pub(crate) fn inspect_visible_navigation_urls(browser: Option<&cef::Browser>) -> (String, String) {
-    use cef::{ImplBrowser, ImplBrowserHost};
+    use cef::ImplBrowserHost;
     let Some(entry) = browser
-        .and_then(|b| b.host())
+        .and_then(cef::ImplBrowser::host)
         .and_then(|h| h.visible_navigation_entry())
     else {
         return (String::new(), String::new());

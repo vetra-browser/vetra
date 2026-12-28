@@ -123,14 +123,14 @@ mod tests {
         }
         assert_eq!(
             main_menu_zoom_icon(),
-            Some(IconGlyph::Search),
+            IconGlyph::Search,
             "Zoom row must display a leading magnifying-glass icon aligned with sibling items"
         );
 
         let palette = UiPalette::dark();
         let default_items: Vec<_> = MainMenuActionRow::ALL
             .into_iter()
-            .map(|row| build_main_menu_item(row, "id", "Label", None, false, palette))
+            .map(|row| build_main_menu_item(row, "id", "Label", None, false, &palette))
             .collect();
         assert!(menu_should_reserve_leading_slot(&default_items));
 
@@ -156,7 +156,7 @@ mod tests {
         assert_eq!(actual_default, expected_default);
 
         let mut all_eleven_icons: HashSet<IconGlyph> = actual_default.into_iter().collect();
-        all_eleven_icons.insert(main_menu_zoom_icon().unwrap());
+        all_eleven_icons.insert(main_menu_zoom_icon());
         assert_eq!(
             all_eleven_icons.len(),
             11,
@@ -169,7 +169,7 @@ mod tests {
             "Done",
             None,
             true,
-            palette,
+            &palette,
         );
         assert_eq!(customizing_item.leading_icon(), Some(IconGlyph::Check));
 

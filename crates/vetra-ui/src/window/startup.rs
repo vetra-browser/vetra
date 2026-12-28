@@ -385,7 +385,8 @@ mod tests {
         // Tab 2 also hangs -> Tab 3 dispatches once STARTUP_BG_IN_FLIGHT_MAX elapses.
         assert_eq!(
             q.poll_next_ready(
-                t_after_head_start + STARTUP_BG_IN_FLIGHT_MAX - Duration::from_millis(10),
+                t_after_head_start
+                    + STARTUP_BG_IN_FLIGHT_MAX.saturating_sub(Duration::from_millis(10)),
                 |_| true
             ),
             None

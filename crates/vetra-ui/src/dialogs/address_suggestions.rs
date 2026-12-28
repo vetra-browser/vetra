@@ -112,7 +112,7 @@ pub struct AddressSuggestionsPopupView {
 impl AddressSuggestionsPopupView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         items: Vec<AddressSuggestionRow>,
         selected_index: Option<usize>,
         width_logical: f32,
@@ -141,7 +141,7 @@ impl AddressSuggestionsPopupView {
             .collect();
 
         Self {
-            palette,
+            palette: *palette,
             rows,
             collapsing_rows: Vec::new(),
             next_slot_id,
@@ -219,8 +219,8 @@ impl AddressSuggestionsPopupView {
         }
     }
 
-    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
-        self.palette = palette;
+    pub fn set_palette(&mut self, palette: &UiPalette, cx: &mut Context<Self>) {
+        self.palette = *palette;
         cx.notify();
     }
 
@@ -560,7 +560,7 @@ impl AddressSuggestionsPopupView {
 
     fn render_row_content(
         item: &AddressSuggestionRow,
-        palette: UiPalette,
+        palette: &UiPalette,
         title_color: gpui::Hsla,
         url_color: gpui::Hsla,
         icon_color: gpui::Hsla,
@@ -657,7 +657,7 @@ impl AddressSuggestionsPopupView {
 
     fn render_collapsing_row(
         collapsing: &CollapsingSuggestionRow,
-        palette: UiPalette,
+        palette: &UiPalette,
     ) -> impl IntoElement {
         let height_px = collapsing.height_spring.position.max(0.0);
         let opacity = collapsing.opacity();
@@ -721,7 +721,7 @@ impl Render for AddressSuggestionsPopupView {
                 .iter()
                 .filter(|c| c.insert_before_index == idx)
             {
-                rows_col = rows_col.child(Self::render_collapsing_row(collapsing, palette));
+                rows_col = rows_col.child(Self::render_collapsing_row(collapsing, &palette));
             }
 
             let is_selected = selected_index == Some(idx);
@@ -758,7 +758,7 @@ impl Render for AddressSuggestionsPopupView {
                 let url_color = lerp_hsla(palette.link, palette.link_hover, active_mix);
                 let icon_color = lerp_hsla(palette.text_muted, palette.link, active_mix);
                 let (leading, text_row) =
-                    Self::render_row_content(&item, palette, title_color, url_color, icon_color);
+                    Self::render_row_content(&item, &palette, title_color, url_color, icon_color);
 
                 let mut el = div()
                     .id(("address-suggestion-item", slot_id))
@@ -890,7 +890,7 @@ impl Render for AddressSuggestionsPopupView {
             .iter()
             .filter(|c| c.insert_before_index >= live_count)
         {
-            rows_col = rows_col.child(Self::render_collapsing_row(collapsing, palette));
+            rows_col = rows_col.child(Self::render_collapsing_row(collapsing, &palette));
         }
 
         let bottom_pad = (ADDRESS_SUGGESTIONS_PADDING_PX - ADDRESS_SUGGESTION_ROW_GAP_PX).max(0.0);
@@ -936,7 +936,7 @@ mod tests {
         let palette = UiPalette::from_stylesheet(&StyleSheet::default_theme());
         let items = urls.iter().map(|u| sample_row(u)).collect();
         let mut view = AddressSuggestionsPopupView::new(
-            palette,
+            &palette,
             items,
             None,
             400.0,

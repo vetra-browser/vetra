@@ -80,14 +80,14 @@ pub struct ChromeTooltipPopupView {
 
 impl ChromeTooltipPopupView {
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         label: SharedString,
         shortcut: Option<SharedString>,
         width_logical: f32,
         animations_enabled: bool,
     ) -> Self {
         Self {
-            palette,
+            palette: *palette,
             label,
             shortcut,
             motion: PopupWindowMotion::new(

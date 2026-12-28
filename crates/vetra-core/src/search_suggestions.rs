@@ -414,7 +414,10 @@ mod tests {
         );
 
         // Invalid JSON fails safely
-        assert!(parse_search_suggestions_response(b"<html>not json</html>", 8).is_empty());
+        assert_eq!(
+            parse_search_suggestions_response(b"<html>not json</html>", 8),
+            [] as [String; 0]
+        );
     }
 
     #[test]
@@ -450,7 +453,7 @@ mod tests {
         let merged = merge_address_bar_suggestions(&history_items, &search_items, 8);
         assert_eq!(merged.len(), 8);
         // First 4 are history, remaining 4 are non-duplicate search suggestions.
-        assert!(merged[..4].iter().all(|s| s.is_history()));
+        assert!(merged[..4].iter().all(AddressBarSuggestion::is_history));
         assert!(merged[4..].iter().all(|s| !s.is_history()));
         // Duplicate search URL for "rust" was skipped.
         assert_eq!(merged[4].address_bar_text(), "rust book");

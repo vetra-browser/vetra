@@ -107,7 +107,7 @@ pub struct ToolbarWidgetPopoverView {
 impl ToolbarWidgetPopoverView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         language: Language,
         item: ToolbarItem,
         settings: ToolbarWidgetSettingsState,
@@ -124,7 +124,7 @@ impl ToolbarWidgetPopoverView {
         );
         Self {
             focus_handle: cx.focus_handle(),
-            palette,
+            palette: *palette,
             language,
             item,
             settings,
@@ -155,8 +155,8 @@ impl ToolbarWidgetPopoverView {
         self.motion.begin_exit(on_complete, cx)
     }
 
-    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
-        self.palette = palette;
+    pub fn set_palette(&mut self, palette: &UiPalette, cx: &mut Context<Self>) {
+        self.palette = *palette;
         cx.notify();
     }
 
@@ -414,7 +414,7 @@ impl Render for ToolbarWidgetPopoverView {
                                         "widget-menu-logo-color",
                                         cfg.logo_color,
                                         strings.toolbar_customize_menu_logo_color,
-                                        p,
+                                        &p,
                                         on_color_click,
                                     ))
                                     .child(render_logo_option_pill(
@@ -422,7 +422,7 @@ impl Render for ToolbarWidgetPopoverView {
                                         "widget-menu-logo-chevron",
                                         cfg.logo_chevron,
                                         strings.toolbar_customize_menu_logo_chevron,
-                                        p,
+                                        &p,
                                         on_chevron_click,
                                     )),
                             ),
@@ -452,7 +452,7 @@ impl Render for ToolbarWidgetPopoverView {
                         "widget-nav-hide-empty",
                         checked,
                         strings.nav_menu_hide_when_empty,
-                        p,
+                        &p,
                         on_click,
                     ))
                     .child(make_divider());
@@ -480,7 +480,7 @@ impl Render for ToolbarWidgetPopoverView {
                         "widget-downloads-hide-empty",
                         checked,
                         strings.widget_popover_hide_downloads_when_empty,
-                        p,
+                        &p,
                         on_click,
                     ))
                     .child(make_divider());
@@ -688,7 +688,7 @@ impl Render for ToolbarWidgetPopoverView {
                         "widget-tabs-auto-hide",
                         auto_hide_tabs,
                         strings.settings_auto_hide_tabs_title,
-                        p,
+                        &p,
                         on_click,
                     ))
                     .child(
@@ -878,9 +878,10 @@ fn render_checkbox_setting_row(
     checkbox_id: &'static str,
     checked: bool,
     label: &'static str,
-    p: UiPalette,
+    p: &UiPalette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let p = *p;
     div()
         .w_full()
         .min_w_0()

@@ -243,7 +243,10 @@ fn normalizes_favicon_candidates_and_rejects_stale_or_unloaded_favicon_downloads
 
     // Stale generation 1 from previous navigation must be ignored.
     assert!(!record_downloaded_favicon(&shared, tab, 1, vec![1, 2, 3]));
-    assert!(shared.lock().unwrap().events.is_empty());
+    assert_eq!(
+        shared.lock().unwrap().events,
+        [] as [vetra_engine::EngineEvent; 0]
+    );
 
     // Matching generation 2 while tab is live queues FaviconChanged.
     assert!(record_downloaded_favicon(&shared, tab, 2, vec![8, 9]));
@@ -261,7 +264,10 @@ fn normalizes_favicon_candidates_and_rejects_stale_or_unloaded_favicon_downloads
         st.pending_creates.remove(&tab);
     }
     assert!(!record_downloaded_favicon(&shared, tab, 2, vec![4, 5]));
-    assert!(shared.lock().unwrap().events.is_empty());
+    assert_eq!(
+        shared.lock().unwrap().events,
+        [] as [vetra_engine::EngineEvent; 0]
+    );
 }
 
 #[test]
@@ -336,7 +342,10 @@ fn standalone_favicon_fetch_validates_image_magic_retries_fallbacks_and_isolates
                 image_bytes: Some(ico_bytes),
             }]
         );
-        assert!(st.hosts.get(&anon_host).unwrap().events.is_empty());
+        assert_eq!(
+            st.hosts.get(&anon_host).unwrap().events,
+            [] as [vetra_engine::EngineEvent; 0]
+        );
     }
 }
 
@@ -427,7 +436,10 @@ fn queues_initial_loading_state_on_new_tab_and_drops_stale_loading_callbacks_aft
         tab,
         "https://example.com"
     ));
-    assert!(shared.lock().unwrap().events.is_empty());
+    assert_eq!(
+        shared.lock().unwrap().events,
+        [] as [vetra_engine::EngineEvent; 0]
+    );
 
     // Live load completion is recorded normally.
     assert!(record_loading_state_change(
@@ -451,7 +463,10 @@ fn queues_initial_loading_state_on_new_tab_and_drops_stale_loading_callbacks_aft
     assert!(!record_loading_state_change(
         &shared, tab, true, false, false
     ));
-    assert!(shared.lock().unwrap().events.is_empty());
+    assert_eq!(
+        shared.lock().unwrap().events,
+        [] as [vetra_engine::EngineEvent; 0]
+    );
 }
 
 #[test]
@@ -462,7 +477,10 @@ fn stop_load_clears_loading_state_and_queues_op_only_for_live_or_pending_tabs() 
     // Unknown / unloaded tab is ignored.
     assert!(!queue_stop_load(&shared, tab));
     assert!(shared.lock().unwrap().pending_ops.is_empty());
-    assert!(shared.lock().unwrap().events.is_empty());
+    assert_eq!(
+        shared.lock().unwrap().events,
+        [] as [vetra_engine::EngineEvent; 0]
+    );
 
     // Pending tab loading -> Stop clears `is_loading`, emits transition, and queues StopLoad.
     assert!(queue_ensure_tab_loaded(&shared, tab, "https://example.com"));
@@ -489,7 +507,10 @@ fn stop_load_clears_loading_state_and_queues_op_only_for_live_or_pending_tabs() 
 
     // Subsequent aborted-load callback after Stop does not emit a duplicate idle event.
     assert!(!record_frame_load_error(&shared, tab, true, None));
-    assert!(shared.lock().unwrap().events.is_empty());
+    assert_eq!(
+        shared.lock().unwrap().events,
+        [] as [vetra_engine::EngineEvent; 0]
+    );
 }
 
 #[test]
@@ -530,7 +551,10 @@ fn ignores_subframe_loading_bursts_while_tracking_main_frame_and_history_flags()
         true,
         Some((false, false))
     ));
-    assert!(shared.lock().unwrap().events.is_empty());
+    assert_eq!(
+        shared.lock().unwrap().events,
+        [] as [vetra_engine::EngineEvent; 0]
+    );
 
     // Main frame finishes (`OnLoadEnd`) while a slow initial subframe is still open ->
     // tab spinner stops immediately without waiting for subframes.
@@ -578,7 +602,10 @@ fn ignores_subframe_loading_bursts_while_tracking_main_frame_and_history_flags()
     assert!(!record_loading_state_change(
         &shared, tab, false, false, false
     ));
-    assert!(shared.lock().unwrap().events.is_empty());
+    assert_eq!(
+        shared.lock().unwrap().events,
+        [] as [vetra_engine::EngineEvent; 0]
+    );
 
     // If an iframe or SPA `history.pushState` updates `can_go_back = true` while a subframe
     // is loading, history capability still updates with `is_loading: false`.
@@ -622,7 +649,10 @@ fn ignores_subframe_loading_bursts_while_tracking_main_frame_and_history_flags()
         true,
         Some((true, false))
     ));
-    assert!(shared.lock().unwrap().events.is_empty());
+    assert_eq!(
+        shared.lock().unwrap().events,
+        [] as [vetra_engine::EngineEvent; 0]
+    );
 
     // Pre-commit abort/failure (`OnLoadError` on main frame) clears pending state cleanly.
     assert!(record_frame_load_error(
@@ -659,7 +689,10 @@ fn tracks_html5_fullscreen_state_and_intercepts_escape_only_while_fullscreen() {
 
     // Outside fullscreen, Escape passes straight through to the web page (0).
     assert_eq!(handle_pre_key_event(&shared, tab, &esc_down), 0);
-    assert!(shared.lock().unwrap().events.is_empty());
+    assert_eq!(
+        shared.lock().unwrap().events,
+        [] as [vetra_engine::EngineEvent; 0]
+    );
 
     // Entering HTML5 fullscreen emits FullscreenChanged(true) once.
     assert!(record_fullscreen_mode_change(&shared, tab, true));
@@ -709,7 +742,10 @@ fn tracks_html5_fullscreen_state_and_intercepts_escape_only_while_fullscreen() {
     // Closed/unloaded tabs ignore late fullscreen callbacks.
     shared.lock().unwrap().pending_creates.remove(&tab);
     assert!(!record_fullscreen_mode_change(&shared, tab, true));
-    assert!(shared.lock().unwrap().events.is_empty());
+    assert_eq!(
+        shared.lock().unwrap().events,
+        [] as [vetra_engine::EngineEvent; 0]
+    );
 }
 
 #[test]
@@ -832,7 +868,7 @@ fn overlaps_live_tab_switch_with_z_ordered_grace_and_hides_immediately_for_inter
     );
     assert_eq!(p.show_top, Some(tab_c));
     assert_eq!(p.keep_underneath, vec![tab_a, tab_b]);
-    assert!(p.hide_now.is_empty());
+    assert_eq!(p.hide_now, [] as [vetra_core::TabId; 0]);
     assert_eq!(p.next_wakeup_after, Some(grace));
 
     // 5. Once grace expires at +170ms, both background tabs hide cleanly.
@@ -1000,9 +1036,9 @@ fn splits_navigation_history_nearest_first_with_signed_deltas() {
         url: "https://only.example".to_string(),
         title: "Only".to_string(),
     }]);
-    assert!(empty_back.is_empty());
+    assert_eq!(empty_back, [] as [vetra_engine::NavigationHistoryEntry; 0]);
     assert!(empty_cur.is_none());
-    assert!(empty_fwd.is_empty());
+    assert_eq!(empty_fwd, [] as [vetra_engine::NavigationHistoryEntry; 0]);
 }
 
 #[test]
@@ -1080,7 +1116,7 @@ fn media_playback_aggregates_frames_and_capture_and_resets_on_main_frame_navigat
         false,
         false
     ));
-    assert!(drain_media(&shared).is_empty());
+    assert_eq!(drain_media(&shared), [] as [(bool, bool); 0]);
 
     // Mic/camera capture becomes active before audible subframe stops -> transitions `(true, true)` -> `(true, false)`.
     assert!(!record_media_capture_change(&shared, tab_id, true));

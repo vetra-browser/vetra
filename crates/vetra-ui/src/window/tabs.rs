@@ -6,7 +6,7 @@ pub(super) struct SettledTabStripSlots {
     pub(super) is_scrollable: bool,
 }
 
-pub(super) fn is_alt_only_modifier(modifiers: &gpui::Modifiers) -> bool {
+pub(super) fn is_alt_only_modifier(modifiers: gpui::Modifiers) -> bool {
     modifiers.alt && !modifiers.control && !modifiers.shift && !modifiers.platform
 }
 
@@ -160,7 +160,7 @@ impl VetraWindow {
             } else {
                 1.0
             },
-            |s| s.current_opacity(),
+            crate::motion::TabFaviconOpacityState::current_opacity,
         );
         let initial_width_px = self
             .tab_widths
@@ -486,14 +486,14 @@ impl VetraWindow {
     pub(super) fn open_child_tab_with_url(
         &mut self,
         parent_id: Option<TabId>,
-        raw_url: String,
+        raw_url: &str,
         activate: bool,
         cx: &mut Context<Self>,
     ) -> Option<TabId> {
         if raw_url.trim().is_empty() {
             return None;
         }
-        let url = normalize_url_with_search_engines(&raw_url, &self.settings.search_engines);
+        let url = normalize_url_with_search_engines(raw_url, &self.settings.search_engines);
         let id = spawn_child_tab_in_state(
             &mut self.state,
             self.engine.as_ref(),
@@ -546,7 +546,7 @@ impl VetraWindow {
     pub(super) fn open_url_from_link(
         &mut self,
         source_tab_id: Option<TabId>,
-        raw_url: String,
+        raw_url: &str,
         disposition: OpenTabDisposition,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
@@ -554,7 +554,7 @@ impl VetraWindow {
         if raw_url.trim().is_empty() {
             return;
         }
-        let url = normalize_url_with_search_engines(&raw_url, &self.settings.search_engines);
+        let url = normalize_url_with_search_engines(raw_url, &self.settings.search_engines);
         match disposition {
             OpenTabDisposition::NewWindow => {
                 self.open_new_regular_window(
@@ -583,7 +583,7 @@ impl VetraWindow {
                         cx.spawn(async move |_this, cx| {
                             let _ = target_handle.update(cx, |target, _win, cx| {
                                 let anchor = target.state.active_tab;
-                                target.open_child_tab_with_url(anchor, url, activate, cx);
+                                target.open_child_tab_with_url(anchor, &url, activate, cx);
                             });
                             if activate && !is_background_test_mode() && target_hwnd != 0 {
                                 activate_browser_window(target_hwnd);
@@ -602,7 +602,7 @@ impl VetraWindow {
                         );
                     }
                 } else {
-                    self.open_child_tab_with_url(source_tab_id, url, activate, cx);
+                    self.open_child_tab_with_url(source_tab_id, &url, activate, cx);
                 }
             }
         }
@@ -715,7 +715,7 @@ impl VetraWindow {
                 let hub = self.window_hub.clone();
                 let is_anonymous = self.is_anonymous;
                 open_browser_window(
-                    hub,
+                    &hub,
                     Some(snapshot),
                     None,
                     vec![InternalPage::NewTab.url().to_string()],
@@ -1446,7 +1446,7 @@ impl VetraWindow {
         let hub = self.window_hub.clone();
         let is_anonymous = self.is_anonymous;
         open_browser_window(
-            hub,
+            &hub,
             None,
             Some((tab, live_in_engine)),
             Vec::new(),
@@ -1734,7 +1734,7 @@ impl VetraWindow {
     pub(super) fn navigate_tab_normalized(
         &mut self,
         tab_id: TabId,
-        url: String,
+        url: &str,
         mut cx: Option<&mut App>,
     ) {
         self.select_state.dismiss();
@@ -1747,7 +1747,7 @@ impl VetraWindow {
         let plan = self
             .state
             .tab_mut(tab_id)
-            .map(|tab| tab.plan_user_url_navigation(url.clone(), language));
+            .map(|tab| tab.plan_user_url_navigation(url.to_string(), language));
         let Some(plan) = plan else {
             return;
         };
@@ -1941,7 +1941,7 @@ impl VetraWindow {
                 cx.notify();
                 return;
             }
-            self.navigate_tab_normalized(active_id, url, Some(cx));
+            self.navigate_tab_normalized(active_id, &url, Some(cx));
         }
         self.sync_session_persistence(Instant::now(), false);
         cx.notify();

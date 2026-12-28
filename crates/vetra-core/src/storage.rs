@@ -181,7 +181,7 @@ pub(crate) fn unescape_field(escaped: &str) -> String {
     while let Some(ch) = chars.next() {
         if ch == '\\' {
             match chars.next() {
-                Some('\\') => out.push('\\'),
+                Some('\\') | None => out.push('\\'),
                 Some('t') => out.push('\t'),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
@@ -189,7 +189,6 @@ pub(crate) fn unescape_field(escaped: &str) -> String {
                     out.push('\\');
                     out.push(other);
                 }
-                None => out.push('\\'),
             }
         } else {
             out.push(ch);
@@ -261,7 +260,7 @@ mod tests {
     #[test]
     fn wait_for_profile_shutdown_respects_timeout_when_guard_stays_held() {
         let dir = unique_temp_profile_dir("timeout");
-        let _guard = ProfileShutdownGuard::acquire(&dir).expect("acquire shutdown guard");
+        let guard = ProfileShutdownGuard::acquire(&dir).expect("acquire shutdown guard");
         let t0 = std::time::Instant::now();
         let waited = wait_for_profile_shutdown(&dir, Duration::from_millis(60));
         let elapsed = t0.elapsed();
@@ -273,7 +272,7 @@ mod tests {
             elapsed >= Duration::from_millis(45) && elapsed < Duration::from_millis(500),
             "expected bounded wait around timeout, elapsed={elapsed:?}"
         );
-        drop(_guard);
+        drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

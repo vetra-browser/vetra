@@ -24,3 +24,6 @@ sha2 = "0.11.3"
 tar = "0.4.47"
 thiserror.workspace = true
 ureq = { version = "3.6.0", features = ["json", "socks-proxy"] }
+
+[lints]
+workspace = true

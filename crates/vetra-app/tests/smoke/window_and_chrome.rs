@@ -1805,7 +1805,7 @@ churn();
     );
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "cef", target_os = "windows"))]
 #[test]
 fn restores_multi_window_newtab_address_focus_while_sibling_web_tabs_load() {
     let _live_guard = lock_live_smoke();

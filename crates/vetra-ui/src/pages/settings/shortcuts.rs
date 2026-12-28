@@ -16,13 +16,14 @@ pub(super) fn build_shortcut_action_row(
     bindings: &ShortcutBindings,
     shortcut_edit: &ShortcutEditState,
     language: Language,
-    palette: UiPalette,
+    palette: &UiPalette,
     on_start_record: &StartShortcutRecordHandler,
     on_remove: &RemoveShortcutHandler,
     on_reset_action: &ResetShortcutActionHandler,
     on_confirm_conflict: &WindowActionCallback,
     on_cancel_edit: &WindowActionCallback,
 ) -> ShortcutActionRow {
+    let palette = *palette;
     let s = language.strings();
     let key_id = action.config_key();
     let assigned = bindings.shortcuts_for(action);
@@ -224,7 +225,7 @@ fn build_link_click_gesture_dropdown(
             SelectOption::new(opt_id, gesture.display_label(language), selected)
                 .disabled(disabled)
                 .on_click(move |_, window, cx| {
-                    cb_select(&(action, replace_index, gesture), window, cx)
+                    cb_select(&(action, replace_index, gesture), window, cx);
                 }),
         );
     }
@@ -242,7 +243,7 @@ pub(super) fn build_link_click_action_row(
     bindings: &LinkClickBindings,
     link_click_edit: &LinkClickEditState,
     language: Language,
-    palette: UiPalette,
+    palette: &UiPalette,
     on_toggle_picker: &ToggleLinkClickPickerHandler,
     on_dismiss_picker: &LinkClickPickerDismissHandler,
     on_select_gesture: &SelectLinkClickGestureHandler,
@@ -251,6 +252,7 @@ pub(super) fn build_link_click_action_row(
     on_confirm_conflict: &WindowActionCallback,
     on_cancel_edit: &WindowActionCallback,
 ) -> ShortcutActionRow {
+    let palette = *palette;
     let s = language.strings();
     let key_id = action.config_key();
     let assigned = bindings.gestures_for(action);
@@ -313,7 +315,7 @@ pub(super) fn build_link_click_action_row(
                 recording: false,
                 dropdown,
                 on_click: Box::new(move |_, window, cx| {
-                    cb_toggle(&(action, Some(idx)), window, cx)
+                    cb_toggle(&(action, Some(idx)), window, cx);
                 }),
                 on_remove: Box::new(move |_, window, cx| cb_remove(&(action, idx), window, cx)),
             });
@@ -354,7 +356,7 @@ pub(super) fn build_link_click_action_row(
                         .child(build_anchored_select_menu(
                             &add_btn_id,
                             dd.width_px,
-                            palette,
+                            &palette,
                             dd.options,
                             dd.on_dismiss,
                         ))

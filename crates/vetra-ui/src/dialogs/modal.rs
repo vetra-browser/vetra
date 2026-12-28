@@ -495,7 +495,7 @@ pub type CloseConfirmDialogView = ModalConfirmDialogView;
 
 impl ModalConfirmDialogView {
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         spec: ModalConfirmSpec,
         slide_from_top: bool,
         window: &mut Window,
@@ -509,7 +509,7 @@ impl ModalConfirmDialogView {
             ModalOverlayDriver::with_top_slide(window, cx.reduce_motion(), slide_from_top);
         Self {
             focus_handle,
-            palette,
+            palette: *palette,
             spec,
             focused_button,
             overlay,

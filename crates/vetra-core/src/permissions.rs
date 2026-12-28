@@ -553,8 +553,7 @@ pub fn normalize_permission_origin(raw: &str) -> Option<String> {
     }
     let port_num = match port {
         Some(p) if !p.is_empty() => Some(p.parse::<u16>().ok()?),
-        Some(_) => None,
-        None => None,
+        Some(_) | None => None,
     };
     let keep_port = match (scheme.as_str(), port_num) {
         ("http", Some(80)) | ("https", Some(443)) | (_, None) => None,
@@ -960,37 +959,41 @@ impl SitePermissions {
     }
 
     pub fn serialize(&self) -> String {
+        use std::fmt::Write as _;
         let mut out = String::from("# Vetra site permissions\n");
         let default_zoom = self.default_zoom();
         if default_zoom != DEFAULT_PAGE_ZOOM_PERCENT {
-            out.push_str(&format!("default_zoom\t{default_zoom}\n"));
+            let _ = writeln!(out, "default_zoom\t{default_zoom}");
         }
         for (&perm, &policy) in &self.defaults {
             if policy.to_decision() != perm.factory_default() {
-                out.push_str(&format!(
-                    "default\t{}\t{}\n",
+                let _ = writeln!(
+                    out,
+                    "default\t{}\t{}",
                     perm.config_key(),
                     policy.config_key()
-                ));
+                );
             }
         }
         for (origin, perms) in &self.sites {
             let escaped_origin = escape_field(origin);
             for (&perm, &decision) in perms {
-                out.push_str(&format!(
-                    "site\t{}\t{}\t{}\n",
+                let _ = writeln!(
+                    out,
+                    "site\t{}\t{}\t{}",
                     escaped_origin,
                     perm.config_key(),
                     decision.config_key()
-                ));
+                );
             }
         }
         for (origin, &pct) in &self.site_zoom {
-            out.push_str(&format!(
-                "site_zoom\t{}\t{}\n",
+            let _ = writeln!(
+                out,
+                "site_zoom\t{}\t{}",
                 escape_field(origin),
                 clamp_page_zoom_percent(pct)
-            ));
+            );
         }
         out
     }

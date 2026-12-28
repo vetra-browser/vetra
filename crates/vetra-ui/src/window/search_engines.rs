@@ -156,14 +156,16 @@ impl SearchEngineEditorState {
         let Some(cur) = self.focused_field() else {
             return false;
         };
-        let next = match (cur, reverse) {
-            (SearchEngineEditorField::Name, false) => SearchEngineEditorField::Keyword,
-            (SearchEngineEditorField::Keyword, false) => SearchEngineEditorField::Url,
-            (SearchEngineEditorField::Url, false) => SearchEngineEditorField::Name,
-            (SearchEngineEditorField::Name, true) => SearchEngineEditorField::Url,
-            (SearchEngineEditorField::Keyword, true) => SearchEngineEditorField::Name,
-            (SearchEngineEditorField::Url, true) => SearchEngineEditorField::Keyword,
-        };
+        let next =
+            match (cur, reverse) {
+                (SearchEngineEditorField::Name, false) | (SearchEngineEditorField::Url, true) => {
+                    SearchEngineEditorField::Keyword
+                }
+                (SearchEngineEditorField::Keyword, false)
+                | (SearchEngineEditorField::Name, true) => SearchEngineEditorField::Url,
+                (SearchEngineEditorField::Url, false)
+                | (SearchEngineEditorField::Keyword, true) => SearchEngineEditorField::Name,
+            };
         self.blur_all();
         self.controller_mut(next).focus_select_all(now);
         true
@@ -187,7 +189,7 @@ impl SearchEngineEditorState {
         let shown_name = entry.display_name(language).to_string();
         let kw = entry.keyword.clone();
         let url = entry.url_template.clone();
-        self.inspected_id = entry.id.clone();
+        self.inspected_id.clone_from(&entry.id);
         self.is_adding = false;
         self.submit_attempted = false;
         self.blur_all();

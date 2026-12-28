@@ -842,17 +842,15 @@ impl DxgiMonitorDuplicator {
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
         let mut adapter_idx = 0u32;
         loop {
-            let adapter = match unsafe { factory.EnumAdapters1(adapter_idx) } {
-                Ok(a) => a,
-                Err(_) => break,
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(adapter_idx) }) else {
+                break;
             };
             adapter_idx += 1;
 
             let mut output_idx = 0u32;
             loop {
-                let output = match unsafe { adapter.EnumOutputs(output_idx) } {
-                    Ok(o) => o,
-                    Err(_) => break,
+                let Ok(output) = (unsafe { adapter.EnumOutputs(output_idx) }) else {
+                    break;
                 };
                 output_idx += 1;
 
@@ -2354,9 +2352,9 @@ fn execute_transition(
 }
 
 pub fn run_dwm_overlay_thread(
-    rx: Receiver<DwmTransitionRequest>,
-    generation: Arc<AtomicU64>,
-    wake_hwnd: Arc<AtomicUsize>,
+    rx: &Receiver<DwmTransitionRequest>,
+    generation: &Arc<AtomicU64>,
+    wake_hwnd: &Arc<AtomicUsize>,
 ) {
     let overlay_hwnd = create_overlay_hwnd();
     if overlay_hwnd.is_null() {
@@ -2394,7 +2392,7 @@ pub fn run_dwm_overlay_thread(
                     &mut scrim_blur,
                     &mut dxgi_dupl,
                     req,
-                    &generation,
+                    generation,
                 );
             }
         }

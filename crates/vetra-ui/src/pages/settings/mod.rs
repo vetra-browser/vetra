@@ -274,7 +274,7 @@ pub fn render_settings_page(
         .with_animation(
             "page-enter-settings-sidebar",
             Animation::new(PAGE_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
-            |el, t| el.opacity(t),
+            gpui::Styled::opacity,
         );
 
     let sidebar = div()
@@ -756,10 +756,10 @@ pub fn render_settings_page(
                 text_line: view.text_line,
                 text_origin_x: view.text_origin_x,
                 on_mouse_down: Box::new(move |ev, window, cx| {
-                    down_cb(&(field_kind, ev.clone()), window, cx)
+                    down_cb(&(field_kind, ev.clone()), window, cx);
                 }),
                 on_clear: Some(Box::new(move |_, window, cx| {
-                    clear_cb(&field_kind, window, cx)
+                    clear_cb(&field_kind, window, cx);
                 })),
             }
         };
@@ -806,7 +806,7 @@ pub fn render_settings_page(
             }),
             can_save: can_save_engine,
             on_set_default: Box::new(move |_, window, cx| {
-                on_set_default_from_editor(&inspected_id_for_default, window, cx)
+                on_set_default_from_editor(&inspected_id_for_default, window, cx);
             }),
             on_delete: on_delete_search_engine,
             on_cancel: on_cancel_search_engine_edit,
@@ -848,7 +848,7 @@ pub fn render_settings_page(
                     let def_id = entry_id.clone();
                     (
                         Some(Box::new(move |_, window, cx| {
-                            inspect_rc(&inspect_id, window, cx)
+                            inspect_rc(&inspect_id, window, cx);
                         })),
                         Some(Box::new(move |_, window, cx| def_rc(&def_id, window, cx))),
                     )
@@ -1151,7 +1151,7 @@ pub fn render_settings_page(
                         div()
                             .flex_shrink_0()
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation()
+                                cx.stop_propagation();
                             })
                             .child(
                                 Button::new(
@@ -1263,7 +1263,7 @@ pub fn render_settings_page(
                                             move || {
                                                 div().w_full().pb(px(10.0)).child(
                                                     build_shortcut_action_row(
-                                                        action, &sc, &ed, language, palette, &st,
+                                                        action, &sc, &ed, language, &palette, &st,
                                                         &rm, &rs, &cf, &cn,
                                                     ),
                                                 )
@@ -1298,7 +1298,7 @@ pub fn render_settings_page(
                                                         div().w_full().pb(px(10.0)).child(
                                                             build_shortcut_action_row(
                                                                 action, &sc, &ed, language,
-                                                                palette, &st, &rm, &rs, &cf, &cn,
+                                                                &palette, &st, &rm, &rs, &cf, &cn,
                                                             ),
                                                         )
                                                     },
@@ -1341,7 +1341,7 @@ pub fn render_settings_page(
                                                     sub_list =
                                                         sub_list.child(build_shortcut_action_row(
                                                             action, &sc_sub, &ed_sub, language,
-                                                            palette, &st_sub, &rm_sub, &rs_sub,
+                                                            &palette, &st_sub, &rm_sub, &rs_sub,
                                                             &cf_sub, &cn_sub,
                                                         ));
                                                 }
@@ -1420,7 +1420,7 @@ pub fn render_settings_page(
                                         .w_full()
                                         .pb(px(10.0))
                                         .child(build_link_click_action_row(
-                                            action, &lc, &le, language, palette, &tog_cb, &dis_cb,
+                                            action, &lc, &le, language, &palette, &tog_cb, &dis_cb,
                                             &sel_cb, &rem_cb, &res_cb, &cfm_cb, &can_cb,
                                         ))
                                 })

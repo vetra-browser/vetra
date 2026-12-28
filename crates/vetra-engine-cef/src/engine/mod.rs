@@ -1038,7 +1038,7 @@ impl CefRuntime {
         }
     }
 
-    fn respond_js_dialog_now(&self, tab_id: TabId, request_id: u64, response: JsDialogResponse) {
+    fn respond_js_dialog_now(&self, tab_id: TabId, request_id: u64, response: &JsDialogResponse) {
         let pending = {
             let mut state = self.shared.lock().expect("cef state lock");
             if response.suppress_additional {
@@ -1062,7 +1062,7 @@ impl CefRuntime {
                 suppress = response.suppress_additional,
                 "Responding to CEF JS dialog"
             );
-            handlers::js_dialog::resolve_pending_js_dialog_callback(pending, &response);
+            handlers::js_dialog::resolve_pending_js_dialog_callback(&pending, response);
         }
     }
 

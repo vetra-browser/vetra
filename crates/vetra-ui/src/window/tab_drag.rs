@@ -143,10 +143,10 @@ impl VetraWindow {
             origin_host_id: Some(self.host_id.0),
             origin_tab_index,
         });
-        self.spawn_tab_drag_poller(generation, cx);
+        Self::spawn_tab_drag_poller(generation, cx);
     }
 
-    fn spawn_tab_drag_poller(&self, generation: u64, cx: &mut Context<Self>) {
+    fn spawn_tab_drag_poller(generation: u64, cx: &mut Context<Self>) {
         let weak_this = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             loop {
@@ -581,7 +581,7 @@ impl VetraWindow {
         );
 
         let open_task = open_browser_window(
-            hub.clone(),
+            &hub,
             None,
             Some((tab, live_in_engine)),
             Vec::new(),
@@ -1071,7 +1071,7 @@ impl VetraWindow {
                         origin_host_id: detached_drag.origin_host_id,
                         origin_tab_index: detached_drag.origin_tab_index,
                     });
-                    target.spawn_tab_drag_poller(generation, cx);
+                    Self::spawn_tab_drag_poller(generation, cx);
                 } else {
                     if target.settings.animations && target.tab_bar_slide.should_render_panel() {
                         target.tab_item_fade_in.insert(tab_id, now);

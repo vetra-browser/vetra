@@ -325,7 +325,7 @@ impl CefRuntime {
                     path,
                     format,
                 } => {
-                    crate::page_ops::save_page_now(&self.shared, tab_id, path, format);
+                    crate::page_ops::save_page_now(&self.shared, tab_id, &path, format);
                 }
                 EngineOp::PauseDownload { engine_download_id } => {
                     let cb = {
@@ -498,7 +498,7 @@ impl CefRuntime {
                     request_id,
                     response,
                 } => {
-                    self.respond_js_dialog_now(tab_id, request_id, response);
+                    self.respond_js_dialog_now(tab_id, request_id, &response);
                 }
                 EngineOp::SyncSitePermission {
                     anonymous,

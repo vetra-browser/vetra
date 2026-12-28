@@ -183,7 +183,7 @@ fn render_search_engine_favicon_tile(
     favicon: Option<Arc<RenderImage>>,
     favicon_opacity: f32,
     metrics: FaviconTileMetrics,
-    palette: UiPalette,
+    palette: &UiPalette,
     active_t: f32,
     hover_t: f32,
 ) -> AnyElement {
@@ -260,8 +260,9 @@ fn render_default_radio_button(
     row_key: &SharedString,
     is_default: bool,
     on_set_default: Option<SharedClickHandler>,
-    palette: UiPalette,
+    palette: &UiPalette,
 ) -> AnyElement {
+    let palette = *palette;
     let radio_id: ElementId =
         SharedString::from(format!("setting-search-engine-default-{row_key}")).into();
     let cb = on_set_default;
@@ -318,7 +319,8 @@ fn render_default_radio_button(
         .into_any_element()
 }
 
-fn render_search_engine_row(spec: SearchEngineListRowSpec, palette: UiPalette) -> AnyElement {
+fn render_search_engine_row(spec: SearchEngineListRowSpec, palette: &UiPalette) -> AnyElement {
+    let palette = *palette;
     let row_key = spec.id;
     let collapse_id = SharedString::from(format!("search-engine-collapse-{row_key}"));
     let motion_id: ElementId =
@@ -415,7 +417,7 @@ fn render_search_engine_row(spec: SearchEngineListRowSpec, palette: UiPalette) -
                         icon_px: 18.0,
                         globe_px: 14.0,
                     },
-                    palette,
+                    &palette,
                     active_t,
                     hover_t,
                 ))
@@ -478,7 +480,7 @@ fn render_search_engine_row(spec: SearchEngineListRowSpec, palette: UiPalette) -
                 &rk,
                 is_default,
                 default_cb.clone(),
-                palette,
+                &palette,
             ));
 
             row = row.child(left_group).child(right_group);
@@ -525,7 +527,7 @@ fn render_search_engine_row(spec: SearchEngineListRowSpec, palette: UiPalette) -
 fn build_bound_text_field(
     id: &'static str,
     binding: SearchEngineFieldBinding,
-    palette: UiPalette,
+    palette: &UiPalette,
 ) -> TextField {
     let mut field = TextField::new(id, binding.value)
         .placeholder(binding.placeholder)
@@ -536,7 +538,7 @@ fn build_bound_text_field(
         .selection(binding.selection)
         .caret_active_at(binding.caret_active_at)
         .text_metrics(binding.text_line, binding.text_origin_x)
-        .palette(palette)
+        .palette(*palette)
         .on_mouse_down(binding.on_mouse_down);
     if let Some(clear_cb) = binding.on_clear {
         field = field.on_clear(clear_cb);
@@ -544,7 +546,8 @@ fn build_bound_text_field(
     field
 }
 
-fn render_editor_pane(editor: SearchEngineEditorSpec, p: UiPalette) -> AnyElement {
+fn render_editor_pane(editor: SearchEngineEditorSpec, p: &UiPalette) -> AnyElement {
+    let p = *p;
     let SearchEngineEditorSpec {
         is_adding,
         header_title,
@@ -600,7 +603,7 @@ fn render_editor_pane(editor: SearchEngineEditorSpec, p: UiPalette) -> AnyElemen
                         icon_px: 20.0,
                         globe_px: 16.0,
                     },
-                    p,
+                    &p,
                     if is_default && !is_adding { 0.85 } else { 0.0 },
                     0.0,
                 ))
@@ -668,7 +671,7 @@ fn render_editor_pane(editor: SearchEngineEditorSpec, p: UiPalette) -> AnyElemen
         .child(build_bound_text_field(
             "setting-search-engine-name-input",
             name_field,
-            p,
+            &p,
         ));
 
     let keyword_col = div()
@@ -688,7 +691,7 @@ fn render_editor_pane(editor: SearchEngineEditorSpec, p: UiPalette) -> AnyElemen
         .child(build_bound_text_field(
             "setting-search-engine-keyword-input",
             keyword_field,
-            p,
+            &p,
         ));
 
     let helper_fg = if helper_is_error {
@@ -712,7 +715,7 @@ fn render_editor_pane(editor: SearchEngineEditorSpec, p: UiPalette) -> AnyElemen
         .child(build_bound_text_field(
             "setting-search-engine-url-input",
             url_field,
-            p,
+            &p,
         ))
         .child(
             div()
@@ -902,7 +905,7 @@ impl RenderOnce for SearchEngineListCard {
         let row_elements: Vec<AnyElement> = self
             .rows
             .into_iter()
-            .map(|row| render_search_engine_row(row, p))
+            .map(|row| render_search_engine_row(row, &p))
             .collect();
 
         let top_list_section = div()
@@ -932,7 +935,7 @@ impl RenderOnce for SearchEngineListCard {
                     .palette(p),
             );
 
-        let bottom_editor_section = render_editor_pane(self.editor, p);
+        let bottom_editor_section = render_editor_pane(self.editor, &p);
 
         div()
             .id(self.id)

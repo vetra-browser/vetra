@@ -1226,7 +1226,7 @@ mod tests {
             s.sites_page_zoom_label,
         ];
         for field in fields.into_iter().chain(s.history_months) {
-            assert!(!field.is_empty());
+            assert_ne!(field, "");
             assert!(
                 !field
                     .chars()

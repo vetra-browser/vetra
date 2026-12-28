@@ -271,7 +271,7 @@ impl VetraWindow {
                                     .inset_0()
                                     .occlude()
                                     .cursor_grab()
-                                    .when(is_dragged, |s| s.cursor_grabbing())
+                                    .when(is_dragged, gpui::Styled::cursor_grabbing)
                                     .on_mouse_down(gpui::MouseButton::Left, drag_start)
                                     .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
                                     .on_mouse_up(gpui::MouseButton::Right, tb_right_up),
@@ -422,7 +422,7 @@ impl VetraWindow {
                     } else {
                         (strings.toolbar_item_forward, ShortcutAction::GoForward)
                     };
-                    let on_nav_hover = self.chrome_tooltip_hover_listener(
+                    let on_nav_hover = Self::chrome_tooltip_hover_listener(
                         id,
                         nav_tip_label,
                         self.chrome_tooltip_shortcut_hint(nav_tip_action),
@@ -550,7 +550,7 @@ impl VetraWindow {
                             self.chrome_tooltip_shortcut_hint(ShortcutAction::ReloadTab),
                         )
                     };
-                    let on_reload_hover = self.chrome_tooltip_hover_listener(
+                    let on_reload_hover = Self::chrome_tooltip_hover_listener(
                         "nav-reload",
                         reload_tip_label,
                         reload_tip_sc,
@@ -697,7 +697,10 @@ impl VetraWindow {
                     let inactive_st = menu_inactive_style.clone();
                     let active_st = menu_active_style.clone();
                     let is_history_active = !customizing
-                        && self.state.active_tab().and_then(|t| t.internal_page())
+                        && self
+                            .state
+                            .active_tab()
+                            .and_then(vetra_core::Tab::internal_page)
                             == Some(InternalPage::History);
                     let bounds_probe = make_bounds_probe(key, visual_dx, None);
                     let drag_start =
@@ -735,7 +738,7 @@ impl VetraWindow {
                     let hist_radius = inactive_st.base.border_radius.unwrap_or(6.0);
                     let hist_tip_bounds = Rc::new(RefCell::new(None));
                     let hist_tip_bounds_probe = hist_tip_bounds.clone();
-                    let on_hist_hover = self.chrome_tooltip_hover_listener(
+                    let on_hist_hover = Self::chrome_tooltip_hover_listener(
                         "nav-history",
                         strings.toolbar_item_history,
                         self.chrome_tooltip_shortcut_hint(ShortcutAction::OpenHistory),
@@ -770,7 +773,7 @@ impl VetraWindow {
                             el = el
                                 .on_hover(on_hist_hover)
                                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation()
+                                    cx.stop_propagation();
                                 })
                                 .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
                                 .on_mouse_up(gpui::MouseButton::Right, tb_right_up)
@@ -803,7 +806,10 @@ impl VetraWindow {
                     let active_st = menu_active_style.clone();
                     let is_downloads_active = !customizing
                         && (self.is_downloads_popup_open(cx)
-                            || self.state.active_tab().and_then(|t| t.internal_page())
+                            || self
+                                .state
+                                .active_tab()
+                                .and_then(vetra_core::Tab::internal_page)
                                 == Some(InternalPage::Downloads));
                     let (dl_progress, dl_has_active, dl_has_unack) = self.downloads_button_state();
                     let dl_palette = self.ui_palette();
@@ -844,7 +850,7 @@ impl VetraWindow {
                     let badge_bg = dl_palette.window_bg;
                     let dl_tip_bounds = Rc::new(RefCell::new(None));
                     let dl_tip_bounds_probe = dl_tip_bounds.clone();
-                    let on_dl_hover = self.chrome_tooltip_hover_listener(
+                    let on_dl_hover = Self::chrome_tooltip_hover_listener(
                         "nav-downloads",
                         strings.toolbar_item_downloads,
                         self.chrome_tooltip_shortcut_hint(ShortcutAction::OpenDownloads),
@@ -879,7 +885,7 @@ impl VetraWindow {
                             el = el
                                 .on_hover(on_dl_hover)
                                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation()
+                                    cx.stop_propagation();
                                 })
                                 .on_mouse_down(gpui::MouseButton::Right, tb_right_down)
                                 .on_mouse_up(gpui::MouseButton::Right, tb_right_up)
@@ -996,7 +1002,7 @@ impl VetraWindow {
                     let badge_bg = self.ui_palette().popup_bg.opacity(0.85);
                     let menu_tip_bounds = Rc::new(RefCell::new(None));
                     let menu_tip_bounds_probe = menu_tip_bounds.clone();
-                    let on_menu_hover = self.chrome_tooltip_hover_listener(
+                    let on_menu_hover = Self::chrome_tooltip_hover_listener(
                         "nav-menu",
                         strings.toolbar_item_menu,
                         None,
@@ -1392,7 +1398,7 @@ impl VetraWindow {
                                         blocked_badge_text_inner.clone(),
                                         blocked_badge_anim_w,
                                         blocked_popups_open,
-                                        palette,
+                                        &palette,
                                         on_blocked_popups_down_inner.clone(),
                                     )
                                 },
@@ -1417,7 +1423,7 @@ impl VetraWindow {
                                         zoom_badge_text_inner.clone(),
                                         zoom_badge_anim_w,
                                         page_zoom_open,
-                                        palette,
+                                        &palette,
                                         on_page_zoom_down_inner.clone(),
                                     );
                                     BoundsProbe::new(pill, move |b| {
@@ -1630,7 +1636,7 @@ impl VetraWindow {
                 .when(is_dragging_bar, |el| {
                     el.bg(customize_border.opacity(0.08)).cursor_grabbing()
                 })
-                .when(!is_dragging_bar, |el| el.cursor_grab())
+                .when(!is_dragging_bar, gpui::Styled::cursor_grab)
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {

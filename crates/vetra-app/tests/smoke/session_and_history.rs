@@ -668,8 +668,7 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
     );
     assert!(
         has_expected_height,
-        "expected MenuPopupView client height to match its rendered items/dividers (~{expected_menu_height_px}px), got {:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
-        menu1_dims
+        "expected MenuPopupView client height to match its rendered items/dividers (~{expected_menu_height_px}px), got {menu1_dims:?}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
     );
     assert!(
         opened_settings_tab,
@@ -1210,14 +1209,14 @@ fn tab_context_menu_move_transfers_live_cef_tab_between_windows_without_reload()
         if target.starts_with("/live") {
             let n = live_loads_srv.fetch_add(1, Ordering::AcqRel) + 1;
             let body = format!(
-                r#"<!doctype html><html><head><title>Live Move Probe #{n}</title></head>
+                r"<!doctype html><html><head><title>Live Move Probe #{n}</title></head>
 <body><script>
 window.__vetraMoveToken = {n};
 fetch('/ping?load=' + window.__vetraMoveToken).catch(() => {{}});
 setInterval(() => {{
   fetch('/ping?load=' + window.__vetraMoveToken).catch(() => {{}});
 }}, 120);
-</script>Live Move Probe #{n}</body></html>"#
+</script>Live Move Probe #{n}</body></html>"
             );
             ("200 OK", "text/html; charset=utf-8", body.into_bytes())
         } else if target.starts_with("/ping") {

@@ -282,7 +282,7 @@ fn diff_declaration(base: &StyleDeclaration, user: &StyleDeclaration) -> (usize,
     if user.transitions != base.transitions {
         count += 1;
         if !user.transitions.is_empty() {
-            out.transitions = user.transitions.clone();
+            out.transitions.clone_from(&user.transitions);
         } else if !base.transitions.is_empty() {
             out.transitions = vec![TransitionSpec {
                 property: "none".to_string(),

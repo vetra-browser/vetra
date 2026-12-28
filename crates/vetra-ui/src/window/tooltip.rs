@@ -66,7 +66,6 @@ impl VetraWindow {
     }
 
     pub(super) fn chrome_tooltip_hover_listener(
-        &self,
         key: impl Into<SharedString>,
         label: impl Into<SharedString>,
         shortcut: Option<SharedString>,
@@ -78,7 +77,7 @@ impl VetraWindow {
         cx.listener(move |this, hovered: &bool, window, cx| {
             let anchor_bounds = *bounds_slot.borrow();
             this.set_chrome_tooltip_hover(
-                key.clone(),
+                &key,
                 *hovered,
                 label.clone(),
                 shortcut.clone(),
@@ -92,7 +91,7 @@ impl VetraWindow {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn set_chrome_tooltip_hover(
         &mut self,
-        key: SharedString,
+        key: &SharedString,
         hovered: bool,
         label: SharedString,
         shortcut: Option<SharedString>,
@@ -105,7 +104,7 @@ impl VetraWindow {
                 .chrome_tooltip
                 .hovered
                 .as_ref()
-                .is_some_and(|s| s.key == key)
+                .is_some_and(|s| &s.key == key)
             {
                 self.close_chrome_tooltip(false, cx);
             }
@@ -156,7 +155,7 @@ impl VetraWindow {
             self.chrome_tooltip.hovered = Some(spec.clone());
             self.chrome_tooltip.delay_task = None;
             let (target_x_px, target_y_px, width_logical) =
-                self.compute_chrome_tooltip_geometry(&spec, window, cx);
+                Self::compute_chrome_tooltip_geometry(&spec, window, cx);
             let _ = existing.update(cx, |view, _win, cx| {
                 view.update_content(
                     spec.label,
@@ -176,7 +175,7 @@ impl VetraWindow {
             .chrome_tooltip
             .hovered
             .as_ref()
-            .is_some_and(|s| s.key == key)
+            .is_some_and(|s| s.key == *key)
             && (self.chrome_tooltip.delay_task.is_some() || self.chrome_tooltip.opening)
         {
             return;
@@ -219,7 +218,6 @@ impl VetraWindow {
     }
 
     fn compute_chrome_tooltip_geometry(
-        &self,
         spec: &ChromeTooltipSpec,
         window: &Window,
         cx: &App,
@@ -290,7 +288,7 @@ impl VetraWindow {
         let scale = window.scale_factor();
         let display_id = window.display(cx).map(|d| d.id());
         let (target_x_px, target_y_px, width_logical) =
-            self.compute_chrome_tooltip_geometry(&spec, window, cx);
+            Self::compute_chrome_tooltip_geometry(&spec, window, cx);
         let popup_bounds = gpui::Bounds {
             origin: gpui::point(
                 px(target_x_px as f32 / scale.max(0.01)),
@@ -317,7 +315,7 @@ impl VetraWindow {
                 move |_window, cx| {
                     cx.new(|_| {
                         ChromeTooltipPopupView::new(
-                            palette,
+                            &palette,
                             label,
                             shortcut,
                             width_logical,

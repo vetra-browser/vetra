@@ -319,7 +319,7 @@ fn shared_strip_crossfade_and_tab_transfer_sync_deltas() {
         406.0,
         Some(t3),
     );
-    assert!(deltas.is_empty());
+    assert_eq!(deltas, []);
     assert_eq!(vp_delta, -206.0);
 }
 
@@ -364,8 +364,9 @@ fn toolbar_sync_slide_deltas_only_animates_same_panel_reorders() {
     ];
 
     // Unchanged order produces no deltas.
-    assert!(
-        compute_toolbar_sync_slide_deltas(&old_keys, &old_bounds, &old_keys, &[], 6.0).is_empty()
+    assert_eq!(
+        compute_toolbar_sync_slide_deltas(&old_keys, &old_bounds, &old_keys, &[], 6.0),
+        []
     );
 
     // Same-panel reorder produces exact old_left - new_left deltas only for moved items.
@@ -422,15 +423,15 @@ fn toolbar_sync_slide_deltas_only_animates_same_panel_reorders() {
     let tab_right_old = vec![k_strip, k_menu];
     let tab_right_next = vec![k_strip];
     let tab_right_bounds = vec![(k_strip, 8.0, 652.0), (k_menu, 666.0, 32.0)];
-    assert!(
+    assert_eq!(
         compute_toolbar_sync_slide_deltas(
             &tab_right_old,
             &tab_right_bounds,
             &tab_right_next,
             &[],
             6.0
-        )
-        .is_empty()
+        ),
+        []
     );
 
     // Hidden items (absent from old_bounds, e.g. Back/Forward on vetra://settings) must not

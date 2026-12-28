@@ -476,7 +476,7 @@ mod tests {
                     height: 700,
                 })
                 .unwrap();
-            assert!(in_cb.drain_events().is_empty());
+            assert_eq!(in_cb.drain_events(), []);
         }));
 
         // Must not panic with `RefCell already mutably borrowed`.

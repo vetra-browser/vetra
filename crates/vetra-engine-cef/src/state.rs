@@ -197,7 +197,7 @@ pub(crate) struct TabLoadTracker {
 }
 
 impl TabLoadTracker {
-    pub(crate) fn is_loading(&self) -> bool {
+    pub(crate) fn is_loading(self) -> bool {
         self.pending_main_commit || self.committed_main_loading
     }
 }

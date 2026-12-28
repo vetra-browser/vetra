@@ -4,48 +4,48 @@ impl VetraWindow {
     pub(super) fn sync_dialog_palettes(&self, cx: &mut Context<Self>) {
         let palette = self.ui_palette();
         if let Some(menu) = self.menu_window {
-            let _ = menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+            let _ = menu.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
         if let Some(dl) = self.downloads_window {
-            let _ = dl.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+            let _ = dl.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
         if let Some(tab_menu) = self.tab_context_menu_window {
-            let _ = tab_menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+            let _ = tab_menu.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
         if let Some(tab_sub) = self.tab_submenu_window {
-            let _ = tab_sub.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+            let _ = tab_sub.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
         if let Some(page_menu) = self.page_context_menu.window {
-            let _ = page_menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+            let _ = page_menu.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
         if let Some(page_sub) = self.page_context_menu.submenu_window {
-            let _ = page_sub.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+            let _ = page_sub.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
         if let Some(nav_menu) = self.nav_history_menu_window {
-            let _ = nav_menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+            let _ = nav_menu.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
         if let Some(tb_menu) = self.toolbar_context_menu_window {
-            let _ = tb_menu.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+            let _ = tb_menu.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
         if let Some(popover) = self.widget_popover.window {
-            let _ = popover.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+            let _ = popover.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
         if let Some(bar) = self.customize_toolbar_bar_window {
-            let _ = bar.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+            let _ = bar.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
         if let Some(toast) = self.fullscreen_toast_window {
-            let _ = toast.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+            let _ = toast.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
         if let Some(bp) = self.blocked_popups.window {
-            let _ = bp.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+            let _ = bp.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
         if let Some(pz) = self.page_zoom.window {
-            let _ = pz.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+            let _ = pz.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
         if let Some(js_dlg) = self.js_dialogs.window {
-            let _ = js_dlg.update(cx, |view, _win, cx| view.set_palette(palette, cx));
+            let _ = js_dlg.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
-        self.sync_address_suggestions_palette(palette, cx);
+        self.sync_address_suggestions_palette(&palette, cx);
     }
 
     pub(super) fn sync_dialog_shortcut_hints(&mut self, cx: &mut Context<Self>) {
@@ -250,7 +250,7 @@ impl VetraWindow {
             move |win, cx| {
                 cx.new(|cx| {
                     FullscreenToastView::new(
-                        palette,
+                        &palette,
                         language,
                         is_content_fullscreen,
                         fullscreen_shortcuts,
@@ -372,7 +372,7 @@ impl VetraWindow {
                     let normalized =
                         normalize_url_with_search_engines(&url, &self.settings.search_engines);
                     if let Some(active_id) = self.state.active_tab {
-                        self.navigate_tab_normalized(active_id, normalized, None);
+                        self.navigate_tab_normalized(active_id, &normalized, None);
                     }
                     if let Some(tab) = self.state.active_tab() {
                         self.address.input.set_text(address_bar_text_for_tab(tab));
@@ -569,7 +569,10 @@ impl VetraWindow {
                 }
             }
             ShortcutAction::FindInPage => {
-                if let Some(page) = self.state.active_tab().and_then(|t| t.internal_page())
+                if let Some(page) = self
+                    .state
+                    .active_tab()
+                    .and_then(vetra_core::Tab::internal_page)
                     && matches!(
                         page,
                         InternalPage::Settings(_) | InternalPage::History | InternalPage::Downloads
@@ -1026,11 +1029,9 @@ impl VetraWindow {
                     cx.notify();
                     return;
                 }
-                TextInputKeyOutcome::TextChanged | TextInputKeyOutcome::Handled => {
-                    cx.notify();
-                    return;
-                }
-                TextInputKeyOutcome::Submitted => {
+                TextInputKeyOutcome::TextChanged
+                | TextInputKeyOutcome::Handled
+                | TextInputKeyOutcome::Submitted => {
                     cx.notify();
                     return;
                 }
@@ -1117,7 +1118,10 @@ impl VetraWindow {
         if !ctrl
             && !alt
             && !self.select_state.has_open()
-            && let Some(internal_page) = self.state.active_tab().and_then(|t| t.internal_page())
+            && let Some(internal_page) = self
+                .state
+                .active_tab()
+                .and_then(vetra_core::Tab::internal_page)
             && let Some((scroll_handle, smooth_scroll)) = match internal_page {
                 InternalPage::NewTab => None,
                 InternalPage::History => Some((&self.history_scroll, &self.history_smooth_scroll)),

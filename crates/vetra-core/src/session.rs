@@ -303,43 +303,42 @@ impl SavedWindowSession {
     }
 
     fn serialize_into(&self, out: &mut String) {
+        use std::fmt::Write as _;
         let clamped_active = self.active_index.min(self.tabs.len().saturating_sub(1));
-        out.push_str(&format!("active_index = {clamped_active}\n"));
+        let _ = writeln!(out, "active_index = {clamped_active}");
         if let Some(ref win) = self.window {
-            out.push_str(&format!(
-                "window_x = {}\nwindow_y = {}\nwindow_width = {}\nwindow_height = {}\nwindow_maximized = {}\n",
+            let _ = writeln!(
+                out,
+                "window_x = {}\nwindow_y = {}\nwindow_width = {}\nwindow_height = {}\nwindow_maximized = {}",
                 win.x, win.y, win.width, win.height, win.maximized
-            ));
+            );
             if win.minimized {
                 out.push_str("window_minimized = true\n");
             }
             if let Some(z_order) = win.z_order {
-                out.push_str(&format!("window_z_order = {z_order}\n"));
+                let _ = writeln!(out, "window_z_order = {z_order}");
             }
             if let Some(ref display_uuid) = win.display_uuid
                 && !display_uuid.is_empty()
             {
-                out.push_str(&format!(
-                    "window_display = {}\n",
-                    escape_field(display_uuid)
-                ));
+                let _ = writeln!(out, "window_display = {}", escape_field(display_uuid));
             }
         }
         for tab in &self.tabs {
             let pinned = u8::from(tab.pinned);
             let url = escape_field(&tab.url);
             let title = escape_field(&tab.title);
-            out.push_str(&format!("tab = {pinned}\t{url}\t{title}\n"));
+            let _ = writeln!(out, "tab = {pinned}\t{url}\t{title}");
             if tab.unloaded {
                 out.push_str("tab_unloaded = 1\n");
             }
             if tab.history.len() > 1 {
                 let clamped_idx = tab.history_index.min(tab.history.len() - 1);
-                out.push_str(&format!("tab_nav_index = {clamped_idx}\n"));
+                let _ = writeln!(out, "tab_nav_index = {clamped_idx}");
                 for nav in &tab.history {
                     let nav_url = escape_field(&nav.url);
                     let nav_title = escape_field(&nav.title);
-                    out.push_str(&format!("tab_nav = {nav_url}\t{nav_title}\n"));
+                    let _ = writeln!(out, "tab_nav = {nav_url}\t{nav_title}");
                 }
             }
         }
@@ -479,9 +478,9 @@ impl SavedSession {
                             .iter()
                             .any(|l| saved.title == l.strings().new_tab));
                 if !is_blank_default && !saved.title.is_empty() {
-                    tab.title = saved.title.clone();
+                    tab.title.clone_from(&saved.title);
                     if tab.nav_entries.len() == 1 {
-                        tab.nav_entries[0].title = saved.title.clone();
+                        tab.nav_entries[0].title.clone_from(&saved.title);
                     }
                 }
             }
@@ -775,9 +774,9 @@ mod tests {
         assert_eq!(wins.len(), 2);
         assert_eq!(wins[0].tabs[0].url, "https://one-b.test");
         assert!(wins[0].tabs[0].pinned);
-        assert!(wins[0].tabs[0].history.is_empty());
+        assert_eq!(wins[0].tabs[0].history, []);
         assert_eq!(wins[1].tabs[0].url, "https://two-b.test");
-        assert!(wins[1].tabs[0].history.is_empty());
+        assert_eq!(wins[1].tabs[0].history, []);
     }
 
     #[test]

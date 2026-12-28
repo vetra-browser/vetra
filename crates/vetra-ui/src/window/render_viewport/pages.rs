@@ -25,7 +25,7 @@ impl VetraWindow {
         } else {
             None
         };
-        let active_internal = active_tab.as_ref().and_then(|t| t.internal_page());
+        let active_internal = active_tab.as_ref().and_then(vetra_core::Tab::internal_page);
         let active_unloaded_web = active_tab
             .as_ref()
             .filter(|t| !t.is_internal() && t.lifecycle == TabLifecycle::Unloaded)
@@ -451,7 +451,7 @@ impl VetraWindow {
                                     ResolvedLinkClick::Open(open_disp) => {
                                         this.open_url_from_link(
                                             this.state.active_tab,
-                                            SettingsSection::General.url().to_string(),
+                                            SettingsSection::General.url(),
                                             open_disp,
                                             Some(window),
                                             cx,
@@ -470,7 +470,7 @@ impl VetraWindow {
                                     ResolvedLinkClick::Open(open_disp) => {
                                         this.open_url_from_link(
                                             this.state.active_tab,
-                                            url.clone(),
+                                            url,
                                             open_disp,
                                             Some(window),
                                             cx,
@@ -480,11 +480,7 @@ impl VetraWindow {
                                         if let Some(active_id) = this.state.active_tab {
                                             this.address.input.set_text(url.clone());
                                             this.address.blur();
-                                            this.navigate_tab_normalized(
-                                                active_id,
-                                                url.clone(),
-                                                Some(cx),
-                                            );
+                                            this.navigate_tab_normalized(active_id, url, Some(cx));
                                             this.sync_session_persistence(Instant::now(), false);
                                             cx.notify();
                                         }
@@ -695,7 +691,7 @@ impl VetraWindow {
                                     ResolvedLinkClick::Open(open_disp) => {
                                         this.open_url_from_link(
                                             this.state.active_tab,
-                                            section.url().to_string(),
+                                            section.url(),
                                             open_disp,
                                             Some(window),
                                             cx,
@@ -708,8 +704,8 @@ impl VetraWindow {
                                         let current_section = this
                                             .state
                                             .active_tab()
-                                            .and_then(|t| t.internal_page())
-                                            .and_then(|p| p.settings_section())
+                                            .and_then(vetra_core::Tab::internal_page)
+                                            .and_then(vetra_core::InternalPage::settings_section)
                                             .unwrap_or_default();
                                         if current_section != section {
                                             if let Some(active_id) = this.state.active_tab {
@@ -733,7 +729,7 @@ impl VetraWindow {
                                                 }
                                                 this.navigate_tab_normalized(
                                                     active_id,
-                                                    section.url().to_string(),
+                                                    section.url(),
                                                     Some(cx),
                                                 );
                                             }
@@ -1346,23 +1342,20 @@ impl VetraWindow {
                              cx| {
                                 this.select_state.dismiss();
                                 this.set_site_permission_from_settings(
-                                    origin.clone(),
-                                    *perm,
-                                    *decision,
-                                    cx,
+                                    origin, *perm, *decision, cx,
                                 );
                             },
                         )),
                         on_set_site_zoom: Rc::new(cx.listener(
                             |this, (origin, zoom): &(String, Option<u16>), _, cx| {
                                 this.select_state.dismiss();
-                                this.set_site_zoom_from_settings(origin.clone(), *zoom, cx);
+                                this.set_site_zoom_from_settings(origin, *zoom, cx);
                             },
                         )),
                         on_remove_site_permissions: Rc::new(cx.listener(
                             |this, origin: &String, _, cx| {
                                 this.select_state.dismiss();
-                                this.remove_site_permissions_from_settings(origin.clone(), cx);
+                                this.remove_site_permissions_from_settings(origin, cx);
                             },
                         )),
                         on_request_clear_all_site_permissions: Rc::new(cx.listener(
@@ -1477,7 +1470,7 @@ impl VetraWindow {
                                 ) {
                                     this.open_url_from_link(
                                         this.state.active_tab,
-                                        APP_AUTHOR_URL.to_string(),
+                                        APP_AUTHOR_URL,
                                         open_disp,
                                         Some(window),
                                         cx,
@@ -1494,7 +1487,7 @@ impl VetraWindow {
                                     ResolvedLinkClick::Open(open_disp) => {
                                         this.open_url_from_link(
                                             this.state.active_tab,
-                                            InternalPage::Credits.url().to_string(),
+                                            InternalPage::Credits.url(),
                                             open_disp,
                                             Some(window),
                                             cx,
@@ -1534,7 +1527,7 @@ impl VetraWindow {
                                 ) {
                                     this.open_url_from_link(
                                         this.state.active_tab,
-                                        url.clone(),
+                                        url,
                                         open_disp,
                                         Some(window),
                                         cx,

@@ -151,7 +151,7 @@ pub struct DownloadsPopupView {
 impl DownloadsPopupView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         language: Language,
         entries: Vec<DownloadRecord>,
         all_downloads_hint: Option<SharedString>,
@@ -163,7 +163,7 @@ impl DownloadsPopupView {
         let height_logical = downloads_popup_height(entries.len());
         Self {
             focus_handle: cx.focus_handle(),
-            palette,
+            palette: *palette,
             language,
             entries,
             all_downloads_hint,
@@ -177,8 +177,8 @@ impl DownloadsPopupView {
         }
     }
 
-    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
-        self.palette = palette;
+    pub fn set_palette(&mut self, palette: &UiPalette, cx: &mut Context<Self>) {
+        self.palette = *palette;
         cx.notify();
     }
 

@@ -213,7 +213,7 @@ pub(crate) fn start_copy_image_download(
     shared: Weak<Mutex<SharedState>>,
     pump_wake: PumpWakeSlot,
 ) {
-    let Some(host) = browser.and_then(|b| b.host()) else {
+    let Some(host) = browser.and_then(cef::ImplBrowser::host) else {
         return;
     };
     let cef_url = CefString::from(image_url);
@@ -544,10 +544,10 @@ wrap_pdf_print_callback! {
 pub(crate) fn save_page_now(
     shared: &Arc<Mutex<SharedState>>,
     tab_id: TabId,
-    path: PathBuf,
+    path: &std::path::Path,
     format: PageSaveFormat,
 ) {
-    let final_path = format.ensure_path_extension(&path);
+    let final_path = format.ensure_path_extension(path);
     if let Some(parent) = final_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

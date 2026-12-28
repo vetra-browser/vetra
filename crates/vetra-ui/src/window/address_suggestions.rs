@@ -59,7 +59,7 @@ impl VetraWindow {
         )
     }
 
-    pub(super) fn sync_address_suggestions_palette(&self, palette: UiPalette, cx: &mut App) {
+    pub(super) fn sync_address_suggestions_palette(&self, palette: &UiPalette, cx: &mut App) {
         if let Some(handle) = self.address_suggestions.window {
             let _ = handle.update(cx, |view, _, cx| {
                 view.set_palette(palette, cx);
@@ -211,7 +211,7 @@ impl VetraWindow {
             let store = self
                 .shared_history
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             store
                 .history
                 .suggest_for_address_bar(&typed, DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT)
@@ -292,7 +292,7 @@ impl VetraWindow {
             self.cancel_pending_search_suggestions();
         }
 
-        self.address_suggestions.user_typed = typed.clone();
+        self.address_suggestions.user_typed.clone_from(&typed);
         self.address_suggestions.history_items = history_suggestions;
         self.address_suggestions.selected_index = None;
         self.address_suggestions.inline_target_url = None;
@@ -340,7 +340,7 @@ impl VetraWindow {
     pub(super) fn handle_search_suggestions_fetched(
         &mut self,
         request_id: u64,
-        body: Option<Vec<u8>>,
+        body: Option<&[u8]>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -359,7 +359,6 @@ impl VetraWindow {
         };
 
         let parsed = body
-            .as_deref()
             .map(|bytes| {
                 parse_search_suggestions_response(bytes, DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT)
             })
@@ -460,7 +459,7 @@ impl VetraWindow {
             let mut guard = self
                 .shared_history
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.history.suppress_autocomplete_url(url) {
                 guard.mark_dirty(now_inst);
                 if !self.is_anonymous {
@@ -492,7 +491,7 @@ impl VetraWindow {
             return true;
         }
 
-        self.address_suggestions.user_typed = user_typed.clone();
+        self.address_suggestions.user_typed.clone_from(&user_typed);
 
         if was_inline_target {
             self.address_suggestions.inline_target_url = None;
@@ -581,8 +580,7 @@ impl VetraWindow {
             (None, true) => Some(0),
             (None, false) => Some(count - 1),
             (Some(idx), true) if idx + 1 < count => Some(idx + 1),
-            (Some(_), true) => None,
-            (Some(0), false) => None,
+            (Some(_), true) | (Some(0), false) => None,
             (Some(idx), false) => Some(idx - 1),
         };
 
@@ -747,7 +745,7 @@ impl VetraWindow {
                 let _ = weak.update(cx, |this, cx| {
                     this.close_address_suggestions(true, cx);
                     if open_in_bg_tab {
-                        this.open_child_tab_with_url(this.state.active_tab, url, false, cx);
+                        this.open_child_tab_with_url(this.state.active_tab, &url, false, cx);
                     } else {
                         this.navigate_active(&url, cx);
                     }
@@ -784,7 +782,7 @@ impl VetraWindow {
             move |_win, cx| {
                 cx.new(|_cx| {
                     AddressSuggestionsPopupView::new(
-                        palette,
+                        &palette,
                         rows,
                         selected_index,
                         popup_w,

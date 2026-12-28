@@ -471,7 +471,7 @@ pub(crate) struct ShortcutChipVisuals {
 
 #[cfg(test)]
 pub(crate) fn resolve_shortcut_chip_visuals(
-    p: UiPalette,
+    p: &UiPalette,
     muted: bool,
     has_remove_action: bool,
     frame: MotionFrame,
@@ -481,7 +481,7 @@ pub(crate) fn resolve_shortcut_chip_visuals(
 }
 
 pub(crate) fn resolve_shortcut_chip_visuals_with_menu(
-    p: UiPalette,
+    p: &UiPalette,
     muted: bool,
     has_remove_action: bool,
     keep_remove_when_active: bool,
@@ -643,7 +643,7 @@ impl ShortcutRowBorderMotionState {
 
     pub fn step(
         &mut self,
-        p: UiPalette,
+        p: &UiPalette,
         recording: bool,
         conflict: bool,
         now: Instant,
@@ -846,7 +846,7 @@ impl Element for ShortcutChip {
                 let cell_probe = st.label_w_cell.clone();
                 let motion = InteractiveMotion::new(main_id.clone(), move |frame| {
                     let vis = resolve_shortcut_chip_visuals_with_menu(
-                        p,
+                        &p,
                         muted,
                         has_remove_action,
                         keep_remove_when_active,
@@ -955,7 +955,8 @@ impl Element for ShortcutChip {
                                 .child(VectorIcon::new(IconGlyph::Close).size(11.0))
                                 .on_click(rem_handler);
                             if let Some(tip) = rem_tip {
-                                rem_el = rem_el.tooltip(super::controls::make_icon_tooltip(tip, p));
+                                rem_el =
+                                    rem_el.tooltip(super::controls::make_icon_tooltip(tip, &p));
                             }
                             rem_el
                         });
@@ -1151,11 +1152,12 @@ impl ShortcutActionRow {
 }
 
 fn render_conflict_banner_box(
-    p: UiPalette,
+    p: &UiPalette,
     cached: CachedConflictVisuals,
     on_replace: Option<ClickHandler>,
     on_cancel: Option<ClickHandler>,
 ) -> gpui::Div {
+    let p = *p;
     let CachedConflictVisuals {
         message,
         replace_id,
@@ -1272,7 +1274,7 @@ impl Element for ShortcutActionRow {
 
                 let (border_color, border_settled) =
                     st.border
-                        .step(p, recording_active, has_conflict, now, reduce_motion);
+                        .step(&p, recording_active, has_conflict, now, reduce_motion);
                 let (explicit_controls_h, height_settled) =
                     st.controls_height
                         .step(st.controls_height_cell.get(), now, reduce_motion);
@@ -1356,7 +1358,7 @@ impl Element for ShortcutActionRow {
                                             .child(super::build_anchored_select_menu(
                                                 &chip_id,
                                                 dd.width_px,
-                                                p,
+                                                &p,
                                                 dd.options,
                                                 dd.on_dismiss,
                                             ))
@@ -1388,7 +1390,7 @@ impl Element for ShortcutActionRow {
                                         .child(super::build_anchored_select_menu(
                                             &chip_id,
                                             dd.width_px,
-                                            p,
+                                            &p,
                                             dd.options,
                                             dd.on_dismiss,
                                         ))
@@ -1533,7 +1535,7 @@ impl Element for ShortcutActionRow {
                                 Some((r, c)) => (Some(r), Some(c)),
                                 None => (None, None),
                             };
-                            render_conflict_banner_box(p, cached, on_rep, on_can)
+                            render_conflict_banner_box(&p, cached, on_rep, on_can)
                         })
                         .top_gap_px(10.0),
                     );

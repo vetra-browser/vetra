@@ -178,7 +178,7 @@ impl VetraWindow {
 
     pub(super) fn set_site_zoom_from_settings(
         &mut self,
-        origin: String,
+        origin: &str,
         zoom: Option<u16>,
         cx: &mut Context<Self>,
     ) {
@@ -189,13 +189,13 @@ impl VetraWindow {
             } else {
                 &mut hub.site_permissions
             };
-            store.set_site_zoom_override(&origin, zoom)
+            store.set_site_zoom_override(origin, zoom)
         };
         if zoom.is_some() {
             for st in self.settings_tabs.values_mut() {
                 st.sites_settings_ui
                     .added_empty_sites
-                    .retain(|o| o != &origin);
+                    .retain(|o| o != origin);
             }
         }
         if changed {
@@ -409,7 +409,7 @@ impl VetraWindow {
             move |_win, cx| {
                 cx.new(|_cx| {
                     PageZoomPopupView::new(
-                        palette,
+                        &palette,
                         language,
                         zoom_pct,
                         default_pct,

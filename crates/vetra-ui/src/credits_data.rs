@@ -596,9 +596,9 @@ mod tests {
         }
 
         for entry in THIRD_PARTY_CRATES {
-            assert!(!entry.name.is_empty());
-            assert!(!entry.version.is_empty());
-            assert!(!entry.license.is_empty());
+            assert_ne!(entry.name, "");
+            assert_ne!(entry.version, "");
+            assert_ne!(entry.license, "");
             assert!(entry.url.starts_with("https://") || entry.url.starts_with("http://"));
         }
     }

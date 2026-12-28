@@ -560,7 +560,6 @@ impl VetraWindow {
     }
 
     fn build_js_dialog_respond_handler(
-        &self,
         tab_id: TabId,
         request_id: u64,
         cx: &Context<Self>,
@@ -590,13 +589,12 @@ impl VetraWindow {
     }
 
     fn build_js_dialog_host_callbacks(
-        &self,
         tab_id: TabId,
         request_id: u64,
         window: &Window,
         cx: &Context<Self>,
     ) -> JsDialogHostCallbacks {
-        let on_respond = self.build_js_dialog_respond_handler(tab_id, request_id, cx);
+        let on_respond = Self::build_js_dialog_respond_handler(tab_id, request_id, cx);
         let main_window_handle = Window::window_handle(window).downcast::<VetraWindow>();
         let on_shortcut: JsDialogShortcutHandler =
             Rc::new(move |shortcut: String, app: &mut App| {
@@ -726,12 +724,12 @@ impl VetraWindow {
         let language = self.settings.language;
         let prefers_overlay_scrollbars = self.prefers_overlay_scrollbars;
         let request_id = request.request_id;
-        let on_respond = self.build_js_dialog_respond_handler(tab_id, request_id, cx);
+        let on_respond = Self::build_js_dialog_respond_handler(tab_id, request_id, cx);
 
         let replaced = handle
             .update(cx, |view, win, cx| {
                 view.replace_dialog(
-                    palette,
+                    &palette,
                     language,
                     request,
                     draft,
@@ -891,7 +889,7 @@ impl VetraWindow {
         );
 
         let request_id = request.request_id;
-        let callbacks = self.build_js_dialog_host_callbacks(tab_id, request_id, window, cx);
+        let callbacks = Self::build_js_dialog_host_callbacks(tab_id, request_id, window, cx);
 
         self.js_dialogs.open_gen = self.js_dialogs.open_gen.wrapping_add(1);
         let open_gen = self.js_dialogs.open_gen;
@@ -926,7 +924,7 @@ impl VetraWindow {
             move |win, cx| {
                 cx.new(|cx| {
                     JsDialogView::new(
-                        palette,
+                        &palette,
                         language,
                         request,
                         draft,

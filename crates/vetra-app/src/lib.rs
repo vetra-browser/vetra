@@ -172,6 +172,7 @@ fn init_logging(log_path: &Path) {
     }
 }
 
+#[cfg_attr(not(feature = "cef"), allow(clippy::unnecessary_wraps))]
 fn build_engine(profile_dir: &Path, sandbox_info: *mut u8) -> Option<Box<dyn WebEngine>> {
     #[cfg(feature = "cef")]
     {

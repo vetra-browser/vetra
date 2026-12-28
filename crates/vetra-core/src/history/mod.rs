@@ -145,7 +145,7 @@ pub struct HistoryDayGroup {
 
 fn normalize_search_query(raw: &str) -> Vec<String> {
     raw.split_whitespace()
-        .map(|part| part.to_lowercase())
+        .map(str::to_lowercase)
         .filter(|part| !part.is_empty())
         .collect()
 }
@@ -459,14 +459,16 @@ impl BrowsingHistory {
     }
 
     pub fn serialize(&self) -> String {
+        use std::fmt::Write as _;
         let mut out = String::from("# Vetra browsing history v1\n");
         for entry in &self.entries {
             let url = escape_field(&entry.url);
             let title = escape_field(&entry.title);
-            out.push_str(&format!(
-                "visit = {}\t{}\t{url}\t{title}\n",
+            let _ = writeln!(
+                out,
+                "visit = {}\t{}\t{url}\t{title}",
                 entry.id.0, entry.visited_at_ms
-            ));
+            );
         }
         if !self.suppressed_autocomplete_urls.is_empty() {
             let mut sorted: Vec<&str> = self
@@ -477,7 +479,7 @@ impl BrowsingHistory {
             sorted.sort_unstable();
             for url_key in sorted {
                 let escaped = escape_field(url_key);
-                out.push_str(&format!("hide_autocomplete = {escaped}\n"));
+                let _ = writeln!(out, "hide_autocomplete = {escaped}");
             }
         }
         out

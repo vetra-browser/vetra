@@ -276,7 +276,9 @@ pub fn caret_blink_alpha(elapsed_since_interaction: Duration, reduce_motion: boo
     if reduce_motion || elapsed_since_interaction < CARET_SOLID_HOLD {
         return 1.0;
     }
-    let idle = elapsed_since_interaction - CARET_SOLID_HOLD;
+    let idle = elapsed_since_interaction
+        .checked_sub(CARET_SOLID_HOLD)
+        .unwrap();
     let phase = (idle.as_secs_f32() / CARET_BLINK_PERIOD.as_secs_f32()) % 1.0;
     // Cosine wave starting at peak (1.0) at phase=0, dipping smoothly to 0.14 at phase=0.5.
     let wave = 0.5 * (1.0 + (phase * std::f32::consts::TAU).cos());
@@ -320,7 +322,7 @@ pub fn fullscreen_toast_phase(elapsed: Duration, reduce_motion: bool) -> (f32, b
     } else if elapsed < exit_start {
         (1.0, false)
     } else {
-        let exit_elapsed = elapsed - exit_start;
+        let exit_elapsed = elapsed.checked_sub(exit_start).unwrap();
         if exit_elapsed >= FULLSCREEN_TOAST_EXIT {
             (0.0, true)
         } else {

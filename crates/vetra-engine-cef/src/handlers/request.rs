@@ -160,7 +160,7 @@ wrap_request_handler! {
                 }
             }
             let recent_gesture = take_recent_mouse_gesture_for_browser(browser.as_deref());
-            let url = target_url.map(|u| u.to_string()).unwrap_or_default();
+            let url = target_url.map(std::string::ToString::to_string).unwrap_or_default();
             tracing::debug!(
                 tab_id = ?self.tab_id,
                 %url,

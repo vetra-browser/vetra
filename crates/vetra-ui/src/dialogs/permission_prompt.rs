@@ -79,7 +79,7 @@ pub struct PermissionPromptPopupView {
 impl PermissionPromptPopupView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         language: Language,
         origin: &str,
         permissions: &[SitePermission],
@@ -98,7 +98,7 @@ impl PermissionPromptPopupView {
         let permissions_text = SharedString::from(format_permission_list(permissions, language));
         let height_logical = permission_prompt_height(is_anonymous);
         Self {
-            palette,
+            palette: *palette,
             language,
             origin_display,
             permissions_text,

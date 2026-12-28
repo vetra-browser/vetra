@@ -114,7 +114,7 @@ impl VetraWindow {
             .tabs
             .iter()
             .find(|t| t.id == active_id)
-            .and_then(|t| t.internal_page())
+            .and_then(vetra_core::Tab::internal_page)
             .filter(|p| p.is_settings())
             .map(|_| active_id)
     }
@@ -130,8 +130,8 @@ impl VetraWindow {
             .tabs
             .iter()
             .find(|t| t.id == tab_id)
-            .and_then(|t| t.internal_page())
-            .and_then(|p| p.settings_section())
+            .and_then(vetra_core::Tab::internal_page)
+            .and_then(vetra_core::InternalPage::settings_section)
             .unwrap_or_default();
         let catalog = &self.settings.search_engines;
         let language = self.settings.language;
@@ -150,7 +150,10 @@ impl VetraWindow {
             .tabs
             .iter()
             .find(|t| t.id == tab_id)
-            .is_some_and(|t| t.internal_page().is_some_and(|p| p.is_settings()))
+            .is_some_and(|t| {
+                t.internal_page()
+                    .is_some_and(vetra_core::InternalPage::is_settings)
+            })
             && self
                 .settings_tabs
                 .get(&tab_id)
@@ -943,7 +946,7 @@ impl VetraWindow {
         };
         let hub = self.window_hub.clone();
         open_browser_window(
-            hub,
+            &hub,
             None,
             adopted_tab,
             initial_urls,

@@ -465,7 +465,7 @@ const LEGACY_DEFAULT_THEME_V5: &str = "\
 }
 ";
 
-const LEGACY_DEFAULT_THEME_V6: &str = r#"/* Vetra default theme — edit live with hot-reload */
+const LEGACY_DEFAULT_THEME_V6: &str = r"/* Vetra default theme — edit live with hot-reload */
 
 #root {
     display: flex;
@@ -558,9 +558,9 @@ const LEGACY_DEFAULT_THEME_V6: &str = r#"/* Vetra default theme — edit live wi
 #address-input:hover {
     border: 1px solid #4c5a82;
 }
-"#;
+";
 
-const LEGACY_DEFAULT_THEME_V7: &str = r#"/* Vetra default theme — edit live with hot-reload */
+const LEGACY_DEFAULT_THEME_V7: &str = r"/* Vetra default theme — edit live with hot-reload */
 
 #root {
     display: flex;
@@ -654,9 +654,9 @@ const LEGACY_DEFAULT_THEME_V7: &str = r#"/* Vetra default theme — edit live wi
 #address-input:hover {
     border: 1px solid #4c5a82;
 }
-"#;
+";
 
-const LEGACY_DEFAULT_THEME_V8: &str = r#"/* Vetra default theme — edit live with hot-reload */
+const LEGACY_DEFAULT_THEME_V8: &str = r"/* Vetra default theme — edit live with hot-reload */
 
 #root {
     display: flex;
@@ -750,9 +750,9 @@ const LEGACY_DEFAULT_THEME_V8: &str = r#"/* Vetra default theme — edit live wi
 #address-input:hover {
     border: 1px solid #4c5a82;
 }
-"#;
+";
 
-const LEGACY_DEFAULT_THEME_V9: &str = r#"/* Vetra default theme — edit live with hot-reload */
+const LEGACY_DEFAULT_THEME_V9: &str = r"/* Vetra default theme — edit live with hot-reload */
 
 #root {
     display: flex;
@@ -846,7 +846,7 @@ const LEGACY_DEFAULT_THEME_V9: &str = r#"/* Vetra default theme — edit live wi
 #address-input:hover {
     border: 1px solid #4c5a82;
 }
-"#;
+";
 
 pub(super) const LEGACY_DEFAULT_THEMES: &[&str] = &[
     LEGACY_DEFAULT_THEME_V1,

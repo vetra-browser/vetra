@@ -81,7 +81,7 @@ pub struct PageZoomPopupView {
 impl PageZoomPopupView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         language: Language,
         zoom_percent: u16,
         default_zoom_percent: u16,
@@ -96,7 +96,7 @@ impl PageZoomPopupView {
     ) -> Self {
         let height_logical = page_zoom_popup_height(is_anonymous);
         Self {
-            palette,
+            palette: *palette,
             language,
             zoom_percent,
             can_reset: has_custom_site_zoom || zoom_percent != default_zoom_percent,
@@ -116,8 +116,8 @@ impl PageZoomPopupView {
         }
     }
 
-    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
-        self.palette = palette;
+    pub fn set_palette(&mut self, palette: &UiPalette, cx: &mut Context<Self>) {
+        self.palette = *palette;
         cx.notify();
     }
 
@@ -339,16 +339,18 @@ impl Render for PageZoomPopupView {
                         ];
                         for (id, label, dis, b_opt) in items {
                             if let Some(b) = b_opt {
+                                use std::fmt::Write as _;
                                 let cx_px = (f32::from(b.center().x) * scale).round() as i32;
                                 let cy_px = (f32::from(b.center().y) * scale).round() as i32;
                                 let w_px =
                                     (f32::from(b.size.width) * scale).round().max(1.0) as i32;
                                 let h_px =
                                     (f32::from(b.size.height) * scale).round().max(1.0) as i32;
-                                out.push_str(&format!(
-                                    "item\t{id}\t{label}\t\t{}\t{cx_px}\t{cy_px}\t{w_px}\t{h_px}\n",
+                                let _ = writeln!(
+                                    out,
+                                    "item\t{id}\t{label}\t\t{}\t{cx_px}\t{cy_px}\t{w_px}\t{h_px}",
                                     u8::from(dis)
-                                ));
+                                );
                             }
                         }
                         let target = dir.join(format!("popup_{hwnd}.tsv"));

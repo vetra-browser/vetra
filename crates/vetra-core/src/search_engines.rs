@@ -176,7 +176,7 @@ fn split_and_unescape_pipe_fields(line: &str) -> Vec<String> {
             while let Some(c) = it.next() {
                 if c == '\\' {
                     match it.next() {
-                        Some('\\') => unescaped.push('\\'),
+                        Some('\\') | None => unescaped.push('\\'),
                         Some('|') => unescaped.push('|'),
                         Some('n') => unescaped.push('\n'),
                         Some('r') => unescaped.push('\r'),
@@ -185,7 +185,6 @@ fn split_and_unescape_pipe_fields(line: &str) -> Vec<String> {
                             unescaped.push('\\');
                             unescaped.push(other);
                         }
-                        None => unescaped.push('\\'),
                     }
                 } else {
                     unescaped.push(c);

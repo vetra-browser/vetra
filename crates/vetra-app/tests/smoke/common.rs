@@ -20,7 +20,7 @@ static LIVE_SMOKE_LOCK: StdMutex<()> = StdMutex::new(());
 pub fn lock_live_smoke() -> MutexGuard<'static, ()> {
     LIVE_SMOKE_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub fn unique_work_dir(label: &str) -> PathBuf {
@@ -333,7 +333,8 @@ impl LocalHttpServer {
                             body.len()
                         );
                         for (name, value) in extra_headers {
-                            header.push_str(&format!("{name}: {value}\r\n"));
+                            use std::fmt::Write as _;
+                            let _ = write!(header, "{name}: {value}\r\n");
                         }
                         header.push_str("Connection: close\r\n\r\n");
                         let _ = stream.write_all(header.as_bytes());
@@ -915,7 +916,7 @@ pub fn focus_and_press_cef_key(pid: u32, vk: usize, scan_lparam: usize) -> bool 
             FOCUS_CLICK_LPARAM,
         );
         let _ = PostMessageW(click_hwnd, WM_LBUTTONUP, 0, FOCUS_CLICK_LPARAM);
-        let mut _sync_res = 0usize;
+        let mut sync_res = 0usize;
         let _ = SendMessageTimeoutW(
             click_hwnd,
             WM_NULL,
@@ -923,7 +924,7 @@ pub fn focus_and_press_cef_key(pid: u32, vk: usize, scan_lparam: usize) -> bool 
             0,
             SMTO_ABORTIFHUNG,
             2000,
-            &mut _sync_res,
+            &mut sync_res,
         );
         std::thread::sleep(Duration::from_millis(120));
         let key_hwnd = find_cef_widget_child_hwnd(find_live_gpui_window_hwnd(pid));

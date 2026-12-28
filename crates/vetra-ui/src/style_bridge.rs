@@ -44,7 +44,7 @@ fn default_active_surface() -> StyleDeclaration {
 
 fn copy_surface_overrides(dst: &mut StyleDeclaration, src: &StyleDeclaration) {
     if src.background.is_some() {
-        dst.background = src.background.clone();
+        dst.background.clone_from(&src.background);
     }
     if src.color.is_some() {
         dst.color = src.color;
@@ -494,12 +494,12 @@ mod tests {
 
     #[test]
     fn legacy_theme_without_shared_active_rule_falls_back_to_tab_active_surface() {
-        let legacy_css = r#"
+        let legacy_css = r"
             .tab { background: #202430; color: #b4bccd; border: 1px solid #2c3142; padding: 6px 12px; }
             .tab.active { background: #334066; color: #ffffff; border: 1px solid #4e64a3; }
             .nav-btn { background: #202430; color: #cbd2e1; border: 1px solid #2d3345; padding: 5px 10px; }
             .nav-btn:hover { background: #2e3548; color: #ffffff; }
-        "#;
+        ";
         let sheet = parse_stylesheet(legacy_css).expect("parse legacy css");
 
         let nav_base = sheet.resolve(None, &["nav-btn"]);

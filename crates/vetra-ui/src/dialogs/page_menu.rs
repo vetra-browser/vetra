@@ -140,7 +140,7 @@ pub struct PageContextMenuView {
 impl PageContextMenuView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         entries: Vec<PageMenuEntrySpec>,
         scrollable: bool,
         on_action: PageMenuActionCallback,
@@ -152,7 +152,7 @@ impl PageContextMenuView {
         Self {
             focus_handle: cx.focus_handle(),
             scroll_handle: scrollable.then(ScrollHandle::new),
-            palette,
+            palette: *palette,
             entries,
             open_submenu: None,
             closing: false,
@@ -168,8 +168,8 @@ impl PageContextMenuView {
             .map_or(0.0, |h| (-f32::from(h.offset().y)).max(0.0))
     }
 
-    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
-        self.palette = palette;
+    pub fn set_palette(&mut self, palette: &UiPalette, cx: &mut Context<Self>) {
+        self.palette = *palette;
         cx.notify();
     }
 

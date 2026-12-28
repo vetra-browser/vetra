@@ -415,10 +415,10 @@ fn tabs_and_new_tab_button_share_compact_outer_height() {
 
     // Legacy user theme.css without an explicit #new-tab-btn rule must still align with .tab height.
     let legacy_sheet = parse_stylesheet(
-        r#"
+        r"
             .tab { padding: 5px 10px; border-radius: 7px; border: 1px solid #2c3142; }
             .nav-btn { padding: 8px 14px; border-radius: 4px; border: 1px solid #2d3345; }
-            "#,
+            ",
     )
     .expect("parse legacy css");
     let legacy_tab = legacy_sheet.resolve(None, &["tab"]);
@@ -593,7 +593,7 @@ fn fullscreen_state_composes_html5_and_f11_and_defers_host_shrink_until_renderer
     assert!(!fs.is_active(Some(tab1)));
 
     // F11 browser fullscreen toggles on and off immediately, including on internal pages (`None`).
-    assert!(fs.toggle_f11(Some(tab1), t0).is_empty());
+    assert_eq!(fs.toggle_f11(Some(tab1), t0), []);
     assert!(fs.is_active(Some(tab1)));
     assert!(fs.is_active(None));
 
@@ -612,7 +612,7 @@ fn fullscreen_state_composes_html5_and_f11_and_defers_host_shrink_until_renderer
         None
     );
     assert!(fs.is_active(Some(tab1)));
-    assert!(fs.toggle_f11(Some(tab1), t0).is_empty());
+    assert_eq!(fs.toggle_f11(Some(tab1), t0), []);
     assert!(!fs.is_active(Some(tab1)));
 
     // Pressing F11 while in HTML5-only fullscreen requests renderer exit first and defers
@@ -1079,7 +1079,7 @@ fn link_click_state_machine_handles_dropdown_conflict_replace_per_row_reset_and_
             LinkClickGesture::CtrlShiftClick
         ]
     );
-    assert!(links.gestures_for(LinkOpenAction::NewWindow).is_empty());
+    assert_eq!(links.gestures_for(LinkOpenAction::NewWindow), []);
 
     // Per-row Reset on NewWindow enters Conflict because Shift+Click is now on ForegroundTab.
     assert_eq!(

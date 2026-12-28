@@ -56,8 +56,8 @@ impl CustomizeToolbarSnapshot {
         if !changed {
             return false;
         }
-        settings.tab_bar_items = self.tab_bar_items.clone();
-        settings.url_bar_items = self.url_bar_items.clone();
+        settings.tab_bar_items.clone_from(&self.tab_bar_items);
+        settings.url_bar_items.clone_from(&self.url_bar_items);
         settings.tab_bar_above_url_bar = self.tab_bar_above_url_bar;
         settings.window_controls_side = self.window_controls_side;
         settings.menu_button_icon = self.menu_button_icon;
@@ -1064,7 +1064,7 @@ impl VetraWindow {
         let (ghost_w, ghost_h) = toolbar_drag_ghost_size_for(item, menu_icon);
         if let Some(existing) = self.drag_ghost_window {
             let _ = existing.update(cx, |view, win, cx| {
-                view.set_state(palette, language, item, menu_icon, cx);
+                view.set_state(&palette, language, item, menu_icon, cx);
                 win.refresh();
                 cx.notify();
             });
@@ -1113,7 +1113,7 @@ impl VetraWindow {
                         None,
                     ),
                     move |_win, cx| {
-                        cx.new(|_| ToolbarDragGhostView::new(palette, language, item, menu_icon))
+                        cx.new(|_| ToolbarDragGhostView::new(&palette, language, item, menu_icon))
                     },
                 )
             });
@@ -1139,7 +1139,7 @@ impl VetraWindow {
                                     let active_menu_icon =
                                         MenuButtonIconConfig::from_settings(&view.settings);
                                     ghost.set_state(
-                                        view.ui_palette(),
+                                        &view.ui_palette(),
                                         view.settings.language,
                                         active_item,
                                         active_menu_icon,

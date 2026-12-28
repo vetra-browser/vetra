@@ -189,10 +189,10 @@ fn build_site_permission_select(
 fn build_permission_row(
     perm: SitePermission,
     language: Language,
-    palette: UiPalette,
+    palette: &UiPalette,
     select: Select,
     font_size: f32,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     div()
         .w_full()
         .px(px(16.0))
@@ -352,7 +352,7 @@ fn build_default_zoom_select(
 
 fn build_site_zoom_row(
     language: Language,
-    palette: UiPalette,
+    palette: &UiPalette,
     select: Select,
     font_size: f32,
 ) -> impl IntoElement {
@@ -919,7 +919,7 @@ pub(super) fn render_sites_settings_section(
                                                 .flex_col()
                                                 .child(Divider::dialog().palette(palette))
                                                 .child(build_site_zoom_row(
-                                                    language, palette, select, 14.0,
+                                                    language, &palette, select, 14.0,
                                                 ))
                                         },
                                     )
@@ -1002,7 +1002,7 @@ pub(super) fn render_sites_settings_section(
                                                 .flex_col()
                                                 .child(Divider::dialog().palette(palette))
                                                 .child(build_permission_row(
-                                                    perm, language, palette, select, 14.0,
+                                                    perm, language, &palette, select, 14.0,
                                                 ))
                                         },
                                     )
@@ -1053,7 +1053,7 @@ pub(super) fn render_sites_settings_section(
                                             .justify_between()
                                             .gap(px(10.0))
                                             .on_click(move |_, win, cx| {
-                                                on_toggle_exp_card(&toggle_origin, win, cx)
+                                                on_toggle_exp_card(&toggle_origin, win, cx);
                                             })
                                             .child(
                                                 div()
@@ -1110,7 +1110,7 @@ pub(super) fn render_sites_settings_section(
                                                                 Divider::dialog().palette(palette),
                                                             )
                                                             .child(build_site_zoom_row(
-                                                                language, palette, select, 14.0,
+                                                                language, &palette, select, 14.0,
                                                             ))
                                                     },
                                                 ));
@@ -1194,7 +1194,7 @@ pub(super) fn render_sites_settings_section(
                                                                     &row_on_set,
                                                                 );
                                                             build_permission_row(
-                                                                perm, language, palette, select,
+                                                                perm, language, &palette, select,
                                                                 14.0,
                                                             )
                                                         },
@@ -1395,7 +1395,7 @@ pub(super) fn render_sites_settings_section(
                         );
                         card = card
                             .child(Divider::dialog().palette(palette))
-                            .child(build_permission_row(perm, language, palette, select, 15.0));
+                            .child(build_permission_row(perm, language, &palette, select, 15.0));
                     }
                     defaults_section = defaults_section.child(card);
                 }
@@ -1457,7 +1457,7 @@ pub(super) fn render_sites_settings_section(
                                 &on_set_def,
                             );
                             list = list
-                                .child(build_permission_row(perm, language, palette, select, 15.0));
+                                .child(build_permission_row(perm, language, &palette, select, 15.0));
                         }
                         list
                     });

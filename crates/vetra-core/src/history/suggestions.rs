@@ -308,8 +308,8 @@ mod tests {
     #[test]
     fn empty_or_whitespace_query_returns_no_suggestions() {
         let h = sample_history();
-        assert!(h.suggest_for_address_bar("", 8).is_empty());
-        assert!(h.suggest_for_address_bar("   \t ", 8).is_empty());
+        assert_eq!(h.suggest_for_address_bar("", 8), []);
+        assert_eq!(h.suggest_for_address_bar("   \t ", 8), []);
     }
 
     #[test]

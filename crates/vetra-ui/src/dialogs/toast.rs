@@ -90,7 +90,7 @@ pub struct FullscreenToastView {
     close_scheduled: bool,
     last_applied_phase_q: Option<i32>,
     hold_wake_deadline: Option<Instant>,
-    _hold_timer: Option<Task<()>>,
+    hold_timer: Option<Task<()>>,
     on_exit_fullscreen: Rc<dyn Fn(&mut App)>,
     on_dismiss: Rc<dyn Fn(&mut App)>,
 }
@@ -98,7 +98,7 @@ pub struct FullscreenToastView {
 impl FullscreenToastView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         language: Language,
         is_content_fullscreen: bool,
         fullscreen_shortcuts: Vec<String>,
@@ -142,7 +142,7 @@ impl FullscreenToastView {
 
         Self {
             focus_handle,
-            palette,
+            palette: *palette,
             language,
             is_content_fullscreen,
             fullscreen_shortcuts,
@@ -156,14 +156,14 @@ impl FullscreenToastView {
             close_scheduled: false,
             last_applied_phase_q: None,
             hold_wake_deadline: None,
-            _hold_timer: None,
+            hold_timer: None,
             on_exit_fullscreen,
             on_dismiss,
         }
     }
 
-    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
-        self.palette = palette;
+    pub fn set_palette(&mut self, palette: &UiPalette, cx: &mut Context<Self>) {
+        self.palette = *palette;
         cx.notify();
     }
 
@@ -248,7 +248,7 @@ impl FullscreenToastView {
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.hold_wake_deadline = None;
-        self._hold_timer = None;
+        self.hold_timer = None;
         self.motion.dismiss(Instant::now(), cx.reduce_motion());
         (self.on_dismiss)(cx);
         cx.notify();
@@ -269,7 +269,7 @@ impl FullscreenToastView {
         let alt = ks.modifiers.alt;
         let has_mods = ctrl || alt || shift;
         let key = map_key_to_us_qwerty(&ks.key)
-            .unwrap_or_else(|| ks.key.to_string())
+            .unwrap_or_else(|| ks.key.clone())
             .to_ascii_lowercase();
         let esc_exit = !has_mods && key == "escape" && self.is_content_fullscreen;
         let shortcut_exit = format_shortcut(ctrl, shift, alt, &ks.key)
@@ -338,7 +338,7 @@ impl Render for FullscreenToastView {
                 self.hold_wake_deadline = Some(deadline);
                 let wait = deadline.saturating_duration_since(now) + Duration::from_millis(8);
                 let timer = cx.background_executor().timer(wait);
-                self._hold_timer = Some(cx.spawn(async move |this, cx| {
+                self.hold_timer = Some(cx.spawn(async move |this, cx| {
                     timer.await;
                     let _ = this.update(cx, |_, cx| cx.notify());
                 }));

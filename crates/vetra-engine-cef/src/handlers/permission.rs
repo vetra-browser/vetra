@@ -255,7 +255,7 @@ wrap_permission_handler! {
                 return 0;
             }
             let raw_origin = requesting_origin
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
                 .unwrap_or_default();
             let origin = normalize_permission_origin(&raw_origin).unwrap_or(raw_origin);
             let cb = callback.clone();
@@ -329,7 +329,7 @@ wrap_permission_handler! {
                 return 0;
             }
             let raw_origin = requesting_origin
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
                 .unwrap_or_default();
             let origin = normalize_permission_origin(&raw_origin).unwrap_or(raw_origin);
             let cb = callback.clone();

@@ -22,7 +22,7 @@ fn background_tab_defers_media_until_first_activated_and_startup_restored_with_c
 
     fn build_media_page_html(title: &str, prefix: &str) -> Vec<u8> {
         format!(
-            r#"<!doctype html>
+            r"<!doctype html>
 <html>
 <head><title>{title}</title></head>
 <body>
@@ -77,7 +77,7 @@ fn background_tab_defers_media_until_first_activated_and_startup_restored_with_c
 }})();
 </script>
 </body>
-</html>"#
+</html>"
         )
         .into_bytes()
     }

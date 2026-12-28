@@ -412,7 +412,7 @@ impl VetraWindow {
             let tab_strings = self.settings.language.strings();
             let close_bounds = Rc::new(RefCell::new(None));
             let close_bounds_probe = close_bounds.clone();
-            let on_close_hover = self.chrome_tooltip_hover_listener(
+            let on_close_hover = Self::chrome_tooltip_hover_listener(
                 SharedString::from(format!("tab-close-{}", tab_id.0)),
                 tab_strings.shortcut_close_tab,
                 self.chrome_tooltip_shortcut_hint(ShortcutAction::CloseTab),
@@ -461,7 +461,7 @@ impl VetraWindow {
                 } else {
                     tab_strings.page_menu_media_mute
                 };
-                let on_audio_hover = self.chrome_tooltip_hover_listener(
+                let on_audio_hover = Self::chrome_tooltip_hover_listener(
                     SharedString::from(format!("tab-audio-{}", tab_id.0)),
                     audio_tip,
                     self.chrome_tooltip_shortcut_hint(ShortcutAction::MuteTab),
@@ -532,7 +532,7 @@ impl VetraWindow {
 
             let on_activate = cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                 if this.settings.alt_click_toggle_tab_load
-                    && super::tabs::is_alt_only_modifier(&event.modifiers)
+                    && super::tabs::is_alt_only_modifier(event.modifiers)
                 {
                     this.toggle_tab_loaded(tab_id, cx);
                     cx.stop_propagation();
@@ -731,7 +731,7 @@ impl VetraWindow {
             let max_s = layout.settled_max_scroll_px;
             let left_bounds = Rc::new(RefCell::new(None));
             let left_bounds_probe = left_bounds.clone();
-            let on_left_hover = self.chrome_tooltip_hover_listener(
+            let on_left_hover = Self::chrome_tooltip_hover_listener(
                 "tab-scroll-left",
                 self.settings.language.strings().tooltip_scroll_tabs_left,
                 None,
@@ -898,7 +898,7 @@ impl VetraWindow {
             let max_s = layout.settled_max_scroll_px;
             let right_bounds = Rc::new(RefCell::new(None));
             let right_bounds_probe = right_bounds.clone();
-            let on_right_hover = self.chrome_tooltip_hover_listener(
+            let on_right_hover = Self::chrome_tooltip_hover_listener(
                 "tab-scroll-right",
                 self.settings.language.strings().tooltip_scroll_tabs_right,
                 None,
@@ -960,7 +960,7 @@ impl VetraWindow {
         });
         let nt_bounds = Rc::new(RefCell::new(None));
         let nt_bounds_probe = nt_bounds.clone();
-        let on_nt_hover = self.chrome_tooltip_hover_listener(
+        let on_nt_hover = Self::chrome_tooltip_hover_listener(
             "new-tab-btn",
             self.settings.language.strings().shortcut_new_tab,
             self.chrome_tooltip_shortcut_hint(ShortcutAction::NewTab),

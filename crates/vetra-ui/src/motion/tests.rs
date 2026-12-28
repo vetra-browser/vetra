@@ -75,13 +75,13 @@ fn effects_and_spatial_springs_settle_within_desktop_budget_and_effects_never_ov
 
 #[test]
 fn css_transition_specs_map_to_springs_and_honor_none_or_zero_ms() {
-    let css = r#"
+    let css = r"
             .fast { transition: background 90ms ease-out; }
             .slow { transition: all 320ms ease; }
             .bouncy { transition: all 200ms cubic-bezier(0.2, 1.25, 0.3, 1.0); }
             .off { transition: none; }
             .zero { transition: background 0ms linear; }
-        "#;
+        ";
     let sheet = parse_stylesheet(css).expect("parse css");
     let init = gpui::SpringState {
         position: 0.0,

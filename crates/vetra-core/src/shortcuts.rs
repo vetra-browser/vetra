@@ -495,11 +495,11 @@ impl ShortcutAction {
             Self::NewWindow => &["ctrl+n"],
             Self::NewAnonymousWindow => &["ctrl+shift+n"],
             Self::CloseWindow => &["ctrl+shift+w"],
-            Self::RestartApp => &[],
             Self::ExitApp => &["ctrl+shift+q"],
             Self::MuteTab => &["ctrl+m"],
             Self::CopyTabAddress => &["ctrl+shift+c"],
-            Self::NewTabLeft
+            Self::RestartApp
+            | Self::NewTabLeft
             | Self::NewTabRight
             | Self::MoveTabToBeginning
             | Self::MoveTabToEnd
@@ -663,7 +663,7 @@ impl ShortcutBindings {
 
         for (action, slots) in &mut result.entries {
             if let Some((_, custom)) = deduped_overrides.iter().find(|(a, _)| a == action) {
-                *slots = custom.clone();
+                slots.clone_from(custom);
             } else if !explicit_actions.contains(action) {
                 slots.retain(|s| !claimed.contains(s));
             }
@@ -776,7 +776,7 @@ impl ShortcutBindings {
         if let Some(idx) = replace_index
             && idx < slots.len()
         {
-            slots[idx] = canonical.clone();
+            slots[idx].clone_from(&canonical);
             let mut i = 0;
             while i < slots.len() {
                 if i != idx && slots[i] == canonical {

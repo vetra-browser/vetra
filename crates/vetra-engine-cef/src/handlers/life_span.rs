@@ -102,7 +102,7 @@ wrap_life_span_handler! {
             extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
-            let url = target_url.map(|u| u.to_string()).unwrap_or_default();
+            let url = target_url.map(std::string::ToString::to_string).unwrap_or_default();
             if !is_allowed_popup_url(&url) {
                 tracing::debug!(
                     tab_id = ?self.tab_id,
@@ -119,7 +119,7 @@ wrap_life_span_handler! {
                     .or_else(|| {
                         browser
                             .as_deref()
-                            .and_then(|b| b.main_frame())
+                            .and_then(cef::ImplBrowser::main_frame)
                             .map(|f| CefString::from(&f.url()).to_string())
                     })
                     .unwrap_or_default();
@@ -396,8 +396,7 @@ wrap_life_span_handler! {
                 };
                 let matches_current = match (state.browsers.get(&self.tab_id), browser) {
                     (Some(cur), Some(closing)) => cur.is_same(Some(closing)) != 0,
-                    (None, _) => true,
-                    (Some(_), None) => true,
+                    (None, _) | (Some(_), None) => true,
                 };
                 if !matches_current {
                     drop(state);

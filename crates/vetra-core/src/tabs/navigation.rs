@@ -56,7 +56,7 @@ impl Tab {
         let raw_title = title.into();
         let (url, resolved_title) = if let Some(page) = InternalPage::parse(&raw_url) {
             let t = if raw_title.trim().is_empty() {
-                page.title().to_string()
+                page.title().clone()
             } else {
                 raw_title.clone()
             };
@@ -119,10 +119,10 @@ impl Tab {
             if !raw_title.trim().is_empty() {
                 self.nav_entries[index].title = raw_title;
             } else {
-                self.nav_entries[index].title = page.title().to_string();
+                self.nav_entries[index].title.clone_from(&page.title());
             }
         } else {
-            self.nav_entries[index].url = raw_url.clone();
+            self.nav_entries[index].url.clone_from(&raw_url);
             if !raw_title.trim().is_empty() && raw_title != raw_url {
                 self.nav_entries[index].title = raw_title;
             } else if prev_title.is_empty() || prev_title == prev_url || prev_url != raw_url {
@@ -156,7 +156,7 @@ impl Tab {
         self.nav_index = target as usize;
         let item = self.nav_entries[self.nav_index].clone();
         let _ = self.set_url(item.url.clone());
-        self.title = item.title.clone();
+        self.title.clone_from(&item.title);
         self.sync_nav_flags();
         Some(item)
     }
@@ -196,9 +196,9 @@ impl Tab {
         for entry in &mut entries {
             if let Some(page) = InternalPage::parse(&entry.url) {
                 entry.url = page.url().to_string();
-                entry.title = page.title_in(language).to_string();
+                entry.title.clone_from(&page.title_in(language));
             } else if entry.title.trim().is_empty() {
-                entry.title = entry.url.clone();
+                entry.title.clone_from(&entry.url);
             }
         }
         let mut clamped_idx = index.min(entries.len() - 1);
@@ -260,7 +260,7 @@ impl Tab {
         let raw_url = url.into();
         if let Some(page) = InternalPage::parse(&raw_url) {
             let canonical = page.url().to_string();
-            let localized_title = page.title_in(language).to_string();
+            let localized_title = page.title_in(language).clone();
             self.push_nav_entry(canonical.clone(), localized_title.clone());
             let _ = self.set_url(canonical);
             self.title = localized_title;

@@ -751,9 +751,8 @@ impl RenderOnce for PopupShell {
             for entry in &self.entries {
                 match entry {
                     PopupShellEntry::Item(item) if item.is_two_line() => two_line_items += 1,
-                    PopupShellEntry::Item(_) => one_line_items += 1,
+                    PopupShellEntry::Item(_) | PopupShellEntry::Custom(_) => one_line_items += 1,
                     PopupShellEntry::Divider => dividers += 1,
-                    PopupShellEntry::Custom(_) => one_line_items += 1,
                 }
             }
             Rc::new(RefCell::new(PopupTestProbeState {
@@ -892,9 +891,11 @@ impl RenderOnce for PopupShell {
                             state.one_line_items, state.two_line_items, state.dividers
                         );
                         for rec in &state.records {
+                            use std::fmt::Write as _;
                             let dis = u8::from(rec.disabled);
-                            out.push_str(&format!(
-                                "item\t{}\t{}\t{}\t{dis}\t{}\t{}\t{}\t{}\n",
+                            let _ = writeln!(
+                                out,
+                                "item\t{}\t{}\t{}\t{dis}\t{}\t{}\t{}\t{}",
                                 rec.id,
                                 rec.label,
                                 rec.subtitle,
@@ -902,7 +903,7 @@ impl RenderOnce for PopupShell {
                                 rec.center_y_px,
                                 rec.width_px,
                                 rec.height_px,
-                            ));
+                            );
                         }
                         let target = dir.join(format!("popup_{hwnd}.tsv"));
                         if state.last_written != out || !target.exists() {
@@ -934,7 +935,7 @@ impl RenderOnce for PopupShell {
             root.with_animation(
                 "popup-shell-enter",
                 Animation::new(POPUP_ENTER_DURATION).with_easing(m3_emphasized_decelerate),
-                |el, t| el.opacity(t),
+                gpui::Styled::opacity,
             )
             .into_any_element()
         }

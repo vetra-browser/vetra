@@ -841,11 +841,11 @@ mod tests {
         );
 
         for engine in SearchEngine::ALL {
-            assert!(!engine.host_label().is_empty());
+            assert_ne!(engine.host_label(), "");
             assert!(engine.origin_url().starts_with("https://"));
             assert!(url_origin_key(engine.origin_url()).is_some());
             let candidates = engine.favicon_candidate_urls();
-            assert!(!candidates.is_empty());
+            assert_ne!(candidates, &[] as &[&str]);
             for &url in candidates {
                 assert!(url.starts_with("https://"));
             }

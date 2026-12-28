@@ -188,7 +188,7 @@ fn parse_cargo_toml(
             current_feature = None;
             section = line[1..line.len() - 1].trim().to_string();
             current_subdep = subtable_dep_key(&section, target_os).map(str::to_string);
-            current_subdep_pkg = current_subdep.clone();
+            current_subdep_pkg.clone_from(&current_subdep);
             if let Some(ref dep_key) = current_subdep {
                 meta.normal_deps.insert(dep_key.clone());
             }

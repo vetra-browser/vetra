@@ -525,7 +525,7 @@ impl VetraWindow {
                         } else {
                             title
                         };
-                        tab.title = resolved_title.clone();
+                        tab.title.clone_from(&resolved_title);
                         tab.update_current_nav_title(&resolved_title);
                         let tab_url = tab.url.clone();
                         self.update_recorded_tab_visit_title(
@@ -761,7 +761,7 @@ impl VetraWindow {
                     }
                 }
                 EngineEvent::SearchSuggestionsFetched { request_id, body } => {
-                    self.handle_search_suggestions_fetched(request_id, body, window, cx);
+                    self.handle_search_suggestions_fetched(request_id, body.as_deref(), window, cx);
                 }
                 EngineEvent::FullscreenChanged { tab_id, fullscreen } => {
                     let active_web = self.active_web_tab_id();
@@ -1004,7 +1004,7 @@ impl VetraWindow {
                     if let Some(effective_disposition) = resolved_disposition {
                         self.open_url_from_link(
                             Some(source_tab_id),
-                            url,
+                            &url,
                             effective_disposition,
                             Some(window),
                             cx,
@@ -1136,7 +1136,7 @@ impl VetraWindow {
                     needs_redraw = true;
                 }
                 EngineEvent::DownloadUpdated(ev) => {
-                    self.handle_download_updated(ev, window, cx);
+                    self.handle_download_updated(&ev, window, cx);
                     needs_redraw = true;
                 }
             }
@@ -1159,7 +1159,7 @@ impl VetraWindow {
             && src != self.last_script_source
             && let Some(ref mut se) = self.script_engine
         {
-            self.last_script_source = src.clone();
+            self.last_script_source.clone_from(&src);
             match se.load_script(&src) {
                 Ok(cmds) => {
                     self.apply_script_commands(cmds);
@@ -1250,7 +1250,7 @@ impl VetraWindow {
         if let Some(next) = next_tracked_window_placement(
             self.tracked_window_placement.as_ref(),
             sampled,
-            display_uuid,
+            display_uuid.as_deref(),
         ) {
             self.tracked_window_placement = Some(next);
         }
@@ -1399,7 +1399,10 @@ impl VetraWindow {
             }
         }
         rev_changed
-            && self.state.active_tab().and_then(|t| t.internal_page())
+            && self
+                .state
+                .active_tab()
+                .and_then(vetra_core::Tab::internal_page)
                 == Some(InternalPage::History)
     }
 

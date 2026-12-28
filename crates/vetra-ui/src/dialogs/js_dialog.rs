@@ -212,7 +212,7 @@ pub struct JsDialogView {
 impl JsDialogView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        palette: UiPalette,
+        palette: &UiPalette,
         language: Language,
         request: JsDialogRequest,
         draft: JsDialogDraft,
@@ -260,7 +260,7 @@ impl JsDialogView {
 
         Self {
             focus_handle,
-            palette,
+            palette: *palette,
             language,
             request,
             focused_target,
@@ -276,8 +276,8 @@ impl JsDialogView {
         }
     }
 
-    pub fn set_palette(&mut self, palette: UiPalette, cx: &mut Context<Self>) {
-        self.palette = palette;
+    pub fn set_palette(&mut self, palette: &UiPalette, cx: &mut Context<Self>) {
+        self.palette = *palette;
         cx.notify();
     }
 
@@ -330,7 +330,7 @@ impl JsDialogView {
     #[allow(clippy::too_many_arguments)]
     pub fn replace_dialog(
         &mut self,
-        palette: UiPalette,
+        palette: &UiPalette,
         language: Language,
         request: JsDialogRequest,
         draft: JsDialogDraft,
@@ -350,7 +350,7 @@ impl JsDialogView {
         let now = Instant::now();
         let (focused_target, prompt_ctrl, suppress_additional, scroll_top_px) =
             resolve_state_from_draft(&request, draft, now);
-        self.palette = palette;
+        self.palette = *palette;
         self.language = language;
         self.request = request;
         self.focused_target = focused_target;

@@ -294,7 +294,7 @@ impl VetraWindow {
                             let _ = handle.update(cx, |this, main_win, cx| {
                                 this.dispatch_page_menu_selection(
                                     tab_id,
-                                    req_cloned,
+                                    &req_cloned,
                                     action,
                                     Some(main_win),
                                     cx,
@@ -307,7 +307,11 @@ impl VetraWindow {
                         app.spawn(async move |cx| {
                             let _ = weak.update(cx, |this, cx| {
                                 this.dispatch_page_menu_selection(
-                                    tab_id, req_cloned, action, None, cx,
+                                    tab_id,
+                                    &req_cloned,
+                                    action,
+                                    None,
+                                    cx,
                                 );
                             });
                         })
@@ -376,7 +380,7 @@ impl VetraWindow {
             move |win, cx| {
                 cx.new(|cx| {
                     SubmenuPopupView::new(
-                        palette,
+                        &palette,
                         entries,
                         opened_left,
                         Some(on_dismiss_self),
@@ -541,7 +545,7 @@ impl VetraWindow {
                     let _ = main_handle.update(cx, |this, main_win, cx| {
                         this.dispatch_page_menu_selection(
                             tab_id,
-                            req_cloned,
+                            &req_cloned,
                             action,
                             Some(main_win),
                             cx,
@@ -553,7 +557,7 @@ impl VetraWindow {
                 let weak = weak_self.clone();
                 app.spawn(async move |cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        this.dispatch_page_menu_selection(tab_id, req_cloned, action, None, cx);
+                        this.dispatch_page_menu_selection(tab_id, &req_cloned, action, None, cx);
                     });
                 })
                 .detach();
@@ -629,7 +633,7 @@ impl VetraWindow {
             move |win, cx| {
                 cx.new(|cx| {
                     PageContextMenuView::new(
-                        palette,
+                        &palette,
                         entries,
                         needs_scroll,
                         on_action,
@@ -726,14 +730,14 @@ impl VetraWindow {
     fn dispatch_page_menu_selection(
         &mut self,
         tab_id: TabId,
-        req: PageContextMenuRequest,
+        req: &PageContextMenuRequest,
         action: PageMenuAction,
         main_window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         // Execute engine-backed context-menu commands BEFORE closing the menu so CEF's stored
         // `RunContextMenuCallback` for `req.menu_id` is still active when `cont(command_id)` runs.
-        if let Some(cmd) = Self::engine_command_for_page_action(action, &req) {
+        if let Some(cmd) = Self::engine_command_for_page_action(action, req) {
             let _ = self
                 .engine
                 .execute_context_menu_command(tab_id, req.menu_id, cmd);
@@ -742,7 +746,7 @@ impl VetraWindow {
         }
 
         self.dismiss_all_popup_menus(cx);
-        self.execute_browser_page_menu_action(tab_id, &req, action, main_window, cx);
+        self.execute_browser_page_menu_action(tab_id, req, action, main_window, cx);
     }
 
     fn engine_command_for_page_action(
@@ -858,7 +862,7 @@ impl VetraWindow {
                 {
                     self.open_url_from_link(
                         Some(tab_id),
-                        format!("view-source:{effective}"),
+                        &format!("view-source:{effective}"),
                         OpenTabDisposition::ForegroundTab,
                         main_window,
                         cx,
@@ -869,7 +873,7 @@ impl VetraWindow {
                 if is_safe_openable_link_url(&req.link_url) {
                     self.open_url_from_link(
                         Some(tab_id),
-                        req.link_url.clone(),
+                        &req.link_url,
                         OpenTabDisposition::ForegroundTab,
                         main_window,
                         cx,
@@ -880,7 +884,7 @@ impl VetraWindow {
                 if is_safe_openable_link_url(&req.link_url) {
                     self.open_url_from_link(
                         Some(tab_id),
-                        req.link_url.clone(),
+                        &req.link_url,
                         OpenTabDisposition::BackgroundTab,
                         main_window,
                         cx,
@@ -934,7 +938,7 @@ impl VetraWindow {
                 {
                     self.open_url_from_link(
                         Some(tab_id),
-                        search_url,
+                        &search_url,
                         OpenTabDisposition::ForegroundTab,
                         main_window,
                         cx,
@@ -945,7 +949,7 @@ impl VetraWindow {
                 if let Some(target_url) = extract_plain_text_url(&req.selection_text) {
                     self.open_url_from_link(
                         Some(tab_id),
-                        target_url,
+                        &target_url,
                         OpenTabDisposition::ForegroundTab,
                         main_window,
                         cx,
@@ -956,7 +960,7 @@ impl VetraWindow {
                 if is_safe_openable_media_url(&req.source_url) {
                     self.open_url_from_link(
                         Some(tab_id),
-                        req.source_url.clone(),
+                        &req.source_url,
                         OpenTabDisposition::ForegroundTab,
                         main_window,
                         cx,
@@ -973,7 +977,7 @@ impl VetraWindow {
                 if is_safe_openable_link_url(&req.frame_url) {
                     self.open_url_from_link(
                         Some(tab_id),
-                        req.frame_url.clone(),
+                        &req.frame_url,
                         OpenTabDisposition::ForegroundTab,
                         main_window,
                         cx,
@@ -991,7 +995,7 @@ impl VetraWindow {
                 if is_safe_openable_link_url(f_url) {
                     self.open_url_from_link(
                         Some(tab_id),
-                        format!("view-source:{f_url}"),
+                        &format!("view-source:{f_url}"),
                         OpenTabDisposition::ForegroundTab,
                         main_window,
                         cx,
