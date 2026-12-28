@@ -1,6 +1,6 @@
 use cef::{
-    Browser, ImplBrowser, JsdialogCallback, MediaAccessCallback, PermissionPromptCallback,
-    Registration, RunContextMenuCallback,
+    Browser, DownloadItemCallback, ImplBrowser, JsdialogCallback, MediaAccessCallback,
+    PermissionPromptCallback, Registration, RunContextMenuCallback,
 };
 use raw_window_handle::RawWindowHandle;
 use std::collections::{HashMap, HashSet};
@@ -43,6 +43,16 @@ pub(crate) struct ActiveCefContextMenu {
     pub(crate) frame_id: String,
     pub(crate) callback: RunContextMenuCallback,
     pub(crate) enabled_commands: HashSet<i32>,
+}
+
+pub(crate) struct ActiveCefDownload {
+    pub(crate) tab_id: TabId,
+    pub(crate) is_anonymous: bool,
+    pub(crate) suggested_name: String,
+    pub(crate) started: bool,
+    pub(crate) last_state: Option<vetra_core::DownloadState>,
+    pub(crate) last_emit: Option<std::time::Instant>,
+    pub(crate) callback: Option<DownloadItemCallback>,
 }
 
 pub(crate) enum EngineOp {
@@ -132,6 +142,19 @@ pub(crate) enum EngineOp {
         tab_id: TabId,
         path: PathBuf,
         format: PageSaveFormat,
+    },
+    PauseDownload {
+        cef_download_id: u32,
+    },
+    ResumeDownload {
+        cef_download_id: u32,
+    },
+    CancelDownload {
+        cef_download_id: u32,
+    },
+    StartDownload {
+        tab_id: TabId,
+        url: String,
     },
     FetchStandaloneFavicon {
         is_anonymous: bool,
@@ -330,6 +353,9 @@ pub(crate) struct SharedState {
     pub(crate) next_permission_request_id: u64,
     pub(crate) site_permissions: SitePermissions,
     pub(crate) anonymous_site_permissions: SitePermissions,
+    pub(crate) download_dir: Option<PathBuf>,
+    pub(crate) ask_where_to_save_downloads: bool,
+    pub(crate) active_downloads: HashMap<u32, ActiveCefDownload>,
     pub(crate) active_context_menus: HashMap<TabId, ActiveCefContextMenu>,
     pub(crate) last_context_link_text: HashMap<TabId, String>,
     pub(crate) next_context_menu_id: u64,
@@ -390,6 +416,9 @@ impl SharedState {
             next_permission_request_id: 1,
             site_permissions: SitePermissions::default(),
             anonymous_site_permissions: SitePermissions::default(),
+            download_dir: None,
+            ask_where_to_save_downloads: true,
+            active_downloads: HashMap::new(),
             active_context_menus: HashMap::new(),
             last_context_link_text: HashMap::new(),
             next_context_menu_id: 1,

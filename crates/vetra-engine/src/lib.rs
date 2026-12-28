@@ -8,8 +8,9 @@ use std::task::Waker;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use vetra_core::{
-    JsDialogRequest, JsDialogResponse, LinkClickGesture, LinkOpenAction, PageContextMenuRequest,
-    PageSaveFormat, PermissionDecision, SitePermission, SitePermissions, TabId,
+    DownloadState, JsDialogRequest, JsDialogResponse, LinkClickGesture, LinkOpenAction,
+    PageContextMenuRequest, PageSaveFormat, PermissionDecision, SitePermission, SitePermissions,
+    TabId,
 };
 
 const MIN_ENGINE_REWAKE_FLOOR: Duration = Duration::from_millis(1);
@@ -276,6 +277,23 @@ pub enum PermissionPromptResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadUpdateEvent {
+    pub tab_id: TabId,
+    pub is_anonymous: bool,
+    pub cef_download_id: u32,
+    pub url: String,
+    pub original_url: String,
+    pub suggested_name: String,
+    pub full_path: PathBuf,
+    pub mime_type: String,
+    pub total_bytes: i64,
+    pub received_bytes: i64,
+    pub current_speed_bps: i64,
+    pub state: DownloadState,
+    pub is_new: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
     UrlChanged {
         tab_id: TabId,
@@ -391,6 +409,7 @@ pub enum EngineEvent {
         tab_id: TabId,
         zoom_percent: u16,
     },
+    DownloadUpdated(DownloadUpdateEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -697,6 +716,32 @@ pub trait WebEngine {
         Ok(())
     }
 
+    /// Updates default download directory and Save As prompt preference for subsequent downloads.
+    fn set_download_preferences(&self, download_dir: Option<PathBuf>, ask_where_to_save: bool) {
+        let _ = (download_dir, ask_where_to_save);
+    }
+
+    /// Pauses an in-progress engine download by its engine-local ID.
+    fn pause_download(&self, cef_download_id: u32) {
+        let _ = cef_download_id;
+    }
+
+    /// Resumes a paused engine download by its engine-local ID.
+    fn resume_download(&self, cef_download_id: u32) {
+        let _ = cef_download_id;
+    }
+
+    /// Cancels an active engine download by its engine-local ID.
+    fn cancel_download(&self, cef_download_id: u32) {
+        let _ = cef_download_id;
+    }
+
+    /// Starts downloading `url` using `tab_id`'s live browser host (e.g. for retrying a download).
+    fn start_download(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
+        let _ = (tab_id, url);
+        Ok(())
+    }
+
     /// Asynchronously downloads a standalone site favicon (trying `candidate_urls` in order)
     /// without opening a tab, respecting `host_id`'s regular vs. anonymous request context,
     /// and emits [`EngineEvent::StandaloneFaviconFetched`] keyed by `cache_url`.
@@ -974,6 +1019,27 @@ impl WebEngine for HostEngine {
         format: PageSaveFormat,
     ) -> Result<(), EngineError> {
         self.inner.save_page(tab_id, path, format)
+    }
+
+    fn set_download_preferences(&self, download_dir: Option<PathBuf>, ask_where_to_save: bool) {
+        self.inner
+            .set_download_preferences(download_dir, ask_where_to_save);
+    }
+
+    fn pause_download(&self, cef_download_id: u32) {
+        self.inner.pause_download(cef_download_id);
+    }
+
+    fn resume_download(&self, cef_download_id: u32) {
+        self.inner.resume_download(cef_download_id);
+    }
+
+    fn cancel_download(&self, cef_download_id: u32) {
+        self.inner.cancel_download(cef_download_id);
+    }
+
+    fn start_download(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
+        self.inner.start_download(tab_id, url)
     }
 
     fn fetch_standalone_favicon_for(

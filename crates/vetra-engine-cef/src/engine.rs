@@ -1129,6 +1129,54 @@ impl CefEngine {
                 } => {
                     crate::page_ops::save_page_now(&self.shared, tab_id, path, format);
                 }
+                EngineOp::PauseDownload { cef_download_id } => {
+                    let cb = {
+                        let state = self.shared.lock().expect("cef state lock");
+                        state
+                            .active_downloads
+                            .get(&cef_download_id)
+                            .and_then(|d| d.callback.clone())
+                    };
+                    if let Some(cb) = cb {
+                        cef::ImplDownloadItemCallback::pause(&cb);
+                    }
+                }
+                EngineOp::ResumeDownload { cef_download_id } => {
+                    let cb = {
+                        let state = self.shared.lock().expect("cef state lock");
+                        state
+                            .active_downloads
+                            .get(&cef_download_id)
+                            .and_then(|d| d.callback.clone())
+                    };
+                    if let Some(cb) = cb {
+                        cef::ImplDownloadItemCallback::resume(&cb);
+                    }
+                }
+                EngineOp::CancelDownload { cef_download_id } => {
+                    let cb = {
+                        let state = self.shared.lock().expect("cef state lock");
+                        state
+                            .active_downloads
+                            .get(&cef_download_id)
+                            .and_then(|d| d.callback.clone())
+                    };
+                    if let Some(cb) = cb {
+                        cef::ImplDownloadItemCallback::cancel(&cb);
+                    }
+                }
+                EngineOp::StartDownload { tab_id, url } => {
+                    let browser = {
+                        let state = self.shared.lock().expect("cef state lock");
+                        state.browsers.get(&tab_id).cloned()
+                    };
+                    if let Some(browser) = browser
+                        && let Some(host) = browser.host()
+                    {
+                        let cef_url = CefString::from(url.as_str());
+                        host.start_download(Some(&cef_url));
+                    }
+                }
                 EngineOp::FetchStandaloneFavicon {
                     is_anonymous,
                     cache_url,
@@ -2189,6 +2237,59 @@ impl WebEngine for CefEngine {
         Ok(())
     }
 
+    fn set_download_preferences(&self, download_dir: Option<PathBuf>, ask_where_to_save: bool) {
+        let mut state = self.shared.lock().expect("cef state lock");
+        state.download_dir = download_dir;
+        state.ask_where_to_save_downloads = ask_where_to_save;
+    }
+
+    fn pause_download(&self, cef_download_id: u32) {
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state
+                .pending_ops
+                .push(EngineOp::PauseDownload { cef_download_id });
+        }
+        notify_pump_wake_ui(&self.pump_wake);
+    }
+
+    fn resume_download(&self, cef_download_id: u32) {
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state
+                .pending_ops
+                .push(EngineOp::ResumeDownload { cef_download_id });
+        }
+        notify_pump_wake_ui(&self.pump_wake);
+    }
+
+    fn cancel_download(&self, cef_download_id: u32) {
+        {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state
+                .pending_ops
+                .push(EngineOp::CancelDownload { cef_download_id });
+        }
+        notify_pump_wake_ui(&self.pump_wake);
+    }
+
+    fn start_download(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
+        let host_id = {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.pending_ops.push(EngineOp::StartDownload {
+                tab_id,
+                url: url.to_string(),
+            });
+            state.tab_hosts.get(&tab_id).copied()
+        };
+        if let Some(hid) = host_id {
+            notify_pump_wake_host(&self.pump_wake, hid);
+        } else {
+            notify_pump_wake_ui(&self.pump_wake);
+        }
+        Ok(())
+    }
+
     fn fetch_standalone_favicon_for(
         &self,
         host_id: EngineHostId,
@@ -2386,13 +2487,22 @@ impl WebEngine for CefEngine {
         self.pump_wake.lock().expect("pump wake slot lock").clear();
         crate::win32::uninstall_mouse_gesture_hook();
         info!("Shutting down CEF engine");
-        let (browsers, stale_cbs, stale_js_dlgs, stale_perms, stale_ctx_menus, stale_regs): (
+        let (
+            browsers,
+            stale_cbs,
+            stale_js_dlgs,
+            stale_perms,
+            stale_ctx_menus,
+            stale_regs,
+            stale_downloads,
+        ): (
             Vec<Browser>,
             Vec<_>,
             Vec<_>,
             Vec<_>,
             Vec<_>,
             Vec<_>,
+            Vec<cef::DownloadItemCallback>,
         ) = {
             let mut state = self.shared.lock().expect("cef state lock");
             state.shutting_down = true;
@@ -2422,6 +2532,11 @@ impl WebEngine for CefEngine {
                 .collect();
             let mut ctx_menus = std::mem::take(&mut state.pending_cancel_context_menus);
             ctx_menus.extend(state.active_context_menus.drain().map(|(_, m)| m));
+            let dl_cbs: Vec<cef::DownloadItemCallback> = state
+                .active_downloads
+                .drain()
+                .filter_map(|(_, d)| d.callback)
+                .collect();
             #[cfg(target_os = "windows")]
             {
                 let approved: Vec<usize> = state
@@ -2444,9 +2559,12 @@ impl WebEngine for CefEngine {
             js_dlgs.extend(state.pending_js_dialogs.drain().map(|(_, d)| d));
             let mut all_browsers = std::mem::take(&mut state.pending_detached_browsers);
             all_browsers.extend(state.browsers.values().cloned());
-            (all_browsers, cbs, js_dlgs, perms, ctx_menus, regs)
+            (all_browsers, cbs, js_dlgs, perms, ctx_menus, regs, dl_cbs)
         };
         drop(stale_regs);
+        for cb in stale_downloads {
+            cef::ImplDownloadItemCallback::cancel(&cb);
+        }
         let in_flight_fav_reqs: Vec<Urlrequest> = self
             .active_favicon_requests
             .borrow_mut()
