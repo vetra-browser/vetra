@@ -1,4 +1,5 @@
 mod address_suggestions;
+mod customize;
 mod downloads;
 mod drag;
 mod hub;
@@ -24,7 +25,6 @@ mod zoom;
 
 use address_suggestions::AddressSuggestionsState;
 use downloads::{SharedDownloadsStore, downloads_file_path, flush_shared_downloads_slot};
-#[cfg(test)]
 use drag::CustomizeParentGeometryKey;
 use hub::*;
 pub use hub::{AppConfig, run_app};
