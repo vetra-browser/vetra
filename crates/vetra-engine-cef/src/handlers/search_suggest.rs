@@ -1,5 +1,5 @@
 use crate::app::{PumpWakeSlot, notify_pump_wake_host};
-use crate::state::SharedState;
+use crate::state::{SharedState, trigger_ui_work};
 use cef::rc::Rc;
 use cef::{
     CefString, ImplRequest, ImplResponse, ImplUrlrequest, ImplUrlrequestClient, RequestContext,
@@ -100,12 +100,13 @@ wrap_urlrequest_client! {
             let Some(shared) = self.shared.upgrade() else {
                 return;
             };
-            {
+            let ui_sched = {
                 let mut state = shared.lock().expect("cef state lock");
                 state
                     .completed_suggest_request_hosts
                     .push((self.host_id, self.request_id));
-            }
+                state.ui_work_scheduler()
+            };
             let (succeeded, http_status) = match request {
                 Some(req) => {
                     let ok =
@@ -134,6 +135,7 @@ wrap_urlrequest_client! {
             ) {
                 notify_pump_wake_host(&self.pump_wake, self.host_id);
             }
+            trigger_ui_work(ui_sched);
         }
     }
 }

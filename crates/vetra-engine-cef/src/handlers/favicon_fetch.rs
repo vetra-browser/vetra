@@ -1,5 +1,5 @@
 use crate::app::{PumpWakeSlot, notify_pump_schedule_cef, notify_pump_wake_ui};
-use crate::state::{EngineOp, SharedState};
+use crate::state::{EngineOp, SharedState, trigger_ui_work};
 use cef::rc::Rc;
 use cef::{
     CefString, ImplRequest, ImplResponse, ImplUrlrequest, ImplUrlrequestClient, RequestContext,
@@ -176,10 +176,11 @@ wrap_urlrequest_client! {
             let Some(shared) = self.shared.upgrade() else {
                 return;
             };
-            {
+            let ui_sched = {
                 let mut state = shared.lock().expect("cef state lock");
                 state.completed_favicon_request_ids.push(self.req_id);
-            }
+                state.ui_work_scheduler()
+            };
             let (succeeded, http_status) = match request {
                 Some(req) => {
                     let ok =
@@ -210,7 +211,7 @@ wrap_urlrequest_client! {
                     notify_pump_wake_ui(&self.pump_wake);
                 }
                 StandaloneFaviconAttemptOutcome::RetryNext(next_urls) => {
-                    {
+                    let retry_sched = {
                         let mut state = shared.lock().expect("cef state lock");
                         if state.shutting_down {
                             return;
@@ -220,11 +221,18 @@ wrap_urlrequest_client! {
                             cache_url: self.cache_url.clone(),
                             candidate_urls: next_urls,
                         });
+                        state.ui_work_scheduler()
+                    };
+                    if retry_sched.is_some() {
+                        trigger_ui_work(retry_sched);
+                    } else {
+                        notify_pump_schedule_cef(&self.pump_wake, 0);
                     }
-                    notify_pump_schedule_cef(&self.pump_wake, 0);
+                    return;
                 }
                 StandaloneFaviconAttemptOutcome::Aborted => {}
             }
+            trigger_ui_work(ui_sched);
         }
     }
 }

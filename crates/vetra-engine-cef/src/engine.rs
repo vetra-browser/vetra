@@ -14,19 +14,20 @@ use crate::win32::{
     current_active_registered_host_hwnd, evacuate_focus_from_hwnd,
     evacuate_focus_from_inactive_browser, focus_parent_window, hide_browser_window, hide_hwnd,
     is_browser_window_self_visible, is_hwnd_self_visible, keep_browser_window_underneath,
-    keep_hwnd_underneath, reconcile_win32_host_focus, reparent_browser_window,
-    show_browser_window_top,
+    keep_hwnd_underneath, reconcile_main_thread_claimed_focus, reconcile_win32_host_focus,
+    reparent_browser_window, show_browser_window_top,
 };
 use cef::args::Args;
+use cef::rc::Rc;
 use cef::{
     Browser, BrowserSettings, CefString, ImplBrowser, ImplBrowserHost, ImplFrame,
-    ImplJsdialogCallback, ImplRequestContext, ImplRunContextMenuCallback, ImplUrlrequest, Rect,
-    RequestContext, RequestContextSettings, RuntimeStyle, Settings, Urlrequest, WindowInfo,
-    api_hash, browser_host_create_browser, do_message_loop_work, initialize,
-    request_context_create_context, request_context_get_global_context, shutdown,
+    ImplJsdialogCallback, ImplRequestContext, ImplRunContextMenuCallback, ImplTask, ImplUrlrequest,
+    Rect, RequestContext, RequestContextSettings, RuntimeStyle, Settings, Task, ThreadId,
+    Urlrequest, WindowInfo, WrapTask, api_hash, browser_host_create_browser, do_message_loop_work,
+    initialize, post_delayed_task, post_task, request_context_create_context,
+    request_context_get_global_context, shutdown, wrap_task,
 };
 use raw_window_handle::RawWindowHandle;
-use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,15 +41,67 @@ use vetra_engine::{
     PermissionPromptResponse, PumpWakeSignal, ViewportRect, WebEngine,
 };
 
-pub struct CefEngine {
+pub(crate) const fn use_multi_threaded_message_loop() -> bool {
+    cfg!(any(target_os = "windows", target_os = "linux"))
+}
+
+#[derive(Default)]
+struct CefUiResources {
+    anonymous_request_context: Option<RequestContext>,
+    active_favicon_requests: HashMap<u64, (bool, Urlrequest)>,
+    active_suggest_requests: HashMap<EngineHostId, (u64, bool, Urlrequest)>,
+    next_favicon_request_id: u64,
+}
+
+struct CefRuntime {
     initialized: AtomicBool,
-    host_handle: Cell<Option<RawWindowHandle>>,
+    multi_threaded: bool,
+    host_handle: Mutex<Option<RawWindowHandle>>,
     pump_wake: PumpWakeSlot,
-    anonymous_request_context: RefCell<Option<RequestContext>>,
-    active_favicon_requests: RefCell<HashMap<u64, (bool, Urlrequest)>>,
-    active_suggest_requests: RefCell<HashMap<EngineHostId, (u64, bool, Urlrequest)>>,
-    next_favicon_request_id: Cell<u64>,
+    ui_resources: Mutex<CefUiResources>,
     shared: Arc<Mutex<SharedState>>,
+    ui_pump_scheduled: AtomicBool,
+    shutdown_done: AtomicBool,
+}
+
+wrap_task! {
+    struct CefUiPumpTask {
+        runtime: Arc<CefRuntime>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            self.runtime.run_ui_pump_turn();
+        }
+    }
+}
+
+wrap_task! {
+    struct CefUiShutdownTask {
+        runtime: Arc<CefRuntime>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            self.runtime.begin_shutdown_on_ui_thread();
+        }
+    }
+}
+
+wrap_task! {
+    struct CefUiShutdownPollTask {
+        runtime: Arc<CefRuntime>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            self.runtime.poll_shutdown_on_ui_thread();
+        }
+    }
+}
+
+pub struct CefEngine {
+    runtime: Arc<CefRuntime>,
 }
 
 impl CefEngine {
@@ -70,10 +123,11 @@ impl CefEngine {
         } else {
             true
         };
+        let multi_threaded = use_multi_threaded_message_loop();
         let mut settings = Settings {
             no_sandbox: i32::from(!use_sandbox),
-            external_message_pump: 1,
-            multi_threaded_message_loop: 0,
+            external_message_pump: i32::from(!multi_threaded),
+            multi_threaded_message_loop: i32::from(multi_threaded),
             ..Default::default()
         };
 
@@ -110,31 +164,65 @@ impl CefEngine {
             )));
         }
 
+        let loop_mode = if multi_threaded {
+            "multi-threaded message loop"
+        } else {
+            "external message pump"
+        };
         if use_sandbox {
             info!(
                 sandbox = true,
-                "CEF initialized (external message pump, native child window mode)"
+                multi_threaded, "CEF initialized ({loop_mode}, native child window mode)"
             );
         } else {
             warn!(
                 sandbox = false,
-                "CEF initialized without OS sandbox (launch via vetra.exe bootstrap for sandbox)"
+                multi_threaded,
+                "CEF initialized without OS sandbox ({loop_mode}; launch via vetra.exe bootstrap for sandbox)"
             );
         }
 
-        Ok(Self {
+        #[allow(clippy::arc_with_non_send_sync)]
+        let shared = Arc::new(Mutex::new(SharedState::new()));
+        #[allow(clippy::arc_with_non_send_sync)]
+        let runtime = Arc::new(CefRuntime {
             initialized: AtomicBool::new(true),
-            host_handle: Cell::new(None),
+            multi_threaded,
+            host_handle: Mutex::new(None),
             pump_wake,
-            anonymous_request_context: RefCell::new(None),
-            active_favicon_requests: RefCell::new(HashMap::new()),
-            active_suggest_requests: RefCell::new(HashMap::new()),
-            next_favicon_request_id: Cell::new(0),
+            ui_resources: Mutex::new(CefUiResources::default()),
+            shared,
+            ui_pump_scheduled: AtomicBool::new(false),
+            shutdown_done: AtomicBool::new(false),
+        });
+
+        if multi_threaded {
+            let weak_runtime = Arc::downgrade(&runtime);
             #[allow(clippy::arc_with_non_send_sync)]
-            shared: Arc::new(Mutex::new(SharedState::new())),
-        })
+            let scheduler: crate::state::UiWorkScheduler = Arc::new(move || {
+                if let Some(rt) = weak_runtime.upgrade() {
+                    rt.schedule_ui_pump();
+                }
+            });
+            runtime
+                .shared
+                .lock()
+                .expect("cef state lock")
+                .ui_work_scheduler = Some(scheduler);
+            runtime.schedule_ui_pump();
+        }
+
+        Ok(Self { runtime })
     }
 
+    pub(crate) fn raw_handle_to_cef(
+        handle: RawWindowHandle,
+    ) -> Result<cef::sys::cef_window_handle_t, EngineError> {
+        CefRuntime::raw_handle_to_cef(handle)
+    }
+}
+
+impl CefRuntime {
     pub(crate) fn raw_handle_to_cef(
         handle: RawWindowHandle,
     ) -> Result<cef::sys::cef_window_handle_t, EngineError> {
@@ -144,6 +232,256 @@ impl CefEngine {
                 Ok(cef::sys::HWND(win32.hwnd.get() as *mut cef::sys::HWND__))
             }
             _ => Err(EngineError::UnsupportedHandle),
+        }
+    }
+
+    fn has_immediate_ui_work(&self) -> bool {
+        let now = std::time::Instant::now();
+        let state = self.shared.lock().expect("cef state lock");
+        !state.pending_ops.is_empty()
+            || !state.pending_detached_browsers.is_empty()
+            || !state.pending_cancel_context_menus.is_empty()
+            || !state.pending_approve_before_unload.is_empty()
+            || !state.pending_cancel_js_dialogs.is_empty()
+            || !state.pending_dismiss_permission_prompts.is_empty()
+            || !state.completed_favicon_request_ids.is_empty()
+            || !state.completed_suggest_request_hosts.is_empty()
+            || state.pending_drop_anonymous_ctx
+            || {
+                #[cfg(target_os = "windows")]
+                {
+                    !state.pending_destroy_hwnds.is_empty()
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    false
+                }
+            }
+            || state
+                .pending_hide_until
+                .values()
+                .any(|&deadline| now >= deadline)
+            || state.hosts.values().any(|host| {
+                host.pending_hide_until
+                    .values()
+                    .any(|&deadline| now >= deadline)
+            })
+    }
+
+    fn schedule_ui_pump(self: &Arc<Self>) {
+        if !self.multi_threaded {
+            notify_pump_wake_ui(&self.pump_wake);
+            return;
+        }
+        if !self.initialized.load(Ordering::Acquire) {
+            let mut task = CefUiShutdownPollTask::new(Arc::clone(self));
+            let _ = post_task(ThreadId::UI, Some(&mut task));
+            return;
+        }
+        if self
+            .ui_pump_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let mut task = CefUiPumpTask::new(Arc::clone(self));
+            if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                self.ui_pump_scheduled.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn schedule_ui_pump_for(self: &Arc<Self>, host_id: EngineHostId) {
+        if self.multi_threaded {
+            self.schedule_ui_pump();
+        } else {
+            notify_pump_wake_host(&self.pump_wake, host_id);
+        }
+    }
+
+    fn schedule_delayed_ui_work(self: &Arc<Self>, delay_ms: i64) {
+        let clamped_ms = delay_ms.max(1);
+        if self.multi_threaded {
+            if self.initialized.load(Ordering::Acquire) {
+                let mut task = CefUiPumpTask::new(Arc::clone(self));
+                let _ = post_delayed_task(ThreadId::UI, Some(&mut task), clamped_ms);
+            }
+        } else {
+            notify_pump_schedule_cef(&self.pump_wake, clamped_ms);
+        }
+    }
+
+    fn run_ui_pump_turn(self: &Arc<Self>) {
+        self.ui_pump_scheduled.store(false, Ordering::Release);
+        if !self.initialized.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        crate::win32::ensure_cef_thread_mouse_gesture_hook(
+            Arc::downgrade(&self.shared),
+            self.pump_wake.clone(),
+        );
+        let pre_focus_hosts = self.collect_host_focus_snapshots();
+        let pre_active_host = current_active_registered_host_hwnd(&pre_focus_hosts);
+        self.flush_pending_ops();
+        if crate::win32::take_recent_ctrl_wheel() {
+            self.reconcile_ctrl_wheel_zoom_changes();
+        }
+        if self.has_expired_pending_hides(std::time::Instant::now()) {
+            self.sync_windows_now();
+        }
+        self.flush_pending_destroys();
+        let post_focus_hosts = self.collect_host_focus_snapshots();
+        reconcile_win32_host_focus(pre_active_host, &post_focus_hosts);
+        if self.has_immediate_ui_work() {
+            self.schedule_ui_pump();
+        }
+    }
+
+    fn begin_shutdown_on_ui_thread(self: &Arc<Self>) {
+        crate::win32::uninstall_mouse_gesture_hook();
+        let (
+            browsers,
+            stale_cbs,
+            stale_js_dlgs,
+            stale_perms,
+            stale_ctx_menus,
+            stale_regs,
+            stale_downloads,
+        ): (
+            Vec<Browser>,
+            Vec<_>,
+            Vec<_>,
+            Vec<_>,
+            Vec<_>,
+            Vec<_>,
+            Vec<cef::DownloadItemCallback>,
+        ) = {
+            let mut state = self.shared.lock().expect("cef state lock");
+            state.shutting_down = true;
+            state.hosts.clear();
+            state.tab_hosts.clear();
+            state.pending_ops.clear();
+            state.pending_creates.clear();
+            state.pending_navigations.clear();
+            state.favicon_generations.clear();
+            state.tab_loads.clear();
+            state.fullscreen_tabs.clear();
+            state.muted_tabs.clear();
+            state.media_deferred_tabs.clear();
+            state.js_dialog_counts.clear();
+            state.suppressed_js_dialog_tabs.clear();
+            state.pending_hide_until.clear();
+            state.pending_closes.clear();
+            state.pending_user_closes.clear();
+            state.last_context_link_text.clear();
+            state.completed_favicon_request_ids.clear();
+            state.completed_suggest_request_hosts.clear();
+            state.pending_drop_anonymous_ctx = false;
+            let regs = state
+                .pending_devtools_registrations
+                .drain()
+                .map(|(_, reg)| reg)
+                .collect();
+            let mut ctx_menus = std::mem::take(&mut state.pending_cancel_context_menus);
+            ctx_menus.extend(state.active_context_menus.drain().map(|(_, m)| m));
+            let dl_cbs: Vec<cef::DownloadItemCallback> = state
+                .active_downloads
+                .drain()
+                .filter_map(|(_, d)| d.callback)
+                .collect();
+            #[cfg(target_os = "windows")]
+            {
+                let approved: Vec<usize> = state
+                    .pending_approved_close_hwnds
+                    .drain()
+                    .map(|(_, (_, hwnd))| hwnd)
+                    .collect();
+                state.pending_destroy_hwnds.extend(approved);
+            }
+            let mut perms = std::mem::take(&mut state.pending_dismiss_permission_prompts);
+            perms.append(&mut state.pending_permission_prompts);
+            let mut cbs = std::mem::take(&mut state.pending_approve_before_unload);
+            cbs.extend(
+                state
+                    .pending_before_unload_callbacks
+                    .drain()
+                    .map(|(_, cb)| cb),
+            );
+            let mut js_dlgs = std::mem::take(&mut state.pending_cancel_js_dialogs);
+            js_dlgs.extend(state.pending_js_dialogs.drain().map(|(_, d)| d));
+            let mut all_browsers = std::mem::take(&mut state.pending_detached_browsers);
+            all_browsers.extend(state.browsers.values().cloned());
+            (all_browsers, cbs, js_dlgs, perms, ctx_menus, regs, dl_cbs)
+        };
+        drop(stale_regs);
+        for cb in stale_downloads {
+            cef::ImplDownloadItemCallback::cancel(&cb);
+        }
+        let (in_flight_fav_reqs, in_flight_suggest_reqs) = {
+            let mut res = self.ui_resources.lock().expect("cef ui resources lock");
+            let favs: Vec<Urlrequest> = res
+                .active_favicon_requests
+                .drain()
+                .map(|(_, (_, req))| req)
+                .collect();
+            let suggests: Vec<Urlrequest> = res
+                .active_suggest_requests
+                .drain()
+                .map(|(_, (_, _, req))| req)
+                .collect();
+            (favs, suggests)
+        };
+        for req in in_flight_fav_reqs {
+            req.cancel();
+        }
+        for req in in_flight_suggest_reqs {
+            req.cancel();
+        }
+        for perm in stale_perms {
+            handlers::permission::dismiss_pending_permission_callback(perm);
+        }
+        for menu in stale_ctx_menus {
+            menu.callback.cancel();
+        }
+        for dlg in stale_js_dlgs {
+            dlg.callback.cont(0, None);
+        }
+        for cb in stale_cbs {
+            cb.cont(1, None);
+        }
+        for browser in browsers {
+            if let Some(host) = browser.host() {
+                host.close_browser(1);
+            }
+        }
+        self.poll_shutdown_on_ui_thread();
+    }
+
+    fn poll_shutdown_on_ui_thread(self: &Arc<Self>) {
+        if self.shutdown_done.load(Ordering::Acquire) {
+            return;
+        }
+        self.flush_pending_destroys();
+        let all_closed = {
+            let state = self.shared.lock().expect("cef state lock");
+            state.live_cef_browser_count == 0 && state.browsers.is_empty()
+        };
+        if all_closed {
+            let anon_ctx = self
+                .ui_resources
+                .lock()
+                .expect("cef ui resources lock")
+                .anonymous_request_context
+                .take();
+            drop(anon_ctx);
+            {
+                let mut state = self.shared.lock().expect("cef state lock");
+                state.browsers.clear();
+            }
+            self.shutdown_done.store(true, Ordering::Release);
+        } else {
+            let mut task = CefUiShutdownPollTask::new(Arc::clone(self));
+            let _ = post_delayed_task(ThreadId::UI, Some(&mut task), 10);
         }
     }
 
@@ -157,7 +495,7 @@ impl CefEngine {
                 .hosts
                 .get(&host_id)
                 .and_then(|h| h.handle)
-                .or_else(|| self.host_handle.get())
+                .or_else(|| *self.host_handle.lock().expect("cef host handle lock"))
         }
         .ok_or(EngineError::UnsupportedHandle)?;
         Self::raw_handle_to_cef(handle)
@@ -204,7 +542,7 @@ impl CefEngine {
             .collect()
     }
 
-    fn sync_windows_now(&self) {
+    fn sync_windows_now(self: &Arc<Self>) {
         let host_ids: Vec<EngineHostId> = {
             let state = self.shared.lock().expect("cef state lock");
             state.hosts.keys().copied().collect()
@@ -217,7 +555,7 @@ impl CefEngine {
         }
     }
 
-    fn sync_host_windows_now(&self, host_id: EngineHostId) {
+    fn sync_host_windows_now(self: &Arc<Self>, host_id: EngineHostId) {
         let (host_handle, viewport, viewport_changed, active, snapshot, approved_close_hwnds) = {
             let mut state = self.shared.lock().expect("cef state lock");
             let Some(host) = state.hosts.get_mut(&host_id) else {
@@ -245,7 +583,8 @@ impl CefEngine {
             let approved = Vec::new();
             (handle, vp, vp_changed, act, list, approved)
         };
-        if let Some(handle) = host_handle
+        if !self.multi_threaded
+            && let Some(handle) = host_handle
             && let Ok(parent_cef) = Self::raw_handle_to_cef(handle)
         {
             crate::win32::ensure_mouse_gesture_hook(
@@ -351,7 +690,7 @@ impl CefEngine {
 
         if let Some(delay) = plan.next_wakeup_after {
             let delay_ms = (delay.as_millis() as i64).max(1);
-            notify_pump_schedule_cef(&self.pump_wake, delay_ms);
+            self.schedule_delayed_ui_work(delay_ms);
         }
     }
 
@@ -409,17 +748,29 @@ impl CefEngine {
         let url = CefString::from(initial_url);
         let browser_settings = BrowserSettings::default();
         let mut request_ctx = if is_anonymous {
-            let mut slot = self.anonymous_request_context.borrow_mut();
-            if slot.is_none() {
+            let existing = self
+                .ui_resources
+                .lock()
+                .expect("cef ui resources lock")
+                .anonymous_request_context
+                .clone();
+            if existing.is_some() {
+                existing
+            } else {
                 let settings = RequestContextSettings::default();
-                *slot = request_context_create_context(Some(&settings), None);
-                if slot.is_some() {
+                let created_ctx = request_context_create_context(Some(&settings), None);
+                if let Some(ref ctx) = created_ctx {
                     debug!("Created shared in-memory CEF RequestContext for anonymous windows");
+                    let mut res = self.ui_resources.lock().expect("cef ui resources lock");
+                    if res.anonymous_request_context.is_none() {
+                        res.anonymous_request_context = Some(ctx.clone());
+                    }
+                    res.anonymous_request_context.clone()
                 } else {
                     warn!("request_context_create_context returned None for anonymous window");
+                    None
                 }
             }
-            slot.clone()
         } else {
             None
         };
@@ -836,7 +1187,7 @@ impl CefEngine {
         }
     }
 
-    fn flush_pending_ops(&self) {
+    fn flush_pending_ops(self: &Arc<Self>) {
         let ops = {
             let mut state = self.shared.lock().expect("cef state lock");
             std::mem::take(&mut state.pending_ops)
@@ -1182,55 +1533,58 @@ impl CefEngine {
                     cache_url,
                     candidate_urls,
                 } => {
-                    let mut next_id = self.next_favicon_request_id.get();
-                    if is_anonymous {
-                        let mut anon_slot = self.anonymous_request_context.borrow_mut();
-                        if anon_slot.is_none() {
-                            let settings = RequestContextSettings::default();
-                            *anon_slot = request_context_create_context(Some(&settings), None);
-                        }
-                        if let Some(ref mut ctx) = *anon_slot {
-                            let mut active = self.active_favicon_requests.borrow_mut();
-                            handlers::favicon_fetch::start_standalone_favicon_request(
-                                &mut active,
-                                &mut next_id,
-                                &self.shared,
-                                &self.pump_wake,
-                                handlers::favicon_fetch::StandaloneFaviconRequestSpec {
-                                    is_anonymous: true,
-                                    cache_url,
-                                    candidate_urls,
-                                },
-                                Some(ctx),
-                            );
+                    let mut anon_ctx = if is_anonymous {
+                        let existing = self
+                            .ui_resources
+                            .lock()
+                            .expect("cef ui resources lock")
+                            .anonymous_request_context
+                            .clone();
+                        if existing.is_some() {
+                            existing
                         } else {
-                            let _ = handlers::favicon_fetch::complete_standalone_favicon_attempt(
-                                &self.shared,
-                                true,
-                                &cache_url,
-                                false,
-                                0,
-                                Vec::new(),
-                                Vec::new(),
-                            );
-                            notify_pump_wake_ui(&self.pump_wake);
+                            let settings = RequestContextSettings::default();
+                            let created = request_context_create_context(Some(&settings), None);
+                            let mut res = self.ui_resources.lock().expect("cef ui resources lock");
+                            if res.anonymous_request_context.is_none() {
+                                res.anonymous_request_context = created;
+                            }
+                            res.anonymous_request_context.clone()
                         }
                     } else {
-                        let mut active = self.active_favicon_requests.borrow_mut();
+                        None
+                    };
+                    if is_anonymous && anon_ctx.is_none() {
+                        let _ = handlers::favicon_fetch::complete_standalone_favicon_attempt(
+                            &self.shared,
+                            true,
+                            &cache_url,
+                            false,
+                            0,
+                            Vec::new(),
+                            Vec::new(),
+                        );
+                        notify_pump_wake_ui(&self.pump_wake);
+                    } else {
+                        let mut res = self.ui_resources.lock().expect("cef ui resources lock");
+                        let CefUiResources {
+                            active_favicon_requests,
+                            next_favicon_request_id,
+                            ..
+                        } = &mut *res;
                         handlers::favicon_fetch::start_standalone_favicon_request(
-                            &mut active,
-                            &mut next_id,
+                            active_favicon_requests,
+                            next_favicon_request_id,
                             &self.shared,
                             &self.pump_wake,
                             handlers::favicon_fetch::StandaloneFaviconRequestSpec {
-                                is_anonymous: false,
+                                is_anonymous,
                                 cache_url,
                                 candidate_urls,
                             },
-                            None,
+                            anon_ctx.as_mut(),
                         );
                     }
-                    self.next_favicon_request_id.set(next_id);
                 }
                 EngineOp::FetchSearchSuggestions {
                     host_id,
@@ -1238,27 +1592,29 @@ impl CefEngine {
                     is_anonymous,
                     url,
                 } => {
-                    if is_anonymous {
-                        let mut anon_slot = self.anonymous_request_context.borrow_mut();
-                        if anon_slot.is_none() {
+                    let mut anon_ctx = if is_anonymous {
+                        let existing = self
+                            .ui_resources
+                            .lock()
+                            .expect("cef ui resources lock")
+                            .anonymous_request_context
+                            .clone();
+                        if existing.is_some() {
+                            existing
+                        } else {
                             let settings = RequestContextSettings::default();
-                            *anon_slot = request_context_create_context(Some(&settings), None);
+                            let created = request_context_create_context(Some(&settings), None);
+                            let mut res = self.ui_resources.lock().expect("cef ui resources lock");
+                            if res.anonymous_request_context.is_none() {
+                                res.anonymous_request_context = created;
+                            }
+                            res.anonymous_request_context.clone()
                         }
-                        if let Some(ref mut ctx) = *anon_slot {
-                            let mut active = self.active_suggest_requests.borrow_mut();
-                            handlers::search_suggest::start_search_suggestions_request(
-                                &mut active,
-                                &self.shared,
-                                &self.pump_wake,
-                                handlers::search_suggest::SearchSuggestionsRequestSpec {
-                                    host_id,
-                                    request_id,
-                                    is_anonymous: true,
-                                    url,
-                                },
-                                Some(ctx),
-                            );
-                        } else if handlers::search_suggest::complete_search_suggestions_request(
+                    } else {
+                        None
+                    };
+                    if is_anonymous && anon_ctx.is_none() {
+                        if handlers::search_suggest::complete_search_suggestions_request(
                             &self.shared,
                             host_id,
                             request_id,
@@ -1270,25 +1626,27 @@ impl CefEngine {
                             notify_pump_wake_host(&self.pump_wake, host_id);
                         }
                     } else {
-                        let mut active = self.active_suggest_requests.borrow_mut();
+                        let mut res = self.ui_resources.lock().expect("cef ui resources lock");
                         handlers::search_suggest::start_search_suggestions_request(
-                            &mut active,
+                            &mut res.active_suggest_requests,
                             &self.shared,
                             &self.pump_wake,
                             handlers::search_suggest::SearchSuggestionsRequestSpec {
                                 host_id,
                                 request_id,
-                                is_anonymous: false,
+                                is_anonymous,
                                 url,
                             },
-                            None,
+                            anon_ctx.as_mut(),
                         );
                     }
                 }
                 EngineOp::CancelSearchSuggestions { host_id } => {
                     let old_req = self
+                        .ui_resources
+                        .lock()
+                        .expect("cef ui resources lock")
                         .active_suggest_requests
-                        .borrow_mut()
                         .remove(&host_id)
                         .map(|(_, _, req)| req);
                     if let Some(req) = old_req {
@@ -1460,7 +1818,13 @@ impl CefEngine {
         let value = handlers::permission::decision_to_content_setting_value(decision);
         let origin_cef = origin.map(CefString::from);
         if anonymous {
-            if let Some(ref ctx) = *self.anonymous_request_context.borrow() {
+            let anon_ctx = self
+                .ui_resources
+                .lock()
+                .expect("cef ui resources lock")
+                .anonymous_request_context
+                .clone();
+            if let Some(ref ctx) = anon_ctx {
                 ctx.set_content_setting(
                     origin_cef.as_ref(),
                     origin_cef.as_ref(),
@@ -1511,46 +1875,45 @@ impl CefEngine {
                 hwnds,
             )
         };
-        if !completed_fav_ids.is_empty() {
-            let mut active = self.active_favicon_requests.borrow_mut();
+        if !completed_fav_ids.is_empty() || !completed_suggest_hosts.is_empty() {
+            let mut res = self.ui_resources.lock().expect("cef ui resources lock");
             for req_id in completed_fav_ids {
-                active.remove(&req_id);
+                res.active_favicon_requests.remove(&req_id);
             }
-        }
-        if !completed_suggest_hosts.is_empty() {
-            let mut active = self.active_suggest_requests.borrow_mut();
             for (host_id, req_id) in completed_suggest_hosts {
-                if active
+                if res
+                    .active_suggest_requests
                     .get(&host_id)
                     .is_some_and(|(active_id, _, _)| *active_id == req_id)
                 {
-                    active.remove(&host_id);
+                    res.active_suggest_requests.remove(&host_id);
                 }
             }
         }
         if drop_anonymous_ctx {
-            let mut anon_reqs: Vec<Urlrequest> = {
-                let mut active = self.active_favicon_requests.borrow_mut();
-                let ids: Vec<u64> = active
+            let anon_reqs: Vec<Urlrequest> = {
+                let mut res = self.ui_resources.lock().expect("cef ui resources lock");
+                let ids: Vec<u64> = res
+                    .active_favicon_requests
                     .iter()
                     .filter_map(|(&id, (is_anon, _))| (*is_anon).then_some(id))
                     .collect();
-                ids.into_iter()
-                    .filter_map(|id| active.remove(&id).map(|(_, r)| r))
-                    .collect()
-            };
-            {
-                let mut active = self.active_suggest_requests.borrow_mut();
-                let hosts: Vec<EngineHostId> = active
+                let mut reqs: Vec<Urlrequest> = ids
+                    .into_iter()
+                    .filter_map(|id| res.active_favicon_requests.remove(&id).map(|(_, r)| r))
+                    .collect();
+                let hosts: Vec<EngineHostId> = res
+                    .active_suggest_requests
                     .iter()
                     .filter_map(|(&hid, (_, is_anon, _))| (*is_anon).then_some(hid))
                     .collect();
                 for hid in hosts {
-                    if let Some((_, _, r)) = active.remove(&hid) {
-                        anon_reqs.push(r);
+                    if let Some((_, _, r)) = res.active_suggest_requests.remove(&hid) {
+                        reqs.push(r);
                     }
                 }
-            }
+                reqs
+            };
             for req in anon_reqs {
                 req.cancel();
             }
@@ -1579,12 +1942,19 @@ impl CefEngine {
         crate::win32::destroy_child_hwnds(hwnds);
         #[cfg(not(target_os = "windows"))]
         let _ = hwnds;
-        if drop_anonymous_ctx && let Some(ctx) = self.anonymous_request_context.borrow_mut().take()
-        {
-            drop(ctx);
-            debug!(
-                "Dropped shared in-memory CEF RequestContext after closing last anonymous window"
-            );
+        if drop_anonymous_ctx {
+            let ctx = self
+                .ui_resources
+                .lock()
+                .expect("cef ui resources lock")
+                .anonymous_request_context
+                .take();
+            if let Some(ctx) = ctx {
+                drop(ctx);
+                debug!(
+                    "Dropped shared in-memory CEF RequestContext after closing last anonymous window"
+                );
+            }
         }
     }
 }
@@ -1707,36 +2077,45 @@ impl WebEngine for CefEngine {
         viewport: ViewportRect,
     ) -> Result<(), EngineError> {
         if host_id == EngineHostId(0) {
-            self.host_handle.set(Some(handle));
+            *self
+                .runtime
+                .host_handle
+                .lock()
+                .expect("cef host handle lock") = Some(handle);
+        }
+        if self.runtime.multi_threaded {
+            crate::win32::ensure_main_thread_bg_test_hook();
         }
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             let host = state.hosts.entry(host_id).or_default();
             host.handle = Some(handle);
             host.viewport = viewport;
             state.pending_ops.push(EngineOp::SyncWindows);
         }
-        notify_pump_wake_host(&self.pump_wake, host_id);
+        self.runtime.schedule_ui_pump_for(host_id);
         Ok(())
     }
 
     fn set_host_anonymous(&self, host_id: EngineHostId, anonymous: bool) {
-        let mut state = self.shared.lock().expect("cef state lock");
+        let mut state = self.runtime.shared.lock().expect("cef state lock");
         state.hosts.entry(host_id).or_default().is_anonymous = anonymous;
     }
 
     fn detach_host(&self, host_id: EngineHostId) -> Result<(), EngineError> {
         let stale_regs = self
+            .runtime
             .shared
             .lock()
             .expect("cef state lock")
             .detach_host_state(host_id);
         drop(stale_regs);
-        self.pump_wake
+        self.runtime
+            .pump_wake
             .lock()
             .expect("pump wake slot lock")
             .remove(&host_id);
-        notify_pump_wake_host(&self.pump_wake, EngineHostId(0));
+        self.runtime.schedule_ui_pump_for(EngineHostId(0));
         Ok(())
     }
 
@@ -1750,8 +2129,8 @@ impl WebEngine for CefEngine {
         tab_id: TabId,
         initial_url: &str,
     ) -> Result<(), EngineError> {
-        if queue_ensure_tab_loaded_for(&self.shared, host_id, tab_id, initial_url) {
-            notify_pump_wake_host(&self.pump_wake, host_id);
+        if queue_ensure_tab_loaded_for(&self.runtime.shared, host_id, tab_id, initial_url) {
+            self.runtime.schedule_ui_pump_for(host_id);
         }
         Ok(())
     }
@@ -1766,10 +2145,10 @@ impl WebEngine for CefEngine {
         tab_id: Option<TabId>,
     ) -> Result<(), EngineError> {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             let _ = state.activate_tab_on_host(host_id, tab_id);
         }
-        notify_pump_wake_host(&self.pump_wake, host_id);
+        self.runtime.schedule_ui_pump_for(host_id);
         Ok(())
     }
 
@@ -1783,7 +2162,7 @@ impl WebEngine for CefEngine {
         rect: ViewportRect,
     ) -> Result<(), EngineError> {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             let host = state.hosts.entry(host_id).or_default();
             if host.viewport == rect {
                 return Ok(());
@@ -1791,73 +2170,73 @@ impl WebEngine for CefEngine {
             host.viewport = rect;
             state.pending_ops.push(EngineOp::SyncWindows);
         }
-        notify_pump_wake_host(&self.pump_wake, host_id);
+        self.runtime.schedule_ui_pump_for(host_id);
         Ok(())
     }
 
     fn navigate(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_ops.push(EngineOp::Navigate {
                 tab_id,
                 url: url.to_string(),
             });
         }
-        notify_pump_wake_ui(&self.pump_wake);
+        self.runtime.schedule_ui_pump();
         Ok(())
     }
 
     fn go_back(&self, tab_id: TabId) -> Result<(), EngineError> {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_ops.push(EngineOp::GoBack { tab_id });
         }
-        notify_pump_wake_ui(&self.pump_wake);
+        self.runtime.schedule_ui_pump();
         Ok(())
     }
 
     fn go_forward(&self, tab_id: TabId) -> Result<(), EngineError> {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_ops.push(EngineOp::GoForward { tab_id });
         }
-        notify_pump_wake_ui(&self.pump_wake);
+        self.runtime.schedule_ui_pump();
         Ok(())
     }
 
     fn reload(&self, tab_id: TabId) -> Result<(), EngineError> {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_ops.push(EngineOp::Reload { tab_id });
         }
-        notify_pump_wake_ui(&self.pump_wake);
+        self.runtime.schedule_ui_pump();
         Ok(())
     }
 
     fn reload_ignore_cache(&self, tab_id: TabId) -> Result<(), EngineError> {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state
                 .pending_ops
                 .push(EngineOp::ReloadIgnoreCache { tab_id });
         }
-        notify_pump_wake_ui(&self.pump_wake);
+        self.runtime.schedule_ui_pump();
         Ok(())
     }
 
     fn stop_load(&self, tab_id: TabId) -> Result<(), EngineError> {
-        if queue_stop_load(&self.shared, tab_id) {
-            notify_pump_wake_ui(&self.pump_wake);
+        if queue_stop_load(&self.runtime.shared, tab_id) {
+            self.runtime.schedule_ui_pump();
         }
         Ok(())
     }
 
     fn request_history(&self, tab_id: TabId) -> Result<(), EngineError> {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_ops.push(EngineOp::RequestHistory { tab_id });
         }
-        notify_pump_wake_ui(&self.pump_wake);
+        self.runtime.schedule_ui_pump();
         Ok(())
     }
 
@@ -1866,18 +2245,18 @@ impl WebEngine for CefEngine {
             return Ok(());
         }
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state
                 .pending_ops
                 .push(EngineOp::GoToHistoryDelta { tab_id, delta });
         }
-        notify_pump_wake_ui(&self.pump_wake);
+        self.runtime.schedule_ui_pump();
         Ok(())
     }
 
     fn unload_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
         let host_id = {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_creates.remove(&tab_id);
             state.pending_reload_ignore_cache.remove(&tab_id);
             if state.browsers.contains_key(&tab_id) {
@@ -1892,16 +2271,16 @@ impl WebEngine for CefEngine {
             state.tab_hosts.get(&tab_id).copied()
         };
         if let Some(hid) = host_id {
-            notify_pump_wake_host(&self.pump_wake, hid);
+            self.runtime.schedule_ui_pump_for(hid);
         } else {
-            notify_pump_wake_ui(&self.pump_wake);
+            self.runtime.schedule_ui_pump();
         }
         Ok(())
     }
 
     fn transfer_tab(&self, tab_id: TabId, target_host: EngineHostId) -> Result<(), EngineError> {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             let prev_host = state.tab_hosts.insert(tab_id, target_host);
             if let Some(prev_id) = prev_host
                 && prev_id != target_host
@@ -1927,36 +2306,36 @@ impl WebEngine for CefEngine {
                 target_host,
             });
         }
-        notify_pump_wake_host(&self.pump_wake, target_host);
+        self.runtime.schedule_ui_pump_for(target_host);
         Ok(())
     }
 
     fn request_close_tab(&self, tab_id: TabId) -> Result<(), EngineError> {
         let host_id = {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_ops.push(EngineOp::TryCloseTab { tab_id });
             state.tab_hosts.get(&tab_id).copied()
         };
         if let Some(hid) = host_id {
-            notify_pump_wake_host(&self.pump_wake, hid);
+            self.runtime.schedule_ui_pump_for(hid);
         } else {
-            notify_pump_wake_ui(&self.pump_wake);
+            self.runtime.schedule_ui_pump();
         }
         Ok(())
     }
 
     fn respond_before_unload(&self, tab_id: TabId, proceed: bool) -> Result<(), EngineError> {
         let host_id = {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state
                 .pending_ops
                 .push(EngineOp::RespondBeforeUnload { tab_id, proceed });
             state.tab_hosts.get(&tab_id).copied()
         };
         if let Some(hid) = host_id {
-            notify_pump_wake_host(&self.pump_wake, hid);
+            self.runtime.schedule_ui_pump_for(hid);
         } else {
-            notify_pump_wake_ui(&self.pump_wake);
+            self.runtime.schedule_ui_pump();
         }
         Ok(())
     }
@@ -1968,7 +2347,7 @@ impl WebEngine for CefEngine {
         response: PermissionPromptResponse,
     ) -> Result<(), EngineError> {
         let host_id = {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_ops.push(EngineOp::RespondPermissionPrompt {
                 tab_id,
                 request_id,
@@ -1977,9 +2356,9 @@ impl WebEngine for CefEngine {
             state.tab_hosts.get(&tab_id).copied()
         };
         if let Some(hid) = host_id {
-            notify_pump_wake_host(&self.pump_wake, hid);
+            self.runtime.schedule_ui_pump_for(hid);
         } else {
-            notify_pump_wake_ui(&self.pump_wake);
+            self.runtime.schedule_ui_pump();
         }
         Ok(())
     }
@@ -1992,7 +2371,7 @@ impl WebEngine for CefEngine {
         decision: Option<PermissionDecision>,
     ) {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             let store = if anonymous {
                 &mut state.anonymous_site_permissions
             } else {
@@ -2024,12 +2403,12 @@ impl WebEngine for CefEngine {
                 decision,
             });
         }
-        notify_pump_wake_ui(&self.pump_wake);
+        self.runtime.schedule_ui_pump();
     }
 
     fn sync_all_site_permissions(&self, anonymous: bool, permissions: &SitePermissions) {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             if anonymous {
                 state.anonymous_site_permissions = permissions.clone();
             } else {
@@ -2040,19 +2419,19 @@ impl WebEngine for CefEngine {
                 permissions: permissions.clone(),
             });
         }
-        notify_pump_wake_ui(&self.pump_wake);
+        self.runtime.schedule_ui_pump();
     }
 
     fn cancel_close_tab(&self, tab_id: TabId) {
         let host_id = {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_ops.push(EngineOp::CancelCloseTab { tab_id });
             state.tab_hosts.get(&tab_id).copied()
         };
         if let Some(hid) = host_id {
-            notify_pump_wake_host(&self.pump_wake, hid);
+            self.runtime.schedule_ui_pump_for(hid);
         } else {
-            notify_pump_wake_ui(&self.pump_wake);
+            self.runtime.schedule_ui_pump();
         }
     }
 
@@ -2062,10 +2441,10 @@ impl WebEngine for CefEngine {
 
     fn focus_host_for(&self, host_id: EngineHostId) -> Result<(), EngineError> {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_ops.push(EngineOp::FocusHost { host_id });
         }
-        notify_pump_wake_host(&self.pump_wake, host_id);
+        self.runtime.schedule_ui_pump_for(host_id);
         Ok(())
     }
 
@@ -2075,7 +2454,7 @@ impl WebEngine for CefEngine {
 
     fn set_host_keyboard_focus_claimed_for(&self, host_id: EngineHostId, claimed: bool) {
         let newly_claimed = {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             let host = state.hosts.entry(host_id).or_default();
             let was_claimed = host.chrome_claims_focus;
             host.chrome_claims_focus = claimed;
@@ -2087,13 +2466,13 @@ impl WebEngine for CefEngine {
             }
         };
         if newly_claimed {
-            notify_pump_wake_host(&self.pump_wake, host_id);
+            self.runtime.schedule_ui_pump_for(host_id);
         }
     }
 
     fn set_tab_audio_muted(&self, tab_id: TabId, muted: bool) -> Result<(), EngineError> {
         let host_id = {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             if muted {
                 state.muted_tabs.insert(tab_id);
             } else {
@@ -2105,9 +2484,9 @@ impl WebEngine for CefEngine {
             state.tab_hosts.get(&tab_id).copied()
         };
         if let Some(hid) = host_id {
-            notify_pump_wake_host(&self.pump_wake, hid);
+            self.runtime.schedule_ui_pump_for(hid);
         } else {
-            notify_pump_wake_ui(&self.pump_wake);
+            self.runtime.schedule_ui_pump();
         }
         Ok(())
     }
@@ -2115,7 +2494,7 @@ impl WebEngine for CefEngine {
     fn set_tab_zoom(&self, tab_id: TabId, zoom_percent: u16) -> Result<(), EngineError> {
         let clamped = vetra_core::clamp_page_zoom_percent(zoom_percent);
         let host_id = {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_ops.push(EngineOp::ApplyTabZoom {
                 tab_id,
                 explicit_percent: Some(clamped),
@@ -2123,33 +2502,34 @@ impl WebEngine for CefEngine {
             state.tab_hosts.get(&tab_id).copied()
         };
         if let Some(hid) = host_id {
-            notify_pump_wake_host(&self.pump_wake, hid);
+            self.runtime.schedule_ui_pump_for(hid);
         } else {
-            notify_pump_wake_ui(&self.pump_wake);
+            self.runtime.schedule_ui_pump();
         }
         Ok(())
     }
 
     fn set_defer_background_tab_media(&self, enabled: bool) {
         let released = self
+            .runtime
             .shared
             .lock()
             .expect("cef state lock")
             .set_defer_background_tab_media_policy(enabled);
         if released > 0 {
-            notify_pump_wake_ui(&self.pump_wake);
+            self.runtime.schedule_ui_pump();
         }
     }
 
     fn exit_fullscreen(&self, tab_id: TabId, will_cause_resize: bool) -> Result<(), EngineError> {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_ops.push(EngineOp::ExitFullscreen {
                 tab_id,
                 will_cause_resize,
             });
         }
-        notify_pump_wake_ui(&self.pump_wake);
+        self.runtime.schedule_ui_pump();
         Ok(())
     }
 
@@ -2160,7 +2540,7 @@ impl WebEngine for CefEngine {
         command: EngineContextCommand,
     ) -> Result<(), EngineError> {
         let host_id = {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_ops.push(EngineOp::ExecuteContextMenuCommand {
                 tab_id,
                 menu_id,
@@ -2169,25 +2549,25 @@ impl WebEngine for CefEngine {
             state.tab_hosts.get(&tab_id).copied()
         };
         if let Some(hid) = host_id {
-            notify_pump_wake_host(&self.pump_wake, hid);
+            self.runtime.schedule_ui_pump_for(hid);
         } else {
-            notify_pump_wake_ui(&self.pump_wake);
+            self.runtime.schedule_ui_pump();
         }
         Ok(())
     }
 
     fn dismiss_context_menu(&self, tab_id: TabId, menu_id: u64) {
         let host_id = {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state
                 .pending_ops
                 .push(EngineOp::DismissContextMenu { tab_id, menu_id });
             state.tab_hosts.get(&tab_id).copied()
         };
         if let Some(hid) = host_id {
-            notify_pump_wake_host(&self.pump_wake, hid);
+            self.runtime.schedule_ui_pump_for(hid);
         } else {
-            notify_pump_wake_ui(&self.pump_wake);
+            self.runtime.schedule_ui_pump();
         }
     }
 
@@ -2198,7 +2578,7 @@ impl WebEngine for CefEngine {
         response: JsDialogResponse,
     ) -> Result<(), EngineError> {
         let host_id = {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_ops.push(EngineOp::RespondJsDialog {
                 tab_id,
                 request_id,
@@ -2207,9 +2587,9 @@ impl WebEngine for CefEngine {
             state.tab_hosts.get(&tab_id).copied()
         };
         if let Some(hid) = host_id {
-            notify_pump_wake_host(&self.pump_wake, hid);
+            self.runtime.schedule_ui_pump_for(hid);
         } else {
-            notify_pump_wake_ui(&self.pump_wake);
+            self.runtime.schedule_ui_pump();
         }
         Ok(())
     }
@@ -2221,7 +2601,7 @@ impl WebEngine for CefEngine {
         format: PageSaveFormat,
     ) -> Result<(), EngineError> {
         let host_id = {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_ops.push(EngineOp::SavePage {
                 tab_id,
                 path,
@@ -2230,52 +2610,52 @@ impl WebEngine for CefEngine {
             state.tab_hosts.get(&tab_id).copied()
         };
         if let Some(hid) = host_id {
-            notify_pump_wake_host(&self.pump_wake, hid);
+            self.runtime.schedule_ui_pump_for(hid);
         } else {
-            notify_pump_wake_ui(&self.pump_wake);
+            self.runtime.schedule_ui_pump();
         }
         Ok(())
     }
 
     fn set_download_preferences(&self, download_dir: Option<PathBuf>, ask_where_to_save: bool) {
-        let mut state = self.shared.lock().expect("cef state lock");
+        let mut state = self.runtime.shared.lock().expect("cef state lock");
         state.download_dir = download_dir;
         state.ask_where_to_save_downloads = ask_where_to_save;
     }
 
     fn pause_download(&self, cef_download_id: u32) {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state
                 .pending_ops
                 .push(EngineOp::PauseDownload { cef_download_id });
         }
-        notify_pump_wake_ui(&self.pump_wake);
+        self.runtime.schedule_ui_pump();
     }
 
     fn resume_download(&self, cef_download_id: u32) {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state
                 .pending_ops
                 .push(EngineOp::ResumeDownload { cef_download_id });
         }
-        notify_pump_wake_ui(&self.pump_wake);
+        self.runtime.schedule_ui_pump();
     }
 
     fn cancel_download(&self, cef_download_id: u32) {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state
                 .pending_ops
                 .push(EngineOp::CancelDownload { cef_download_id });
         }
-        notify_pump_wake_ui(&self.pump_wake);
+        self.runtime.schedule_ui_pump();
     }
 
     fn start_download(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
         let host_id = {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.pending_ops.push(EngineOp::StartDownload {
                 tab_id,
                 url: url.to_string(),
@@ -2283,9 +2663,9 @@ impl WebEngine for CefEngine {
             state.tab_hosts.get(&tab_id).copied()
         };
         if let Some(hid) = host_id {
-            notify_pump_wake_host(&self.pump_wake, hid);
+            self.runtime.schedule_ui_pump_for(hid);
         } else {
-            notify_pump_wake_ui(&self.pump_wake);
+            self.runtime.schedule_ui_pump();
         }
         Ok(())
     }
@@ -2305,7 +2685,7 @@ impl WebEngine for CefEngine {
             return Ok(());
         }
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             if state.shutting_down {
                 return Ok(());
             }
@@ -2319,7 +2699,7 @@ impl WebEngine for CefEngine {
                 candidate_urls: urls,
             });
         }
-        notify_pump_wake_host(&self.pump_wake, host_id);
+        self.runtime.schedule_ui_pump_for(host_id);
         Ok(())
     }
 
@@ -2334,7 +2714,7 @@ impl WebEngine for CefEngine {
             return Ok(());
         }
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             if state.shutting_down {
                 return Ok(());
             }
@@ -2349,13 +2729,13 @@ impl WebEngine for CefEngine {
                 url: trimmed.to_string(),
             });
         }
-        notify_pump_wake_host(&self.pump_wake, host_id);
+        self.runtime.schedule_ui_pump_for(host_id);
         Ok(())
     }
 
     fn cancel_search_suggestions_for(&self, host_id: EngineHostId) {
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             if state.shutting_down {
                 return;
             }
@@ -2363,7 +2743,7 @@ impl WebEngine for CefEngine {
                 .pending_ops
                 .push(EngineOp::CancelSearchSuggestions { host_id });
         }
-        notify_pump_wake_host(&self.pump_wake, host_id);
+        self.runtime.schedule_ui_pump_for(host_id);
     }
 
     fn set_intercepted_shortcuts(&self, shortcuts: &[String]) -> Result<(), EngineError> {
@@ -2371,7 +2751,7 @@ impl WebEngine for CefEngine {
             .iter()
             .filter_map(|s| vetra_core::normalize_shortcut(s))
             .collect();
-        let mut state = self.shared.lock().expect("cef state lock");
+        let mut state = self.runtime.shared.lock().expect("cef state lock");
         state.intercepted_shortcuts = normalized;
         Ok(())
     }
@@ -2382,6 +2762,7 @@ impl WebEngine for CefEngine {
 
     fn set_pump_wake_signal_for(&self, host_id: EngineHostId, signal: Option<Arc<PumpWakeSignal>>) {
         let has_pending = !self
+            .runtime
             .shared
             .lock()
             .expect("cef state lock")
@@ -2392,7 +2773,7 @@ impl WebEngine for CefEngine {
         {
             sig.wake_ui_now();
         }
-        let mut slot = self.pump_wake.lock().expect("pump wake slot lock");
+        let mut slot = self.runtime.pump_wake.lock().expect("pump wake slot lock");
         if let Some(sig) = signal {
             slot.insert(host_id, sig);
         } else {
@@ -2401,17 +2782,30 @@ impl WebEngine for CefEngine {
     }
 
     fn set_tab_id_allocator(&self, allocator: Arc<std::sync::atomic::AtomicU64>) {
-        self.shared.lock().expect("cef state lock").tab_id_allocator = Some(allocator);
+        self.runtime
+            .shared
+            .lock()
+            .expect("cef state lock")
+            .tab_id_allocator = Some(allocator);
     }
 
     fn tick(&self) {
-        if !self.initialized.load(Ordering::Acquire) {
+        if !self.runtime.initialized.load(Ordering::Acquire) {
+            return;
+        }
+        if self.runtime.multi_threaded {
+            if self.runtime.has_immediate_ui_work() {
+                self.runtime.schedule_ui_pump();
+            }
+            let focus_hosts = self.runtime.collect_host_focus_snapshots();
+            reconcile_main_thread_claimed_focus(&focus_hosts);
             return;
         }
         const MAX_CEF_WORK_DRAIN_ITERS: usize = 32;
         const MAX_CEF_WORK_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
 
         let wake_sigs: Vec<Arc<PumpWakeSignal>> = self
+            .runtime
             .pump_wake
             .lock()
             .expect("pump wake slot lock")
@@ -2421,13 +2815,16 @@ impl WebEngine for CefEngine {
         for sig in &wake_sigs {
             sig.begin_tick();
         }
-        let pre_focus_hosts = self.collect_host_focus_snapshots();
+        let pre_focus_hosts = self.runtime.collect_host_focus_snapshots();
         let pre_active_host = current_active_registered_host_hwnd(&pre_focus_hosts);
-        self.flush_pending_ops();
-        if self.has_expired_pending_hides(std::time::Instant::now()) {
-            self.sync_windows_now();
+        self.runtime.flush_pending_ops();
+        if self
+            .runtime
+            .has_expired_pending_hides(std::time::Instant::now())
+        {
+            self.runtime.sync_windows_now();
         }
-        self.flush_pending_destroys();
+        self.runtime.flush_pending_destroys();
         let drain_start = std::time::Instant::now();
         let mut drained = 0usize;
         {
@@ -2447,15 +2844,18 @@ impl WebEngine for CefEngine {
                     break;
                 }
             }
-            self.flush_pending_ops();
+            self.runtime.flush_pending_ops();
             if crate::win32::take_recent_ctrl_wheel() {
-                self.reconcile_ctrl_wheel_zoom_changes();
+                self.runtime.reconcile_ctrl_wheel_zoom_changes();
             }
-            if self.has_expired_pending_hides(std::time::Instant::now()) {
-                self.sync_windows_now();
+            if self
+                .runtime
+                .has_expired_pending_hides(std::time::Instant::now())
+            {
+                self.runtime.sync_windows_now();
             }
-            self.flush_pending_destroys();
-            let post_focus_hosts = self.collect_host_focus_snapshots();
+            self.runtime.flush_pending_destroys();
+            let post_focus_hosts = self.runtime.collect_host_focus_snapshots();
             reconcile_win32_host_focus(pre_active_host, &post_focus_hosts);
         }
         for sig in &wake_sigs {
@@ -2468,7 +2868,7 @@ impl WebEngine for CefEngine {
     }
 
     fn drain_events_for(&self, host_id: EngineHostId) -> Vec<EngineEvent> {
-        let mut state = self.shared.lock().expect("cef state lock");
+        let mut state = self.runtime.shared.lock().expect("cef state lock");
         let mut events = state
             .hosts
             .get_mut(&host_id)
@@ -2481,11 +2881,44 @@ impl WebEngine for CefEngine {
     }
 
     fn shutdown(&self) {
-        if !self.initialized.swap(false, Ordering::AcqRel) {
+        if !self.runtime.initialized.swap(false, Ordering::AcqRel) {
             return;
         }
-        self.pump_wake.lock().expect("pump wake slot lock").clear();
+        self.runtime
+            .pump_wake
+            .lock()
+            .expect("pump wake slot lock")
+            .clear();
         crate::win32::uninstall_mouse_gesture_hook();
+        if self.runtime.multi_threaded {
+            info!("Shutting down CEF engine (multi-threaded message loop)");
+            {
+                let mut state = self.runtime.shared.lock().expect("cef state lock");
+                state.shutting_down = true;
+            }
+            let mut task = CefUiShutdownTask::new(Arc::clone(&self.runtime));
+            if post_task(ThreadId::UI, Some(&mut task)) != 0 {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+                while !self.runtime.shutdown_done.load(Ordering::Acquire) {
+                    if std::time::Instant::now() >= deadline {
+                        warn!("Timed out waiting for CEF UI thread shutdown drain");
+                        break;
+                    }
+                    #[cfg(target_os = "windows")]
+                    crate::win32::pump_main_thread_messages_once();
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            {
+                let mut state = self.runtime.shared.lock().expect("cef state lock");
+                state.ui_work_scheduler = None;
+                state.browsers.clear();
+            }
+            shutdown();
+            info!("CEF engine shutdown complete");
+            return;
+        }
+
         info!("Shutting down CEF engine");
         let (
             browsers,
@@ -2504,7 +2937,7 @@ impl WebEngine for CefEngine {
             Vec<_>,
             Vec<cef::DownloadItemCallback>,
         ) = {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.shutting_down = true;
             state.hosts.clear();
             state.tab_hosts.clear();
@@ -2565,21 +2998,27 @@ impl WebEngine for CefEngine {
         for cb in stale_downloads {
             cef::ImplDownloadItemCallback::cancel(&cb);
         }
-        let in_flight_fav_reqs: Vec<Urlrequest> = self
-            .active_favicon_requests
-            .borrow_mut()
-            .drain()
-            .map(|(_, (_, req))| req)
-            .collect();
+        let (in_flight_fav_reqs, in_flight_suggest_reqs) = {
+            let mut res = self
+                .runtime
+                .ui_resources
+                .lock()
+                .expect("cef ui resources lock");
+            let favs: Vec<Urlrequest> = res
+                .active_favicon_requests
+                .drain()
+                .map(|(_, (_, req))| req)
+                .collect();
+            let suggests: Vec<Urlrequest> = res
+                .active_suggest_requests
+                .drain()
+                .map(|(_, (_, _, req))| req)
+                .collect();
+            (favs, suggests)
+        };
         for req in in_flight_fav_reqs {
             req.cancel();
         }
-        let in_flight_suggest_reqs: Vec<Urlrequest> = self
-            .active_suggest_requests
-            .borrow_mut()
-            .drain()
-            .map(|(_, (_, _, req))| req)
-            .collect();
         for req in in_flight_suggest_reqs {
             req.cancel();
         }
@@ -2602,10 +3041,10 @@ impl WebEngine for CefEngine {
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
         while std::time::Instant::now() < deadline {
-            self.flush_pending_destroys();
+            self.runtime.flush_pending_destroys();
             do_message_loop_work();
             let all_closed = {
-                let state = self.shared.lock().expect("cef state lock");
+                let state = self.runtime.shared.lock().expect("cef state lock");
                 state.live_cef_browser_count == 0 && state.browsers.is_empty()
             };
             if all_closed {
@@ -2613,13 +3052,20 @@ impl WebEngine for CefEngine {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        self.flush_pending_destroys();
+        self.runtime.flush_pending_destroys();
         do_message_loop_work();
         {
-            let mut state = self.shared.lock().expect("cef state lock");
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
             state.browsers.clear();
         }
-        drop(self.anonymous_request_context.borrow_mut().take());
+        let anon_ctx = self
+            .runtime
+            .ui_resources
+            .lock()
+            .expect("cef ui resources lock")
+            .anonymous_request_context
+            .take();
+        drop(anon_ctx);
         shutdown();
         info!("CEF engine shutdown complete");
     }

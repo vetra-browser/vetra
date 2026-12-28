@@ -1,5 +1,5 @@
 use crate::app::{PumpWakeSlot, notify_pump_wake_ui};
-use crate::state::{SharedState, host_should_hold_win32_focus};
+use crate::state::{SharedState, host_should_hold_win32_focus, trigger_ui_work};
 use cef::{Browser, WindowInfo};
 use std::sync::{Mutex, Weak};
 use vetra_engine::ViewportRect;
@@ -9,9 +9,13 @@ use cef::{ImplBrowser, ImplBrowserHost, ImplRunContextMenuCallback};
 #[cfg(target_os = "windows")]
 use std::cell::{Cell, RefCell};
 #[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "windows")]
 use std::time::{Duration, Instant};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetActiveWindow, GetFocus, GetKeyState, GetKeyboardState, SetActiveWindow,
@@ -20,14 +24,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DestroyWindow, GWL_STYLE, GetClassNameW, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_TOP, IsChild, IsWindow,
-    MSG, PM_REMOVE, PostMessageW, SW_HIDE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOCOPYBITS, SWP_NOZORDER, SetParent, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, UnhookWindowsHookEx, WH_GETMESSAGE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_DISABLED, WS_VISIBLE,
+    CallNextHookEx, DestroyWindow, GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow,
+    GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_TOP,
+    IsChild, IsWindow, MSG, PM_REMOVE, PostMessageW, SW_HIDE, SW_SHOWNA, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SetParent, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_GETMESSAGE, WM_CHAR, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_VISIBLE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,7 +194,20 @@ pub(crate) fn is_raw_parent_window_active(
             return false;
         };
         let hwnd = h.hwnd.get() as HWND;
-        !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 && GetActiveWindow() == hwnd }
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return false;
+        }
+        // `GetGUIThreadInfo` works reliably from CEF's dedicated `TID_UI` thread even when
+        // no child HWND is currently focused/attached to GPUI's input queue.
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
+        if tid != 0 {
+            let mut gui: GUITHREADINFO = unsafe { std::mem::zeroed() };
+            gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            if unsafe { GetGUIThreadInfo(tid, &mut gui) } != 0 {
+                return gui.hwndActive == hwnd;
+            }
+        }
+        unsafe { GetActiveWindow() == hwnd }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -397,6 +414,20 @@ pub(crate) fn reparent_browser_window(
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn pump_main_thread_messages_once() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage,
+    };
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 pub(crate) fn destroy_child_hwnds(hwnds: Vec<usize>) {
     for raw in hwnds {
         let hwnd = raw as HWND;
@@ -513,6 +544,36 @@ pub(crate) fn reconcile_win32_host_focus(
     }
 }
 
+pub(crate) fn reconcile_main_thread_claimed_focus(hosts: &[HostFocusSnapshot]) {
+    #[cfg(target_os = "windows")]
+    {
+        if hosts.is_empty() || is_background_test_mode() {
+            return;
+        }
+        unsafe {
+            let cur_active = GetActiveWindow() as usize;
+            let Some(host) = hosts
+                .iter()
+                .find(|h| h.host_hwnd != 0 && h.host_hwnd == cur_active && h.host_claims_focus)
+            else {
+                return;
+            };
+            let host_hwnd = host.host_hwnd as HWND;
+            if IsWindow(host_hwnd) != 0 && GetFocus() != host_hwnd {
+                tracing::debug!(
+                    host_hwnd = host.host_hwnd,
+                    "Reclaimed Win32 keyboard focus on GPUI main thread"
+                );
+                SetFocus(host_hwnd);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hosts;
+    }
+}
+
 #[cfg(target_os = "windows")]
 const MK_SHIFT_FLAG: usize = 0x0004;
 #[cfg(target_os = "windows")]
@@ -526,11 +587,15 @@ const RECENT_CHILD_POINTER_DOWN_MAX_AGE: Duration = Duration::from_millis(350);
 type DeferredKeyMsg = (usize, u32, WPARAM, LPARAM);
 
 #[cfg(target_os = "windows")]
+static LAST_MOUSE_CLICK: Mutex<Option<(usize, RecordedMouseGesture, Instant)>> = Mutex::new(None);
+#[cfg(target_os = "windows")]
+static LAST_CHILD_POINTER_DOWN: Mutex<Option<(usize, Instant)>> = Mutex::new(None);
+#[cfg(target_os = "windows")]
+static RECENT_CTRL_WHEEL: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
 thread_local! {
     static MOUSE_GESTURE_HOOK: Cell<isize> = const { Cell::new(0) };
-    static LAST_MOUSE_CLICK: Cell<Option<(usize, RecordedMouseGesture, Instant)>> = const { Cell::new(None) };
-    static LAST_CHILD_POINTER_DOWN: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
-    static RECENT_CTRL_WHEEL: Cell<bool> = const { Cell::new(false) };
     static CONTEXT_MENU_SHARED_STATE: RefCell<Option<Weak<Mutex<SharedState>>>> = const { RefCell::new(None) };
     static CONTEXT_MENU_PUMP_WAKE: RefCell<Option<PumpWakeSlot>> = const { RefCell::new(None) };
     static IN_CEF_MESSAGE_LOOP_WORK: Cell<bool> = const { Cell::new(false) };
@@ -655,16 +720,17 @@ fn had_recent_child_pointer_down_in_host(host_raw: usize) -> bool {
         return false;
     }
     let host_hwnd = host_raw as HWND;
-    LAST_CHILD_POINTER_DOWN.with(|slot| {
-        let Some((click_raw, at)) = slot.get() else {
-            return false;
-        };
-        if at.elapsed() > RECENT_CHILD_POINTER_DOWN_MAX_AGE {
-            return false;
-        }
-        let click_hwnd = click_raw as HWND;
-        click_hwnd == host_hwnd || unsafe { IsChild(host_hwnd, click_hwnd) != 0 }
-    })
+    let Ok(slot) = LAST_CHILD_POINTER_DOWN.lock() else {
+        return false;
+    };
+    let Some((click_raw, at)) = *slot else {
+        return false;
+    };
+    if at.elapsed() > RECENT_CHILD_POINTER_DOWN_MAX_AGE {
+        return false;
+    }
+    let click_hwnd = click_raw as HWND;
+    click_hwnd == host_hwnd || unsafe { IsChild(host_hwnd, click_hwnd) != 0 }
 }
 
 pub(crate) fn take_recent_child_pointer_down_for_browser(browser: Option<&Browser>) -> bool {
@@ -676,22 +742,23 @@ pub(crate) fn take_recent_child_pointer_down_for_browser(browser: Option<&Browse
         let Some(cef_hwnd) = browser_child_hwnd(browser) else {
             return false;
         };
-        LAST_CHILD_POINTER_DOWN.with(|slot| {
-            let Some((click_raw, at)) = slot.get() else {
-                return false;
-            };
-            if at.elapsed() > RECENT_CHILD_POINTER_DOWN_MAX_AGE {
-                slot.set(None);
-                return false;
-            }
-            let click_hwnd = click_raw as HWND;
-            if click_hwnd == cef_hwnd || unsafe { IsChild(cef_hwnd, click_hwnd) != 0 } {
-                slot.set(None);
-                true
-            } else {
-                false
-            }
-        })
+        let Ok(mut slot) = LAST_CHILD_POINTER_DOWN.lock() else {
+            return false;
+        };
+        let Some((click_raw, at)) = *slot else {
+            return false;
+        };
+        if at.elapsed() > RECENT_CHILD_POINTER_DOWN_MAX_AGE {
+            *slot = None;
+            return false;
+        }
+        let click_hwnd = click_raw as HWND;
+        if click_hwnd == cef_hwnd || unsafe { IsChild(cef_hwnd, click_hwnd) != 0 } {
+            *slot = None;
+            true
+        } else {
+            false
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -792,8 +859,8 @@ unsafe extern "system" fn mouse_gesture_getmsg_proc(
                 || (!bg_test && unsafe { GetKeyState(VK_CONTROL as i32) } < 0);
             let shift = (msg.wParam & MK_SHIFT_FLAG) != 0
                 || (!bg_test && unsafe { GetKeyState(VK_SHIFT as i32) } < 0);
-            LAST_MOUSE_CLICK.with(|slot| {
-                slot.set(Some((
+            if let Ok(mut slot) = LAST_MOUSE_CLICK.lock() {
+                *slot = Some((
                     msg.hwnd as usize,
                     RecordedMouseGesture {
                         is_middle,
@@ -801,8 +868,8 @@ unsafe extern "system" fn mouse_gesture_getmsg_proc(
                         shift,
                     },
                     Instant::now(),
-                )));
-            });
+                ));
+            }
         } else if matches!(
             msg.message,
             WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN
@@ -810,8 +877,9 @@ unsafe extern "system" fn mouse_gesture_getmsg_proc(
         {
             let style = unsafe { GetWindowLongPtrW(msg.hwnd, GWL_STYLE) };
             if (style & (WS_CHILD as isize)) != 0 {
-                LAST_CHILD_POINTER_DOWN
-                    .with(|slot| slot.set(Some((msg.hwnd as usize, Instant::now()))));
+                if let Ok(mut slot) = LAST_CHILD_POINTER_DOWN.lock() {
+                    *slot = Some((msg.hwnd as usize, Instant::now()));
+                }
                 let shared = CONTEXT_MENU_SHARED_STATE
                     .with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade));
                 if let Some(shared) = shared {
@@ -863,7 +931,16 @@ unsafe extern "system" fn mouse_gesture_getmsg_proc(
             if ctrl {
                 let style = unsafe { GetWindowLongPtrW(msg.hwnd, GWL_STYLE) };
                 if (style & (WS_CHILD as isize)) != 0 {
-                    RECENT_CTRL_WHEEL.with(|flag| flag.set(true));
+                    RECENT_CTRL_WHEEL.store(true, Ordering::Release);
+                    let ui_sched = CONTEXT_MENU_SHARED_STATE
+                        .with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade))
+                        .and_then(|shared| {
+                            shared
+                                .try_lock()
+                                .ok()
+                                .and_then(|state| state.ui_work_scheduler())
+                        });
+                    trigger_ui_work(ui_sched);
                 }
             }
         } else if matches!(
@@ -872,8 +949,10 @@ unsafe extern "system" fn mouse_gesture_getmsg_proc(
         ) {
             if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
                 let vk = msg.wParam as u16;
-                if !is_modifier_vk(vk) {
-                    LAST_MOUSE_CLICK.with(|slot| slot.set(None));
+                if !is_modifier_vk(vk)
+                    && let Ok(mut slot) = LAST_MOUSE_CLICK.lock()
+                {
+                    *slot = None;
                 }
             }
             let mut target_hwnd = msg.hwnd;
@@ -882,7 +961,24 @@ unsafe extern "system" fn mouse_gesture_getmsg_proc(
                 if (style & (WS_CHILD as isize)) != 0
                     && let Some(host_hwnd) = resolve_claiming_gpui_host_for_child(target_hwnd)
                 {
+                    let child_tid =
+                        unsafe { GetWindowThreadProcessId(target_hwnd, std::ptr::null_mut()) };
+                    let host_tid =
+                        unsafe { GetWindowThreadProcessId(host_hwnd, std::ptr::null_mut()) };
                     let msg_mut = unsafe { &mut *(lparam as *mut MSG) };
+                    if child_tid != 0 && host_tid != 0 && child_tid != host_tid {
+                        // In `multi_threaded_message_loop` mode, `host_hwnd` belongs to GPUI's
+                        // main thread while this hook runs on `TID_UI`; post cross-thread instead
+                        // of rewriting `msg.hwnd` in place (which would dispatch GPUI's wndproc on
+                        // the wrong thread).
+                        unsafe {
+                            let _ = PostMessageW(host_hwnd, msg.message, msg.wParam, msg.lParam);
+                        }
+                        msg_mut.message = WM_NULL;
+                        return unsafe {
+                            CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+                        };
+                    }
                     msg_mut.hwnd = host_hwnd;
                     target_hwnd = host_hwnd;
                     if !IN_CEF_MESSAGE_LOOP_WORK.with(Cell::get) {
@@ -909,6 +1005,78 @@ unsafe extern "system" fn mouse_gesture_getmsg_proc(
         }
     }
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn bg_test_getmsg_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HC_ACTION as i32 && (wparam as u32 & PM_REMOVE) != 0 && lparam != 0 {
+        let msg = unsafe { &*(lparam as *const MSG) };
+        sanitize_background_test_thread_modifiers(msg);
+    }
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+pub(crate) fn ensure_cef_thread_mouse_gesture_hook(
+    shared: Weak<Mutex<SharedState>>,
+    pump_wake: PumpWakeSlot,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        CONTEXT_MENU_SHARED_STATE.with(|slot| {
+            *slot.borrow_mut() = Some(shared);
+        });
+        CONTEXT_MENU_PUMP_WAKE.with(|slot| {
+            *slot.borrow_mut() = Some(pump_wake);
+        });
+        if MOUSE_GESTURE_HOOK.with(Cell::get) != 0 {
+            return;
+        }
+        let tid = unsafe { GetCurrentThreadId() };
+        if tid != 0 {
+            let hook = unsafe {
+                SetWindowsHookExW(
+                    WH_GETMESSAGE,
+                    Some(mouse_gesture_getmsg_proc),
+                    std::ptr::null_mut(),
+                    tid,
+                )
+            };
+            if !hook.is_null() {
+                MOUSE_GESTURE_HOOK.with(|slot| slot.set(hook as isize));
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (shared, pump_wake);
+    }
+}
+
+pub(crate) fn ensure_main_thread_bg_test_hook() {
+    #[cfg(target_os = "windows")]
+    {
+        if !is_background_test_mode() || MOUSE_GESTURE_HOOK.with(Cell::get) != 0 {
+            return;
+        }
+        let tid = unsafe { GetCurrentThreadId() };
+        if tid != 0 {
+            let hook = unsafe {
+                SetWindowsHookExW(
+                    WH_GETMESSAGE,
+                    Some(bg_test_getmsg_proc),
+                    std::ptr::null_mut(),
+                    tid,
+                )
+            };
+            if !hook.is_null() {
+                MOUSE_GESTURE_HOOK.with(|slot| slot.set(hook as isize));
+            }
+        }
+    }
 }
 
 pub(crate) fn ensure_mouse_gesture_hook(
@@ -953,9 +1121,13 @@ pub(crate) fn uninstall_mouse_gesture_hook() {
     #[cfg(target_os = "windows")]
     {
         let raw = MOUSE_GESTURE_HOOK.with(|slot| slot.replace(0));
-        LAST_MOUSE_CLICK.with(|slot| slot.set(None));
-        LAST_CHILD_POINTER_DOWN.with(|slot| slot.set(None));
-        RECENT_CTRL_WHEEL.with(|flag| flag.set(false));
+        if let Ok(mut slot) = LAST_MOUSE_CLICK.lock() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = LAST_CHILD_POINTER_DOWN.lock() {
+            *slot = None;
+        }
+        RECENT_CTRL_WHEEL.store(false, Ordering::Release);
         CONTEXT_MENU_SHARED_STATE.with(|slot| {
             *slot.borrow_mut() = None;
         });
@@ -975,7 +1147,7 @@ pub(crate) fn uninstall_mouse_gesture_hook() {
 pub(crate) fn take_recent_ctrl_wheel() -> bool {
     #[cfg(target_os = "windows")]
     {
-        RECENT_CTRL_WHEEL.with(|flag| flag.replace(false))
+        RECENT_CTRL_WHEEL.swap(false, Ordering::AcqRel)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -990,20 +1162,19 @@ pub(crate) fn take_recent_mouse_gesture_for_browser(
     {
         let browser = browser?;
         let cef_hwnd = browser_child_hwnd(browser)?;
-        LAST_MOUSE_CLICK.with(|slot| {
-            let (raw_hwnd, gesture, at) = slot.get()?;
-            if at.elapsed() > RECENT_MOUSE_CLICK_MAX_AGE {
-                slot.set(None);
-                return None;
-            }
-            let click_hwnd = raw_hwnd as HWND;
-            if click_hwnd == cef_hwnd || unsafe { IsChild(cef_hwnd, click_hwnd) } != 0 {
-                slot.set(None);
-                Some(gesture)
-            } else {
-                None
-            }
-        })
+        let mut slot = LAST_MOUSE_CLICK.lock().ok()?;
+        let (raw_hwnd, gesture, at) = (*slot)?;
+        if at.elapsed() > RECENT_MOUSE_CLICK_MAX_AGE {
+            *slot = None;
+            return None;
+        }
+        let click_hwnd = raw_hwnd as HWND;
+        if click_hwnd == cef_hwnd || unsafe { IsChild(cef_hwnd, click_hwnd) } != 0 {
+            *slot = None;
+            Some(gesture)
+        } else {
+            None
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {

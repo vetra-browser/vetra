@@ -1080,12 +1080,20 @@ impl TabSwitchCtx<'_> {
         auto_load_unloaded: bool,
     ) -> Option<TabActivationOutcome> {
         let prev_active = self.state.active_tab;
-        let _ = self.engine.unload_tab(id);
-        let next_id = self.state.close_tab_with_policy(id, auto_load_unloaded)?;
+        let Some(next_id) = self.state.close_tab_with_policy(id, auto_load_unloaded) else {
+            let _ = self.engine.unload_tab(id);
+            return None;
+        };
         if prev_active != Some(next_id) {
             let _ = self.select_state.dismiss();
-            Some(self.finish_activated_tab(next_id, Vec::new()))
+            let outcome = self.finish_activated_tab(next_id, Vec::new());
+            // Unload the closing tab *after* `finish_activated_tab` publishes the incoming
+            // `active_tab` to the engine, so multi-threaded CEF sees the incoming live tab
+            // before `unload_tab_now` runs and preserves the 120ms overlapped close handoff.
+            let _ = self.engine.unload_tab(id);
+            Some(outcome)
         } else {
+            let _ = self.engine.unload_tab(id);
             Some(TabActivationOutcome {
                 switched: false,
                 needs_notify: true,

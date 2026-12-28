@@ -1,6 +1,6 @@
 use crate::app::{PumpWakeSlot, notify_pump_wake_ui};
 use crate::engine::CefEngine;
-use crate::state::{EngineOp, SharedState, is_current_tab_browser};
+use crate::state::{EngineOp, SharedState, is_current_tab_browser, trigger_ui_work};
 use crate::win32::{
     RecordedMouseGesture, configure_child_window_style, take_recent_mouse_gesture_for_browser,
 };
@@ -256,59 +256,63 @@ wrap_life_span_handler! {
 
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             let Some(browser) = browser else { return };
-            let mut state = self.shared.lock().expect("cef state lock");
-            state.live_cef_browser_count += 1;
-            let was_expected = state.pending_creates.remove(&self.tab_id);
-            let reload_ignore_cache = state.pending_reload_ignore_cache.remove(&self.tab_id);
-            let deferred_url = state.pending_navigations.remove(&self.tab_id);
-            let needs_reparent = state.pending_reparent_tabs.remove(&self.tab_id);
-            state.browsers.insert(self.tab_id, browser.clone());
-            if was_expected {
-                if needs_reparent
-                    && let Some(&target_host) = state.tab_hosts.get(&self.tab_id)
-                {
-                    state.pending_ops.push(EngineOp::TransferTab {
+            let ui_sched = {
+                let mut state = self.shared.lock().expect("cef state lock");
+                state.live_cef_browser_count += 1;
+                let was_expected = state.pending_creates.remove(&self.tab_id);
+                let reload_ignore_cache = state.pending_reload_ignore_cache.remove(&self.tab_id);
+                let deferred_url = state.pending_navigations.remove(&self.tab_id);
+                let needs_reparent = state.pending_reparent_tabs.remove(&self.tab_id);
+                state.browsers.insert(self.tab_id, browser.clone());
+                if was_expected {
+                    if needs_reparent
+                        && let Some(&target_host) = state.tab_hosts.get(&self.tab_id)
+                    {
+                        state.pending_ops.push(EngineOp::TransferTab {
+                            tab_id: self.tab_id,
+                            from_host: None,
+                            target_host,
+                        });
+                    }
+                    state.pending_ops.push(EngineOp::SyncWindows);
+                    if state.muted_tabs.contains(&self.tab_id) {
+                        state.pending_ops.push(EngineOp::SetAudioMuted {
+                            tab_id: self.tab_id,
+                            muted: true,
+                        });
+                    }
+                    state.pending_ops.push(EngineOp::ApplyTabZoom {
                         tab_id: self.tab_id,
-                        from_host: None,
-                        target_host,
+                        explicit_percent: None,
                     });
+                    if !state.media_deferred_tabs.contains(&self.tab_id) {
+                        state
+                            .pending_ops
+                            .push(EngineOp::ReleaseDeferredMedia { tab_id: self.tab_id });
+                    }
+                    if let Some(url) = deferred_url {
+                        state.pending_ops.push(EngineOp::Navigate {
+                            tab_id: self.tab_id,
+                            url,
+                        });
+                    }
+                    if reload_ignore_cache {
+                        state.pending_ops.push(EngineOp::ReloadIgnoreCache {
+                            tab_id: self.tab_id,
+                        });
+                    }
+                } else {
+                    // Tab was unloaded/closed before creation completed; close it cleanly on next tick.
+                    state.pending_ops.push(EngineOp::UnloadTab { tab_id: self.tab_id });
                 }
-                state.pending_ops.push(EngineOp::SyncWindows);
-                if state.muted_tabs.contains(&self.tab_id) {
-                    state.pending_ops.push(EngineOp::SetAudioMuted {
-                        tab_id: self.tab_id,
-                        muted: true,
-                    });
-                }
-                state.pending_ops.push(EngineOp::ApplyTabZoom {
-                    tab_id: self.tab_id,
-                    explicit_percent: None,
-                });
-                if !state.media_deferred_tabs.contains(&self.tab_id) {
-                    state
-                        .pending_ops
-                        .push(EngineOp::ReleaseDeferredMedia { tab_id: self.tab_id });
-                }
-                if let Some(url) = deferred_url {
-                    state.pending_ops.push(EngineOp::Navigate {
-                        tab_id: self.tab_id,
-                        url,
-                    });
-                }
-                if reload_ignore_cache {
-                    state.pending_ops.push(EngineOp::ReloadIgnoreCache {
-                        tab_id: self.tab_id,
-                    });
-                }
-            } else {
-                // Tab was unloaded/closed before creation completed; close it cleanly on next tick.
-                state.pending_ops.push(EngineOp::UnloadTab { tab_id: self.tab_id });
-            }
+                state.ui_work_scheduler()
+            };
+            trigger_ui_work(ui_sched);
         }
 
         fn do_close(&self, browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
             let mut browser = browser;
-            let notify_close = {
+            let (notify_close, ui_sched) = {
                 let mut state = self.shared.lock().expect("cef state lock");
                 let was_user_close = state.pending_user_closes.remove(&self.tab_id);
                 let approved = was_user_close && !state.shutting_down;
@@ -317,6 +321,7 @@ wrap_life_span_handler! {
                     && is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut())
                     && !state.pending_unloads.contains(&self.tab_id)
                     && !state.pending_closes.contains(&self.tab_id);
+                let mut needs_ui_flush = state.shutting_down;
                 #[cfg(target_os = "windows")]
                 {
                     // For a child HWND inside a multi-tab host window, returning 0 causes CEF to
@@ -338,6 +343,7 @@ wrap_life_span_handler! {
                                 .insert(self.tab_id, (host_id, hwnd));
                         } else {
                             state.pending_destroy_hwnds.push(hwnd);
+                            needs_ui_flush = true;
                         }
                     }
                 }
@@ -358,11 +364,17 @@ wrap_life_span_handler! {
                         },
                     );
                 }
-                approved || script_self_close
+                let sched = if needs_ui_flush {
+                    state.ui_work_scheduler()
+                } else {
+                    None
+                };
+                (approved || script_self_close, sched)
             };
             if notify_close {
                 notify_pump_wake_ui(&self.pump_wake);
             }
+            trigger_ui_work(ui_sched);
             #[cfg(target_os = "windows")]
             {
                 1
@@ -374,15 +386,22 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
-            let (stale_cb, stale_js_dlg, approved_user_close) = {
+            let (stale_cb, stale_js_dlg, approved_user_close, ui_sched) = {
                 let mut state = self.shared.lock().expect("cef state lock");
                 state.live_cef_browser_count = state.live_cef_browser_count.saturating_sub(1);
+                let shutdown_sched = if state.shutting_down {
+                    state.ui_work_scheduler()
+                } else {
+                    None
+                };
                 let matches_current = match (state.browsers.get(&self.tab_id), browser) {
                     (Some(cur), Some(closing)) => cur.is_same(Some(closing)) != 0,
                     (None, _) => true,
                     (Some(_), None) => true,
                 };
                 if !matches_current {
+                    drop(state);
+                    trigger_ui_work(shutdown_sched);
                     return;
                 }
                 state.browsers.remove(&self.tab_id);
@@ -416,13 +435,19 @@ wrap_life_span_handler! {
                         state.tab_hosts.remove(&self.tab_id);
                     }
                 }
-                (cb, js_dlg, was_user_close && !state.shutting_down)
+                (
+                    cb,
+                    js_dlg,
+                    was_user_close && !state.shutting_down,
+                    shutdown_sched,
+                )
             };
             drop(stale_cb);
             drop(stale_js_dlg);
             if approved_user_close {
                 notify_pump_wake_ui(&self.pump_wake);
             }
+            trigger_ui_work(ui_sched);
         }
     }
 }

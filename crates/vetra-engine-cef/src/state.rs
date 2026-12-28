@@ -316,8 +316,17 @@ pub(crate) struct HostState {
     pub(crate) is_anonymous: bool,
 }
 
+pub(crate) type UiWorkScheduler = Arc<dyn Fn()>;
+
+pub(crate) fn trigger_ui_work(sched: Option<UiWorkScheduler>) {
+    if let Some(f) = sched {
+        f();
+    }
+}
+
 pub(crate) struct SharedState {
     pub(crate) shutting_down: bool,
+    pub(crate) ui_work_scheduler: Option<UiWorkScheduler>,
     pub(crate) tab_id_allocator: Option<Arc<AtomicU64>>,
     pub(crate) fallback_popup_tab_id: u64,
     pub(crate) hosts: HashMap<EngineHostId, HostState>,
@@ -381,6 +390,7 @@ impl SharedState {
     pub(crate) fn new() -> Self {
         Self {
             shutting_down: false,
+            ui_work_scheduler: None,
             tab_id_allocator: None,
             fallback_popup_tab_id: 100_000,
             hosts: HashMap::new(),
@@ -439,6 +449,10 @@ impl SharedState {
             #[cfg(target_os = "windows")]
             pending_approved_close_hwnds: HashMap::new(),
         }
+    }
+
+    pub(crate) fn ui_work_scheduler(&self) -> Option<UiWorkScheduler> {
+        self.ui_work_scheduler.clone()
     }
 
     /// Removes `host_id` and all its owned tab records under lock without invoking any Win32 or

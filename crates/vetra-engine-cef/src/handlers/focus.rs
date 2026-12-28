@@ -1,5 +1,5 @@
 use crate::app::{PumpWakeSlot, notify_pump_wake_host, notify_pump_wake_ui};
-use crate::state::{EngineOp, SharedState, is_current_tab_browser};
+use crate::state::{EngineOp, SharedState, is_current_tab_browser, trigger_ui_work};
 use crate::win32::{is_raw_parent_window_active, take_recent_child_pointer_down_for_browser};
 use cef::rc::Rc;
 use cef::{
@@ -100,7 +100,7 @@ wrap_focus_handler! {
         fn on_got_focus(&self, browser: Option<&mut Browser>) {
             let user_clicked_child =
                 take_recent_child_pointer_down_for_browser(browser.as_deref());
-            let (reclaim_host_id, notify_webview_focus) = {
+            let (reclaim_host_id, notify_webview_focus, ui_sched) = {
                 let mut state = self.shared.lock().expect("cef state lock");
                 if state.shutting_down
                     || !is_current_tab_browser(&state, self.tab_id, browser)
@@ -139,9 +139,9 @@ wrap_focus_handler! {
                         "CEF browser gained unauthorized native focus; reclaiming for GPUI host"
                     );
                     state.pending_ops.push(EngineOp::FocusHost { host_id: hid });
-                    (Some(hid), notify_focus)
+                    (Some(hid), notify_focus, state.ui_work_scheduler())
                 } else {
-                    (None, notify_focus)
+                    (None, notify_focus, None)
                 }
             };
             if notify_webview_focus {
@@ -150,6 +150,7 @@ wrap_focus_handler! {
             if let Some(hid) = reclaim_host_id {
                 notify_pump_wake_host(&self.pump_wake, hid);
             }
+            trigger_ui_work(ui_sched);
         }
     }
 }
