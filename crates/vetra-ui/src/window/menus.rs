@@ -706,10 +706,7 @@ impl VetraWindow {
                         icon: Some(internal_page_icon(page)),
                     }
                 } else {
-                    let favicon = self
-                        .favicon_cache
-                        .get(&entry.url)
-                        .and_then(|bytes| decode_favicon_render_image(&bytes, cx));
+                    let favicon = self.resolve_cached_favicon_image(&entry.url, cx);
                     NavHistoryMenuEntry {
                         delta,
                         title: SharedString::from(entry.title.clone()),
@@ -1087,9 +1084,7 @@ impl VetraWindow {
                         let page = InternalPage::parse(&tab.url);
                         let icon = page.map(internal_page_icon);
                         let fav = if icon.is_none() {
-                            self.favicon_cache
-                                .get(&tab.url)
-                                .and_then(|bytes| decode_favicon_render_image(&bytes, cx))
+                            self.resolve_cached_favicon_image(&tab.url, cx)
                         } else {
                             None
                         };

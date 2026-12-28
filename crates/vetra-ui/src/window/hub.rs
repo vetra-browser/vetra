@@ -58,6 +58,105 @@ pub(super) fn push_unique_paint_target(
     }
 }
 
+struct CoalescedWriterState<T> {
+    pending: Option<T>,
+    writer_armed: bool,
+}
+
+/// Coalesces off-thread file writes (`session.cfg`, `favicons.cache`, `history.cfg`) so
+/// periodic disk flushes never stall the GPUI main thread, while `flush_now` serializes
+/// with any in-flight background write on window close or exit.
+pub(super) struct CoalescedBackgroundWriter<T: Send + 'static> {
+    path: PathBuf,
+    label: &'static str,
+    write_fn: fn(&T, &Path) -> std::io::Result<()>,
+    state: Mutex<CoalescedWriterState<T>>,
+    write_lock: Mutex<()>,
+}
+
+impl<T: Send + 'static> CoalescedBackgroundWriter<T> {
+    pub(super) fn new(
+        path: PathBuf,
+        label: &'static str,
+        write_fn: fn(&T, &Path) -> std::io::Result<()>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            label,
+            write_fn,
+            state: Mutex::new(CoalescedWriterState {
+                pending: None,
+                writer_armed: false,
+            }),
+            write_lock: Mutex::new(()),
+        })
+    }
+
+    pub(super) fn stage_for_background_write(&self, value: T) -> bool {
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        guard.pending = Some(value);
+        if guard.writer_armed {
+            false
+        } else {
+            guard.writer_armed = true;
+            true
+        }
+    }
+
+    pub(super) fn drain_pending_writes(&self) {
+        let Ok(_serial) = self.write_lock.lock() else {
+            return;
+        };
+        loop {
+            let next = {
+                let Ok(mut guard) = self.state.lock() else {
+                    return;
+                };
+                let Some(next) = guard.pending.take() else {
+                    guard.writer_armed = false;
+                    return;
+                };
+                next
+            };
+            if let Err(err) = (self.write_fn)(&next, &self.path) {
+                warn!(
+                    %err,
+                    path = %self.path.display(),
+                    "Failed to save {}",
+                    self.label
+                );
+            }
+        }
+    }
+
+    pub(super) fn spawn_background_write(
+        self: &Arc<Self>,
+        value: T,
+        executor: &gpui::BackgroundExecutor,
+    ) {
+        if self.stage_for_background_write(value) {
+            let writer = self.clone();
+            executor
+                .spawn(async move {
+                    writer.drain_pending_writes();
+                })
+                .detach();
+        }
+    }
+
+    pub(super) fn flush_now(&self, latest: Option<T>) {
+        if let Some(value) = latest
+            && let Ok(mut guard) = self.state.lock()
+        {
+            guard.pending = Some(value);
+            guard.writer_armed = true;
+        }
+        self.drain_pending_writes();
+    }
+}
+
 #[derive(Default)]
 struct SettingsPersistenceState {
     pending: Option<AppSettings>,
@@ -241,6 +340,10 @@ pub(super) struct WindowHub {
     pub(super) shared_downloads: Arc<Mutex<SharedDownloadsStore>>,
     pub(super) anonymous_downloads: Arc<Mutex<SharedDownloadsStore>>,
     pub(super) settings_persistence: Arc<SettingsPersistence>,
+    pub(super) background_executor: gpui::BackgroundExecutor,
+    pub(super) session_writer: Arc<CoalescedBackgroundWriter<SavedSession>>,
+    pub(super) favicons_writer: Arc<CoalescedBackgroundWriter<FaviconCache>>,
+    pub(super) history_writer: Arc<CoalescedBackgroundWriter<BrowsingHistory>>,
     pub(super) pump_wake: Arc<PumpWakeSignal>,
     pub(super) ui_animation_boost_until: Option<Instant>,
     pub(super) config: AppConfig,
@@ -392,18 +495,22 @@ impl WindowHub {
             return;
         }
         if session != self.last_saved_session {
-            match session.save_to_file(&self.config.session_path) {
-                Ok(()) => {
-                    self.last_saved_session = session;
-                }
-                Err(err) => {
-                    warn!(
-                        %err,
-                        path = %self.config.session_path.display(),
-                        "Failed to save session"
-                    );
-                }
-            }
+            self.session_writer.flush_now(Some(session.clone()));
+            self.last_saved_session = session;
+        }
+    }
+
+    pub(super) fn stage_session_background_write(&mut self, session: SavedSession) {
+        if let Ok(mut guard) = self.unsaved_session.lock() {
+            *guard = None;
+        }
+        if session.all_windows().is_empty() {
+            return;
+        }
+        if session != self.last_saved_session {
+            self.last_saved_session = session.clone();
+            self.session_writer
+                .spawn_background_write(session, &self.background_executor);
         }
     }
 
@@ -735,6 +842,24 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     );
     let settings_persistence = SettingsPersistence::new(config.settings_path.clone());
     let settings_persistence_for_app = settings_persistence.clone();
+    let session_writer = CoalescedBackgroundWriter::new(
+        session_path_after_run.clone(),
+        "session",
+        SavedSession::save_to_file,
+    );
+    let session_writer_for_app = session_writer.clone();
+    let favicons_writer = CoalescedBackgroundWriter::new(
+        favicons_path_after_run.clone(),
+        "favicon cache",
+        FaviconCache::save_to_file,
+    );
+    let favicons_writer_for_app = favicons_writer.clone();
+    let history_writer = CoalescedBackgroundWriter::new(
+        history_path_after_run.clone(),
+        "browsing history",
+        BrowsingHistory::save_to_file,
+    );
+    let history_writer_for_app = history_writer.clone();
 
     gpui_platform::application().run(move |cx: &mut App| {
         let background_test = is_background_test_mode();
@@ -763,6 +888,10 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             shared_downloads: shared_downloads_for_app.clone(),
             anonymous_downloads: anonymous_downloads.clone(),
             settings_persistence: settings_persistence_for_app.clone(),
+            background_executor: cx.background_executor().clone(),
+            session_writer: session_writer_for_app.clone(),
+            favicons_writer: favicons_writer_for_app.clone(),
+            history_writer: history_writer_for_app.clone(),
             pump_wake: pump_wake.clone(),
             ui_animation_boost_until: None,
             config: AppConfig {
@@ -789,14 +918,15 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
         }));
 
         let hub_for_close = hub.clone();
-        let favicons_path_for_close = favicons_cache_path(&config.session_path);
-        let history_path_for_close = history_file_path(&config.session_path);
         let downloads_path_for_close = downloads_file_path(&config.session_path);
         let quitting_for_close = quitting_for_app.clone();
         let unsaved_fav_for_close = unsaved_favicons_for_app.clone();
         let shared_history_for_close = shared_history_for_app.clone();
         let shared_downloads_for_close = shared_downloads_for_app.clone();
         let settings_persist_for_close = settings_persistence_for_app.clone();
+        let session_writer_for_close = session_writer_for_app.clone();
+        let favicons_writer_for_close = favicons_writer_for_app.clone();
+        let history_writer_for_close = history_writer_for_app.clone();
         cx.on_window_closed(move |cx, window_id| {
             let (removed, remaining_browser_windows, exiting_all, shared_engine) = {
                 let mut inner = hub_for_close.borrow_mut();
@@ -903,8 +1033,17 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
             );
             if remaining_browser_windows == 0 {
                 settings_persist_for_close.flush_now(None);
-                flush_unsaved_favicons_slot(&unsaved_fav_for_close, &favicons_path_for_close);
-                flush_shared_history_slot(&shared_history_for_close, &history_path_for_close);
+                session_writer_for_close.flush_now(None);
+                let pending_fav = unsaved_fav_for_close
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take());
+                favicons_writer_for_close.flush_now(pending_fav);
+                let pending_history = shared_history_for_close
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take_due_snapshot(Instant::now(), true));
+                history_writer_for_close.flush_now(pending_history);
                 flush_shared_downloads_slot(&shared_downloads_for_close, &downloads_path_for_close);
             }
             let quitting_flag = quitting_for_close.clone();
@@ -1343,9 +1482,22 @@ pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {
     });
 
     settings_persistence.flush_now(None);
-    flush_unsaved_session_slot(&unsaved_session, &session_path_after_run);
-    flush_unsaved_favicons_slot(&unsaved_favicons, &favicons_path_after_run);
-    flush_shared_history_slot(&shared_history, &history_path_after_run);
+    let pending_session = unsaved_session
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+        .filter(|s| !s.all_windows().is_empty());
+    session_writer.flush_now(pending_session);
+    let pending_favicons = unsaved_favicons
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    favicons_writer.flush_now(pending_favicons);
+    let pending_history = shared_history
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take_due_snapshot(Instant::now(), true));
+    history_writer.flush_now(pending_history);
     flush_shared_downloads_slot(&shared_downloads, &downloads_path_after_run);
     engine_rc.shutdown();
     if let Ok(mut guard) = shutdown_guard.lock() {

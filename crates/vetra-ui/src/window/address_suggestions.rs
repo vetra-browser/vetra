@@ -655,10 +655,7 @@ impl VetraWindow {
             .iter()
             .map(|item| match item {
                 AddressBarSuggestion::History(h) => {
-                    let favicon = self
-                        .favicon_cache
-                        .get(&h.url)
-                        .and_then(|bytes| decode_favicon_render_image(&bytes, cx));
+                    let favicon = self.resolve_cached_favicon_image(&h.url, cx);
                     AddressSuggestionRow {
                         url: h.url.clone(),
                         title: h.title.clone(),

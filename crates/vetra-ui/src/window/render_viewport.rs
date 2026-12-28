@@ -267,22 +267,45 @@ impl VetraWindow {
                 InternalPage::History => {
                     let now_ms = current_unix_ms();
                     let offset_min = local_utc_offset_minutes_for_unix_ms(now_ms);
+                    let day_bucket = local_day_bucket(now_ms, offset_min);
                     let search_query = self.history_search.input.text().to_string();
-                    let (total_entries_count, raw_groups) = self
-                        .shared_history
-                        .lock()
-                        .map(|g| {
-                            (
-                                g.history.len(),
-                                g.history.query_grouped(
-                                    &search_query,
-                                    now_ms,
-                                    offset_min,
-                                    self.settings.language,
-                                ),
-                            )
-                        })
-                        .unwrap_or((0, Vec::new()));
+                    let current_rev = self.shared_history.lock().map(|g| g.revision).unwrap_or(0);
+                    let cache_hit = self.history_query_cache.as_ref().is_some_and(|c| {
+                        c.revision == current_rev
+                            && c.local_day_bucket == day_bucket
+                            && c.language == self.settings.language
+                            && c.search_query == search_query
+                    });
+                    if !cache_hit {
+                        let (total_entries_count, groups) = self
+                            .shared_history
+                            .lock()
+                            .map(|g| {
+                                (
+                                    g.history.len(),
+                                    g.history.query_grouped(
+                                        &search_query,
+                                        now_ms,
+                                        offset_min,
+                                        self.settings.language,
+                                    ),
+                                )
+                            })
+                            .unwrap_or((0, Vec::new()));
+                        self.history_query_cache = Some(HistoryQueryCache {
+                            revision: current_rev,
+                            search_query: search_query.clone(),
+                            language: self.settings.language,
+                            local_day_bucket: day_bucket,
+                            total_entries_count,
+                            groups,
+                        });
+                    }
+                    let (total_entries_count, raw_groups): (usize, &[vetra_core::HistoryDayGroup]) =
+                        self.history_query_cache
+                            .as_ref()
+                            .map(|c| (c.total_entries_count, c.groups.as_slice()))
+                            .unwrap_or((0, &[]));
 
                     let total_matching: usize = raw_groups.iter().map(|g| g.entries.len()).sum();
                     let limit = self.history_visible_limit.max(HISTORY_PAGE_INITIAL_LIMIT);
@@ -310,26 +333,23 @@ impl VetraWindow {
                             &self.history_selected_ids,
                         );
                         let mut rows = Vec::with_capacity(take_n);
-                        for entry in grp.entries.into_iter().take(take_n) {
+                        for entry in grp.entries.iter().take(take_n) {
                             visible_ordered_ids.push(entry.id);
                             let dt = civil_datetime_from_unix_ms(entry.visited_at_ms, offset_min);
-                            let favicon = self
-                                .favicon_cache
-                                .get(&entry.url)
-                                .and_then(|bytes| decode_favicon_render_image(&bytes, cx));
+                            let favicon = self.resolve_cached_favicon_image(&entry.url, cx);
                             let selected = self.history_selected_ids.contains(&entry.id);
                             rows.push(HistoryEntryRowView {
                                 id: entry.id,
                                 time_text: format_wall_time(dt.hour, dt.minute),
-                                title: entry.title,
-                                url: entry.url,
+                                title: entry.title.clone(),
+                                url: entry.url.clone(),
                                 favicon,
                                 selected,
                             });
                         }
                         group_views.push(HistoryDayGroupView {
                             date: grp.date,
-                            heading: grp.heading,
+                            heading: grp.heading.clone(),
                             all_matching_ids,
                             check_state,
                             rows,
@@ -556,9 +576,7 @@ impl VetraWindow {
                         .chain(st.sites_settings_ui.added_empty_sites.iter())
                         .chain(st.sites_settings_ui.closing_sites.keys())
                         .filter_map(|origin| {
-                            self.favicon_cache
-                                .get(origin)
-                                .and_then(|bytes| decode_favicon_render_image(&bytes, cx))
+                            self.resolve_cached_favicon_image(origin, cx)
                                 .map(|img| (origin.clone(), img))
                         })
                         .collect();

@@ -58,17 +58,23 @@ impl FaviconCache {
         self.blobs.len()
     }
 
-    /// Looks up a cached PNG favicon for `url` (exact normalized URL first, then HTTP(S) origin fallback).
-    pub fn get(&self, url: &str) -> Option<Arc<[u8]>> {
+    /// Looks up a cached PNG favicon and its content hash for `url`
+    /// (exact normalized URL first, then HTTP(S) origin fallback).
+    pub fn get_with_hash(&self, url: &str) -> Option<(u128, Arc<[u8]>)> {
         if let Some(url_key) = normalize_favicon_url_key(url)
             && let Some(&(hash, _)) = self.by_url.get(&url_key)
             && let Some(blob) = self.blobs.get(&hash)
         {
-            return Some(Arc::clone(blob));
+            return Some((hash, Arc::clone(blob)));
         }
         let origin_key = url_origin_key(url)?;
         let &(hash, _) = self.by_origin.get(&origin_key)?;
-        self.blobs.get(&hash).cloned()
+        self.blobs.get(&hash).map(|blob| (hash, Arc::clone(blob)))
+    }
+
+    /// Looks up a cached PNG favicon for `url` (exact normalized URL first, then HTTP(S) origin fallback).
+    pub fn get(&self, url: &str) -> Option<Arc<[u8]>> {
+        self.get_with_hash(url).map(|(_, bytes)| bytes)
     }
 
     /// Inserts or updates the cached PNG favicon for `url` and its HTTP(S) origin.

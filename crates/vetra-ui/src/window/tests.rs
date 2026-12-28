@@ -5605,3 +5605,106 @@ fn address_inline_pills_fit_inside_address_input_and_freeze_closing_snapshot() {
     );
     assert_eq!(closing, (IconGlyph::ZoomIn, SharedString::from("110%")));
 }
+
+#[test]
+fn decoded_favicon_cache_reuses_decoded_entries_caches_failures_and_evicts_fifo() {
+    use super::DecodedFaviconCache;
+
+    let mut cache: DecodedFaviconCache<u32> = DecodedFaviconCache::with_capacity(2);
+    let mut decode_calls = 0usize;
+
+    let first = cache.get_or_insert_with(11, || {
+        decode_calls += 1;
+        Some(101)
+    });
+    assert_eq!(first, Some(101));
+    assert_eq!(decode_calls, 1);
+
+    // Cache hit must not re-invoke decoder.
+    let repeat = cache.get_or_insert_with(11, || {
+        decode_calls += 1;
+        Some(999)
+    });
+    assert_eq!(repeat, Some(101));
+    assert_eq!(decode_calls, 1);
+
+    // Failed decode (`None`) is also cached so corrupt bytes are not retried every frame.
+    let bad = cache.get_or_insert_with(22, || {
+        decode_calls += 1;
+        None
+    });
+    assert_eq!(bad, None);
+    let bad_repeat = cache.get_or_insert_with(22, || {
+        decode_calls += 1;
+        Some(202)
+    });
+    assert_eq!(bad_repeat, None);
+    assert_eq!(decode_calls, 2);
+
+    // Inserting a 3rd entry evicts oldest (11) while retaining 22.
+    let third = cache.get_or_insert_with(33, || {
+        decode_calls += 1;
+        Some(303)
+    });
+    assert_eq!(third, Some(303));
+    assert_eq!(decode_calls, 3);
+
+    let reloaded_first = cache.get_or_insert_with(11, || {
+        decode_calls += 1;
+        Some(111)
+    });
+    assert_eq!(reloaded_first, Some(111));
+    assert_eq!(decode_calls, 4);
+}
+
+#[test]
+fn local_day_bucket_rolls_over_at_local_midnight() {
+    use super::local_day_bucket;
+
+    // 2026-06-15 20:59:59 UTC in UTC+3 (+180 min) is 23:59:59 local time.
+    let just_before_midnight = 1_781_557_199_000i64;
+    let just_after_midnight = just_before_midnight + 2_000;
+    assert_eq!(
+        local_day_bucket(just_before_midnight, 180) + 1,
+        local_day_bucket(just_after_midnight, 180)
+    );
+    // In UTC+0 the same 2 seconds stay in the same day.
+    assert_eq!(
+        local_day_bucket(just_before_midnight, 0),
+        local_day_bucket(just_after_midnight, 0)
+    );
+}
+
+#[test]
+fn coalesced_background_writer_coalesces_staged_snapshots_and_flushes_latest() {
+    use super::CoalescedBackgroundWriter;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static WRITE_COUNT: AtomicUsize = AtomicUsize::new(0);
+    WRITE_COUNT.store(0, Ordering::SeqCst);
+
+    fn write_string(val: &String, path: &std::path::Path) -> std::io::Result<()> {
+        WRITE_COUNT.fetch_add(1, Ordering::SeqCst);
+        std::fs::write(path, val)
+    }
+
+    let dir = std::env::temp_dir().join(format!("vetra-coalesced-writer-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("out.txt");
+    let writer = CoalescedBackgroundWriter::new(path.clone(), "test", write_string);
+
+    assert!(writer.stage_for_background_write("first".to_string()));
+    assert!(
+        !writer.stage_for_background_write("second".to_string()),
+        "second staged write while armed must coalesce without spawning another worker"
+    );
+    writer.drain_pending_writes();
+    assert_eq!(WRITE_COUNT.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+
+    writer.flush_now(Some("final".to_string()));
+    assert_eq!(WRITE_COUNT.load(Ordering::SeqCst), 2);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "final");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

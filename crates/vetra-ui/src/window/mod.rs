@@ -252,14 +252,22 @@ impl SharedHistoryStore {
         self.dirty_since.get_or_insert(now);
     }
 
-    fn flush_if_due(&mut self, path: &Path, now: Instant, force: bool) {
+    fn take_due_snapshot(&mut self, now: Instant, force: bool) -> Option<BrowsingHistory> {
         if let Some(since) = self.dirty_since
             && (force || now.saturating_duration_since(since) >= SESSION_SAVE_DEBOUNCE)
         {
             self.dirty_since = None;
-            if let Err(err) = self.history.save_to_file(path) {
-                warn!(%err, path = %path.display(), "Failed to save browsing history");
-            }
+            Some(self.history.clone())
+        } else {
+            None
+        }
+    }
+
+    fn flush_if_due(&mut self, path: &Path, now: Instant, force: bool) {
+        if let Some(snapshot) = self.take_due_snapshot(now, force)
+            && let Err(err) = snapshot.save_to_file(path)
+        {
+            warn!(%err, path = %path.display(), "Failed to save browsing history");
         }
     }
 }
@@ -417,6 +425,65 @@ pub(super) fn detect_favicon_image_format(bytes: &[u8]) -> Option<ImageFormat> {
         }
     }
     None
+}
+
+const MAX_DECODED_FAVICON_CACHE: usize = 512;
+
+/// Bounded content-hash cache for decoded site favicons so hot `render()` paths
+/// (such as `vetra://history` and `vetra://settings`) never re-decode PNGs every frame.
+struct DecodedFaviconCache<T> {
+    entries: HashMap<u128, Option<T>>,
+    order: std::collections::VecDeque<u128>,
+    max_entries: usize,
+}
+
+impl<T> Default for DecodedFaviconCache<T> {
+    fn default() -> Self {
+        Self::with_capacity(MAX_DECODED_FAVICON_CACHE)
+    }
+}
+
+impl<T> DecodedFaviconCache<T> {
+    fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn get_or_insert_with(&mut self, hash: u128, decode: impl FnOnce() -> Option<T>) -> Option<T>
+    where
+        T: Clone,
+    {
+        if let Some(cached) = self.entries.get(&hash) {
+            return cached.clone();
+        }
+        let decoded = decode();
+        if self.entries.len() >= self.max_entries
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(hash);
+        self.entries.insert(hash, decoded.clone());
+        decoded
+    }
+}
+
+struct HistoryQueryCache {
+    revision: u64,
+    search_query: String,
+    language: Language,
+    local_day_bucket: i64,
+    total_entries_count: usize,
+    groups: Vec<vetra_core::HistoryDayGroup>,
+}
+
+fn local_day_bucket(unix_ms: i64, offset_min: i32) -> i64 {
+    unix_ms
+        .saturating_add(i64::from(offset_min).saturating_mul(60_000))
+        .div_euclid(86_400_000)
 }
 
 fn decode_favicon_render_image(favicon_bytes: &[u8], cx: &App) -> Option<Arc<RenderImage>> {
@@ -632,31 +699,6 @@ fn populate_initial_tabs(
         initial_urls,
         restored.as_ref(),
     )
-}
-
-fn flush_unsaved_session_slot(slot: &Mutex<Option<SavedSession>>, path: &Path) {
-    let pending = slot.lock().ok().and_then(|mut guard| guard.take());
-    if let Some(session) = pending
-        && !session.all_windows().is_empty()
-        && let Err(err) = session.save_to_file(path)
-    {
-        warn!(%err, path = %path.display(), "Failed to flush session on shutdown");
-    }
-}
-
-fn flush_unsaved_favicons_slot(slot: &Mutex<Option<FaviconCache>>, path: &Path) {
-    let pending = slot.lock().ok().and_then(|mut guard| guard.take());
-    if let Some(cache) = pending
-        && let Err(err) = cache.save_to_file(path)
-    {
-        warn!(%err, path = %path.display(), "Failed to flush favicon cache on shutdown");
-    }
-}
-
-fn flush_shared_history_slot(slot: &Mutex<SharedHistoryStore>, path: &Path) {
-    if let Ok(mut guard) = slot.lock() {
-        guard.flush_if_due(path, Instant::now(), true);
-    }
 }
 
 fn next_top_edge_state(
@@ -1187,7 +1229,8 @@ struct VetraWindow {
     failed_standalone_favicons: HashMap<String, Instant>,
     tab_audio_reveal: RefCell<HashMap<TabId, CollapseMotionState>>,
     favicon_cache: FaviconCache,
-    favicons_path: PathBuf,
+    decoded_favicon_cache: RefCell<DecodedFaviconCache<Arc<RenderImage>>>,
+    history_query_cache: Option<HistoryQueryCache>,
     favicons_dirty_since: Option<Instant>,
     unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
     fullscreen: FullscreenState,
@@ -1235,6 +1278,17 @@ pub(super) fn idle_unload_sweep_interval() -> Duration {
 }
 
 impl VetraWindow {
+    pub(super) fn resolve_cached_favicon_image(
+        &self,
+        url: &str,
+        cx: &App,
+    ) -> Option<Arc<RenderImage>> {
+        let (hash, bytes) = self.favicon_cache.get_with_hash(url)?;
+        self.decoded_favicon_cache
+            .borrow_mut()
+            .get_or_insert_with(hash, || decode_favicon_render_image(&bytes, cx))
+    }
+
     pub(super) fn ui_palette(&self) -> UiPalette {
         UiPalette::from_stylesheet_for_mode(&self.stylesheet, self.is_anonymous)
     }
@@ -1785,7 +1839,8 @@ impl VetraWindow {
             failed_standalone_favicons: HashMap::new(),
             tab_audio_reveal: RefCell::new(HashMap::new()),
             favicon_cache,
-            favicons_path,
+            decoded_favicon_cache: RefCell::new(DecodedFaviconCache::default()),
+            history_query_cache: None,
             favicons_dirty_since: None,
             unsaved_favicons,
             fullscreen: FullscreenState::default(),

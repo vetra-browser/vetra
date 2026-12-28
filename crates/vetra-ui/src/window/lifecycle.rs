@@ -1341,7 +1341,11 @@ impl VetraWindow {
             self.session_dirty_since = None;
             let mut hub = self.window_hub.borrow_mut();
             let agg = hub.aggregate_session();
-            hub.save_session_now(agg.clone());
+            if force {
+                hub.save_session_now(agg.clone());
+            } else {
+                hub.stage_session_background_write(agg.clone());
+            }
             self.last_saved_session = agg;
         }
     }
@@ -1367,24 +1371,40 @@ impl VetraWindow {
             if let Ok(mut guard) = self.unsaved_favicons.lock() {
                 *guard = None;
             }
-            if let Err(err) = self.favicon_cache.save_to_file(&self.favicons_path) {
-                warn!(
-                    %err,
-                    path = %self.favicons_path.display(),
-                    "Failed to save favicon cache"
-                );
+            let (writer, bg) = {
+                let hub = self.window_hub.borrow();
+                (hub.favicons_writer.clone(), hub.background_executor.clone())
+            };
+            let snapshot = self.favicon_cache.clone();
+            if force {
+                writer.flush_now(Some(snapshot));
+            } else {
+                writer.spawn_background_write(snapshot, &bg);
             }
         }
     }
 
     pub(super) fn sync_history_persistence(&mut self, now: Instant, force: bool) -> bool {
         let mut rev_changed = false;
-        if let Ok(mut guard) = self.shared_history.lock() {
+        let due_snapshot = if let Ok(mut guard) = self.shared_history.lock() {
             if guard.revision != self.observed_history_revision {
                 self.observed_history_revision = guard.revision;
                 rev_changed = true;
             }
-            guard.flush_if_due(&self.history_path, now, force);
+            guard.take_due_snapshot(now, force)
+        } else {
+            None
+        };
+        if let Some(snapshot) = due_snapshot {
+            let (writer, bg) = {
+                let hub = self.window_hub.borrow();
+                (hub.history_writer.clone(), hub.background_executor.clone())
+            };
+            if force {
+                writer.flush_now(Some(snapshot));
+            } else {
+                writer.spawn_background_write(snapshot, &bg);
+            }
         }
         rev_changed
             && self.state.active_tab().and_then(|t| t.internal_page())
