@@ -35,11 +35,15 @@ impl VetraWindow {
         self.close_confirm_opening = false;
         self.close_confirm_hwnd = 0;
         let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
+        let customize_bar_hwnd = self.customize_toolbar_bar_hwnd;
         let active_scrim = std::mem::replace(&mut self.close_confirm_scrim_hwnd, 0);
         let active_win = self.close_confirm_window.take();
         let (closing_win, closing_scrim) = self.take_closing_confirm_modal_parts();
 
         set_window_enabled(parent_hwnd_raw, true);
+        if customize_bar_hwnd != 0 {
+            set_window_enabled(customize_bar_hwnd, true);
+        }
         if active_scrim != 0 {
             destroy_dimming_scrim_hwnd(active_scrim);
         }
@@ -64,12 +68,16 @@ impl VetraWindow {
         self.close_confirm_opening = false;
         let closing_hwnd = std::mem::replace(&mut self.close_confirm_hwnd, 0);
         let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
+        let customize_bar_hwnd = self.customize_toolbar_bar_hwnd;
         let scrim_hwnd = std::mem::replace(&mut self.close_confirm_scrim_hwnd, 0);
         let Some(modal_handle) = self.close_confirm_window.take() else {
             if scrim_hwnd != 0 {
                 cx.foreground_executor()
                     .spawn(async move {
                         set_window_enabled(parent_hwnd_raw, true);
+                        if customize_bar_hwnd != 0 {
+                            set_window_enabled(customize_bar_hwnd, true);
+                        }
                         destroy_dimming_scrim_hwnd(scrim_hwnd);
                     })
                     .detach();
@@ -77,6 +85,9 @@ impl VetraWindow {
                 cx.foreground_executor()
                     .spawn(async move {
                         set_window_enabled(parent_hwnd_raw, true);
+                        if customize_bar_hwnd != 0 {
+                            set_window_enabled(customize_bar_hwnd, true);
+                        }
                     })
                     .detach();
             }
@@ -96,6 +107,9 @@ impl VetraWindow {
         if !should_animate {
             cx.spawn(async move |_, cx| {
                 set_window_enabled(parent_hwnd_raw, true);
+                if customize_bar_hwnd != 0 {
+                    set_window_enabled(customize_bar_hwnd, true);
+                }
                 if prev_closing_scrim != 0 {
                     destroy_dimming_scrim_hwnd(prev_closing_scrim);
                 }
@@ -153,8 +167,14 @@ impl VetraWindow {
 
             if started {
                 prepare_modal_exit_hwnds(parent_hwnd_raw, scrim_hwnd, popup_hwnd, bg_test);
+                if customize_bar_hwnd != 0 {
+                    set_window_enabled(customize_bar_hwnd, true);
+                }
             } else {
                 set_window_enabled(parent_hwnd_raw, true);
+                if customize_bar_hwnd != 0 {
+                    set_window_enabled(customize_bar_hwnd, true);
+                }
                 let leftover = scrim_cell.replace(0);
                 if leftover != 0 {
                     destroy_dimming_scrim_hwnd(leftover);
@@ -263,6 +283,7 @@ impl VetraWindow {
         self.bump_animation_pacing();
         let palette = self.ui_palette();
         let bg_test = is_background_test_mode();
+        let customize_bar_hwnd = self.customize_toolbar_bar_hwnd;
         // Always pass `focus: false` for `show: false` `WindowKind::PopUp` modals and never call
         // `Window::activate_window()`: `gpui_platform_windows 0.3` stores `WS_OVERLAPPED` work-area
         // bounds in `initial_placement` when `show: false` and applies `SetWindowPlacement` inside
@@ -340,6 +361,9 @@ impl VetraWindow {
                 show_and_focus_owned_modal_dialog_hwnd(popup_hwnd, bg_test);
                 if !bg_test {
                     set_window_enabled(parent_hwnd_raw, false);
+                    if customize_bar_hwnd != 0 {
+                        set_window_enabled(customize_bar_hwnd, false);
+                    }
                 }
                 let attached = this
                     .update(cx, |view, _| {
@@ -352,6 +376,9 @@ impl VetraWindow {
                     .is_ok();
                 if !attached {
                     set_window_enabled(parent_hwnd_raw, true);
+                    if customize_bar_hwnd != 0 {
+                        set_window_enabled(customize_bar_hwnd, true);
+                    }
                     destroy_dimming_scrim_hwnd(scrim_hwnd);
                     let _ = handle.update(cx, |_, win, _| {
                         remove_gpui_window_cleanly(win);

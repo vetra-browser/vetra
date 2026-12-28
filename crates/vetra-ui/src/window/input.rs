@@ -795,7 +795,7 @@ impl VetraWindow {
             return;
         }
         if key_canonical == "escape" && self.customize_toolbar_active {
-            self.set_customize_toolbar_active(false, cx);
+            self.cancel_customize_toolbar(cx);
             return;
         }
         if key_canonical == "escape" && self.tab_drag.is_some() {

@@ -388,7 +388,8 @@ type ToolbarDragCallback = Rc<dyn Fn(ToolbarItem, &mut App)>;
 /// Centered floating customization palette (`WindowKind::PopUp`) shown while toolbar
 /// customization mode is active. Displays repeatable items (such as `Spacer`) plus any
 /// unique items currently removed from toolbars, acts as a drop target for removing items,
-/// and provides `Reset` and `Done` actions without shifting the web page underneath.
+/// and provides `Reset to default`, `Cancel`, and `Done` actions without shifting the web
+/// page underneath.
 pub struct CustomizeToolbarBarView {
     focus_handle: FocusHandle,
     palette: UiPalette,
@@ -399,6 +400,7 @@ pub struct CustomizeToolbarBarView {
     drop_hover: bool,
     on_start_drag: ToolbarDragCallback,
     on_reset: Rc<dyn Fn(&mut App)>,
+    on_cancel: Rc<dyn Fn(&mut App)>,
     on_done: Rc<dyn Fn(&mut App)>,
 }
 
@@ -412,6 +414,7 @@ impl CustomizeToolbarBarView {
         menu_icon: MenuButtonIconConfig,
         on_start_drag: ToolbarDragCallback,
         on_reset: Rc<dyn Fn(&mut App)>,
+        on_cancel: Rc<dyn Fn(&mut App)>,
         on_done: Rc<dyn Fn(&mut App)>,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -426,6 +429,7 @@ impl CustomizeToolbarBarView {
             drop_hover: false,
             on_start_drag,
             on_reset,
+            on_cancel,
             on_done,
         }
     }
@@ -483,6 +487,7 @@ impl Render for CustomizeToolbarBarView {
         let p = self.palette;
         let strings = self.language.strings();
         let on_reset = self.on_reset.clone();
+        let on_cancel = self.on_cancel.clone();
         let on_done = self.on_done.clone();
         let drop_accent: gpui::Hsla = gpui::rgba(0x60a5faff).into();
 
@@ -497,7 +502,15 @@ impl Render for CustomizeToolbarBarView {
             }));
         }
 
-        let on_done_key = on_done.clone();
+        let on_cancel_key = on_cancel.clone();
+        let cancel_btn = Button::new("customize-toolbar-cancel", strings.toolbar_customize_cancel)
+            .palette(p)
+            .variant(ButtonVariant::Secondary)
+            .size(ButtonSize::Sm)
+            .on_click(cx.listener(move |_this, _, _window, cx| {
+                on_cancel(cx);
+            }));
+
         let done_btn = Button::new("customize-toolbar-done", strings.toolbar_customize_done)
             .palette(p)
             .primary()
@@ -653,7 +666,7 @@ impl Render for CustomizeToolbarBarView {
                         && !ks.modifiers.shift
                         && ks.key.eq_ignore_ascii_case("escape")
                     {
-                        on_done_key(cx);
+                        on_cancel_key(cx);
                         cx.stop_propagation();
                     }
                 }),
@@ -697,10 +710,18 @@ impl Render for CustomizeToolbarBarView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_end()
+                    .justify_between()
                     .gap(px(8.0))
                     .child(reset_btn)
-                    .child(done_btn),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(cancel_btn)
+                            .child(done_btn),
+                    ),
             )
     }
 }

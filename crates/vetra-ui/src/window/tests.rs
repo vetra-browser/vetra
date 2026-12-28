@@ -5099,6 +5099,81 @@ fn customize_parent_geometry_cache_detects_stationary_and_changed_frames() {
 }
 
 #[test]
+fn customize_toolbar_snapshot_reverts_only_customization_fields() {
+    use super::drag::CustomizeToolbarSnapshot;
+    use vetra_core::{
+        AppSettings, Language, MenuButtonIcon, TabAudioIconPosition, TabMinWidth, ToolbarItem,
+        WindowControlsSide,
+    };
+
+    let original = AppSettings {
+        tab_bar_items: vec![ToolbarItem::Menu, ToolbarItem::TabStrip],
+        url_bar_items: vec![ToolbarItem::Back, ToolbarItem::AddressBar],
+        tab_bar_above_url_bar: false,
+        window_controls_side: WindowControlsSide::Left,
+        menu_button_icon: MenuButtonIcon::Logo,
+        menu_button_logo_color: true,
+        menu_button_logo_chevron: false,
+        hide_back_when_empty: true,
+        hide_forward_when_empty: false,
+        auto_hide_tabs: true,
+        tab_min_width: TabMinWidth::Px(72),
+        tab_max_width_px: 260,
+        tab_audio_icon_position: TabAudioIconPosition::RightOfSiteIcon,
+        ..AppSettings::default()
+    };
+
+    let snapshot = CustomizeToolbarSnapshot::from_settings(&original);
+    let mut unchanged = original.clone();
+    assert!(!snapshot.apply_to(&mut unchanged));
+
+    let mut edited = original.clone();
+    edited.tab_bar_items = ToolbarItem::default_tab_bar_order();
+    edited.url_bar_items = ToolbarItem::default_order();
+    edited.tab_bar_above_url_bar = true;
+    edited.window_controls_side = WindowControlsSide::Right;
+    edited.menu_button_icon = MenuButtonIcon::Bars;
+    edited.menu_button_logo_color = false;
+    edited.menu_button_logo_chevron = true;
+    edited.hide_back_when_empty = false;
+    edited.hide_forward_when_empty = true;
+    edited.auto_hide_tabs = false;
+    edited.tab_min_width = TabMinWidth::Auto;
+    edited.tab_max_width_px = 240;
+    edited.tab_audio_icon_position = TabAudioIconPosition::LeftOfCloseButton;
+    // Unrelated settings must stay intact when canceling customization.
+    edited.language = Language::Russian;
+
+    assert!(snapshot.apply_to(&mut edited));
+    assert_eq!(edited.tab_bar_items, original.tab_bar_items);
+    assert_eq!(edited.url_bar_items, original.url_bar_items);
+    assert_eq!(edited.tab_bar_above_url_bar, original.tab_bar_above_url_bar);
+    assert_eq!(edited.window_controls_side, original.window_controls_side);
+    assert_eq!(edited.menu_button_icon, original.menu_button_icon);
+    assert_eq!(
+        edited.menu_button_logo_color,
+        original.menu_button_logo_color
+    );
+    assert_eq!(
+        edited.menu_button_logo_chevron,
+        original.menu_button_logo_chevron
+    );
+    assert_eq!(edited.hide_back_when_empty, original.hide_back_when_empty);
+    assert_eq!(
+        edited.hide_forward_when_empty,
+        original.hide_forward_when_empty
+    );
+    assert_eq!(edited.auto_hide_tabs, original.auto_hide_tabs);
+    assert_eq!(edited.tab_min_width, original.tab_min_width);
+    assert_eq!(edited.tab_max_width_px, original.tab_max_width_px);
+    assert_eq!(
+        edited.tab_audio_icon_position,
+        original.tab_audio_icon_position
+    );
+    assert_eq!(edited.language, Language::Russian);
+}
+
+#[test]
 fn pump_frame_pacing_boosts_during_active_animations_and_relaxes_when_idle() {
     use super::{
         FAST_ANIMATION_PUMP_INTERVAL, IDLE_PUMP_INTERVAL, UI_ANIMATION_BOOST_HOLD,

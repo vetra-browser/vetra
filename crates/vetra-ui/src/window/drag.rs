@@ -1,5 +1,75 @@
 use super::*;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CustomizeToolbarSnapshot {
+    pub(super) tab_bar_items: Vec<ToolbarItem>,
+    pub(super) url_bar_items: Vec<ToolbarItem>,
+    pub(super) tab_bar_above_url_bar: bool,
+    pub(super) window_controls_side: WindowControlsSide,
+    pub(super) menu_button_icon: vetra_core::MenuButtonIcon,
+    pub(super) menu_button_logo_color: bool,
+    pub(super) menu_button_logo_chevron: bool,
+    pub(super) hide_back_when_empty: bool,
+    pub(super) hide_forward_when_empty: bool,
+    pub(super) auto_hide_tabs: bool,
+    pub(super) tab_min_width: vetra_core::TabMinWidth,
+    pub(super) tab_max_width_px: u16,
+    pub(super) tab_audio_icon_position: vetra_core::TabAudioIconPosition,
+}
+
+impl CustomizeToolbarSnapshot {
+    pub(super) fn from_settings(settings: &AppSettings) -> Self {
+        Self {
+            tab_bar_items: settings.tab_bar_items.clone(),
+            url_bar_items: settings.url_bar_items.clone(),
+            tab_bar_above_url_bar: settings.tab_bar_above_url_bar,
+            window_controls_side: settings.window_controls_side,
+            menu_button_icon: settings.menu_button_icon,
+            menu_button_logo_color: settings.menu_button_logo_color,
+            menu_button_logo_chevron: settings.menu_button_logo_chevron,
+            hide_back_when_empty: settings.hide_back_when_empty,
+            hide_forward_when_empty: settings.hide_forward_when_empty,
+            auto_hide_tabs: settings.auto_hide_tabs,
+            tab_min_width: settings.tab_min_width,
+            tab_max_width_px: settings.tab_max_width_px,
+            tab_audio_icon_position: settings.tab_audio_icon_position,
+        }
+    }
+
+    pub(super) fn apply_to(&self, settings: &mut AppSettings) -> bool {
+        let changed = settings.tab_bar_items != self.tab_bar_items
+            || settings.url_bar_items != self.url_bar_items
+            || settings.tab_bar_above_url_bar != self.tab_bar_above_url_bar
+            || settings.window_controls_side != self.window_controls_side
+            || settings.menu_button_icon != self.menu_button_icon
+            || settings.menu_button_logo_color != self.menu_button_logo_color
+            || settings.menu_button_logo_chevron != self.menu_button_logo_chevron
+            || settings.hide_back_when_empty != self.hide_back_when_empty
+            || settings.hide_forward_when_empty != self.hide_forward_when_empty
+            || settings.auto_hide_tabs != self.auto_hide_tabs
+            || settings.tab_min_width != self.tab_min_width
+            || settings.tab_max_width_px != self.tab_max_width_px
+            || settings.tab_audio_icon_position != self.tab_audio_icon_position;
+        if !changed {
+            return false;
+        }
+        settings.tab_bar_items = self.tab_bar_items.clone();
+        settings.url_bar_items = self.url_bar_items.clone();
+        settings.tab_bar_above_url_bar = self.tab_bar_above_url_bar;
+        settings.window_controls_side = self.window_controls_side;
+        settings.menu_button_icon = self.menu_button_icon;
+        settings.menu_button_logo_color = self.menu_button_logo_color;
+        settings.menu_button_logo_chevron = self.menu_button_logo_chevron;
+        settings.hide_back_when_empty = self.hide_back_when_empty;
+        settings.hide_forward_when_empty = self.hide_forward_when_empty;
+        settings.auto_hide_tabs = self.auto_hide_tabs;
+        settings.tab_min_width = self.tab_min_width;
+        settings.tab_max_width_px = self.tab_max_width_px;
+        settings.tab_audio_icon_position = self.tab_audio_icon_position;
+        true
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CustomizeParentGeometryKey {
     origin_x_bits: u32,
@@ -59,6 +129,8 @@ impl VetraWindow {
         self.hide_drag_ghost(cx);
         if active {
             self.customize_toolbar_started_at = Some(Instant::now());
+            self.customize_toolbar_snapshot =
+                Some(CustomizeToolbarSnapshot::from_settings(&self.settings));
             self.bump_animation_pacing();
             if self.settings.auto_hide_tabs {
                 self.state.set_panel_visible("tab-bar", true);
@@ -70,6 +142,7 @@ impl VetraWindow {
             let _ = self.engine.focus_host();
         } else {
             self.customize_toolbar_started_at = None;
+            self.customize_toolbar_snapshot = None;
             self.widget_popover.pending_open_target = None;
             self.close_widget_popover(false, cx);
             self.close_customize_toolbar_bar(cx);
@@ -1266,6 +1339,9 @@ impl VetraWindow {
         }
 
         if let Some(existing) = self.customize_toolbar_bar_window {
+            if self.close_confirm_window.is_some() || self.close_confirm_opening {
+                return;
+            }
             if scrim_moved || self.customize_toolbar_bar_last_anchor != Some(anchor) {
                 self.customize_toolbar_bar_last_anchor = Some(anchor);
                 let handle = existing;
@@ -1305,6 +1381,7 @@ impl VetraWindow {
         let language = self.settings.language;
         let is_default_order = is_toolbar_layout_default(&self.settings);
 
+        let main_window_handle = Window::window_handle(window).downcast::<VetraWindow>();
         let weak_drag = cx.entity().downgrade();
         let on_start_drag = Rc::new(move |item: ToolbarItem, app: &mut App| {
             let weak = weak_drag.clone();
@@ -1315,12 +1392,23 @@ impl VetraWindow {
             })
             .detach();
         });
-        let weak_reset = cx.entity().downgrade();
         let on_reset = Rc::new(move |app: &mut App| {
-            let weak = weak_reset.clone();
+            let Some(main_handle) = main_window_handle else {
+                return;
+            };
+            app.spawn(async move |cx| {
+                let _ = main_handle.update(cx, |this, win, cx| {
+                    this.request_reset_toolbar_items(win, cx);
+                });
+            })
+            .detach();
+        });
+        let weak_cancel = cx.entity().downgrade();
+        let on_cancel = Rc::new(move |app: &mut App| {
+            let weak = weak_cancel.clone();
             app.spawn(async move |cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.reset_toolbar_items(cx);
+                    this.cancel_customize_toolbar(cx);
                 });
             })
             .detach();
@@ -1357,6 +1445,7 @@ impl VetraWindow {
                                 menu_icon,
                                 on_start_drag,
                                 on_reset,
+                                on_cancel,
                                 on_done,
                                 win,
                                 cx,
@@ -1410,6 +1499,39 @@ impl VetraWindow {
             }
         })
         .detach();
+    }
+
+    pub(super) fn cancel_customize_toolbar(&mut self, cx: &mut Context<Self>) {
+        if let Some(snapshot) = self.customize_toolbar_snapshot.take() {
+            let mut next = self.settings.clone();
+            if snapshot.apply_to(&mut next) {
+                self.apply_loaded_settings(next, cx);
+                self.persist_and_sync_settings(cx);
+            }
+        }
+        self.set_customize_toolbar_active(false, cx);
+    }
+
+    pub(super) fn request_reset_toolbar_items(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_toolbar_layout_default(&self.settings) {
+            return;
+        }
+        let s = self.settings.language.strings();
+        self.open_single_danger_confirm_dialog(
+            "reset-toolbar-confirm-dialog",
+            s.toolbar_customize_reset_confirm_title,
+            s.toolbar_customize_reset_confirm_message,
+            "reset-toolbar-confirm-cancel",
+            "reset-toolbar-confirm-ok",
+            s.toolbar_customize_reset_confirm_action,
+            |this, cx| this.reset_toolbar_items(cx),
+            window,
+            cx,
+        );
     }
 
     pub(super) fn reset_toolbar_items(&mut self, cx: &mut Context<Self>) {
