@@ -1244,3 +1244,51 @@ pub(crate) fn sync_fullscreen_toast_hwnd(
         );
     }
 }
+
+pub(crate) fn is_app_foreground_on_current_thread() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+        unsafe { !GetActiveWindow().is_null() }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+pub(crate) fn show_owned_tab_modal_dialog_hwnd(
+    hwnd_raw: usize,
+    focus: bool,
+    background_test: bool,
+) {
+    if focus {
+        show_and_focus_owned_modal_dialog_hwnd(hwnd_raw, background_test);
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    if !background_test && hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HWND_TOP, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+            SetWindowPos,
+        };
+
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = UpdateWindow(hwnd);
+            }
+        }
+    }
+}

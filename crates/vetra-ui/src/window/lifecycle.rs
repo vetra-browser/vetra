@@ -262,19 +262,11 @@ impl VetraWindow {
                             this.apply_window_fullscreen_now(pending, false, win, cx);
                         }
                         if desired && this.is_fullscreen() {
-                            #[cfg(target_os = "windows")]
-                            {
-                                cx.foreground_executor()
-                                    .spawn(async move {
-                                        if hwnd_raw != 0 {
-                                            notify_windows_taskbar_fullscreen(
-                                                hwnd_raw as windows_sys::Win32::Foundation::HWND,
-                                                true,
-                                            );
-                                        }
-                                    })
-                                    .detach();
-                            }
+                            cx.foreground_executor()
+                                .spawn(async move {
+                                    notify_windows_taskbar_fullscreen(hwnd_raw, true);
+                                })
+                                .detach();
                             let is_content_fs = this
                                 .fullscreen
                                 .is_tab_content_fullscreen(this.active_web_tab_id());

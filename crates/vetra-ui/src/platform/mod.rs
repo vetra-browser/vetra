@@ -3,6 +3,7 @@ mod file_dialog;
 mod input;
 mod popups;
 mod scrim;
+mod time;
 mod window;
 
 pub(crate) use clipboard::write_image_to_clipboard;
@@ -23,9 +24,10 @@ pub(crate) use popups::{
     configure_drag_ghost_hwnd, configure_frameless_popup_menu_hwnd_hidden,
     configure_owned_floating_panel_hwnd, configure_owned_floating_panel_hwnd_hidden,
     configure_owned_modal_dialog_hwnd, focus_owned_modal_dialog_hwnd, hide_drag_ghost_hwnd,
-    make_popup_hwnd_clickthrough, move_drag_ghost_hwnd, quiesce_removed_gpui_hwnd,
-    remove_gpui_window_cleanly, resize_popup_hwnd, restore_interactive_popup_hwnd_raw,
-    show_and_focus_owned_modal_dialog_hwnd, show_noactivate_popup_hwnd, sync_fullscreen_toast_hwnd,
+    is_app_foreground_on_current_thread, make_popup_hwnd_clickthrough, move_drag_ghost_hwnd,
+    quiesce_removed_gpui_hwnd, remove_gpui_window_cleanly, resize_popup_hwnd,
+    restore_interactive_popup_hwnd_raw, show_and_focus_owned_modal_dialog_hwnd,
+    show_noactivate_popup_hwnd, show_owned_tab_modal_dialog_hwnd, sync_fullscreen_toast_hwnd,
     sync_popup_hwnd_rect, was_menu_recently_closed,
 };
 pub(crate) use scrim::{
@@ -40,23 +42,21 @@ pub(crate) use scrim::{
     compute_modal_scrim_geometry, fill_rounded_scrim_premultiplied_bgra,
     set_dimming_scrim_passthrough,
 };
+pub(crate) use time::local_utc_offset_minutes_for_unix_ms;
 pub(crate) use window::{
     HighResTimerGuard, SavedWin32Placement, activate_browser_window,
     apply_anonymous_window_privacy, apply_background_test_window_fullscreen,
     apply_hidden_test_window_bounds, apply_window_z_order, bring_restarted_window_to_front,
     ensure_initial_window_maximized, ensure_initial_window_minimized,
-    finalize_win32_fullscreen_transition, find_visible_dock_target_hwnd, flush_window_paint_now,
-    get_window_client_origin_offset_px, get_window_outer_rect_px, hide_window_immediately_for_exit,
-    is_hwnd_minimized, move_window_pos_no_resize, query_hwnd_minimized_state, raise_window_below,
-    raw_window_hwnd_usize, request_system_window_move, restore_maximized_window_for_drag,
-    set_window_cloaked, set_window_enabled, show_initial_window_at_z_order,
-    show_window_in_background_test_mode, sort_hwnds_by_z_order, spawn_detached_restart,
-    update_non_minimized_windows, window_controls_rect_contains_point,
-};
-#[cfg(target_os = "windows")]
-pub(crate) use window::{
-    ensure_window_controls_diag_hook, notify_windows_taskbar_fullscreen,
-    update_window_controls_hit_rect,
+    ensure_window_controls_diag_hook, finalize_win32_fullscreen_transition,
+    find_visible_dock_target_hwnd, flush_window_paint_now, get_window_client_origin_offset_px,
+    get_window_outer_rect_px, hide_window_immediately_for_exit, is_hwnd_minimized,
+    move_window_pos_no_resize, notify_windows_taskbar_fullscreen, query_hwnd_minimized_state,
+    raise_window_below, raw_window_hwnd_usize, request_system_window_move,
+    restore_maximized_window_for_drag, set_window_cloaked, set_window_enabled,
+    show_initial_window_at_z_order, show_window_in_background_test_mode, sort_hwnds_by_z_order,
+    spawn_detached_restart, update_non_minimized_windows, update_window_controls_hit_rect,
+    window_controls_rect_contains_point,
 };
 
 pub(crate) fn is_background_test_mode() -> bool {

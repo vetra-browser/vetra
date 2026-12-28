@@ -2008,16 +2008,13 @@ impl Render for VetraWindow {
                     url_h
                 };
                 let side = self.settings.window_controls_side;
-                #[cfg(target_os = "windows")]
-                {
-                    let sf = window.scale_factor();
-                    update_window_controls_hit_rect(
-                        !visual_fullscreen && !self.customize_toolbar_active,
-                        controls_h.max(24.0) * sf,
-                        WINDOW_CONTROL_BTN_WIDTH_PX * sf,
-                        side == WindowControlsSide::Left,
-                    );
-                }
+                let sf = window.scale_factor();
+                update_window_controls_hit_rect(
+                    !visual_fullscreen && !self.customize_toolbar_active,
+                    controls_h.max(24.0) * sf,
+                    WINDOW_CONTROL_BTN_WIDTH_PX * sf,
+                    side == WindowControlsSide::Left,
+                );
                 let controls_pulse = if self.customize_toolbar_active {
                     let elapsed = self
                         .customize_toolbar_started_at
@@ -2067,7 +2064,6 @@ impl Render for VetraWindow {
                     cx,
                 )));
             } else {
-                #[cfg(target_os = "windows")]
                 update_window_controls_hit_rect(false, 0.0, 0.0, false);
             }
             if !self.toolbar_fade_ghosts.is_empty() {

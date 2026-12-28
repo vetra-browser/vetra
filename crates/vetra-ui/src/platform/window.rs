@@ -25,8 +25,23 @@ pub(crate) struct SavedWin32Placement {
     height: i32,
 }
 
+pub(crate) fn notify_windows_taskbar_fullscreen(hwnd_raw: usize, fullscreen: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
+        notify_windows_taskbar_fullscreen_hwnd(hwnd, fullscreen);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, fullscreen);
+    }
+}
+
 #[cfg(target_os = "windows")]
-pub(crate) fn notify_windows_taskbar_fullscreen(
+fn notify_windows_taskbar_fullscreen_hwnd(
     hwnd: windows_sys::Win32::Foundation::HWND,
     fullscreen: bool,
 ) {
@@ -191,7 +206,7 @@ pub(crate) fn finalize_win32_fullscreen_transition(
                 }
             }
             if notify_taskbar {
-                notify_windows_taskbar_fullscreen(hwnd, fullscreen);
+                notify_windows_taskbar_fullscreen_hwnd(hwnd, fullscreen);
             }
         }
     }
@@ -1469,17 +1484,23 @@ pub(crate) fn request_system_window_move(hwnd_raw: usize, window: &Window) {
     }
 }
 
-#[cfg(target_os = "windows")]
 pub(crate) fn update_window_controls_hit_rect(
     active: bool,
     height_px: f32,
     btn_width_px: f32,
     on_left: bool,
 ) {
-    WIN_CTRL_ACTIVE.store(active, Ordering::Relaxed);
-    WIN_CTRL_HEIGHT_PX.store(height_px.round().max(0.0) as i32, Ordering::Relaxed);
-    WIN_CTRL_BTN_WIDTH_PX.store(btn_width_px.round().max(0.0) as i32, Ordering::Relaxed);
-    WIN_CTRL_ON_LEFT.store(on_left, Ordering::Relaxed);
+    #[cfg(target_os = "windows")]
+    {
+        WIN_CTRL_ACTIVE.store(active, Ordering::Relaxed);
+        WIN_CTRL_HEIGHT_PX.store(height_px.round().max(0.0) as i32, Ordering::Relaxed);
+        WIN_CTRL_BTN_WIDTH_PX.store(btn_width_px.round().max(0.0) as i32, Ordering::Relaxed);
+        WIN_CTRL_ON_LEFT.store(on_left, Ordering::Relaxed);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (active, height_px, btn_width_px, on_left);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1775,6 +1796,9 @@ unsafe extern "system" fn window_controls_diag_wndproc(
     }
     ret
 }
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn ensure_window_controls_diag_hook(_hwnd_raw: usize) {}
 
 #[cfg(target_os = "windows")]
 pub(crate) fn ensure_window_controls_diag_hook(hwnd_raw: usize) {
