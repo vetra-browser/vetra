@@ -318,7 +318,8 @@ fn tab_context_menu_unloads_active_tab_to_placeholder_reloads_and_respects_auto_
             session.is_running(),
             "vetra exited prematurely before CEF child HWND appeared"
         );
-        if session.stdout().contains("GPUI window opened") {
+        let out = session.stdout();
+        if out.contains("GPUI window opened") && out.contains("loading=false") {
             let parent = find_live_gpui_window_hwnd(pid);
             if !find_cef_widget_child_hwnd(parent).is_null() {
                 gpui_hwnd = parent;
@@ -534,7 +535,8 @@ fn main_menu_exit_item_saves_session_and_closes_browser_cleanly() {
             session.is_running(),
             "vetra exited prematurely before CEF child HWND appeared"
         );
-        if session.stdout().contains("GPUI window opened") {
+        let out = session.stdout();
+        if out.contains("GPUI window opened") && out.contains("loading=false") {
             let parent = find_live_gpui_window_hwnd(pid);
             let cef_child = find_cef_widget_child_hwnd(parent);
             if !cef_child.is_null() {
