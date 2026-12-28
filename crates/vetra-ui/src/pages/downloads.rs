@@ -495,15 +495,26 @@ pub fn render_downloads_page(
                     );
                 }
                 DownloadState::Canceled | DownloadState::Interrupted => {
-                    row_actions = row_actions
-                        .child(
+                    if state == DownloadState::Interrupted && record.can_resume {
+                        row_actions = row_actions.child(
+                            IconButton::new(("dl-page-resume", id.0), IconGlyph::Play)
+                                .box_size(32.0)
+                                .icon_size(15.0)
+                                .palette(palette)
+                                .tooltip(s.downloads_action_resume)
+                                .on_click(move |_, w, cx| on_resume(&id, w, cx)),
+                        );
+                    } else {
+                        row_actions = row_actions.child(
                             IconButton::new(("dl-page-retry", id.0), IconGlyph::RotateCw)
                                 .box_size(32.0)
                                 .icon_size(15.0)
                                 .palette(palette)
                                 .tooltip(s.downloads_action_retry)
                                 .on_click(move |_, w, cx| on_retry(&id, w, cx)),
-                        )
+                        );
+                    }
+                    row_actions = row_actions
                         .when(
                             !record.url.is_empty() || !record.original_url.is_empty(),
                             |r| {

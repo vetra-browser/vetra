@@ -983,6 +983,7 @@ fn downloads_page_renders_and_dispatches_filter_header_and_card_actions(
                 None
             },
             opened_or_acknowledged: false,
+            can_resume: state == DownloadState::Paused,
         }
     }
 
@@ -1079,6 +1080,11 @@ fn downloads_page_renders_and_dispatches_filter_header_and_card_actions(
     let cp = copied.clone();
     let rm = removed.clone();
 
+    let mut interrupted_resumable =
+        make_record(5, "interrupted-live.tar", DownloadState::Interrupted);
+    interrupted_resumable.can_resume = true;
+    let interrupted_persisted = make_record(6, "interrupted-old.tar", DownloadState::Interrupted);
+
     let (_view, vcx) = cx.add_window_view(move |_w, _cx| DownloadsPageHarness {
         filter: DownloadFilter::All,
         entries: vec![
@@ -1086,6 +1092,8 @@ fn downloads_page_renders_and_dispatches_filter_header_and_card_actions(
             make_record(2, "paused.iso", DownloadState::Paused),
             make_record(3, "canceled.bin", DownloadState::Canceled),
             make_record(4, "done.pdf", DownloadState::Completed),
+            interrupted_resumable,
+            interrupted_persisted,
         ],
         opened_folder: of,
         cleared: cl,
@@ -1104,6 +1112,9 @@ fn downloads_page_renders_and_dispatches_filter_header_and_card_actions(
     vcx.simulate_resize(size(px(960.0), px(900.0)));
     vcx.run_until_parked();
 
+    assert!(vcx.debug_bounds("dl-page-retry:5").is_none());
+    assert!(vcx.debug_bounds("dl-page-resume:6").is_none());
+
     for sel in [
         "downloads-open-folder-btn",
         "downloads-clear-finished-btn",
@@ -1115,6 +1126,8 @@ fn downloads_page_renders_and_dispatches_filter_header_and_card_actions(
         "dl-page-retry:3",
         "dl-page-copy:4",
         "dl-page-remove:4",
+        "dl-page-resume:5",
+        "dl-page-retry:6",
     ] {
         let bounds = vcx
             .debug_bounds(sel)
@@ -1131,8 +1144,8 @@ fn downloads_page_renders_and_dispatches_filter_header_and_card_actions(
     );
     assert_eq!(*paused.borrow(), vec![DownloadId(1)]);
     assert_eq!(*canceled.borrow(), vec![DownloadId(1)]);
-    assert_eq!(*resumed.borrow(), vec![DownloadId(2)]);
-    assert_eq!(*retried.borrow(), vec![DownloadId(3)]);
+    assert_eq!(*resumed.borrow(), vec![DownloadId(2), DownloadId(5)]);
+    assert_eq!(*retried.borrow(), vec![DownloadId(3), DownloadId(6)]);
     assert_eq!(*copied.borrow(), vec![DownloadId(4)]);
     assert_eq!(*removed.borrow(), vec![DownloadId(4)]);
 }

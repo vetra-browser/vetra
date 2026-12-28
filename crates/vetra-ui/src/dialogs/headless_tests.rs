@@ -58,6 +58,7 @@ fn sample_download(id: u64, filename: &str, state: DownloadState) -> DownloadRec
             None
         },
         opened_or_acknowledged: false,
+        can_resume: state == DownloadState::Paused,
     }
 }
 
@@ -421,10 +422,18 @@ fn downloads_popup_actions_dispatch_for_all_download_states(cx: &mut TestAppCont
     let cleared = Rc::new(Cell::new(0usize));
     let opened_all = Rc::new(Cell::new(0usize));
 
+    let mut interrupted_resumable =
+        sample_download(4, "interrupted-live.tar", DownloadState::Interrupted);
+    interrupted_resumable.can_resume = true;
+    let interrupted_persisted =
+        sample_download(5, "interrupted-old.tar", DownloadState::Interrupted);
+
     let entries = vec![
         sample_download(1, "active.zip", DownloadState::InProgress),
         sample_download(2, "paused.iso", DownloadState::Paused),
         sample_download(3, "canceled.bin", DownloadState::Canceled),
+        interrupted_resumable,
+        interrupted_persisted,
     ];
     let h = downloads_popup_height(entries.len());
 
@@ -468,6 +477,9 @@ fn downloads_popup_actions_dispatch_for_all_download_states(cx: &mut TestAppCont
     vcx.simulate_resize(size(px(DOWNLOADS_POPUP_WIDTH_PX), px(h)));
     vcx.run_until_parked();
 
+    assert!(vcx.debug_bounds("dl-popup-retry:4").is_none());
+    assert!(vcx.debug_bounds("dl-popup-resume:5").is_none());
+
     click_selector(vcx, "dl-popup-open-folder");
     click_selector(vcx, "dl-popup-clear-finished");
     click_selector(vcx, "dl-popup-pause:1");
@@ -475,14 +487,16 @@ fn downloads_popup_actions_dispatch_for_all_download_states(cx: &mut TestAppCont
     click_selector(vcx, "dl-popup-resume:2");
     click_selector(vcx, "dl-popup-retry:3");
     click_selector(vcx, "dl-popup-remove:3");
+    click_selector(vcx, "dl-popup-resume:4");
+    click_selector(vcx, "dl-popup-retry:5");
     click_selector(vcx, "dl-popup-all-downloads");
 
     assert_eq!(opened_folder.get(), 1);
     assert_eq!(cleared.get(), 1);
     assert_eq!(*paused.borrow(), vec![DownloadId(1)]);
     assert_eq!(*canceled.borrow(), vec![DownloadId(1)]);
-    assert_eq!(*resumed.borrow(), vec![DownloadId(2)]);
-    assert_eq!(*retried.borrow(), vec![DownloadId(3)]);
+    assert_eq!(*resumed.borrow(), vec![DownloadId(2), DownloadId(4)]);
+    assert_eq!(*retried.borrow(), vec![DownloadId(3), DownloadId(5)]);
     assert_eq!(*removed.borrow(), vec![DownloadId(3)]);
     assert_eq!(opened_all.get(), 1);
 }

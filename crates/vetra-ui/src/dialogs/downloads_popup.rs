@@ -99,7 +99,26 @@ pub fn format_download_subtitle(record: &DownloadRecord, language: Language) -> 
             }
         }
         DownloadState::Canceled => s.downloads_status_canceled.to_string(),
-        DownloadState::Interrupted => s.downloads_status_interrupted.to_string(),
+        DownloadState::Interrupted => {
+            if record.can_resume && record.received_bytes > 0 {
+                if record.total_bytes > 0 {
+                    format!(
+                        "{} · {} / {}",
+                        s.downloads_status_interrupted,
+                        format_byte_size(record.received_bytes, language),
+                        format_byte_size(record.total_bytes, language)
+                    )
+                } else {
+                    format!(
+                        "{} · {}",
+                        s.downloads_status_interrupted,
+                        format_byte_size(record.received_bytes, language)
+                    )
+                }
+            } else {
+                s.downloads_status_interrupted.to_string()
+            }
+        }
     }
 }
 
@@ -400,24 +419,34 @@ impl Render for DownloadsPopupView {
                     );
                 }
                 DownloadState::Canceled | DownloadState::Interrupted => {
-                    actions = actions
-                        .child(
+                    if state == DownloadState::Interrupted && record.can_resume {
+                        actions = actions.child(
+                            IconButton::new(("dl-popup-resume", id.0), IconGlyph::Play)
+                                .box_size(26.0)
+                                .icon_size(13.0)
+                                .palette(p)
+                                .tooltip(s.downloads_action_resume)
+                                .on_click(move |_, _, cx| on_resume(id, cx)),
+                        );
+                    } else {
+                        actions = actions.child(
                             IconButton::new(("dl-popup-retry", id.0), IconGlyph::RotateCw)
                                 .box_size(26.0)
                                 .icon_size(13.0)
                                 .palette(p)
                                 .tooltip(s.downloads_action_retry)
                                 .on_click(move |_, _, cx| on_retry(id, cx)),
-                        )
-                        .child(
-                            IconButton::new(("dl-popup-remove", id.0), IconGlyph::Trash2)
-                                .box_size(26.0)
-                                .icon_size(13.0)
-                                .danger_on_hover()
-                                .palette(p)
-                                .tooltip(s.downloads_action_remove)
-                                .on_click(move |_, _, cx| on_remove(id, cx)),
                         );
+                    }
+                    actions = actions.child(
+                        IconButton::new(("dl-popup-remove", id.0), IconGlyph::Trash2)
+                            .box_size(26.0)
+                            .icon_size(13.0)
+                            .danger_on_hover()
+                            .palette(p)
+                            .tooltip(s.downloads_action_remove)
+                            .on_click(move |_, _, cx| on_remove(id, cx)),
+                    );
                 }
             }
 

@@ -104,9 +104,10 @@ impl SharedDownloadsStore {
             started_at_ms,
             finished_at_ms,
             opened_or_acknowledged,
+            can_resume: ev.can_resume,
         });
 
-        if ev.state.is_finished() {
+        if ev.state.is_finished() && !ev.can_resume {
             self.cef_to_id.remove(&ev.cef_download_id);
             self.id_to_cef.remove(&id);
         }
@@ -126,24 +127,39 @@ impl SharedDownloadsStore {
         self.history.mark_opened_or_acknowledged(id)
     }
 
-    pub(super) fn remove(&mut self, id: DownloadId) -> bool {
-        if let Some(cef_id) = self.id_to_cef.remove(&id) {
+    pub(super) fn remove(&mut self, id: DownloadId) -> (bool, Option<u32>) {
+        let cef_id = self.id_to_cef.remove(&id);
+        if let Some(cef_id) = cef_id {
             self.cef_to_id.remove(&cef_id);
         }
         if self.history.remove(id).is_some() {
             self.dirty = true;
-            true
+            (true, cef_id)
         } else {
-            false
+            (false, cef_id)
         }
     }
 
-    pub(super) fn clear_finished(&mut self) -> usize {
+    pub(super) fn clear_finished(&mut self) -> (usize, Vec<u32>) {
+        let finished_ids: Vec<DownloadId> = self
+            .history
+            .entries()
+            .iter()
+            .filter(|e| e.state.is_finished())
+            .map(|e| e.id)
+            .collect();
+        let mut canceled_cef_ids = Vec::new();
+        for id in finished_ids {
+            if let Some(cef_id) = self.id_to_cef.remove(&id) {
+                self.cef_to_id.remove(&cef_id);
+                canceled_cef_ids.push(cef_id);
+            }
+        }
         let removed = self.history.clear_finished();
         if removed > 0 {
             self.dirty = true;
         }
-        removed
+        (removed, canceled_cef_ids)
     }
 
     pub(super) fn clear_all(&mut self) {
@@ -689,11 +705,13 @@ impl VetraWindow {
         }
     }
 
-    pub(super) fn resume_download_by_id(&mut self, id: DownloadId, _cx: &mut Context<Self>) {
+    pub(super) fn resume_download_by_id(&mut self, id: DownloadId, cx: &mut Context<Self>) {
         let store = self.active_downloads_store();
         let cef_id = store.lock().ok().and_then(|g| g.cef_id_for(id));
         if let Some(cef_id) = cef_id {
             self.engine.resume_download(cef_id);
+        } else {
+            self.retry_download_by_id(id, cx);
         }
     }
 
@@ -750,10 +768,13 @@ impl VetraWindow {
 
     pub(super) fn remove_download_by_id(&mut self, id: DownloadId, cx: &mut Context<Self>) {
         let store = self.active_downloads_store();
-        let removed = {
+        let (removed, cef_id) = {
             let mut guard = store.lock().expect("downloads store lock");
             guard.remove(id)
         };
+        if let Some(cef_id) = cef_id {
+            self.engine.cancel_download(cef_id);
+        }
         if removed {
             self.persist_downloads_if_regular();
             self.broadcast_downloads_updated(cx);
@@ -762,10 +783,13 @@ impl VetraWindow {
 
     pub(super) fn clear_finished_downloads(&mut self, cx: &mut Context<Self>) {
         let store = self.active_downloads_store();
-        let removed = {
+        let (removed, canceled_cef_ids) = {
             let mut guard = store.lock().expect("downloads store lock");
             guard.clear_finished()
         };
+        for cef_id in canceled_cef_ids {
+            self.engine.cancel_download(cef_id);
+        }
         if removed > 0 {
             self.persist_downloads_if_regular();
             self.broadcast_downloads_updated(cx);

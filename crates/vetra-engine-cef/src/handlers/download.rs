@@ -228,7 +228,8 @@ wrap_download_handler! {
                     .last_emit
                     .is_some_and(|prev| now.saturating_duration_since(prev) < PROGRESS_EMIT_MIN_INTERVAL);
 
-            if dl_state.is_active() {
+            let keep_callback = dl_state.is_active() || dl_state == DownloadState::Interrupted;
+            if keep_callback {
                 if let Some(cb) = cb_cloned {
                     entry.callback = Some(cb);
                 }
@@ -246,8 +247,10 @@ wrap_download_handler! {
             let is_anonymous = entry.is_anonymous;
             let tab_id = entry.tab_id;
             let fallback_name = entry.suggested_name.clone();
+            let can_resume = matches!(dl_state, DownloadState::Paused | DownloadState::Interrupted)
+                && entry.callback.is_some();
 
-            if dl_state.is_finished() {
+            if dl_state.is_finished() && !can_resume {
                 state.active_downloads.remove(&cef_download_id);
             }
 
@@ -284,6 +287,7 @@ wrap_download_handler! {
                     current_speed_bps,
                     state: dl_state,
                     is_new,
+                    can_resume,
                 }),
             );
         }

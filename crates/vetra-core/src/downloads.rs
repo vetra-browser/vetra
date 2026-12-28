@@ -76,6 +76,11 @@ pub struct DownloadRecord {
     /// loaded from disk start as `true`.
     #[serde(skip)]
     pub opened_or_acknowledged: bool,
+    /// Session-only flag: `true` when the active engine session still holds a live
+    /// resumable handle for a paused or interrupted download. Persisted records loaded
+    /// from disk always start as `false`.
+    #[serde(skip)]
+    pub can_resume: bool,
 }
 
 impl DownloadRecord {
@@ -347,6 +352,7 @@ impl DownloadHistory {
         }
         rec.current_speed_bps = 0;
         rec.opened_or_acknowledged = true;
+        rec.can_resume = false;
         self.entries.push(rec);
     }
 
@@ -404,6 +410,7 @@ impl PartialRecord {
             started_at_ms: self.started_at_ms,
             finished_at_ms: self.finished_at_ms,
             opened_or_acknowledged: true,
+            can_resume: false,
         })
     }
 }
@@ -595,6 +602,7 @@ mod tests {
             started_at_ms: 1_700_000_000_000 + id as i64,
             finished_at_ms: state.is_finished().then_some(1_700_000_005_000 + id as i64),
             opened_or_acknowledged: false,
+            can_resume: matches!(state, DownloadState::Paused | DownloadState::Interrupted),
         }
     }
 
@@ -611,6 +619,7 @@ mod tests {
         assert_eq!(parsed.entries()[0].id, DownloadId(2));
         assert_eq!(parsed.entries()[0].state, DownloadState::Interrupted);
         assert!(parsed.entries()[0].opened_or_acknowledged);
+        assert!(!parsed.entries()[0].can_resume);
         assert_eq!(parsed.entries()[1].id, DownloadId(1));
         assert_eq!(parsed.entries()[1].state, DownloadState::Completed);
         assert!(parsed.entries()[1].opened_or_acknowledged);

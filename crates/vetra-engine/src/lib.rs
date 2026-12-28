@@ -291,6 +291,7 @@ pub struct DownloadUpdateEvent {
     pub current_speed_bps: i64,
     pub state: DownloadState,
     pub is_new: bool,
+    pub can_resume: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
