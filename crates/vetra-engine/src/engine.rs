@@ -284,18 +284,18 @@ pub trait WebEngine {
     }
 
     /// Pauses an in-progress engine download by its engine-local ID.
-    fn pause_download(&self, cef_download_id: u32) {
-        let _ = cef_download_id;
+    fn pause_download(&self, engine_download_id: u32) {
+        let _ = engine_download_id;
     }
 
     /// Resumes a paused engine download by its engine-local ID.
-    fn resume_download(&self, cef_download_id: u32) {
-        let _ = cef_download_id;
+    fn resume_download(&self, engine_download_id: u32) {
+        let _ = engine_download_id;
     }
 
     /// Cancels an active engine download by its engine-local ID.
-    fn cancel_download(&self, cef_download_id: u32) {
-        let _ = cef_download_id;
+    fn cancel_download(&self, engine_download_id: u32) {
+        let _ = engine_download_id;
     }
 
     /// Starts downloading `url` using `tab_id`'s live browser host (e.g. for retrying a download).

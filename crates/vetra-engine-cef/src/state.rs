@@ -144,13 +144,13 @@ pub(crate) enum EngineOp {
         format: PageSaveFormat,
     },
     PauseDownload {
-        cef_download_id: u32,
+        engine_download_id: u32,
     },
     ResumeDownload {
-        cef_download_id: u32,
+        engine_download_id: u32,
     },
     CancelDownload {
-        cef_download_id: u32,
+        engine_download_id: u32,
     },
     StartDownload {
         tab_id: TabId,

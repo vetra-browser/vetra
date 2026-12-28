@@ -38,12 +38,12 @@ impl SharedDownloadsStore {
         ev: &DownloadUpdateEvent,
         now_ms: i64,
     ) -> (DownloadId, bool, bool) {
-        let (id, is_new) = if let Some(&existing_id) = self.cef_to_id.get(&ev.cef_download_id) {
+        let (id, is_new) = if let Some(&existing_id) = self.cef_to_id.get(&ev.engine_download_id) {
             (existing_id, false)
         } else {
             let new_id = self.history.alloc_id();
-            self.cef_to_id.insert(ev.cef_download_id, new_id);
-            self.id_to_cef.insert(new_id, ev.cef_download_id);
+            self.cef_to_id.insert(ev.engine_download_id, new_id);
+            self.id_to_cef.insert(new_id, ev.engine_download_id);
             (new_id, true)
         };
 
@@ -108,7 +108,7 @@ impl SharedDownloadsStore {
         });
 
         if ev.state.is_finished() && !ev.can_resume {
-            self.cef_to_id.remove(&ev.cef_download_id);
+            self.cef_to_id.remove(&ev.engine_download_id);
             self.id_to_cef.remove(&id);
         }
 

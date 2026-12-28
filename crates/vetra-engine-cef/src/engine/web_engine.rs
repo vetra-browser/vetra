@@ -589,32 +589,32 @@ impl WebEngine for CefEngine {
         state.ask_where_to_save_downloads = ask_where_to_save;
     }
 
-    fn pause_download(&self, cef_download_id: u32) {
+    fn pause_download(&self, engine_download_id: u32) {
         {
             let mut state = self.runtime.shared.lock().expect("cef state lock");
             state
                 .pending_ops
-                .push(EngineOp::PauseDownload { cef_download_id });
+                .push(EngineOp::PauseDownload { engine_download_id });
         }
         self.runtime.schedule_ui_pump();
     }
 
-    fn resume_download(&self, cef_download_id: u32) {
+    fn resume_download(&self, engine_download_id: u32) {
         {
             let mut state = self.runtime.shared.lock().expect("cef state lock");
             state
                 .pending_ops
-                .push(EngineOp::ResumeDownload { cef_download_id });
+                .push(EngineOp::ResumeDownload { engine_download_id });
         }
         self.runtime.schedule_ui_pump();
     }
 
-    fn cancel_download(&self, cef_download_id: u32) {
+    fn cancel_download(&self, engine_download_id: u32) {
         {
             let mut state = self.runtime.shared.lock().expect("cef state lock");
             state
                 .pending_ops
-                .push(EngineOp::CancelDownload { cef_download_id });
+                .push(EngineOp::CancelDownload { engine_download_id });
         }
         self.runtime.schedule_ui_pump();
     }

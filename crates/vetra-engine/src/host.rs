@@ -205,16 +205,16 @@ impl WebEngine for HostEngine {
             .set_download_preferences(download_dir, ask_where_to_save);
     }
 
-    fn pause_download(&self, cef_download_id: u32) {
-        self.inner.pause_download(cef_download_id);
+    fn pause_download(&self, engine_download_id: u32) {
+        self.inner.pause_download(engine_download_id);
     }
 
-    fn resume_download(&self, cef_download_id: u32) {
-        self.inner.resume_download(cef_download_id);
+    fn resume_download(&self, engine_download_id: u32) {
+        self.inner.resume_download(engine_download_id);
     }
 
-    fn cancel_download(&self, cef_download_id: u32) {
-        self.inner.cancel_download(cef_download_id);
+    fn cancel_download(&self, engine_download_id: u32) {
+        self.inner.cancel_download(engine_download_id);
     }
 
     fn start_download(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {

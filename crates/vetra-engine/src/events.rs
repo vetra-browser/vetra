@@ -81,7 +81,7 @@ pub enum PermissionPromptResponse {
 pub struct DownloadUpdateEvent {
     pub tab_id: TabId,
     pub is_anonymous: bool,
-    pub cef_download_id: u32,
+    pub engine_download_id: u32,
     pub url: String,
     pub original_url: String,
     pub suggested_name: String,

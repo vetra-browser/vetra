@@ -327,36 +327,36 @@ impl CefRuntime {
                 } => {
                     crate::page_ops::save_page_now(&self.shared, tab_id, path, format);
                 }
-                EngineOp::PauseDownload { cef_download_id } => {
+                EngineOp::PauseDownload { engine_download_id } => {
                     let cb = {
                         let state = self.shared.lock().expect("cef state lock");
                         state
                             .active_downloads
-                            .get(&cef_download_id)
+                            .get(&engine_download_id)
                             .and_then(|d| d.callback.clone())
                     };
                     if let Some(cb) = cb {
                         cef::ImplDownloadItemCallback::pause(&cb);
                     }
                 }
-                EngineOp::ResumeDownload { cef_download_id } => {
+                EngineOp::ResumeDownload { engine_download_id } => {
                     let cb = {
                         let state = self.shared.lock().expect("cef state lock");
                         state
                             .active_downloads
-                            .get(&cef_download_id)
+                            .get(&engine_download_id)
                             .and_then(|d| d.callback.clone())
                     };
                     if let Some(cb) = cb {
                         cef::ImplDownloadItemCallback::resume(&cb);
                     }
                 }
-                EngineOp::CancelDownload { cef_download_id } => {
+                EngineOp::CancelDownload { engine_download_id } => {
                     let cb = {
                         let state = self.shared.lock().expect("cef state lock");
                         state
                             .active_downloads
-                            .get(&cef_download_id)
+                            .get(&engine_download_id)
                             .and_then(|d| d.callback.clone())
                     };
                     if let Some(cb) = cb {

@@ -88,7 +88,7 @@ wrap_download_handler! {
                 })
                 .unwrap_or_default();
             let safe_name = sanitize_download_filename(&raw_name, "download", None);
-            let cef_download_id = download_item.as_deref().map(|item| item.id());
+            let engine_download_id = download_item.as_deref().map(|item| item.id());
 
             let (allowed, configured_dir, ask_where_to_save, is_anonymous) = {
                 let mut state = self.shared.lock().expect("cef state lock");
@@ -99,7 +99,7 @@ wrap_download_handler! {
                     .get(&self.tab_id)
                     .and_then(|hid| state.hosts.get(hid))
                     .is_some_and(|h| h.is_anonymous);
-                if allowed && let Some(dl_id) = cef_download_id {
+                if allowed && let Some(dl_id) = engine_download_id {
                     state.active_downloads.insert(
                         dl_id,
                         ActiveCefDownload {
@@ -164,7 +164,7 @@ wrap_download_handler! {
             let Some(item) = download_item else {
                 return;
             };
-            let cef_download_id = item.id();
+            let engine_download_id = item.id();
             let dl_state = classify_download_state(item);
             let full_path_str = CefString::from(&item.full_path()).to_string();
             let url = CefString::from(&item.url()).to_string();
@@ -193,7 +193,7 @@ wrap_download_handler! {
 
             let entry = state
                 .active_downloads
-                .entry(cef_download_id)
+                .entry(engine_download_id)
                 .or_insert_with(|| ActiveCefDownload {
                     tab_id: self.tab_id,
                     is_anonymous: fallback_anonymous,
@@ -212,7 +212,7 @@ wrap_download_handler! {
             if !has_path && !entry.started {
                 if dl_state.is_finished() {
                     // User dismissed Save As before the download started.
-                    state.active_downloads.remove(&cef_download_id);
+                    state.active_downloads.remove(&engine_download_id);
                 } else if let Some(cb) = cb_cloned {
                     entry.callback = Some(cb);
                 }
@@ -251,7 +251,7 @@ wrap_download_handler! {
                 && entry.callback.is_some();
 
             if dl_state.is_finished() && !can_resume {
-                state.active_downloads.remove(&cef_download_id);
+                state.active_downloads.remove(&engine_download_id);
             }
 
             let full_path = PathBuf::from(&full_path_str);
@@ -263,7 +263,7 @@ wrap_download_handler! {
 
             debug!(
                 tab_id = ?tab_id,
-                cef_download_id,
+                engine_download_id,
                 ?dl_state,
                 received_bytes,
                 total_bytes,
@@ -276,7 +276,7 @@ wrap_download_handler! {
                 EngineEvent::DownloadUpdated(DownloadUpdateEvent {
                     tab_id,
                     is_anonymous,
-                    cef_download_id,
+                    engine_download_id,
                     url,
                     original_url,
                     suggested_name: display_name,
