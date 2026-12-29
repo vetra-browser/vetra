@@ -1242,6 +1242,7 @@ impl VetraWindow {
         scroll_host_params: TabStripScrollHostParams<'_>,
         new_tab_style: &ResolvedInteractiveStyle,
         arrows_phase: f32,
+        file_drop_indicator: (f32, Option<f32>),
         timing: TabStripFrameTiming,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1256,6 +1257,8 @@ impl VetraWindow {
         ) = self.resolve_tab_strip_scroll_arrow_state(layout, timing);
         let arrow_btn_w = snap_to_device_px(TAB_SCROLL_BTN_WIDTH_PX, timing.scale_factor);
         let strings = self.settings.language.strings();
+        let (drop_opacity, drop_marker_x) = file_drop_indicator;
+        let drop_accent = self.ui_palette().accent_border;
 
         let mut bar = div()
             .id("tab-strip")
@@ -1264,6 +1267,7 @@ impl VetraWindow {
             .flex()
             .flex_row()
             .gap(px(gap_px))
+            .rounded(px(6.0))
             .overflow_hidden()
             .items_center()
             .child(self.build_tab_strip_width_probe());
@@ -1306,8 +1310,30 @@ impl VetraWindow {
                 cx,
             ));
         }
-        bar.child(self.render_new_tab_button(new_tab_style, cx))
-            .into_any_element()
+        bar = bar.child(self.render_new_tab_button(new_tab_style, cx));
+        if drop_opacity > 0.005
+            && let Some(marker_x) = drop_marker_x
+            && let Some(bar_bounds) = self.tab_strip.bar_bounds.get()
+        {
+            let bar_left = f32::from(bar_bounds.origin.x);
+            let bar_w = f32::from(bar_bounds.size.width);
+            let marker_w = 2.5_f32;
+            let rel_left =
+                (marker_x - bar_left - marker_w * 0.5).clamp(0.0, (bar_w - marker_w).max(0.0));
+            bar = bar.child(
+                div()
+                    .id("tab-strip-file-drop-marker")
+                    .absolute()
+                    .left(px(snap_to_device_px(rel_left, timing.scale_factor)))
+                    .top(px(4.0))
+                    .bottom(px(4.0))
+                    .w(px(marker_w))
+                    .rounded_full()
+                    .bg(drop_accent)
+                    .opacity(drop_opacity),
+            );
+        }
+        bar.into_any_element()
     }
 
     #[expect(
@@ -1383,6 +1409,19 @@ impl VetraWindow {
             cx,
         );
         let fade_color = resolve_tab_bar_fade_color(&bar_style, &chrome_style, &self.stylesheet);
+        let file_drop_target = if cx.has_active_drag() && !self.toolbar.customize_active {
+            self.resolve_tab_strip_file_drop_target(window.mouse_position(), gap_px)
+        } else {
+            None
+        };
+        let (drop_opacity, drop_marker_x, drop_animating) = self
+            .tab_strip
+            .external_file_drop
+            .borrow_mut()
+            .step_indicator(file_drop_target, now, reduce_motion);
+        if drop_animating {
+            window.request_animation_frame();
+        }
         self.assemble_tab_strip_bar(
             TabStripScrollHostParams {
                 tab_items,
@@ -1396,6 +1435,7 @@ impl VetraWindow {
             },
             &new_tab_style,
             arrows_phase,
+            (drop_opacity, drop_marker_x),
             timing,
             cx,
         )

@@ -1174,6 +1174,177 @@ pub(crate) fn find_visible_dock_target_hwnd(
     }
 }
 
+/// Returns `true` when the OS cursor is currently over `target_hwnd_raw` (uncovered by any
+/// higher non-transparent window). Uses a message-free Z-order walk (`GetTopWindow` +
+/// `GetWindowRect`) instead of `WindowFromPoint` so calling it during GPUI `render()` never
+/// sends synchronous `WM_NCHITTEST` back into a borrowed `App`.
+pub(crate) fn is_cursor_over_window(target_hwnd_raw: usize) -> bool {
+    if target_hwnd_raw == 0 {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+        use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GW_HWNDNEXT, GWL_EXSTYLE, GetCursorPos, GetTopWindow, GetWindow, GetWindowLongPtrW,
+            GetWindowRect, IsIconic, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
+            WS_EX_TRANSPARENT,
+        };
+
+        let target = target_hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(target) == 0 || IsWindowVisible(target) == 0 || IsIconic(target) != 0 {
+                return false;
+            }
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&raw mut pt) == 0 {
+                return false;
+            }
+            let mut cur = GetTopWindow(std::ptr::null_mut());
+            while !cur.is_null() {
+                if IsWindowVisible(cur) != 0 && IsIconic(cur) == 0 {
+                    let ex = vetra_core::num::isize_to_u32_low(GetWindowLongPtrW(cur, GWL_EXSTYLE));
+                    let is_passthrough = (ex & WS_EX_TRANSPARENT) != 0;
+                    let is_tool = (ex & WS_EX_TOOLWINDOW) != 0;
+                    if !is_passthrough && (!is_tool || cur == target) {
+                        let mut cloaked: u32 = 0;
+                        let _ = DwmGetWindowAttribute(
+                            cur,
+                            DWMWA_CLOAKED as u32,
+                            (&raw mut cloaked).cast(),
+                            vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
+                        );
+                        if cloaked == 0 {
+                            let mut wr = RECT {
+                                left: 0,
+                                top: 0,
+                                right: 0,
+                                bottom: 0,
+                            };
+                            if GetWindowRect(cur, &raw mut wr) != 0
+                                && wr.right > wr.left
+                                && wr.bottom > wr.top
+                                && pt.x >= wr.left
+                                && pt.x < wr.right
+                                && pt.y >= wr.top
+                                && pt.y < wr.bottom
+                            {
+                                return cur == target;
+                            }
+                        }
+                    }
+                }
+                cur = GetWindow(cur, GW_HWNDNEXT);
+            }
+            false
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target_hwnd_raw;
+        false
+    }
+}
+
+/// Returns `true` when `target_hwnd_raw` is already the highest visible non-topmost normal
+/// window in OS Z-order (ignoring cloaked, transparent, tool, and always-on-top windows).
+pub(crate) fn is_window_top_normal_window(target_hwnd_raw: usize) -> bool {
+    if target_hwnd_raw == 0 {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GW_HWNDNEXT, GWL_EXSTYLE, GetTopWindow, GetWindow, GetWindowLongPtrW, IsIconic,
+            IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        };
+
+        let target = target_hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(target) == 0 || IsWindowVisible(target) == 0 || IsIconic(target) != 0 {
+                return false;
+            }
+            let mut cur = GetTopWindow(std::ptr::null_mut());
+            while !cur.is_null() {
+                if cur == target {
+                    return true;
+                }
+                if IsWindowVisible(cur) != 0 && IsIconic(cur) == 0 {
+                    let ex = vetra_core::num::isize_to_u32_low(GetWindowLongPtrW(cur, GWL_EXSTYLE));
+                    let ignored =
+                        (ex & (WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)) != 0;
+                    if !ignored {
+                        let mut cloaked: u32 = 0;
+                        let _ = DwmGetWindowAttribute(
+                            cur,
+                            DWMWA_CLOAKED as u32,
+                            (&raw mut cloaked).cast(),
+                            vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
+                        );
+                        if cloaked == 0 {
+                            return false;
+                        }
+                    }
+                }
+                cur = GetWindow(cur, GW_HWNDNEXT);
+            }
+            false
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target_hwnd_raw;
+        false
+    }
+}
+
+/// Raises `target_hwnd_raw` to the top of the non-topmost Z-order without activating it,
+/// uncovering a background Vetra window above Explorer or other apps during an OS file drag
+/// without interrupting OLE drag capture or flashing the taskbar.
+pub(crate) fn raise_window_to_top_noactivate(target_hwnd_raw: usize) -> bool {
+    if target_hwnd_raw == 0 {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongW, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic,
+            IsWindow, IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+            WS_EX_TOPMOST,
+        };
+
+        let target = target_hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(target) == 0 || IsWindowVisible(target) == 0 || IsIconic(target) != 0 {
+                return false;
+            }
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let already_topmost =
+                (GetWindowLongW(target, GWL_EXSTYLE).cast_unsigned() & WS_EX_TOPMOST) != 0;
+            if already_topmost {
+                return SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, flags) != 0;
+            }
+            // Windows ignores `HWND_TOP | SWP_NOACTIVATE` from a background process relative
+            // to the foreground app (such as Explorer during an OLE file drag). Briefly
+            // promoting to `HWND_TOPMOST` and immediately demoting to `HWND_NOTOPMOST` lifts
+            // Vetra above Explorer without breaking OLE capture, sending fake input, or
+            // flashing the taskbar.
+            let promoted = SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0, flags) != 0;
+            let demoted = SetWindowPos(target, HWND_NOTOPMOST, 0, 0, 0, 0, flags) != 0;
+            promoted && demoted
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target_hwnd_raw;
+        false
+    }
+}
+
 /// Raises `target_hwnd_raw` in OS Z-order immediately beneath `below_hwnd_raw` without activating
 /// it, uncovering a background Vetra window above other applications while keeping the currently
 /// dragged window on top.
@@ -1221,9 +1392,11 @@ pub(crate) fn activate_browser_window(hwnd_raw: usize) {
     #[cfg(target_os = "windows")]
     if hwnd_raw != 0 {
         use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            IsIconic, IsWindow, SW_RESTORE, SetForegroundWindow, ShowWindow,
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
+            SW_RESTORE, SetForegroundWindow, ShowWindow,
         };
 
         let hwnd = hwnd_raw as HWND;
@@ -1232,7 +1405,21 @@ pub(crate) fn activate_browser_window(hwnd_raw: usize) {
                 if IsIconic(hwnd) != 0 {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
-                let _ = SetForegroundWindow(hwnd);
+                if SetForegroundWindow(hwnd) == 0 {
+                    let fg = GetForegroundWindow();
+                    if !fg.is_null() && fg != hwnd {
+                        let fg_tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+                        let cur_tid = GetCurrentThreadId();
+                        if fg_tid != 0
+                            && fg_tid != cur_tid
+                            && AttachThreadInput(cur_tid, fg_tid, 1) != 0
+                        {
+                            let _ = SetForegroundWindow(hwnd);
+                            let _ = BringWindowToTop(hwnd);
+                            let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+                        }
+                    }
+                }
                 let _ = SetActiveWindow(hwnd);
                 let _ = SetFocus(hwnd);
             }

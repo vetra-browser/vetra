@@ -79,6 +79,11 @@ impl VetraWindow {
             .shortcuts
             .primary_display(ShortcutAction::NewAnonymousWindow)
             .map(SharedString::from);
+        let open_file_hint = self
+            .settings
+            .shortcuts
+            .primary_display(ShortcutAction::OpenFile)
+            .map(SharedString::from);
         let history_hint = self
             .settings
             .shortcuts
@@ -108,6 +113,7 @@ impl VetraWindow {
             let _ = menu.update(cx, |view, _win, cx| {
                 view.set_new_window_hint(new_window_hint, cx);
                 view.set_new_anonymous_window_hint(new_anonymous_window_hint, cx);
+                view.set_open_file_hint(open_file_hint, cx);
                 view.set_close_window_hint(close_window_hint, cx);
                 view.set_history_hint(history_hint, cx);
                 view.set_settings_hint(settings_hint, cx);
@@ -566,6 +572,7 @@ impl VetraWindow {
                     let _ = self.engine.exit_fullscreen(tab_id, will_resize);
                 }
             }
+            ShortcutAction::OpenFile => self.prompt_and_open_files(cx),
             ShortcutAction::OpenHistory => self.open_internal_tab(InternalPage::History, cx),
             ShortcutAction::OpenDownloads => self.open_internal_tab(InternalPage::Downloads, cx),
             ShortcutAction::OpenSettings => self.open_settings_tab(None, cx),
@@ -1393,33 +1400,38 @@ impl VetraWindow {
             return;
         }
 
-        let drag_x = f32::from(event.position.x);
-        let drag_now = Instant::now();
-        if event.pressed_button == Some(gpui::MouseButton::Left) {
-            if self.update_text_input_drag(drag_x, drag_now) {
-                cx.notify();
+        if cx.has_active_drag() {
+            self.sync_external_file_drag_hover_raise(cx);
+            cx.notify();
+        } else {
+            let drag_x = f32::from(event.position.x);
+            let drag_now = Instant::now();
+            if event.pressed_button == Some(gpui::MouseButton::Left) {
+                if self.update_text_input_drag(drag_x, drag_now) {
+                    cx.notify();
+                }
+            } else if self.is_any_text_input_dragging() {
+                let drag_y = f32::from(event.position.y);
+                if drag_x != crate::widgets::OFF_WINDOW_CURSOR_COORD
+                    || drag_y != crate::widgets::OFF_WINDOW_CURSOR_COORD
+                {
+                    self.stop_all_text_input_drags();
+                }
             }
-        } else if self.is_any_text_input_dragging() {
-            let drag_y = f32::from(event.position.y);
-            if drag_x != crate::widgets::OFF_WINDOW_CURSOR_COORD
-                || drag_y != crate::widgets::OFF_WINDOW_CURSOR_COORD
-            {
-                self.stop_all_text_input_drags();
-            }
-        }
 
-        if let Some(mut press) = self.nav_history.press_state
-            && !press.menu_opened
-            && should_trigger_nav_drag_menu(
-                f32::from(press.start_pos.y),
-                f32::from(event.position.y),
-            )
-        {
-            press.menu_opened = true;
-            self.nav_history.press_state = Some(press);
-            *self.nav_history.hold_task.borrow_mut() = None;
-            self.open_nav_history_menu(press.direction, None, window, cx);
-            return;
+            if let Some(mut press) = self.nav_history.press_state
+                && !press.menu_opened
+                && should_trigger_nav_drag_menu(
+                    f32::from(press.start_pos.y),
+                    f32::from(event.position.y),
+                )
+            {
+                press.menu_opened = true;
+                self.nav_history.press_state = Some(press);
+                *self.nav_history.hold_task.borrow_mut() = None;
+                self.open_nav_history_menu(press.direction, None, window, cx);
+                return;
+            }
         }
 
         if self.is_fullscreen() {

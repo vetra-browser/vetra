@@ -1289,3 +1289,63 @@ fn popup_motion_state_caps_first_frame_dt_across_swapchain_stalls_on_enter_and_e
         m1.phase
     );
 }
+
+#[gpui::test]
+fn interactive_motion_suppresses_hover_during_external_file_drag(cx: &mut gpui::TestAppContext) {
+    use gpui::{
+        Context, ExternalPaths, FileDropEvent, IntoElement, ParentElement, Render, Styled, Window,
+        div, point, px,
+    };
+    use std::cell::Cell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    struct HoverProbeView {
+        max_hover: Rc<Cell<f32>>,
+    }
+
+    impl Render for HoverProbeView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let max_hover = self.max_hover.clone();
+            div()
+                .size_full()
+                .child(InteractiveMotion::new("drag-hover-probe", move |frame| {
+                    if frame.hover > max_hover.get() {
+                        max_hover.set(frame.hover);
+                    }
+                    div().w(px(120.0)).h(px(32.0))
+                }))
+        }
+    }
+
+    let max_hover = Rc::new(Cell::new(0.0_f32));
+    let max_hover_view = max_hover.clone();
+    let window = cx.add_window(move |_window, _cx| HoverProbeView {
+        max_hover: max_hover_view,
+    });
+    cx.run_until_parked();
+
+    let drag_pos = point(px(40.0), px(16.0));
+    window
+        .update(cx, |_, window, cx| {
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::FileDrop(FileDropEvent::Entered {
+                    position: drag_pos,
+                    paths: ExternalPaths(vec![PathBuf::from("demo.png")].into()),
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::FileDrop(FileDropEvent::Pending { position: drag_pos }),
+                cx,
+            );
+        })
+        .expect("dispatch file drag");
+    cx.run_until_parked();
+
+    assert!(
+        max_hover.get() < 0.01,
+        "hover must stay suppressed during external file drag, got {}",
+        max_hover.get()
+    );
+}

@@ -100,8 +100,8 @@ mod tests {
     use crate::widgets::menu_popup_height;
 
     #[test]
-    fn main_menu_popup_height_accounts_for_eleven_items_and_four_dividers() {
-        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(11, 4));
+    fn main_menu_popup_height_accounts_for_twelve_items_and_four_dividers() {
+        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(12, 4));
     }
 
     #[test]
@@ -139,6 +139,7 @@ mod tests {
         let expected_default = [
             IconGlyph::AppWindow,
             IconGlyph::HatGlasses,
+            IconGlyph::FolderOpen,
             IconGlyph::SlidersHorizontal,
             IconGlyph::History,
             IconGlyph::Download,
@@ -157,12 +158,12 @@ mod tests {
             .collect();
         assert_eq!(actual_default, expected_default);
 
-        let mut all_eleven_icons: HashSet<IconGlyph> = actual_default.into_iter().collect();
-        all_eleven_icons.insert(main_menu_zoom_icon());
+        let mut all_twelve_icons: HashSet<IconGlyph> = actual_default.into_iter().collect();
+        all_twelve_icons.insert(main_menu_zoom_icon());
         assert_eq!(
-            all_eleven_icons.len(),
-            11,
-            "all 11 rows of the main menu (10 items + Zoom) must have distinct leading icons"
+            all_twelve_icons.len(),
+            12,
+            "all 12 rows of the main menu (11 items + Zoom) must have distinct leading icons"
         );
 
         let customizing_item = build_main_menu_item(

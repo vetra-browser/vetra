@@ -21,8 +21,58 @@ struct ChromeFrameAnimState {
 const EMPTY_EDGE_HINT_HEIGHT_PX: f32 = 28.0;
 
 impl VetraWindow {
+    pub(super) fn schedule_external_file_drag_hover_raise(&self, cx: &mut Context<Self>) {
+        let hwnd = self.window_hwnd.load(Ordering::Relaxed);
+        let mut drop_state = self.tab_strip.external_file_drop.borrow_mut();
+        if hwnd == 0 || is_window_top_normal_window(hwnd) || !is_cursor_over_window(hwnd) {
+            drop_state.raise_task = None;
+            return;
+        }
+        if drop_state.raise_task.is_some() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(EXTERNAL_FILE_DRAG_HOVER_RAISE_DWELL)
+                .await;
+            let hwnd_to_raise = this
+                .update(cx, |view, _cx| {
+                    let mut state = view.tab_strip.external_file_drop.borrow_mut();
+                    state.raise_task = None;
+                    let hwnd = view.window_hwnd.load(Ordering::Relaxed);
+                    (hwnd != 0).then_some(hwnd)
+                })
+                .ok()
+                .flatten();
+            if let Some(hwnd) = hwnd_to_raise
+                && any_mouse_button_down()
+                && is_cursor_over_window(hwnd)
+                && !is_window_top_normal_window(hwnd)
+            {
+                let raised = raise_window_to_top_noactivate(hwnd);
+                debug!(
+                    hwnd,
+                    raised, "Raised background Vetra window during external file drag hover"
+                );
+            }
+        });
+        drop_state.raise_task = Some(task);
+    }
+
+    pub(super) fn sync_external_file_drag_hover_raise(&self, cx: &mut Context<Self>) {
+        if !cx.has_active_drag() {
+            let hwnd = self.window_hwnd.load(Ordering::Relaxed);
+            if !any_mouse_button_down() || !is_cursor_over_window(hwnd) {
+                self.tab_strip.external_file_drop.borrow_mut().raise_task = None;
+            }
+            return;
+        }
+        self.schedule_external_file_drag_hover_raise(cx);
+    }
+
     fn sync_pre_render_window_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         sync_window_hover_state(window, cx);
+        self.sync_external_file_drag_hover_raise(cx);
         if self.pending_close_window {
             self.pending_close_window = false;
             self.close_confirm.confirmed_single_window_close = true;
@@ -85,6 +135,11 @@ impl VetraWindow {
                     this.tab_context_menu.right_pressed_tab = None;
                     this.nav_history.right_pressed_nav = None;
                     this.toolbar.right_pressed_toolbar = false;
+                }),
+            )
+            .on_drop(
+                cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                    this.handle_external_paths_drop(paths.paths(), window, cx);
                 }),
             );
         if visual_fullscreen

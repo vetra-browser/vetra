@@ -9,6 +9,12 @@ pub(crate) struct SavePageDialogStrings {
     pub(crate) filter_pdf: String,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct OpenFileDialogStrings {
+    pub(crate) title: String,
+    pub(crate) filter_all: String,
+}
+
 fn strip_known_save_extension(filename: &str) -> &str {
     for suffix in [".mhtml", ".mht", ".html", ".htm", ".pdf"] {
         if let Some(prefix_len) = filename.len().checked_sub(suffix.len())
@@ -89,7 +95,9 @@ fn encode_wide_null(text: &str) -> Vec<u16> {
 
 #[cfg(target_os = "windows")]
 mod win32_com_dialogs {
-    use super::{SavePageDialogStrings, encode_wide_null, strip_known_save_extension};
+    use super::{
+        OpenFileDialogStrings, SavePageDialogStrings, encode_wide_null, strip_known_save_extension,
+    };
     use core::ffi::c_void;
     use std::path::{Path, PathBuf};
     use vetra_core::PageSaveFormat;
@@ -213,6 +221,99 @@ mod win32_com_dialogs {
         set_filter: unsafe extern "system" fn(*mut IFileSaveDialog, *mut c_void) -> HRESULT,
     }
 
+    #[repr(C)]
+    struct IShellItemArray {
+        lp_vtbl: *const IShellItemArrayVtbl,
+    }
+
+    #[repr(C)]
+    struct IShellItemArrayVtbl {
+        query_interface: unsafe extern "system" fn(
+            *mut IShellItemArray,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut IShellItemArray) -> u32,
+        release: unsafe extern "system" fn(*mut IShellItemArray) -> u32,
+        bind_to_handler: unsafe extern "system" fn(
+            *mut IShellItemArray,
+            *mut c_void,
+            *const GUID,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT,
+        get_property_store: unsafe extern "system" fn(
+            *mut IShellItemArray,
+            i32,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT,
+        get_property_description_list: unsafe extern "system" fn(
+            *mut IShellItemArray,
+            *const c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT,
+        get_attributes:
+            unsafe extern "system" fn(*mut IShellItemArray, i32, u32, *mut u32) -> HRESULT,
+        get_count: unsafe extern "system" fn(*mut IShellItemArray, *mut u32) -> HRESULT,
+        get_item_at:
+            unsafe extern "system" fn(*mut IShellItemArray, u32, *mut *mut IShellItem) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IFileOpenDialog {
+        lp_vtbl: *const IFileOpenDialogVtbl,
+    }
+
+    #[repr(C)]
+    struct IFileOpenDialogVtbl {
+        query_interface: unsafe extern "system" fn(
+            *mut IFileOpenDialog,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut IFileOpenDialog) -> u32,
+        release: unsafe extern "system" fn(*mut IFileOpenDialog) -> u32,
+        show: unsafe extern "system" fn(*mut IFileOpenDialog, HWND) -> HRESULT,
+        set_file_types: unsafe extern "system" fn(
+            *mut IFileOpenDialog,
+            u32,
+            *const ComDlgFilterSpec,
+        ) -> HRESULT,
+        set_file_type_index: unsafe extern "system" fn(*mut IFileOpenDialog, u32) -> HRESULT,
+        get_file_type_index: unsafe extern "system" fn(*mut IFileOpenDialog, *mut u32) -> HRESULT,
+        advise: unsafe extern "system" fn(*mut IFileOpenDialog, *mut c_void, *mut u32) -> HRESULT,
+        unadvise: unsafe extern "system" fn(*mut IFileOpenDialog, u32) -> HRESULT,
+        set_options: unsafe extern "system" fn(*mut IFileOpenDialog, u32) -> HRESULT,
+        get_options: unsafe extern "system" fn(*mut IFileOpenDialog, *mut u32) -> HRESULT,
+        set_default_folder:
+            unsafe extern "system" fn(*mut IFileOpenDialog, *mut IShellItem) -> HRESULT,
+        set_folder: unsafe extern "system" fn(*mut IFileOpenDialog, *mut IShellItem) -> HRESULT,
+        get_folder:
+            unsafe extern "system" fn(*mut IFileOpenDialog, *mut *mut IShellItem) -> HRESULT,
+        get_current_selection:
+            unsafe extern "system" fn(*mut IFileOpenDialog, *mut *mut IShellItem) -> HRESULT,
+        set_file_name: unsafe extern "system" fn(*mut IFileOpenDialog, *const u16) -> HRESULT,
+        get_file_name: unsafe extern "system" fn(*mut IFileOpenDialog, *mut *mut u16) -> HRESULT,
+        set_title: unsafe extern "system" fn(*mut IFileOpenDialog, *const u16) -> HRESULT,
+        set_ok_button_label: unsafe extern "system" fn(*mut IFileOpenDialog, *const u16) -> HRESULT,
+        set_file_name_label: unsafe extern "system" fn(*mut IFileOpenDialog, *const u16) -> HRESULT,
+        get_result:
+            unsafe extern "system" fn(*mut IFileOpenDialog, *mut *mut IShellItem) -> HRESULT,
+        add_place: unsafe extern "system" fn(*mut IFileOpenDialog, *mut IShellItem, i32) -> HRESULT,
+        set_default_extension:
+            unsafe extern "system" fn(*mut IFileOpenDialog, *const u16) -> HRESULT,
+        close: unsafe extern "system" fn(*mut IFileOpenDialog, HRESULT) -> HRESULT,
+        set_client_guid: unsafe extern "system" fn(*mut IFileOpenDialog, *const GUID) -> HRESULT,
+        clear_client_data: unsafe extern "system" fn(*mut IFileOpenDialog) -> HRESULT,
+        set_filter: unsafe extern "system" fn(*mut IFileOpenDialog, *mut c_void) -> HRESULT,
+        get_results:
+            unsafe extern "system" fn(*mut IFileOpenDialog, *mut *mut IShellItemArray) -> HRESULT,
+        get_selected_items:
+            unsafe extern "system" fn(*mut IFileOpenDialog, *mut *mut IShellItemArray) -> HRESULT,
+    }
+
     // CLSID_FileSaveDialog: {C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}
     const CLSID_FILE_SAVE_DIALOG: GUID = GUID {
         data1: 0xC0B4_E2F3,
@@ -241,13 +342,22 @@ mod win32_com_dialogs {
         data3: 0x439C,
         data4: [0x85, 0xF1, 0xE4, 0x07, 0x5D, 0x13, 0x5F, 0xC8],
     };
+    // IID_IFileOpenDialog: {D57C7288-D4AD-4768-BE02-9D969532D960}
+    const IID_IFILE_OPEN_DIALOG: GUID = GUID {
+        data1: 0xD57C_7288,
+        data2: 0xD4AD,
+        data3: 0x4768,
+        data4: [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60],
+    };
 
     const ERROR_CANCELLED_HRESULT: HRESULT = 0x8007_04C7_u32.cast_signed();
     const FOS_OVERWRITEPROMPT: u32 = 0x0000_0002;
     const FOS_NOCHANGEDIR: u32 = 0x0000_0008;
     const FOS_PICKFOLDERS: u32 = 0x0000_0020;
     const FOS_FORCEFILESYSTEM: u32 = 0x0000_0040;
+    const FOS_ALLOWMULTISELECT: u32 = 0x0000_0200;
     const FOS_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const FOS_FILEMUSTEXIST: u32 = 0x0000_1000;
     const SIGDN_FILESYSPATH: i32 = 0x8005_8000_u32.cast_signed();
 
     struct ComApartmentGuard;
@@ -281,6 +391,34 @@ mod win32_com_dialogs {
 
     struct FileDialogGuard(*mut IFileDialog);
     impl Drop for FileDialogGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtbl = (*self.0).lp_vtbl;
+                    if !vtbl.is_null() {
+                        let _ = ((*vtbl).release)(self.0);
+                    }
+                }
+            }
+        }
+    }
+
+    struct OpenDialogGuard(*mut IFileOpenDialog);
+    impl Drop for OpenDialogGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtbl = (*self.0).lp_vtbl;
+                    if !vtbl.is_null() {
+                        let _ = ((*vtbl).release)(self.0);
+                    }
+                }
+            }
+        }
+    }
+
+    struct ShellItemArrayGuard(*mut IShellItemArray);
+    impl Drop for ShellItemArrayGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe {
@@ -541,6 +679,143 @@ mod win32_com_dialogs {
             item_guard.display_path().map(PathBuf::from)
         }
     }
+
+    unsafe fn configure_open_dialog(
+        dlg: *mut IFileOpenDialog,
+        vtbl: &IFileOpenDialogVtbl,
+        strings: &OpenFileDialogStrings,
+    ) -> bool {
+        unsafe {
+            let mut opts: u32 = 0;
+            let _ = (vtbl.get_options)(dlg, &raw mut opts);
+            let _ = (vtbl.set_options)(
+                dlg,
+                opts | FOS_ALLOWMULTISELECT
+                    | FOS_FILEMUSTEXIST
+                    | FOS_PATHMUSTEXIST
+                    | FOS_FORCEFILESYSTEM
+                    | FOS_NOCHANGEDIR,
+            );
+
+            let title_w = encode_wide_null(&strings.title);
+            let _ = (vtbl.set_title)(dlg, title_w.as_ptr());
+
+            let all_name_w = encode_wide_null(&strings.filter_all);
+            let all_spec_w = encode_wide_null("*.*");
+            let filters = [ComDlgFilterSpec {
+                psz_name: all_name_w.as_ptr(),
+                psz_spec: all_spec_w.as_ptr(),
+            }];
+            if (vtbl.set_file_types)(dlg, 1, filters.as_ptr()) < 0 {
+                return false;
+            }
+            let _ = (vtbl.set_file_type_index)(dlg, 1);
+            true
+        }
+    }
+
+    unsafe fn collect_open_dialog_results(
+        dlg: *mut IFileOpenDialog,
+        vtbl: &IFileOpenDialogVtbl,
+    ) -> Vec<PathBuf> {
+        unsafe {
+            let mut array_ptr: *mut IShellItemArray = std::ptr::null_mut();
+            if (vtbl.get_results)(dlg, &raw mut array_ptr) < 0 || array_ptr.is_null() {
+                return Vec::new();
+            }
+            let _array_guard = ShellItemArrayGuard(array_ptr);
+            let Some(array_vtbl) = (*array_ptr).lp_vtbl.as_ref() else {
+                return Vec::new();
+            };
+
+            let mut count: u32 = 0;
+            if (array_vtbl.get_count)(array_ptr, &raw mut count) < 0 || count == 0 {
+                return Vec::new();
+            }
+            let mut results = Vec::with_capacity(count as usize);
+            for idx in 0..count {
+                let mut item_ptr: *mut IShellItem = std::ptr::null_mut();
+                if (array_vtbl.get_item_at)(array_ptr, idx, &raw mut item_ptr) >= 0
+                    && !item_ptr.is_null()
+                {
+                    let item_guard = ShellItemGuard(item_ptr);
+                    if let Some(path_str) = item_guard.display_path() {
+                        results.push(PathBuf::from(path_str));
+                    }
+                }
+            }
+            results
+        }
+    }
+
+    pub(super) fn show_open_files_dialog(
+        owner_hwnd_raw: usize,
+        strings: &OpenFileDialogStrings,
+    ) -> Vec<PathBuf> {
+        unsafe {
+            let _com_guard = match ComApartmentGuard::init_sta() {
+                Ok(guard) => guard,
+                Err(hr_init) => {
+                    tracing::warn!(
+                        hr = format_args!("0x{:08X}", hr_init.cast_unsigned()),
+                        "CoInitializeEx(STA) failed for Open File dialog"
+                    );
+                    return Vec::new();
+                }
+            };
+
+            let mut dlg_ptr: *mut c_void = std::ptr::null_mut();
+            let hr_create = CoCreateInstance(
+                &CLSID_FILE_OPEN_DIALOG,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IFILE_OPEN_DIALOG,
+                &raw mut dlg_ptr,
+            );
+            if hr_create < 0 || dlg_ptr.is_null() {
+                tracing::warn!(
+                    hr = format_args!("0x{:08X}", hr_create.cast_unsigned()),
+                    "CoCreateInstance(CLSID_FileOpenDialog) failed"
+                );
+                return Vec::new();
+            }
+            let dlg = dlg_ptr.cast::<IFileOpenDialog>();
+            let _dlg_guard = OpenDialogGuard(dlg);
+            let Some(vtbl) = (*dlg).lp_vtbl.as_ref() else {
+                return Vec::new();
+            };
+            if !configure_open_dialog(dlg, vtbl, strings) {
+                return Vec::new();
+            }
+
+            #[cfg(test)]
+            if owner_hwnd_raw == usize::MAX {
+                let mut check_opts: u32 = 0;
+                let mut check_idx: u32 = 0;
+                if (vtbl.get_options)(dlg, &raw mut check_opts) >= 0
+                    && (check_opts & FOS_ALLOWMULTISELECT) != 0
+                    && (vtbl.get_file_type_index)(dlg, &raw mut check_idx) >= 0
+                    && check_idx == 1
+                {
+                    return vec![PathBuf::from("open_dialog_probe.ok")];
+                }
+                return Vec::new();
+            }
+
+            let hr_show = (vtbl.show)(dlg, resolve_owner_hwnd(owner_hwnd_raw));
+            if hr_show < 0 {
+                if hr_show != ERROR_CANCELLED_HRESULT {
+                    tracing::warn!(
+                        hr = format_args!("0x{:08X}", hr_show.cast_unsigned()),
+                        "IFileOpenDialog::Show failed"
+                    );
+                }
+                return Vec::new();
+            }
+
+            collect_open_dialog_results(dlg, vtbl)
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -582,6 +857,40 @@ pub(crate) fn show_pick_folder_dialog_blocking(
 #[cfg(target_os = "windows")]
 fn show_windows_pick_folder_dialog(owner_hwnd_raw: usize, title: &str) -> Option<PathBuf> {
     win32_com_dialogs::show_pick_folder_dialog(owner_hwnd_raw, title)
+}
+
+/// Opens the native OS "Open File" dialog (with multi-select and `*.*` filter) on a dedicated
+/// STA thread, or resolves `VETRA_TEST_OPEN_FILES` paths during automated tests.
+pub(crate) fn show_open_files_dialog_blocking(
+    owner_hwnd_raw: usize,
+    strings: OpenFileDialogStrings,
+) -> Vec<PathBuf> {
+    if let Some(raw_paths) = std::env::var_os("VETRA_TEST_OPEN_FILES").filter(|v| !v.is_empty()) {
+        return std::env::split_paths(&raw_paths)
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        std::thread::spawn(move || show_windows_open_files_dialog(owner_hwnd_raw, &strings))
+            .join()
+            .unwrap_or_default()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (owner_hwnd_raw, strings);
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn show_windows_open_files_dialog(
+    owner_hwnd_raw: usize,
+    strings: &OpenFileDialogStrings,
+) -> Vec<PathBuf> {
+    win32_com_dialogs::show_open_files_dialog(owner_hwnd_raw, strings)
 }
 
 /// Opens a file or folder with the operating system's default application.
@@ -713,6 +1022,24 @@ mod tests {
             probed,
             Some((PathBuf::from("Context Demo.mhtml"), PageSaveFormat::Mhtml)),
             "CLSID_FileSaveDialog COM instance must initialize and accept filters/filename"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_open_files_dialog_com_instance_configures_multiselect_and_filter_on_sta_thread() {
+        let strings = OpenFileDialogStrings {
+            title: "Open file".to_string(),
+            filter_all: "All files (*.*)".to_string(),
+        };
+        let probed =
+            std::thread::spawn(move || show_windows_open_files_dialog(usize::MAX, &strings))
+                .join()
+                .expect("join STA probe thread");
+        assert_eq!(
+            probed,
+            vec![PathBuf::from("open_dialog_probe.ok")],
+            "CLSID_FileOpenDialog COM instance must initialize with FOS_ALLOWMULTISELECT and *.* filter"
         );
     }
 }

@@ -1703,6 +1703,7 @@ impl VetraWindow {
             self.toolbar.customize_active,
             hints.new_window.as_deref(),
             hints.new_anonymous_window.as_deref(),
+            hints.open_file.as_deref(),
             hints.close_window.as_deref(),
             hints.history.as_deref(),
             hints.downloads.as_deref(),
@@ -1836,6 +1837,7 @@ impl VetraWindow {
         crate::dialogs::MenuPopupHints {
             new_window: hint(ShortcutAction::NewWindow),
             new_anonymous_window: hint(ShortcutAction::NewAnonymousWindow),
+            open_file: hint(ShortcutAction::OpenFile),
             close_window: hint(ShortcutAction::CloseWindow),
             history: hint(ShortcutAction::OpenHistory),
             downloads: hint(ShortcutAction::OpenDownloads),
@@ -1897,6 +1899,10 @@ impl VetraWindow {
             new_anonymous_window: window_cb(|this, win, cx| {
                 this.close_menu_popup(false, cx);
                 this.open_new_anonymous_window(win, cx);
+            }),
+            open_file: entity_cb(|this, cx| {
+                this.close_menu_popup(false, cx);
+                this.prompt_and_open_files(cx);
             }),
             zoom_out: entity_cb(|this, cx| {
                 this.step_active_tab_zoom(false, cx);

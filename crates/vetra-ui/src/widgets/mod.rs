@@ -64,12 +64,20 @@ pub const OFF_WINDOW_CURSOR_COORD: f32 = -10_000.0;
 /// dispatching `MouseExited` or resetting `Window::mouse_position`. Calling this from a
 /// window's root `render()` detects that state and defers a single off-window `MouseMove`
 /// to reset `mouse_hit_test` and every stateful element's `hover_state`.
+///
+/// While an OS or GPUI drag is active (`cx.has_active_drag()`), Windows OLE `IDropTarget`
+/// delivers `DragOver` without `WM_MOUSEMOVE`, so `is_window_hovered()` stays `false`
+/// even while the dragged cursor moves inside the window. Skipping the reset during an
+/// active drag prevents the cursor position (and `.drag_over` highlights) from strobing.
 pub fn sync_window_hover_state(window: &mut Window, cx: &mut App) {
-    if !window.is_window_hovered() {
+    if !window.is_window_hovered() && !cx.has_active_drag() {
         let off = point(px(OFF_WINDOW_CURSOR_COORD), px(OFF_WINDOW_CURSOR_COORD));
         if window.mouse_position() != off {
             window.defer(cx, move |window, cx| {
-                if !window.is_window_hovered() && window.mouse_position() != off {
+                if !window.is_window_hovered()
+                    && !cx.has_active_drag()
+                    && window.mouse_position() != off
+                {
                     window.dispatch_event(
                         PlatformInput::MouseMove(MouseMoveEvent {
                             position: off,

@@ -280,6 +280,143 @@ impl FaviconUiState {
     }
 }
 
+pub(super) const EXTERNAL_FILE_DRAG_HOVER_RAISE_DWELL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct TabStripFileDropTarget {
+    pub(super) insert_index: usize,
+    pub(super) marker_x_px: f32,
+}
+
+#[derive(Default)]
+pub(super) struct ExternalFileDropState {
+    pub(super) opacity_spring: gpui::SpringState,
+    pub(super) x_spring: gpui::SpringState,
+    pub(super) last_step: Option<Instant>,
+    pub(super) target: Option<TabStripFileDropTarget>,
+    pub(super) raise_task: Option<gpui::Task<()>>,
+}
+
+impl ExternalFileDropState {
+    pub(super) fn step_indicator(
+        &mut self,
+        target: Option<TabStripFileDropTarget>,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> (f32, Option<f32>, bool) {
+        let dt = self.last_step.map_or(0.0, |prev| {
+            now.saturating_duration_since(prev).as_secs_f32().min(0.1)
+        });
+        self.last_step = Some(now);
+
+        if let Some(t) = target {
+            if self.opacity_spring.position <= 0.01 {
+                self.x_spring = gpui::SpringState {
+                    position: t.marker_x_px,
+                    velocity: 0.0,
+                };
+            }
+            self.target = Some(t);
+        }
+
+        let target_opacity = if target.is_some() { 1.0 } else { 0.0 };
+        let target_x = target
+            .map(|t| t.marker_x_px)
+            .or_else(|| self.target.map(|t| t.marker_x_px));
+
+        if reduce_motion {
+            self.opacity_spring = gpui::SpringState {
+                position: target_opacity,
+                velocity: 0.0,
+            };
+            if let Some(tx) = target_x {
+                self.x_spring = gpui::SpringState {
+                    position: tx,
+                    velocity: 0.0,
+                };
+            }
+            if target.is_none() {
+                self.target = None;
+            }
+            return (target_opacity, target.map(|t| t.marker_x_px), false);
+        }
+
+        let opacity_cfg = crate::motion::effects_fast_spring();
+        if dt > 0.0 {
+            self.opacity_spring = opacity_cfg.step(self.opacity_spring, target_opacity, dt);
+        }
+        let opacity_settled = opacity_cfg.is_settled(
+            self.opacity_spring,
+            target_opacity,
+            crate::motion::SPRING_SETTLE_EPSILON,
+        );
+        if opacity_settled {
+            self.opacity_spring = gpui::SpringState {
+                position: target_opacity,
+                velocity: 0.0,
+            };
+        }
+
+        let mut x_settled = true;
+        if let Some(tx) = target_x {
+            let x_cfg = crate::motion::spatial_fast_spring();
+            if dt > 0.0 {
+                self.x_spring = x_cfg.step(self.x_spring, tx, dt);
+            }
+            x_settled = x_cfg.is_settled(self.x_spring, tx, 0.25);
+            if x_settled {
+                self.x_spring = gpui::SpringState {
+                    position: tx,
+                    velocity: 0.0,
+                };
+            }
+        }
+
+        let opacity = self.opacity_spring.position.clamp(0.0, 1.0);
+        if target.is_none() && opacity_settled && opacity <= 0.005 {
+            self.target = None;
+            return (0.0, None, false);
+        }
+        let marker_x = target_x.map(|_| self.x_spring.position);
+        (opacity, marker_x, !opacity_settled || !x_settled)
+    }
+}
+
+pub(super) fn compute_tab_strip_file_drop_target(
+    cursor_x: f32,
+    tab_rects: &[(usize, f32, f32)],
+    min_x: f32,
+    max_x: f32,
+    gap_px: f32,
+) -> TabStripFileDropTarget {
+    let clamped_max = max_x.max(min_x);
+    if tab_rects.is_empty() {
+        return TabStripFileDropTarget {
+            insert_index: 0,
+            marker_x_px: min_x,
+        };
+    }
+    for (pos, &(tab_idx, left, right)) in tab_rects.iter().enumerate() {
+        let mid = f32::midpoint(left, right);
+        if cursor_x < mid {
+            let raw_x = if pos == 0 {
+                left - gap_px * 0.5
+            } else {
+                f32::midpoint(tab_rects[pos - 1].2, left)
+            };
+            return TabStripFileDropTarget {
+                insert_index: tab_idx,
+                marker_x_px: raw_x.clamp(min_x, clamped_max),
+            };
+        }
+    }
+    let &(last_idx, _, last_right) = &tab_rects[tab_rects.len() - 1];
+    TabStripFileDropTarget {
+        insert_index: last_idx + 1,
+        marker_x_px: (last_right + gap_px * 0.5).clamp(min_x, clamped_max),
+    }
+}
+
 pub(super) struct TabStripUiState {
     pub(super) scroll: ScrollHandle,
     pub(super) smooth_scroll: SmoothScrollHandle,
@@ -302,6 +439,7 @@ pub(super) struct TabStripUiState {
     pub(super) item_fade_in: HashMap<TabId, Instant>,
     pub(super) opening_tabs: HashMap<TabId, Option<Instant>>,
     pub(super) closing_tabs: Vec<ClosingTabVisual>,
+    pub(super) external_file_drop: RefCell<ExternalFileDropState>,
 }
 
 impl TabStripUiState {
@@ -328,6 +466,7 @@ impl TabStripUiState {
             item_fade_in: HashMap::new(),
             opening_tabs: HashMap::new(),
             closing_tabs: Vec::new(),
+            external_file_drop: RefCell::new(ExternalFileDropState::default()),
         }
     }
 }

@@ -44,9 +44,11 @@ use search_engines::SearchEngineEditorState;
 use settings::{PendingSettingsLeaveAction, SettingsTabState};
 use startup::{StartupLoadQueue, ordered_tabs_for_window_close};
 use state::{
-    ChromeMetricsState, CloseConfirmState, DownloadsPopupState, FaviconUiState, FullscreenUiState,
-    InternalPagesUiState, MainMenuPopupState, NavHistoryMenuState, SessionPersistenceState,
-    TabContextMenuState, TabStripUiState, ToolbarCustomizeState,
+    ChromeMetricsState, CloseConfirmState, DownloadsPopupState,
+    EXTERNAL_FILE_DRAG_HOVER_RAISE_DWELL, FaviconUiState, FullscreenUiState, InternalPagesUiState,
+    MainMenuPopupState, NavHistoryMenuState, SessionPersistenceState, TabContextMenuState,
+    TabStripFileDropTarget, TabStripUiState, ToolbarCustomizeState,
+    compute_tab_strip_file_drop_target,
 };
 use tabs::should_reload_button_click_ignore_cache;
 use tooltip::ChromeTooltipState;
@@ -54,8 +56,8 @@ use zoom::PageZoomPopupUiState;
 
 use crate::platform::{
     CUSTOMIZE_SCRIM_ALPHA, ClientCursorPoll, DimmingScrimInput, HighResTimerGuard,
-    MODAL_SCRIM_ALPHA, ModalScrimGeometry, SavePageDialogStrings, StagedCustomizeOverlaySync,
-    activate_browser_window, align_popup_hwnd_origin_for_anchor,
+    MODAL_SCRIM_ALPHA, ModalScrimGeometry, OpenFileDialogStrings, SavePageDialogStrings,
+    StagedCustomizeOverlaySync, activate_browser_window, align_popup_hwnd_origin_for_anchor,
     align_popup_hwnd_origin_for_cursor, any_mouse_button_down, apply_anonymous_window_privacy,
     apply_background_test_window_fullscreen, apply_hidden_test_window_bounds, apply_window_z_order,
     bring_restarted_window_to_front, capture_cursor_screen_pos,
@@ -69,22 +71,24 @@ use crate::platform::{
     focus_owned_modal_dialog_hwnd, focus_owner_from_modal_popup_hwnd,
     get_window_client_origin_offset_px, get_window_outer_rect_px, hide_drag_ghost_hwnd,
     hide_window_immediately_for_exit, is_app_foreground_on_current_thread, is_background_test_mode,
-    is_hwnd_minimized, is_persist_window_test_mode, is_point_inside_hwnd_rect,
-    left_mouse_button_down, local_utc_offset_minutes_for_unix_ms, make_popup_hwnd_clickthrough,
-    move_drag_ghost_hwnd, move_window_pos_no_resize, notify_windows_taskbar_fullscreen,
-    open_path_in_os, poll_client_cursor_logical, prepare_modal_exit_hwnds,
-    prepare_tab_modal_exit_hwnds, present_dimming_scrim_hwnd_below, query_hwnd_client_logical_size,
-    query_modal_scrim_geometry, quiesce_removed_gpui_hwnd, raise_window_below,
+    is_cursor_over_window, is_hwnd_minimized, is_persist_window_test_mode,
+    is_point_inside_hwnd_rect, is_window_top_normal_window, left_mouse_button_down,
+    local_utc_offset_minutes_for_unix_ms, make_popup_hwnd_clickthrough, move_drag_ghost_hwnd,
+    move_window_pos_no_resize, notify_windows_taskbar_fullscreen, open_path_in_os,
+    poll_client_cursor_logical, prepare_modal_exit_hwnds, prepare_tab_modal_exit_hwnds,
+    present_dimming_scrim_hwnd_below, query_hwnd_client_logical_size, query_modal_scrim_geometry,
+    quiesce_removed_gpui_hwnd, raise_window_below, raise_window_to_top_noactivate,
     raw_window_hwnd_usize, remove_gpui_window_cleanly, request_system_window_move,
     resize_popup_hwnd, restore_interactive_popup_hwnd_raw, restore_maximized_window_for_drag,
     screen_point_to_client_logical, set_dimming_scrim_blocking, set_dimming_scrim_focus_target,
     set_dimming_scrim_opacity_factor, set_window_cloaked, set_window_enabled,
     should_persist_window_bounds, show_and_focus_owned_modal_dialog_hwnd, show_file_in_os_folder,
-    show_initial_window_at_z_order, show_noactivate_popup_hwnd, show_owned_tab_modal_dialog_hwnd,
-    show_pick_folder_dialog_blocking, show_save_page_dialog_blocking,
-    show_window_in_background_test_mode, sort_hwnds_by_z_order, spawn_detached_restart,
-    stage_customize_overlay_sync, sync_popup_hwnd_rect, update_non_minimized_windows,
-    update_window_controls_hit_rect, was_menu_recently_closed, write_image_to_clipboard,
+    show_initial_window_at_z_order, show_noactivate_popup_hwnd, show_open_files_dialog_blocking,
+    show_owned_tab_modal_dialog_hwnd, show_pick_folder_dialog_blocking,
+    show_save_page_dialog_blocking, show_window_in_background_test_mode, sort_hwnds_by_z_order,
+    spawn_detached_restart, stage_customize_overlay_sync, sync_popup_hwnd_rect,
+    update_non_minimized_windows, update_window_controls_hit_rect, was_menu_recently_closed,
+    write_image_to_clipboard,
 };
 #[cfg(test)]
 use crate::platform::{

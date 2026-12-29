@@ -400,7 +400,10 @@ impl Element for InteractiveMotion {
             // before `paint()`. Reconciling `hovered` here ensures controls that slide or mount
             // under a stationary cursor (such as the next tab's `×` after closing a tab, or tabs
             // scrolling past the pointer) highlight immediately without wiggling the mouse.
-            let cursor_in_window = if cfg!(test) {
+            let has_active_drag = cx.has_active_drag();
+            let cursor_in_window = if has_active_drag {
+                false
+            } else if cfg!(test) {
                 window.is_window_hovered()
                     || f32::from(window.mouse_position().x) > 0.5
                     || f32::from(window.mouse_position().y) > 0.5
@@ -431,9 +434,11 @@ impl Element for InteractiveMotion {
             let flags_move = flags.clone();
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
-                    let hovered = hb_move.is_hovered(window);
-                    let press_down = event.pressed_button == Some(MouseButton::Left)
-                        || (middle_pressable && event.pressed_button == Some(MouseButton::Middle));
+                    let hovered = !cx.has_active_drag() && hb_move.is_hovered(window);
+                    let press_down = !cx.has_active_drag()
+                        && (event.pressed_button == Some(MouseButton::Left)
+                            || (middle_pressable
+                                && event.pressed_button == Some(MouseButton::Middle)));
                     if Self::handle_pointer_move(&flags_move, hovered, press_down) {
                         cx.notify(current_view);
                     }

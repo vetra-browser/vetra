@@ -8,8 +8,9 @@ mod window;
 
 pub(crate) use clipboard::write_image_to_clipboard;
 pub(crate) use file_dialog::{
-    SavePageDialogStrings, open_path_in_os, show_file_in_os_folder,
-    show_pick_folder_dialog_blocking, show_save_page_dialog_blocking,
+    OpenFileDialogStrings, SavePageDialogStrings, open_path_in_os, show_file_in_os_folder,
+    show_open_files_dialog_blocking, show_pick_folder_dialog_blocking,
+    show_save_page_dialog_blocking,
 };
 
 pub(crate) use input::{
@@ -57,9 +58,10 @@ pub(crate) use window::{
     ensure_initial_window_maximized, ensure_initial_window_minimized,
     ensure_window_controls_diag_hook, finalize_win32_fullscreen_transition,
     find_visible_dock_target_hwnd, flush_window_paint_now, get_window_client_origin_offset_px,
-    get_window_outer_rect_px, hide_window_immediately_for_exit, is_hwnd_minimized,
-    move_window_pos_no_resize, notify_windows_taskbar_fullscreen, query_hwnd_client_logical_size,
-    query_hwnd_minimized_state, raise_window_below, raw_window_hwnd_usize,
+    get_window_outer_rect_px, hide_window_immediately_for_exit, is_cursor_over_window,
+    is_hwnd_minimized, is_window_top_normal_window, move_window_pos_no_resize,
+    notify_windows_taskbar_fullscreen, query_hwnd_client_logical_size, query_hwnd_minimized_state,
+    raise_window_below, raise_window_to_top_noactivate, raw_window_hwnd_usize,
     request_system_window_move, restore_maximized_window_for_drag, set_window_cloaked,
     set_window_enabled, show_initial_window_at_z_order, show_window_in_background_test_mode,
     sort_hwnds_by_z_order, spawn_detached_restart, update_non_minimized_windows,

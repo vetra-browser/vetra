@@ -960,3 +960,75 @@ fn modal_confirm_before_unload_leave_reload_clicks_and_keys(cx: &mut TestAppCont
     vcx.run_until_parked();
     assert_eq!((pr.get(), ca.get()), (0, 1));
 }
+
+#[gpui::test]
+fn main_menu_open_file_item_fires_callback_once(cx: &mut TestAppContext) {
+    use super::{
+        MENU_POPUP_HEIGHT, MenuPopupCallbacks, MenuPopupHints, MenuPopupProps, MenuPopupView,
+        MenuZoomState,
+    };
+
+    let opened_file = Rc::new(Cell::new(0usize));
+    let opened_cb = opened_file.clone();
+    let noop = Rc::new(|_: &mut gpui::App| {});
+    let width = 260.0_f32;
+    let height = MENU_POPUP_HEIGHT;
+
+    let (_view, vcx) = cx.add_window_view(move |_window, cx| {
+        MenuPopupView::new(
+            MenuPopupProps {
+                palette: UiPalette::dark(),
+                language: Language::English,
+                zoom: MenuZoomState::default(),
+                hints: MenuPopupHints {
+                    new_window: Some(SharedString::from("Ctrl+N")),
+                    new_anonymous_window: Some(SharedString::from("Ctrl+Shift+N")),
+                    open_file: Some(SharedString::from("Ctrl+O")),
+                    close_window: Some(SharedString::from("Ctrl+Shift+W")),
+                    history: Some(SharedString::from("Ctrl+H")),
+                    downloads: Some(SharedString::from("Ctrl+J")),
+                    settings: Some(SharedString::from("Ctrl+,")),
+                    restart: None,
+                    exit: Some(SharedString::from("Ctrl+Shift+Q")),
+                },
+                customizing_toolbar: false,
+                animations_enabled: false,
+                size_logical: (width, height),
+            },
+            MenuPopupCallbacks {
+                new_window: noop.clone(),
+                new_anonymous_window: noop.clone(),
+                open_file: Rc::new(move |_| opened_cb.set(opened_cb.get() + 1)),
+                zoom_out: noop.clone(),
+                zoom_in: noop.clone(),
+                zoom_reset: noop.clone(),
+                close_window: noop.clone(),
+                toggle_customize_toolbar: noop.clone(),
+                open_history: noop.clone(),
+                open_downloads: noop.clone(),
+                open_settings: noop.clone(),
+                open_about: noop.clone(),
+                restart: noop.clone(),
+                exit: noop.clone(),
+                dismiss: noop,
+            },
+            cx,
+        )
+    });
+    vcx.simulate_resize(size(px(width), px(height)));
+    vcx.run_until_parked();
+
+    click_selector(vcx, "menu-open-file");
+    assert_eq!(
+        opened_file.get(),
+        1,
+        "Open file menu item must fire callback"
+    );
+
+    click_selector(vcx, "menu-open-file");
+    assert_eq!(
+        opened_file.get(),
+        1,
+        "terminal menu dispatch must ignore repeated clicks"
+    );
+}

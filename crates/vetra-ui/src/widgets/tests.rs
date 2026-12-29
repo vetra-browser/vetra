@@ -1323,3 +1323,63 @@ fn link_click_disposition_resolves_default_custom_and_unbound_bindings() {
         super::ResolvedLinkClick::Ignored
     );
 }
+
+#[gpui::test]
+fn sync_window_hover_state_keeps_cursor_during_external_file_drag(cx: &mut gpui::TestAppContext) {
+    struct HoverSyncTestView;
+
+    impl gpui::Render for HoverSyncTestView {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            sync_window_hover_state(window, cx);
+            gpui::div()
+        }
+    }
+
+    let window = cx.add_window(|_window, _cx| HoverSyncTestView);
+    let drag_pos = gpui::point(gpui::px(140.0), gpui::px(22.0));
+    let off = gpui::point(
+        gpui::px(OFF_WINDOW_CURSOR_COORD),
+        gpui::px(OFF_WINDOW_CURSOR_COORD),
+    );
+
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Entered {
+                    position: drag_pos,
+                    paths: gpui::ExternalPaths(vec![std::path::PathBuf::from("demo.mhtml")].into()),
+                }),
+                cx,
+            );
+        })
+        .expect("dispatch entered");
+    cx.run_until_parked();
+
+    window
+        .update(cx, |_, window, cx| {
+            assert!(cx.has_active_drag());
+            assert_eq!(window.mouse_position(), drag_pos);
+        })
+        .expect("window update");
+
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::FileDrop(gpui::FileDropEvent::Exited),
+                cx,
+            );
+        })
+        .expect("dispatch exited");
+    cx.run_until_parked();
+
+    window
+        .update(cx, |_, window, cx| {
+            assert!(!cx.has_active_drag());
+            assert_eq!(window.mouse_position(), off);
+        })
+        .expect("window update");
+}

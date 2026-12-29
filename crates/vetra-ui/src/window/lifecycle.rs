@@ -719,6 +719,13 @@ impl VetraWindow {
             EngineEvent::WebViewFocused { tab_id } => {
                 self.handle_web_view_focused_event(tab_id, cx)
             }
+            EngineEvent::ExternalFileDragEntered { .. } => {
+                self.schedule_external_file_drag_hover_raise(cx);
+                false
+            }
+            EngineEvent::ExternalFileDropped { url, .. } => {
+                self.handle_external_file_dropped_event(url, cx)
+            }
             EngineEvent::ContextMenuRequested { tab_id, request } => {
                 self.open_page_context_menu(tab_id, request, window, cx);
                 true
@@ -730,15 +737,7 @@ impl VetraWindow {
                 bgra_bytes,
                 ..
             } => {
-                write_image_to_clipboard(
-                    self.window_hwnd.load(Ordering::Relaxed),
-                    &png_bytes,
-                    width,
-                    height,
-                    &bgra_bytes,
-                    cx,
-                );
-                false
+                self.handle_clipboard_image_ready_event(&png_bytes, width, height, &bgra_bytes, cx)
             }
             EngineEvent::PermissionPromptRequested { tab_id, request } => {
                 self.handle_permission_prompt_requested(tab_id, request, window, cx);
@@ -778,6 +777,41 @@ impl VetraWindow {
             }
             _ => false,
         }
+    }
+
+    fn handle_clipboard_image_ready_event(
+        &self,
+        png_bytes: &[u8],
+        width: u32,
+        height: u32,
+        bgra_bytes: &[u8],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        write_image_to_clipboard(
+            self.window_hwnd.load(Ordering::Relaxed),
+            png_bytes,
+            width,
+            height,
+            bgra_bytes,
+            cx,
+        );
+        false
+    }
+
+    fn handle_external_file_dropped_event(&mut self, url: String, cx: &mut Context<Self>) -> bool {
+        if self.is_popup_window {
+            self.navigate_active(&url, cx);
+        } else {
+            self.open_new_tab(url, cx);
+        }
+        let hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
+        if hwnd_raw != 0 && !is_background_test_mode() {
+            cx.spawn(async move |_this, _cx| {
+                activate_browser_window(hwnd_raw);
+            })
+            .detach();
+        }
+        true
     }
 
     fn handle_open_url_from_tab_event(
