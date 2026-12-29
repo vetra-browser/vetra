@@ -8,6 +8,17 @@ struct SettingsViewInputs {
     site_favicons: HashMap<String, Arc<RenderImage>>,
 }
 
+struct TabSettingsCallbacks {
+    toggle_auto_load_unloaded: crate::widgets::ClickHandler,
+    toggle_idle_unload_select: crate::widgets::ClickHandler,
+    dismiss_idle_unload_select: crate::pages::SelectDismissHandler,
+    select_idle_unload_timeout: crate::pages::IdleUnloadTimeoutSelectHandler,
+    toggle_prefer_related_tab_on_close: crate::widgets::ClickHandler,
+    toggle_close_tab_activation_select: crate::widgets::ClickHandler,
+    dismiss_close_tab_activation_select: crate::pages::SelectDismissHandler,
+    select_close_tab_activation: crate::pages::CloseTabActivationSelectHandler,
+}
+
 type BoxedSettingsCallback<E> = Box<dyn Fn(&E, &mut Window, &mut App)>;
 type SharedSettingsCallback<E> = Rc<dyn Fn(&E, &mut Window, &mut App)>;
 
@@ -112,6 +123,9 @@ impl VetraWindow {
                 .select_state
                 .is_open("setting-history-retention-select"),
             idle_unload_select_open: self.select_state.is_open("setting-idle-unload-select"),
+            close_tab_activation_select_open: self
+                .select_state
+                .is_open("setting-close-tab-activation-select"),
             search_engines: s.search_engines.clone(),
             search_engine_list_scroll: st.search_engine_list_scroll.clone(),
             search_engine_list_smooth_scroll: st.search_engine_list_smooth_scroll.clone(),
@@ -133,6 +147,8 @@ impl VetraWindow {
             ask_where_to_save_downloads: s.ask_where_to_save_downloads,
             auto_load_unloaded_tabs: s.auto_load_unloaded_tabs,
             idle_unload_timeout: s.idle_unload_timeout,
+            prefer_related_tab_on_close: s.prefer_related_tab_on_close,
+            close_tab_activation: s.close_tab_activation,
             alt_click_toggle_tab_load: s.alt_click_toggle_tab_load,
             middle_click_close_tab: s.middle_click_close_tab,
             tab_drag_reorder: s.tab_drag_reorder,
@@ -724,6 +740,15 @@ impl VetraWindow {
         self.set_idle_unload_timeout(timeout, cx);
     }
 
+    fn handle_select_close_tab_activation(
+        &mut self,
+        mode: vetra_core::CloseTabActivation,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_state.dismiss();
+        self.set_close_tab_activation(mode, cx);
+    }
+
     fn handle_dismiss_link_click_picker(&mut self, cx: &mut Context<Self>) {
         if let Some(st) = self.active_settings_state_mut()
             && matches!(st.link_click_edit, LinkClickEditState::Selecting { .. })
@@ -857,6 +882,15 @@ impl VetraWindow {
         self.set_auto_load_unloaded_tabs(!self.settings.auto_load_unloaded_tabs, cx);
     }
 
+    fn toggle_prefer_related(
+        &mut self,
+        _: &gpui::ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_prefer_related_tab_on_close(!self.settings.prefer_related_tab_on_close, cx);
+    }
+
     fn toggle_alt_click(&mut self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.set_alt_click_toggle_tab_load(!self.settings.alt_click_toggle_tab_load, cx);
     }
@@ -883,6 +917,15 @@ impl VetraWindow {
 
     fn toggle_idle_sel(&mut self, _: &gpui::ClickEvent, win: &mut Window, cx: &mut Context<Self>) {
         self.toggle_settings_select("setting-idle-unload-select", win, cx);
+    }
+
+    fn toggle_close_act_sel(
+        &mut self,
+        _: &gpui::ClickEvent,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_settings_select("setting-close-tab-activation-select", win, cx);
     }
 
     fn on_cfg_animations(&mut self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1023,13 +1066,40 @@ impl VetraWindow {
         self.handle_dismiss_select(cx);
     }
 
+    fn on_cfg_clear_search(
+        &mut self,
+        _: &gpui::ClickEvent,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_settings_clear_search(win, cx);
+    }
+
+    fn build_tab_settings_callbacks(cx: &mut Context<Self>) -> TabSettingsCallbacks {
+        TabSettingsCallbacks {
+            toggle_auto_load_unloaded: box_cb(cx, Self::toggle_auto_load),
+            toggle_idle_unload_select: box_cb(cx, Self::toggle_idle_sel),
+            dismiss_idle_unload_select: box_cb(cx, Self::on_cfg_dismiss_sel),
+            select_idle_unload_timeout: rc_cb(cx, |w, &t, _, cx| {
+                w.handle_select_idle_unload_timeout(t, cx);
+            }),
+            toggle_prefer_related_tab_on_close: box_cb(cx, Self::toggle_prefer_related),
+            toggle_close_tab_activation_select: box_cb(cx, Self::toggle_close_act_sel),
+            dismiss_close_tab_activation_select: box_cb(cx, Self::on_cfg_dismiss_sel),
+            select_close_tab_activation: rc_cb(cx, |w, &m, _, cx| {
+                w.handle_select_close_tab_activation(m, cx);
+            }),
+        }
+    }
+
     fn build_settings_page_actions(cx: &mut Context<Self>) -> SettingsPageActions {
+        let tabs = Self::build_tab_settings_callbacks(cx);
         SettingsPageActions {
             select_section: rc_cb(cx, |w, &(s, d), win, cx| {
                 w.handle_settings_select_section(s, d, win, cx);
             }),
             search_mouse_down: box_cb(cx, Self::handle_settings_search_mouse_down),
-            clear_search: box_cb(cx, |w, _, win, cx| w.handle_settings_clear_search(win, cx)),
+            clear_search: box_cb(cx, Self::on_cfg_clear_search),
             toggle_language_select: box_cb(cx, Self::toggle_lang_sel),
             dismiss_language_select: box_cb(cx, Self::on_cfg_dismiss_sel),
             select_language: rc_cb(cx, |w, &l, win, cx| w.handle_select_language(l, win, cx)),
@@ -1061,12 +1131,14 @@ impl VetraWindow {
             choose_downloads_dir: box_cb(cx, |w, _, win, cx| w.choose_downloads_dir(win, cx)),
             reset_downloads_dir: box_cb(cx, |w, _, _, cx| w.reset_downloads_dir(cx)),
             toggle_ask_where_to_save_downloads: box_cb(cx, Self::on_cfg_ask_dl),
-            toggle_auto_load_unloaded: box_cb(cx, Self::toggle_auto_load),
-            toggle_idle_unload_select: box_cb(cx, Self::toggle_idle_sel),
-            dismiss_idle_unload_select: box_cb(cx, Self::on_cfg_dismiss_sel),
-            select_idle_unload_timeout: rc_cb(cx, |w, &t, _, cx| {
-                w.handle_select_idle_unload_timeout(t, cx);
-            }),
+            toggle_auto_load_unloaded: tabs.toggle_auto_load_unloaded,
+            toggle_idle_unload_select: tabs.toggle_idle_unload_select,
+            dismiss_idle_unload_select: tabs.dismiss_idle_unload_select,
+            select_idle_unload_timeout: tabs.select_idle_unload_timeout,
+            toggle_prefer_related_tab_on_close: tabs.toggle_prefer_related_tab_on_close,
+            toggle_close_tab_activation_select: tabs.toggle_close_tab_activation_select,
+            dismiss_close_tab_activation_select: tabs.dismiss_close_tab_activation_select,
+            select_close_tab_activation: tabs.select_close_tab_activation,
             toggle_alt_click_toggle_tab_load: box_cb(cx, Self::toggle_alt_click),
             toggle_middle_click_close_tab: box_cb(cx, Self::toggle_mid_close),
             toggle_tab_drag_reorder: box_cb(cx, Self::toggle_tab_drag),

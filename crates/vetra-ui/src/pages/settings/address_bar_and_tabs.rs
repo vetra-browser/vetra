@@ -1,11 +1,15 @@
 use gpui::{IntoElement, SharedString, div, prelude::*, px};
-use vetra_core::{IdleUnloadTimeout, Language};
+use vetra_core::{CloseTabActivation, IdleUnloadTimeout, Language};
 
-use super::types::{IdleUnloadTimeoutSelectHandler, idle_unload_timeout_label};
+use super::types::{
+    CloseTabActivationSelectHandler, IdleUnloadTimeoutSelectHandler, close_tab_activation_label,
+    idle_unload_timeout_label,
+};
 use super::{render_section_heading, settings_indented_row_collapse, settings_row_collapse};
 use crate::pages::{SelectDismissHandler, SettingsSearchMatches};
 use crate::widgets::{
-    AnimatedCollapse, ClickHandler, Select, SelectOption, SettingRow, SettingToggleRow, UiPalette,
+    AnimatedCollapse, ClickHandler, SectionHeader, Select, SelectOption, SettingRow,
+    SettingToggleRow, UiPalette,
 };
 
 #[expect(
@@ -156,12 +160,17 @@ pub(super) struct TabsSectionInput {
     pub show_defer_bg_media: bool,
     pub show_idle_unload: bool,
     pub show_auto_load: bool,
+    pub show_prefer_related_on_close: bool,
+    pub show_close_tab_activation: bool,
     pub restore_previous_tabs: bool,
     pub unload_background_tabs_on_startup: bool,
     pub defer_background_tab_media: bool,
     pub auto_load_unloaded_tabs: bool,
     pub idle_unload_timeout: IdleUnloadTimeout,
     pub idle_unload_select_open: bool,
+    pub prefer_related_tab_on_close: bool,
+    pub close_tab_activation: CloseTabActivation,
+    pub close_tab_activation_select_open: bool,
 }
 
 pub(super) struct TabsSectionActions {
@@ -172,6 +181,10 @@ pub(super) struct TabsSectionActions {
     pub toggle_idle_unload_select: ClickHandler,
     pub dismiss_idle_unload_select: SelectDismissHandler,
     pub select_idle_unload_timeout: IdleUnloadTimeoutSelectHandler,
+    pub toggle_prefer_related_tab_on_close: ClickHandler,
+    pub toggle_close_tab_activation_select: ClickHandler,
+    pub dismiss_close_tab_activation_select: SelectDismissHandler,
+    pub select_close_tab_activation: CloseTabActivationSelectHandler,
 }
 
 impl TabsSectionInput {
@@ -190,14 +203,50 @@ impl TabsSectionInput {
             show_defer_bg_media: matches.tabs_defer_bg_media,
             show_idle_unload: matches.tabs_idle_unload,
             show_auto_load: matches.tabs_auto_load,
+            show_prefer_related_on_close: matches.tabs_prefer_related_on_close,
+            show_close_tab_activation: matches.tabs_close_tab_activation,
             restore_previous_tabs: data.restore_previous_tabs,
             unload_background_tabs_on_startup: data.unload_background_tabs_on_startup,
             defer_background_tab_media: data.defer_background_tab_media,
             auto_load_unloaded_tabs: data.auto_load_unloaded_tabs,
             idle_unload_timeout: data.idle_unload_timeout,
             idle_unload_select_open: data.idle_unload_select_open,
+            prefer_related_tab_on_close: data.prefer_related_tab_on_close,
+            close_tab_activation: data.close_tab_activation,
+            close_tab_activation_select_open: data.close_tab_activation_select_open,
         }
     }
+}
+
+fn build_close_tab_activation_select(
+    language: Language,
+    mode: CloseTabActivation,
+    open: bool,
+    palette: &UiPalette,
+    on_toggle: ClickHandler,
+    on_dismiss: SelectDismissHandler,
+    on_select: &CloseTabActivationSelectHandler,
+) -> Select {
+    let mut control = Select::new("setting-close-tab-activation-select", open)
+        .palette(*palette)
+        .on_toggle(on_toggle)
+        .on_dismiss(on_dismiss);
+    for candidate in CloseTabActivation::ALL {
+        let opt_id = SharedString::from(format!(
+            "setting-close-tab-activation-{}",
+            candidate.config_key()
+        ));
+        let cb = on_select.clone();
+        control = control.option(
+            SelectOption::new(
+                opt_id,
+                close_tab_activation_label(candidate, language),
+                candidate == mode,
+            )
+            .on_click(move |_, window, cx| cb(&candidate, window, cx)),
+        );
+    }
+    control
 }
 
 fn build_idle_unload_select(
@@ -242,43 +291,208 @@ struct TabsStartupRowsSpec {
     on_toggle_unload_bg_tabs_on_startup: ClickHandler,
 }
 
+fn render_tabs_group<F: FnOnce() -> gpui::Div + 'static>(
+    id: &'static str,
+    visible: bool,
+    title: &'static str,
+    top_gap: f32,
+    palette: &UiPalette,
+    build_rows: F,
+) -> impl IntoElement + use<F> {
+    let palette = *palette;
+    AnimatedCollapse::new(id, visible, move || {
+        let mut col = div().w_full().pb(px(10.0)).flex().flex_col();
+        if top_gap > 0.0 {
+            col = col.pt(px(top_gap));
+        }
+        col.child(
+            div()
+                .pb(px(8.0))
+                .child(SectionHeader::new(title).palette(palette)),
+        )
+        .child(build_rows())
+    })
+    .fast(true)
+}
+
 fn render_tabs_startup_rows(spec: TabsStartupRowsSpec) -> impl IntoElement + use<> {
     let palette = spec.palette;
     let s = spec.language.strings();
     let restore_previous_tabs = spec.restore_tabs.checked;
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .child(settings_row_collapse(
-            "search-row-restore-tabs",
-            spec.restore_tabs.visible,
-            move || {
-                SettingToggleRow::new(
-                    "setting-restore-previous-tabs",
-                    s.settings_restore_tabs_title,
-                    restore_previous_tabs,
-                )
-                .description(s.settings_restore_tabs_description)
-                .palette(palette)
-                .on_click(spec.on_toggle_restore_tabs)
-            },
-        ))
-        .child(settings_indented_row_collapse(
-            "search-row-unload-bg-tabs-on-startup",
-            spec.unload_bg_tabs.visible,
-            move || {
-                SettingToggleRow::new(
-                    "setting-unload-bg-tabs-on-startup",
-                    s.settings_unload_bg_tabs_on_startup_title,
-                    spec.unload_bg_tabs.checked,
-                )
-                .description(s.settings_unload_bg_tabs_on_startup_description)
-                .disabled(!restore_previous_tabs)
-                .palette(palette)
-                .on_click(spec.on_toggle_unload_bg_tabs_on_startup)
-            },
-        ))
+    let visible = spec.restore_tabs.visible || spec.unload_bg_tabs.visible;
+    render_tabs_group(
+        "search-tabs-group-startup",
+        visible,
+        s.settings_tabs_group_startup,
+        0.0,
+        &palette,
+        move || {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(settings_row_collapse(
+                    "search-row-restore-tabs",
+                    spec.restore_tabs.visible,
+                    move || {
+                        SettingToggleRow::new(
+                            "setting-restore-previous-tabs",
+                            s.settings_restore_tabs_title,
+                            restore_previous_tabs,
+                        )
+                        .description(s.settings_restore_tabs_description)
+                        .palette(palette)
+                        .on_click(spec.on_toggle_restore_tabs)
+                    },
+                ))
+                .child(settings_indented_row_collapse(
+                    "search-row-unload-bg-tabs-on-startup",
+                    spec.unload_bg_tabs.visible,
+                    move || {
+                        SettingToggleRow::new(
+                            "setting-unload-bg-tabs-on-startup",
+                            s.settings_unload_bg_tabs_on_startup_title,
+                            spec.unload_bg_tabs.checked,
+                        )
+                        .description(s.settings_unload_bg_tabs_on_startup_description)
+                        .disabled(!restore_previous_tabs)
+                        .palette(palette)
+                        .on_click(spec.on_toggle_unload_bg_tabs_on_startup)
+                    },
+                ))
+        },
+    )
+}
+
+struct TabsUnloadRowsSpec {
+    palette: UiPalette,
+    language: Language,
+    defer_bg_media: ToggleRowState,
+    show_idle_unload: bool,
+    idle_unload_control: Select,
+    auto_load: ToggleRowState,
+    on_toggle_defer_bg_media: ClickHandler,
+    on_toggle_auto_load: ClickHandler,
+}
+
+fn render_tabs_unload_rows(spec: TabsUnloadRowsSpec) -> impl IntoElement + use<> {
+    let palette = spec.palette;
+    let s = spec.language.strings();
+    let defer_bg_media = spec.defer_bg_media.checked;
+    let auto_load = spec.auto_load.checked;
+    let idle_unload_control = spec.idle_unload_control;
+    let visible = spec.defer_bg_media.visible || spec.show_idle_unload || spec.auto_load.visible;
+    render_tabs_group(
+        "search-tabs-group-background",
+        visible,
+        s.settings_tabs_group_background,
+        6.0,
+        &palette,
+        move || {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(settings_row_collapse(
+                    "search-row-defer-bg-tab-media",
+                    spec.defer_bg_media.visible,
+                    move || {
+                        SettingToggleRow::new(
+                            "setting-defer-bg-tab-media",
+                            s.settings_defer_bg_tab_media_title,
+                            defer_bg_media,
+                        )
+                        .description(s.settings_defer_bg_tab_media_description)
+                        .palette(palette)
+                        .on_click(spec.on_toggle_defer_bg_media)
+                    },
+                ))
+                .child(settings_row_collapse(
+                    "search-row-idle-unload",
+                    spec.show_idle_unload,
+                    move || {
+                        SettingRow::new(
+                            "setting-idle-unload",
+                            s.settings_idle_unload_title,
+                            idle_unload_control,
+                        )
+                        .description(s.settings_idle_unload_description)
+                        .palette(palette)
+                    },
+                ))
+                .child(settings_row_collapse(
+                    "search-row-auto-load",
+                    spec.auto_load.visible,
+                    move || {
+                        SettingToggleRow::new(
+                            "setting-auto-load-unloaded-tabs",
+                            s.settings_auto_load_unloaded_tabs_title,
+                            auto_load,
+                        )
+                        .description(s.settings_auto_load_unloaded_tabs_description)
+                        .palette(palette)
+                        .on_click(spec.on_toggle_auto_load)
+                    },
+                ))
+        },
+    )
+}
+
+struct TabsCloseRowsSpec {
+    palette: UiPalette,
+    language: Language,
+    prefer_related: ToggleRowState,
+    show_activation_select: bool,
+    activation_control: Select,
+    on_toggle_prefer_related: ClickHandler,
+}
+
+fn render_tabs_close_rows(spec: TabsCloseRowsSpec) -> impl IntoElement + use<> {
+    let palette = spec.palette;
+    let s = spec.language.strings();
+    let prefer_related = spec.prefer_related.checked;
+    let activation_control = spec.activation_control;
+    let visible = spec.prefer_related.visible || spec.show_activation_select;
+    render_tabs_group(
+        "search-tabs-group-closing",
+        visible,
+        s.settings_tabs_group_closing,
+        6.0,
+        &palette,
+        move || {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(settings_row_collapse(
+                    "search-row-prefer-related-on-close",
+                    spec.prefer_related.visible,
+                    move || {
+                        SettingToggleRow::new(
+                            "setting-prefer-related-tab-on-close",
+                            s.settings_prefer_related_tab_on_close_title,
+                            prefer_related,
+                        )
+                        .description(s.settings_prefer_related_tab_on_close_description)
+                        .palette(palette)
+                        .on_click(spec.on_toggle_prefer_related)
+                    },
+                ))
+                .child(settings_row_collapse(
+                    "search-row-close-tab-activation",
+                    spec.show_activation_select,
+                    move || {
+                        SettingRow::new(
+                            "setting-close-tab-activation",
+                            s.settings_close_tab_activation_title,
+                            activation_control,
+                        )
+                        .description(s.settings_close_tab_activation_description)
+                        .palette(palette)
+                    },
+                ))
+        },
+    )
 }
 
 pub(super) fn render_tabs_section(
@@ -293,10 +507,13 @@ pub(super) fn render_tabs_section(
     let show_defer_bg_media = input.show_defer_bg_media;
     let show_idle_unload = input.show_idle_unload;
     let show_auto_load = input.show_auto_load;
+    let show_prefer_related_on_close = input.show_prefer_related_on_close;
+    let show_close_tab_activation = input.show_close_tab_activation;
     let restore_previous_tabs = input.restore_previous_tabs;
     let unload_background_tabs_on_startup = input.unload_background_tabs_on_startup;
     let defer_background_tab_media = input.defer_background_tab_media;
     let auto_load_unloaded_tabs = input.auto_load_unloaded_tabs;
+    let prefer_related_tab_on_close = input.prefer_related_tab_on_close;
     let idle_unload_control = build_idle_unload_select(
         language,
         input.idle_unload_timeout,
@@ -305,6 +522,15 @@ pub(super) fn render_tabs_section(
         actions.toggle_idle_unload_select,
         actions.dismiss_idle_unload_select,
         &actions.select_idle_unload_timeout,
+    );
+    let close_tab_activation_control = build_close_tab_activation_select(
+        language,
+        input.close_tab_activation,
+        input.close_tab_activation_select_open,
+        &palette,
+        actions.toggle_close_tab_activation_select,
+        actions.dismiss_close_tab_activation_select,
+        &actions.select_close_tab_activation,
     );
 
     AnimatedCollapse::new("search-section-tabs", input.visible, move || {
@@ -328,47 +554,33 @@ pub(super) fn render_tabs_section(
                 on_toggle_restore_tabs: actions.toggle_restore_tabs,
                 on_toggle_unload_bg_tabs_on_startup: actions.toggle_unload_bg_tabs_on_startup,
             }))
-            .child(settings_row_collapse(
-                "search-row-defer-bg-tab-media",
-                show_defer_bg_media,
-                move || {
-                    SettingToggleRow::new(
-                        "setting-defer-bg-tab-media",
-                        s.settings_defer_bg_tab_media_title,
-                        defer_background_tab_media,
-                    )
-                    .description(s.settings_defer_bg_tab_media_description)
-                    .palette(palette)
-                    .on_click(actions.toggle_defer_bg_tab_media)
+            .child(render_tabs_unload_rows(TabsUnloadRowsSpec {
+                palette,
+                language,
+                defer_bg_media: ToggleRowState {
+                    visible: show_defer_bg_media,
+                    checked: defer_background_tab_media,
                 },
-            ))
-            .child(settings_row_collapse(
-                "search-row-idle-unload",
                 show_idle_unload,
-                move || {
-                    SettingRow::new(
-                        "setting-idle-unload",
-                        s.settings_idle_unload_title,
-                        idle_unload_control,
-                    )
-                    .description(s.settings_idle_unload_description)
-                    .palette(palette)
+                idle_unload_control,
+                auto_load: ToggleRowState {
+                    visible: show_auto_load,
+                    checked: auto_load_unloaded_tabs,
                 },
-            ))
-            .child(settings_row_collapse(
-                "search-row-auto-load",
-                show_auto_load,
-                move || {
-                    SettingToggleRow::new(
-                        "setting-auto-load-unloaded-tabs",
-                        s.settings_auto_load_unloaded_tabs_title,
-                        auto_load_unloaded_tabs,
-                    )
-                    .description(s.settings_auto_load_unloaded_tabs_description)
-                    .palette(palette)
-                    .on_click(actions.toggle_auto_load_unloaded)
+                on_toggle_defer_bg_media: actions.toggle_defer_bg_tab_media,
+                on_toggle_auto_load: actions.toggle_auto_load_unloaded,
+            }))
+            .child(render_tabs_close_rows(TabsCloseRowsSpec {
+                palette,
+                language,
+                prefer_related: ToggleRowState {
+                    visible: show_prefer_related_on_close,
+                    checked: prefer_related_tab_on_close,
                 },
-            ))
+                show_activation_select: show_close_tab_activation,
+                activation_control: close_tab_activation_control,
+                on_toggle_prefer_related: actions.toggle_prefer_related_tab_on_close,
+            }))
     })
     .fast(true)
 }

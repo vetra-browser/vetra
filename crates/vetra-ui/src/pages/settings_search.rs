@@ -1,10 +1,14 @@
 use vetra_core::{
-    HistoryRetention, IdleUnloadTimeout, Language, LinkClickGesture, LinkOpenAction,
-    SearchEngineCatalog, ShortcutAction, ShortcutBindings, SitePermission, SitePermissions,
-    format_permission_origin_for_display, format_shortcut_display, format_zoom_percent,
+    CloseTabActivation, HistoryRetention, IdleUnloadTimeout, Language, LinkClickGesture,
+    LinkOpenAction, SearchEngineCatalog, ShortcutAction, ShortcutBindings, SitePermission,
+    SitePermissions, format_permission_origin_for_display, format_shortcut_display,
+    format_zoom_percent,
 };
 
-use super::{history_retention_label, idle_unload_timeout_label, shortcut_group_title};
+use super::{
+    close_tab_activation_label, history_retention_label, idle_unload_timeout_label,
+    shortcut_group_title,
+};
 
 pub fn normalize_settings_search_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -97,6 +101,8 @@ pub(crate) struct SettingsSearchMatches {
     pub tabs_defer_bg_media: bool,
     pub tabs_idle_unload: bool,
     pub tabs_auto_load: bool,
+    pub tabs_prefer_related_on_close: bool,
+    pub tabs_close_tab_activation: bool,
     pub shortcut_actions: Vec<ShortcutAction>,
     pub mouse_link_actions: Vec<LinkOpenAction>,
     pub mouse_alt_click: bool,
@@ -144,6 +150,8 @@ impl SettingsSearchMatches {
             || self.tabs_defer_bg_media
             || self.tabs_idle_unload
             || self.tabs_auto_load
+            || self.tabs_prefer_related_on_close
+            || self.tabs_close_tab_activation
     }
 
     pub fn has_mouse(&self) -> bool {
@@ -561,6 +569,20 @@ impl SettingsSearchMatcher<'_> {
             s.settings_auto_load_unloaded_tabs_title,
             s.settings_auto_load_unloaded_tabs_description,
         ]);
+        out.tabs_prefer_related_on_close = self.matches(&[
+            title,
+            s.settings_prefer_related_tab_on_close_title,
+            s.settings_prefer_related_tab_on_close_description,
+        ]);
+        let mut close_activation_fields = vec![
+            title,
+            s.settings_close_tab_activation_title,
+            s.settings_close_tab_activation_description,
+        ];
+        for mode in CloseTabActivation::ALL {
+            close_activation_fields.push(close_tab_activation_label(mode, self.language));
+        }
+        out.tabs_close_tab_activation = self.matches(&close_activation_fields);
     }
 
     fn fill_shortcuts_and_mouse(

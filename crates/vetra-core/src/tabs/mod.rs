@@ -171,12 +171,30 @@ pub struct ClosedTab {
     pub is_audio_muted: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloseTabPolicy {
+    pub auto_load_unloaded: bool,
+    pub prefer_related: bool,
+    pub fallback: crate::settings::CloseTabActivation,
+}
+
+impl Default for CloseTabPolicy {
+    fn default() -> Self {
+        Self {
+            auto_load_unloaded: true,
+            prefer_related: true,
+            fallback: crate::settings::CloseTabActivation::Right,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BrowserState {
     next_tab_id: u64,
     tab_id_allocator: Option<Arc<AtomicU64>>,
     pub tabs: Vec<Tab>,
     pub active_tab: Option<TabId>,
+    activation_history: Vec<TabId>,
     pub closed_tabs: Vec<ClosedTab>,
     pub unload_policy: UnloadPolicy,
     pub hidden_panels: HashSet<String>,
@@ -198,6 +216,7 @@ impl BrowserState {
             tab_id_allocator: None,
             tabs: Vec::new(),
             active_tab: None,
+            activation_history: Vec::new(),
             closed_tabs: Vec::new(),
             unload_policy,
             hidden_panels: HashSet::new(),
@@ -320,6 +339,20 @@ impl BrowserState {
         self.insert_new_tab_with_parent(insert_at, parent_id, url, activate)
     }
 
+    /// Opens a child tab immediately after `parent_id` (for example, opening site settings from
+    /// the current tab's site-info popup), preserving `parent_id` so closing returns to it.
+    pub fn open_child_tab_immediately_after(
+        &mut self,
+        parent_id: Option<TabId>,
+        url: impl Into<String>,
+        activate: bool,
+    ) -> TabId {
+        let insert_at = parent_id
+            .and_then(|anchor| self.tabs.iter().position(|t| t.id == anchor))
+            .map(|idx| idx + 1);
+        self.insert_new_tab_with_parent(insert_at, parent_id, url, activate)
+    }
+
     /// Inserts a tab whose engine browser was already created with a pre-allocated [`TabId`]
     /// (for example, an in-window `window.open` / `target="_blank"` popup that preserves
     /// `window.opener`).
@@ -420,6 +453,8 @@ impl BrowserState {
             }
         }
         self.active_tab = Some(id);
+        self.activation_history.retain(|&seen| seen != id);
+        self.activation_history.push(id);
         Vec::new()
     }
 
@@ -519,22 +554,74 @@ impl BrowserState {
     }
 
     pub fn close_tab_with_policy(&mut self, id: TabId, auto_load_unloaded: bool) -> Option<TabId> {
+        self.close_tab_with_settings(
+            id,
+            CloseTabPolicy {
+                auto_load_unloaded,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn close_tab_with_settings(&mut self, id: TabId, policy: CloseTabPolicy) -> Option<TabId> {
         let idx = self.tabs.iter().position(|t| t.id == id)?;
         let removed = self.tabs.remove(idx);
+        let removed_parent = removed.parent;
+        self.activation_history.retain(|&seen| seen != id);
         self.record_closed_tab(idx, &removed);
         if self.active_tab == Some(id) {
-            let next = if self.tabs.is_empty() {
-                None
-            } else {
-                let next_idx = idx.min(self.tabs.len() - 1);
-                Some(self.tabs[next_idx].id)
-            };
+            let next = self.pick_next_active_tab(idx, removed_parent, policy);
             self.active_tab = next;
             if let Some(next_id) = next {
-                self.activate_tab_with_policy(next_id, auto_load_unloaded);
+                self.activate_tab_with_policy(next_id, policy.auto_load_unloaded);
             }
         }
         self.active_tab
+    }
+
+    fn pick_next_active_tab(
+        &self,
+        removed_idx: usize,
+        removed_parent: Option<TabId>,
+        policy: CloseTabPolicy,
+    ) -> Option<TabId> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        if policy.prefer_related
+            && let Some(parent_id) = removed_parent
+        {
+            if let Some(sibling_right) = self.tabs[removed_idx.min(self.tabs.len())..]
+                .iter()
+                .find(|t| t.parent == Some(parent_id))
+            {
+                return Some(sibling_right.id);
+            }
+            if let Some(sibling_left) = self.tabs[..removed_idx.min(self.tabs.len())]
+                .iter()
+                .rev()
+                .find(|t| t.parent == Some(parent_id))
+            {
+                return Some(sibling_left.id);
+            }
+            if self.tabs.iter().any(|t| t.id == parent_id) {
+                return Some(parent_id);
+            }
+        }
+        let fallback_idx = removed_idx.min(self.tabs.len() - 1);
+        match policy.fallback {
+            crate::settings::CloseTabActivation::Right => Some(self.tabs[fallback_idx].id),
+            crate::settings::CloseTabActivation::Left => {
+                Some(self.tabs[removed_idx.saturating_sub(1)].id)
+            }
+            crate::settings::CloseTabActivation::RecentlyUsed => self
+                .activation_history
+                .iter()
+                .rev()
+                .copied()
+                .find(|&id| self.tabs.iter().any(|t| t.id == id))
+                .or_else(|| Some(self.tabs[fallback_idx].id)),
+        }
     }
 
     pub fn close_other_tabs(&mut self, keep_id: TabId, auto_load_unloaded: bool) -> Vec<TabId> {
@@ -556,6 +643,7 @@ impl BrowserState {
             self.record_closed_tab(*idx, tab);
         }
         self.tabs.retain(|t| t.id == keep_id);
+        self.activation_history.retain(|&id| id == keep_id);
         if self.active_tab != Some(keep_id) {
             self.activate_tab_with_policy(keep_id, auto_load_unloaded);
         }
@@ -571,6 +659,7 @@ impl BrowserState {
         }
         let removed: Vec<Tab> = self.tabs.drain((idx + 1)..).collect();
         let closed: Vec<TabId> = removed.iter().map(|t| t.id).collect();
+        self.activation_history.retain(|id| !closed.contains(id));
         for (offset, tab) in removed.iter().enumerate() {
             self.record_closed_tab(idx + 1 + offset, tab);
         }
@@ -1188,5 +1277,84 @@ mod tests {
         // Manually dragging/moving a child tab detaches its automatic opener grouping.
         assert!(state.move_tab(c3, 0).is_some());
         assert_eq!(state.tab_mut(c3).unwrap().parent, None);
+    }
+
+    #[test]
+    fn close_tab_prefers_related_siblings_then_parent_then_fallback() {
+        use crate::settings::CloseTabActivation;
+
+        let mut state = BrowserState::default();
+        let a = state.open_tab("https://a.example", true);
+        let b = state.open_tab("https://b.example", false);
+        let child1 = state.open_child_tab_after(Some(a), "https://c1.example", false);
+        let child2 = state.open_child_tab_after(Some(a), "https://c2.example", true);
+        // Strip is [a, child1, child2, b]; active is child2.
+        // Closing child2 jumps to sibling child1 (not neighbor b).
+        let after_c2 = state.close_tab(child2);
+        assert_eq!(after_c2, Some(child1));
+
+        // Closing child1 (last remaining child of a) returns to parent a (not neighbor b).
+        let after_c1 = state.close_tab(child1);
+        assert_eq!(after_c1, Some(a));
+
+        // With `prefer_related = false`, fallback controls the target tab.
+        let child3 = state.open_child_tab_after(Some(a), "https://c3.example", true);
+        let next_right = state.close_tab_with_settings(
+            child3,
+            CloseTabPolicy {
+                auto_load_unloaded: true,
+                prefer_related: false,
+                fallback: CloseTabActivation::Right,
+            },
+        );
+        assert_eq!(next_right, Some(b));
+
+        // Left fallback picks left neighbor.
+        let c = state.open_tab("https://c.example", true);
+        state.activate_tab(b);
+        let next_left = state.close_tab_with_settings(
+            b,
+            CloseTabPolicy {
+                auto_load_unloaded: true,
+                prefer_related: false,
+                fallback: CloseTabActivation::Left,
+            },
+        );
+        assert_eq!(next_left, Some(a));
+
+        // RecentlyUsed fallback returns to the most recently active tab.
+        state.activate_tab(c);
+        state.activate_tab(a);
+        let d = state.open_tab("https://d.example", false);
+        state.activate_tab(c);
+        state.activate_tab(d);
+        let next_mru = state.close_tab_with_settings(
+            d,
+            CloseTabPolicy {
+                auto_load_unloaded: true,
+                prefer_related: false,
+                fallback: CloseTabActivation::RecentlyUsed,
+            },
+        );
+        assert_eq!(next_mru, Some(c));
+    }
+
+    #[test]
+    fn open_child_tab_immediately_after_inserts_right_after_anchor_and_returns_to_parent() {
+        let mut state = BrowserState::default();
+        let a = state.open_tab("https://site.example", true);
+        let b = state.open_tab("https://other.example", false);
+        let c1 = state.open_child_tab_after(Some(a), "https://child.example", false);
+
+        // Even with existing child `c1`, inserting immediately after `a` places the new tab
+        // right next to `a` (e.g. Site Settings opened from `a`'s popup) and preserves parent.
+        let settings = state.open_child_tab_immediately_after(Some(a), "vetra://settings", true);
+        let ids: Vec<TabId> = state.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![a, settings, c1, b]);
+        assert_eq!(state.tab_mut(settings).unwrap().parent, Some(a));
+
+        // When `a` has no other child tabs, closing `settings` returns directly to `a`.
+        state.close_tab(c1);
+        assert_eq!(state.close_tab(settings), Some(a));
     }
 }

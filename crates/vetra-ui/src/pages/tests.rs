@@ -245,6 +245,7 @@ fn sample_settings_page_data(
         language_select_open: false,
         history_retention_select_open: false,
         idle_unload_select_open: false,
+        close_tab_activation_select_open: false,
         search_engines,
         search_engine_list_scroll: ScrollHandle::new(),
         search_engine_list_smooth_scroll: new_smooth_scroll_handle(),
@@ -265,6 +266,8 @@ fn sample_settings_page_data(
         ask_where_to_save_downloads: true,
         auto_load_unloaded_tabs: true,
         idle_unload_timeout: IdleUnloadTimeout::Minutes30,
+        prefer_related_tab_on_close: true,
+        close_tab_activation: vetra_core::CloseTabActivation::Right,
         alt_click_toggle_tab_load: true,
         middle_click_close_tab: true,
         tab_drag_reorder: true,
@@ -339,6 +342,10 @@ fn noop_settings_page_actions() -> SettingsPageActions {
         toggle_idle_unload_select: Box::new(|_, _, _| {}),
         dismiss_idle_unload_select: Box::new(|_, _, _| {}),
         select_idle_unload_timeout: Rc::new(|_, _, _| {}),
+        toggle_prefer_related_tab_on_close: Box::new(|_, _, _| {}),
+        toggle_close_tab_activation_select: Box::new(|_, _, _| {}),
+        dismiss_close_tab_activation_select: Box::new(|_, _, _| {}),
+        select_close_tab_activation: Rc::new(|_, _, _| {}),
         toggle_alt_click_toggle_tab_load: Box::new(|_, _, _| {}),
         toggle_middle_click_close_tab: Box::new(|_, _, _| {}),
         toggle_tab_drag_reorder: Box::new(|_, _, _| {}),
@@ -471,6 +478,42 @@ fn assert_tabs_and_search_engine_matches(bindings: &ShortcutBindings) {
         bindings,
     );
     assert!(defer_media_en.has_tabs() && defer_media_en.tabs_defer_bg_media);
+
+    let close_related_ru = collect_settings_search_matches(
+        "связанной вкладке",
+        Language::Russian,
+        "settings.cfg",
+        bindings,
+    );
+    assert!(
+        close_related_ru.has_tabs()
+            && close_related_ru.tabs_prefer_related_on_close
+            && !close_related_ru.tabs_restore_on_startup
+    );
+
+    let close_mru_ru = collect_settings_search_matches(
+        "последней активной",
+        Language::Russian,
+        "settings.cfg",
+        bindings,
+    );
+    assert!(
+        close_mru_ru.has_tabs()
+            && close_mru_ru.tabs_close_tab_activation
+            && !close_mru_ru.tabs_idle_unload
+    );
+
+    let close_related_en =
+        collect_settings_search_matches("related tab", Language::English, "settings.cfg", bindings);
+    assert!(close_related_en.has_tabs() && close_related_en.tabs_prefer_related_on_close);
+
+    let close_mru_en = collect_settings_search_matches(
+        "most recently used",
+        Language::English,
+        "settings.cfg",
+        bindings,
+    );
+    assert!(close_mru_en.has_tabs() && close_mru_en.tabs_close_tab_activation);
 
     let tabs_ru =
         collect_settings_search_matches("вкладки", Language::Russian, "settings.cfg", bindings);
@@ -1129,4 +1172,90 @@ fn downloads_page_renders_and_dispatches_filter_header_and_card_actions(
     assert_eq!(*log.retried.borrow(), vec![DownloadId(3), DownloadId(6)]);
     assert_eq!(*log.copied.borrow(), vec![DownloadId(4)]);
     assert_eq!(*log.removed.borrow(), vec![DownloadId(4)]);
+}
+
+#[gpui::test]
+fn tabs_settings_page_clicks_close_tab_toggle_and_select(cx: &mut gpui::TestAppContext) {
+    use crate::test_support::click_selector;
+
+    struct TabsSettingsHarness {
+        select_open: bool,
+        prefer_related: bool,
+        close_mode: vetra_core::CloseTabActivation,
+        toggled_prefer_related: Rc<std::cell::Cell<usize>>,
+        toggled_select: Rc<std::cell::Cell<usize>>,
+        selected_modes: Rc<RefCell<Vec<vetra_core::CloseTabActivation>>>,
+    }
+
+    impl Render for TabsSettingsHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let mut data = sample_settings_page_data(
+                Language::Russian,
+                SettingsSection::TabsAndPanels,
+                false,
+                vetra_core::LinkClickBindings::default(),
+                crate::pages::LinkClickEditState::Idle,
+                ShortcutBindings::default(),
+                ShortcutEditState::Idle,
+            );
+            data.prefer_related_tab_on_close = self.prefer_related;
+            data.close_tab_activation = self.close_mode;
+            data.close_tab_activation_select_open = self.select_open;
+
+            let mut actions = noop_settings_page_actions();
+            let prefer_related_count = self.toggled_prefer_related.clone();
+            actions.toggle_prefer_related_tab_on_close = Box::new(move |_, _, _| {
+                prefer_related_count.set(prefer_related_count.get() + 1);
+            });
+            let select_toggle_count = self.toggled_select.clone();
+            actions.toggle_close_tab_activation_select =
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    select_toggle_count.set(select_toggle_count.get() + 1);
+                    this.select_open = !this.select_open;
+                    cx.notify();
+                }));
+            let sel_modes = self.selected_modes.clone();
+            actions.select_close_tab_activation =
+                Rc::new(cx.listener(move |this, &mode, _, cx| {
+                    sel_modes.borrow_mut().push(mode);
+                    this.close_mode = mode;
+                    this.select_open = false;
+                    cx.notify();
+                }));
+
+            render_settings_page(data, actions)
+        }
+    }
+
+    let toggled_prefer_related = Rc::new(std::cell::Cell::new(0));
+    let toggled_select = Rc::new(std::cell::Cell::new(0));
+    let selected_modes = Rc::new(RefCell::new(Vec::new()));
+
+    let rel_c = toggled_prefer_related.clone();
+    let sel_c = toggled_select.clone();
+    let modes_c = selected_modes.clone();
+
+    let (_view, vcx) = cx.add_window_view(move |_window, _cx| TabsSettingsHarness {
+        select_open: false,
+        prefer_related: true,
+        close_mode: vetra_core::CloseTabActivation::Right,
+        toggled_prefer_related: rel_c,
+        toggled_select: sel_c,
+        selected_modes: modes_c,
+    });
+    vcx.simulate_resize(gpui::size(px(960.0), px(1400.0)));
+    vcx.run_until_parked();
+
+    click_selector(vcx, "setting-prefer-related-tab-on-close");
+    assert_eq!(toggled_prefer_related.get(), 1);
+
+    click_selector(vcx, "setting-close-tab-activation-select");
+    assert_eq!(toggled_select.get(), 1);
+    vcx.run_until_parked();
+
+    click_selector(vcx, "setting-close-tab-activation-recently_used");
+    assert_eq!(
+        *selected_modes.borrow(),
+        vec![vetra_core::CloseTabActivation::RecentlyUsed]
+    );
 }

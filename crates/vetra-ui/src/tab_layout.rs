@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::debug;
 use vetra_core::{
-    BrowserCommand, BrowserEvent, BrowserState, ScriptEngine, StyleSheet, TabId, TabLifecycle,
-    TextInputState,
+    BrowserCommand, BrowserEvent, BrowserState, CloseTabPolicy, ScriptEngine, StyleSheet, TabId,
+    TabLifecycle, TextInputState,
 };
 use vetra_engine::WebEngine;
 
@@ -1188,16 +1188,16 @@ impl TabSwitchCtx<'_> {
 
     #[cfg(test)]
     pub(crate) fn close_and_sync(&mut self, id: TabId) -> Option<TabActivationOutcome> {
-        self.close_and_sync_with_policy(id, true)
+        self.close_and_sync_with_policy(id, CloseTabPolicy::default())
     }
 
     pub(crate) fn close_and_sync_with_policy(
         &mut self,
         id: TabId,
-        auto_load_unloaded: bool,
+        policy: CloseTabPolicy,
     ) -> Option<TabActivationOutcome> {
         let prev_active = self.state.active_tab;
-        let Some(next_id) = self.state.close_tab_with_policy(id, auto_load_unloaded) else {
+        let Some(next_id) = self.state.close_tab_with_settings(id, policy) else {
             let _ = self.engine.unload_tab(id);
             return None;
         };

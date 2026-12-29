@@ -408,10 +408,8 @@ impl VetraWindow {
             .remove(&active);
         self.fullscreen_ui.state.forget_tab(active);
         let _ = self.engine.unload_tab(active);
-        if let Some(next_id) = self
-            .state
-            .close_tab_with_policy(active, self.settings.auto_load_unloaded_tabs)
-        {
+        let close_policy = self.close_tab_policy();
+        if let Some(next_id) = self.state.close_tab_with_settings(active, close_policy) {
             let unloaded = self
                 .state
                 .activate_tab_with_policy(next_id, self.settings.auto_load_unloaded_tabs);

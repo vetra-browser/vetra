@@ -122,6 +122,8 @@ fn resolve_settings_matches(data: &SettingsPageData, is_searching: bool) -> Sett
         tabs_defer_bg_media: is_tabs,
         tabs_idle_unload: is_tabs,
         tabs_auto_load: is_tabs,
+        tabs_prefer_related_on_close: is_tabs,
+        tabs_close_tab_activation: is_tabs,
         shortcut_actions: if is_shortcuts {
             ShortcutAction::ALL.to_vec()
         } else {
@@ -460,6 +462,16 @@ fn build_address_bar_and_tabs_sections(
             toggle_idle_unload_select: take_click(&mut actions.toggle_idle_unload_select),
             dismiss_idle_unload_select: take_dismiss(&mut actions.dismiss_idle_unload_select),
             select_idle_unload_timeout: actions.select_idle_unload_timeout.clone(),
+            toggle_prefer_related_tab_on_close: take_click(
+                &mut actions.toggle_prefer_related_tab_on_close,
+            ),
+            toggle_close_tab_activation_select: take_click(
+                &mut actions.toggle_close_tab_activation_select,
+            ),
+            dismiss_close_tab_activation_select: take_dismiss(
+                &mut actions.dismiss_close_tab_activation_select,
+            ),
+            select_close_tab_activation: actions.select_close_tab_activation.clone(),
         },
     )
     .into_any_element();

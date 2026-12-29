@@ -917,6 +917,8 @@ impl RenderOnce for SettingToggleRow {
             );
             let row_border = lerp_hsla(p.card_border, p.card_hover_border, frame.hover);
 
+            #[cfg(test)]
+            let debug_sel = element_id_debug_selector(&id);
             let mut row = div()
                 .id(id)
                 .w_full()
@@ -930,6 +932,10 @@ impl RenderOnce for SettingToggleRow {
                 .bg(row_bg)
                 .border_1()
                 .border_color(row_border);
+            #[cfg(test)]
+            {
+                row = row.debug_selector(move || debug_sel.clone());
+            }
 
             row = match kind {
                 ToggleKind::Checkbox => row.child(indicator).child(text_col),
@@ -1123,6 +1129,8 @@ impl RenderOnce for Select {
             let chevron_color = lerp_hsla(p.text_secondary, p.text_primary, emph);
             let chevron_angle = frame.active * std::f32::consts::PI;
 
+            #[cfg(test)]
+            let debug_sel = element_id_debug_selector(&trigger_id);
             let mut el = div()
                 .id(trigger_id)
                 .w(px(width_px))
@@ -1154,6 +1162,10 @@ impl RenderOnce for Select {
                         .color(chevron_color)
                         .rotate(chevron_angle),
                 );
+            #[cfg(test)]
+            {
+                el = el.debug_selector(move || debug_sel.clone());
+            }
 
             if disabled {
                 el = el.opacity(0.45);
@@ -1219,9 +1231,14 @@ fn render_select_option_row(opt: SelectOption, p: &UiPalette) -> AnyElement {
         let bg_fill = lerp_optional_hsla(None, Some(hover_bg), frame.hover)
             .map(|c| apply_press_tint(c, frame.press));
 
-        let mut r = div()
-            .id(opt_id)
-            .w_full()
+        #[cfg(test)]
+        let debug_sel = element_id_debug_selector(&opt_id);
+        let mut r = div().id(opt_id).w_full();
+        #[cfg(test)]
+        {
+            r = r.debug_selector(move || debug_sel.clone());
+        }
+        r = r
             .h(px(MENU_ITEM_HEIGHT_PX))
             .px(px(8.0))
             .flex_shrink_0()

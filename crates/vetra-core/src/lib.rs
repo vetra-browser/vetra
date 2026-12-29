@@ -86,10 +86,10 @@ pub use search_suggestions::{
 };
 pub use session::{SavedSession, SavedTab, SavedWindowPlacement, SavedWindowSession};
 pub use settings::{
-    AppSettings, ChromePanelConfig, DEFAULT_TAB_MAX_WIDTH_PX, DEFAULT_TAB_MIN_WIDTH_PX,
-    MAX_PANELS_PER_EDGE, MenuButtonIcon, PanelEdge, TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX,
-    TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabAudioIconPosition, TabMinWidth, ToolbarItem,
-    WindowControlsSide,
+    AppSettings, ChromePanelConfig, CloseTabActivation, DEFAULT_TAB_MAX_WIDTH_PX,
+    DEFAULT_TAB_MIN_WIDTH_PX, MAX_PANELS_PER_EDGE, MenuButtonIcon, PanelEdge,
+    TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX,
+    TabAudioIconPosition, TabMinWidth, ToolbarItem, WindowControlsSide,
 };
 pub use shortcuts::{
     ShortcutAction, ShortcutBindings, ShortcutGroup, format_shortcut, format_shortcut_display,
@@ -110,7 +110,7 @@ pub use style::{
     parse_stylesheet, parse_theme_with_defaults,
 };
 pub use tabs::{
-    AwakeClock, BrowserState, ClosedTab, IdleUnloadTimeout, MAX_CLOSED_TABS,
+    AwakeClock, BrowserState, CloseTabPolicy, ClosedTab, IdleUnloadTimeout, MAX_CLOSED_TABS,
     MAX_TAB_HISTORY_ENTRIES, SLEEP_GAP_THRESHOLD, Tab, TabEngineNavBridge, TabHistoryDeltaPlan,
     TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan, UnloadPolicy,
 };

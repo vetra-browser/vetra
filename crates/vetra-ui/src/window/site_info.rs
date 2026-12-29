@@ -404,7 +404,8 @@ impl VetraWindow {
     }
 
     fn open_site_settings_for_origin(&mut self, origin: Option<&str>, cx: &mut Context<Self>) {
-        self.open_settings_tab(Some(SettingsSection::Sites), cx);
+        let parent_id = self.state.active_tab;
+        self.open_settings_tab_after_parent(parent_id, Some(SettingsSection::Sites), cx);
         if let Some(orig) = origin
             && let Some(active_id) = self.state.active_tab
         {

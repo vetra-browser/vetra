@@ -1202,7 +1202,7 @@ impl VetraWindow {
             let _ = self.engine.unload_tab(*id);
             let _ = self
                 .state
-                .close_tab_with_policy(*id, self.settings.auto_load_unloaded_tabs);
+                .close_tab_with_settings(*id, self.close_tab_policy());
         }
         self.flush_closed_tabs_to_hub();
         self.finish_bulk_close_sync(prev_active, cx);
@@ -1603,6 +1603,24 @@ impl VetraWindow {
         self.open_new_tab(section.url().to_string(), cx);
     }
 
+    pub(super) fn open_settings_tab_after_parent(
+        &mut self,
+        parent_id: Option<TabId>,
+        target_section: Option<SettingsSection>,
+        cx: &mut Context<Self>,
+    ) {
+        let section = target_section.unwrap_or_default();
+        let id = self.state.open_child_tab_immediately_after(
+            parent_id,
+            section.url().to_string(),
+            false,
+        );
+        if self.settings.animations {
+            self.tab_strip.opening_tabs.insert(id, None);
+        }
+        self.activate_tab_with_load_policy(id, true, cx);
+    }
+
     pub(super) fn open_internal_tab(&mut self, page: InternalPage, cx: &mut Context<Self>) {
         if let InternalPage::Settings(section) = page {
             self.open_settings_tab(Some(section), cx);
@@ -1657,6 +1675,7 @@ impl VetraWindow {
             self.close_current_window(true, cx);
             return;
         }
+        let close_policy = self.close_tab_policy();
         let outcome = TabSwitchCtx {
             state: &mut self.state,
             select_state: &mut self.select_state,
@@ -1668,7 +1687,7 @@ impl VetraWindow {
             host_attached: *self.host_attached.borrow(),
             script_engine: &mut self.script_engine,
         }
-        .close_and_sync_with_policy(id, self.settings.auto_load_unloaded_tabs);
+        .close_and_sync_with_policy(id, close_policy);
         if let Some(outcome) = outcome {
             if outcome.switched
                 && let Some(active_id) = self.state.active_tab

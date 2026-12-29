@@ -368,6 +368,39 @@ impl WindowControlsSide {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CloseTabActivation {
+    #[default]
+    Right,
+    Left,
+    RecentlyUsed,
+}
+
+impl CloseTabActivation {
+    pub const ALL: [Self; 3] = [Self::Right, Self::Left, Self::RecentlyUsed];
+
+    #[must_use]
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Left => "left",
+            Self::RecentlyUsed => "recently_used",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_config_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "right" | "next" | "below" => Some(Self::Right),
+            "left" | "prev" | "previous" | "above" => Some(Self::Left),
+            "recently_used" | "recently-used" | "mru" | "last_active" | "last-active" => {
+                Some(Self::RecentlyUsed)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TabAudioIconPosition {
     #[default]
     LeftOfCloseButton,
@@ -461,6 +494,8 @@ pub struct AppSettings {
     pub history_retention: HistoryRetention,
     pub auto_load_unloaded_tabs: bool,
     pub idle_unload_timeout: IdleUnloadTimeout,
+    pub prefer_related_tab_on_close: bool,
+    pub close_tab_activation: CloseTabActivation,
     pub alt_click_toggle_tab_load: bool,
     pub middle_click_close_tab: bool,
     pub tab_drag_reorder: bool,
@@ -498,6 +533,8 @@ impl Default for AppSettings {
             history_retention: HistoryRetention::default(),
             auto_load_unloaded_tabs: true,
             idle_unload_timeout: IdleUnloadTimeout::default(),
+            prefer_related_tab_on_close: true,
+            close_tab_activation: CloseTabActivation::default(),
             alt_click_toggle_tab_load: true,
             middle_click_close_tab: true,
             tab_drag_reorder: true,
@@ -592,6 +629,7 @@ impl AppSettingsParser {
             }
             "defer_background_tab_media" => &mut self.settings.defer_background_tab_media,
             "auto_load_unloaded_tabs" => &mut self.settings.auto_load_unloaded_tabs,
+            "prefer_related_tab_on_close" => &mut self.settings.prefer_related_tab_on_close,
             "alt_click_toggle_tab_load" => &mut self.settings.alt_click_toggle_tab_load,
             "middle_click_close_tab" => &mut self.settings.middle_click_close_tab,
             "tab_drag_reorder" => &mut self.settings.tab_drag_reorder,
@@ -666,6 +704,11 @@ impl AppSettingsParser {
             "tab_audio_icon_position" => {
                 if let Some(parsed) = TabAudioIconPosition::parse_config_key(value) {
                     self.settings.tab_audio_icon_position = parsed;
+                }
+            }
+            "close_tab_activation" => {
+                if let Some(parsed) = CloseTabActivation::parse_config_key(value) {
+                    self.settings.close_tab_activation = parsed;
                 }
             }
             "menu_button_icon" => {
@@ -942,7 +985,7 @@ impl AppSettings {
             .as_ref()
             .map_or_default(|p| p.to_string_lossy().into_owned());
         let mut out = format!(
-            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nanimations = {}\nsystem_window_frame = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
+            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nanimations = {}\nsystem_window_frame = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nprefer_related_tab_on_close = {}\nclose_tab_activation = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
             self.language.code(),
             self.search_engines.default_id(),
             self.address_bar_history_suggestions,
@@ -957,6 +1000,8 @@ impl AppSettings {
             self.history_retention.config_key(),
             self.auto_load_unloaded_tabs,
             self.idle_unload_timeout.config_key(),
+            self.prefer_related_tab_on_close,
+            self.close_tab_activation.config_key(),
             self.alt_click_toggle_tab_load,
             self.middle_click_close_tab,
             self.tab_drag_reorder,
@@ -1217,6 +1262,31 @@ mod tests {
     }
 
     #[test]
+    fn round_trips_close_tab_activation_and_defaults_chrome_on_legacy_files() {
+        let legacy = "language = ru\nrestore_previous_tabs = true\n";
+        let parsed_legacy = AppSettings::parse(legacy);
+        assert!(parsed_legacy.prefer_related_tab_on_close);
+        assert_eq!(
+            parsed_legacy.close_tab_activation,
+            super::CloseTabActivation::Right
+        );
+
+        for mode in super::CloseTabActivation::ALL {
+            let custom = AppSettings {
+                prefer_related_tab_on_close: false,
+                close_tab_activation: mode,
+                ..Default::default()
+            };
+            let serialized = custom.serialize();
+            assert!(serialized.contains("prefer_related_tab_on_close = false\n"));
+            assert!(
+                serialized.contains(&format!("close_tab_activation = {}\n", mode.config_key()))
+            );
+            assert_eq!(AppSettings::parse(&serialized), custom);
+        }
+    }
+
+    #[test]
     fn round_trips_alt_click_toggle_tab_load_and_defaults_true_on_legacy_files() {
         let legacy = "language = ru\nrestore_previous_tabs = true\n";
         let parsed_legacy = AppSettings::parse(legacy);
@@ -1280,6 +1350,8 @@ mod tests {
             defer_background_tab_media: true,
             history_retention: HistoryRetention::Month1,
             auto_load_unloaded_tabs: true,
+            prefer_related_tab_on_close: true,
+            close_tab_activation: super::CloseTabActivation::Left,
             idle_unload_timeout: super::IdleUnloadTimeout::Hour1,
             alt_click_toggle_tab_load: true,
             middle_click_close_tab: true,
@@ -1342,6 +1414,8 @@ mod tests {
             defer_background_tab_media: false,
             history_retention: HistoryRetention::Never,
             auto_load_unloaded_tabs: false,
+            prefer_related_tab_on_close: false,
+            close_tab_activation: super::CloseTabActivation::RecentlyUsed,
             idle_unload_timeout: super::IdleUnloadTimeout::Never,
             alt_click_toggle_tab_load: false,
             middle_click_close_tab: false,

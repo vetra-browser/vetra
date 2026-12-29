@@ -6,9 +6,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 use vetra_core::{
-    HistoryRetention, IdleUnloadTimeout, Language, LinkClickBindings, LinkClickGesture,
-    LinkOpenAction, PermissionDecision, SearchEngineCatalog, ShortcutAction, ShortcutBindings,
-    SitePermission, SitePermissionGroup, SitePermissions, TabAudioIconPosition,
+    CloseTabActivation, HistoryRetention, IdleUnloadTimeout, Language, LinkClickBindings,
+    LinkClickGesture, LinkOpenAction, PermissionDecision, SearchEngineCatalog, ShortcutAction,
+    ShortcutBindings, SitePermission, SitePermissionGroup, SitePermissions, TabAudioIconPosition,
 };
 
 use super::super::{
@@ -55,6 +55,7 @@ pub type SearchEngineFieldMouseDownHandler =
 pub type SearchEngineFieldClearHandler =
     Rc<dyn Fn(&SearchEngineEditorField, &mut Window, &mut App)>;
 pub type IdleUnloadTimeoutSelectHandler = Rc<dyn Fn(&IdleUnloadTimeout, &mut Window, &mut App)>;
+pub type CloseTabActivationSelectHandler = Rc<dyn Fn(&CloseTabActivation, &mut Window, &mut App)>;
 pub type ToggleLinkClickPickerHandler =
     Rc<dyn Fn(&(LinkOpenAction, Option<usize>), &mut Window, &mut App)>;
 pub type LinkClickPickerDismissHandler = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
@@ -88,6 +89,18 @@ pub const fn idle_unload_timeout_label(
         IdleUnloadTimeout::Hours3 => s.idle_unload_3h,
         IdleUnloadTimeout::Hours6 => s.idle_unload_6h,
         IdleUnloadTimeout::Hours12 => s.idle_unload_12h,
+    }
+}
+
+pub const fn close_tab_activation_label(
+    mode: CloseTabActivation,
+    language: Language,
+) -> &'static str {
+    let s = language.strings();
+    match mode {
+        CloseTabActivation::Right => s.close_tab_activation_right,
+        CloseTabActivation::Left => s.close_tab_activation_left,
+        CloseTabActivation::RecentlyUsed => s.close_tab_activation_recently_used,
     }
 }
 pub type StartShortcutRecordHandler =
@@ -212,6 +225,7 @@ pub struct SettingsPageData {
     pub language_select_open: bool,
     pub history_retention_select_open: bool,
     pub idle_unload_select_open: bool,
+    pub close_tab_activation_select_open: bool,
     pub search_engines: SearchEngineCatalog,
     pub search_engine_list_scroll: ScrollHandle,
     pub search_engine_list_smooth_scroll: SmoothScrollHandle,
@@ -232,6 +246,8 @@ pub struct SettingsPageData {
     pub ask_where_to_save_downloads: bool,
     pub auto_load_unloaded_tabs: bool,
     pub idle_unload_timeout: IdleUnloadTimeout,
+    pub prefer_related_tab_on_close: bool,
+    pub close_tab_activation: CloseTabActivation,
     pub alt_click_toggle_tab_load: bool,
     pub middle_click_close_tab: bool,
     pub tab_drag_reorder: bool,
@@ -304,6 +320,10 @@ pub struct SettingsPageActions {
     pub toggle_idle_unload_select: ClickHandler,
     pub dismiss_idle_unload_select: SelectDismissHandler,
     pub select_idle_unload_timeout: IdleUnloadTimeoutSelectHandler,
+    pub toggle_prefer_related_tab_on_close: ClickHandler,
+    pub toggle_close_tab_activation_select: ClickHandler,
+    pub dismiss_close_tab_activation_select: SelectDismissHandler,
+    pub select_close_tab_activation: CloseTabActivationSelectHandler,
     pub toggle_alt_click_toggle_tab_load: ClickHandler,
     pub toggle_middle_click_close_tab: ClickHandler,
     pub toggle_tab_drag_reorder: ClickHandler,

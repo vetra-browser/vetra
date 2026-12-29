@@ -1300,6 +1300,40 @@ impl VetraWindow {
         cx.notify();
     }
 
+    pub(super) fn set_prefer_related_tab_on_close(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.prefer_related_tab_on_close == enabled {
+            return;
+        }
+        self.settings.prefer_related_tab_on_close = enabled;
+        self.persist_and_sync_settings(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_close_tab_activation(
+        &mut self,
+        mode: vetra_core::CloseTabActivation,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.close_tab_activation == mode {
+            return;
+        }
+        self.settings.close_tab_activation = mode;
+        self.persist_and_sync_settings(cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_tab_policy(&self) -> vetra_core::CloseTabPolicy {
+        vetra_core::CloseTabPolicy {
+            auto_load_unloaded: self.settings.auto_load_unloaded_tabs,
+            prefer_related: self.settings.prefer_related_tab_on_close,
+            fallback: self.settings.close_tab_activation,
+        }
+    }
+
     pub(super) fn set_alt_click_toggle_tab_load(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.settings.alt_click_toggle_tab_load == enabled {
             return;
