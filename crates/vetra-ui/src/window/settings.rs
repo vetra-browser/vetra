@@ -356,21 +356,21 @@ impl VetraWindow {
             ToolbarItem::Forward => show_forward,
             _ => true,
         };
-        let panels = [
-            (ChromePanel::TabBar, "tab-bar"),
-            (ChromePanel::UrlBar, "url-bar"),
-        ];
-        let snapshots: Vec<PanelSyncSnapshot> = panels
+        let snapshots: Vec<PanelSyncSnapshot> = self
+            .settings
+            .panels
             .iter()
-            .map(|&(panel, selector)| {
+            .enumerate()
+            .filter_map(|(panel_idx, old_panel)| {
+                let (next_idx, _) = loaded.panel_by_id(&old_panel.id)?;
                 let gap_px = self
                     .stylesheet
-                    .resolve(Some(selector), &[])
+                    .resolve(Some(&old_panel.id), &["panel"])
                     .gap
                     .unwrap_or(6.0)
                     .max(0.0);
-                let old_keys = self.global_panel_keys(panel);
-                let next_keys: Vec<ToolbarItemKey> = global_panel_keys_for(loaded, panel)
+                let old_keys = self.global_panel_keys(panel_idx);
+                let next_keys: Vec<ToolbarItemKey> = global_panel_keys_for(loaded, next_idx)
                     .into_iter()
                     .filter(is_item_visible)
                     .collect();
@@ -386,7 +386,7 @@ impl VetraWindow {
                             .map(|b| (key, f32::from(b.origin.x), f32::from(b.size.width)))
                     })
                     .collect();
-                (panel, gap_px, old_keys, next_keys, old_bounds)
+                Some((panel_idx, gap_px, old_keys, next_keys, old_bounds))
             })
             .collect();
         let extra_origins: Vec<(ToolbarItemKey, f32, f32, f32)> = snapshots
@@ -614,7 +614,6 @@ impl VetraWindow {
     pub(super) fn apply_loaded_settings(&mut self, loaded: AppSettings, cx: &mut Context<Self>) {
         let lang_changed = self.settings.language != loaded.language;
         let animations_changed = self.settings.animations != loaded.animations;
-        let auto_hide_changed = self.settings.auto_hide_tabs != loaded.auto_hide_tabs;
         let shortcuts_changed = self.settings.shortcuts != loaded.shortcuts;
         let defer_bg_media_changed =
             self.settings.defer_background_tab_media != loaded.defer_background_tab_media;
@@ -624,17 +623,12 @@ impl VetraWindow {
         let menu_icon_changed = self.settings.menu_button_icon != loaded.menu_button_icon
             || self.settings.menu_button_logo_color != loaded.menu_button_logo_color
             || self.settings.menu_button_logo_chevron != loaded.menu_button_logo_chevron;
-        let toolbar_layout_changed = self.settings.tab_bar_items != loaded.tab_bar_items
-            || self.settings.url_bar_items != loaded.url_bar_items
-            || self.settings.tab_bar_above_url_bar != loaded.tab_bar_above_url_bar
-            || self.settings.window_controls_side != loaded.window_controls_side
+        let panels_changed = self.settings.panels != loaded.panels;
+        let toolbar_layout_changed = panels_changed
             || self.settings.hide_back_when_empty != loaded.hide_back_when_empty
             || self.settings.hide_forward_when_empty != loaded.hide_forward_when_empty;
 
-        if !should_reduce_motion(&loaded)
-            && (self.settings.tab_bar_items != loaded.tab_bar_items
-                || self.settings.url_bar_items != loaded.url_bar_items)
-        {
+        if !should_reduce_motion(&loaded) && panels_changed {
             self.queue_toolbar_layout_sync_animations(&loaded);
         }
         self.settings = loaded;
@@ -671,16 +665,10 @@ impl VetraWindow {
             self.state.set_language(language);
             self.propagate_language_to_popups(language, cx);
         }
-        if auto_hide_changed {
-            let visible = !self.settings.auto_hide_tabs
-                || self.toolbar.customize_active
-                || self.chrome_metrics.pointer_near_top;
-            self.state.set_panel_visible("tab-bar", visible);
-        }
         if menu_icon_changed {
             self.sync_customize_palette_state(cx);
         }
-        if menu_icon_changed || auto_hide_changed || toolbar_layout_changed {
+        if menu_icon_changed || toolbar_layout_changed {
             self.sync_widget_popover_settings(cx);
             self.bump_animation_pacing();
         }
@@ -1348,21 +1336,6 @@ impl VetraWindow {
         }
         self.settings.tab_bar_wheel_scroll = enabled;
         self.persist_and_sync_settings(cx);
-        cx.notify();
-    }
-
-    pub(super) fn set_auto_hide_tabs(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.settings.auto_hide_tabs = enabled;
-        self.persist_and_sync_settings(cx);
-        self.sync_widget_popover_settings(cx);
-        if enabled {
-            self.state.set_panel_visible(
-                "tab-bar",
-                self.toolbar.customize_active || self.chrome_metrics.pointer_near_top,
-            );
-        } else {
-            self.state.set_panel_visible("tab-bar", true);
-        }
         cx.notify();
     }
 

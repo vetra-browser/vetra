@@ -419,6 +419,134 @@ fn toolbar_sync_slide_deltas_only_animates_same_panel_reorders() {
     );
 }
 
+#[test]
+fn panel_seam_hit_test_matches_boundaries_without_triggering_inside_panel_body() {
+    let top_rects = [(0.0, 36.0), (36.0, 72.0)];
+    assert_eq!(
+        collect_panel_seam_positions(PanelEdge::Top, &top_rects),
+        vec![(0, 0.0), (1, 36.0), (2, 72.0)]
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Top, &top_rects, 2.0, &[]),
+        Some(NewPanelDropSlot {
+            edge: PanelEdge::Top,
+            edge_slot_idx: 0,
+        })
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Top, &top_rects, 18.0, &[]),
+        None
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Top, &top_rects, 35.0, &[]),
+        Some(NewPanelDropSlot {
+            edge: PanelEdge::Top,
+            edge_slot_idx: 1,
+        })
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Top, &top_rects, 54.0, &[]),
+        None
+    );
+    // Viewport-facing bottom seam of Top panels accepts pointers just inside and up to 24px below.
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Top, &top_rects, 88.0, &[]),
+        Some(NewPanelDropSlot {
+            edge: PanelEdge::Top,
+            edge_slot_idx: 2,
+        })
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Top, &top_rects, 100.0, &[]),
+        None
+    );
+
+    let bottom_rects = [(600.0, 636.0), (636.0, 672.0)];
+    assert_eq!(
+        collect_panel_seam_positions(PanelEdge::Bottom, &bottom_rects),
+        vec![(0, 600.0), (1, 636.0), (2, 672.0)]
+    );
+    // Viewport-facing top seam of Bottom panels accepts pointers up to 24px above and 6px inside.
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Bottom, &bottom_rects, 584.0, &[]),
+        Some(NewPanelDropSlot {
+            edge: PanelEdge::Bottom,
+            edge_slot_idx: 0,
+        })
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Bottom, &bottom_rects, 602.0, &[]),
+        Some(NewPanelDropSlot {
+            edge: PanelEdge::Bottom,
+            edge_slot_idx: 0,
+        })
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Bottom, &bottom_rects, 618.0, &[]),
+        None
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Bottom, &bottom_rects, 636.0, &[]),
+        Some(NewPanelDropSlot {
+            edge: PanelEdge::Bottom,
+            edge_slot_idx: 1,
+        })
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Bottom, &bottom_rects, 670.0, &[]),
+        Some(NewPanelDropSlot {
+            edge: PanelEdge::Bottom,
+            edge_slot_idx: 2,
+        })
+    );
+}
+
+#[test]
+fn panel_seam_hit_test_skips_redundant_slots_adjacent_to_empty_or_sole_item_panels() {
+    let top_rects = [(0.0, 36.0), (36.0, 72.0)];
+    // Dragging a sole item from top panel 0 (or hovering near an already-emptied panel 0 after
+    // transferring its sole item into panel 1) must skip adjacent no-op seams (0 and 1), while
+    // still allowing non-adjacent slots (e.g. slot 2 below panel 1 or bottom edge).
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Top, &top_rects, 2.0, &[(PanelEdge::Top, 0)]),
+        None
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Top, &top_rects, 35.0, &[(PanelEdge::Top, 0)]),
+        None
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Top, &top_rects, 80.0, &[(PanelEdge::Top, 0)]),
+        Some(NewPanelDropSlot {
+            edge: PanelEdge::Top,
+            edge_slot_idx: 2,
+        })
+    );
+    assert!(!is_redundant_new_panel_slot(
+        NewPanelDropSlot {
+            edge: PanelEdge::Bottom,
+            edge_slot_idx: 0,
+        },
+        &[(PanelEdge::Top, 0)],
+    ));
+    // Dragging the sole item from top panel 1 skips seam 1 and outer seam 2, but keeps seam 0.
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Top, &top_rects, 2.0, &[(PanelEdge::Top, 1)]),
+        Some(NewPanelDropSlot {
+            edge: PanelEdge::Top,
+            edge_slot_idx: 0,
+        })
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Top, &top_rects, 35.0, &[(PanelEdge::Top, 1)]),
+        None
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Top, &top_rects, 74.0, &[(PanelEdge::Top, 1)]),
+        None
+    );
+}
+
 fn make_test_tab_drag(
     tab_id: vetra_core::TabId,
     grab_offset_x: f32,
@@ -723,62 +851,6 @@ fn detached_drag_hover_raise_dwell_and_reset() {
 }
 
 #[test]
-fn window_controls_drag_stays_glued_across_side_flip() {
-    use super::super::{WINDOW_CONTROLS_TOTAL_WIDTH_PX, compute_window_controls_drag_dx};
-    use vetra_core::WindowControlsSide;
-
-    let vp_w = 1000.0;
-    let max_left = vp_w - WINDOW_CONTROLS_TOTAL_WIDTH_PX;
-    // Grab controls near their center (offset = 68px from left edge).
-    let grab_offset_x = 68.0;
-
-    // Just before crossing midpoint (side = Right, anchor = max_left).
-    let cur_before = 501.0;
-    let dx_before =
-        compute_window_controls_drag_dx(WindowControlsSide::Right, vp_w, cur_before, grab_offset_x);
-    let visual_before = max_left + dx_before;
-
-    // Just after crossing midpoint (side flips to Left, anchor = 0).
-    let cur_after = 499.0;
-    let dx_after =
-        compute_window_controls_drag_dx(WindowControlsSide::Left, vp_w, cur_after, grab_offset_x);
-    let visual_after = 0.0 + dx_after;
-
-    // Visual left tracks the cursor 1:1 across the anchor flip with zero teleport.
-    assert!((visual_before - (cur_before - grab_offset_x)).abs() < 1e-4);
-    assert!((visual_after - (cur_after - grab_offset_x)).abs() < 1e-4);
-    assert!((visual_before - visual_after - 2.0).abs() < 1e-4);
-}
-
-#[test]
-fn tab_bar_vertical_padding_swaps_cleanly_when_below_url_bar() {
-    use super::super::resolve_tab_bar_vertical_padding;
-    use vetra_core::style::Edges;
-
-    let tab_pad = Some(Edges {
-        top: 8.0,
-        right: 8.0,
-        bottom: 0.0,
-        left: 8.0,
-    });
-    let url_pad = Some(Edges {
-        top: 6.0,
-        right: 8.0,
-        bottom: 6.0,
-        left: 8.0,
-    });
-
-    assert_eq!(
-        resolve_tab_bar_vertical_padding(tab_pad, url_pad, true),
-        (8.0, 0.0)
-    );
-    assert_eq!(
-        resolve_tab_bar_vertical_padding(tab_pad, url_pad, false),
-        (0.0, 6.0)
-    );
-}
-
-#[test]
 fn compute_toolbar_insert_index_finds_slot_across_panel_bounds() {
     use super::super::{ToolbarItemKey, compute_toolbar_insert_index_by_key};
     use vetra_core::ToolbarItem;
@@ -832,25 +904,43 @@ fn toolbar_resting_x_recovers_actual_slot_after_cross_panel_move() {
 fn palette_lists_repeatable_and_removed_items_with_unique_spacer_keys() {
     use super::super::{ToolbarItemKey, available_palette_items};
     use crate::toolbar_drag::build_panel_item_keys;
-    use vetra_core::ToolbarItem;
+    use vetra_core::{ChromePanelConfig, PanelEdge, ToolbarItem};
 
-    let tab_items = vec![ToolbarItem::TabStrip, ToolbarItem::Spacer];
-    let url_items = vec![
-        ToolbarItem::AddressBar,
-        ToolbarItem::Spacer,
-        ToolbarItem::Spacer,
+    let panels = vec![
+        ChromePanelConfig {
+            id: "tab-bar".to_string(),
+            edge: PanelEdge::Top,
+            auto_hide: false,
+            items: vec![ToolbarItem::TabStrip, ToolbarItem::Spacer],
+        },
+        ChromePanelConfig {
+            id: "url-bar".to_string(),
+            edge: PanelEdge::Top,
+            auto_hide: false,
+            items: vec![
+                ToolbarItem::AddressBar,
+                ToolbarItem::Spacer,
+                ToolbarItem::Spacer,
+                ToolbarItem::Separator,
+            ],
+        },
     ];
 
-    let palette = available_palette_items(&tab_items, &url_items);
-    assert!(palette.contains(&ToolbarItem::Spacer));
-    assert!(palette.contains(&ToolbarItem::Back));
-    assert!(palette.contains(&ToolbarItem::Forward));
-    assert!(palette.contains(&ToolbarItem::Reload));
-    assert!(palette.contains(&ToolbarItem::Menu));
-    assert!(!palette.contains(&ToolbarItem::TabStrip));
-    assert!(!palette.contains(&ToolbarItem::AddressBar));
+    let palette_frameless = available_palette_items(&panels, true);
+    assert!(palette_frameless.contains(&ToolbarItem::Spacer));
+    assert!(palette_frameless.contains(&ToolbarItem::Separator));
+    assert!(palette_frameless.contains(&ToolbarItem::WindowControls));
+    assert!(palette_frameless.contains(&ToolbarItem::Back));
+    assert!(palette_frameless.contains(&ToolbarItem::Forward));
+    assert!(palette_frameless.contains(&ToolbarItem::Reload));
+    assert!(palette_frameless.contains(&ToolbarItem::Menu));
+    assert!(!palette_frameless.contains(&ToolbarItem::TabStrip));
+    assert!(!palette_frameless.contains(&ToolbarItem::AddressBar));
 
-    let url_keys = build_panel_item_keys(&url_items);
+    let palette_system_frame = available_palette_items(&panels, false);
+    assert!(!palette_system_frame.contains(&ToolbarItem::WindowControls));
+
+    let url_keys = build_panel_item_keys(&panels[1].items);
     assert_eq!(
         url_keys,
         vec![
@@ -866,13 +956,18 @@ fn palette_lists_repeatable_and_removed_items_with_unique_spacer_keys() {
                 item: ToolbarItem::Spacer,
                 occurrence: 1,
             },
+            ToolbarItemKey {
+                item: ToolbarItem::Separator,
+                occurrence: 0,
+            },
         ]
     );
 }
 
 #[test]
 fn window_controls_rect_excludes_clicks_from_empty_area_drag() {
-    use super::super::{WINDOW_CONTROLS_TOTAL_WIDTH_PX, window_controls_rect_contains_point};
+    use super::super::WINDOW_CONTROLS_TOTAL_WIDTH_PX;
+    use crate::platform::window_controls_rect_contains_point;
     use vetra_core::WindowControlsSide;
 
     let vp_w = 1000.0;

@@ -1670,9 +1670,13 @@ impl VetraWindow {
         }
         self.chrome_metrics.pointer_near_top = near_top;
         let mut changed = false;
-        if self.settings.auto_hide_tabs && !self.toolbar.customize_active {
-            self.state.set_panel_visible("tab-bar", near_top);
-            changed = true;
+        if !self.toolbar.customize_active {
+            for panel in &self.settings.panels {
+                if panel.edge == PanelEdge::Top && panel.auto_hide {
+                    self.state.set_panel_visible(&panel.id, near_top);
+                    changed = true;
+                }
+            }
         }
         if let Some(ref mut se) = self.script_engine
             && let Ok(cmds) = se.emit_event(BrowserEvent::PointerTopEdge(near_top))

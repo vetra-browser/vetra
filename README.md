@@ -18,7 +18,7 @@
 ### Core Pillars
 
 1. **Speed & low memory footprint** — 100% native GPU-rendered browser chrome (no Electron, React, or HTML/JS UI), zero lag across hundreds of tabs, and automatic LRU/idle tab unloading & process teardown out of the box.
-2. **Pixel-level CSS panel customization** — layout and appearance of browser panels (`#tab-bar`, `#url-bar`, tabs, controls) are driven by an external user `profile/theme.css` (flex/grid, sizing, spacing, colors, gradients, borders, radii, `order`, `opacity`, transitions, `:hover`, and state classes) with live hot-reload and zero recompilation.
+2. **Customizable panels & pixel-level CSS theming** — add up to 4 horizontal panels on the top and bottom edges (drag-and-drop items, dashed `+` creation zones, auto-deleting empty panels, per-panel auto-hide, movable window controls & separators, Undo/Redo), with panel appearance (`.panel`, `#chrome`, `#chrome-bottom`, `#tab-bar`, `#url-bar`, tabs, controls) driven by an external user `profile/theme.css` with live hot-reload and zero recompilation.
 3. **Scriptable behavior without V8 bloat** — embedded lightweight **QuickJS** (`rquickjs`, ES2020+) engine executing `profile/init.js` with live hot-reload to script panels, auto-hide rules, custom hotkeys (layout-independent across Latin and Cyrillic layouts), and tab lifecycle hooks.
 4. **Decoupled web rendering engine** — strict `WebEngine` trait boundary separating browser core & UI from web content rendering. Ships with **Blink (CEF)** in native child-window mode (backed by first-party patent-clean builds with OS media decoders from [`vetra-browser/cef-builds`](https://github.com/vetra-browser/cef-builds)) plus a headless `StubEngine` for instant UI-only development and testing.
 

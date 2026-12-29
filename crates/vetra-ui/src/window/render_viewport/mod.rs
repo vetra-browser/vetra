@@ -14,29 +14,11 @@ struct ChromeFrameMetrics {
 
 #[derive(Clone, Copy)]
 struct ChromeFrameAnimState {
-    tab_bar_phase: f32,
-    tab_bar_settled: bool,
     chrome_reveal_phase: f32,
     chrome_reveal_settled: bool,
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "computed chrome panel visibility and window-frame layout flags"
-)]
-struct ChromePanelLayout {
-    tab_bar_visible: bool,
-    tab_bar_rendered: bool,
-    url_bar_visible: bool,
-    tab_bar_order: i32,
-    url_bar_order: i32,
-    frameless: bool,
-    controls_on_tab_bar: bool,
-    tab_bar_controls_side: Option<WindowControlsSide>,
-    url_bar_controls_side: Option<WindowControlsSide>,
-    tab_bar_controls_reserve: Option<(WindowControlsSide, f32)>,
-    url_bar_controls_reserve: Option<(WindowControlsSide, f32)>,
-}
+const EMPTY_EDGE_HINT_HEIGHT_PX: f32 = 28.0;
 
 impl VetraWindow {
     fn sync_pre_render_window_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -74,30 +56,6 @@ impl VetraWindow {
         self.nav_history.press_state = None;
         *self.nav_history.hold_task.borrow_mut() = None;
         *self.tab_strip.scroll_hold_task.borrow_mut() = None;
-        if let Some(drag) = self.toolbar.window_controls_drag.take() {
-            if drag.initial_side != self.settings.window_controls_side {
-                self.persist_and_sync_settings(cx);
-                if let Some(bar) = self.toolbar.bar_window {
-                    let is_default = is_toolbar_layout_default(&self.settings);
-                    let _ = bar.update(cx, |view, _win, cx| {
-                        view.set_is_default_order(is_default, cx);
-                    });
-                }
-            }
-            cx.notify();
-        }
-        if let Some(drag) = self.toolbar.chrome_bar_drag.take() {
-            if drag.dirty {
-                self.persist_and_sync_settings(cx);
-                if let Some(bar) = self.toolbar.bar_window {
-                    let is_default = is_toolbar_layout_default(&self.settings);
-                    let _ = bar.update(cx, |view, _win, cx| {
-                        view.set_is_default_order(is_default, cx);
-                    });
-                }
-            }
-            cx.notify();
-        }
         self.finish_toolbar_drag(cx);
     }
 
@@ -138,11 +96,176 @@ impl VetraWindow {
         root
     }
 
+    fn spawn_closing_animations_for_removed_panels(
+        &mut self,
+        current_layout: &[(String, PanelEdge, usize)],
+        now: Instant,
+        reduce_motion: bool,
+    ) {
+        if !self.chrome_metrics.panel_slides_initialized {
+            return;
+        }
+        for (old_id, old_edge, old_pos) in &self.chrome_metrics.prev_panel_layout {
+            let still_on_same_edge = current_layout
+                .iter()
+                .any(|(id, edge, _)| id == old_id && *edge == *old_edge);
+            if still_on_same_edge {
+                continue;
+            }
+            let prev_slide = self.chrome_metrics.panel_slides.remove(old_id);
+            let height_px = self
+                .chrome_metrics
+                .panel_heights
+                .get(old_id)
+                .map_or(DEFAULT_URL_BAR_HEIGHT_PX, |c| c.get());
+            if !reduce_motion && height_px > 2.0 {
+                let mut slide =
+                    prev_slide.unwrap_or_else(|| crate::motion::TabBarSlideState::new(true, now));
+                if slide.phase() > 0.01 {
+                    slide.set_target(false, now, false);
+                    self.chrome_metrics
+                        .closing_panels
+                        .push(state::ClosingPanelAnim {
+                            id: old_id.clone(),
+                            edge: *old_edge,
+                            edge_pos: *old_pos,
+                            height_px,
+                            slide,
+                        });
+                }
+            }
+        }
+    }
+
+    fn is_panel_target_visible(
+        &self,
+        panel: &vetra_core::ChromePanelConfig,
+        any_popup_open: bool,
+    ) -> bool {
+        if self.is_popup_window && panel.items.contains(&ToolbarItem::TabStrip) {
+            return false;
+        }
+        let script_visible = self.state.is_panel_visible(&panel.id);
+        if !panel.auto_hide {
+            return script_visible;
+        }
+        let edge_hovered = match panel.edge {
+            PanelEdge::Top => self.chrome_metrics.pointer_near_top,
+            PanelEdge::Bottom => self.chrome_metrics.pointer_near_bottom,
+            PanelEdge::Left | PanelEdge::Right => false,
+        };
+        self.toolbar.customize_active || any_popup_open || edge_hovered || script_visible
+    }
+
+    fn step_panel_auto_hide_animations(
+        &mut self,
+        now: Instant,
+        reduce_motion: bool,
+        cx: &App,
+    ) -> bool {
+        let any_popup_open = self.is_any_popup_menu_open(cx);
+        let mut current_layout: Vec<(String, PanelEdge, usize)> =
+            Vec::with_capacity(self.settings.panels.len());
+        for edge in [PanelEdge::Top, PanelEdge::Bottom] {
+            for (pos, (_, panel)) in self.settings.panels_on_edge(edge).enumerate() {
+                current_layout.push((panel.id.clone(), edge, pos));
+            }
+        }
+        self.spawn_closing_animations_for_removed_panels(&current_layout, now, reduce_motion);
+
+        let active_panel_ids: HashSet<String> =
+            self.settings.panels.iter().map(|p| p.id.clone()).collect();
+        self.chrome_metrics
+            .panel_slides
+            .retain(|id, _| active_panel_ids.contains(id));
+        self.chrome_metrics
+            .panel_heights
+            .retain(|id, _| active_panel_ids.contains(id));
+        self.toolbar
+            .panel_bounds
+            .retain(|id, _| active_panel_ids.contains(id));
+
+        let initialized = self.chrome_metrics.panel_slides_initialized;
+        let panel_targets: Vec<(String, PanelEdge, bool)> = self
+            .settings
+            .panels
+            .iter()
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    p.edge,
+                    self.is_panel_target_visible(p, any_popup_open),
+                )
+            })
+            .collect();
+        let mut all_panels_settled = true;
+        for (panel_id, panel_edge, target_visible) in panel_targets {
+            let revived_slide = self
+                .chrome_metrics
+                .closing_panels
+                .iter()
+                .position(|c| c.id == panel_id && c.edge == panel_edge)
+                .map(|idx| self.chrome_metrics.closing_panels.remove(idx).slide);
+            let slide = self
+                .chrome_metrics
+                .panel_slides
+                .entry(panel_id.clone())
+                .or_insert_with(|| {
+                    if let Some(prev) = revived_slide {
+                        prev
+                    } else if initialized && !reduce_motion && target_visible {
+                        crate::motion::TabBarSlideState::new(false, now)
+                    } else {
+                        crate::motion::TabBarSlideState::new(target_visible, now)
+                    }
+                });
+            slide.set_target(target_visible, now, reduce_motion);
+            let (_, settled) = slide.step(now, reduce_motion);
+            if !settled {
+                all_panels_settled = false;
+            }
+            self.chrome_metrics
+                .panel_heights
+                .entry(panel_id.clone())
+                .or_insert_with(|| Rc::new(Cell::new(DEFAULT_URL_BAR_HEIGHT_PX)));
+            self.toolbar
+                .panel_bounds
+                .entry(panel_id)
+                .or_insert_with(|| Rc::new(RefCell::new(None)));
+        }
+
+        for closing in &mut self.chrome_metrics.closing_panels {
+            let (_, settled) = closing.slide.step(now, reduce_motion);
+            if !settled {
+                all_panels_settled = false;
+            }
+        }
+        self.chrome_metrics
+            .closing_panels
+            .retain(|c| c.slide.should_render_panel());
+
+        self.chrome_metrics.panel_slides_initialized = true;
+        self.chrome_metrics.prev_panel_layout = current_layout;
+
+        let tab_panel_visible = self
+            .settings
+            .panels
+            .iter()
+            .find(|p| p.items.contains(&ToolbarItem::TabStrip))
+            .is_some_and(|p| self.is_panel_target_visible(p, any_popup_open));
+        self.tab_strip
+            .slide
+            .set_target(tab_panel_visible, now, reduce_motion);
+        let (_, tab_bar_settled) = self.tab_strip.slide.step(now, reduce_motion);
+        all_panels_settled && tab_bar_settled
+    }
+
     fn step_chrome_frame_animations(
         &mut self,
         now: Instant,
         reduce_motion: bool,
         window: &mut Window,
+        cx: &App,
     ) -> ChromeFrameAnimState {
         self.tab_strip.opening_tabs.retain(|_, opened_at| {
             if reduce_motion {
@@ -166,10 +289,9 @@ impl VetraWindow {
         self.toolbar.item_fade_in.retain(|_, &mut started| {
             !reduce_motion && now.saturating_duration_since(started) < TOOLBAR_CROSSFADE_DURATION
         });
-        self.tab_strip
-            .slide
-            .set_target(self.state.is_panel_visible("tab-bar"), now, reduce_motion);
-        let (tab_bar_phase, tab_bar_settled) = self.tab_strip.slide.step(now, reduce_motion);
+        let all_panels_settled = self.step_panel_auto_hide_animations(now, reduce_motion, cx);
+        let empty_hints_settled = self.step_empty_edge_hint_animations(now, reduce_motion);
+
         let (chrome_reveal_phase, chrome_reveal_settled) = fullscreen_chrome_reveal_phase(
             self.fullscreen_ui.chrome_reveal_started_at,
             now,
@@ -205,7 +327,8 @@ impl VetraWindow {
             || !self.tab_strip.closing_tabs.is_empty()
             || !self.tab_strip.fade_ghosts.is_empty()
             || !self.tab_strip.item_fade_in.is_empty()
-            || !tab_bar_settled
+            || !all_panels_settled
+            || !empty_hints_settled
             || !chrome_reveal_settled
             || !toolbar_slides_settled
             || !tab_slides_settled
@@ -216,259 +339,555 @@ impl VetraWindow {
             window.request_animation_frame();
         }
         ChromeFrameAnimState {
-            tab_bar_phase,
-            tab_bar_settled,
             chrome_reveal_phase,
             chrome_reveal_settled,
         }
     }
 
-    fn compute_chrome_panel_layout(&self, anim: ChromeFrameAnimState) -> ChromePanelLayout {
-        let tab_bar_visible = !self.is_popup_window && self.state.is_panel_visible("tab-bar");
-        let tab_bar_rendered = !self.is_popup_window && self.tab_strip.slide.should_render_panel();
-        let (tab_bar_order, url_bar_order) = if self.settings.tab_bar_above_url_bar {
-            (1, 2)
-        } else {
-            (2, 1)
-        };
-        let url_bar_visible = self.state.is_panel_visible("url-bar");
-        let frameless = !self.startup_system_window_frame;
-        let tab_bar_is_top =
-            tab_bar_rendered && (!url_bar_visible || tab_bar_order <= url_bar_order);
-        let controls_on_tab_bar = frameless && tab_bar_is_top;
-        let controls_on_url_bar = frameless && !tab_bar_is_top && url_bar_visible;
-        let active_controls_side = frameless.then_some(self.settings.window_controls_side);
-        let tab_bar_controls_side = controls_on_tab_bar
-            .then_some(active_controls_side)
-            .flatten();
-        let url_bar_controls_side = controls_on_url_bar
-            .then_some(active_controls_side)
-            .flatten();
-        let tab_bar_controls_reserve =
-            tab_bar_controls_side.map(|side| (side, WINDOW_CONTROLS_TOTAL_WIDTH_PX));
-        let url_bar_controls_reserve = if let Some(side) = url_bar_controls_side {
-            Some((side, WINDOW_CONTROLS_TOTAL_WIDTH_PX))
-        } else if frameless && url_bar_visible && controls_on_tab_bar && !anim.tab_bar_settled {
-            let factor =
-                crate::motion::m3_emphasized_decelerate((1.0 - anim.tab_bar_phase).clamp(0.0, 1.0));
-            let reserve_px = WINDOW_CONTROLS_TOTAL_WIDTH_PX * factor;
-            active_controls_side
-                .filter(|_| reserve_px > 0.5)
-                .map(|side| (side, reserve_px))
-        } else {
-            None
-        };
-        ChromePanelLayout {
-            tab_bar_visible,
-            tab_bar_rendered,
-            url_bar_visible,
-            tab_bar_order,
-            url_bar_order,
-            frameless,
-            controls_on_tab_bar,
-            tab_bar_controls_side,
-            url_bar_controls_side,
-            tab_bar_controls_reserve,
-            url_bar_controls_reserve,
-        }
-    }
-
-    fn wrap_tab_bar_slide_panel(
-        &self,
-        tab_bar_el: gpui::Stateful<gpui::Div>,
-        anim: ChromeFrameAnimState,
+    fn wrap_panel_slide(
+        panel_el: gpui::Stateful<gpui::Div>,
+        edge: PanelEdge,
+        bar_h: f32,
+        phase: f32,
+        settled: bool,
     ) -> AnyElement {
-        if anim.tab_bar_settled {
-            return tab_bar_el.into_any_element();
+        if settled {
+            return panel_el.into_any_element();
         }
-        let bar_h = self.chrome_metrics.measured_tab_bar_height.get();
+        let inner = match edge {
+            PanelEdge::Bottom => div().w_full().child(panel_el),
+            _ => div()
+                .w_full()
+                .mt(px(-bar_h * (1.0 - phase)))
+                .child(panel_el),
+        };
         div()
             .w_full()
-            .h(px((bar_h * anim.tab_bar_phase).max(0.0)))
+            .h(px((bar_h * phase).max(0.0)))
             .overflow_hidden()
-            .opacity(anim.tab_bar_phase)
+            .opacity(phase)
+            .child(inner)
+            .into_any_element()
+    }
+
+    fn active_hovered_new_panel_slot(&self) -> Option<NewPanelDropSlot> {
+        self.toolbar
+            .drag
+            .filter(|d| d.dragging && !d.over_palette)
+            .and_then(|d| d.hovered_new_panel_slot)
+            .or_else(|| {
+                self.toolbar
+                    .palette_drag
+                    .and_then(|d| d.hovered_new_panel_slot)
+            })
+    }
+
+    fn is_actively_dragging_toolbar_item(&self) -> bool {
+        self.toolbar.drag.is_some_and(|d| d.dragging) || self.toolbar.palette_drag.is_some()
+    }
+
+    fn step_empty_edge_hint_animations(&mut self, now: Instant, reduce_motion: bool) -> bool {
+        let dragging = self.toolbar.customize_active && self.is_actively_dragging_toolbar_item();
+        let hovered_slot = self.active_hovered_new_panel_slot();
+        let mut all_settled = true;
+
+        for edge in [PanelEdge::Top, PanelEdge::Bottom] {
+            if self.settings.panel_count_on_edge(edge) > 0 {
+                self.toolbar.empty_edge_hints.remove(&edge);
+                self.toolbar.drop_slot_bounds.remove(&(edge, 0));
+                continue;
+            }
+            let target_vis = dragging;
+            if !target_vis && !self.toolbar.empty_edge_hints.contains_key(&edge) {
+                continue;
+            }
+            let target_hover = target_vis
+                && hovered_slot
+                    == Some(NewPanelDropSlot {
+                        edge,
+                        edge_slot_idx: 0,
+                    });
+            let entry =
+                self.toolbar
+                    .empty_edge_hints
+                    .entry(edge)
+                    .or_insert(state::EmptyEdgeHintAnim {
+                        visibility: if reduce_motion && target_vis {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        hover: 0.0,
+                        last_step: now,
+                    });
+            let dt = now
+                .saturating_duration_since(entry.last_step)
+                .as_secs_f32()
+                .min(0.1);
+            entry.last_step = now;
+            if reduce_motion {
+                entry.visibility = if target_vis { 1.0 } else { 0.0 };
+                entry.hover = if target_hover { 1.0 } else { 0.0 };
+            } else {
+                entry.visibility = if target_vis {
+                    (entry.visibility + dt / 0.16).clamp(0.0, 1.0)
+                } else {
+                    (entry.visibility - dt / 0.12).clamp(0.0, 1.0)
+                };
+                entry.hover = if target_hover {
+                    (entry.hover + dt / 0.12).clamp(0.0, 1.0)
+                } else {
+                    (entry.hover - dt / 0.10).clamp(0.0, 1.0)
+                };
+            }
+            let vis = entry.visibility;
+            let hov = entry.hover;
+            if !target_vis && vis <= 0.005 {
+                self.toolbar.empty_edge_hints.remove(&edge);
+                self.toolbar.drop_slot_bounds.remove(&(edge, 0));
+            } else {
+                let target_vis_f = if target_vis { 1.0 } else { 0.0 };
+                let target_hov_f = if target_hover { 1.0 } else { 0.0 };
+                if (vis - target_vis_f).abs() > 0.005 || (hov - target_hov_f).abs() > 0.005 {
+                    all_settled = false;
+                }
+            }
+        }
+        all_settled
+    }
+
+    fn build_new_panel_pill(
+        label: &'static str,
+        fill_col: Hsla,
+        border_col: Hsla,
+        text_col: Hsla,
+        py_px: f32,
+    ) -> gpui::Div {
+        div()
+            .relative()
+            .px(px(10.0))
+            .py(px(py_px))
+            .rounded_full()
+            .border_1()
+            .border_color(border_col)
+            .bg(fill_col)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .text_color(text_col)
+            .child(VectorIcon::new(IconGlyph::Plus).size(12.0))
             .child(
                 div()
-                    .w_full()
-                    .mt(px(-bar_h * (1.0 - anim.tab_bar_phase)))
-                    .child(tab_bar_el),
+                    .text_size(px(13.0))
+                    .line_height(px(16.0))
+                    .child(crate::widgets::UiLabel::new(label)),
+            )
+    }
+
+    fn render_empty_edge_hint(
+        &mut self,
+        edge: PanelEdge,
+        reduce_motion: bool,
+    ) -> Option<AnyElement> {
+        let anim = *self.toolbar.empty_edge_hints.get(&edge)?;
+        let vis_phase = if reduce_motion {
+            anim.visibility
+        } else {
+            crate::motion::m3_emphasized_decelerate(anim.visibility)
+        };
+        if vis_phase <= 0.005 {
+            return None;
+        }
+        let hover_phase = if reduce_motion {
+            anim.hover
+        } else {
+            crate::motion::m3_emphasized_decelerate(anim.hover)
+        };
+        let bounds_slot = self
+            .toolbar
+            .drop_slot_bounds
+            .entry((edge, 0))
+            .or_insert_with(|| Rc::new(RefCell::new(None)))
+            .clone();
+        let palette = self.ui_palette();
+        let label = self.settings.language.strings().toolbar_new_panel;
+        let accent: Hsla = rgba(0x60_a5_fa_ff).into();
+        let fill_col = crate::motion::lerp_hsla(
+            palette.text_strong.opacity(0.055),
+            rgba(0x1e_3a_5f_ee).into(),
+            hover_phase,
+        );
+        let border_col = crate::motion::lerp_hsla(
+            palette.text_strong.opacity(0.10),
+            accent.opacity(0.85),
+            hover_phase,
+        );
+        let text_col =
+            crate::motion::lerp_hsla(palette.text_muted, rgba(0xdb_ea_fe_ff).into(), hover_phase);
+        let probe = canvas(
+            move |bounds, _window, _cx| {
+                *bounds_slot.borrow_mut() = Some(bounds);
+            },
+            |_bounds, (), _window, _cx| {},
+        )
+        .absolute()
+        .inset_0();
+        let mut row = div()
+            .relative()
+            .w_full()
+            .h(px(EMPTY_EDGE_HINT_HEIGHT_PX))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(probe);
+        if hover_phase > 0.005 {
+            row = row.child(
+                div()
+                    .absolute()
+                    .left(px(8.0))
+                    .right(px(8.0))
+                    .h(px(3.0))
+                    .rounded_full()
+                    .bg(accent.opacity(hover_phase)),
+            );
+        }
+        row = row.child(Self::build_new_panel_pill(
+            label, fill_col, border_col, text_col, 2.0,
+        ));
+        let row_h = (EMPTY_EDGE_HINT_HEIGHT_PX * vis_phase).max(0.0);
+        let shifted = match edge {
+            PanelEdge::Bottom => div().w_full().child(row),
+            _ => div()
+                .w_full()
+                .mt(px(-EMPTY_EDGE_HINT_HEIGHT_PX * (1.0 - vis_phase)))
+                .child(row),
+        };
+        Some(
+            div()
+                .w_full()
+                .h(px(row_h))
+                .overflow_hidden()
+                .opacity(vis_phase)
+                .child(shifted)
+                .into_any_element(),
+        )
+    }
+
+    fn build_panel_seam_indicator(
+        seam_y: f32,
+        place_above: bool,
+        alpha: f32,
+        label: &'static str,
+    ) -> AnyElement {
+        let accent: Hsla = rgba(0x60_a5_fa_ff).into();
+        let line_top = if place_above {
+            (seam_y - 3.0).max(0.0)
+        } else {
+            (seam_y - 1.5).max(0.0)
+        };
+        let chip_top = if place_above {
+            (seam_y - 28.0).max(0.0)
+        } else if seam_y < 14.0 {
+            seam_y + 4.0
+        } else {
+            seam_y - 12.0
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .opacity(alpha)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(8.0))
+                    .right(px(8.0))
+                    .top(px(line_top))
+                    .h(px(3.0))
+                    .rounded_full()
+                    .bg(accent),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(chip_top))
+                    .flex()
+                    .justify_center()
+                    .child(Self::build_new_panel_pill(
+                        label,
+                        rgba(0x1e_3a_5f_ee).into(),
+                        accent.opacity(0.85),
+                        rgba(0xdb_ea_fe_ff).into(),
+                        3.0,
+                    )),
             )
             .into_any_element()
     }
 
-    fn build_chrome_panels(
+    fn render_panel_seam_overlay(
         &mut self,
-        layout: &ChromePanelLayout,
-        anim: ChromeFrameAnimState,
+        edge: PanelEdge,
+        edge_origin_y: f32,
+        metrics: ChromeFrameMetrics,
+    ) -> Option<AnyElement> {
+        let active_seam = self
+            .active_hovered_new_panel_slot()
+            .filter(|slot| slot.edge == edge)
+            .and_then(|slot| {
+                let panel_rects = self.collect_edge_panel_rects(edge);
+                let place_above = slot.edge_slot_idx == panel_rects.len();
+                collect_panel_seam_positions(edge, &panel_rects)
+                    .into_iter()
+                    .find(|&(idx, _)| idx == slot.edge_slot_idx)
+                    .map(|(_, seam_y_win)| {
+                        (slot, (seam_y_win - edge_origin_y).max(0.0), place_above)
+                    })
+            });
+
+        if let Some((slot, seam_y, place_above)) = active_seam {
+            let anim = match self.toolbar.seam_overlay {
+                Some(mut prev) if prev.slot == slot => {
+                    prev.seam_y = seam_y;
+                    prev.place_above = place_above;
+                    prev.target_visible = true;
+                    prev
+                }
+                _ => state::PanelSeamOverlayAnim {
+                    slot,
+                    seam_y,
+                    place_above,
+                    phase: if metrics.reduce_motion { 1.0 } else { 0.0 },
+                    target_visible: true,
+                    last_step: metrics.now,
+                },
+            };
+            self.toolbar.seam_overlay = Some(anim);
+        } else if let Some(ref mut prev) = self.toolbar.seam_overlay
+            && prev.slot.edge == edge
+        {
+            prev.target_visible = false;
+        }
+
+        let anim = self.toolbar.seam_overlay.as_mut()?;
+        if anim.slot.edge != edge {
+            return None;
+        }
+        let dt = metrics
+            .now
+            .saturating_duration_since(anim.last_step)
+            .as_secs_f32()
+            .min(0.1);
+        anim.last_step = metrics.now;
+        if metrics.reduce_motion {
+            anim.phase = if anim.target_visible { 1.0 } else { 0.0 };
+        } else if anim.target_visible {
+            anim.phase = (anim.phase + dt / 0.12).clamp(0.0, 1.0);
+        } else {
+            anim.phase = (anim.phase - dt / 0.10).clamp(0.0, 1.0);
+        }
+        let phase = anim.phase;
+        let seam_y = anim.seam_y;
+        let place_above = anim.place_above;
+        let done_hiding = !anim.target_visible && phase <= 0.005;
+        if done_hiding {
+            self.toolbar.seam_overlay = None;
+            return None;
+        }
+        let alpha = if metrics.reduce_motion {
+            phase
+        } else {
+            crate::motion::m3_emphasized_decelerate(phase)
+        };
+        let label = self.settings.language.strings().toolbar_new_panel;
+        Some(Self::build_panel_seam_indicator(
+            seam_y,
+            place_above,
+            alpha,
+            label,
+        ))
+    }
+
+    fn render_closing_panel_placeholder(&self, closing: &state::ClosingPanelAnim) -> AnyElement {
+        let phase = closing.slide.phase();
+        let bar_h = closing.height_px;
+        let bar_style = self.resolve_chrome_style(Some(&closing.id), &["panel"]);
+        let mut inner = apply_style(div(), &bar_style).w_full().h(px(bar_h));
+        if self.toolbar.customize_active {
+            let border_insets = style_border_widths(&bar_style);
+            let radius = bar_style.border_radius.unwrap_or(0.0);
+            let border_col: Hsla = rgba(0x60_a5_fa_ff).into();
+            inner = inner.relative().child(customize_outline_overlay(
+                border_insets,
+                radius,
+                border_col.opacity(0.45 * phase),
+                true,
+                None,
+            ));
+        }
+        let shifted = match closing.edge {
+            PanelEdge::Bottom => div().w_full().child(inner),
+            _ => div().w_full().mt(px(-bar_h * (1.0 - phase))).child(inner),
+        };
+        div()
+            .w_full()
+            .h(px((bar_h * phase).max(0.0)))
+            .overflow_hidden()
+            .opacity(phase)
+            .child(shifted)
+            .into_any_element()
+    }
+
+    fn sync_top_edge_window_controls_hit_rect(
+        &self,
+        first_visible_top_idx: Option<usize>,
+        window: &Window,
+    ) {
+        let mut corner_hit: Option<(f32, WindowControlsSide)> = None;
+        if !self.startup_system_window_frame
+            && !self.toolbar.customize_active
+            && let Some(top_idx) = first_visible_top_idx
+            && let Some(panel) = self.settings.panels.get(top_idx)
+            && let Some(wc_pos) = panel
+                .items
+                .iter()
+                .position(|&i| i == ToolbarItem::WindowControls)
+        {
+            let is_left = wc_pos == 0;
+            let is_right = wc_pos + 1 == panel.items.len();
+            if is_left || is_right {
+                let h = self
+                    .chrome_metrics
+                    .panel_heights
+                    .get(&panel.id)
+                    .map_or(DEFAULT_TAB_BAR_HEIGHT_PX, |c| c.get());
+                let side = if is_left {
+                    WindowControlsSide::Left
+                } else {
+                    WindowControlsSide::Right
+                };
+                corner_hit = Some((h, side));
+            }
+        }
+        if let Some((h, side)) = corner_hit {
+            let sf = window.scale_factor();
+            update_window_controls_hit_rect(
+                true,
+                h.max(24.0) * sf,
+                WINDOW_CONTROL_BTN_WIDTH_PX * sf,
+                side == WindowControlsSide::Left,
+            );
+        } else {
+            update_window_controls_hit_rect(false, 0.0, 0.0, false);
+        }
+    }
+
+    fn build_edge_panels(
+        &mut self,
+        edge: PanelEdge,
         metrics: ChromeFrameMetrics,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Vec<(i32, AnyElement)> {
-        let tab_strip_in_tab_bar = self.settings.tab_bar_items.contains(&ToolbarItem::TabStrip);
-        let tab_strip_in_url_bar = self.settings.url_bar_items.contains(&ToolbarItem::TabStrip);
-        let tab_strip_controls_side = if tab_strip_in_tab_bar {
-            layout.tab_bar_controls_side
-        } else if tab_strip_in_url_bar {
-            layout.url_bar_controls_side
+    ) -> Vec<AnyElement> {
+        let edge_indices: Vec<usize> = self
+            .settings
+            .panels_on_edge(edge)
+            .map(|(idx, _)| idx)
+            .collect();
+
+        for &panel_idx in &edge_indices {
+            for key in self.global_panel_keys(panel_idx) {
+                self.toolbar
+                    .item_bounds
+                    .entry(key)
+                    .or_insert_with(|| Rc::new(RefCell::new(None)));
+            }
+        }
+
+        let first_visible_top_idx = if edge == PanelEdge::Top {
+            edge_indices.iter().copied().find(|&idx| {
+                self.settings.panels.get(idx).is_some_and(|p| {
+                    self.chrome_metrics
+                        .panel_slides
+                        .get(&p.id)
+                        .is_none_or(crate::motion::TabBarSlideState::should_render_panel)
+                })
+            })
         } else {
             None
         };
-        let built_tab_strip = ((layout.tab_bar_rendered && tab_strip_in_tab_bar)
-            || (layout.url_bar_visible && tab_strip_in_url_bar))
-            .then(|| {
-                self.render_tab_strip_widget(
-                    metrics.viewport_width_px,
-                    metrics.scale_factor,
-                    metrics.now,
-                    metrics.reduce_motion,
-                    tab_strip_controls_side,
-                    window,
-                    cx,
-                )
-            });
-        let (tab_bar_strip, url_bar_strip) = if tab_strip_in_tab_bar {
-            (built_tab_strip, None)
-        } else {
-            (None, built_tab_strip)
-        };
-
-        for key in self
-            .global_panel_keys(ChromePanel::TabBar)
-            .into_iter()
-            .chain(self.global_panel_keys(ChromePanel::UrlBar))
-        {
-            self.toolbar
-                .item_bounds
-                .entry(key)
-                .or_insert_with(|| Rc::new(RefCell::new(None)));
+        if edge == PanelEdge::Top {
+            self.sync_top_edge_window_controls_hit_rect(first_visible_top_idx, window);
         }
 
-        let mut chrome_panels: Vec<(i32, AnyElement)> = Vec::new();
-        if layout.tab_bar_rendered {
-            let tab_bar_el = self.render_chrome_panel(
-                ChromePanel::TabBar,
-                tab_bar_strip,
-                layout.tab_bar_controls_side,
-                layout.tab_bar_controls_reserve,
-                anim.tab_bar_settled,
-                metrics.scale_factor,
-                metrics.now,
-                metrics.reduce_motion,
-                window,
-                cx,
-            );
-            let panel_el = self.wrap_tab_bar_slide_panel(tab_bar_el, anim);
-            chrome_panels.push((layout.tab_bar_order, panel_el));
+        let mut elements: Vec<AnyElement> = Vec::new();
+        let count = edge_indices.len();
+        if count > 0 {
+            self.toolbar.drop_slot_bounds.retain(|&(e, _), _| e != edge);
+        } else if let Some(hint) = self.render_empty_edge_hint(edge, metrics.reduce_motion) {
+            elements.push(hint);
         }
-        if layout.url_bar_visible {
-            chrome_panels.push((
-                layout.url_bar_order,
-                self.render_chrome_panel(
-                    ChromePanel::UrlBar,
-                    url_bar_strip,
-                    layout.url_bar_controls_side,
-                    layout.url_bar_controls_reserve,
-                    anim.tab_bar_settled,
+
+        for (pos, &panel_idx) in edge_indices.iter().enumerate() {
+            for closing in &self.chrome_metrics.closing_panels {
+                if closing.edge == edge && closing.edge_pos == pos {
+                    elements.push(self.render_closing_panel_placeholder(closing));
+                }
+            }
+            let Some(panel_cfg) = self.settings.panels.get(panel_idx).cloned() else {
+                continue;
+            };
+            let (phase, settled, should_render) = self
+                .chrome_metrics
+                .panel_slides
+                .get(&panel_cfg.id)
+                .map_or((1.0, true, true), |s| {
+                    (s.phase(), s.is_settled(), s.should_render_panel())
+                });
+            if should_render {
+                let has_tab_strip = panel_cfg.items.contains(&ToolbarItem::TabStrip);
+                let tab_strip_el = has_tab_strip.then(|| {
+                    self.render_tab_strip_widget(
+                        metrics.viewport_width_px,
+                        metrics.scale_factor,
+                        metrics.now,
+                        metrics.reduce_motion,
+                        None,
+                        window,
+                        cx,
+                    )
+                });
+                let is_topmost = first_visible_top_idx == Some(panel_idx);
+                let panel_el = self.render_chrome_panel(
+                    panel_idx,
+                    tab_strip_el,
+                    is_topmost,
+                    settled,
                     metrics.scale_factor,
                     metrics.now,
                     metrics.reduce_motion,
                     window,
                     cx,
-                )
-                .into_any_element(),
-            ));
-        }
-        chrome_panels.sort_by_key(|(order, _)| *order);
-        chrome_panels
-    }
-
-    fn resolve_controls_height_px(
-        &self,
-        controls_on_tab_bar: bool,
-        anim: ChromeFrameAnimState,
-    ) -> f32 {
-        let tab_h = self.chrome_metrics.measured_tab_bar_height.get();
-        let url_h = self.chrome_metrics.measured_url_bar_height.get();
-        if controls_on_tab_bar {
-            if anim.tab_bar_settled {
-                tab_h
-            } else {
-                url_h + (tab_h - url_h) * anim.tab_bar_phase
+                );
+                let bar_h = self
+                    .chrome_metrics
+                    .panel_heights
+                    .get(&panel_cfg.id)
+                    .map_or(DEFAULT_URL_BAR_HEIGHT_PX, |c| c.get());
+                elements.push(Self::wrap_panel_slide(
+                    panel_el, edge, bar_h, phase, settled,
+                ));
             }
-        } else {
-            url_h
         }
-    }
-
-    fn render_frameless_window_controls_layer(
-        &self,
-        layout: &ChromePanelLayout,
-        anim: ChromeFrameAnimState,
-        metrics: ChromeFrameMetrics,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if !layout.frameless {
-            update_window_controls_hit_rect(false, 0.0, 0.0, false);
-            return None;
-        }
-        let controls_h = self.resolve_controls_height_px(layout.controls_on_tab_bar, anim);
-        let side = self.settings.window_controls_side;
-        let sf = window.scale_factor();
-        update_window_controls_hit_rect(
-            !self.toolbar.customize_active,
-            controls_h.max(24.0) * sf,
-            WINDOW_CONTROL_BTN_WIDTH_PX * sf,
-            side == WindowControlsSide::Left,
-        );
-        let controls_pulse = if self.toolbar.customize_active {
-            let elapsed = self.toolbar.customize_started_at.map_or(0.0, |start| {
-                metrics.now.saturating_duration_since(start).as_secs_f32()
-            });
-            toolbar_customize_pulse(elapsed, metrics.reduce_motion)
-        } else {
-            0.5
-        };
-        let tab_bar_style = self.resolve_chrome_style(Some("tab-bar"), &[]);
-        let url_bar_style = self.resolve_chrome_style(Some("url-bar"), &[]);
-        let (tab_pad_top, tab_pad_bottom) = resolve_tab_bar_vertical_padding(
-            tab_bar_style.padding,
-            url_bar_style.padding,
-            self.settings.tab_bar_above_url_bar,
-        );
-        let url_pad_top = url_bar_style.padding.map_or(0.0, |p| p.top.max(0.0));
-        let url_pad_bottom = url_bar_style.padding.map_or(0.0, |p| p.bottom.max(0.0));
-        let (controls_pad_top, controls_pad_bottom) = if layout.controls_on_tab_bar {
-            if anim.tab_bar_settled {
-                (tab_pad_top, tab_pad_bottom)
-            } else {
-                (
-                    url_pad_top + (tab_pad_top - url_pad_top) * anim.tab_bar_phase,
-                    url_pad_bottom + (tab_pad_bottom - url_pad_bottom) * anim.tab_bar_phase,
-                )
+        for closing in &self.chrome_metrics.closing_panels {
+            if closing.edge == edge && closing.edge_pos >= edge_indices.len() {
+                elements.push(self.render_closing_panel_placeholder(closing));
             }
-        } else {
-            (url_pad_top, url_pad_bottom)
-        };
-        let mut controls_anchor = div().absolute().top_0();
-        controls_anchor = match side {
-            WindowControlsSide::Right => controls_anchor.right_0(),
-            WindowControlsSide::Left => controls_anchor.left_0(),
-        };
-        Some(
-            controls_anchor
-                .child(self.render_window_controls(
-                    controls_h,
-                    controls_pad_top,
-                    controls_pad_bottom,
-                    side,
-                    self.toolbar.customize_active,
-                    controls_pulse,
-                    window,
-                    cx,
-                ))
-                .into_any_element(),
-        )
+        }
+
+        elements
     }
 
     fn render_toolbar_fade_ghosts(&self, now: Instant, reduce_motion: bool) -> Vec<AnyElement> {
@@ -514,19 +933,12 @@ impl VetraWindow {
     fn wrap_chrome_reveal_transition(
         &self,
         chrome: gpui::Div,
-        tab_bar_visible: bool,
         anim: ChromeFrameAnimState,
     ) -> AnyElement {
         if anim.chrome_reveal_settled {
             return chrome.into_any_element();
         }
-        let est_chrome_h = if tab_bar_visible {
-            *self.chrome_metrics.expanded_chrome_bottom_y.borrow()
-        } else {
-            (*self.chrome_metrics.expanded_chrome_bottom_y.borrow()
-                - self.chrome_metrics.measured_tab_bar_height.get())
-            .max(36.0)
-        };
+        let est_chrome_h = (*self.chrome_metrics.expanded_chrome_bottom_y.borrow()).max(36.0);
         let slide_offset = (est_chrome_h * (1.0 - anim.chrome_reveal_phase)).max(0.0);
         div()
             .w_full()
@@ -541,39 +953,7 @@ impl VetraWindow {
             .into_any_element()
     }
 
-    fn attach_frameless_chrome_drag(
-        chrome: gpui::Div,
-        chrome_controls_side: Option<WindowControlsSide>,
-        chrome_controls_h: f32,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        chrome.on_mouse_down(
-            gpui::MouseButton::Left,
-            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                if let Some(side) = chrome_controls_side {
-                    let vp_w = f32::from(window.viewport_size().width);
-                    if window_controls_rect_contains_point(
-                        f32::from(event.position.x),
-                        f32::from(event.position.y),
-                        vp_w,
-                        chrome_controls_h,
-                        side,
-                    ) {
-                        // Leave event propagating so gpui passes WM_NCLBUTTONDOWN to DefWindowProcW.
-                        return;
-                    }
-                }
-                if event.click_count == 2 {
-                    window.zoom_window();
-                } else {
-                    request_system_window_move(this.window_hwnd.load(Ordering::Relaxed), window);
-                }
-                cx.stop_propagation();
-            }),
-        )
-    }
-
-    fn render_chrome_area(
+    fn render_top_chrome_area(
         &mut self,
         anim: ChromeFrameAnimState,
         metrics: ChromeFrameMetrics,
@@ -581,18 +961,14 @@ impl VetraWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chrome_style = self.resolve_chrome_style(Some("chrome"), &[]);
-        let layout = self.compute_chrome_panel_layout(anim);
-        let chrome_panels = self.build_chrome_panels(&layout, anim, metrics, window, cx);
+        let chrome_panels = self.build_edge_panels(PanelEdge::Top, metrics, window, cx);
 
         let expanded_bottom_slot = self.chrome_metrics.expanded_chrome_bottom_y.clone();
-        let tab_bar_visible = layout.tab_bar_visible;
         let chrome_bounds_probe = canvas(
             move |bounds, _window, _cx| {
-                if tab_bar_visible && anim.tab_bar_settled && anim.chrome_reveal_settled {
+                if anim.chrome_reveal_settled {
                     let bottom = f32::from(bounds.origin.y + bounds.size.height);
-                    if bottom > 0.0 {
-                        *expanded_bottom_slot.borrow_mut() = bottom;
-                    }
+                    *expanded_bottom_slot.borrow_mut() = bottom.max(0.0);
                 }
             },
             |_bounds, (), _window, _cx| {},
@@ -600,37 +976,16 @@ impl VetraWindow {
         .absolute()
         .inset_0();
 
-        let chrome_controls_side = layout
-            .frameless
-            .then_some(self.settings.window_controls_side);
-        let chrome_controls_h = self
-            .resolve_controls_height_px(layout.controls_on_tab_bar, anim)
-            .max(24.0);
-        let mut chrome = apply_style(div(), &chrome_style).relative();
-        if !self.toolbar.customize_active && layout.frameless {
-            chrome = Self::attach_frameless_chrome_drag(
-                chrome,
-                chrome_controls_side,
-                chrome_controls_h,
-                cx,
-            );
-        }
+        let mut chrome = apply_style(div(), &chrome_style).relative().flex_shrink_0();
         chrome = chrome.child(chrome_bounds_probe);
-        for (_, panel) in chrome_panels {
+        for panel in chrome_panels {
             chrome = chrome.child(panel);
-        }
-        if layout.url_bar_visible {
-            self.sync_customize_toolbar_bar_window(window, cx);
-        } else if self.toolbar.bar_window.is_some() || self.toolbar.bar_opening {
-            self.close_customize_toolbar_bar(cx);
-        }
-        if let Some(controls) =
-            self.render_frameless_window_controls_layer(&layout, anim, metrics, window, cx)
-        {
-            chrome = chrome.child(controls);
         }
         chrome =
             chrome.children(self.render_toolbar_fade_ghosts(metrics.now, metrics.reduce_motion));
+        if let Some(seam_overlay) = self.render_panel_seam_overlay(PanelEdge::Top, 0.0, metrics) {
+            chrome = chrome.child(seam_overlay);
+        }
         if self.tab_strip.drag.is_some_and(|d| d.dragging) || self.tab_strip.detached_drag.is_some()
         {
             chrome = chrome.child(
@@ -645,7 +1000,57 @@ impl VetraWindow {
         if !self.tab_strip.scroll_buttons.borrow().is_settled() {
             window.request_animation_frame();
         }
-        self.wrap_chrome_reveal_transition(chrome, layout.tab_bar_visible, anim)
+        self.wrap_chrome_reveal_transition(chrome, anim)
+    }
+
+    fn render_bottom_chrome_area(
+        &mut self,
+        metrics: ChromeFrameMetrics,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let has_bottom_panels = self.settings.panel_count_on_edge(PanelEdge::Bottom) > 0;
+        let has_closing_bottom = self
+            .chrome_metrics
+            .closing_panels
+            .iter()
+            .any(|c| c.edge == PanelEdge::Bottom);
+        let has_bottom_hint = self
+            .toolbar
+            .empty_edge_hints
+            .contains_key(&PanelEdge::Bottom);
+        if !has_bottom_panels && !has_closing_bottom && !has_bottom_hint {
+            *self.chrome_metrics.bottom_chrome_top_y.borrow_mut() = None;
+            return None;
+        }
+        let bottom_style = self.resolve_chrome_style(Some("chrome-bottom"), &[]);
+        let bottom_panels = self.build_edge_panels(PanelEdge::Bottom, metrics, window, cx);
+        let bottom_top_slot = self.chrome_metrics.bottom_chrome_top_y.clone();
+        let bottom_bounds_probe = canvas(
+            move |bounds, _window, _cx| {
+                let top = f32::from(bounds.origin.y);
+                let h = f32::from(bounds.size.height);
+                *bottom_top_slot.borrow_mut() = (h > 0.5).then_some(top);
+            },
+            |_bounds, (), _window, _cx| {},
+        )
+        .absolute()
+        .inset_0();
+        let mut chrome_bottom = apply_style(div().id("chrome-bottom"), &bottom_style)
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .child(bottom_bounds_probe);
+        for panel in bottom_panels {
+            chrome_bottom = chrome_bottom.child(panel);
+        }
+        let bottom_origin_y = (*self.chrome_metrics.bottom_chrome_top_y.borrow()).unwrap_or(0.0);
+        if let Some(seam_overlay) =
+            self.render_panel_seam_overlay(PanelEdge::Bottom, bottom_origin_y, metrics)
+        {
+            chrome_bottom = chrome_bottom.child(seam_overlay);
+        }
+        Some(chrome_bottom.into_any_element())
     }
 
     fn render_text_drag_capture_overlay(cx: &mut Context<Self>) -> AnyElement {
@@ -697,13 +1102,25 @@ impl Render for VetraWindow {
             now: Instant::now(),
             reduce_motion: cx.reduce_motion(),
         };
-        let anim = self.step_chrome_frame_animations(metrics.now, metrics.reduce_motion, window);
+        let anim =
+            self.step_chrome_frame_animations(metrics.now, metrics.reduce_motion, window, cx);
         if !visual_fullscreen {
-            root = root.child(self.render_chrome_area(anim, metrics, window, cx));
+            root = root.child(self.render_top_chrome_area(anim, metrics, window, cx));
         }
         if self.is_any_text_input_dragging() {
             root = root.child(Self::render_text_drag_capture_overlay(cx));
         }
-        root.child(self.render_viewport_slot(cx))
+        root = root.child(self.render_viewport_slot(cx));
+        if !visual_fullscreen
+            && let Some(bottom_chrome) = self.render_bottom_chrome_area(metrics, window, cx)
+        {
+            root = root.child(bottom_chrome);
+        }
+        if !visual_fullscreen {
+            self.sync_customize_toolbar_bar_window(window, cx);
+        } else if self.toolbar.bar_window.is_some() || self.toolbar.bar_opening {
+            self.close_customize_toolbar_bar(cx);
+        }
+        root
     }
 }

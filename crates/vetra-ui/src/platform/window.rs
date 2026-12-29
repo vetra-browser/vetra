@@ -7,8 +7,10 @@ use std::sync::Mutex;
 #[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::warn;
+#[cfg(test)]
 use vetra_core::WindowControlsSide;
 
+#[cfg(test)]
 use crate::WINDOW_CONTROLS_TOTAL_WIDTH_PX;
 
 #[derive(Debug, Clone, Copy)]
@@ -1487,6 +1489,7 @@ const WM_APP_START_WINDOW_MOVE: u32 = windows_sys::Win32::UI::WindowsAndMessagin
 #[cfg(target_os = "windows")]
 static WINDOW_CAPTION_DRAGGING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
 pub(crate) fn window_controls_rect_contains_point(
     x: f32,
     y: f32,

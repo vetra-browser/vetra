@@ -43,6 +43,8 @@ pub(crate) use scrim::{
     set_dimming_scrim_passthrough,
 };
 pub(crate) use time::local_utc_offset_minutes_for_unix_ms;
+#[cfg(test)]
+pub(crate) use window::window_controls_rect_contains_point;
 pub(crate) use window::{
     HighResTimerGuard, SavedWin32Placement, activate_browser_window,
     apply_anonymous_window_privacy, apply_background_test_window_fullscreen,
@@ -56,7 +58,6 @@ pub(crate) use window::{
     restore_maximized_window_for_drag, set_window_cloaked, set_window_enabled,
     show_initial_window_at_z_order, show_window_in_background_test_mode, sort_hwnds_by_z_order,
     spawn_detached_restart, update_non_minimized_windows, update_window_controls_hit_rect,
-    window_controls_rect_contains_point,
 };
 
 pub(crate) fn is_background_test_mode() -> bool {

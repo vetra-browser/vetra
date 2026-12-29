@@ -287,10 +287,17 @@ impl VetraWindow {
             self.close_all_popup_menus(cx);
             if self.chrome_metrics.pointer_near_top {
                 self.chrome_metrics.pointer_near_top = false;
-                if self.settings.auto_hide_tabs && !self.toolbar.customize_active {
+                if self
+                    .settings
+                    .panels
+                    .iter()
+                    .any(|p| p.edge == PanelEdge::Top && p.auto_hide)
+                    && !self.toolbar.customize_active
+                {
                     self.state.set_panel_visible("tab-bar", false);
                 }
             }
+            self.chrome_metrics.pointer_near_bottom = false;
         } else {
             self.fullscreen_ui.chrome_reveal_started_at = None;
         }

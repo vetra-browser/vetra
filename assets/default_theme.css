@@ -14,6 +14,20 @@
     border-bottom: 1px solid #2b3040;
 }
 
+#chrome-bottom {
+    display: flex;
+    flex-direction: column;
+    background: linear-gradient(180deg, #161922 0%, #1b1e28 100%);
+    border-top: 1px solid #2b3040;
+}
+
+.panel {
+    display: flex;
+    flex-direction: row;
+    gap: 6px;
+    padding: 6px 8px 6px 8px;
+}
+
 #tab-bar {
     display: flex;
     flex-direction: row;
@@ -102,6 +116,11 @@
 #chrome.anonymous {
     background: linear-gradient(180deg, #251a38 0%, #1c152b 100%);
     border-bottom: 1px solid #3d2c59;
+}
+
+#chrome-bottom.anonymous {
+    background: linear-gradient(180deg, #1c152b 0%, #251a38 100%);
+    border-top: 1px solid #3d2c59;
 }
 
 .tab.anonymous {

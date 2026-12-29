@@ -15,13 +15,13 @@ use crate::widgets::{
     UiLabel, UiPalette, VectorIcon, sync_window_hover_state,
 };
 
-pub const CUSTOMIZE_TOOLBAR_PALETTE_WIDTH: f32 = 468.0;
+pub const CUSTOMIZE_TOOLBAR_PALETTE_WIDTH: f32 = 496.0;
 pub const CUSTOMIZE_TOOLBAR_PALETTE_MIN_HEIGHT: f32 = 220.0;
 const CUSTOMIZE_PALETTE_TILE_WIDTH_PX: f32 = 102.0;
 const CUSTOMIZE_PALETTE_TILE_HEIGHT_PX: f32 = 76.0;
 const CUSTOMIZE_PALETTE_TILE_GAP_PX: f32 = 8.0;
 const CUSTOMIZE_PALETTE_COLS: usize = 4;
-const CUSTOMIZE_PALETTE_CHROME_HEIGHT_PX: f32 = 166.0;
+const CUSTOMIZE_PALETTE_CHROME_HEIGHT_PX: f32 = 180.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MenuButtonIconConfig {
@@ -367,6 +367,8 @@ pub(crate) fn toolbar_item_label(item: ToolbarItem, language: Language) -> &'sta
         ToolbarItem::History => s.toolbar_item_history,
         ToolbarItem::Downloads => s.toolbar_item_downloads,
         ToolbarItem::Menu => s.toolbar_item_menu,
+        ToolbarItem::WindowControls => s.toolbar_item_window_controls,
+        ToolbarItem::Separator => s.toolbar_item_separator,
         ToolbarItem::Spacer => s.toolbar_item_spacer,
     }
 }
@@ -381,6 +383,8 @@ pub(crate) fn toolbar_item_icon(item: ToolbarItem) -> IconGlyph {
         ToolbarItem::History => IconGlyph::History,
         ToolbarItem::Downloads => IconGlyph::Download,
         ToolbarItem::Menu => IconGlyph::Menu,
+        ToolbarItem::WindowControls => IconGlyph::WindowControls,
+        ToolbarItem::Separator => IconGlyph::SeparatorVertical,
         ToolbarItem::Spacer => IconGlyph::Spacer,
     }
 }
@@ -392,15 +396,23 @@ type ToolbarDragCallback = Rc<dyn Fn(ToolbarItem, &mut App)>;
 /// unique items currently removed from toolbars, acts as a drop target for removing items,
 /// and provides `Reset to default`, `Cancel`, and `Done` actions without shifting the web
 /// page underneath.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "tracks independent default-layout, undo, redo, and drop-hover UI flags"
+)]
 pub struct CustomizeToolbarBarView {
     focus_handle: FocusHandle,
     palette: UiPalette,
     language: Language,
     is_default_order: bool,
+    can_undo: bool,
+    can_redo: bool,
     available_items: Vec<ToolbarItem>,
     menu_icon: MenuButtonIconConfig,
     drop_hover: bool,
     on_start_drag: ToolbarDragCallback,
+    on_undo: Rc<dyn Fn(&mut App)>,
+    on_redo: Rc<dyn Fn(&mut App)>,
     on_reset: Rc<dyn Fn(&mut App)>,
     on_cancel: Rc<dyn Fn(&mut App)>,
     on_done: Rc<dyn Fn(&mut App)>,
@@ -418,6 +430,8 @@ impl CustomizeToolbarBarView {
         available_items: Vec<ToolbarItem>,
         menu_icon: MenuButtonIconConfig,
         on_start_drag: ToolbarDragCallback,
+        on_undo: Rc<dyn Fn(&mut App)>,
+        on_redo: Rc<dyn Fn(&mut App)>,
         on_reset: Rc<dyn Fn(&mut App)>,
         on_cancel: Rc<dyn Fn(&mut App)>,
         on_done: Rc<dyn Fn(&mut App)>,
@@ -429,14 +443,27 @@ impl CustomizeToolbarBarView {
             palette: *palette,
             language,
             is_default_order,
+            can_undo: false,
+            can_redo: false,
             available_items,
             menu_icon,
             drop_hover: false,
             on_start_drag,
+            on_undo,
+            on_redo,
             on_reset,
             on_cancel,
             on_done,
         }
+    }
+
+    pub fn set_undo_redo_state(&mut self, can_undo: bool, can_redo: bool, cx: &mut Context<Self>) {
+        if self.can_undo == can_undo && self.can_redo == can_redo {
+            return;
+        }
+        self.can_undo = can_undo;
+        self.can_redo = can_redo;
+        cx.notify();
     }
 
     pub fn set_palette(&mut self, palette: &UiPalette, cx: &mut Context<Self>) {
@@ -619,6 +646,7 @@ impl CustomizeToolbarBarView {
             .w_full()
             .flex_1()
             .min_h(px(CUSTOMIZE_PALETTE_TILE_HEIGHT_PX + 24.0))
+            .overflow_hidden()
             .p(px(12.0))
             .rounded(px(8.0))
             .border_1()
@@ -647,9 +675,35 @@ impl CustomizeToolbarBarView {
     fn render_footer_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let strings = self.language.strings();
+        let on_undo = self.on_undo.clone();
+        let on_redo = self.on_redo.clone();
         let on_reset = self.on_reset.clone();
         let on_cancel = self.on_cancel.clone();
         let on_done = self.on_done.clone();
+
+        let mut undo_btn = Button::new("customize-toolbar-undo", "")
+            .icon(IconGlyph::Undo2)
+            .palette(p)
+            .variant(ButtonVariant::Secondary)
+            .size(ButtonSize::Sm)
+            .disabled(!self.can_undo);
+        if self.can_undo {
+            undo_btn = undo_btn.on_click(cx.listener(move |_this, _, _window, cx| {
+                on_undo(cx);
+            }));
+        }
+
+        let mut redo_btn = Button::new("customize-toolbar-redo", "")
+            .icon(IconGlyph::Redo2)
+            .palette(p)
+            .variant(ButtonVariant::Secondary)
+            .size(ButtonSize::Sm)
+            .disabled(!self.can_redo);
+        if self.can_redo {
+            redo_btn = redo_btn.on_click(cx.listener(move |_this, _, _window, cx| {
+                on_redo(cx);
+            }));
+        }
 
         let mut reset_btn = Button::new("customize-toolbar-reset", strings.toolbar_customize_reset)
             .palette(p)
@@ -687,7 +741,16 @@ impl CustomizeToolbarBarView {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(reset_btn)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(undo_btn)
+                    .child(redo_btn)
+                    .child(reset_btn),
+            )
             .child(
                 div()
                     .flex()
@@ -706,6 +769,8 @@ impl Render for CustomizeToolbarBarView {
         let p = self.palette;
         let strings = self.language.strings();
         let on_cancel_key = self.on_cancel.clone();
+        let on_undo_key = self.on_undo.clone();
+        let on_redo_key = self.on_redo.clone();
         let drop_accent: gpui::Hsla = gpui::rgba(0x60_a5_fa_ff).into();
 
         div()
@@ -714,8 +779,24 @@ impl Render for CustomizeToolbarBarView {
             .on_key_down(
                 cx.listener(move |_this, event: &KeyDownEvent, _window, cx| {
                     let ks = &event.keystroke;
-                    if !ks.modifiers.control
-                        && !ks.modifiers.platform
+                    let key_lower = vetra_core::map_key_to_us_qwerty(&ks.key)
+                        .unwrap_or_else(|| ks.key.to_ascii_lowercase());
+                    let primary = ks.modifiers.control || ks.modifiers.platform;
+                    if primary && !ks.modifiers.alt && key_lower == "z" {
+                        if ks.modifiers.shift {
+                            on_redo_key(cx);
+                        } else {
+                            on_undo_key(cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if primary && !ks.modifiers.alt && !ks.modifiers.shift && key_lower == "y" {
+                        on_redo_key(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !primary
                         && !ks.modifiers.alt
                         && !ks.modifiers.shift
                         && ks.key.eq_ignore_ascii_case("escape")
@@ -815,6 +896,8 @@ pub fn toolbar_drag_ghost_size_for(
         | ToolbarItem::History
         | ToolbarItem::Downloads
         | ToolbarItem::Menu => (34.0, 30.0),
+        ToolbarItem::WindowControls => (114.0, 30.0),
+        ToolbarItem::Separator => (16.0, 28.0),
         ToolbarItem::Spacer => (28.0, 28.0),
         ToolbarItem::AddressBar | ToolbarItem::TabStrip => (148.0, 30.0),
     }
@@ -898,6 +981,33 @@ impl Render for ToolbarDragGhostView {
                 } else {
                     VectorIcon::new(icon).size(15.0).into_any_element()
                 }),
+            ToolbarItem::WindowControls => div()
+                .id("toolbar-drag-ghost")
+                .size_full()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(accent)
+                .bg(bg.opacity(0.95))
+                .px(px(8.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_around()
+                .text_color(p.text_strong)
+                .child(VectorIcon::new(IconGlyph::WindowMinimize).size(12.0))
+                .child(VectorIcon::new(IconGlyph::WindowMaximize).size(12.0))
+                .child(VectorIcon::new(IconGlyph::WindowClose).size(12.0)),
+            ToolbarItem::Separator => div()
+                .id("toolbar-drag-ghost")
+                .size_full()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(accent)
+                .bg(bg.opacity(0.85))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(1.0)).h(px(16.0)).bg(p.text_muted)),
             ToolbarItem::Spacer => div()
                 .id("toolbar-drag-ghost")
                 .size_full()

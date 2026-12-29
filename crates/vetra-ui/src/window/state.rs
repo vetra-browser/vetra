@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gpui::{App, Bounds, Pixels, RenderImage, ScrollHandle, Window, WindowHandle};
 use vetra_core::{
     AppSettings, AwakeClock, BrowserState, FaviconCache, HistoryClearRange, HistoryEntryId,
-    SavedSession, SavedWindowPlacement, SavedWindowSession, Tab, TabId, ToolbarItem,
+    PanelEdge, SavedSession, SavedWindowPlacement, SavedWindowSession, Tab, TabId, ToolbarItem,
 };
 use vetra_engine::NavigationHistoryEntry;
 
@@ -23,8 +23,7 @@ use crate::motion::{
 use crate::platform::{ModalScrimGeometry, SavedWin32Placement};
 use crate::text_input::TextInputController;
 use crate::toolbar_drag::{
-    ChromeBarDragState, PaletteDragState, ToolbarDragState, ToolbarFadeGhost, ToolbarItemKey,
-    ToolbarSlideOffset, WindowControlsDragState,
+    PaletteDragState, ToolbarDragState, ToolbarFadeGhost, ToolbarItemKey, ToolbarSlideOffset,
 };
 use crate::widgets::{SmoothScrollHandle, new_smooth_scroll_handle};
 use crate::window_placement::{FullscreenState, PreFullscreenGeometry};
@@ -119,6 +118,33 @@ pub(super) struct CloseConfirmState {
     pub(super) active_popup_hwnds: Vec<usize>,
 }
 
+pub(super) type BoundsSlot = Rc<RefCell<Option<Bounds<Pixels>>>>;
+
+#[derive(Clone, Copy)]
+pub(super) struct PanelSeamOverlayAnim {
+    pub(super) slot: crate::toolbar_drag::NewPanelDropSlot,
+    pub(super) seam_y: f32,
+    pub(super) place_above: bool,
+    pub(super) phase: f32,
+    pub(super) target_visible: bool,
+    pub(super) last_step: Instant,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct EmptyEdgeHintAnim {
+    pub(super) visibility: f32,
+    pub(super) hover: f32,
+    pub(super) last_step: Instant,
+}
+
+pub(super) struct ClosingPanelAnim {
+    pub(super) id: String,
+    pub(super) edge: PanelEdge,
+    pub(super) edge_pos: usize,
+    pub(super) height_px: f32,
+    pub(super) slide: TabBarSlideState,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "tracks independent toolbar customize, popup-opening, and pointer-press flags"
@@ -128,13 +154,18 @@ pub(super) struct ToolbarCustomizeState {
     pub(super) customize_active: bool,
     pub(super) customize_started_at: Option<Instant>,
     pub(super) customize_snapshot: Option<CustomizeToolbarSnapshot>,
+    pub(super) drag_start_snapshot: Option<CustomizeToolbarSnapshot>,
+    pub(super) undo_stack: Vec<CustomizeToolbarSnapshot>,
+    pub(super) redo_stack: Vec<CustomizeToolbarSnapshot>,
     pub(super) drag: Option<ToolbarDragState>,
     pub(super) drag_generation: u64,
     pub(super) palette_drag: Option<PaletteDragState>,
     pub(super) palette_drag_generation: u64,
-    pub(super) window_controls_drag: Option<WindowControlsDragState>,
-    pub(super) chrome_bar_drag: Option<ChromeBarDragState>,
-    pub(super) item_bounds: HashMap<ToolbarItemKey, Rc<RefCell<Option<Bounds<Pixels>>>>>,
+    pub(super) item_bounds: HashMap<ToolbarItemKey, BoundsSlot>,
+    pub(super) panel_bounds: HashMap<String, BoundsSlot>,
+    pub(super) drop_slot_bounds: HashMap<(PanelEdge, usize), BoundsSlot>,
+    pub(super) empty_edge_hints: HashMap<PanelEdge, EmptyEdgeHintAnim>,
+    pub(super) seam_overlay: Option<PanelSeamOverlayAnim>,
     pub(super) slide_offsets: HashMap<ToolbarItemKey, ToolbarSlideOffset>,
     pub(super) slide_last_step: Option<Instant>,
     pub(super) fade_ghosts: Vec<ToolbarFadeGhost>,
@@ -293,7 +324,14 @@ impl TabStripUiState {
 
 pub(super) struct ChromeMetricsState {
     pub(super) pointer_near_top: bool,
+    pub(super) pointer_near_bottom: bool,
     pub(super) expanded_chrome_bottom_y: Rc<RefCell<f32>>,
+    pub(super) bottom_chrome_top_y: Rc<RefCell<Option<f32>>>,
+    pub(super) panel_slides: HashMap<String, TabBarSlideState>,
+    pub(super) panel_slides_initialized: bool,
+    pub(super) prev_panel_layout: Vec<(String, PanelEdge, usize)>,
+    pub(super) closing_panels: Vec<ClosingPanelAnim>,
+    pub(super) panel_heights: HashMap<String, Rc<Cell<f32>>>,
     pub(super) measured_tab_bar_height: Rc<Cell<f32>>,
     pub(super) measured_url_bar_height: Rc<Cell<f32>>,
     pub(super) tab_bar_width_sample: Rc<Cell<(f32, f32)>>,
@@ -308,7 +346,14 @@ impl Default for ChromeMetricsState {
     fn default() -> Self {
         Self {
             pointer_near_top: false,
+            pointer_near_bottom: false,
             expanded_chrome_bottom_y: Rc::new(RefCell::new(DEFAULT_EXPANDED_CHROME_BOTTOM_Y)),
+            bottom_chrome_top_y: Rc::new(RefCell::new(None)),
+            panel_slides: HashMap::new(),
+            panel_slides_initialized: false,
+            prev_panel_layout: Vec::new(),
+            closing_panels: Vec::new(),
+            panel_heights: HashMap::new(),
             measured_tab_bar_height: Rc::new(Cell::new(DEFAULT_TAB_BAR_HEIGHT_PX)),
             measured_url_bar_height: Rc::new(Cell::new(DEFAULT_URL_BAR_HEIGHT_PX)),
             tab_bar_width_sample: Rc::new(Cell::new((0.0, 0.0))),

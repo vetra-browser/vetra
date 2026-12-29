@@ -1166,7 +1166,7 @@ fn toolbar_customize_mode_keeps_cef_viewport_stationary() {
     );
     assert_eq!(
         rect_during, rect_before,
-        "entering toolbar customize mode shifted CEF viewport"
+        "entering toolbar customize mode should keep CEF viewport stationary at rest"
     );
     assert_eq!(
         rect_after, rect_before,

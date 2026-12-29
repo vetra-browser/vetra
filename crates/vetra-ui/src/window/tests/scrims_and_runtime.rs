@@ -139,7 +139,7 @@ fn customize_scrim_geometry_starts_below_chrome_with_square_top_and_rounded_bott
         height: 799,
     };
     let full_windowed = compute_modal_scrim_geometry(client, Some(ext), 1.0, false, false, false);
-    let cust_windowed = compute_customize_scrim_geometry(full_windowed, 178);
+    let cust_windowed = compute_customize_scrim_geometry(full_windowed, 178, None);
     assert_eq!(
         cust_windowed.rect,
         PhysicalRect {
@@ -152,8 +152,22 @@ fn customize_scrim_geometry_starts_below_chrome_with_square_top_and_rounded_bott
     assert_eq!(cust_windowed.top_radius_px, 0.0);
     assert_eq!(cust_windowed.bottom_radius_px, 7.0);
 
+    // With a bottom chrome area starting at y=840, scrim stops above it with square bottom corners.
+    let cust_with_bottom = compute_customize_scrim_geometry(full_windowed, 178, Some(840));
+    assert_eq!(
+        cust_with_bottom.rect,
+        PhysicalRect {
+            left: 101,
+            top: 178,
+            width: 998,
+            height: 662,
+        }
+    );
+    assert_eq!(cust_with_bottom.top_radius_px, 0.0);
+    assert_eq!(cust_with_bottom.bottom_radius_px, 0.0);
+
     let full_max = compute_modal_scrim_geometry(client, Some(ext), 1.0, false, true, false);
-    let cust_max = compute_customize_scrim_geometry(full_max, 178);
+    let cust_max = compute_customize_scrim_geometry(full_max, 178, None);
     assert_eq!(cust_max.top_radius_px, 0.0);
     assert_eq!(cust_max.bottom_radius_px, 0.0);
 }
@@ -655,30 +669,34 @@ fn customize_parent_geometry_cache_detects_stationary_and_changed_frames() {
 
     let b1 = bounds(point(px(100.0), px(80.0)), size(px(1280.0), px(820.0)));
     let vp1 = size(px(1280.0), px(820.0));
-    let k1 = CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, 310.0, false);
-    let k_same = CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, 310.0, false);
+    let k1 = CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, -1.0, 310.0, false);
+    let k_same = CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, -1.0, 310.0, false);
     assert_eq!(k1, k_same);
 
     let b_moved = bounds(point(px(101.0), px(80.0)), size(px(1280.0), px(820.0)));
     assert_ne!(
         k1,
-        CustomizeParentGeometryKey::new(b_moved, vp1, 1.25, 76.0, 310.0, false)
+        CustomizeParentGeometryKey::new(b_moved, vp1, 1.25, 76.0, -1.0, 310.0, false)
     );
     assert_ne!(
         k1,
-        CustomizeParentGeometryKey::new(b1, vp1, 1.5, 76.0, 310.0, false)
+        CustomizeParentGeometryKey::new(b1, vp1, 1.5, 76.0, -1.0, 310.0, false)
     );
     assert_ne!(
         k1,
-        CustomizeParentGeometryKey::new(b1, vp1, 1.25, 40.0, 310.0, false)
+        CustomizeParentGeometryKey::new(b1, vp1, 1.25, 40.0, -1.0, 310.0, false)
     );
     assert_ne!(
         k1,
-        CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, 386.0, false)
+        CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, 740.0, 310.0, false)
     );
     assert_ne!(
         k1,
-        CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, 310.0, true)
+        CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, -1.0, 386.0, false)
+    );
+    assert_ne!(
+        k1,
+        CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, -1.0, 310.0, true)
     );
 }
 
@@ -687,20 +705,32 @@ fn customize_toolbar_snapshot_reverts_only_customization_fields() {
     use super::super::drag::CustomizeToolbarSnapshot;
     use vetra_core::{
         AppSettings, Language, MenuButtonIcon, TabAudioIconPosition, TabMinWidth, ToolbarItem,
-        WindowControlsSide,
     };
 
     let original = AppSettings {
-        tab_bar_items: vec![ToolbarItem::Menu, ToolbarItem::TabStrip],
-        url_bar_items: vec![ToolbarItem::Back, ToolbarItem::AddressBar],
-        tab_bar_above_url_bar: false,
-        window_controls_side: WindowControlsSide::Left,
+        panels: vec![
+            vetra_core::ChromePanelConfig {
+                id: "url-bar".to_string(),
+                edge: vetra_core::PanelEdge::Top,
+                auto_hide: false,
+                items: vec![
+                    ToolbarItem::WindowControls,
+                    ToolbarItem::Back,
+                    ToolbarItem::AddressBar,
+                ],
+            },
+            vetra_core::ChromePanelConfig {
+                id: "tab-bar".to_string(),
+                edge: vetra_core::PanelEdge::Bottom,
+                auto_hide: true,
+                items: vec![ToolbarItem::Menu, ToolbarItem::TabStrip],
+            },
+        ],
         menu_button_icon: MenuButtonIcon::Logo,
         menu_button_logo_color: true,
         menu_button_logo_chevron: false,
         hide_back_when_empty: true,
         hide_forward_when_empty: false,
-        auto_hide_tabs: true,
         tab_min_width: TabMinWidth::Px(72),
         tab_max_width_px: 260,
         tab_audio_icon_position: TabAudioIconPosition::RightOfSiteIcon,
@@ -712,16 +742,12 @@ fn customize_toolbar_snapshot_reverts_only_customization_fields() {
     assert!(!snapshot.apply_to(&mut unchanged));
 
     let mut edited = original.clone();
-    edited.tab_bar_items = ToolbarItem::default_tab_bar_order();
-    edited.url_bar_items = ToolbarItem::default_order();
-    edited.tab_bar_above_url_bar = true;
-    edited.window_controls_side = WindowControlsSide::Right;
+    edited.panels = vetra_core::ChromePanelConfig::default_panels();
     edited.menu_button_icon = MenuButtonIcon::Bars;
     edited.menu_button_logo_color = false;
     edited.menu_button_logo_chevron = true;
     edited.hide_back_when_empty = false;
     edited.hide_forward_when_empty = true;
-    edited.auto_hide_tabs = false;
     edited.tab_min_width = TabMinWidth::Auto;
     edited.tab_max_width_px = 240;
     edited.tab_audio_icon_position = TabAudioIconPosition::LeftOfCloseButton;
@@ -729,10 +755,7 @@ fn customize_toolbar_snapshot_reverts_only_customization_fields() {
     edited.language = Language::Russian;
 
     assert!(snapshot.apply_to(&mut edited));
-    assert_eq!(edited.tab_bar_items, original.tab_bar_items);
-    assert_eq!(edited.url_bar_items, original.url_bar_items);
-    assert_eq!(edited.tab_bar_above_url_bar, original.tab_bar_above_url_bar);
-    assert_eq!(edited.window_controls_side, original.window_controls_side);
+    assert_eq!(edited.panels, original.panels);
     assert_eq!(edited.menu_button_icon, original.menu_button_icon);
     assert_eq!(
         edited.menu_button_logo_color,
@@ -747,7 +770,6 @@ fn customize_toolbar_snapshot_reverts_only_customization_fields() {
         edited.hide_forward_when_empty,
         original.hide_forward_when_empty
     );
-    assert_eq!(edited.auto_hide_tabs, original.auto_hide_tabs);
     assert_eq!(edited.tab_min_width, original.tab_min_width);
     assert_eq!(edited.tab_max_width_px, original.tab_max_width_px);
     assert_eq!(
@@ -1062,8 +1084,22 @@ fn toolbar_context_menu_and_popover_heights_scale_with_widget_options() {
     // Toolbar context menu heights:
     // - Normal mode on ordinary button or empty bar -> 1 item ("Customize toolbar" / "Done"), 0 dividers.
     // - Normal mode on Reload button -> 2 items ("Reload without cache", "Customize toolbar"), 1 divider.
-    assert_eq!(toolbar_context_menu_height(false), menu_popup_height(1, 0));
-    assert_eq!(toolbar_context_menu_height(true), menu_popup_height(2, 1));
+    assert_eq!(
+        toolbar_context_menu_height(false, false, false),
+        menu_popup_height(1, 0)
+    );
+    assert_eq!(
+        toolbar_context_menu_height(true, false, false),
+        menu_popup_height(2, 1)
+    );
+    assert_eq!(
+        toolbar_context_menu_height(false, true, true),
+        menu_popup_height(5, 2)
+    );
+    assert_eq!(
+        toolbar_context_menu_height(false, true, false),
+        menu_popup_height(4, 2)
+    );
 
     // Customize-mode per-widget popover heights scale with widget settings.
     assert!(
@@ -1083,7 +1119,6 @@ fn toolbar_context_menu_and_popover_heights_scale_with_widget_options() {
         toolbar_widget_popover_height(
             ToolbarItem::TabStrip,
             &ToolbarWidgetSettingsState::TabStrip {
-                auto_hide_tabs: true,
                 tab_min_width_lower_px: 34,
                 tab_min_width: vetra_core::TabMinWidth::Auto,
                 tab_max_width_px: 240,

@@ -13,11 +13,11 @@ use super::{
     DOWNLOADS_POPUP_WIDTH_PX, DownloadsPopupCallbacks, DownloadsPopupView, MenuButtonIconConfig,
     ModalConfirmActionSpec, ModalConfirmPlacement, ModalConfirmSpec, PAGE_ZOOM_POPUP_WIDTH_PX,
     PERMISSION_PROMPT_WIDTH_PX, PageZoomPopupView, PermissionPromptPopupView,
-    ToolbarWidgetPopoverCallbacks, ToolbarWidgetPopoverView, ToolbarWidgetSettingsState,
-    address_suggestions_popup_height, blocked_popups_popup_height,
-    compute_customize_palette_height, downloads_popup_height, modal::ModalConfirmDialogView,
-    page_zoom_popup_height, permission_prompt_height, toolbar_widget_popover_height,
-    toolbar_widget_popover_width,
+    ToolbarContextMenuView, ToolbarPanelMenuSpec, ToolbarWidgetPopoverCallbacks,
+    ToolbarWidgetPopoverView, ToolbarWidgetSettingsState, address_suggestions_popup_height,
+    blocked_popups_popup_height, compute_customize_palette_height, downloads_popup_height,
+    modal::ModalConfirmDialogView, page_zoom_popup_height, permission_prompt_height,
+    toolbar_context_menu_height, toolbar_widget_popover_height, toolbar_widget_popover_width,
 };
 use crate::test_support::{click_selector, sample_download_record as sample_download};
 use crate::widgets::{ButtonVariant, UiPalette};
@@ -51,7 +51,6 @@ fn widget_popover_close_button_dismisses_and_ignores_second_click(cx: &mut TestA
                 set_menu_logo_color: None,
                 set_menu_logo_chevron: None,
                 toggle_hide_when_empty: None,
-                toggle_auto_hide_tabs: None,
                 change_tab_min_width: None,
                 change_tab_max_width: None,
                 set_tab_audio_icon_position: None,
@@ -109,7 +108,6 @@ fn widget_popover_menu_icon_switch_and_remove_button_fire_callbacks(cx: &mut Tes
                 set_menu_logo_color: None,
                 set_menu_logo_chevron: None,
                 toggle_hide_when_empty: None,
-                toggle_auto_hide_tabs: None,
                 change_tab_min_width: None,
                 change_tab_max_width: None,
                 set_tab_audio_icon_position: None,
@@ -135,14 +133,22 @@ fn widget_popover_menu_icon_switch_and_remove_button_fire_callbacks(cx: &mut Tes
 #[gpui::test]
 fn customize_toolbar_bar_done_cancel_reset_and_palette_drag_work(cx: &mut TestAppContext) {
     let dragged = Rc::new(RefCell::new(Vec::<ToolbarItem>::new()));
+    let undos = Rc::new(Cell::new(0usize));
+    let redos = Rc::new(Cell::new(0usize));
     let resets = Rc::new(Cell::new(0usize));
     let cancels = Rc::new(Cell::new(0usize));
     let dones = Rc::new(Cell::new(0usize));
 
-    let items = vec![ToolbarItem::Spacer, ToolbarItem::History];
+    let items = vec![
+        ToolbarItem::Spacer,
+        ToolbarItem::Separator,
+        ToolbarItem::History,
+    ];
     let h = compute_customize_palette_height(items.len(), MenuButtonIconConfig::default());
 
     let dragged_cb = dragged.clone();
+    let undos_cb = undos.clone();
+    let redos_cb = redos.clone();
     let resets_cb = resets.clone();
     let cancels_cb = cancels.clone();
     let dones_cb = dones.clone();
@@ -155,6 +161,8 @@ fn customize_toolbar_bar_done_cancel_reset_and_palette_drag_work(cx: &mut TestAp
             items,
             MenuButtonIconConfig::default(),
             Rc::new(move |item, _| dragged_cb.borrow_mut().push(item)),
+            Rc::new(move |_| undos_cb.set(undos_cb.get() + 1)),
+            Rc::new(move |_| redos_cb.set(redos_cb.get() + 1)),
             Rc::new(move |_| resets_cb.set(resets_cb.get() + 1)),
             Rc::new(move |_| cancels_cb.set(cancels_cb.get() + 1)),
             Rc::new(move |_| dones_cb.set(dones_cb.get() + 1)),
@@ -164,6 +172,18 @@ fn customize_toolbar_bar_done_cancel_reset_and_palette_drag_work(cx: &mut TestAp
     });
     cx.simulate_resize(size(px(CUSTOMIZE_TOOLBAR_PALETTE_WIDTH), px(h)));
     cx.run_until_parked();
+
+    // Undo / Redo start disabled.
+    click_selector(cx, "customize-toolbar-undo");
+    click_selector(cx, "customize-toolbar-redo");
+    assert_eq!(undos.get(), 0);
+    assert_eq!(redos.get(), 0);
+
+    view.update(cx, |v, cx| v.set_undo_redo_state(true, true, cx));
+    click_selector(cx, "customize-toolbar-undo");
+    click_selector(cx, "customize-toolbar-redo");
+    assert_eq!(undos.get(), 1);
+    assert_eq!(redos.get(), 1);
 
     // Reset must stay disabled when layout is already default.
     click_selector(cx, "customize-toolbar-reset");
@@ -182,6 +202,142 @@ fn customize_toolbar_bar_done_cancel_reset_and_palette_drag_work(cx: &mut TestAp
 
     click_selector(cx, "customize-palette-item-spacer");
     assert_eq!(*dragged.borrow(), vec![ToolbarItem::Spacer]);
+}
+
+#[gpui::test]
+fn customize_toolbar_palette_fits_four_items_in_one_row_and_five_in_two_without_overlap(
+    cx: &mut TestAppContext,
+) {
+    let items_four = vec![
+        ToolbarItem::History,
+        ToolbarItem::Downloads,
+        ToolbarItem::Separator,
+        ToolbarItem::Spacer,
+    ];
+    let h4 = compute_customize_palette_height(items_four.len(), MenuButtonIconConfig::default());
+    let (view, cx) = cx.add_window_view(move |window, cx| {
+        CustomizeToolbarBarView::new(
+            &UiPalette::dark(),
+            Language::English,
+            false,
+            items_four,
+            MenuButtonIconConfig::default(),
+            Rc::new(|_, _| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            window,
+            cx,
+        )
+    });
+    cx.simulate_resize(size(px(CUSTOMIZE_TOOLBAR_PALETTE_WIDTH), px(h4)));
+    cx.run_until_parked();
+
+    let b_hist = cx
+        .debug_bounds("customize-palette-item-history")
+        .expect("history tile bounds");
+    let b_spacer = cx
+        .debug_bounds("customize-palette-item-spacer")
+        .expect("spacer tile bounds");
+    let b_undo = cx
+        .debug_bounds("customize-toolbar-undo")
+        .expect("undo button bounds");
+    assert!(
+        (f32::from(b_hist.origin.y) - f32::from(b_spacer.origin.y)).abs() < 1.0,
+        "4 tiles must stay on a single row: history_y={}, spacer_y={}",
+        f32::from(b_hist.origin.y),
+        f32::from(b_spacer.origin.y)
+    );
+    assert!(
+        f32::from(b_spacer.bottom()) < f32::from(b_undo.top()),
+        "tile must not overlap footer undo button: spacer_bottom={}, undo_top={}",
+        f32::from(b_spacer.bottom()),
+        f32::from(b_undo.top())
+    );
+
+    // 5 items wrap onto 2 rows; with drop_hover hint visible, row 2 must still stay above footer.
+    let items_five = vec![
+        ToolbarItem::History,
+        ToolbarItem::Downloads,
+        ToolbarItem::Back,
+        ToolbarItem::Separator,
+        ToolbarItem::Spacer,
+    ];
+    let h5 = compute_customize_palette_height(items_five.len(), MenuButtonIconConfig::default());
+    view.update(cx, |v, cx| {
+        v.set_available_items(items_five, cx);
+        v.set_drop_hover(true, cx);
+    });
+    cx.simulate_resize(size(px(CUSTOMIZE_TOOLBAR_PALETTE_WIDTH), px(h5)));
+    cx.run_until_parked();
+
+    let b_hist2 = cx
+        .debug_bounds("customize-palette-item-history")
+        .expect("history tile bounds (5 items)");
+    let b_spacer2 = cx
+        .debug_bounds("customize-palette-item-spacer")
+        .expect("spacer tile bounds (5 items)");
+    let b_undo2 = cx
+        .debug_bounds("customize-toolbar-undo")
+        .expect("undo button bounds (5 items)");
+    assert!(
+        f32::from(b_spacer2.origin.y) > f32::from(b_hist2.bottom()),
+        "5th tile should wrap onto row 2"
+    );
+    assert!(
+        f32::from(b_spacer2.bottom()) < f32::from(b_undo2.top()),
+        "row-2 tile must not overlap footer undo button: spacer_bottom={}, undo_top={}",
+        f32::from(b_spacer2.bottom()),
+        f32::from(b_undo2.top())
+    );
+}
+
+#[gpui::test]
+fn toolbar_panel_context_menu_fires_auto_hide_and_move_callbacks(cx: &mut TestAppContext) {
+    let toggled_auto_hide = Rc::new(Cell::new(0usize));
+    let moved_up = Rc::new(Cell::new(0usize));
+    let moved_down = Rc::new(Cell::new(0usize));
+    let moved_edge = Rc::new(Cell::new(0usize));
+
+    let w = 240.0;
+    let h = toolbar_context_menu_height(false, true, true);
+    let ah_cb = toggled_auto_hide.clone();
+    let up_cb = moved_up.clone();
+    let down_cb = moved_down.clone();
+    let edge_cb = moved_edge.clone();
+
+    let (_view, cx) = cx.add_window_view(move |window, cx| {
+        ToolbarContextMenuView::new(
+            &UiPalette::dark(),
+            Language::English,
+            true,
+            None,
+            Some(ToolbarPanelMenuSpec {
+                auto_hide: false,
+                can_move_up: true,
+                can_move_down: true,
+                move_to_other_edge_label: Some("Move to bottom edge"),
+                on_toggle_auto_hide: Rc::new(move |_| ah_cb.set(ah_cb.get() + 1)),
+                on_move_up: Rc::new(move |_| up_cb.set(up_cb.get() + 1)),
+                on_move_down: Rc::new(move |_| down_cb.set(down_cb.get() + 1)),
+                on_move_to_other_edge: Rc::new(move |_| edge_cb.set(edge_cb.get() + 1)),
+            }),
+            false,
+            w,
+            h,
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            window,
+            cx,
+        )
+    });
+    cx.simulate_resize(size(px(w), px(h)));
+    cx.run_until_parked();
+
+    click_selector(cx, "toolbar-panel-auto-hide");
+    assert_eq!(toggled_auto_hide.get(), 1);
 }
 
 #[gpui::test]

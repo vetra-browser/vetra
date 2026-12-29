@@ -464,7 +464,7 @@ impl VetraWindow {
             self.startup_system_window_frame,
             is_fs,
         );
-        let scrim_geom = compute_customize_scrim_geometry(full_scrim_geom, scrim_y_px);
+        let scrim_geom = compute_customize_scrim_geometry(full_scrim_geom, scrim_y_px, None);
 
         let local_x = ((vp_w - metrics.width_px) * 0.5).max(8.0);
         let local_y = compute_js_dialog_local_y(chrome_bottom, avail_h, metrics.height_px);

@@ -814,6 +814,116 @@ impl ChromePanelRenderCtx<'_> {
         self.wrap_toolbar_item(item_state, slot.into_any_element(), false)
     }
 
+    pub(super) fn render_window_controls_item(
+        &self,
+        item_state: &ToolbarItemRenderState,
+        panel_len: usize,
+        is_topmost_visible_panel: bool,
+        window: &Window,
+        cx: &mut Context<VetraWindow>,
+    ) -> Option<AnyElement> {
+        if self.window_ref.startup_system_window_frame {
+            return None;
+        }
+        let side = if item_state.item_idx == 0 {
+            WindowControlsSide::Left
+        } else {
+            WindowControlsSide::Right
+        };
+        let is_top_corner = is_topmost_visible_panel
+            && (item_state.item_idx == 0 || item_state.item_idx + 1 == panel_len);
+        let bounds_probe = self.make_bounds_probe(item_state.key, item_state.visual_dx, None);
+        let handlers = self.make_toolbar_drag_handlers(item_state.item_idx, cx);
+        let is_dragged = item_state.is_dragged;
+        let item_customize_border = item_state.item_customize_border;
+        let customize_border = self.customize_border;
+        let controls_h = NAV_CONTROL_INNER_HEIGHT_PX + 10.0;
+        let controls = self.window_ref.render_window_controls(
+            controls_h,
+            0.0,
+            0.0,
+            side,
+            is_top_corner,
+            self.customizing,
+            window,
+            cx,
+        );
+        let wrap = div()
+            .id("chrome-window-controls-slot")
+            .relative()
+            .flex_shrink_0()
+            .rounded(px(6.0))
+            .child(bounds_probe)
+            .child(controls)
+            .when(self.customizing, |el| {
+                el.child(customize_outline_overlay(
+                    (0.0, 0.0, 0.0, 0.0),
+                    6.0,
+                    item_customize_border,
+                    !is_dragged,
+                    is_dragged.then(|| customize_border.opacity(0.12)),
+                ))
+                .child(
+                    div()
+                        .id("chrome-window-controls-drag-shield")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .cursor_grab()
+                        .when(is_dragged, gpui::Styled::cursor_grabbing)
+                        .on_mouse_down(gpui::MouseButton::Left, handlers.drag_start)
+                        .on_mouse_down(gpui::MouseButton::Right, handlers.right_down)
+                        .on_mouse_up(gpui::MouseButton::Right, handlers.right_up),
+                )
+            });
+        let slot = div()
+            .flex_shrink_0()
+            .pl(px(item_state.leading_gap))
+            .child(wrap);
+        Some(self.wrap_toolbar_item(item_state, slot.into_any_element(), false))
+    }
+
+    pub(super) fn render_separator_item(
+        &self,
+        item_state: &ToolbarItemRenderState,
+        cx: &mut Context<VetraWindow>,
+    ) -> AnyElement {
+        let bounds_probe = self.make_bounds_probe(item_state.key, item_state.visual_dx, None);
+        let handlers = self.make_toolbar_drag_handlers(item_state.item_idx, cx);
+        let is_dragged = item_state.is_dragged;
+        let customize_border = self.customize_border;
+        let item_customize_border = item_state.item_customize_border;
+        let line_color = self.window_ref.ui_palette().text_muted.opacity(0.35);
+        let sep = div()
+            .id(("nav-separator", item_state.key.occurrence))
+            .relative()
+            .w(px(10.0))
+            .h(px(NAV_CONTROL_INNER_HEIGHT_PX + 10.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(gpui::MouseButton::Right, handlers.right_down)
+            .on_mouse_up(gpui::MouseButton::Right, handlers.right_up)
+            .when(self.customizing, |el| {
+                el.on_mouse_down(gpui::MouseButton::Left, handlers.drag_start)
+                    .child(customize_outline_overlay(
+                        (0.0, 0.0, 0.0, 0.0),
+                        4.0,
+                        item_customize_border,
+                        !is_dragged,
+                        Some(customize_border.opacity(if is_dragged { 0.14 } else { 0.06 })),
+                    ))
+            })
+            .child(div().w(px(1.0)).h(px(18.0)).bg(line_color))
+            .child(bounds_probe);
+        let slot = div()
+            .flex_shrink_0()
+            .pl(px(item_state.leading_gap))
+            .child(sep);
+        self.wrap_toolbar_item(item_state, slot.into_any_element(), false)
+    }
+
     pub(super) fn render_spacer_item(
         &self,
         item_state: &ToolbarItemRenderState,

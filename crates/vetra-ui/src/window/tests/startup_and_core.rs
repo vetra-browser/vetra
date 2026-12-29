@@ -11,27 +11,17 @@ use vetra_engine::ViewportRect;
 #[test]
 fn initial_auto_hide_setting_hides_tab_bar_on_startup() {
     let mut hidden_state = BrowserState::new(UnloadPolicy::default());
-    apply_initial_auto_hide(
-        &mut hidden_state,
-        &AppSettings {
-            auto_hide_tabs: true,
-            ..AppSettings::default()
-        },
-    );
+    let mut hidden_settings = AppSettings::default();
+    hidden_settings.panels[0].auto_hide = true;
+    apply_initial_auto_hide(&mut hidden_state, &hidden_settings);
     assert!(
         !hidden_state.is_panel_visible("tab-bar"),
-        "expected tab-bar to start hidden when auto_hide_tabs is enabled"
+        "expected tab-bar to start hidden when its panel has auto_hide enabled"
     );
     assert!(hidden_state.is_panel_visible("url-bar"));
 
     let mut visible_state = BrowserState::new(UnloadPolicy::default());
-    apply_initial_auto_hide(
-        &mut visible_state,
-        &AppSettings {
-            auto_hide_tabs: false,
-            ..AppSettings::default()
-        },
-    );
+    apply_initial_auto_hide(&mut visible_state, &AppSettings::default());
     assert!(visible_state.is_panel_visible("tab-bar"));
 }
 
@@ -295,37 +285,21 @@ fn prepares_missing_settings_file_and_resolves_clean_absolute_paths() {
     let theme_path = dir.join("theme.css");
     let settings_path = dir.join("settings.cfg");
 
-    let resolved_file = prepare_settings_file_for_reveal(
-        &settings_path,
-        &AppSettings {
-            auto_hide_tabs: true,
-            ..AppSettings::default()
-        },
-    );
+    let mut custom_settings = AppSettings::default();
+    custom_settings.panels[0].auto_hide = true;
+    let resolved_file = prepare_settings_file_for_reveal(&settings_path, &custom_settings);
     assert!(resolved_file.is_absolute());
     assert!(!resolved_file.to_string_lossy().starts_with(r"\\?\"));
     assert!(resolved_file.exists());
-    assert_eq!(
-        AppSettings::load_from_file(&resolved_file),
-        AppSettings {
-            auto_hide_tabs: true,
-            ..AppSettings::default()
-        }
-    );
+    assert_eq!(AppSettings::load_from_file(&resolved_file), custom_settings);
 
     // Must not overwrite an existing user-edited settings.cfg
     std::fs::write(&resolved_file, "# user comment\nauto_hide_tabs = false\n")
         .expect("write custom settings.cfg");
-    let preserved = prepare_settings_file_for_reveal(
-        &settings_path,
-        &AppSettings {
-            auto_hide_tabs: true,
-            ..AppSettings::default()
-        },
-    );
+    let preserved = prepare_settings_file_for_reveal(&settings_path, &custom_settings);
     let raw = std::fs::read_to_string(&preserved).expect("read preserved settings.cfg");
     assert!(raw.contains("# user comment"));
-    assert!(!AppSettings::parse(&raw).auto_hide_tabs);
+    assert!(!AppSettings::parse(&raw).panels[0].auto_hide);
 
     let resolved_dir = resolve_profile_dir_path(&theme_path, &settings_path).expect("profile dir");
     assert!(resolved_dir.is_absolute());

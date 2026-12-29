@@ -48,12 +48,13 @@ pub use menus::{
     MenuPopupProps, MenuPopupView, MenuZoomState, NavHistoryDirection, NavHistoryMenuAction,
     NavHistoryMenuEntry, NavHistoryMenuView, SubmenuEntry, SubmenuItemSpec, SubmenuPopupView,
     TabContextAction, TabContextMenuFlags, TabContextMenuView, TabMoveWindowTarget,
-    TabSubmenuEvent, ToolbarContextMenuView, ToolbarReloadActionSpec, clamp_context_menu_origin,
-    clamp_submenu_origin, compute_nav_history_menu_height, measure_main_menu_width,
-    measure_nav_history_menu_width, measure_submenu_popup_width, measure_tab_context_menu_width,
-    measure_toolbar_context_menu_width, resolve_tab_context_menu_flags,
-    resolve_tab_context_menu_hints, resolve_tab_move_submenu_hints, submenu_popup_height,
-    tab_context_menu_height, tab_context_menu_move_row_top_y, toolbar_context_menu_height,
+    TabSubmenuEvent, ToolbarContextMenuView, ToolbarPanelMenuSpec, ToolbarReloadActionSpec,
+    clamp_context_menu_origin, clamp_submenu_origin, compute_nav_history_menu_height,
+    measure_main_menu_width, measure_nav_history_menu_width, measure_submenu_popup_width,
+    measure_tab_context_menu_width, measure_toolbar_context_menu_width,
+    resolve_tab_context_menu_flags, resolve_tab_context_menu_hints, resolve_tab_move_submenu_hints,
+    submenu_popup_height, tab_context_menu_height, tab_context_menu_move_row_top_y,
+    toolbar_context_menu_height,
 };
 #[cfg(test)]
 pub(crate) use menus::{TAB_CONTEXT_MENU_WIDTH, collect_submenu_measurement_rows};

@@ -37,7 +37,6 @@ pub enum ToolbarWidgetSettingsState {
     NavHideWhenEmpty(bool),
     DownloadsHideWhenEmpty(bool),
     TabStrip {
-        auto_hide_tabs: bool,
         tab_min_width_lower_px: u16,
         tab_min_width: TabMinWidth,
         tab_max_width_px: u16,
@@ -56,7 +55,6 @@ pub struct ToolbarWidgetPopoverCallbacks {
     pub set_menu_logo_color: Option<BoolCallback>,
     pub set_menu_logo_chevron: Option<BoolCallback>,
     pub toggle_hide_when_empty: Option<PopupAppCallback>,
-    pub toggle_auto_hide_tabs: Option<PopupAppCallback>,
     pub change_tab_min_width: Option<SliderAppCallback>,
     pub change_tab_max_width: Option<SliderAppCallback>,
     pub set_tab_audio_icon_position: Option<AudioIconPosCallback>,
@@ -72,6 +70,8 @@ pub fn toolbar_widget_popover_width(item: ToolbarItem) -> f32 {
         ToolbarItem::Reload
         | ToolbarItem::AddressBar
         | ToolbarItem::History
+        | ToolbarItem::WindowControls
+        | ToolbarItem::Separator
         | ToolbarItem::Spacer => 200.0,
     }
 }
@@ -90,7 +90,7 @@ pub fn toolbar_widget_popover_height(
             }
         }
         (ToolbarItem::Back | ToolbarItem::Forward | ToolbarItem::Downloads, _) => 126.0,
-        (ToolbarItem::TabStrip, _) => 286.0,
+        (ToolbarItem::TabStrip, _) => 252.0,
         _ => 84.0,
     }
 }
@@ -719,7 +719,6 @@ impl ToolbarWidgetPopoverView {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let ToolbarWidgetSettingsState::TabStrip {
-            auto_hide_tabs,
             tab_min_width_lower_px,
             tab_min_width,
             tab_max_width_px,
@@ -730,38 +729,12 @@ impl ToolbarWidgetPopoverView {
         };
         let p = self.palette;
         let strings = self.language.strings();
-        let on_toggle = self.callbacks.toggle_auto_hide_tabs.clone();
-        let on_auto_hide_click = cx.listener(move |this, _, _window, cx| {
-            if !this.motion.can_accept_input() {
-                return;
-            }
-            if let ToolbarWidgetSettingsState::TabStrip {
-                ref mut auto_hide_tabs,
-                ..
-            } = this.settings
-            {
-                *auto_hide_tabs = !*auto_hide_tabs;
-            }
-            cx.notify();
-            if let Some(ref cb) = on_toggle {
-                let cb = cb.clone();
-                this.motion.dispatch_live(move |cx| cb(cx), cx);
-            }
-        });
 
         Some(
             div()
                 .w_full()
                 .flex()
                 .flex_col()
-                .child(render_checkbox_setting_row(
-                    "widget-tabs-auto-hide-row",
-                    "widget-tabs-auto-hide",
-                    auto_hide_tabs,
-                    strings.settings_auto_hide_tabs_title,
-                    &p,
-                    on_auto_hide_click,
-                ))
                 .child(self.render_tab_width_sliders(
                     tab_min_width_lower_px,
                     tab_min_width,

@@ -44,6 +44,45 @@ impl TabMinWidth {
     }
 }
 
+pub const MAX_PANELS_PER_EDGE: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PanelEdge {
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl PanelEdge {
+    #[must_use]
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_config_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top" => Some(Self::Top),
+            "bottom" => Some(Self::Bottom),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ToolbarItem {
     TabStrip,
@@ -54,11 +93,13 @@ pub enum ToolbarItem {
     History,
     Downloads,
     Menu,
+    WindowControls,
+    Separator,
     Spacer,
 }
 
 impl ToolbarItem {
-    pub const ALL_ITEMS: [Self; 9] = [
+    pub const ALL_ITEMS: [Self; 11] = [
         Self::TabStrip,
         Self::Back,
         Self::Forward,
@@ -67,10 +108,12 @@ impl ToolbarItem {
         Self::History,
         Self::Downloads,
         Self::Menu,
+        Self::WindowControls,
+        Self::Separator,
         Self::Spacer,
     ];
 
-    pub const DEFAULT_TAB_BAR_ORDER: [Self; 1] = [Self::TabStrip];
+    pub const DEFAULT_TAB_BAR_ORDER: [Self; 2] = [Self::TabStrip, Self::WindowControls];
 
     pub const DEFAULT_ORDER: [Self; 7] = [
         Self::Back,
@@ -84,7 +127,7 @@ impl ToolbarItem {
 
     #[must_use]
     pub const fn is_repeatable(self) -> bool {
-        matches!(self, Self::Spacer)
+        matches!(self, Self::Spacer | Self::Separator)
     }
 
     #[must_use]
@@ -98,6 +141,8 @@ impl ToolbarItem {
             Self::History => "history",
             Self::Downloads => "downloads",
             Self::Menu => "menu",
+            Self::WindowControls => "window_controls",
+            Self::Separator => "separator",
             Self::Spacer => "spacer",
         }
     }
@@ -113,6 +158,8 @@ impl ToolbarItem {
             "history" => Some(Self::History),
             "downloads" | "download" => Some(Self::Downloads),
             "menu" => Some(Self::Menu),
+            "window_controls" | "window-controls" => Some(Self::WindowControls),
+            "separator" | "divider" => Some(Self::Separator),
             "spacer" | "space" => Some(Self::Spacer),
             _ => None,
         }
@@ -150,35 +197,6 @@ impl ToolbarItem {
         items
     }
 
-    /// Deduplicates non-repeatable items across both chrome panels while allowing
-    /// multiple repeatable items (such as `Spacer`) and preserving intentionally
-    /// removed items so they stay in the customize palette instead of reappearing.
-    pub fn reconcile_panels(tab_items: &mut Vec<Self>, url_items: &mut Vec<Self>) {
-        let mut seen = Vec::with_capacity(Self::ALL_ITEMS.len());
-        tab_items.retain(|item| {
-            if item.is_repeatable() {
-                return true;
-            }
-            if seen.contains(item) {
-                false
-            } else {
-                seen.push(*item);
-                true
-            }
-        });
-        url_items.retain(|item| {
-            if item.is_repeatable() {
-                return true;
-            }
-            if seen.contains(item) {
-                false
-            } else {
-                seen.push(*item);
-                true
-            }
-        });
-    }
-
     #[must_use]
     pub fn format_order(items: &[Self]) -> String {
         items
@@ -186,6 +204,134 @@ impl ToolbarItem {
             .map(|item| item.config_key())
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChromePanelConfig {
+    pub id: String,
+    pub edge: PanelEdge,
+    pub auto_hide: bool,
+    pub items: Vec<ToolbarItem>,
+}
+
+impl ChromePanelConfig {
+    #[must_use]
+    pub fn default_panels() -> Vec<Self> {
+        vec![
+            Self {
+                id: "tab-bar".to_string(),
+                edge: PanelEdge::Top,
+                auto_hide: false,
+                items: ToolbarItem::default_tab_bar_order(),
+            },
+            Self {
+                id: "url-bar".to_string(),
+                edge: PanelEdge::Top,
+                auto_hide: false,
+                items: ToolbarItem::default_order(),
+            },
+        ]
+    }
+
+    #[must_use]
+    pub fn sanitize_id(raw: &str) -> String {
+        raw.trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn serialize_line(&self) -> String {
+        let mode = if self.auto_hide { "auto_hide" } else { "fixed" };
+        format!(
+            "{} | {} | {} | {}",
+            self.edge.config_key(),
+            self.id,
+            mode,
+            ToolbarItem::format_order(&self.items)
+        )
+    }
+
+    #[must_use]
+    pub fn parse_line(raw: &str) -> Option<Self> {
+        let mut parts = raw.splitn(4, '|').map(str::trim);
+        let edge = PanelEdge::parse_config_key(parts.next()?)?;
+        let id = Self::sanitize_id(parts.next()?);
+        let mode_raw = parts.next()?;
+        let items_raw = parts.next().unwrap_or("");
+        let auto_hide = matches!(
+            mode_raw.to_ascii_lowercase().as_str(),
+            "auto_hide" | "auto-hide" | "true" | "1"
+        );
+        let items = ToolbarItem::parse_raw_list(items_raw);
+        Some(Self {
+            id,
+            edge,
+            auto_hide,
+            items,
+        })
+    }
+
+    /// Reconciles a panel list: enforces per-edge limits (`MAX_PANELS_PER_EDGE`),
+    /// guarantees unique non-empty panel IDs, deduplicates non-repeatable toolbar
+    /// items across all panels, and ensures at least one panel exists.
+    pub fn reconcile_panel_list(panels: &mut Vec<Self>) {
+        let mut edge_counts = [0usize; 4];
+        panels.retain(|panel| {
+            let slot = match panel.edge {
+                PanelEdge::Top => 0,
+                PanelEdge::Bottom => 1,
+                PanelEdge::Left => 2,
+                PanelEdge::Right => 3,
+            };
+            if edge_counts[slot] >= MAX_PANELS_PER_EDGE {
+                false
+            } else {
+                edge_counts[slot] += 1;
+                true
+            }
+        });
+
+        let mut used_ids: Vec<String> = Vec::with_capacity(panels.len());
+        let mut next_num: usize = 1;
+        for panel in panels.iter_mut() {
+            let clean = Self::sanitize_id(&panel.id);
+            if clean.is_empty() || used_ids.contains(&clean) {
+                loop {
+                    let candidate = format!("panel-{next_num}");
+                    next_num += 1;
+                    if !used_ids.contains(&candidate) {
+                        panel.id = candidate;
+                        break;
+                    }
+                }
+            } else {
+                panel.id = clean;
+            }
+            used_ids.push(panel.id.clone());
+        }
+
+        let mut seen_items = Vec::with_capacity(ToolbarItem::ALL_ITEMS.len());
+        for panel in panels.iter_mut() {
+            panel.items.retain(|item| {
+                if item.is_repeatable() {
+                    return true;
+                }
+                if seen_items.contains(item) {
+                    false
+                } else {
+                    seen_items.push(*item);
+                    true
+                }
+            });
+        }
+
+        if panels.is_empty() {
+            *panels = Self::default_panels();
+        }
     }
 }
 
@@ -303,7 +449,6 @@ pub struct AppSettings {
     pub address_bar_search_suggestions_in_anonymous: bool,
     pub animations: bool,
     pub system_window_frame: bool,
-    pub auto_hide_tabs: bool,
     pub restore_previous_tabs: bool,
     pub unload_background_tabs_on_startup: bool,
     pub defer_background_tab_media: bool,
@@ -319,10 +464,7 @@ pub struct AppSettings {
     pub hide_downloads_when_empty: bool,
     pub downloads_dir: Option<std::path::PathBuf>,
     pub ask_where_to_save_downloads: bool,
-    pub tab_bar_items: Vec<ToolbarItem>,
-    pub url_bar_items: Vec<ToolbarItem>,
-    pub tab_bar_above_url_bar: bool,
-    pub window_controls_side: WindowControlsSide,
+    pub panels: Vec<ChromePanelConfig>,
     pub tab_min_width: TabMinWidth,
     pub tab_max_width_px: u16,
     pub tab_audio_icon_position: TabAudioIconPosition,
@@ -344,7 +486,6 @@ impl Default for AppSettings {
             address_bar_search_suggestions_in_anonymous: false,
             animations: true,
             system_window_frame: false,
-            auto_hide_tabs: false,
             restore_previous_tabs: true,
             unload_background_tabs_on_startup: false,
             defer_background_tab_media: true,
@@ -360,10 +501,7 @@ impl Default for AppSettings {
             hide_downloads_when_empty: true,
             downloads_dir: None,
             ask_where_to_save_downloads: true,
-            tab_bar_items: ToolbarItem::default_tab_bar_order(),
-            url_bar_items: ToolbarItem::default_order(),
-            tab_bar_above_url_bar: true,
-            window_controls_side: WindowControlsSide::default(),
+            panels: ChromePanelConfig::default_panels(),
             tab_min_width: TabMinWidth::default(),
             tab_max_width_px: DEFAULT_TAB_MAX_WIDTH_PX,
             tab_audio_icon_position: TabAudioIconPosition::default(),
@@ -384,8 +522,12 @@ struct AppSettingsParser {
     explicit_shortcuts: Vec<(ShortcutAction, Vec<String>)>,
     raw_default_search_engine: Option<String>,
     explicit_search_items: Vec<SearchEngineEntry>,
-    saw_tab_bar_items: bool,
-    saw_url_bar_items: bool,
+    explicit_panels: Vec<(usize, ChromePanelConfig)>,
+    legacy_tab_bar_items: Option<Vec<ToolbarItem>>,
+    legacy_url_bar_items: Option<Vec<ToolbarItem>>,
+    legacy_tab_bar_above_url_bar: Option<bool>,
+    legacy_window_controls_side: Option<WindowControlsSide>,
+    legacy_auto_hide_tabs: Option<bool>,
     saw_hide_downloads_when_empty: bool,
 }
 
@@ -394,7 +536,12 @@ impl AppSettingsParser {
         if self.apply_bool_entry(key, value) || self.apply_value_entry(key, value) {
             return;
         }
-        if let Some(action_key) = key.strip_prefix("link_open.")
+        if let Some(panel_idx_raw) = key.strip_prefix("panel.")
+            && let Ok(idx) = panel_idx_raw.parse::<usize>()
+            && let Some(panel) = ChromePanelConfig::parse_line(value)
+        {
+            self.explicit_panels.push((idx, panel));
+        } else if let Some(action_key) = key.strip_prefix("link_open.")
             && let Some(action) = crate::LinkOpenAction::parse_config_key(action_key)
         {
             self.apply_link_open_override(action, value);
@@ -413,6 +560,17 @@ impl AppSettingsParser {
         let Ok(parsed) = parse_bool(value) else {
             return false;
         };
+        match key {
+            "auto_hide_tabs" => {
+                self.legacy_auto_hide_tabs = Some(parsed);
+                return true;
+            }
+            "tab_bar_above_url_bar" => {
+                self.legacy_tab_bar_above_url_bar = Some(parsed);
+                return true;
+            }
+            _ => {}
+        }
         let target = match key {
             "address_bar_history_suggestions" => &mut self.settings.address_bar_history_suggestions,
             "address_bar_inline_autocomplete" => &mut self.settings.address_bar_inline_autocomplete,
@@ -422,7 +580,6 @@ impl AppSettingsParser {
             }
             "animations" => &mut self.settings.animations,
             "system_window_frame" => &mut self.settings.system_window_frame,
-            "auto_hide_tabs" => &mut self.settings.auto_hide_tabs,
             "restore_previous_tabs" => &mut self.settings.restore_previous_tabs,
             "unload_background_tabs_on_startup" => {
                 &mut self.settings.unload_background_tabs_on_startup
@@ -440,7 +597,6 @@ impl AppSettingsParser {
                 &mut self.settings.hide_downloads_when_empty
             }
             "ask_where_to_save_downloads" => &mut self.settings.ask_where_to_save_downloads,
-            "tab_bar_above_url_bar" => &mut self.settings.tab_bar_above_url_bar,
             "menu_button_logo_color" => &mut self.settings.menu_button_logo_color,
             "menu_button_logo_chevron" => &mut self.settings.menu_button_logo_chevron,
             _ => return false,
@@ -482,16 +638,14 @@ impl AppSettingsParser {
                     (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed));
             }
             "tab_bar_items" => {
-                self.settings.tab_bar_items = ToolbarItem::parse_raw_list(value);
-                self.saw_tab_bar_items = true;
+                self.legacy_tab_bar_items = Some(ToolbarItem::parse_raw_list(value));
             }
             "url_bar_items" => {
-                self.settings.url_bar_items = ToolbarItem::parse_raw_list(value);
-                self.saw_url_bar_items = true;
+                self.legacy_url_bar_items = Some(ToolbarItem::parse_raw_list(value));
             }
             "window_controls_side" => {
                 if let Some(parsed) = WindowControlsSide::parse_config_key(value) {
-                    self.settings.window_controls_side = parsed;
+                    self.legacy_window_controls_side = Some(parsed);
                 }
             }
             "tab_min_width" => self.parse_tab_min_width(value),
@@ -582,7 +736,20 @@ impl AppSettingsParser {
     }
 
     fn finish(mut self) -> AppSettings {
-        if self.saw_tab_bar_items || self.saw_url_bar_items {
+        if !self.explicit_panels.is_empty() {
+            self.explicit_panels.sort_by_key(|(idx, _)| *idx);
+            self.settings.panels = self
+                .explicit_panels
+                .into_iter()
+                .map(|(_, panel)| panel)
+                .collect();
+            ChromePanelConfig::reconcile_panel_list(&mut self.settings.panels);
+        } else if self.legacy_tab_bar_items.is_some()
+            || self.legacy_url_bar_items.is_some()
+            || self.legacy_tab_bar_above_url_bar.is_some()
+            || self.legacy_window_controls_side.is_some()
+            || self.legacy_auto_hide_tabs.is_some()
+        {
             const LEGACY_DEFAULT_URL_BAR: [ToolbarItem; 6] = [
                 ToolbarItem::Back,
                 ToolbarItem::Forward,
@@ -591,19 +758,50 @@ impl AppSettingsParser {
                 ToolbarItem::Menu,
                 ToolbarItem::Spacer,
             ];
+            let tab_items = self
+                .legacy_tab_bar_items
+                .unwrap_or_else(|| vec![ToolbarItem::TabStrip]);
+            let mut url_items = self
+                .legacy_url_bar_items
+                .unwrap_or_else(ToolbarItem::default_order);
             if !self.saw_hide_downloads_when_empty
-                && self.settings.url_bar_items == LEGACY_DEFAULT_URL_BAR
-                && !self
-                    .settings
-                    .tab_bar_items
-                    .contains(&ToolbarItem::Downloads)
+                && url_items == LEGACY_DEFAULT_URL_BAR
+                && !tab_items.contains(&ToolbarItem::Downloads)
             {
-                self.settings.url_bar_items = ToolbarItem::default_order();
+                url_items = ToolbarItem::default_order();
             }
-            ToolbarItem::reconcile_panels(
-                &mut self.settings.tab_bar_items,
-                &mut self.settings.url_bar_items,
-            );
+            let tab_above = self.legacy_tab_bar_above_url_bar.unwrap_or(true);
+            let controls_side = self.legacy_window_controls_side.unwrap_or_default();
+            let auto_hide_tabs = self.legacy_auto_hide_tabs.unwrap_or(false);
+
+            let tab_panel = ChromePanelConfig {
+                id: "tab-bar".to_string(),
+                edge: PanelEdge::Top,
+                auto_hide: auto_hide_tabs,
+                items: tab_items,
+            };
+            let url_panel = ChromePanelConfig {
+                id: "url-bar".to_string(),
+                edge: PanelEdge::Top,
+                auto_hide: false,
+                items: url_items,
+            };
+            let mut panels = if tab_above {
+                vec![tab_panel, url_panel]
+            } else {
+                vec![url_panel, tab_panel]
+            };
+            let has_controls = panels
+                .iter()
+                .any(|p| p.items.contains(&ToolbarItem::WindowControls));
+            if !has_controls && let Some(target) = panels.iter_mut().find(|p| !p.items.is_empty()) {
+                match controls_side {
+                    WindowControlsSide::Left => target.items.insert(0, ToolbarItem::WindowControls),
+                    WindowControlsSide::Right => target.items.push(ToolbarItem::WindowControls),
+                }
+            }
+            ChromePanelConfig::reconcile_panel_list(&mut panels);
+            self.settings.panels = panels;
         }
         if let TabMinWidth::Px(min_px) = self.settings.tab_min_width
             && self.settings.tab_max_width_px < min_px
@@ -637,6 +835,55 @@ impl AppSettingsParser {
 }
 
 impl AppSettings {
+    #[must_use]
+    pub fn next_panel_id(&self) -> String {
+        let mut num = 1usize;
+        loop {
+            let candidate = format!("panel-{num}");
+            if self.panels.iter().all(|p| p.id != candidate) {
+                return candidate;
+            }
+            num += 1;
+        }
+    }
+
+    #[must_use]
+    pub fn panel_count_on_edge(&self, edge: PanelEdge) -> usize {
+        self.panels.iter().filter(|p| p.edge == edge).count()
+    }
+
+    pub fn panels_on_edge(
+        &self,
+        edge: PanelEdge,
+    ) -> impl Iterator<Item = (usize, &ChromePanelConfig)> {
+        self.panels
+            .iter()
+            .enumerate()
+            .filter(move |(_, p)| p.edge == edge)
+    }
+
+    #[must_use]
+    pub fn panel_by_id(&self, id: &str) -> Option<(usize, &ChromePanelConfig)> {
+        self.panels.iter().enumerate().find(|(_, p)| p.id == id)
+    }
+
+    pub fn panel_by_id_mut(&mut self, id: &str) -> Option<&mut ChromePanelConfig> {
+        self.panels.iter_mut().find(|p| p.id == id)
+    }
+
+    #[must_use]
+    pub fn contains_toolbar_item(&self, item: ToolbarItem) -> bool {
+        self.panels.iter().any(|p| p.items.contains(&item))
+    }
+
+    #[must_use]
+    pub fn find_toolbar_item(&self, item: ToolbarItem) -> Option<(usize, usize)> {
+        self.panels
+            .iter()
+            .enumerate()
+            .find_map(|(pi, p)| p.items.iter().position(|&i| i == item).map(|ii| (pi, ii)))
+    }
+
     #[must_use]
     pub fn load_from_file(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
@@ -689,7 +936,7 @@ impl AppSettings {
             .as_ref()
             .map_or_default(|p| p.to_string_lossy().into_owned());
         let mut out = format!(
-            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nanimations = {}\nsystem_window_frame = {}\nauto_hide_tabs = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_bar_items = {}\nurl_bar_items = {}\ntab_bar_above_url_bar = {}\nwindow_controls_side = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
+            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nanimations = {}\nsystem_window_frame = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
             self.language.code(),
             self.search_engines.default_id(),
             self.address_bar_history_suggestions,
@@ -698,7 +945,6 @@ impl AppSettings {
             self.address_bar_search_suggestions_in_anonymous,
             self.animations,
             self.system_window_frame,
-            self.auto_hide_tabs,
             self.restore_previous_tabs,
             self.unload_background_tabs_on_startup,
             self.defer_background_tab_media,
@@ -714,10 +960,6 @@ impl AppSettings {
             self.hide_downloads_when_empty,
             downloads_dir_str,
             self.ask_where_to_save_downloads,
-            ToolbarItem::format_order(&self.tab_bar_items),
-            ToolbarItem::format_order(&self.url_bar_items),
-            self.tab_bar_above_url_bar,
-            self.window_controls_side.config_key(),
             min_str,
             self.tab_max_width_px,
             self.tab_audio_icon_position.config_key(),
@@ -725,6 +967,9 @@ impl AppSettings {
             self.menu_button_logo_color,
             self.menu_button_logo_chevron,
         );
+        for (idx, panel) in self.panels.iter().enumerate() {
+            let _ = writeln!(out, "panel.{idx} = {}", panel.serialize_line());
+        }
         for entry in self.search_engines.entries() {
             let _ = writeln!(
                 out,
@@ -840,8 +1085,8 @@ fn parse_bool(value: &str) -> Result<bool, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppSettings, HistoryRetention, MenuButtonIcon, ShortcutAction, TabAudioIconPosition,
-        TabMinWidth, ToolbarItem, WindowControlsSide,
+        AppSettings, ChromePanelConfig, HistoryRetention, MAX_PANELS_PER_EDGE, MenuButtonIcon,
+        PanelEdge, ShortcutAction, TabAudioIconPosition, TabMinWidth, ToolbarItem,
     };
     use crate::i18n::Language;
     use crate::paths::{ProfileHostOs, resolve_profile_dir_from_env};
@@ -858,7 +1103,8 @@ mod tests {
         assert!(!settings.address_bar_search_suggestions_in_anonymous);
         assert!(settings.animations);
         assert!(!settings.system_window_frame);
-        assert!(!settings.auto_hide_tabs);
+        assert_eq!(settings.panels, ChromePanelConfig::default_panels());
+        assert!(settings.panels.iter().all(|p| !p.auto_hide));
         assert!(settings.restore_previous_tabs);
         assert!(!settings.unload_background_tabs_on_startup);
         assert!(settings.defer_background_tab_media);
@@ -1023,7 +1269,6 @@ mod tests {
             address_bar_search_suggestions_in_anonymous: true,
             animations: true,
             system_window_frame: true,
-            auto_hide_tabs: true,
             restore_previous_tabs: true,
             unload_background_tabs_on_startup: true,
             defer_background_tab_media: true,
@@ -1039,10 +1284,20 @@ mod tests {
             hide_downloads_when_empty: true,
             downloads_dir: None,
             ask_where_to_save_downloads: true,
-            tab_bar_items: ToolbarItem::default_tab_bar_order(),
-            url_bar_items: ToolbarItem::default_order(),
-            tab_bar_above_url_bar: true,
-            window_controls_side: WindowControlsSide::Right,
+            panels: vec![
+                ChromePanelConfig {
+                    id: "tab-bar".to_string(),
+                    edge: PanelEdge::Top,
+                    auto_hide: true,
+                    items: ToolbarItem::default_tab_bar_order(),
+                },
+                ChromePanelConfig {
+                    id: "url-bar".to_string(),
+                    edge: PanelEdge::Top,
+                    auto_hide: false,
+                    items: ToolbarItem::default_order(),
+                },
+            ],
             tab_min_width: TabMinWidth::Auto,
             tab_max_width_px: 280,
             tab_audio_icon_position: TabAudioIconPosition::LeftOfCloseButton,
@@ -1076,7 +1331,6 @@ mod tests {
             address_bar_search_suggestions_in_anonymous: false,
             animations: false,
             system_window_frame: false,
-            auto_hide_tabs: false,
             restore_previous_tabs: false,
             unload_background_tabs_on_startup: false,
             defer_background_tab_media: false,
@@ -1092,17 +1346,29 @@ mod tests {
             hide_downloads_when_empty: false,
             downloads_dir: Some(std::path::PathBuf::from("D:\\Downloads")),
             ask_where_to_save_downloads: false,
-            tab_bar_items: ToolbarItem::default_tab_bar_order(),
-            url_bar_items: vec![
-                ToolbarItem::Menu,
-                ToolbarItem::AddressBar,
-                ToolbarItem::Back,
-                ToolbarItem::Forward,
-                ToolbarItem::Reload,
-                ToolbarItem::Spacer,
+            panels: vec![
+                ChromePanelConfig {
+                    id: "url-bar".to_string(),
+                    edge: PanelEdge::Top,
+                    auto_hide: false,
+                    items: vec![
+                        ToolbarItem::WindowControls,
+                        ToolbarItem::Menu,
+                        ToolbarItem::AddressBar,
+                        ToolbarItem::Back,
+                        ToolbarItem::Forward,
+                        ToolbarItem::Reload,
+                        ToolbarItem::Separator,
+                        ToolbarItem::Spacer,
+                    ],
+                },
+                ChromePanelConfig {
+                    id: "tab-bar".to_string(),
+                    edge: PanelEdge::Bottom,
+                    auto_hide: true,
+                    items: vec![ToolbarItem::TabStrip],
+                },
             ],
-            tab_bar_above_url_bar: false,
-            window_controls_side: WindowControlsSide::Left,
             tab_min_width: TabMinWidth::Px(110),
             tab_max_width_px: 200,
             tab_audio_icon_position: TabAudioIconPosition::RightOfSiteIcon,
@@ -1218,7 +1484,10 @@ mod tests {
             settings.animations,
             "legacy settings.cfg without animations must default to true"
         );
-        assert!(settings.auto_hide_tabs);
+        assert!(
+            settings.panels[0].auto_hide,
+            "legacy auto_hide_tabs = TRUE must migrate onto the tab-bar panel"
+        );
         assert!(
             settings.restore_previous_tabs,
             "legacy settings.cfg without restore_previous_tabs must default to true"
@@ -1229,14 +1498,14 @@ mod tests {
         let ru_settings = AppSettings::parse(ru_raw);
         assert_eq!(ru_settings.language, Language::Russian);
         assert!(!ru_settings.animations);
-        assert!(!ru_settings.auto_hide_tabs);
+        assert!(!ru_settings.panels[0].auto_hide);
         assert!(!ru_settings.restore_previous_tabs);
 
         let invalid = "language = klingon\nanimations = maybe\nauto_hide_tabs = maybe\nrestore_previous_tabs = maybe\n";
         let fallback = AppSettings::parse(invalid);
         assert_eq!(fallback.language, Language::English);
         assert!(fallback.animations);
-        assert!(!fallback.auto_hide_tabs);
+        assert!(!fallback.panels[0].auto_hide);
         assert!(fallback.restore_previous_tabs);
     }
 
@@ -1651,71 +1920,102 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_url_bar_items_and_backfills_missing_defaults() {
+    fn round_trips_panels_and_migrates_legacy_toolbar_layout() {
         let mut settings = AppSettings::default();
-        assert_eq!(settings.url_bar_items, ToolbarItem::default_order());
+        assert_eq!(settings.panels.len(), 2);
+        assert_eq!(settings.panels[0].id, "tab-bar");
+        assert_eq!(settings.panels[0].edge, PanelEdge::Top);
+        assert_eq!(
+            settings.panels[0].items,
+            ToolbarItem::default_tab_bar_order()
+        );
+        assert_eq!(settings.panels[1].id, "url-bar");
+        assert_eq!(settings.panels[1].items, ToolbarItem::default_order());
 
-        settings.url_bar_items = vec![
-            ToolbarItem::Menu,
-            ToolbarItem::Spacer,
-            ToolbarItem::AddressBar,
-            ToolbarItem::Reload,
-            ToolbarItem::Back,
-            ToolbarItem::Forward,
-        ];
+        settings.panels.push(ChromePanelConfig {
+            id: "panel-3".to_string(),
+            edge: PanelEdge::Bottom,
+            auto_hide: true,
+            items: vec![
+                ToolbarItem::History,
+                ToolbarItem::Separator,
+                ToolbarItem::Spacer,
+            ],
+        });
         let parsed = AppSettings::parse(&settings.serialize());
-        assert_eq!(parsed.url_bar_items, settings.url_bar_items);
+        assert_eq!(parsed.panels, settings.panels);
 
         let partial = AppSettings::parse("url_bar_items = menu, unknown, menu, address_bar\n");
+        assert_eq!(partial.panels.len(), 2);
         assert_eq!(
-            partial.url_bar_items,
+            partial.panels[0].items,
+            vec![ToolbarItem::TabStrip, ToolbarItem::WindowControls]
+        );
+        assert_eq!(
+            partial.panels[1].items,
             vec![ToolbarItem::Menu, ToolbarItem::AddressBar]
         );
-        assert_eq!(partial.tab_bar_items, vec![ToolbarItem::TabStrip]);
     }
 
     #[test]
-    fn reconciles_items_allowing_multiple_spacers_and_removed_items() {
+    fn reconciles_panels_deduplicating_items_allowing_repeatables_and_capping_edge_count() {
         let parsed = AppSettings::parse(
-            "tab_bar_items = menu, tab_strip, spacer, menu, spacer\nurl_bar_items = tab_strip, address_bar, spacer, back\n",
+            "panel.0 = top | p1 | fixed | menu, tab_strip, spacer, separator, menu, spacer, separator\n\
+             panel.1 = top | p2 | auto_hide | tab_strip, address_bar, spacer, back\n\
+             panel.2 = top | p3 | fixed | reload\n\
+             panel.3 = top | p4 | fixed | history\n\
+             panel.4 = top | p5 | fixed | downloads\n\
+             panel.5 = bottom | p6 | auto_hide | downloads, window_controls\n",
         );
         assert_eq!(
-            parsed.tab_bar_items,
+            parsed.panel_count_on_edge(PanelEdge::Top),
+            MAX_PANELS_PER_EDGE
+        );
+        assert_eq!(parsed.panel_count_on_edge(PanelEdge::Bottom), 1);
+        assert_eq!(
+            parsed.panels[0].items,
             vec![
                 ToolbarItem::Menu,
                 ToolbarItem::TabStrip,
                 ToolbarItem::Spacer,
+                ToolbarItem::Separator,
                 ToolbarItem::Spacer,
+                ToolbarItem::Separator,
             ]
         );
         assert_eq!(
-            parsed.url_bar_items,
+            parsed.panels[1].items,
             vec![
                 ToolbarItem::AddressBar,
                 ToolbarItem::Spacer,
                 ToolbarItem::Back,
             ]
         );
-        let cleared = AppSettings::parse("tab_bar_items = \nurl_bar_items = \n");
-        assert_eq!(cleared.tab_bar_items, []);
-        assert_eq!(cleared.url_bar_items, []);
+        assert!(parsed.panels[1].auto_hide);
+        assert_eq!(parsed.panels[4].edge, PanelEdge::Bottom);
+        assert_eq!(
+            parsed.panels[4].items,
+            vec![ToolbarItem::Downloads, ToolbarItem::WindowControls]
+        );
     }
 
     #[test]
-    fn round_trips_tab_bar_order_and_window_controls_side() {
-        let mut settings = AppSettings::default();
-        assert!(settings.tab_bar_above_url_bar);
-        assert_eq!(settings.window_controls_side, WindowControlsSide::Right);
-
-        settings.tab_bar_above_url_bar = false;
-        settings.window_controls_side = WindowControlsSide::Left;
-        let parsed = AppSettings::parse(&settings.serialize());
-        assert!(!parsed.tab_bar_above_url_bar);
-        assert_eq!(parsed.window_controls_side, WindowControlsSide::Left);
+    fn migrates_legacy_tab_bar_order_and_window_controls_side() {
+        let migrated = AppSettings::parse(
+            "tab_bar_above_url_bar = false\nwindow_controls_side = left\nauto_hide_tabs = true\n",
+        );
+        assert_eq!(migrated.panels.len(), 2);
+        assert_eq!(migrated.panels[0].id, "url-bar");
+        assert_eq!(migrated.panels[0].items[0], ToolbarItem::WindowControls);
+        assert_eq!(migrated.panels[1].id, "tab-bar");
+        assert!(migrated.panels[1].auto_hide);
 
         let fallback = AppSettings::parse("window_controls_side = center\n");
-        assert!(fallback.tab_bar_above_url_bar);
-        assert_eq!(fallback.window_controls_side, WindowControlsSide::Right);
+        assert_eq!(fallback.panels[0].id, "tab-bar");
+        assert_eq!(
+            fallback.panels[0].items.last().copied(),
+            Some(ToolbarItem::WindowControls)
+        );
     }
 
     #[test]
@@ -1733,10 +2033,10 @@ mod tests {
 
         let mut custom = defaults;
         custom.history_retention = HistoryRetention::Weeks2;
-        custom.url_bar_items.push(ToolbarItem::History);
+        custom.panels[1].items.push(ToolbarItem::History);
         let parsed = AppSettings::parse(&custom.serialize());
         assert_eq!(parsed.history_retention, HistoryRetention::Weeks2);
-        assert!(parsed.url_bar_items.contains(&ToolbarItem::History));
+        assert!(parsed.contains_toolbar_item(ToolbarItem::History));
     }
 
     #[test]

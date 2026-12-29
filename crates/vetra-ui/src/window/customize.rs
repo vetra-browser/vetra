@@ -27,7 +27,8 @@ impl VetraWindow {
         parent_bounds: Bounds<Pixels>,
         parent_vp: gpui::Size<Pixels>,
         parent_scale: f32,
-        chrome_bottom: f32,
+        top_chrome_bottom: f32,
+        bottom_chrome_top: Option<f32>,
         is_fs: bool,
         bg_test: bool,
     ) -> bool {
@@ -46,17 +47,28 @@ impl VetraWindow {
                     )
                 },
             );
-        let (_, scrim_y_px) =
-            client_point_to_screen_px(parent_hwnd_raw, 0.0, chrome_bottom, parent_scale)
+        let (_, scrim_top_y_px) =
+            client_point_to_screen_px(parent_hwnd_raw, 0.0, top_chrome_bottom, parent_scale)
                 .unwrap_or_else(|| {
                     (
                         client_left_px,
                         vetra_core::num::f32_to_i32(
-                            (f32::from(parent_bounds.origin.y + px(chrome_bottom)) * parent_scale)
+                            (f32::from(parent_bounds.origin.y + px(top_chrome_bottom))
+                                * parent_scale)
                                 .round(),
                         ),
                     )
                 });
+        let scrim_bottom_y_px = bottom_chrome_top.map(|bottom_top| {
+            client_point_to_screen_px(parent_hwnd_raw, 0.0, bottom_top, parent_scale).map_or_else(
+                || {
+                    vetra_core::num::f32_to_i32(
+                        (f32::from(parent_bounds.origin.y + px(bottom_top)) * parent_scale).round(),
+                    )
+                },
+                |(_, y)| y,
+            )
+        });
         let fallback_full_rect = fullscreen_anim::PhysicalRect {
             left: client_left_px,
             top: client_top_px,
@@ -70,12 +82,13 @@ impl VetraWindow {
             self.startup_system_window_frame,
             is_fs,
         );
-        let scrim_geom = compute_customize_scrim_geometry(full_scrim_geom, scrim_y_px);
+        let scrim_geom =
+            compute_customize_scrim_geometry(full_scrim_geom, scrim_top_y_px, scrim_bottom_y_px);
         let scrim_created = self.toolbar.scrim_hwnd == 0;
         let scrim_hwnd = ensure_dimming_scrim_hwnd(
             self.toolbar.scrim_hwnd,
             parent_hwnd_raw,
-            DimmingScrimInput::PassThrough,
+            DimmingScrimInput::Block,
         );
         self.toolbar.scrim_hwnd = scrim_hwnd;
         let scrim_moved = scrim_created || self.toolbar.scrim_last_rect != Some(scrim_geom);
@@ -124,8 +137,9 @@ impl VetraWindow {
         let parent_scale = window.scale_factor();
         let parent_hwnd_raw = self.cached_or_raw_window_hwnd(window);
         let chrome_bottom = self.effective_chrome_bottom_y();
+        let bottom_chrome_top = *self.chrome_metrics.bottom_chrome_top_y.borrow();
         let available_items =
-            available_palette_items(&self.settings.tab_bar_items, &self.settings.url_bar_items);
+            available_palette_items(&self.settings.panels, !self.startup_system_window_frame);
         let menu_icon = MenuButtonIconConfig::from_settings(&self.settings);
         let bar_width = CUSTOMIZE_TOOLBAR_PALETTE_WIDTH;
         let bar_height = compute_customize_palette_height(available_items.len(), menu_icon);
@@ -136,6 +150,7 @@ impl VetraWindow {
             parent_vp,
             parent_scale,
             chrome_bottom,
+            bottom_chrome_top.unwrap_or(-1.0),
             bar_height,
             is_fs,
         );
@@ -153,6 +168,7 @@ impl VetraWindow {
             parent_vp,
             parent_scale,
             chrome_bottom,
+            bottom_chrome_top,
             is_fs,
             bg_test,
         );
@@ -163,6 +179,7 @@ impl VetraWindow {
             parent_vp,
             parent_scale,
             chrome_bottom,
+            bottom_chrome_top,
             bar_width,
             bar_height,
         );
@@ -204,19 +221,25 @@ impl VetraWindow {
         );
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "computes centered floating palette anchor between top and bottom chrome bands"
+    )]
     fn compute_customize_bar_anchor(
         parent_hwnd_raw: usize,
         parent_bounds: Bounds<Pixels>,
         parent_vp: gpui::Size<Pixels>,
         parent_scale: f32,
         chrome_bottom: f32,
+        bottom_chrome_top: Option<f32>,
         bar_width: f32,
         bar_height: f32,
     ) -> CustomizeBarAnchor {
         let vp_w = f32::from(parent_vp.width);
         let vp_h = f32::from(parent_vp.height);
         let local_x = ((vp_w - bar_width) * 0.5).max(8.0);
-        let avail_h = (vp_h - chrome_bottom).max(bar_height);
+        let band_bottom = bottom_chrome_top.unwrap_or(vp_h).clamp(chrome_bottom, vp_h);
+        let avail_h = (band_bottom - chrome_bottom).max(bar_height);
         let local_y = (chrome_bottom + (avail_h - bar_height) * 0.5).max(chrome_bottom + 8.0);
         let (target_left_px, target_top_px) =
             client_point_to_screen_px(parent_hwnd_raw, local_x, local_y, parent_scale)
@@ -285,6 +308,10 @@ impl VetraWindow {
                     sf,
                     bg_test,
                 );
+                let _ = existing.update(cx, |_, win, cx| {
+                    win.refresh();
+                    cx.notify();
+                });
             })
             .detach();
         }
@@ -322,6 +349,22 @@ impl VetraWindow {
             })
             .detach();
         });
+        let weak_undo = cx.entity().downgrade();
+        let on_undo = Rc::new(move |app: &mut App| {
+            let weak = weak_undo.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, Self::undo_customize_toolbar);
+            })
+            .detach();
+        });
+        let weak_redo = cx.entity().downgrade();
+        let on_redo = Rc::new(move |app: &mut App| {
+            let weak = weak_redo.clone();
+            app.spawn(async move |cx| {
+                let _ = weak.update(cx, Self::redo_customize_toolbar);
+            })
+            .detach();
+        });
         let weak_done = cx.entity().downgrade();
         let on_done = Rc::new(move |app: &mut App| {
             let weak = weak_done.clone();
@@ -334,6 +377,8 @@ impl VetraWindow {
         });
         CustomizeToolbarBarCallbacks {
             start_drag: on_start_drag,
+            undo: on_undo,
+            redo: on_redo,
             reset: on_reset,
             cancel: on_cancel,
             done: on_done,
@@ -398,6 +443,8 @@ impl VetraWindow {
                                 available_items,
                                 menu_icon,
                                 callbacks.start_drag,
+                                callbacks.undo,
+                                callbacks.redo,
                                 callbacks.reset,
                                 callbacks.cancel,
                                 callbacks.done,
@@ -489,11 +536,9 @@ impl VetraWindow {
     }
 
     pub(super) fn reset_toolbar_items(&mut self, cx: &mut Context<Self>) {
+        self.push_customize_undo();
         let mut next = self.settings.clone();
-        next.tab_bar_items = ToolbarItem::default_tab_bar_order();
-        next.url_bar_items = ToolbarItem::default_order();
-        next.tab_bar_above_url_bar = true;
-        next.window_controls_side = WindowControlsSide::Right;
+        next.panels = vetra_core::ChromePanelConfig::default_panels();
         next.menu_button_icon = vetra_core::MenuButtonIcon::default();
         next.menu_button_logo_color = false;
         next.menu_button_logo_chevron = true;
@@ -536,9 +581,6 @@ impl VetraWindow {
             }
             _ => None,
         };
-        let on_toggle_auto_hide_tabs = (item == ToolbarItem::TabStrip).then(|| {
-            make_unit(|this, cx| this.set_auto_hide_tabs(!this.settings.auto_hide_tabs, cx))
-        });
         let (on_change_tab_min_width, on_change_tab_max_width, on_set_tab_audio_icon_position) =
             Self::build_tab_strip_widget_callbacks(item, &weak);
         let on_remove = {
@@ -560,7 +602,6 @@ impl VetraWindow {
             set_menu_logo_color: on_set_menu_logo_color,
             set_menu_logo_chevron: on_set_menu_logo_chevron,
             toggle_hide_when_empty: on_toggle_hide_when_empty,
-            toggle_auto_hide_tabs: on_toggle_auto_hide_tabs,
             change_tab_min_width: on_change_tab_min_width,
             change_tab_max_width: on_change_tab_max_width,
             set_tab_audio_icon_position: on_set_tab_audio_icon_position,
@@ -916,26 +957,132 @@ impl VetraWindow {
         }
     }
 
+    fn build_toolbar_panel_menu_spec(
+        &self,
+        panel_idx: ChromePanel,
+        cx: &Context<Self>,
+    ) -> Option<ToolbarPanelMenuSpec> {
+        let panel = self.settings.panels.get(panel_idx)?;
+        let edge = panel.edge;
+        let edge_indices: Vec<usize> = self
+            .settings
+            .panels_on_edge(edge)
+            .map(|(idx, _)| idx)
+            .collect();
+        let pos_in_edge = edge_indices.iter().position(|&idx| idx == panel_idx)?;
+        let can_move_up = pos_in_edge > 0;
+        let can_move_down = pos_in_edge + 1 < edge_indices.len();
+        let other_edge = match edge {
+            PanelEdge::Top => Some(PanelEdge::Bottom),
+            PanelEdge::Bottom => Some(PanelEdge::Top),
+            PanelEdge::Left | PanelEdge::Right => None,
+        };
+        let s = self.settings.language.strings();
+        let move_to_other_edge_label = other_edge
+            .filter(|&e| self.settings.panel_count_on_edge(e) < vetra_core::MAX_PANELS_PER_EDGE)
+            .map(|e| match e {
+                PanelEdge::Bottom => s.toolbar_panel_move_to_bottom,
+                _ => s.toolbar_panel_move_to_top,
+            });
+        let weak = cx.entity().downgrade();
+        let on_toggle_auto_hide = {
+            let w = weak.clone();
+            Rc::new(move |app: &mut App| {
+                let w = w.clone();
+                app.spawn(async move |cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.close_toolbar_context_menu(false, cx);
+                        this.toggle_panel_auto_hide(panel_idx, cx);
+                    });
+                })
+                .detach();
+            }) as Rc<dyn Fn(&mut App)>
+        };
+        let on_move_up = {
+            let w = weak.clone();
+            Rc::new(move |app: &mut App| {
+                let w = w.clone();
+                app.spawn(async move |cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.close_toolbar_context_menu(false, cx);
+                        this.move_panel_within_edge(panel_idx, -1, cx);
+                    });
+                })
+                .detach();
+            }) as Rc<dyn Fn(&mut App)>
+        };
+        let on_move_down = {
+            let w = weak.clone();
+            Rc::new(move |app: &mut App| {
+                let w = w.clone();
+                app.spawn(async move |cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.close_toolbar_context_menu(false, cx);
+                        this.move_panel_within_edge(panel_idx, 1, cx);
+                    });
+                })
+                .detach();
+            }) as Rc<dyn Fn(&mut App)>
+        };
+        let target_other_edge = other_edge.unwrap_or(PanelEdge::Bottom);
+        let on_move_to_other_edge = {
+            let w = weak;
+            Rc::new(move |app: &mut App| {
+                let w = w.clone();
+                app.spawn(async move |cx| {
+                    let _ = w.update(cx, |this, cx| {
+                        this.close_toolbar_context_menu(false, cx);
+                        this.move_panel_to_edge(panel_idx, target_other_edge, cx);
+                    });
+                })
+                .detach();
+            }) as Rc<dyn Fn(&mut App)>
+        };
+        Some(ToolbarPanelMenuSpec {
+            auto_hide: panel.auto_hide,
+            can_move_up,
+            can_move_down,
+            move_to_other_edge_label,
+            on_toggle_auto_hide,
+            on_move_up,
+            on_move_down,
+            on_move_to_other_edge,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "computes context menu bounds from cursor, reload state, and panel menu flags"
+    )]
     fn compute_toolbar_context_menu_geometry(
         &self,
         cursor_local: Point<Pixels>,
         customizing: bool,
         is_reload_button: bool,
         reload_no_cache_hint: Option<&str>,
+        panel_actions: Option<&ToolbarPanelMenuSpec>,
         window: &Window,
         cx: &App,
     ) -> (f32, f32, Bounds<Pixels>, Option<(i32, i32)>, PopupAreaPx) {
         let parent_bounds = window.bounds();
         let area_bounds = window.display(cx).map_or(parent_bounds, |d| d.bounds());
         let parent_scale = window.scale_factor();
+        let has_panel_actions = panel_actions.is_some();
+        let panel_other_edge_label = panel_actions.and_then(|spec| spec.move_to_other_edge_label);
         let popup_w = measure_toolbar_context_menu_width(
             self.settings.language,
             customizing,
             is_reload_button,
             reload_no_cache_hint,
+            panel_other_edge_label,
+            has_panel_actions,
             window,
         );
-        let popup_h = toolbar_context_menu_height(is_reload_button);
+        let popup_h = toolbar_context_menu_height(
+            is_reload_button,
+            has_panel_actions,
+            panel_other_edge_label.is_some(),
+        );
         let (local_x, local_y) = clamp_context_menu_origin(
             f32::from(cursor_local.x),
             f32::from(cursor_local.y),
@@ -962,7 +1109,7 @@ impl VetraWindow {
     pub(super) fn open_toolbar_context_menu(
         &mut self,
         cursor_local: Point<Pixels>,
-        target_item: Option<(ChromePanel, usize)>,
+        target: Option<(ChromePanel, Option<usize>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -970,7 +1117,7 @@ impl VetraWindow {
             return;
         }
         if self.toolbar.customize_active
-            && let Some((panel, index)) = target_item
+            && let Some((panel, Some(index))) = target
         {
             if self.consume_same_widget_popover_toggle(panel, index, cx) {
                 self.dismiss_all_popup_menus(cx);
@@ -982,8 +1129,14 @@ impl VetraWindow {
         self.dismiss_all_popup_menus(cx);
 
         let customizing = self.toolbar.customize_active;
-        let clicked_item =
-            target_item.and_then(|(panel, index)| self.panel_items(panel).get(index).copied());
+        let clicked_item = target.and_then(|(panel, opt_idx)| {
+            opt_idx.and_then(|index| self.panel_items(panel).get(index).copied())
+        });
+        let panel_actions = if customizing {
+            target.and_then(|(panel, _)| self.build_toolbar_panel_menu_spec(panel, cx))
+        } else {
+            None
+        };
         let is_reload_button = !customizing && clicked_item == Some(ToolbarItem::Reload);
         let reload_no_cache_hint = is_reload_button
             .then(|| {
@@ -1000,6 +1153,7 @@ impl VetraWindow {
                 customizing,
                 is_reload_button,
                 reload_no_cache_hint.as_deref(),
+                panel_actions.as_ref(),
                 window,
                 cx,
             );
@@ -1033,6 +1187,7 @@ impl VetraWindow {
                         language,
                         customizing,
                         callbacks.reload_ignore_cache,
+                        panel_actions,
                         animations_enabled,
                         popup_w,
                         popup_h,
@@ -1155,6 +1310,8 @@ type PaletteStartDragCallback = Rc<dyn Fn(ToolbarItem, &mut App)>;
 
 struct CustomizeToolbarBarCallbacks {
     start_drag: PaletteStartDragCallback,
+    undo: Rc<dyn Fn(&mut App)>,
+    redo: Rc<dyn Fn(&mut App)>,
     reset: Rc<dyn Fn(&mut App)>,
     cancel: Rc<dyn Fn(&mut App)>,
     done: Rc<dyn Fn(&mut App)>,

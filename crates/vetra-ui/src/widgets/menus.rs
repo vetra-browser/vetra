@@ -616,6 +616,8 @@ impl RenderOnce for MenuItem {
                 MENU_ITEM_HEIGHT_PX
             };
 
+            #[cfg(test)]
+            let debug_sel = format_element_id(&id);
             let mut row = div()
                 .id(id)
                 .w_full()
@@ -630,6 +632,10 @@ impl RenderOnce for MenuItem {
                 .text_size(px(MENU_ITEM_LABEL_TEXT_SIZE_PX))
                 .line_height(px(18.0))
                 .text_color(text_color);
+            #[cfg(test)]
+            {
+                row = row.debug_selector(move || debug_sel.clone());
+            }
 
             if let Some((slot, item_id, item_label, item_subtitle)) = probe_meta {
                 row = row.relative().child(render_menu_item_probe(

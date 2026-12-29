@@ -782,6 +782,21 @@ impl VetraWindow {
 
         let key_canonical = map_key_to_us_qwerty(&ks.key).unwrap_or_else(|| ks.key.to_lowercase());
 
+        if self.toolbar.customize_active && ctrl && !alt {
+            if key_canonical == "z" {
+                if shift {
+                    self.redo_customize_toolbar(cx);
+                } else {
+                    self.undo_customize_toolbar(cx);
+                }
+                return;
+            }
+            if !shift && key_canonical == "y" {
+                self.redo_customize_toolbar(cx);
+                return;
+            }
+        }
+
         if key_canonical == "escape" && self.try_handle_escape_overlay(cx) {
             return;
         }
@@ -1371,46 +1386,6 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(mut drag) = self.toolbar.window_controls_drag {
-            let cur_x = f32::from(event.position.x);
-            drag.current_x = cur_x;
-            let vp_w = f32::from(window.viewport_size().width);
-            let target_side = if cur_x < vp_w * 0.5 {
-                WindowControlsSide::Left
-            } else {
-                WindowControlsSide::Right
-            };
-            if self.settings.window_controls_side != target_side {
-                self.settings.window_controls_side = target_side;
-                self.broadcast_settings_to_sibling_windows(cx);
-            }
-            self.toolbar.window_controls_drag = Some(drag);
-            cx.notify();
-            return;
-        }
-
-        if let Some(mut drag) = self.toolbar.chrome_bar_drag {
-            let cur_y = f32::from(event.position.y);
-            drag.current_y = cur_y;
-            let tab_h = self.chrome_metrics.measured_tab_bar_height.get();
-            let url_h = self.chrome_metrics.measured_url_bar_height.get();
-            let mid_y = f32::midpoint(tab_h, url_h).max(16.0);
-            let want_tab_above = if drag.bar_is_tab_bar {
-                cur_y < mid_y
-            } else {
-                cur_y >= mid_y
-            };
-            if self.settings.tab_bar_above_url_bar != want_tab_above {
-                self.settings.tab_bar_above_url_bar = want_tab_above;
-                drag.start_y = cur_y;
-                drag.dirty = true;
-                self.broadcast_settings_to_sibling_windows(cx);
-            }
-            self.toolbar.chrome_bar_drag = Some(drag);
-            cx.notify();
-            return;
-        }
-
         if self.toolbar.drag.is_some() {
             if let Some((sx, sy)) = capture_cursor_screen_pos() {
                 self.update_toolbar_drag_at_screen_pos(sx, sy, cx);
@@ -1451,17 +1426,28 @@ impl VetraWindow {
             return;
         }
 
+        let vp_size = window.viewport_size();
+        let py = f32::from(event.position.y);
+        let vp_h = f32::from(vp_size.height);
         let near_top = next_top_edge_state(
             self.chrome_metrics.pointer_near_top,
             TopEdgePointerSample::WindowMove {
                 x: f32::from(event.position.x),
-                y: f32::from(event.position.y),
-                client_width: f32::from(window.viewport_size().width),
+                y: py,
+                client_width: f32::from(vp_size.width),
             },
             *self.chrome_metrics.expanded_chrome_bottom_y.borrow(),
             self.is_any_popup_menu_open(cx),
         );
-        if self.update_pointer_near_top(near_top) {
+        let bottom_threshold = self
+            .chrome_metrics
+            .bottom_chrome_top_y
+            .borrow()
+            .map_or((vp_h - 10.0).max(0.0), |top| (top - 4.0).max(0.0));
+        let near_bottom = py >= bottom_threshold && py <= vp_h + 2.0;
+        let bottom_changed = self.chrome_metrics.pointer_near_bottom != near_bottom;
+        self.chrome_metrics.pointer_near_bottom = near_bottom;
+        if self.update_pointer_near_top(near_top) || bottom_changed {
             cx.notify();
         }
     }

@@ -75,12 +75,12 @@ impl<'a> ChromePanelRenderCtx<'a> {
         now: Instant,
         reduce_motion: bool,
     ) -> Self {
-        let selector = if panel == ChromePanel::TabBar {
-            "tab-bar"
-        } else {
-            "url-bar"
-        };
-        let bar_style = window_ref.resolve_chrome_style(Some(selector), &[]);
+        let panel_id = window_ref
+            .settings
+            .panels
+            .get(panel)
+            .map_or("panel", |p| p.id.as_str());
+        let bar_style = window_ref.resolve_chrome_style(Some(panel_id), &["panel"]);
         let nav_btn_style = window_ref.resolve_chrome_interactive(None, &["nav-btn"]);
         let (btn_hover_spring, btn_active_spring) = resolve_css_motion_springs(&nav_btn_style.base);
         let input_style = window_ref.resolve_chrome_interactive(Some("address-input"), &[]);
@@ -196,7 +196,7 @@ impl<'a> ChromePanelRenderCtx<'a> {
                     this.toolbar.right_pressed_toolbar = false;
                     this.open_toolbar_context_menu(
                         event.position,
-                        Some((current_panel, item_idx)),
+                        Some((current_panel, Some(item_idx))),
                         window,
                         cx,
                     );
@@ -290,11 +290,13 @@ impl<'a> ChromePanelRenderCtx<'a> {
             ToolbarItem::Back => self.show_back,
             ToolbarItem::Forward => self.show_forward,
             ToolbarItem::Downloads => self.window_ref.should_show_downloads_button(cx),
+            ToolbarItem::WindowControls => !self.window_ref.startup_system_window_frame,
             ToolbarItem::TabStrip
             | ToolbarItem::Reload
             | ToolbarItem::AddressBar
             | ToolbarItem::History
             | ToolbarItem::Menu
+            | ToolbarItem::Separator
             | ToolbarItem::Spacer => true,
         };
         ToolbarItemRenderState {
@@ -354,84 +356,29 @@ impl<'a> ChromePanelRenderCtx<'a> {
     fn apply_chrome_bar_interaction(
         &self,
         mut chrome_bar: gpui::Stateful<gpui::Div>,
-        controls_side: Option<WindowControlsSide>,
         cx: &mut Context<VetraWindow>,
     ) -> (gpui::Stateful<gpui::Div>, Option<gpui::Div>) {
-        let is_tab_bar = self.panel == ChromePanel::TabBar;
         let bar_border_insets = style_border_widths(&self.bar_style);
         let bar_radius = self.bar_style.border_radius.unwrap_or(0.0);
         if self.customizing {
             let pulse = toolbar_customize_pulse(self.elapsed_secs, self.reduce_motion);
-            let is_dragging_bar = self
-                .window_ref
-                .toolbar
-                .chrome_bar_drag
-                .is_some_and(|d| d.bar_is_tab_bar == is_tab_bar);
-            let bar_outline_color = if is_dragging_bar {
-                self.customize_drag_border
-            } else {
-                self.customize_border.opacity(0.32 + 0.36 * pulse)
-            };
+            let bar_outline_color = self.customize_border.opacity(0.32 + 0.36 * pulse);
             let outline = customize_outline_overlay(
                 bar_border_insets,
                 bar_radius,
                 bar_outline_color,
-                !is_dragging_bar,
+                true,
                 None,
             );
-            chrome_bar = chrome_bar
-                .border_color(gpui::transparent_black())
-                .when(is_dragging_bar, |el| {
-                    el.bg(self.customize_border.opacity(0.08)).cursor_grabbing()
-                })
-                .when(!is_dragging_bar, gpui::Styled::cursor_grab)
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
-                        let y = f32::from(event.position.y);
-                        this.toolbar.chrome_bar_drag = Some(ChromeBarDragState {
-                            bar_is_tab_bar: is_tab_bar,
-                            start_y: y,
-                            current_y: y,
-                            dirty: false,
-                        });
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                );
+            chrome_bar = chrome_bar.border_color(gpui::transparent_black());
             return (chrome_bar, Some(outline));
         }
         if !self.window_ref.startup_system_window_frame {
-            let controls_h_slot = if is_tab_bar {
-                self.window_ref
-                    .chrome_metrics
-                    .measured_tab_bar_height
-                    .clone()
-            } else {
-                self.window_ref
-                    .chrome_metrics
-                    .measured_url_bar_height
-                    .clone()
-            };
             chrome_bar = chrome_bar.on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                     if this.visual_fullscreen() {
                         return;
-                    }
-                    if let Some(side) = controls_side {
-                        let vp_w = f32::from(window.viewport_size().width);
-                        let ch = controls_h_slot.get().max(24.0);
-                        if window_controls_rect_contains_point(
-                            f32::from(event.position.x),
-                            f32::from(event.position.y),
-                            vp_w,
-                            ch,
-                            side,
-                        ) {
-                            // Leave event propagating so gpui passes WM_NCLBUTTONDOWN to DefWindowProcW.
-                            return;
-                        }
                     }
                     if event.click_count == 2 {
                         window.zoom_window();
@@ -490,26 +437,48 @@ impl<'a> ChromePanelRenderCtx<'a> {
         }
     }
 
-    fn build_bar_height_probe(&self, tab_bar_settled: bool) -> impl IntoElement {
-        let is_tab_bar = self.panel == ChromePanel::TabBar;
-        let bar_height_slot = if is_tab_bar {
+    fn build_bar_height_probe(
+        &self,
+        panel_id: &str,
+        panel_settled: bool,
+        is_empty: bool,
+    ) -> impl IntoElement {
+        let bar_height_slot = self
+            .window_ref
+            .chrome_metrics
+            .panel_heights
+            .get(panel_id)
+            .cloned();
+        let panel_bounds_slot = self.window_ref.toolbar.panel_bounds.get(panel_id).cloned();
+        let legacy_tab_height = (panel_id == "tab-bar").then(|| {
             self.window_ref
                 .chrome_metrics
                 .measured_tab_bar_height
                 .clone()
-        } else {
+        });
+        let legacy_url_height = (panel_id == "url-bar").then(|| {
             self.window_ref
                 .chrome_metrics
                 .measured_url_bar_height
                 .clone()
-        };
-        let should_measure_height = !is_tab_bar || tab_bar_settled;
+        });
         canvas(
             move |bounds, _window, _cx| {
-                if should_measure_height {
+                if let Some(ref b_slot) = panel_bounds_slot {
+                    *b_slot.borrow_mut() = Some(bounds);
+                }
+                if panel_settled && !is_empty {
                     let h = f32::from(bounds.size.height);
                     if h > 4.0 {
-                        bar_height_slot.set(h);
+                        if let Some(ref slot) = bar_height_slot {
+                            slot.set(h);
+                        }
+                        if let Some(ref slot) = legacy_tab_height {
+                            slot.set(h);
+                        }
+                        if let Some(ref slot) = legacy_url_height {
+                            slot.set(h);
+                        }
                     }
                 }
             },
@@ -521,76 +490,52 @@ impl<'a> ChromePanelRenderCtx<'a> {
 
     fn assemble_chrome_bar(
         &self,
+        panel_id: &str,
         bar_items: Vec<AnyElement>,
-        controls_side: Option<WindowControlsSide>,
-        controls_reserve: Option<(WindowControlsSide, f32)>,
-        tab_bar_settled: bool,
+        panel_settled: bool,
         cx: &mut Context<VetraWindow>,
     ) -> gpui::Stateful<gpui::Div> {
-        let is_tab_bar = self.panel == ChromePanel::TabBar;
+        let current_panel = self.panel;
         let panel_items = self.window_ref.panel_items(self.panel);
+        let is_empty = panel_items.is_empty();
+        let has_tab_strip = panel_items.contains(&ToolbarItem::TabStrip);
+        let empty_min_h = self
+            .window_ref
+            .chrome_metrics
+            .panel_heights
+            .get(panel_id)
+            .map_or(DEFAULT_URL_BAR_HEIGHT_PX, |c| c.get())
+            .max(DEFAULT_URL_BAR_HEIGHT_PX);
         let bar_right_down = cx.listener(|this, _event: &gpui::MouseDownEvent, _window, cx| {
             this.toolbar.right_pressed_toolbar = true;
             cx.stop_propagation();
         });
-        let bar_right_up = cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+        let bar_right_up = cx.listener(move |this, event: &gpui::MouseUpEvent, window, cx| {
             if this.toolbar.right_pressed_toolbar {
                 this.toolbar.right_pressed_toolbar = false;
-                this.open_toolbar_context_menu(event.position, None, window, cx);
+                this.open_toolbar_context_menu(
+                    event.position,
+                    Some((current_panel, None)),
+                    window,
+                    cx,
+                );
                 cx.stop_propagation();
             }
         });
-        let bar_id = if is_tab_bar { "tab-bar" } else { "url-bar" };
+        let bar_id = gpui::ElementId::Name(SharedString::from(panel_id.to_string()));
         let chrome_bar = apply_style(div().id(bar_id), &self.bar_style)
             .relative()
             .w_full()
             .gap(px(0.0))
             .items_center()
-            .when(is_tab_bar, |el| {
-                let url_bar_style = self.window_ref.resolve_chrome_style(Some("url-bar"), &[]);
-                let (tab_pad_top, tab_pad_bottom) = resolve_tab_bar_vertical_padding(
-                    self.bar_style.padding,
-                    url_bar_style.padding,
-                    self.window_ref.settings.tab_bar_above_url_bar,
-                );
-                el.pt(px(tab_pad_top))
-                    .pb(px(tab_pad_bottom))
-                    .overflow_hidden()
-            })
-            .when(self.customizing && panel_items.is_empty(), |el| {
-                el.min_h(px(36.0))
-            })
+            .when(has_tab_strip, gpui::Styled::overflow_hidden)
+            .when(self.customizing && is_empty, |el| el.min_h(px(empty_min_h)))
             .on_mouse_down(gpui::MouseButton::Right, bar_right_down)
             .on_mouse_up(gpui::MouseButton::Right, bar_right_up)
-            .child(self.build_bar_height_probe(tab_bar_settled));
+            .child(self.build_bar_height_probe(panel_id, panel_settled, is_empty));
         let (mut chrome_bar, bar_customize_outline) =
-            self.apply_chrome_bar_interaction(chrome_bar, controls_side, cx);
+            self.apply_chrome_bar_interaction(chrome_bar, cx);
         chrome_bar = chrome_bar.children(bar_items);
-        if let Some((side, reserve_px)) = controls_reserve {
-            match side {
-                WindowControlsSide::Right => {
-                    let orig_pr = self.bar_style.padding.map_or(0.0, |p| p.right.max(0.0));
-                    chrome_bar = chrome_bar.pr(px(orig_pr + reserve_px));
-                }
-                WindowControlsSide::Left => {
-                    let orig_pl = self.bar_style.padding.map_or(0.0, |p| p.left.max(0.0));
-                    chrome_bar = chrome_bar.pl(px(orig_pl + reserve_px));
-                }
-            }
-        }
-        if controls_side.is_some()
-            && is_tab_bar
-            && !panel_items.contains(&ToolbarItem::AddressBar)
-            && !panel_items.contains(&ToolbarItem::TabStrip)
-        {
-            chrome_bar = chrome_bar.child(
-                div()
-                    .id("window-drag-area")
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .h_full(),
-            );
-        }
         if let Some(outline) = bar_customize_outline {
             chrome_bar = chrome_bar.child(outline);
         }
@@ -607,19 +552,25 @@ impl VetraWindow {
         &self,
         panel: ChromePanel,
         mut tab_strip_el: Option<AnyElement>,
-        controls_side: Option<WindowControlsSide>,
-        controls_reserve: Option<(WindowControlsSide, f32)>,
-        tab_bar_settled: bool,
+        is_topmost_visible_panel: bool,
+        panel_settled: bool,
         scale_factor: f32,
         now: Instant,
         reduce_motion: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let panel_id = self
+            .settings
+            .panels
+            .get(panel)
+            .map_or("panel", |p| p.id.as_str())
+            .to_string();
         let render_ctx = ChromePanelRenderCtx::new(self, panel, scale_factor, now, reduce_motion);
         let (is_stop, reload_anim) = render_ctx.resolve_reload_state();
         let panel_keys = self.global_panel_keys(panel);
-        let mut bar_items: Vec<AnyElement> = Vec::with_capacity(panel_keys.len());
+        let panel_len = panel_keys.len();
+        let mut bar_items: Vec<AnyElement> = Vec::with_capacity(panel_len);
         let mut any_visible_before = false;
 
         for (item_idx, &key) in panel_keys.iter().enumerate() {
@@ -643,6 +594,14 @@ impl VetraWindow {
                 ToolbarItem::AddressBar => {
                     Some(render_ctx.render_address_bar_item(&item_state, window, cx))
                 }
+                ToolbarItem::WindowControls => render_ctx.render_window_controls_item(
+                    &item_state,
+                    panel_len,
+                    is_topmost_visible_panel,
+                    window,
+                    cx,
+                ),
+                ToolbarItem::Separator => Some(render_ctx.render_separator_item(&item_state, cx)),
                 ToolbarItem::Spacer => Some(render_ctx.render_spacer_item(&item_state, cx)),
             };
             if let Some(el) = built {
@@ -653,12 +612,6 @@ impl VetraWindow {
             }
         }
 
-        render_ctx.assemble_chrome_bar(
-            bar_items,
-            controls_side,
-            controls_reserve,
-            tab_bar_settled,
-            cx,
-        )
+        render_ctx.assemble_chrome_bar(&panel_id, bar_items, panel_settled, cx)
     }
 }

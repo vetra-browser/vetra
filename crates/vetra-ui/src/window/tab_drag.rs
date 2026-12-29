@@ -86,7 +86,12 @@ impl VetraWindow {
                 return Some((left, top, left + w, top + h));
             }
         }
-        if self.settings.auto_hide_tabs {
+        if self
+            .settings
+            .panels
+            .iter()
+            .any(|p| p.items.contains(&ToolbarItem::TabStrip) && p.auto_hide)
+        {
             let h = self.chrome_metrics.measured_tab_bar_height.get().max(36.0);
             let w = window_width_fallback.max(200.0);
             return Some((0.0, 0.0, w, h));
@@ -1199,7 +1204,12 @@ impl VetraWindow {
     ) {
         let tab_id = tab.id;
         let now = Instant::now();
-        if self.settings.auto_hide_tabs {
+        if self
+            .settings
+            .panels
+            .iter()
+            .any(|p| p.items.contains(&ToolbarItem::TabStrip) && p.auto_hide)
+        {
             self.tab_strip
                 .slide
                 .set_target(true, now, !self.settings.animations);

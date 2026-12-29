@@ -192,8 +192,15 @@ pub fn measure_main_menu_width(
     base_w.max(zoom_row_w)
 }
 
-pub fn toolbar_context_menu_height(has_reload_ignore_cache: bool) -> f32 {
-    if has_reload_ignore_cache {
+pub fn toolbar_context_menu_height(
+    has_reload_ignore_cache: bool,
+    has_panel_actions: bool,
+    has_move_to_other_edge: bool,
+) -> f32 {
+    if has_panel_actions {
+        let rows = if has_move_to_other_edge { 5 } else { 4 };
+        menu_popup_height(rows, 2)
+    } else if has_reload_ignore_cache {
         menu_popup_height(2, 1)
     } else {
         menu_popup_height(1, 0)
@@ -205,6 +212,8 @@ pub fn measure_toolbar_context_menu_width(
     customizing_toolbar: bool,
     has_reload_ignore_cache: bool,
     reload_ignore_cache_hint: Option<&str>,
+    panel_other_edge_label: Option<&'static str>,
+    has_panel_actions: bool,
     window: &Window,
 ) -> f32 {
     let strings = language.strings();
@@ -213,15 +222,27 @@ pub fn measure_toolbar_context_menu_width(
     } else {
         strings.menu_customize_toolbar
     };
-    let mut rows = Vec::with_capacity(2);
-    if has_reload_ignore_cache {
+    let mut rows = Vec::with_capacity(6);
+    if has_panel_actions {
+        rows.push((strings.toolbar_panel_auto_hide, None));
+        rows.push((strings.toolbar_panel_move_up, None));
+        rows.push((strings.toolbar_panel_move_down, None));
+        if let Some(edge_label) = panel_other_edge_label {
+            rows.push((edge_label, None));
+        }
+    } else if has_reload_ignore_cache {
         rows.push((
             strings.toolbar_menu_reload_ignore_cache,
             reload_ignore_cache_hint,
         ));
     }
     rows.push((toggle_label, None));
-    measure_menu_popup_width(&rows, false, MENU_POPUP_DEFAULT_MAX_WIDTH, window)
+    measure_menu_popup_width(
+        &rows,
+        has_panel_actions,
+        MENU_POPUP_DEFAULT_MAX_WIDTH,
+        window,
+    )
 }
 
 #[cfg(test)]
@@ -1803,12 +1824,25 @@ pub struct ToolbarReloadActionSpec {
     pub on_trigger: AppCallback,
 }
 
+#[derive(Clone)]
+pub struct ToolbarPanelMenuSpec {
+    pub auto_hide: bool,
+    pub can_move_up: bool,
+    pub can_move_down: bool,
+    pub move_to_other_edge_label: Option<&'static str>,
+    pub on_toggle_auto_hide: AppCallback,
+    pub on_move_up: AppCallback,
+    pub on_move_down: AppCallback,
+    pub on_move_to_other_edge: AppCallback,
+}
+
 pub struct ToolbarContextMenuView {
     focus_handle: FocusHandle,
     palette: UiPalette,
     language: Language,
     customizing_toolbar: bool,
     reload_ignore_cache: Option<ToolbarReloadActionSpec>,
+    panel_actions: Option<ToolbarPanelMenuSpec>,
     motion: PopupWindowMotion,
     on_toggle_customize: AppCallback,
     on_dismiss: MenuPopupCallback,
@@ -1824,6 +1858,7 @@ impl ToolbarContextMenuView {
         language: Language,
         customizing_toolbar: bool,
         reload_ignore_cache: Option<ToolbarReloadActionSpec>,
+        panel_actions: Option<ToolbarPanelMenuSpec>,
         animations_enabled: bool,
         width_logical: f32,
         height_logical: f32,
@@ -1838,6 +1873,7 @@ impl ToolbarContextMenuView {
             language,
             customizing_toolbar,
             reload_ignore_cache,
+            panel_actions,
             motion: PopupWindowMotion::new(
                 animations_enabled,
                 width_logical,
@@ -1921,7 +1957,54 @@ impl Render for ToolbarContextMenuView {
                     on_dismiss(cx);
                 }
             });
-        if !self.customizing_toolbar
+        if self.customizing_toolbar
+            && let Some(spec) = self.panel_actions.clone()
+        {
+            let on_auto_hide = spec.on_toggle_auto_hide;
+            let on_up = spec.on_move_up;
+            let on_down = spec.on_move_down;
+            let on_edge = spec.on_move_to_other_edge;
+            shell = shell
+                .item(
+                    MenuItem::new("toolbar-panel-auto-hide", strings.toolbar_panel_auto_hide)
+                        .palette(p)
+                        .checked(spec.auto_hide)
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            let cb = on_auto_hide.clone();
+                            this.motion.dispatch_terminal(move |cx| cb(cx), cx);
+                        })),
+                )
+                .divider()
+                .item(
+                    MenuItem::new("toolbar-panel-move-up", strings.toolbar_panel_move_up)
+                        .palette(p)
+                        .disabled(!spec.can_move_up)
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            let cb = on_up.clone();
+                            this.motion.dispatch_terminal(move |cx| cb(cx), cx);
+                        })),
+                )
+                .item(
+                    MenuItem::new("toolbar-panel-move-down", strings.toolbar_panel_move_down)
+                        .palette(p)
+                        .disabled(!spec.can_move_down)
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            let cb = on_down.clone();
+                            this.motion.dispatch_terminal(move |cx| cb(cx), cx);
+                        })),
+                );
+            if let Some(edge_label) = spec.move_to_other_edge_label {
+                shell = shell.item(
+                    MenuItem::new("toolbar-panel-move-edge", edge_label)
+                        .palette(p)
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            let cb = on_edge.clone();
+                            this.motion.dispatch_terminal(move |cx| cb(cx), cx);
+                        })),
+                );
+            }
+            shell = shell.divider();
+        } else if !self.customizing_toolbar
             && let Some(spec) = self.reload_ignore_cache.clone()
         {
             let on_reload_no_cache = spec.on_trigger;

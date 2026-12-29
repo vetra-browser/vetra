@@ -82,8 +82,7 @@ use crate::platform::{
     show_noactivate_popup_hwnd, show_owned_tab_modal_dialog_hwnd, show_pick_folder_dialog_blocking,
     show_save_page_dialog_blocking, show_window_in_background_test_mode, sort_hwnds_by_z_order,
     spawn_detached_restart, sync_popup_hwnd_rect, update_non_minimized_windows,
-    update_window_controls_hit_rect, was_menu_recently_closed, window_controls_rect_contains_point,
-    write_image_to_clipboard,
+    update_window_controls_hit_rect, was_menu_recently_closed, write_image_to_clipboard,
 };
 use crate::tab_layout::{
     DetachedDragHoverRaise, TabBarLayout, TabBarLayoutInput, TabDragState, TabSwitchCtx,
@@ -99,14 +98,14 @@ use crate::tab_layout::{
 };
 use crate::text_input::{TextInputController, TextInputKeyOutcome};
 use crate::toolbar_drag::{
-    ChromeBarDragState, ChromePanel, CrossfadeGhost, PaletteDragState, TOOLBAR_CROSSFADE_DURATION,
-    TOOLBAR_DRAG_THRESHOLD_PX, ToolbarDragState, ToolbarFadeGhost, ToolbarItemKey,
-    ToolbarSlideOffset, WindowControlsDragState, available_palette_items,
+    ChromePanel, CrossfadeGhost, NewPanelDropSlot, PANEL_SEAM_DRAG_MIN_DY_PX, PaletteDragState,
+    TOOLBAR_CROSSFADE_DURATION, TOOLBAR_DRAG_THRESHOLD_PX, ToolbarDragState, ToolbarFadeGhost,
+    ToolbarItemKey, ToolbarSlideOffset, available_palette_items, collect_panel_seam_positions,
     compute_toolbar_insert_index_by_key, compute_toolbar_reorder_by_key,
-    compute_toolbar_sync_slide_deltas, compute_window_controls_drag_dx,
-    detect_single_moved_strip_item, detect_single_moved_toolbar_item, global_panel_keys_for,
-    is_toolbar_layout_default, predict_toolbar_panel_sync_lefts, predict_toolbar_slot_lefts_by_key,
-    resolve_tab_bar_vertical_padding, resolve_toolbar_item_resting_x, toolbar_crossfade_progress,
+    compute_toolbar_sync_slide_deltas, detect_single_moved_strip_item,
+    detect_single_moved_toolbar_item, global_panel_keys_for, hit_test_panel_seam_slot,
+    is_redundant_new_panel_slot, is_toolbar_layout_default, predict_toolbar_panel_sync_lefts,
+    predict_toolbar_slot_lefts_by_key, resolve_toolbar_item_resting_x, toolbar_crossfade_progress,
     toolbar_customize_pulse,
 };
 use crate::window_placement::{
@@ -138,12 +137,12 @@ use vetra_core::TextInputState;
 use vetra_core::{
     AppSettings, BrowserCommand, BrowserEvent, BrowserState, BrowsingHistory, ClosedTab,
     FaviconCache, HistoryEntryId, HistoryRetention, IdleUnloadTimeout, InternalPage, Language,
-    MAX_CLOSED_TABS, SavedSession, SavedWindowPlacement, SavedWindowSession, ScriptEngine,
-    ScriptLogLevel, ShortcutAction, ShortcutBindings, SitePermissions, StyleSheet, Tab,
-    TabAudioIconPosition, TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle, TabUrlNavPlan,
-    ToolbarItem, UnloadPolicy, WindowControlsSide, civil_datetime_from_unix_ms, format_shortcut,
-    format_wall_time, format_zoom_percent, is_recordable_history_url, map_key_to_us_qwerty,
-    normalize_url, normalize_url_with_search_engines, parse_stylesheet,
+    MAX_CLOSED_TABS, PanelEdge, SavedSession, SavedWindowPlacement, SavedWindowSession,
+    ScriptEngine, ScriptLogLevel, ShortcutAction, ShortcutBindings, SitePermissions, StyleSheet,
+    Tab, TabAudioIconPosition, TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle,
+    TabUrlNavPlan, ToolbarItem, UnloadPolicy, WindowControlsSide, civil_datetime_from_unix_ms,
+    format_shortcut, format_wall_time, format_zoom_percent, is_recordable_history_url,
+    map_key_to_us_qwerty, normalize_url, normalize_url_with_search_engines, parse_stylesheet,
 };
 use vetra_engine::{
     EngineEvent, EngineHostId, HostEngine, OpenTabDisposition, PumpWakeSignal, ViewportRect,
@@ -158,7 +157,7 @@ use crate::dialogs::{
     NavHistoryMenuAction, NavHistoryMenuEntry, NavHistoryMenuView, PageContextMenuView,
     PageSubmenuEvent, SubmenuEntry, SubmenuItemSpec, SubmenuPopupView, TabContextAction,
     TabContextMenuFlags, TabContextMenuView, TabMoveWindowTarget, TabSubmenuEvent,
-    ToolbarContextMenuView, ToolbarDragGhostView, ToolbarReloadActionSpec,
+    ToolbarContextMenuView, ToolbarDragGhostView, ToolbarPanelMenuSpec, ToolbarReloadActionSpec,
     ToolbarWidgetPopoverCallbacks, ToolbarWidgetPopoverView, ToolbarWidgetSettingsState,
     WIDGET_POPOVER_GAP_BELOW_ITEM_PX, clamp_context_menu_origin, clamp_submenu_origin,
     compute_customize_palette_height, compute_modal_confirm_layout,
@@ -590,8 +589,10 @@ fn resolve_profile_dir_path(theme_path: &Path, settings_path: &Path) -> Option<P
 }
 
 fn apply_initial_auto_hide(state: &mut BrowserState, settings: &AppSettings) {
-    if settings.auto_hide_tabs {
-        state.set_panel_visible("tab-bar", false);
+    for panel in &settings.panels {
+        if panel.auto_hide {
+            state.set_panel_visible(&panel.id, false);
+        }
     }
 }
 

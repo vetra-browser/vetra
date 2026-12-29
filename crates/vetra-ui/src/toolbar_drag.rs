@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use vetra_core::{AppSettings, ToolbarItem, WindowControlsSide};
+use vetra_core::{AppSettings, ChromePanelConfig, PanelEdge, ToolbarItem};
 
-use crate::WINDOW_CONTROLS_TOTAL_WIDTH_PX;
 use crate::dialogs::toolbar_drag_ghost_size;
 
+pub(crate) type ChromePanel = usize;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChromePanel {
-    TabBar,
-    UrlBar,
+pub(crate) struct NewPanelDropSlot {
+    pub(crate) edge: PanelEdge,
+    pub(crate) edge_slot_idx: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -18,13 +19,16 @@ pub(crate) struct ToolbarItemKey {
 }
 
 pub(crate) fn available_palette_items(
-    tab_items: &[ToolbarItem],
-    url_items: &[ToolbarItem],
+    panels: &[ChromePanelConfig],
+    include_window_controls: bool,
 ) -> Vec<ToolbarItem> {
     ToolbarItem::ALL_ITEMS
         .into_iter()
         .filter(|&item| {
-            item.is_repeatable() || (!tab_items.contains(&item) && !url_items.contains(&item))
+            if item == ToolbarItem::WindowControls && !include_window_controls {
+                return false;
+            }
+            item.is_repeatable() || !panels.iter().any(|p| p.items.contains(&item))
         })
         .collect()
 }
@@ -51,6 +55,86 @@ pub(crate) fn build_panel_item_keys(items: &[ToolbarItem]) -> Vec<ToolbarItemKey
 }
 
 pub(crate) const TOOLBAR_DRAG_THRESHOLD_PX: f32 = 5.0;
+pub(crate) const PANEL_SEAM_HIT_HALF_BAND_PX: f32 = 6.0;
+pub(crate) const PANEL_SEAM_VIEWPORT_REACH_PX: f32 = 24.0;
+pub(crate) const PANEL_SEAM_DRAG_MIN_DY_PX: f32 = 10.0;
+
+/// Returns `(edge_slot_idx, seam_y)` for every insertion seam (`0..=count`) on a non-empty edge:
+/// seam `0` at the top border of panel `0`, seams `1..count` between adjacent panels, and seam
+/// `count` at the bottom border of the last panel.
+pub(crate) fn collect_panel_seam_positions(
+    _edge: PanelEdge,
+    panel_rects: &[(f32, f32)],
+) -> Vec<(usize, f32)> {
+    let count = panel_rects.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut seams = Vec::with_capacity(count + 1);
+    seams.push((0, panel_rects[0].0));
+    for idx in 1..count {
+        let mid = f32::midpoint(panel_rects[idx - 1].1, panel_rects[idx].0);
+        seams.push((idx, mid));
+    }
+    seams.push((count, panel_rects[count - 1].1));
+    seams
+}
+
+/// Returns `true` when dropping into `slot` would recreate a panel in the exact same position as
+/// an already-empty panel or a single-item source panel that will be pruned on drop.
+pub(crate) fn is_redundant_new_panel_slot(
+    slot: NewPanelDropSlot,
+    redundant_panels: &[(PanelEdge, usize)],
+) -> bool {
+    redundant_panels.iter().any(|&(edge, edge_pos)| {
+        slot.edge == edge && (slot.edge_slot_idx == edge_pos || slot.edge_slot_idx == edge_pos + 1)
+    })
+}
+
+pub(crate) fn hit_test_panel_seam_slot(
+    edge: PanelEdge,
+    panel_rects: &[(f32, f32)],
+    cur_y: f32,
+    redundant_panels: &[(PanelEdge, usize)],
+) -> Option<NewPanelDropSlot> {
+    let count = panel_rects.len();
+    let mut best: Option<(usize, f32)> = None;
+    for (slot_idx, seam_y) in collect_panel_seam_positions(edge, panel_rects) {
+        let slot = NewPanelDropSlot {
+            edge,
+            edge_slot_idx: slot_idx,
+        };
+        if is_redundant_new_panel_slot(slot, redundant_panels) {
+            continue;
+        }
+        let (min_y, max_y) = if edge == PanelEdge::Top && slot_idx == count {
+            (
+                seam_y - PANEL_SEAM_HIT_HALF_BAND_PX,
+                seam_y + PANEL_SEAM_VIEWPORT_REACH_PX,
+            )
+        } else if edge == PanelEdge::Bottom && slot_idx == 0 {
+            (
+                seam_y - PANEL_SEAM_VIEWPORT_REACH_PX,
+                seam_y + PANEL_SEAM_HIT_HALF_BAND_PX,
+            )
+        } else {
+            (
+                seam_y - PANEL_SEAM_HIT_HALF_BAND_PX,
+                seam_y + PANEL_SEAM_HIT_HALF_BAND_PX,
+            )
+        };
+        if cur_y >= min_y && cur_y <= max_y {
+            let dist = (cur_y - seam_y).abs();
+            if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+                best = Some((slot_idx, dist));
+            }
+        }
+    }
+    best.map(|(edge_slot_idx, _)| NewPanelDropSlot {
+        edge,
+        edge_slot_idx,
+    })
+}
 
 #[expect(
     clippy::struct_excessive_bools,
@@ -69,12 +153,14 @@ pub(crate) struct ToolbarDragState {
     pub(crate) current_x: f32,
     pub(crate) dirty: bool,
     pub(crate) over_palette: bool,
+    pub(crate) hovered_new_panel_slot: Option<NewPanelDropSlot>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PaletteDragState {
     pub(crate) generation: u64,
     pub(crate) placed: Option<(ChromePanel, usize)>,
+    pub(crate) hovered_new_panel_slot: Option<NewPanelDropSlot>,
 }
 
 pub(crate) fn compute_toolbar_insert_index_by_key(
@@ -92,60 +178,8 @@ pub(crate) fn compute_toolbar_insert_index_by_key(
     items.len()
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct WindowControlsDragState {
-    pub(crate) grab_offset_x: f32,
-    pub(crate) current_x: f32,
-    pub(crate) initial_side: WindowControlsSide,
-}
-
-pub(crate) fn compute_window_controls_drag_dx(
-    side: WindowControlsSide,
-    viewport_width_px: f32,
-    current_x: f32,
-    grab_offset_x: f32,
-) -> f32 {
-    let max_left = (viewport_width_px - WINDOW_CONTROLS_TOTAL_WIDTH_PX).max(0.0);
-    let anchor_x = match side {
-        WindowControlsSide::Left => 0.0,
-        WindowControlsSide::Right => max_left,
-    };
-    let desired_left = (current_x - grab_offset_x).clamp(0.0, max_left);
-    desired_left - anchor_x
-}
-
-pub(crate) fn resolve_tab_bar_vertical_padding(
-    tab_bar_padding: Option<vetra_core::style::Edges>,
-    url_bar_padding: Option<vetra_core::style::Edges>,
-    tab_bar_above_url_bar: bool,
-) -> (f32, f32) {
-    let tab_pad_top = tab_bar_padding.map_or(0.0, |p| p.top.max(0.0));
-    let tab_pad_bottom = tab_bar_padding.map_or(0.0, |p| p.bottom.max(0.0));
-    if tab_bar_above_url_bar {
-        (tab_pad_top, tab_pad_bottom)
-    } else {
-        // When `#url-bar` is on top and `#tab-bar` is below it, keep `#url-bar`'s symmetric
-        // vertical padding (so its controls stay centered with `#window-controls`) and move
-        // `#tab-bar`'s bottom gap to sit between `#tab-bar` and the web page instead of
-        // stacking `url_bar.pb + tab_bar.pt` in the middle and leaving `0px` at the bottom.
-        let url_pb = url_bar_padding.map_or(6.0, |p| p.bottom.max(0.0));
-        (0.0, url_pb)
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ChromeBarDragState {
-    pub(crate) bar_is_tab_bar: bool,
-    pub(crate) start_y: f32,
-    pub(crate) current_y: f32,
-    pub(crate) dirty: bool,
-}
-
 pub(crate) fn is_toolbar_layout_default(settings: &AppSettings) -> bool {
-    settings.tab_bar_items == ToolbarItem::DEFAULT_TAB_BAR_ORDER
-        && settings.url_bar_items == ToolbarItem::DEFAULT_ORDER
-        && settings.tab_bar_above_url_bar
-        && settings.window_controls_side == WindowControlsSide::Right
+    settings.panels == ChromePanelConfig::default_panels()
         && settings.menu_button_icon == vetra_core::MenuButtonIcon::default()
         && !settings.menu_button_logo_color
         && settings.menu_button_logo_chevron
@@ -290,24 +324,28 @@ pub(crate) fn resolve_toolbar_item_resting_x(bounds_origin_x: f32, applied_offse
 
 pub(crate) fn global_panel_keys_for(
     settings: &AppSettings,
-    panel: ChromePanel,
+    panel_idx: ChromePanel,
 ) -> Vec<ToolbarItemKey> {
-    let tab_keys = build_panel_item_keys(&settings.tab_bar_items);
-    if panel == ChromePanel::TabBar {
-        return tab_keys;
-    }
-    let tab_spacers = settings
-        .tab_bar_items
-        .iter()
-        .filter(|it| it.is_repeatable())
-        .count();
-    let mut url_keys = build_panel_item_keys(&settings.url_bar_items);
-    for k in &mut url_keys {
-        if k.item.is_repeatable() {
-            k.occurrence += tab_spacers;
+    let Some(panel) = settings.panels.get(panel_idx) else {
+        return Vec::new();
+    };
+    let mut prior_counts: HashMap<ToolbarItem, usize> = HashMap::new();
+    for prior in &settings.panels[..panel_idx] {
+        for &item in &prior.items {
+            if item.is_repeatable() {
+                *prior_counts.entry(item).or_insert(0) += 1;
+            }
         }
     }
-    url_keys
+    let mut keys = build_panel_item_keys(&panel.items);
+    for k in &mut keys {
+        if k.item.is_repeatable()
+            && let Some(&offset) = prior_counts.get(&k.item)
+        {
+            k.occurrence += offset;
+        }
+    }
+    keys
 }
 
 pub(crate) fn is_flex_toolbar_item(item: ToolbarItem) -> bool {

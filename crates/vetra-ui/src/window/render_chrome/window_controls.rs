@@ -105,6 +105,7 @@ struct WindowControlButtonSpec {
     tooltip_label: Option<&'static str>,
     eff_pt: f32,
     eff_pb: f32,
+    allow_native_max_snap: bool,
     customizing: bool,
     colors: WindowControlPalette,
 }
@@ -137,12 +138,11 @@ impl VetraWindow {
         // never shows its legacy yellow non-client tooltip. Maximize/Restore keeps
         // `WindowControlArea::Max` (`HTMAXBUTTON`) for Windows 11 Snap Layouts.
         let use_native_control_area = if cfg!(target_os = "windows") {
-            matches!(spec.area, WindowControlArea::Max)
+            spec.allow_native_max_snap && matches!(spec.area, WindowControlArea::Max)
         } else {
             true
         };
-        let handle_click_in_gpui = !spec.customizing
-            && (!cfg!(target_os = "windows") || !matches!(spec.area, WindowControlArea::Max));
+        let handle_click_in_gpui = !spec.customizing && !use_native_control_area;
         let bounds_slot = Rc::new(RefCell::new(None));
         let bounds_probe = bounds_slot.clone();
         let on_hover = spec
@@ -222,68 +222,6 @@ impl VetraWindow {
         })
     }
 
-    fn apply_window_controls_customize_chrome(
-        &self,
-        mut container: gpui::Stateful<gpui::Div>,
-        side: WindowControlsSide,
-        pulse: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let is_dragging = self.toolbar.window_controls_drag.is_some();
-        let customize_border: Hsla = rgba(0x60_a5_fa_ff).into();
-        let customize_drag_border: Hsla = rgba(0x93_c5_fd_ff).into();
-        let wc_border_color = if is_dragging {
-            customize_drag_border
-        } else {
-            customize_border.opacity(0.42 + 0.44 * pulse)
-        };
-        let wc_fill = is_dragging.then(|| customize_border.opacity(0.12));
-
-        container = container
-            .rounded(px(6.0))
-            .when(is_dragging, gpui::Styled::cursor_grabbing)
-            .when(!is_dragging, gpui::Styled::cursor_grab)
-            .child(customize_outline_overlay(
-                (0.0, 0.0, 0.0, 0.0),
-                6.0,
-                wc_border_color,
-                !is_dragging,
-                wc_fill,
-            ))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    let x = f32::from(event.position.x);
-                    let vp_w = f32::from(window.viewport_size().width);
-                    let side = this.settings.window_controls_side;
-                    let anchor_x = match side {
-                        WindowControlsSide::Left => 0.0,
-                        WindowControlsSide::Right => {
-                            (vp_w - WINDOW_CONTROLS_TOTAL_WIDTH_PX).max(0.0)
-                        }
-                    };
-                    let grab_offset_x = (x - anchor_x).clamp(0.0, WINDOW_CONTROLS_TOTAL_WIDTH_PX);
-                    this.toolbar.window_controls_drag = Some(WindowControlsDragState {
-                        grab_offset_x,
-                        current_x: x,
-                        initial_side: side,
-                    });
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            );
-
-        if let Some(drag) = self.toolbar.window_controls_drag {
-            let vp_w = f32::from(window.viewport_size().width);
-            let dx =
-                compute_window_controls_drag_dx(side, vp_w, drag.current_x, drag.grab_offset_x);
-            container = container.relative().left(px(dx));
-            return deferred(container).with_priority(6).into_any_element();
-        }
-        container.into_any_element()
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "window controls renderer threads layout metrics, palette, and button state"
@@ -294,8 +232,8 @@ impl VetraWindow {
         pad_top: f32,
         pad_bottom: f32,
         side: WindowControlsSide,
+        allow_native_max_snap: bool,
         customizing: bool,
-        pulse: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -309,11 +247,12 @@ impl VetraWindow {
             WindowControlsSide::Right => (0, 1, 2),
             WindowControlsSide::Left => (1, 2, 0),
         };
-        let max_tooltip = (!cfg!(target_os = "windows")).then_some(if is_maximized {
-            strings.tooltip_window_restore
-        } else {
-            strings.tooltip_window_maximize
-        });
+        let max_tooltip =
+            (!cfg!(target_os = "windows") || !allow_native_max_snap).then_some(if is_maximized {
+                strings.tooltip_window_restore
+            } else {
+                strings.tooltip_window_maximize
+            });
 
         let btn_min = Self::render_window_control_button(
             &WindowControlButtonSpec {
@@ -325,6 +264,7 @@ impl VetraWindow {
                 tooltip_label: Some(strings.tooltip_window_minimize),
                 eff_pt: effective_top,
                 eff_pb: effective_bottom,
+                allow_native_max_snap,
                 customizing,
                 colors,
             },
@@ -344,6 +284,7 @@ impl VetraWindow {
                 tooltip_label: max_tooltip,
                 eff_pt: effective_top,
                 eff_pb: effective_bottom,
+                allow_native_max_snap,
                 customizing,
                 colors,
             },
@@ -359,6 +300,7 @@ impl VetraWindow {
                 tooltip_label: Some(strings.tooltip_close),
                 eff_pt: effective_top,
                 eff_pb: effective_bottom,
+                allow_native_max_snap,
                 customizing,
                 colors,
             },
@@ -376,10 +318,6 @@ impl VetraWindow {
             WindowControlsSide::Right => container.child(btn_min).child(btn_max).child(btn_close),
             WindowControlsSide::Left => container.child(btn_close).child(btn_min).child(btn_max),
         };
-
-        if customizing {
-            return self.apply_window_controls_customize_chrome(container, side, pulse, window, cx);
-        }
         container.into_any_element()
     }
 }

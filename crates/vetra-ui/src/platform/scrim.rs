@@ -7,7 +7,6 @@ use super::window::set_window_enabled;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DimmingScrimInput {
-    PassThrough,
     Block,
 }
 
@@ -58,7 +57,7 @@ pub(crate) fn ensure_dimming_scrim_hwnd(
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, IDC_ARROW, IsWindow, LoadCursorW, RegisterClassExW, WNDCLASSEXW,
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
         };
 
         unsafe {
@@ -87,10 +86,8 @@ pub(crate) fn ensure_dimming_scrim_hwnd(
                 hIconSm: std::ptr::null_mut(),
             };
             let _ = RegisterClassExW(&raw const wc);
-            let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
-            if input == DimmingScrimInput::PassThrough {
-                ex_style |= WS_EX_TRANSPARENT;
-            }
+            let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+            let _ = input;
             let hwnd = CreateWindowExW(
                 ex_style,
                 class_name.as_ptr(),
@@ -170,11 +167,15 @@ pub(crate) struct ModalScrimGeometry {
 
 pub(crate) fn compute_customize_scrim_geometry(
     full_geom: ModalScrimGeometry,
-    chrome_bottom_screen_y: i32,
+    top_chrome_bottom_screen_y: i32,
+    bottom_chrome_top_screen_y: Option<i32>,
 ) -> ModalScrimGeometry {
-    let bottom = full_geom.rect.top + full_geom.rect.height;
-    let max_top = (bottom - 1).max(full_geom.rect.top);
-    let top = chrome_bottom_screen_y.clamp(full_geom.rect.top, max_top);
+    let full_bottom = full_geom.rect.top + full_geom.rect.height;
+    let max_top = (full_bottom - 1).max(full_geom.rect.top);
+    let top = top_chrome_bottom_screen_y.clamp(full_geom.rect.top, max_top);
+    let bottom = bottom_chrome_top_screen_y.map_or(full_bottom, |y| {
+        y.clamp((top + 1).min(full_bottom), full_bottom)
+    });
     let height = (bottom - top).max(1);
     ModalScrimGeometry {
         rect: fullscreen_anim::PhysicalRect {
@@ -183,8 +184,16 @@ pub(crate) fn compute_customize_scrim_geometry(
             width: full_geom.rect.width.max(1),
             height,
         },
-        top_radius_px: 0.0,
-        bottom_radius_px: full_geom.bottom_radius_px,
+        top_radius_px: if top <= full_geom.rect.top {
+            full_geom.top_radius_px
+        } else {
+            0.0
+        },
+        bottom_radius_px: if bottom >= full_bottom {
+            full_geom.bottom_radius_px
+        } else {
+            0.0
+        },
     }
 }
 

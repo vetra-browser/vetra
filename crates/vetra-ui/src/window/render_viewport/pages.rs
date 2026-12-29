@@ -471,6 +471,19 @@ impl VetraWindow {
             container = container.child(self.render_stub_viewport_overlay());
         }
 
+        if self.toolbar.customize_active {
+            container = container.child(
+                div()
+                    .id("viewport-customize-shield")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_, _, cx| cx.stop_propagation()),
+            );
+        }
+
         container
     }
 }
