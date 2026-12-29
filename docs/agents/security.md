@@ -29,6 +29,9 @@
 8. **Site Permissions (`crates/vetra-core/src/permissions.rs`, `crates/vetra-engine-cef/src/handlers/permission.rs`, `crates/vetra-ui/src/{dialogs/permission_prompt.rs, window/permissions.rs, pages/settings_sites.rs}`)**:
    - `VetraPermissionHandler` handles both `on_show_permission_prompt` (geolocation, notifications, clipboard, camera/mic, MIDI, sensors, etc.) and `on_request_media_access_permission` (`getUserMedia` / `getDisplayMedia`), always invoking `PermissionPromptCallback::cont` / `MediaAccessCallback::{cont,cancel}` outside `SharedState` locks and cancelling pending callbacks on tab unload, host detach, and `shutdown()`.
    - Regular windows persist default policies and per-origin overrides to `profile/permissions.cfg` (with `0600` Unix permissions via `write_atomic`) and sync changes into Chromium's global `RequestContext::set_content_setting`; anonymous windows keep permissions strictly RAM-only in `WindowHub::anonymous_site_permissions` (never reading `permissions.cfg` and clearing when the last anonymous window closes). `SitePermission::ScreenCapture` never persists a permanent `Allow`.
+9. **Address Bar Security Indicator, Site Info Popup & Certificate Viewer (`crates/vetra-core/src/site_info.rs`, `crates/vetra-engine-cef/src/handlers/security.rs`, `crates/vetra-ui/src/{dialogs/{site_info,certificate_modal}.rs, window/site_info.rs, window/render_chrome/address_bar.rs}`)**:
+   - The address bar renders a left-side security indicator (pixel-aligned `16×16` `IconGlyph::SiteTune` on valid HTTPS, amber/red `TriangleAlert` + `"Not secure"` pill on HTTP / mixed content / TLS certificate errors, monochrome `VetraLogo` on `vetra://`, `FileText` on `file://`, animated out on blank New Tab or active URL editing).
+   - Clicking the indicator opens `SiteInfoPopupView` with connection status, clickable certificate row (`CertificateModalView` showing subject/issuer/validity/TLS/serial/SHA-256 fingerprint computed with zero-dep FIPS 180-4 `sha256_digest` and selectable text), inline per-site permission Allow/Block toggle & reset, cookie count & one-click site-data clearing (scoped to the active `RequestContext`, so anonymous windows only inspect/clear their RAM-only session), and a bottom-anchored animated Reload banner whose `needs_reload`/`cookies_cleared` state persists per `(TabId, origin)` across popup close/reopen until the tab actually reloads or navigates.
 
 ## Future Security Requirements (When Implementing Upcoming Features)
 
@@ -36,7 +39,5 @@
    - Download progress UI and history (`vetra://downloads`, popup) are implemented; executable-file download warnings (`.exe`, `.msi`, `.bat`, `.ps1`, `.cmd`, `.scr`) were explicitly skipped by the user and must not be added unless requested later.
 2. **Container Isolation**:
    - Support persistent per-container CEF `RequestContext` partitions (separate cookie/storage jars per user-defined container) beyond the single ephemeral anonymous session.
-3. **Address Bar Security Indicator**:
-   - Display explicit HTTPS vs. insecure HTTP / TLS error indicators in the address bar alongside the host.
-4. **Mandatory Secret Encryption (Passwords, Payment Cards, Sync Tokens)**:
+3. **Mandatory Secret Encryption (Passwords, Payment Cards, Sync Tokens)**:
    - Unlike browsing history/session files (which desktop browsers keep unencrypted on disk alongside OS full-disk encryption), any future saved passwords, payment cards, or cloud sync tokens **MUST** be encrypted using the OS secret store (Windows DPAPI / Credential Manager, macOS Keychain, Linux Secret Service) plus an optional user-configured master password (key derived via Argon2id in RAM, never persisted to disk).
