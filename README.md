@@ -26,14 +26,16 @@
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `crates/vetra-core` | Platform-independent core: tab/LRU unload model, persistent favicon cache, URL normalization, localization, CSS subset parser (`cssparser`), and QuickJS runtime (`rquickjs`). |
+| `crates/vetra-core` | Platform-independent core: tab/LRU unload model, history, downloads, permissions, zoom, search engines, persistent favicon cache, URL normalization, localization, CSS subset parser (`cssparser`), and QuickJS runtime (`rquickjs`). |
 | `crates/vetra-engine` | Engine-agnostic `WebEngine` trait, `EngineEvent`, `ViewportRect`, and headless `StubEngine`. |
 | `crates/vetra-engine-cef` | Blink/Chromium backend on `cef` (native child window embedding, cross-focus shortcut interception, favicon pipeline, and full renderer teardown on tab unload). |
-| `crates/vetra-ui` | Native GPU chrome on **GPUI**, CSS-to-GPUI style bridge, reusable vector widget kit (`vetra://settings`, `vetra://about`, `vetra://credits`, popup menus), and `notify` hot-reload. |
+| `crates/vetra-ui` | Native GPU chrome on **GPUI**, CSS-to-GPUI style bridge, reusable vector widget kit (`vetra://newtab`, `vetra://history`, `vetra://downloads`, `vetra://settings`, `vetra://about`, `vetra://credits`, popup menus), and `notify` hot-reload. |
 | `crates/vetra-app` | Desktop executable wiring multi-process CEF entry, profile bootstrap (`profile/theme.css`, `profile/init.js`), and the GPUI application shell. |
 | `crates/download-cef` | Workspace `[patch.crates-io]` resolver enforcing git-pinned SHA-256 checksums for SLSA-attested first-party patent-clean CEF archives (OS media decoders on Windows/macOS, swappable system `libffmpeg.so` on Linux) from [`vetra-browser/cef-builds`](https://github.com/vetra-browser/cef-builds). |
 
 ## Building & Development
+
+> **Platform status:** Currently tested and built in full on **Windows** (CI runs full desktop Clippy, tests, and build on Windows). On **Linux**, CI checks the platform-independent crates (`vetra-core`, `vetra-engine`, `download-cef`); **macOS** is not yet covered by CI.
 
 ### Prerequisites (Windows)
 

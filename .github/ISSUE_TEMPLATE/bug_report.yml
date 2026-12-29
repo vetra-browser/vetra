@@ -1,0 +1,35 @@
+name: Bug report
+description: Report a crash, rendering glitch, or unexpected behavior in Vetra
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Briefly describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. See ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS version, commit hash, and backend (CEF or stub).
+      placeholder: Windows 11, main @ abc1234, CEF
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Paste relevant lines from `vetra.log` (run with `VETRA_LOG=debug` if helpful).
+      render: text
