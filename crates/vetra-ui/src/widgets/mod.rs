@@ -19,6 +19,7 @@ mod menus;
 mod palette;
 mod scrollbar;
 mod search_engine_list;
+mod selectable_text;
 mod shortcut_editor;
 mod slider;
 
@@ -39,6 +40,7 @@ pub use menus::*;
 pub use palette::*;
 pub use scrollbar::*;
 pub use search_engine_list::*;
+pub use selectable_text::*;
 pub use shortcut_editor::*;
 pub use slider::*;
 

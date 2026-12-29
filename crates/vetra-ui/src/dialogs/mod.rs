@@ -1,5 +1,6 @@
 mod address_suggestions;
 mod blocked_popups;
+mod certificate_modal;
 mod customize;
 mod downloads_popup;
 mod js_dialog;
@@ -9,6 +10,7 @@ mod page_menu;
 mod page_zoom;
 mod permission_prompt;
 mod popup_motion;
+mod site_info;
 mod toast;
 mod tooltip;
 mod widget_popover;
@@ -25,6 +27,7 @@ pub use blocked_popups::{
     BLOCKED_POPUPS_GAP_BELOW_BAR_PX, BLOCKED_POPUPS_SLIDE_OFFSET_PX, BLOCKED_POPUPS_WIDTH_PX,
     BlockedPopupsPopupView, blocked_popups_popup_height,
 };
+pub use certificate_modal::{CERT_MODAL_HEIGHT_PX, CERT_MODAL_WIDTH_PX, CertificateModalView};
 
 #[cfg(test)]
 pub use customize::{CUSTOMIZE_TOOLBAR_PALETTE_WIDTH, compute_customize_palette_height};
@@ -79,6 +82,11 @@ pub use permission_prompt::{
     PERMISSION_PROMPT_GAP_BELOW_BAR_PX, PERMISSION_PROMPT_SLIDE_OFFSET_PX,
     PERMISSION_PROMPT_WIDTH_PX, PermissionPromptPopupView, permission_icon_glyph,
     permission_prompt_height,
+};
+pub use site_info::{
+    SITE_INFO_GAP_BELOW_BAR_PX, SITE_INFO_POPUP_WIDTH_PX, SITE_INFO_SLIDE_OFFSET_PX,
+    SiteInfoActionHandler, SiteInfoPopupCallbacks, SiteInfoPopupData, SiteInfoPopupView,
+    SiteInfoResetPermHandler, SiteInfoTogglePermHandler, site_info_popup_height,
 };
 pub use toast::{
     FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, fullscreen_toast_copy,

@@ -775,6 +775,32 @@ impl VetraWindow {
                 self.handle_download_updated(&ev, window, cx);
                 true
             }
+            other => self.handle_engine_site_info_event(other, cx),
+        }
+    }
+
+    fn handle_engine_site_info_event(&mut self, ev: EngineEvent, cx: &mut Context<Self>) -> bool {
+        match ev {
+            EngineEvent::SecurityInfoChanged { tab_id, security } => {
+                self.handle_security_info_changed(tab_id, security, cx);
+                true
+            }
+            EngineEvent::SiteCookiesCountReceived {
+                tab_id,
+                origin,
+                count,
+            } => {
+                self.handle_site_cookies_count_received(tab_id, &origin, count, cx);
+                true
+            }
+            EngineEvent::SiteDataCleared {
+                tab_id,
+                origin,
+                deleted_cookies,
+            } => {
+                self.handle_site_data_cleared(tab_id, &origin, deleted_cookies, cx);
+                true
+            }
             _ => false,
         }
     }
@@ -860,13 +886,18 @@ impl VetraWindow {
             false
         };
         if origin_changed {
+            if let Some(tab) = self.state.tab_mut(tab_id) {
+                tab.security = vetra_core::TabSecurityInfo::from_url_fallback(url);
+            }
             self.refresh_tab_cached_favicon(tab_id, Some(cx));
             if self.state.active_tab == Some(tab_id) {
                 self.sync_open_zoom_controls(cx);
+                self.sync_open_site_info_popup(cx);
             }
         }
         if document_changed {
             self.clear_blocked_popups_for_tab(tab_id, cx);
+            self.clear_tab_site_info_dirty(tab_id);
         }
         if updated {
             self.record_or_redirect_tab_visit(tab_id, url, Instant::now());
@@ -913,6 +944,9 @@ impl VetraWindow {
             if loading_changed {
                 tab.is_loading = is_loading;
                 debug!("Tab {tab_id:?} loading={is_loading}");
+                if is_loading {
+                    self.clear_tab_site_info_dirty(tab_id);
+                }
             }
             if !is_loading && let Some(slot) = self.internal_pages.tab_active_visit.get_mut(&tab_id)
             {

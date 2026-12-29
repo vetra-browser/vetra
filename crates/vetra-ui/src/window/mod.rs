@@ -15,6 +15,7 @@ mod render_chrome;
 mod render_viewport;
 mod search_engines;
 mod settings;
+mod site_info;
 mod startup;
 mod state;
 mod tab_drag;
@@ -42,6 +43,7 @@ use popup_host::{
 };
 use search_engines::SearchEngineEditorState;
 use settings::{PendingSettingsLeaveAction, SettingsTabState};
+use site_info::SiteInfoUiState;
 use startup::{StartupLoadQueue, ordered_tabs_for_window_close};
 use state::{
     ChromeMetricsState, CloseConfirmState, DownloadsPopupState,
@@ -1070,6 +1072,7 @@ struct VetraWindow {
     js_dialogs: JsDialogUiState,
     blocked_popups: BlockedPopupsUiState,
     page_zoom: PageZoomPopupUiState,
+    site_info: SiteInfoUiState,
     chrome_tooltip: ChromeTooltipState,
     pending_adopt_transfer_tab: Rc<Cell<Option<TabId>>>,
     startup_load_queue: Rc<RefCell<StartupLoadQueue>>,
@@ -1239,6 +1242,7 @@ impl VetraWindow {
             js_dialogs: JsDialogUiState::default(),
             blocked_popups: BlockedPopupsUiState::default(),
             page_zoom: PageZoomPopupUiState::default(),
+            site_info: SiteInfoUiState::default(),
             chrome_tooltip: ChromeTooltipState::default(),
             pending_adopt_transfer_tab: Rc::new(Cell::new(init.pending_adopt_id)),
             startup_load_queue: init.startup_load_queue,

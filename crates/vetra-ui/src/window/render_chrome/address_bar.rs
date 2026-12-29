@@ -1,9 +1,139 @@
 use super::super::*;
 use super::window_controls::{
-    ADDRESS_INLINE_PILL_LEADING_GAP_PX, measure_address_inline_pill_width,
-    render_address_inline_pill, resolve_frozen_badge_snapshot,
+    ADDRESS_INLINE_PILL_HEIGHT_PX, ADDRESS_INLINE_PILL_LEADING_GAP_PX,
+    measure_address_inline_pill_width, render_address_inline_pill, resolve_frozen_badge_snapshot,
 };
 use super::{ChromePanelRenderCtx, ToolbarItemRenderState};
+use vetra_core::SiteSecurityState;
+
+const ADDRESS_SITE_INFO_ICON_ONLY_WIDTH_PX: f32 = 24.0;
+const ADDRESS_SITE_INFO_TRAILING_GAP_PX: f32 = 6.0;
+
+fn resolve_site_info_indicator_visuals(
+    state: SiteSecurityState,
+    palette: &UiPalette,
+) -> (IconGlyph, Hsla, Hsla, Hsla) {
+    let is_light = palette.window_bg.l > 0.5;
+    let warning_text: Hsla = if is_light {
+        rgba(0xb4_53_09_ff).into()
+    } else {
+        rgba(0xfb_bf_24_ff).into()
+    };
+    let warning_fill: Hsla = if is_light {
+        rgba(0xf5_9e_0b_22).into()
+    } else {
+        rgba(0xf5_9e_0b_24).into()
+    };
+    let danger_text: Hsla = if is_light {
+        rgba(0xb9_1c_1c_ff).into()
+    } else {
+        rgba(0xf8_71_71_ff).into()
+    };
+    let danger_fill: Hsla = if is_light {
+        rgba(0xef_44_44_22).into()
+    } else {
+        rgba(0xef_44_44_26).into()
+    };
+    match state {
+        SiteSecurityState::CertificateError => (
+            IconGlyph::TriangleAlert,
+            danger_text,
+            danger_fill,
+            danger_text,
+        ),
+        SiteSecurityState::InsecureHttp | SiteSecurityState::MixedContent => (
+            IconGlyph::TriangleAlert,
+            warning_text,
+            warning_fill,
+            warning_text,
+        ),
+        SiteSecurityState::InternalPage => (
+            IconGlyph::VetraLogo,
+            palette.text_secondary,
+            gpui::transparent_black(),
+            palette.text_secondary,
+        ),
+        SiteSecurityState::LocalFile => (
+            IconGlyph::FileText,
+            palette.text_secondary,
+            gpui::transparent_black(),
+            palette.text_secondary,
+        ),
+        SiteSecurityState::Secure | SiteSecurityState::Neutral => (
+            IconGlyph::SiteTune,
+            palette.text_secondary,
+            gpui::transparent_black(),
+            palette.text_secondary,
+        ),
+    }
+}
+
+type SiteInfoIndicatorDownHandler = Rc<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut App)>;
+
+fn render_site_info_indicator_pill(
+    badge_state: SiteSecurityState,
+    label: SharedString,
+    badge_anim_w: Option<f32>,
+    site_info_open: bool,
+    palette: &UiPalette,
+    down: SiteInfoIndicatorDownHandler,
+) -> impl IntoElement + use<> {
+    let palette = *palette;
+    let show_label = badge_state.shows_not_secure_label();
+    let (icon, icon_color, rest_bg, text_color) =
+        resolve_site_info_indicator_visuals(badge_state, &palette);
+    InteractiveMotion::new("address-site-info-btn", move |frame| {
+        let hover_bg = lerp_hsla(
+            rest_bg,
+            palette.popup_item_hover_bg,
+            frame.hover.max(frame.active),
+        );
+        let bg = apply_press_tint(hover_bg, frame.press);
+        let down_cb = down.clone();
+        let mut el = div()
+            .id("address-site-info-btn")
+            .flex_shrink_0()
+            .h(px(ADDRESS_INLINE_PILL_HEIGHT_PX))
+            .rounded(px(4.5))
+            .bg(bg)
+            .cursor_default()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(4.5))
+            .overflow_hidden()
+            .on_mouse_down(gpui::MouseButton::Left, move |ev, win, cx| {
+                down_cb(ev, win, cx);
+            })
+            .child(
+                VectorIcon::new(icon)
+                    .size(if show_label {
+                        13.0
+                    } else if icon == IconGlyph::SiteTune {
+                        16.0
+                    } else {
+                        14.0
+                    })
+                    .color(icon_color),
+            );
+        if show_label {
+            el = el.px(px(6.0)).child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(14.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(text_color)
+                    .whitespace_nowrap()
+                    .child(label.clone()),
+            );
+        }
+        if let Some(w_px) = badge_anim_w {
+            el = el.w(px(w_px));
+        }
+        el
+    })
+    .active(site_info_open)
+}
 
 impl ChromePanelRenderCtx<'_> {
     fn render_address_text_canvas(&self) -> impl IntoElement {
@@ -307,19 +437,131 @@ impl ChromePanelRenderCtx<'_> {
         lerp_hsla(base_bc, target, active)
     }
 
+    fn build_site_info_indicator_reveal(
+        &self,
+        palette: &UiPalette,
+        window: &mut Window,
+        cx: &mut Context<VetraWindow>,
+    ) -> (bool, AnyElement) {
+        let palette = *palette;
+        let strings = self.window_ref.settings.language.strings();
+        let security = self.window_ref.active_tab_security_snapshot();
+        let site_info_open = !self.customizing && self.window_ref.is_site_info_popup_open(cx);
+        let active_display_url = self
+            .window_ref
+            .state
+            .active_tab()
+            .map_or_default(|t| vetra_core::format_url_for_display(&t.url));
+        let is_editing_different_text = self.window_ref.address.focused
+            && !site_info_open
+            && self.window_ref.address.input.text() != active_display_url;
+        let show_indicator = !self.customizing
+            && security.state != SiteSecurityState::Neutral
+            && !is_editing_different_text;
+
+        let live_label: SharedString = if security.state.shows_not_secure_label() {
+            SharedString::from(strings.site_info_not_secure_badge)
+        } else {
+            SharedString::default()
+        };
+        let (badge_state, badge_label) = resolve_frozen_badge_snapshot(
+            &self.window_ref.site_info.badge_snapshot,
+            show_indicator,
+            (security.state, live_label),
+        );
+
+        let badge_anim_w =
+            if show_indicator || self.window_ref.site_info.badge_snapshot.borrow().is_some() {
+                let target_w = if badge_state.shows_not_secure_label() {
+                    measure_address_inline_pill_width(&badge_label, self.scale_factor, window)
+                } else {
+                    ADDRESS_SITE_INFO_ICON_ONLY_WIDTH_PX
+                };
+                let (w, settled) = self
+                    .window_ref
+                    .site_info
+                    .badge_width_spring
+                    .borrow_mut()
+                    .step(target_w, self.now, self.reduce_motion);
+                if !settled {
+                    window.request_animation_frame();
+                }
+                Some(w)
+            } else {
+                None
+            };
+
+        let snapshot_slot = self.window_ref.site_info.badge_snapshot.clone();
+        let width_spring_slot = self.window_ref.site_info.badge_width_spring.clone();
+        let btn_bounds_slot = self.window_ref.site_info.btn_bounds.clone();
+        let on_site_info_down = Rc::new(cx.listener(
+            |this, _event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.toggle_site_info_popup(window, cx);
+            },
+        ));
+
+        let mut reveal =
+            AnimatedHorizontalReveal::new("address-site-info-reveal", show_indicator, move || {
+                let pill = render_site_info_indicator_pill(
+                    badge_state,
+                    badge_label.clone(),
+                    badge_anim_w,
+                    site_info_open,
+                    &palette,
+                    on_site_info_down.clone(),
+                );
+                div()
+                    .flex_shrink_0()
+                    .pr(px(ADDRESS_SITE_INFO_TRAILING_GAP_PX))
+                    .flex()
+                    .items_center()
+                    .child(BoundsProbe::new(pill, move |b| {
+                        *btn_bounds_slot.borrow_mut() = Some(b);
+                    }))
+            })
+            .on_settled_closed(move || {
+                *snapshot_slot.borrow_mut() = None;
+                width_spring_slot.borrow_mut().reset();
+            });
+        if let Some(w) = badge_anim_w {
+            reveal = reveal.known_width_px(w + ADDRESS_SITE_INFO_TRAILING_GAP_PX);
+        }
+        (show_indicator, reveal.into_any_element())
+    }
+
     fn build_address_inner_row(
-        is_anonymous_window: bool,
-        anon_icon_color: Hsla,
-        text_canvas: impl IntoElement,
-        blocked_reveal: AnyElement,
-        zoom_reveal: AnyElement,
+        &self,
+        palette: &UiPalette,
+        extra_left_pad_px: f32,
+        window: &mut Window,
+        cx: &mut Context<VetraWindow>,
     ) -> gpui::Div {
+        let is_anonymous_window = self.window_ref.is_anonymous;
+        let (show_site_info_indicator, site_info_reveal) =
+            self.build_site_info_indicator_reveal(palette, window, cx);
+        let text_canvas = self.render_address_text_canvas();
+        let blocked_reveal = self.build_blocked_popups_badge_reveal(palette, window, cx);
+        let zoom_reveal = self.build_page_zoom_badge_reveal(palette, window, cx);
+        let anon_icon_color = palette.accent_border;
+        let show_left_pad_spacer =
+            extra_left_pad_px > 0.0 && !show_site_info_indicator && !is_anonymous_window;
         div()
             .w_full()
             .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
             .flex()
             .flex_row()
             .items_center()
+            .when(extra_left_pad_px > 0.0, |row| {
+                row.child(
+                    AnimatedHorizontalReveal::new(
+                        "address-left-pad-spacer",
+                        show_left_pad_spacer,
+                        move || div().w(px(extra_left_pad_px)).h(px(1.0)),
+                    )
+                    .known_width_px(extra_left_pad_px),
+                )
+            })
             .when(is_anonymous_window, |row| {
                 row.child(
                     div()
@@ -332,6 +574,7 @@ impl ChromePanelRenderCtx<'_> {
                         .child(VectorIcon::new(IconGlyph::HatGlasses).size(14.0)),
                 )
             })
+            .child(site_info_reveal)
             .child(
                 div()
                     .flex_1()
@@ -352,17 +595,22 @@ impl ChromePanelRenderCtx<'_> {
         let focused = !self.customizing && self.window_ref.address.focused;
         let bounds_probe = self.make_bounds_probe(item_state.key, item_state.visual_dx, None);
         let handlers = self.make_toolbar_drag_handlers(item_state.item_idx, cx);
-        let st = self.input_style.clone();
+        let mut st = self.input_style.clone();
+        let css_left_pad = st.base.padding.map_or(10.0, |p| p.left);
+        let pill_left_inset = st
+            .base
+            .padding
+            .map_or(4.0, |p| p.top.min(p.bottom).clamp(0.0, css_left_pad));
+        let extra_left_pad_px = (css_left_pad - pill_left_inset).max(0.0);
+        if extra_left_pad_px > 0.0
+            && let Some(ref mut pad) = st.base.padding
+        {
+            pad.left = pill_left_inset;
+        }
         let focus_border_target: Hsla = rgba(0x60_a5_fa_ff).into();
         let on_addr_down = Self::build_address_mouse_down_listener(cx);
         let palette = self.window_ref.ui_palette();
-        let inner_row = Self::build_address_inner_row(
-            self.window_ref.is_anonymous,
-            palette.accent_border,
-            self.render_address_text_canvas(),
-            self.build_blocked_popups_badge_reveal(&palette, window, cx),
-            self.build_page_zoom_badge_reveal(&palette, window, cx),
-        );
+        let inner_row = self.build_address_inner_row(&palette, extra_left_pad_px, window, cx);
         let input_border_insets = style_border_widths(&st.base);
         let input_radius = st.base.border_radius.unwrap_or(7.0);
         let customizing = self.customizing;

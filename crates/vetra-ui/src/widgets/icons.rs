@@ -70,6 +70,11 @@ pub enum IconGlyph {
     WindowControls,
     Undo2,
     Redo2,
+    Lock,
+    TriangleAlert,
+    Cookie,
+    RotateCcw,
+    SiteTune,
 }
 
 impl IconGlyph {
@@ -133,6 +138,11 @@ impl IconGlyph {
         Self::WindowControls,
         Self::Undo2,
         Self::Redo2,
+        Self::Lock,
+        Self::TriangleAlert,
+        Self::Cookie,
+        Self::RotateCcw,
+        Self::SiteTune,
     ];
 
     #[must_use]
@@ -198,6 +208,11 @@ impl IconGlyph {
             Self::WindowControls => "vetra://icons/window-controls.svg",
             Self::Undo2 => "vetra://icons/undo-2.svg",
             Self::Redo2 => "vetra://icons/redo-2.svg",
+            Self::Lock => "vetra://icons/lock.svg",
+            Self::TriangleAlert => "vetra://icons/triangle-alert.svg",
+            Self::Cookie => "vetra://icons/cookie.svg",
+            Self::RotateCcw => "vetra://icons/rotate-ccw.svg",
+            Self::SiteTune => "vetra://icons/site-tune.svg",
         }
     }
 
@@ -264,6 +279,11 @@ impl IconGlyph {
             Self::Play => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg>"##,
             Self::Copy => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>"##,
             Self::BrushCleaning => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m16 22-1-4"/><path d="M19 14a1 1 0 0 0 1-1v-1a2 2 0 0 0-2-2h-3a1 1 0 0 1-1-1V4a2 2 0 0 0-4 0v5a1 1 0 0 1-1 1H6a2 2 0 0 0-2 2v1a1 1 0 0 0 1 1"/><path d="M19 14H5l-1.973 6.767A1 1 0 0 0 4 22h16a1 1 0 0 0 .973-1.233z"/><path d="m8 22 1-4"/></svg>"##,
+            Self::Lock => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>"##,
+            Self::TriangleAlert => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>"##,
+            Self::Cookie => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 1 0 10 10 4 4 0 0 1-5-5 4 4 0 0 1-5-5"/><path d="M8.5 8.5v.01"/><path d="M16 15.5v.01"/><path d="M12 12v.01"/><path d="M11 17v.01"/><path d="M7 14v.01"/></svg>"##,
+            Self::RotateCcw => br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>"##,
+            Self::SiteTune => br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.45" stroke-linecap="round"><line x1="2" x2="8" y1="5" y2="5"/><line x1="11" x2="14" y1="5" y2="5"/><line x1="10.5" x2="10.5" y1="2.5" y2="7.5"/><line x1="2" x2="5" y1="11" y2="11"/><line x1="8" x2="14" y1="11" y2="11"/><line x1="5.5" x2="5.5" y1="8.5" y2="13.5"/></svg>"##,
         }
     }
 }

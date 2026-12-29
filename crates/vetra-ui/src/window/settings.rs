@@ -870,6 +870,8 @@ impl VetraWindow {
         self.close_permission_prompt_popup(true, cx);
         self.close_js_dialog_immediately(cx);
         self.close_blocked_popups_popup(true, cx);
+        self.close_site_info_popup(true, cx);
+        self.close_certificate_modal_immediately(cx);
         if self.internal_pages.settings_slider_dragging {
             self.internal_pages.settings_slider_dragging = false;
             self.flush_settings_now();

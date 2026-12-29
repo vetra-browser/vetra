@@ -1032,3 +1032,182 @@ fn main_menu_open_file_item_fires_callback_once(cx: &mut TestAppContext) {
         "terminal menu dispatch must ignore repeated clicks"
     );
 }
+
+#[gpui::test]
+fn site_info_popup_controls_fire_callbacks(cx: &mut TestAppContext) {
+    use super::{
+        SITE_INFO_POPUP_WIDTH_PX, SiteInfoPopupCallbacks, SiteInfoPopupData, SiteInfoPopupView,
+        site_info_popup_height,
+    };
+    use vetra_core::{
+        CertErrorKind, CertificateInfo, PermissionDecision, SiteSecurityState, TabSecurityInfo,
+        TlsVersion,
+    };
+
+    let cert_opened = Rc::new(Cell::new(0usize));
+    let toggled = Rc::new(RefCell::new(
+        Vec::<(SitePermission, PermissionDecision)>::new(),
+    ));
+    let reset_perms = Rc::new(RefCell::new(Vec::<SitePermission>::new()));
+    let settings_opened = Rc::new(Cell::new(0usize));
+    let cookies_cleared = Rc::new(Cell::new(0usize));
+    let reloaded = Rc::new(Cell::new(0usize));
+
+    let data = SiteInfoPopupData {
+        display_host: "example.com".to_string(),
+        origin: Some("https://example.com".to_string()),
+        security: TabSecurityInfo {
+            state: SiteSecurityState::Secure,
+            certificate: Some(CertificateInfo {
+                subject_common_name: "example.com".to_string(),
+                subject_organization: "Example Inc".to_string(),
+                issuer_common_name: "Example CA".to_string(),
+                issuer_organization: "Example Trust".to_string(),
+                valid_from_unix_secs: Some(1_760_000_000),
+                valid_to_unix_secs: Some(1_790_000_000),
+                serial_number_hex: "01:02:03".to_string(),
+                sha256_fingerprint_hex: "AA:BB:CC".to_string(),
+                tls_version: TlsVersion::Tls1_3,
+                cert_error: CertErrorKind::None,
+            }),
+        },
+        permissions: vec![(SitePermission::Camera, PermissionDecision::Allow)],
+        cookie_count: Some(3),
+        cookies_cleared: false,
+        needs_reload: true,
+        is_anonymous: false,
+    };
+    let w = SITE_INFO_POPUP_WIDTH_PX;
+    let h = site_info_popup_height(&data);
+
+    let cert_cb = cert_opened.clone();
+    let toggled_cb = toggled.clone();
+    let reset_cb = reset_perms.clone();
+    let settings_cb = settings_opened.clone();
+    let clear_cb = cookies_cleared.clone();
+    let reload_cb = reloaded.clone();
+
+    let (_view, vcx) = cx.add_window_view(move |_window, _cx| {
+        SiteInfoPopupView::new(
+            &UiPalette::dark(),
+            Language::English,
+            data,
+            false,
+            SiteInfoPopupCallbacks {
+                open_certificate: Rc::new(move |_| cert_cb.set(cert_cb.get() + 1)),
+                toggle_permission: Rc::new(move |p, d, _| toggled_cb.borrow_mut().push((p, d))),
+                reset_permission: Rc::new(move |p, _| reset_cb.borrow_mut().push(p)),
+                open_site_settings: Rc::new(move |_| settings_cb.set(settings_cb.get() + 1)),
+                clear_cookies: Rc::new(move |_| clear_cb.set(clear_cb.get() + 1)),
+                reload_page: Rc::new(move |_| reload_cb.set(reload_cb.get() + 1)),
+                dismiss: Rc::new(|_| {}),
+                shortcut: Rc::new(|_, _| {}),
+            },
+        )
+    });
+    vcx.simulate_resize(size(px(w), px(h)));
+    vcx.run_until_parked();
+
+    click_selector(vcx, "site-info-perm-toggle-Camera");
+    assert_eq!(
+        *toggled.borrow(),
+        vec![(SitePermission::Camera, PermissionDecision::Block)]
+    );
+
+    click_selector(vcx, "site-info-perm-reset-Camera");
+    assert_eq!(*reset_perms.borrow(), vec![SitePermission::Camera]);
+
+    click_selector(vcx, "site-info-clear-cookies-btn");
+    assert_eq!(cookies_cleared.get(), 1);
+
+    let clear_bounds = vcx
+        .debug_bounds("site-info-clear-cookies-btn")
+        .expect("clear cookies button must be laid out");
+    let reload_bounds = vcx
+        .debug_bounds("site-info-reload-btn")
+        .expect("reload banner button must be laid out");
+    assert!(
+        reload_bounds.origin.y > clear_bounds.origin.y,
+        "reload banner must appear below the cookies section"
+    );
+
+    // Terminal action (open certificate) fires once and ignores subsequent clicks.
+    click_selector(vcx, "site-info-cert-btn");
+    assert_eq!(cert_opened.get(), 1);
+    click_selector(vcx, "site-info-open-settings-btn");
+    assert_eq!(
+        settings_opened.get(),
+        0,
+        "terminal action must block follow-up clicks"
+    );
+    click_selector(vcx, "site-info-reload-btn");
+    assert_eq!(reloaded.get(), 0);
+}
+
+#[gpui::test]
+fn certificate_modal_copy_and_close_work(cx: &mut TestAppContext) {
+    use super::{CERT_MODAL_HEIGHT_PX, CERT_MODAL_WIDTH_PX, CertificateModalView};
+    use vetra_core::{CertErrorKind, CertificateInfo, TlsVersion};
+
+    let closed = Rc::new(Cell::new(0usize));
+    let closed_cb = closed.clone();
+    let sha256 = "BC:7A:D1:E9:8A:4B:63:BE:DE:11:E2:9A:F3:93:AC:61:67:1E:F2:87:6B:14:1E:31:96:63:FD:82:9B:31:78:30";
+    let cert = CertificateInfo {
+        subject_common_name: "example.com".to_string(),
+        subject_organization: "Example Inc".to_string(),
+        issuer_common_name: "Example CA".to_string(),
+        issuer_organization: "Example Trust".to_string(),
+        valid_from_unix_secs: Some(1_760_000_000),
+        valid_to_unix_secs: Some(1_790_000_000),
+        serial_number_hex: "00:87:58:CC:C4:DA:0A:09:F8:0E:E1:57:0B:3C:6B:C8:07".to_string(),
+        sha256_fingerprint_hex: sha256.to_string(),
+        tls_version: TlsVersion::Tls1_3,
+        cert_error: CertErrorKind::None,
+    };
+
+    let (_view, vcx) = cx.add_window_view(move |window, cx| {
+        CertificateModalView::new(
+            &UiPalette::dark(),
+            Language::English,
+            "example.com",
+            cert,
+            true,
+            Rc::new(move |_| closed_cb.set(closed_cb.get() + 1)),
+            window,
+            cx,
+        )
+    });
+    vcx.simulate_resize(size(px(CERT_MODAL_WIDTH_PX), px(CERT_MODAL_HEIGHT_PX)));
+    vcx.run_until_parked();
+
+    click_selector(vcx, "cert-modal-copy-sha256");
+    let copied = vcx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied.as_deref(), Some(sha256));
+
+    // Selecting a certificate field (e.g. issuer organization) and pressing Ctrl+C copies it.
+    let org_bounds = vcx
+        .debug_bounds("cert-modal-issuer-org")
+        .expect("issuer org value must be laid out");
+    let org_pt = org_bounds.center();
+    vcx.simulate_mouse_down(org_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(org_pt, MouseButton::Left, Modifiers::none());
+    vcx.simulate_keystrokes("ctrl-a");
+    vcx.simulate_keystrokes("ctrl-c");
+    vcx.run_until_parked();
+    let copied_org = vcx.read_from_clipboard().and_then(|c| c.text());
+    assert_eq!(copied_org.as_deref(), Some("Example Trust"));
+
+    let close_bounds = vcx
+        .debug_bounds("cert-modal-close-btn")
+        .expect("close button must be laid out");
+    let bottom_clearance = CERT_MODAL_HEIGHT_PX - f32::from(close_bounds.bottom());
+    assert!(
+        bottom_clearance >= 16.0,
+        "certificate modal close button needs full bottom padding (got {bottom_clearance:.1}px)"
+    );
+
+    click_selector(vcx, "cert-modal-close-btn");
+    assert_eq!(closed.get(), 1);
+    click_selector(vcx, "cert-modal-close-btn");
+    assert_eq!(closed.get(), 1, "close button must dispatch once");
+}

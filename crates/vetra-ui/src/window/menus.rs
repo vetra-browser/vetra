@@ -146,6 +146,7 @@ impl VetraWindow {
             || self.is_address_suggestions_open(cx)
             || self.is_blocked_popups_open(cx)
             || self.is_page_zoom_popup_open(cx)
+            || self.is_site_info_popup_open(cx)
     }
 
     pub(super) fn close_menu_popup(&mut self, immediate: bool, cx: &mut Context<Self>) {
@@ -437,6 +438,7 @@ impl VetraWindow {
         self.close_address_suggestions(immediate, cx);
         self.close_blocked_popups_popup(immediate, cx);
         self.close_page_zoom_popup(immediate, cx);
+        self.close_site_info_popup(immediate, cx);
         self.close_chrome_tooltip(immediate, cx);
     }
 
@@ -458,6 +460,9 @@ impl VetraWindow {
         }
         if self.is_page_zoom_popup_open(cx) {
             self.page_zoom.closed_at = Some(now);
+        }
+        if self.is_site_info_popup_open(cx) {
+            self.site_info.closed_at = Some(now);
         }
         if let Some((panel, index, _)) = self.widget_popover.target
             && self.is_widget_popover_open(cx)
