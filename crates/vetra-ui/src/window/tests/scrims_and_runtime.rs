@@ -1719,8 +1719,8 @@ fn toolbar_context_menu_and_popover_heights_scale_with_widget_options() {
     use vetra_core::ToolbarItem;
 
     // Toolbar context menu heights:
-    // - Normal mode on ordinary button or empty bar -> 1 item ("Customize toolbar" / "Done"), 0 dividers.
-    // - Normal mode on Reload button -> 2 items ("Reload without cache", "Customize toolbar"), 1 divider.
+    // - Normal mode on ordinary button or empty bar -> 1 item ("Customize interface" / "Done"), 0 dividers.
+    // - Normal mode on Reload button -> 2 items ("Reload without cache", "Customize interface"), 1 divider.
     assert_eq!(
         toolbar_context_menu_height(false, false, false),
         menu_popup_height(1, 0)
