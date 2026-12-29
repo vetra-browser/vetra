@@ -1,69 +1,256 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+struct CustomizeParentViewport {
+    hwnd_raw: usize,
+    bounds: Bounds<Pixels>,
+    viewport: gpui::Size<Pixels>,
+    scale: f32,
+    client_origin_px: (i32, i32),
+    chrome_bottom: f32,
+    scrim_bottom_top: Option<f32>,
+    real_bottom_top: Option<f32>,
+    is_fullscreen: bool,
+}
+
+struct CustomizeBarSpawnSpec {
+    parent_hwnd_raw: usize,
+    parent_scale: f32,
+    popup_bounds: Bounds<Pixels>,
+    target_px: (i32, i32),
+    bar_size: (f32, f32),
+    scrim_geom: ModalScrimGeometry,
+    needs_scroll: bool,
+    available_items: Vec<ToolbarItem>,
+    menu_icon: MenuButtonIconConfig,
+}
+
+struct SpawnedCustomizeBarActivation {
+    handle: WindowHandle<CustomizeToolbarBarView>,
+    popup_hwnd: usize,
+    parent_hwnd_raw: usize,
+    scale_factor: f32,
+    target_px: (i32, i32),
+    bar_size: (f32, f32),
+    scrim_hwnd: usize,
+    scrim_geom: ModalScrimGeometry,
+    animations_enabled: bool,
+    bg_test: bool,
+}
+
+struct CustomizeBarViewInit {
+    palette: UiPalette,
+    language: Language,
+    is_default_order: bool,
+    needs_scroll: bool,
+    available_items: Vec<ToolbarItem>,
+    menu_icon: MenuButtonIconConfig,
+    callbacks: CustomizeToolbarBarCallbacks,
+}
+
 impl VetraWindow {
-    pub(super) fn close_customize_toolbar_bar(&mut self, cx: &mut Context<Self>) {
+    fn take_closing_customize_bar_parts(
+        &mut self,
+    ) -> (Option<WindowHandle<CustomizeToolbarBarView>>, usize) {
+        let win = self.toolbar.closing_bar_window.take();
+        self.toolbar.closing_bar_hwnd = 0;
+        let scrim = self
+            .toolbar
+            .closing_scrim_cell
+            .take()
+            .map_or(0, |c| c.replace(0));
+        (win, scrim)
+    }
+
+    fn finish_closing_customize_bar_immediately(&mut self, cx: &mut Context<Self>) {
+        let (closing_win, closing_scrim) = self.take_closing_customize_bar_parts();
+        if let Some(handle) = closing_win {
+            let _ = handle.update(cx, |view, win, _| {
+                view.disarm_exit_callback();
+                remove_gpui_window_cleanly(win);
+            });
+        }
+        if closing_scrim != 0 {
+            cx.foreground_executor()
+                .spawn(async move {
+                    destroy_dimming_scrim_hwnd(closing_scrim);
+                })
+                .detach();
+        }
+    }
+
+    fn reset_active_customize_bar_tracking(&mut self) {
         self.toolbar.bar_opening = false;
+        self.toolbar.bar_open_gen = self.toolbar.bar_open_gen.wrapping_add(1);
         self.toolbar.bar_hwnd = 0;
         self.toolbar.bar_last_anchor = None;
         self.toolbar.last_parent_geom = None;
         self.toolbar.scrim_last_rect = None;
+        self.toolbar.bar_height_spring = gpui::SpringState {
+            position: 0.0,
+            velocity: 0.0,
+        };
+        self.toolbar.bar_height_target = 0.0;
+        self.toolbar.bar_height_animating = false;
+        self.toolbar.bar_height_updated_at = None;
+        self.toolbar.bar_last_vp_bits = None;
+        clear_staged_customize_overlay_sync(self.window_hwnd.load(Ordering::Relaxed));
+    }
+
+    pub(super) fn close_customize_toolbar_bar(&mut self, cx: &mut Context<Self>) {
+        self.reset_active_customize_bar_tracking();
         self.close_drag_ghost(cx);
-        let scrim = std::mem::take(&mut self.toolbar.scrim_hwnd);
-        destroy_dimming_scrim_hwnd(scrim);
-        if let Some(existing) = self.toolbar.bar_window.take() {
-            let _ = existing.update(cx, |_, win, _| {
+        let active_scrim = std::mem::take(&mut self.toolbar.scrim_hwnd);
+        let active_win = self.toolbar.bar_window.take();
+        let (closing_win, closing_scrim) = self.take_closing_customize_bar_parts();
+        destroy_dimming_scrim_hwnd(active_scrim);
+        destroy_dimming_scrim_hwnd(closing_scrim);
+        if let Some(existing) = active_win {
+            let _ = existing.update(cx, |view, win, _| {
+                view.disarm_exit_callback();
+                remove_gpui_window_cleanly(win);
+            });
+        }
+        if let Some(closing) = closing_win {
+            let _ = closing.update(cx, |view, win, _| {
+                view.disarm_exit_callback();
                 remove_gpui_window_cleanly(win);
             });
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "scrim sync helper receives parent bounds, viewport, scale, and fullscreen state"
-    )]
-    fn sync_customize_toolbar_scrim(
-        &mut self,
-        parent_hwnd_raw: usize,
-        parent_bounds: Bounds<Pixels>,
-        parent_vp: gpui::Size<Pixels>,
-        parent_scale: f32,
-        top_chrome_bottom: f32,
-        bottom_chrome_top: Option<f32>,
-        is_fs: bool,
-        bg_test: bool,
-    ) -> bool {
-        let vp_w = f32::from(parent_vp.width);
-        let vp_h = f32::from(parent_vp.height);
-        let (client_left_px, client_top_px) =
-            client_point_to_screen_px(parent_hwnd_raw, 0.0, 0.0, parent_scale).unwrap_or_else(
+    pub(super) fn dismiss_customize_toolbar_bar(&mut self, cx: &mut Context<Self>) {
+        let closing_hwnd = self.toolbar.bar_hwnd;
+        self.reset_active_customize_bar_tracking();
+        self.close_drag_ghost(cx);
+        let scrim = std::mem::take(&mut self.toolbar.scrim_hwnd);
+        let Some(bar_handle) = self.toolbar.bar_window.take() else {
+            if scrim != 0 {
+                cx.foreground_executor()
+                    .spawn(async move {
+                        destroy_dimming_scrim_hwnd(scrim);
+                    })
+                    .detach();
+            }
+            return;
+        };
+
+        let (prev_closing_win, prev_closing_scrim) = self.take_closing_customize_bar_parts();
+        if let Some(prev) = prev_closing_win {
+            let _ = prev.update(cx, |view, win, _| {
+                view.disarm_exit_callback();
+                remove_gpui_window_cleanly(win);
+            });
+        }
+
+        let should_animate = self.settings.animations && !is_background_test_mode();
+        if !should_animate {
+            cx.foreground_executor()
+                .spawn(async move {
+                    destroy_dimming_scrim_hwnd(prev_closing_scrim);
+                    destroy_dimming_scrim_hwnd(scrim);
+                })
+                .detach();
+            let _ = bar_handle.update(cx, |view, win, _| {
+                view.disarm_exit_callback();
+                remove_gpui_window_cleanly(win);
+            });
+            return;
+        }
+
+        let scrim_cell = Rc::new(Cell::new(scrim));
+        let scrim_for_done = scrim_cell.clone();
+        let weak_this = cx.entity().downgrade();
+        let handle_for_done = bar_handle;
+        let on_done: Rc<dyn Fn(&mut App)> = Rc::new(move |app: &mut App| {
+            let finished_scrim = scrim_for_done.replace(0);
+            let weak = weak_this.clone();
+            app.spawn(async move |cx| {
+                destroy_dimming_scrim_hwnd(finished_scrim);
+                let _ = handle_for_done.update(cx, |_, win, _| {
+                    remove_gpui_window_cleanly(win);
+                });
+                let _ = weak.update(cx, |this, _| {
+                    if this
+                        .toolbar
+                        .closing_scrim_cell
+                        .as_ref()
+                        .is_some_and(|c| c.get() == 0)
+                    {
+                        this.toolbar.closing_scrim_cell = None;
+                        this.toolbar.closing_bar_window = None;
+                        this.toolbar.closing_bar_hwnd = 0;
+                    }
+                });
+            })
+            .detach();
+        });
+
+        self.toolbar.closing_bar_window = Some(bar_handle);
+        self.toolbar.closing_bar_hwnd = closing_hwnd;
+        self.toolbar.closing_scrim_cell = Some(scrim_cell);
+        self.bump_animation_pacing();
+
+        cx.spawn(async move |_this, cx| {
+            destroy_dimming_scrim_hwnd(prev_closing_scrim);
+            let _ = bar_handle.update(cx, |view, win, cx| {
+                view.begin_exit(scrim, on_done, cx);
+                win.refresh();
+            });
+        })
+        .detach();
+    }
+
+    fn sample_customize_parent_viewport(&self, window: &Window) -> CustomizeParentViewport {
+        let bounds = window.bounds();
+        let scale = window.scale_factor();
+        let hwnd_raw = self.cached_or_raw_window_hwnd(window);
+        let viewport = query_hwnd_client_logical_size(hwnd_raw, scale)
+            .unwrap_or_else(|| window.viewport_size());
+        let client_origin_px =
+            client_point_to_screen_px(hwnd_raw, 0.0, 0.0, scale).unwrap_or_else(|| {
+                (
+                    vetra_core::num::f32_to_i32((f32::from(bounds.origin.x) * scale).round()),
+                    vetra_core::num::f32_to_i32((f32::from(bounds.origin.y) * scale).round()),
+                )
+            });
+        CustomizeParentViewport {
+            hwnd_raw,
+            bounds,
+            viewport,
+            scale,
+            client_origin_px,
+            chrome_bottom: self.effective_chrome_bottom_y(),
+            scrim_bottom_top: *self.chrome_metrics.bottom_chrome_top_y.borrow(),
+            real_bottom_top: *self.chrome_metrics.real_bottom_chrome_top_y.borrow(),
+            is_fullscreen: self.is_fullscreen() || window.is_fullscreen(),
+        }
+    }
+
+    fn compute_customize_toolbar_scrim_geometry(
+        &self,
+        vp: &CustomizeParentViewport,
+    ) -> ModalScrimGeometry {
+        let vp_w = f32::from(vp.viewport.width);
+        let vp_h = f32::from(vp.viewport.height);
+        let (client_left_px, client_top_px) = vp.client_origin_px;
+        let (_, scrim_top_y_px) =
+            client_point_to_screen_px(vp.hwnd_raw, 0.0, vp.chrome_bottom, vp.scale).unwrap_or_else(
                 || {
                     (
+                        client_left_px,
                         vetra_core::num::f32_to_i32(
-                            (f32::from(parent_bounds.origin.x) * parent_scale).round(),
-                        ),
-                        vetra_core::num::f32_to_i32(
-                            (f32::from(parent_bounds.origin.y) * parent_scale).round(),
+                            (f32::from(vp.bounds.origin.y + px(vp.chrome_bottom)) * vp.scale)
+                                .round(),
                         ),
                     )
                 },
             );
-        let (_, scrim_top_y_px) =
-            client_point_to_screen_px(parent_hwnd_raw, 0.0, top_chrome_bottom, parent_scale)
-                .unwrap_or_else(|| {
-                    (
-                        client_left_px,
-                        vetra_core::num::f32_to_i32(
-                            (f32::from(parent_bounds.origin.y + px(top_chrome_bottom))
-                                * parent_scale)
-                                .round(),
-                        ),
-                    )
-                });
-        let scrim_bottom_y_px = bottom_chrome_top.map(|bottom_top| {
-            client_point_to_screen_px(parent_hwnd_raw, 0.0, bottom_top, parent_scale).map_or_else(
+        let scrim_bottom_y_px = vp.scrim_bottom_top.map(|bottom_top| {
+            client_point_to_screen_px(vp.hwnd_raw, 0.0, bottom_top, vp.scale).map_or_else(
                 || {
                     vetra_core::num::f32_to_i32(
-                        (f32::from(parent_bounds.origin.y + px(bottom_top)) * parent_scale).round(),
+                        (f32::from(vp.bounds.origin.y + px(bottom_top)) * vp.scale).round(),
                     )
                 },
                 |(_, y)| y,
@@ -72,31 +259,100 @@ impl VetraWindow {
         let fallback_full_rect = fullscreen_anim::PhysicalRect {
             left: client_left_px,
             top: client_top_px,
-            width: vetra_core::num::f32_to_i32((vp_w * parent_scale).round().max(1.0)),
-            height: vetra_core::num::f32_to_i32((vp_h * parent_scale).round().max(1.0)),
+            width: vetra_core::num::f32_to_i32((vp_w * vp.scale).round().max(1.0)),
+            height: vetra_core::num::f32_to_i32((vp_h * vp.scale).round().max(1.0)),
         };
         let full_scrim_geom = query_modal_scrim_geometry(
-            parent_hwnd_raw,
+            vp.hwnd_raw,
             fallback_full_rect,
-            parent_scale,
+            vp.scale,
             self.startup_system_window_frame,
-            is_fs,
+            vp.is_fullscreen,
         );
-        let scrim_geom =
-            compute_customize_scrim_geometry(full_scrim_geom, scrim_top_y_px, scrim_bottom_y_px);
-        let scrim_created = self.toolbar.scrim_hwnd == 0;
-        let scrim_hwnd = ensure_dimming_scrim_hwnd(
-            self.toolbar.scrim_hwnd,
-            parent_hwnd_raw,
-            DimmingScrimInput::Block,
-        );
-        self.toolbar.scrim_hwnd = scrim_hwnd;
-        let scrim_moved = scrim_created || self.toolbar.scrim_last_rect != Some(scrim_geom);
-        if scrim_moved {
-            self.toolbar.scrim_last_rect = Some(scrim_geom);
-            present_dimming_scrim_hwnd(scrim_hwnd, scrim_geom, CUSTOMIZE_SCRIM_ALPHA, bg_test);
+        compute_customize_scrim_geometry(full_scrim_geom, scrim_top_y_px, scrim_bottom_y_px)
+    }
+
+    fn schedule_customize_overlay_flush(&self, cx: &Context<Self>) {
+        if self.toolbar.overlay_sync_scheduled.replace(true) {
+            return;
         }
-        scrim_moved
+        let flag = self.toolbar.overlay_sync_scheduled.clone();
+        cx.foreground_executor()
+            .spawn(async move {
+                flag.set(false);
+                flush_staged_customize_overlay_syncs();
+            })
+            .detach();
+    }
+
+    fn step_customize_bar_height(
+        &mut self,
+        target_height: f32,
+        vp_bits: (u32, u32),
+        reduce_motion: bool,
+        bg_test: bool,
+    ) -> f32 {
+        let vp_changed = self.toolbar.bar_last_vp_bits != Some(vp_bits);
+        self.toolbar.bar_last_vp_bits = Some(vp_bits);
+        if self.toolbar.bar_height_target <= 0.0 || vp_changed || reduce_motion || bg_test {
+            self.toolbar.bar_height_spring = gpui::SpringState {
+                position: target_height,
+                velocity: 0.0,
+            };
+            self.toolbar.bar_height_target = target_height;
+            self.toolbar.bar_height_animating = false;
+            self.toolbar.bar_height_updated_at = None;
+            return target_height;
+        }
+        let now = Instant::now();
+        let cfg = crate::motion::spatial_fast_spring();
+        if (self.toolbar.bar_height_target - target_height).abs() > 0.25 {
+            self.toolbar.bar_height_target = target_height;
+            if !self.toolbar.bar_height_animating {
+                self.toolbar.bar_height_updated_at = Some(now);
+            }
+            self.toolbar.bar_height_animating = true;
+        }
+        if !self.toolbar.bar_height_animating {
+            self.toolbar.bar_height_spring.position = target_height;
+            return target_height;
+        }
+        let dt = self
+            .toolbar
+            .bar_height_updated_at
+            .map_or(1.0 / 60.0, |prev| {
+                now.saturating_duration_since(prev).as_secs_f32().min(0.05)
+            });
+        self.toolbar.bar_height_updated_at = Some(now);
+        if dt > 0.0 {
+            self.toolbar.bar_height_spring =
+                cfg.step(self.toolbar.bar_height_spring, target_height, dt);
+        }
+        if cfg.is_settled(self.toolbar.bar_height_spring, target_height, 0.35) {
+            self.toolbar.bar_height_spring = gpui::SpringState {
+                position: target_height,
+                velocity: 0.0,
+            };
+            self.toolbar.bar_height_animating = false;
+            self.toolbar.bar_height_updated_at = None;
+        }
+        self.toolbar.bar_height_spring.position
+    }
+
+    pub(super) fn effective_customize_palette_items(
+        &self,
+    ) -> (Vec<ToolbarItem>, Option<ToolbarItem>) {
+        let active_drag_item = self
+            .toolbar
+            .palette_drag
+            .filter(|d| d.dragging)
+            .map(|d| d.item);
+        let items = available_palette_items_with_active_drag(
+            &self.settings.panels,
+            !self.startup_system_window_frame,
+            active_drag_item,
+        );
+        (items, active_drag_item)
     }
 
     fn cached_or_raw_window_hwnd(&self, window: &Window) -> usize {
@@ -118,6 +374,52 @@ impl VetraWindow {
         }
     }
 
+    fn resolve_customize_bar_geometry_change(
+        &mut self,
+        vp: &CustomizeParentViewport,
+        item_count: usize,
+        reduce_motion: bool,
+        bg_test: bool,
+    ) -> Option<(CustomizePaletteLayout, f32, f32)> {
+        let vp_w = f32::from(vp.viewport.width);
+        let vp_h = f32::from(vp.viewport.height);
+        let avail_band_h = (vp
+            .real_bottom_top
+            .unwrap_or(vp_h)
+            .clamp(vp.chrome_bottom, vp_h)
+            - vp.chrome_bottom)
+            .max(120.0);
+        let palette_layout = compute_customize_palette_layout(item_count, vp_w, avail_band_h);
+        let bar_width = palette_layout.width_px;
+        let bar_height = self.step_customize_bar_height(
+            palette_layout.height_px,
+            (vp_w.to_bits(), vp_h.to_bits()),
+            reduce_motion,
+            bg_test,
+        );
+        let geom_key = CustomizeParentGeometryKey::new(
+            vp.client_origin_px,
+            vp.viewport,
+            vp.scale,
+            vp.chrome_bottom,
+            vp.scrim_bottom_top.unwrap_or(-1.0),
+            vp.real_bottom_top.unwrap_or(-1.0),
+            bar_width,
+            bar_height,
+            palette_layout.needs_scroll,
+            vp.is_fullscreen,
+        );
+        if self.toolbar.bar_window.is_some()
+            && self.toolbar.scrim_hwnd != 0
+            && !self.toolbar.bar_height_animating
+            && self.toolbar.last_parent_geom == Some(geom_key)
+        {
+            return None;
+        }
+        self.toolbar.last_parent_geom = Some(geom_key);
+        Some((palette_layout, bar_width, bar_height))
+    }
+
     pub(super) fn sync_customize_toolbar_bar_window(
         &mut self,
         window: &mut Window,
@@ -128,76 +430,60 @@ impl VetraWindow {
                 || self.toolbar.bar_opening
                 || self.toolbar.scrim_hwnd != 0
             {
-                self.close_customize_toolbar_bar(cx);
+                self.dismiss_customize_toolbar_bar(cx);
             }
             return;
         }
-
-        let parent_bounds = window.bounds();
-        let parent_scale = window.scale_factor();
-        let parent_hwnd_raw = self.cached_or_raw_window_hwnd(window);
-        let chrome_bottom = self.effective_chrome_bottom_y();
-        let bottom_chrome_top = *self.chrome_metrics.bottom_chrome_top_y.borrow();
-        let available_items =
-            available_palette_items(&self.settings.panels, !self.startup_system_window_frame);
-        let menu_icon = MenuButtonIconConfig::from_settings(&self.settings);
-        let bar_width = CUSTOMIZE_TOOLBAR_PALETTE_WIDTH;
-        let bar_height = compute_customize_palette_height(available_items.len(), menu_icon);
-        let parent_vp = window.viewport_size();
-        let is_fs = self.is_fullscreen() || window.is_fullscreen();
-        let geom_key = CustomizeParentGeometryKey::new(
-            parent_bounds,
-            parent_vp,
-            parent_scale,
-            chrome_bottom,
-            bottom_chrome_top.unwrap_or(-1.0),
-            bar_height,
-            is_fs,
-        );
-        if self.toolbar.bar_window.is_some()
-            && self.toolbar.scrim_hwnd != 0
-            && self.toolbar.last_parent_geom == Some(geom_key)
-        {
+        if self.toolbar.closing_bar_window.is_some() {
+            self.finish_closing_customize_bar_immediately(cx);
+        }
+        if self.toolbar.bar_window.is_none() && self.toolbar.bar_opening {
             return;
         }
-        self.toolbar.last_parent_geom = Some(geom_key);
-        let bg_test = is_background_test_mode();
-        let scrim_moved = self.sync_customize_toolbar_scrim(
-            parent_hwnd_raw,
-            parent_bounds,
-            parent_vp,
-            parent_scale,
-            chrome_bottom,
-            bottom_chrome_top,
-            is_fs,
-            bg_test,
-        );
 
+        let vp = self.sample_customize_parent_viewport(window);
+        let (available_items, _) = self.effective_customize_palette_items();
+        let bg_test = is_background_test_mode();
+        let Some((palette_layout, bar_width, bar_height)) = self
+            .resolve_customize_bar_geometry_change(
+                &vp,
+                available_items.len(),
+                cx.reduce_motion(),
+                bg_test,
+            )
+        else {
+            return;
+        };
+
+        let scrim_geom = self.compute_customize_toolbar_scrim_geometry(&vp);
         let bar_anchor = Self::compute_customize_bar_anchor(
-            parent_hwnd_raw,
-            parent_bounds,
-            parent_vp,
-            parent_scale,
-            chrome_bottom,
-            bottom_chrome_top,
+            vp.hwnd_raw,
+            vp.bounds,
+            vp.viewport,
+            vp.scale,
+            vp.chrome_bottom,
+            vp.real_bottom_top,
             bar_width,
             bar_height,
         );
-        let area_bounds = window.display(cx).map_or(parent_bounds, |d| d.bounds());
-        self.widget_popover.last_parent_context = Some((parent_bounds, area_bounds, parent_scale));
+        let area_bounds = window.display(cx).map_or(vp.bounds, |d| d.bounds());
+        self.widget_popover.last_parent_context = Some((vp.bounds, area_bounds, vp.scale));
         if let Some((panel, index)) = self.widget_popover.pending_open_target.take() {
             self.open_toolbar_widget_popover(panel, index, Some(window), cx);
         }
 
         if let Some(existing) = self.toolbar.bar_window {
+            let _ = existing.update(cx, |view, _win, cx| {
+                view.set_needs_scroll(palette_layout.needs_scroll, cx);
+            });
             self.reposition_existing_customize_bar(
                 existing,
-                parent_hwnd_raw,
-                parent_scale,
+                vp.hwnd_raw,
+                vp.scale,
                 bar_anchor.target_px,
-                (bar_width, bar_height),
+                bar_anchor.clamped_size,
                 bar_anchor.anchor,
-                scrim_moved,
+                scrim_geom,
                 bg_test,
                 cx,
             );
@@ -206,16 +492,26 @@ impl VetraWindow {
         if self.toolbar.bar_opening {
             return;
         }
+        let popup_bounds = bounds(
+            point(
+                vp.bounds.origin.x + px(bar_anchor.local_origin.0),
+                vp.bounds.origin.y + px(bar_anchor.local_origin.1),
+            ),
+            size(px(bar_anchor.clamped_size.0), px(bar_anchor.clamped_size.1)),
+        );
+        self.toolbar.bar_last_anchor = Some(bar_anchor.anchor);
         self.spawn_customize_toolbar_bar_window(
-            parent_bounds,
-            parent_hwnd_raw,
-            parent_scale,
-            bar_anchor.local_origin,
-            bar_anchor.target_px,
-            (bar_width, bar_height),
-            bar_anchor.anchor,
-            available_items,
-            menu_icon,
+            CustomizeBarSpawnSpec {
+                parent_hwnd_raw: vp.hwnd_raw,
+                parent_scale: vp.scale,
+                popup_bounds,
+                target_px: bar_anchor.target_px,
+                bar_size: bar_anchor.clamped_size,
+                scrim_geom,
+                needs_scroll: palette_layout.needs_scroll,
+                available_items,
+                menu_icon: MenuButtonIconConfig::from_settings(&self.settings),
+            },
             window,
             cx,
         );
@@ -225,7 +521,7 @@ impl VetraWindow {
         clippy::too_many_arguments,
         reason = "computes centered floating palette anchor between top and bottom chrome bands"
     )]
-    fn compute_customize_bar_anchor(
+    pub(in crate::window) fn compute_customize_bar_anchor(
         parent_hwnd_raw: usize,
         parent_bounds: Bounds<Pixels>,
         parent_vp: gpui::Size<Pixels>,
@@ -237,10 +533,18 @@ impl VetraWindow {
     ) -> CustomizeBarAnchor {
         let vp_w = f32::from(parent_vp.width);
         let vp_h = f32::from(parent_vp.height);
-        let local_x = ((vp_w - bar_width) * 0.5).max(8.0);
+        let max_w = (vp_w - 16.0).max(160.0);
+        let clamped_w = bar_width.min(max_w);
         let band_bottom = bottom_chrome_top.unwrap_or(vp_h).clamp(chrome_bottom, vp_h);
-        let avail_h = (band_bottom - chrome_bottom).max(bar_height);
-        let local_y = (chrome_bottom + (avail_h - bar_height) * 0.5).max(chrome_bottom + 8.0);
+        let band_h = (band_bottom - chrome_bottom).max(16.0);
+        let max_h = (band_h - 16.0).max(96.0).min(band_h);
+        let clamped_h = bar_height.min(max_h);
+        let local_x = ((vp_w - clamped_w) * 0.5)
+            .max(8.0)
+            .min((vp_w - clamped_w - 8.0).max(0.0));
+        let local_y = (chrome_bottom + (band_h - clamped_h) * 0.5)
+            .max(chrome_bottom + 8.0)
+            .min((band_bottom - clamped_h - 8.0).max(chrome_bottom));
         let (target_left_px, target_top_px) =
             client_point_to_screen_px(parent_hwnd_raw, local_x, local_y, parent_scale)
                 .unwrap_or_else(|| {
@@ -258,12 +562,13 @@ impl VetraWindow {
         let anchor = (
             target_left_px,
             target_top_px,
-            vetra_core::num::f32_to_i32(bar_width.round()),
-            vetra_core::num::f32_to_i32(bar_height.round()),
+            vetra_core::num::f32_to_i32(clamped_w.round()),
+            vetra_core::num::f32_to_i32(clamped_h.round()),
             parent_scale,
         );
         CustomizeBarAnchor {
             local_origin: (local_x, local_y),
+            clamped_size: (clamped_w, clamped_h),
             target_px: (target_left_px, target_top_px),
             anchor,
         }
@@ -271,7 +576,7 @@ impl VetraWindow {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "forwards precomputed parent HWND, geometry, and anchor tuple for floating panel reposition"
+        reason = "stages coalesced off-borrow HWND move/resize and scrim update for floating palette"
     )]
     fn reposition_existing_customize_bar(
         &mut self,
@@ -281,39 +586,58 @@ impl VetraWindow {
         target_px: (i32, i32),
         bar_size: (f32, f32),
         anchor: (i32, i32, i32, i32, f32),
-        scrim_moved: bool,
+        scrim_geom: ModalScrimGeometry,
         bg_test: bool,
         cx: &mut Context<Self>,
     ) {
         if self.close_confirm.window.is_some() || self.close_confirm.opening {
             return;
         }
-        if scrim_moved || self.toolbar.bar_last_anchor != Some(anchor) {
-            self.toolbar.bar_last_anchor = Some(anchor);
-            let (target_left_px, target_top_px) = target_px;
-            let (bar_width, bar_height) = bar_size;
-            cx.spawn(async move |_this, cx| {
-                let (popup_hwnd, sf) = existing
-                    .update(cx, |_, win, _| {
-                        (raw_window_hwnd_usize(win), win.scale_factor())
-                    })
-                    .unwrap_or((0, parent_scale));
-                configure_owned_floating_panel_hwnd(
-                    popup_hwnd,
-                    parent_hwnd_raw,
-                    target_left_px,
-                    target_top_px,
-                    bar_width,
-                    bar_height,
-                    sf,
-                    bg_test,
-                );
-                let _ = existing.update(cx, |_, win, cx| {
-                    win.refresh();
-                    cx.notify();
-                });
-            })
-            .detach();
+        let scrim_moved =
+            self.toolbar.scrim_hwnd == 0 || self.toolbar.scrim_last_rect != Some(scrim_geom);
+        let anchor_changed = self.toolbar.bar_last_anchor != Some(anchor);
+        if !scrim_moved && !anchor_changed {
+            return;
+        }
+        if self.toolbar.scrim_hwnd == 0 {
+            self.toolbar.scrim_hwnd =
+                ensure_dimming_scrim_hwnd(0, parent_hwnd_raw, DimmingScrimInput::Block);
+        }
+        let sf = if parent_scale.is_finite() && parent_scale > 0.01 {
+            parent_scale
+        } else {
+            1.0
+        };
+        let size_changed = self.toolbar.bar_last_anchor.is_none_or(|prev| {
+            prev.2 != anchor.2 || prev.3 != anchor.3 || (prev.4 - anchor.4).abs() > 0.001
+        });
+        self.toolbar.bar_last_anchor = Some(anchor);
+        let bar_rect_px = anchor_changed.then(|| {
+            let w_px = vetra_core::num::f32_to_i32((bar_size.0 * sf).round().max(1.0));
+            let h_px = vetra_core::num::f32_to_i32((bar_size.1 * sf).round().max(1.0));
+            (target_px.0, target_px.1, w_px, h_px)
+        });
+        let scrim_factor = existing
+            .read_with(cx, |view, _| view.current_scrim_factor())
+            .unwrap_or(255);
+        let scrim_update = scrim_moved.then(|| {
+            self.toolbar.scrim_last_rect = Some(scrim_geom);
+            (scrim_geom, CUSTOMIZE_SCRIM_ALPHA, scrim_factor)
+        });
+        stage_customize_overlay_sync(StagedCustomizeOverlaySync {
+            owner_hwnd_raw: parent_hwnd_raw,
+            bar_hwnd_raw: self.toolbar.bar_hwnd,
+            bar_rect_px,
+            scrim_hwnd_raw: self.toolbar.scrim_hwnd,
+            scrim_update,
+            background_test: bg_test,
+        });
+        self.schedule_customize_overlay_flush(cx);
+        if size_changed {
+            let _ = existing.update(cx, |_, win, cx| {
+                win.refresh();
+                cx.notify();
+            });
         }
     }
 
@@ -385,76 +709,160 @@ impl VetraWindow {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "spawns customize toolbar palette window with precomputed geometry and items"
-    )]
+    fn activate_spawned_customize_bar_window(
+        act: &SpawnedCustomizeBarActivation,
+        open_task_cx: &gpui::AsyncApp,
+    ) {
+        configure_owned_floating_panel_hwnd_hidden(
+            act.popup_hwnd,
+            act.parent_hwnd_raw,
+            act.target_px.0,
+            act.target_px.1,
+            act.bar_size.0,
+            act.bar_size.1,
+            act.scale_factor,
+            act.bg_test,
+        );
+        let initial_factor = if act.animations_enabled && !act.bg_test {
+            0
+        } else {
+            255
+        };
+        present_dimming_scrim_hwnd_below(
+            act.scrim_hwnd,
+            act.popup_hwnd,
+            act.scrim_geom,
+            CUSTOMIZE_SCRIM_ALPHA,
+            initial_factor,
+            act.bg_test,
+        );
+        let handle = act.handle;
+        let animations_enabled = act.animations_enabled;
+        let popup_hwnd = act.popup_hwnd;
+        let scrim_hwnd = act.scrim_hwnd;
+        let bg_test = act.bg_test;
+        open_task_cx.update(|app| {
+            let _ = handle.update(app, |view, win, cx| {
+                view.begin_enter(animations_enabled, popup_hwnd, scrim_hwnd, bg_test, cx);
+                win.refresh();
+                cx.notify();
+            });
+        });
+        show_noactivate_popup_hwnd(act.popup_hwnd, false, act.bg_test);
+    }
+
+    fn open_customize_bar_popup_window(
+        open_task_cx: &gpui::AsyncApp,
+        popup_bounds: Bounds<Pixels>,
+        init: CustomizeBarViewInit,
+    ) -> gpui::Task<gpui::Result<WindowHandle<CustomizeToolbarBarView>>> {
+        let CustomizeBarViewInit {
+            palette,
+            language,
+            is_default_order,
+            needs_scroll,
+            available_items,
+            menu_icon,
+            callbacks,
+        } = init;
+        open_task_cx.update(|app| {
+            app.open_window(
+                popup_overlay_window_options(
+                    popup_bounds,
+                    "vetra-customize-toolbar-bar",
+                    false,
+                    None,
+                ),
+                move |win, cx| {
+                    cx.new(|cx| {
+                        let mut view = CustomizeToolbarBarView::new(
+                            &palette,
+                            language,
+                            is_default_order,
+                            available_items,
+                            menu_icon,
+                            callbacks.start_drag,
+                            callbacks.undo,
+                            callbacks.redo,
+                            callbacks.reset,
+                            callbacks.cancel,
+                            callbacks.done,
+                            win,
+                            cx,
+                        );
+                        view.set_needs_scroll(needs_scroll, cx);
+                        view
+                    })
+                },
+            )
+        })
+    }
+
+    fn attach_spawned_customize_bar_handle(
+        &mut self,
+        open_gen: u64,
+        handle: WindowHandle<CustomizeToolbarBarView>,
+        popup_hwnd: usize,
+        parent_hwnd_raw: usize,
+        scrim_geom: ModalScrimGeometry,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        if self.toolbar.bar_open_gen != open_gen || !self.toolbar.customize_active {
+            return None;
+        }
+        self.toolbar.bar_opening = false;
+        self.toolbar.bar_hwnd = popup_hwnd;
+        self.toolbar.bar_window = Some(handle);
+        self.toolbar.last_parent_geom = None;
+        let scrim = ensure_dimming_scrim_hwnd(
+            self.toolbar.scrim_hwnd,
+            parent_hwnd_raw,
+            DimmingScrimInput::Block,
+        );
+        self.toolbar.scrim_hwnd = scrim;
+        self.toolbar.scrim_last_rect = Some(scrim_geom);
+        cx.notify();
+        Some(scrim)
+    }
+
     fn spawn_customize_toolbar_bar_window(
         &mut self,
-        parent_bounds: Bounds<Pixels>,
-        parent_hwnd_raw: usize,
-        parent_scale: f32,
-        local_origin: (f32, f32),
-        target_px: (i32, i32),
-        bar_size: (f32, f32),
-        anchor: (i32, i32, i32, i32, f32),
-        available_items: Vec<ToolbarItem>,
-        menu_icon: MenuButtonIconConfig,
+        spec: CustomizeBarSpawnSpec,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (local_x, local_y) = local_origin;
-        let (target_left_px, target_top_px) = target_px;
-        let (bar_width, bar_height) = bar_size;
+        let CustomizeBarSpawnSpec {
+            parent_hwnd_raw,
+            parent_scale,
+            popup_bounds,
+            target_px,
+            bar_size,
+            scrim_geom,
+            needs_scroll,
+            available_items,
+            menu_icon,
+        } = spec;
         let bg_test = is_background_test_mode();
+        let animations_enabled = self.settings.animations;
         self.focus_handle.focus(window, cx);
         self.toolbar.bar_opening = true;
-        self.toolbar.bar_last_anchor = Some(anchor);
+        self.toolbar.bar_open_gen = self.toolbar.bar_open_gen.wrapping_add(1);
+        let open_gen = self.toolbar.bar_open_gen;
 
-        let popup_bounds = bounds(
-            point(
-                parent_bounds.origin.x + px(local_x),
-                parent_bounds.origin.y + px(local_y),
-            ),
-            size(px(bar_width), px(bar_height)),
-        );
-        let palette = self.ui_palette();
-        let language = self.settings.language;
-        let is_default_order = is_toolbar_layout_default(&self.settings);
-        let callbacks = Self::build_customize_toolbar_bar_callbacks(window, cx);
+        let init = CustomizeBarViewInit {
+            palette: self.ui_palette(),
+            language: self.settings.language,
+            is_default_order: is_toolbar_layout_default(&self.settings),
+            needs_scroll,
+            available_items,
+            menu_icon,
+            callbacks: Self::build_customize_toolbar_bar_callbacks(window, cx),
+        };
 
         let weak_this = cx.entity().downgrade();
         let open_task_cx = cx.to_async();
         cx.spawn(async move |_, _| {
-            let opened = open_task_cx.update(|app| {
-                app.open_window(
-                    popup_overlay_window_options(
-                        popup_bounds,
-                        "vetra-customize-toolbar-bar",
-                        false,
-                        None,
-                    ),
-                    move |win, cx| {
-                        cx.new(|cx| {
-                            CustomizeToolbarBarView::new(
-                                &palette,
-                                language,
-                                is_default_order,
-                                available_items,
-                                menu_icon,
-                                callbacks.start_drag,
-                                callbacks.undo,
-                                callbacks.redo,
-                                callbacks.reset,
-                                callbacks.cancel,
-                                callbacks.done,
-                                win,
-                                cx,
-                            )
-                        })
-                    },
-                )
-            });
+            let opened = Self::open_customize_bar_popup_window(&open_task_cx, popup_bounds, init);
             match opened.await {
                 Ok(handle) => {
                     let (popup_hwnd, sf) = open_task_cx.update(|app| {
@@ -464,36 +872,52 @@ impl VetraWindow {
                             })
                             .unwrap_or((0, parent_scale))
                     });
-                    configure_owned_floating_panel_hwnd(
-                        popup_hwnd,
-                        parent_hwnd_raw,
-                        target_left_px,
-                        target_top_px,
-                        bar_width,
-                        bar_height,
-                        sf,
-                        bg_test,
-                    );
-                    let _ = weak_this.update(&mut open_task_cx.clone(), |view, cx| {
-                        view.toolbar.bar_opening = false;
-                        if view.toolbar.customize_active {
-                            view.toolbar.bar_hwnd = popup_hwnd;
-                            view.toolbar.bar_window = Some(handle);
-                            let _ = handle.update(cx, |_, win, cx| {
-                                win.refresh();
-                                cx.notify();
+                    let active_scrim = weak_this
+                        .update(&mut open_task_cx.clone(), |view, cx| {
+                            view.attach_spawned_customize_bar_handle(
+                                open_gen,
+                                handle,
+                                popup_hwnd,
+                                parent_hwnd_raw,
+                                scrim_geom,
+                                cx,
+                            )
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some(scrim_hwnd) = active_scrim {
+                        Self::activate_spawned_customize_bar_window(
+                            &SpawnedCustomizeBarActivation {
+                                handle,
+                                popup_hwnd,
+                                parent_hwnd_raw,
+                                scale_factor: sf,
+                                target_px,
+                                bar_size,
+                                scrim_hwnd,
+                                scrim_geom,
+                                animations_enabled,
+                                bg_test,
+                            },
+                            &open_task_cx,
+                        );
+                    } else {
+                        open_task_cx.update(|app| {
+                            let _ = handle.update(app, |view, win, _| {
+                                view.disarm_exit_callback();
+                                remove_gpui_window_cleanly(win);
                             });
-                        } else {
-                            let _ = handle.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
-                        }
-                    });
+                        });
+                    }
                 }
                 Err(err) => {
                     let _ = weak_this.update(&mut open_task_cx.clone(), |view, _| {
-                        view.toolbar.bar_opening = false;
-                        view.toolbar.bar_hwnd = 0;
-                        view.toolbar.bar_last_anchor = None;
-                        view.toolbar.last_parent_geom = None;
+                        if view.toolbar.bar_open_gen == open_gen {
+                            view.toolbar.bar_opening = false;
+                            view.toolbar.bar_hwnd = 0;
+                            view.toolbar.bar_last_anchor = None;
+                            view.toolbar.last_parent_geom = None;
+                        }
                     });
                     warn!(%err, "Failed to open customize toolbar palette");
                 }
@@ -1300,10 +1724,11 @@ type TabStripWidgetCallbacks = (
     Option<Rc<dyn Fn(vetra_core::TabAudioIconPosition, &mut App)>>,
 );
 
-struct CustomizeBarAnchor {
-    local_origin: (f32, f32),
-    target_px: (i32, i32),
-    anchor: (i32, i32, i32, i32, f32),
+pub(in crate::window) struct CustomizeBarAnchor {
+    pub(in crate::window) local_origin: (f32, f32),
+    pub(in crate::window) clamped_size: (f32, f32),
+    pub(in crate::window) target_px: (i32, i32),
+    pub(in crate::window) anchor: (i32, i32, i32, i32, f32),
 }
 
 type PaletteStartDragCallback = Rc<dyn Fn(ToolbarItem, &mut App)>;

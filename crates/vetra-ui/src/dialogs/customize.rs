@@ -1,18 +1,24 @@
 use gpui::{
     AnyElement, App, Bounds, Context, Element, ElementId, FocusHandle, GlobalElementId,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton, Pixels, Render,
-    SharedString, Window, div, prelude::*, px,
+    ScrollHandle, SharedString, SpringState, Window, div, prelude::*, px,
 };
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use vetra_core::{AppSettings, Language, MenuButtonIcon, ToolbarItem};
 
 use crate::motion::{
-    ICON_SWAP_DURATION, InteractiveMotion, apply_press_tint, lerp_hsla, m3_emphasized_decelerate,
+    ICON_SWAP_DURATION, InteractiveMotion, PopupMotionState, apply_press_tint, effects_fast_spring,
+    lerp_hsla, m3_emphasized_decelerate,
+};
+use crate::platform::{
+    make_popup_hwnd_clickthrough, set_dimming_scrim_opacity_factor, set_dimming_scrim_passthrough,
 };
 use crate::widgets::{
-    AnimatedHorizontalReveal, AppIcon, Button, ButtonSize, ButtonVariant, Checkbox, IconGlyph,
-    UiLabel, UiPalette, VectorIcon, sync_window_hover_state,
+    AnimatedHorizontalReveal, AppIcon, Button, ButtonSize, ButtonVariant, Checkbox,
+    FLUENT_SCROLLBAR_THICKNESS_PX, IconGlyph, SmoothScrollHandle, UiLabel, UiPalette, VectorIcon,
+    VerticalScrollbar, new_smooth_scroll_handle, sync_window_hover_state,
 };
 
 pub const CUSTOMIZE_TOOLBAR_PALETTE_WIDTH: f32 = 496.0;
@@ -346,14 +352,52 @@ pub(crate) fn render_static_menu_button_content(
     row
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CustomizePaletteLayout {
+    pub width_px: f32,
+    pub height_px: f32,
+    pub ideal_height_px: f32,
+    pub cols: usize,
+    pub needs_scroll: bool,
+}
+
+pub fn compute_customize_palette_layout(
+    item_count: usize,
+    viewport_width_px: f32,
+    avail_band_height_px: f32,
+) -> CustomizePaletteLayout {
+    let max_w = (viewport_width_px - 16.0).max(200.0);
+    let width_px = CUSTOMIZE_TOOLBAR_PALETTE_WIDTH.min(max_w);
+    let inner_grid_w = (width_px - 60.0).max(CUSTOMIZE_PALETTE_TILE_WIDTH_PX);
+    let cols = vetra_core::num::f32_to_usize(
+        ((inner_grid_w + CUSTOMIZE_PALETTE_TILE_GAP_PX)
+            / (CUSTOMIZE_PALETTE_TILE_WIDTH_PX + CUSTOMIZE_PALETTE_TILE_GAP_PX))
+            .floor(),
+    )
+    .clamp(1, CUSTOMIZE_PALETTE_COLS);
+    let rows = item_count.max(1).div_ceil(cols);
+    let grid_h = vetra_core::num::usize_to_f32(rows) * CUSTOMIZE_PALETTE_TILE_HEIGHT_PX
+        + vetra_core::num::usize_to_f32(rows.saturating_sub(1)) * CUSTOMIZE_PALETTE_TILE_GAP_PX;
+    let footer_wrap_extra = if width_px < 410.0 { 34.0 } else { 0.0 };
+    let ideal_height_px = (CUSTOMIZE_PALETTE_CHROME_HEIGHT_PX + footer_wrap_extra + grid_h)
+        .max(CUSTOMIZE_TOOLBAR_PALETTE_MIN_HEIGHT);
+    let max_h = (avail_band_height_px - 16.0).max(120.0);
+    let height_px = ideal_height_px.min(max_h);
+    CustomizePaletteLayout {
+        width_px,
+        height_px,
+        ideal_height_px,
+        cols,
+        needs_scroll: ideal_height_px > height_px + 0.5,
+    }
+}
+
+#[cfg(test)]
 pub fn compute_customize_palette_height(
     item_count: usize,
     _menu_icon: MenuButtonIconConfig,
 ) -> f32 {
-    let rows = item_count.max(1).div_ceil(CUSTOMIZE_PALETTE_COLS);
-    let grid_h = vetra_core::num::usize_to_f32(rows) * CUSTOMIZE_PALETTE_TILE_HEIGHT_PX
-        + vetra_core::num::usize_to_f32(rows.saturating_sub(1)) * CUSTOMIZE_PALETTE_TILE_GAP_PX;
-    (CUSTOMIZE_PALETTE_CHROME_HEIGHT_PX + grid_h).max(CUSTOMIZE_TOOLBAR_PALETTE_MIN_HEIGHT)
+    compute_customize_palette_layout(item_count, 1280.0, 960.0).ideal_height_px
 }
 
 pub(crate) fn toolbar_item_label(item: ToolbarItem, language: Language) -> &'static str {
@@ -390,15 +434,18 @@ pub(crate) fn toolbar_item_icon(item: ToolbarItem) -> IconGlyph {
 }
 
 type ToolbarDragCallback = Rc<dyn Fn(ToolbarItem, &mut App)>;
+type CustomizeBarActionCallback = Rc<dyn Fn(&mut App)>;
 
 /// Centered floating customization palette (`WindowKind::PopUp`) shown while toolbar
 /// customization mode is active. Displays repeatable items (such as `Spacer`) plus any
 /// unique items currently removed from toolbars, acts as a drop target for removing items,
 /// and provides `Reset to default`, `Cancel`, and `Done` actions without shifting the web
 /// page underneath.
+const PALETTE_TILE_ENTER_DURATION: Duration = Duration::from_millis(150);
+
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "tracks independent default-layout, undo, redo, and drop-hover UI flags"
+    reason = "tracks independent default-layout, undo, redo, drop-hover, and scroll UI flags"
 )]
 pub struct CustomizeToolbarBarView {
     focus_handle: FocusHandle,
@@ -408,14 +455,28 @@ pub struct CustomizeToolbarBarView {
     can_undo: bool,
     can_redo: bool,
     available_items: Vec<ToolbarItem>,
+    entering_items: HashMap<ToolbarItem, Instant>,
+    dragged_item: Option<ToolbarItem>,
     menu_icon: MenuButtonIconConfig,
     drop_hover: bool,
+    drop_hover_spring: SpringState,
+    drop_hover_was_animating: bool,
+    drop_hover_updated_at: Instant,
+    needs_scroll: bool,
+    scroll_handle: ScrollHandle,
+    smooth_scroll: SmoothScrollHandle,
+    motion: PopupMotionState,
+    popup_hwnd: usize,
+    scrim_hwnd: usize,
+    background_test: bool,
+    last_synced_scrim_factor: Option<u8>,
+    on_exit_complete: Option<CustomizeBarActionCallback>,
     on_start_drag: ToolbarDragCallback,
-    on_undo: Rc<dyn Fn(&mut App)>,
-    on_redo: Rc<dyn Fn(&mut App)>,
-    on_reset: Rc<dyn Fn(&mut App)>,
-    on_cancel: Rc<dyn Fn(&mut App)>,
-    on_done: Rc<dyn Fn(&mut App)>,
+    on_undo: CustomizeBarActionCallback,
+    on_redo: CustomizeBarActionCallback,
+    on_reset: CustomizeBarActionCallback,
+    on_cancel: CustomizeBarActionCallback,
+    on_done: CustomizeBarActionCallback,
 }
 
 impl CustomizeToolbarBarView {
@@ -430,11 +491,11 @@ impl CustomizeToolbarBarView {
         available_items: Vec<ToolbarItem>,
         menu_icon: MenuButtonIconConfig,
         on_start_drag: ToolbarDragCallback,
-        on_undo: Rc<dyn Fn(&mut App)>,
-        on_redo: Rc<dyn Fn(&mut App)>,
-        on_reset: Rc<dyn Fn(&mut App)>,
-        on_cancel: Rc<dyn Fn(&mut App)>,
-        on_done: Rc<dyn Fn(&mut App)>,
+        on_undo: CustomizeBarActionCallback,
+        on_redo: CustomizeBarActionCallback,
+        on_reset: CustomizeBarActionCallback,
+        on_cancel: CustomizeBarActionCallback,
+        on_done: CustomizeBarActionCallback,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -446,8 +507,27 @@ impl CustomizeToolbarBarView {
             can_undo: false,
             can_redo: false,
             available_items,
+            entering_items: HashMap::new(),
+            dragged_item: None,
             menu_icon,
             drop_hover: false,
+            drop_hover_spring: SpringState {
+                position: 0.0,
+                velocity: 0.0,
+            },
+            drop_hover_was_animating: false,
+            drop_hover_updated_at: Instant::now(),
+            needs_scroll: false,
+            scroll_handle: ScrollHandle::new(),
+            smooth_scroll: new_smooth_scroll_handle(),
+            // Default to settled `opacity = 1.0` so headless tests render and click immediately;
+            // live popup presentation arms entrance motion via `begin_enter`.
+            motion: PopupMotionState::new(false),
+            popup_hwnd: 0,
+            scrim_hwnd: 0,
+            background_test: false,
+            last_synced_scrim_factor: None,
+            on_exit_complete: None,
             on_start_drag,
             on_undo,
             on_redo,
@@ -455,6 +535,76 @@ impl CustomizeToolbarBarView {
             on_cancel,
             on_done,
         }
+    }
+
+    pub(crate) fn begin_enter(
+        &mut self,
+        animations_enabled: bool,
+        popup_hwnd: usize,
+        scrim_hwnd: usize,
+        background_test: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.popup_hwnd = popup_hwnd;
+        self.scrim_hwnd = scrim_hwnd;
+        self.background_test = background_test;
+        self.last_synced_scrim_factor = None;
+        self.on_exit_complete = None;
+        self.motion = PopupMotionState::new(animations_enabled && !background_test);
+        self.motion.begin_enter(Instant::now());
+        cx.notify();
+    }
+
+    pub(crate) fn begin_exit(
+        &mut self,
+        scrim_hwnd: usize,
+        on_complete: CustomizeBarActionCallback,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.motion.is_closing() {
+            return true;
+        }
+        if scrim_hwnd != 0 {
+            self.scrim_hwnd = scrim_hwnd;
+        }
+        if self.popup_hwnd != 0 {
+            make_popup_hwnd_clickthrough(self.popup_hwnd);
+        }
+        if self.scrim_hwnd != 0 {
+            set_dimming_scrim_passthrough(self.scrim_hwnd);
+        }
+        if !self.motion.begin_exit(Instant::now()) {
+            on_complete(cx);
+            return false;
+        }
+        self.on_exit_complete = Some(on_complete);
+        self.last_synced_scrim_factor = None;
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn disarm_exit_callback(&mut self) {
+        self.on_exit_complete = None;
+    }
+
+    pub(crate) fn current_scrim_factor(&self) -> u8 {
+        vetra_core::num::f32_to_u8((self.motion.opacity() * 255.0).round().clamp(0.0, 255.0))
+    }
+
+    pub fn set_needs_scroll(&mut self, needs_scroll: bool, cx: &mut Context<Self>) {
+        if self.needs_scroll == needs_scroll {
+            return;
+        }
+        self.needs_scroll = needs_scroll;
+        cx.notify();
+    }
+
+    pub fn set_dragged_item(&mut self, item: Option<ToolbarItem>, cx: &mut Context<Self>) {
+        if self.dragged_item == item {
+            return;
+        }
+        self.dragged_item = item;
+        cx.notify();
     }
 
     pub fn set_undo_redo_state(&mut self, can_undo: bool, can_redo: bool, cx: &mut Context<Self>) {
@@ -492,6 +642,16 @@ impl CustomizeToolbarBarView {
         if self.available_items == available_items {
             return;
         }
+        if !cx.reduce_motion() {
+            let now = Instant::now();
+            for &item in &available_items {
+                if !self.available_items.contains(&item) {
+                    self.entering_items.insert(item, now);
+                }
+            }
+        }
+        self.entering_items
+            .retain(|item, _| available_items.contains(item));
         self.available_items = available_items;
         cx.notify();
     }
@@ -501,6 +661,7 @@ impl CustomizeToolbarBarView {
             return;
         }
         self.drop_hover = drop_hover;
+        self.drop_hover_updated_at = Instant::now();
         cx.notify();
     }
 
@@ -511,16 +672,169 @@ impl CustomizeToolbarBarView {
         self.menu_icon = menu_icon;
         cx.notify();
     }
+
+    fn step_animations(
+        &mut self,
+        now: Instant,
+        reduce_motion: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (f32, f32) {
+        let motion_frame = self.motion.step(now);
+        if motion_frame.should_close
+            && let Some(done) = self.on_exit_complete.take()
+        {
+            cx.defer(move |app| done(app));
+        }
+        let panel_opacity = self.motion.opacity();
+        if self.scrim_hwnd != 0 && !self.background_test {
+            let factor =
+                vetra_core::num::f32_to_u8((panel_opacity * 255.0).round().clamp(0.0, 255.0));
+            if self.last_synced_scrim_factor != Some(factor) {
+                self.last_synced_scrim_factor = Some(factor);
+                let scrim = self.scrim_hwnd;
+                cx.foreground_executor()
+                    .spawn(async move {
+                        let _ = set_dimming_scrim_opacity_factor(scrim, factor, false);
+                    })
+                    .detach();
+            }
+        }
+
+        let target_drop = if self.drop_hover { 1.0 } else { 0.0 };
+        let drop_animating = if reduce_motion {
+            self.drop_hover_spring = SpringState {
+                position: target_drop,
+                velocity: 0.0,
+            };
+            self.drop_hover_was_animating = false;
+            false
+        } else {
+            let cfg = effects_fast_spring();
+            if cfg.is_settled(self.drop_hover_spring, target_drop, 0.005) {
+                self.drop_hover_spring = SpringState {
+                    position: target_drop,
+                    velocity: 0.0,
+                };
+                self.drop_hover_was_animating = false;
+                false
+            } else {
+                let raw_dt = now
+                    .saturating_duration_since(self.drop_hover_updated_at)
+                    .as_secs_f32()
+                    .min(0.05);
+                let dt = if self.drop_hover_was_animating {
+                    raw_dt
+                } else {
+                    raw_dt.min(1.0 / 60.0)
+                };
+                self.drop_hover_updated_at = now;
+                if dt > 0.0 {
+                    self.drop_hover_spring = cfg.step(self.drop_hover_spring, target_drop, dt);
+                }
+                let still = !cfg.is_settled(self.drop_hover_spring, target_drop, 0.005);
+                if !still {
+                    self.drop_hover_spring = SpringState {
+                        position: target_drop,
+                        velocity: 0.0,
+                    };
+                }
+                self.drop_hover_was_animating = still;
+                still
+            }
+        };
+
+        self.entering_items.retain(|_, &mut started| {
+            !reduce_motion && now.saturating_duration_since(started) < PALETTE_TILE_ENTER_DURATION
+        });
+
+        if motion_frame.animating || drop_animating || !self.entering_items.is_empty() {
+            window.request_animation_frame();
+        }
+        (
+            panel_opacity,
+            self.drop_hover_spring.position.clamp(0.0, 1.0),
+        )
+    }
+    fn render_palette_tile_children(
+        item: ToolbarItem,
+        label: &'static str,
+        badge_text: &'static str,
+        menu_icon: MenuButtonIconConfig,
+        fg: gpui::Hsla,
+        muted_fg: gpui::Hsla,
+    ) -> Vec<AnyElement> {
+        let icon = toolbar_item_icon(item);
+        let icon_visual = if item == ToolbarItem::Menu {
+            render_menu_button_content("customize-palette-tile-menu", menu_icon, 17.0)
+                .into_any_element()
+        } else {
+            VectorIcon::new(icon).size(17.0).into_any_element()
+        };
+        let mut children = vec![
+            div()
+                .min_w(px(28.0))
+                .h(px(28.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .text_color(fg)
+                .child(icon_visual)
+                .into_any_element(),
+            div()
+                .w_full()
+                .text_size(px(12.0))
+                .line_height(px(14.0))
+                .text_color(fg)
+                .text_center()
+                .truncate()
+                .child(UiLabel::new(label))
+                .into_any_element(),
+        ];
+        if item.is_repeatable() {
+            children.push(
+                div()
+                    .text_size(px(10.0))
+                    .line_height(px(11.0))
+                    .text_color(muted_fg)
+                    .text_center()
+                    .truncate()
+                    .child(UiLabel::new(badge_text))
+                    .into_any_element(),
+            );
+        }
+        children
+    }
+
     fn render_palette_tile(
         &self,
         item: ToolbarItem,
         drop_accent: gpui::Hsla,
+        now: Instant,
+        reduce_motion: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.palette;
         let label = toolbar_item_label(item, self.language);
-        let icon = toolbar_item_icon(item);
-        let is_repeatable = item.is_repeatable();
+        let is_dragged_source = !item.is_repeatable() && self.dragged_item == Some(item);
+        let enter_alpha = if reduce_motion {
+            1.0
+        } else if let Some(&started) = self.entering_items.get(&item) {
+            let t = (now.saturating_duration_since(started).as_secs_f32()
+                / PALETTE_TILE_ENTER_DURATION.as_secs_f32())
+            .clamp(0.0, 1.0);
+            m3_emphasized_decelerate(t)
+        } else {
+            1.0
+        };
+        let tile_opacity = if is_dragged_source {
+            0.35 * enter_alpha
+        } else {
+            enter_alpha
+        };
+        let is_closing = self.motion.is_closing();
         let badge_text = self.language.strings().toolbar_item_repeatable_badge;
         let menu_icon = self.menu_icon;
         let on_drag = self.on_start_drag.clone();
@@ -528,11 +842,12 @@ impl CustomizeToolbarBarView {
             "customize-palette-item-{}",
             item.config_key()
         )));
-        let on_mouse_down =
-            cx.listener(move |_this, _event: &gpui::MouseDownEvent, _window, cx| {
+        let on_mouse_down = cx.listener(move |this, _event: &gpui::MouseDownEvent, _window, cx| {
+            if !this.motion.is_closing() {
                 on_drag(item, cx);
-                cx.stop_propagation();
-            });
+            }
+            cx.stop_propagation();
+        });
         InteractiveMotion::new(tile_id.clone(), move |frame| {
             let base_bg = lerp_hsla(p.popup_bg, p.text_strong, 0.075);
             let bg = apply_press_tint(
@@ -544,7 +859,7 @@ impl CustomizeToolbarBarView {
             let fg = lerp_hsla(p.text_primary, p.text_strong, frame.hover);
             #[cfg(test)]
             let tile_debug_sel = format!("customize-palette-item-{}", item.config_key());
-            let mut tile = div()
+            let tile = div()
                 .id(tile_id)
                 .w(px(CUSTOMIZE_PALETTE_TILE_WIDTH_PX))
                 .h(px(CUSTOMIZE_PALETTE_TILE_HEIGHT_PX))
@@ -558,64 +873,34 @@ impl CustomizeToolbarBarView {
                 .gap(px(4.0))
                 .rounded(px(7.0))
                 .border_1()
+                .when(is_dragged_source, gpui::Styled::border_dashed)
                 .border_color(border_col)
                 .bg(bg)
                 .text_color(fg)
+                .opacity(tile_opacity)
                 .cursor_default()
                 .on_mouse_down(MouseButton::Left, on_mouse_down)
-                .child(
-                    div()
-                        .min_w(px(28.0))
-                        .h(px(28.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.0))
-                        .text_color(fg)
-                        .child(if item == ToolbarItem::Menu {
-                            render_menu_button_content(
-                                "customize-palette-tile-menu",
-                                menu_icon,
-                                17.0,
-                            )
-                            .into_any_element()
-                        } else {
-                            VectorIcon::new(icon).size(17.0).into_any_element()
-                        }),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .text_size(px(12.0))
-                        .line_height(px(14.0))
-                        .text_color(fg)
-                        .text_center()
-                        .truncate()
-                        .child(UiLabel::new(label)),
-                );
+                .children(Self::render_palette_tile_children(
+                    item,
+                    label,
+                    badge_text,
+                    menu_icon,
+                    fg,
+                    p.text_muted,
+                ));
             #[cfg(test)]
-            {
-                tile = tile.debug_selector(move || tile_debug_sel.clone());
-            }
-            if is_repeatable {
-                tile = tile.child(
-                    div()
-                        .text_size(px(10.0))
-                        .line_height(px(11.0))
-                        .text_color(p.text_muted)
-                        .text_center()
-                        .truncate()
-                        .child(UiLabel::new(badge_text)),
-                );
-            }
+            let tile = tile.debug_selector(move || tile_debug_sel.clone());
             tile
         })
+        .disabled(is_closing || is_dragged_source)
     }
 
     fn render_drop_zone(
         &self,
         drop_accent: gpui::Hsla,
+        drop_phase: f32,
+        now: Instant,
+        reduce_motion: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.palette;
@@ -626,31 +911,57 @@ impl CustomizeToolbarBarView {
             .flex_row()
             .flex_wrap()
             .items_start()
-            .gap(px(CUSTOMIZE_PALETTE_TILE_GAP_PX));
+            .gap(px(CUSTOMIZE_PALETTE_TILE_GAP_PX))
+            .when(self.needs_scroll, |el| {
+                el.pr(px(FLUENT_SCROLLBAR_THICKNESS_PX))
+            });
         for &item in &self.available_items {
-            grid = grid.child(self.render_palette_tile(item, drop_accent, cx));
+            grid = grid.child(self.render_palette_tile(item, drop_accent, now, reduce_motion, cx));
         }
 
-        let drop_zone_border = if self.drop_hover {
-            drop_accent
+        let drop_zone_border = lerp_hsla(p.popup_border, drop_accent, drop_phase);
+        let drop_zone_bg = lerp_hsla(
+            p.text_primary.opacity(0.03),
+            drop_accent.opacity(0.14),
+            drop_phase,
+        );
+
+        let grid_area = if self.needs_scroll {
+            div()
+                .relative()
+                .w_full()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    div()
+                        .id("customize-palette-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll_handle)
+                        .child(grid),
+                )
+                .child(
+                    VerticalScrollbar::new(
+                        "customize-palette-scrollbar",
+                        self.scroll_handle.clone(),
+                    )
+                    .smooth_scroll(self.smooth_scroll.clone())
+                    .palette(p),
+                )
+                .into_any_element()
         } else {
-            p.popup_border
-        };
-        let drop_zone_bg = if self.drop_hover {
-            drop_accent.opacity(0.14)
-        } else {
-            p.text_primary.opacity(0.03)
+            grid.into_any_element()
         };
 
         div()
             .w_full()
             .flex_1()
-            .min_h(px(CUSTOMIZE_PALETTE_TILE_HEIGHT_PX + 24.0))
+            .min_h(px(0.0))
             .overflow_hidden()
             .p(px(12.0))
             .rounded(px(8.0))
             .border_1()
-            .when(self.drop_hover, gpui::Styled::border_dashed)
+            .when(drop_phase > 0.25, gpui::Styled::border_dashed)
             .border_color(drop_zone_border)
             .bg(drop_zone_bg)
             .flex()
@@ -658,23 +969,24 @@ impl CustomizeToolbarBarView {
             .items_start()
             .justify_between()
             .gap(px(8.0))
-            .child(grid)
-            .when(self.drop_hover, |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .text_color(drop_accent)
-                        .text_center()
-                        .child(UiLabel::new(strings.toolbar_customize_drop_hint)),
-                )
-            })
+            .child(grid_area)
+            .child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(drop_accent)
+                    .opacity(drop_phase)
+                    .text_center()
+                    .child(UiLabel::new(strings.toolbar_customize_drop_hint)),
+            )
     }
 
     fn render_footer_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let strings = self.language.strings();
+        let is_closing = self.motion.is_closing();
         let on_undo = self.on_undo.clone();
         let on_redo = self.on_redo.clone();
         let on_reset = self.on_reset.clone();
@@ -686,10 +998,12 @@ impl CustomizeToolbarBarView {
             .palette(p)
             .variant(ButtonVariant::Secondary)
             .size(ButtonSize::Sm)
-            .disabled(!self.can_undo);
-        if self.can_undo {
-            undo_btn = undo_btn.on_click(cx.listener(move |_this, _, _window, cx| {
-                on_undo(cx);
+            .disabled(is_closing || !self.can_undo);
+        if self.can_undo && !is_closing {
+            undo_btn = undo_btn.on_click(cx.listener(move |this, _, _window, cx| {
+                if !this.motion.is_closing() {
+                    on_undo(cx);
+                }
             }));
         }
 
@@ -698,10 +1012,12 @@ impl CustomizeToolbarBarView {
             .palette(p)
             .variant(ButtonVariant::Secondary)
             .size(ButtonSize::Sm)
-            .disabled(!self.can_redo);
-        if self.can_redo {
-            redo_btn = redo_btn.on_click(cx.listener(move |_this, _, _window, cx| {
-                on_redo(cx);
+            .disabled(is_closing || !self.can_redo);
+        if self.can_redo && !is_closing {
+            redo_btn = redo_btn.on_click(cx.listener(move |this, _, _window, cx| {
+                if !this.motion.is_closing() {
+                    on_redo(cx);
+                }
             }));
         }
 
@@ -710,34 +1026,48 @@ impl CustomizeToolbarBarView {
             .variant(ButtonVariant::Secondary)
             .size(ButtonSize::Sm)
             .danger_on_hover()
-            .disabled(self.is_default_order);
-        if !self.is_default_order {
-            reset_btn = reset_btn.on_click(cx.listener(move |_this, _, _window, cx| {
-                on_reset(cx);
+            .disabled(is_closing || self.is_default_order);
+        if !self.is_default_order && !is_closing {
+            reset_btn = reset_btn.on_click(cx.listener(move |this, _, _window, cx| {
+                if !this.motion.is_closing() {
+                    on_reset(cx);
+                }
             }));
         }
 
-        let cancel_btn = Button::new("customize-toolbar-cancel", strings.toolbar_customize_cancel)
-            .palette(p)
-            .variant(ButtonVariant::Secondary)
-            .size(ButtonSize::Sm)
-            .on_click(cx.listener(move |_this, _, _window, cx| {
-                on_cancel(cx);
+        let mut cancel_btn =
+            Button::new("customize-toolbar-cancel", strings.toolbar_customize_cancel)
+                .palette(p)
+                .variant(ButtonVariant::Secondary)
+                .size(ButtonSize::Sm)
+                .disabled(is_closing);
+        if !is_closing {
+            cancel_btn = cancel_btn.on_click(cx.listener(move |this, _, _window, cx| {
+                if !this.motion.is_closing() {
+                    on_cancel(cx);
+                }
             }));
+        }
 
-        let done_btn = Button::new("customize-toolbar-done", strings.toolbar_customize_done)
+        let mut done_btn = Button::new("customize-toolbar-done", strings.toolbar_customize_done)
             .palette(p)
             .primary()
             .size(ButtonSize::Sm)
-            .on_click(cx.listener(move |_this, _, _window, cx| {
-                on_done(cx);
+            .disabled(is_closing);
+        if !is_closing {
+            done_btn = done_btn.on_click(cx.listener(move |this, _, _window, cx| {
+                if !this.motion.is_closing() {
+                    on_done(cx);
+                }
             }));
+        }
 
         div()
             .w_full()
             .flex_shrink_0()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(8.0))
@@ -766,6 +1096,9 @@ impl CustomizeToolbarBarView {
 impl Render for CustomizeToolbarBarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_window_hover_state(window, cx);
+        let now = Instant::now();
+        let reduce_motion = cx.reduce_motion();
+        let (panel_opacity, drop_phase) = self.step_animations(now, reduce_motion, window, cx);
         let p = self.palette;
         let strings = self.language.strings();
         let on_cancel_key = self.on_cancel.clone();
@@ -776,41 +1109,43 @@ impl Render for CustomizeToolbarBarView {
         div()
             .id("customize-toolbar-floating-bar")
             .track_focus(&self.focus_handle)
-            .on_key_down(
-                cx.listener(move |_this, event: &KeyDownEvent, _window, cx| {
-                    let ks = &event.keystroke;
-                    let key_lower = vetra_core::map_key_to_us_qwerty(&ks.key)
-                        .unwrap_or_else(|| ks.key.to_ascii_lowercase());
-                    let primary = ks.modifiers.control || ks.modifiers.platform;
-                    if primary && !ks.modifiers.alt && key_lower == "z" {
-                        if ks.modifiers.shift {
-                            on_redo_key(cx);
-                        } else {
-                            on_undo_key(cx);
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if primary && !ks.modifiers.alt && !ks.modifiers.shift && key_lower == "y" {
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                if this.motion.is_closing() {
+                    return;
+                }
+                let ks = &event.keystroke;
+                let key_lower = vetra_core::map_key_to_us_qwerty(&ks.key)
+                    .unwrap_or_else(|| ks.key.to_ascii_lowercase());
+                let primary = ks.modifiers.control || ks.modifiers.platform;
+                if primary && !ks.modifiers.alt && key_lower == "z" {
+                    if ks.modifiers.shift {
                         on_redo_key(cx);
-                        cx.stop_propagation();
-                        return;
+                    } else {
+                        on_undo_key(cx);
                     }
-                    if !primary
-                        && !ks.modifiers.alt
-                        && !ks.modifiers.shift
-                        && ks.key.eq_ignore_ascii_case("escape")
-                    {
-                        on_cancel_key(cx);
-                        cx.stop_propagation();
-                    }
-                }),
-            )
+                    cx.stop_propagation();
+                    return;
+                }
+                if primary && !ks.modifiers.alt && !ks.modifiers.shift && key_lower == "y" {
+                    on_redo_key(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if !primary
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.shift
+                    && ks.key.eq_ignore_ascii_case("escape")
+                {
+                    on_cancel_key(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .size_full()
             .rounded(px(8.0))
             .border_1()
             .border_color(lerp_hsla(p.popup_border, p.text_strong, 0.18))
             .bg(lerp_hsla(p.popup_bg, p.text_strong, 0.035))
+            .opacity(panel_opacity)
             .p(px(16.0))
             .flex()
             .flex_col()
@@ -837,7 +1172,7 @@ impl Render for CustomizeToolbarBarView {
                             .child(UiLabel::new(strings.toolbar_customize_hint)),
                     ),
             )
-            .child(self.render_drop_zone(drop_accent, cx))
+            .child(self.render_drop_zone(drop_accent, drop_phase, now, reduce_motion, cx))
             .child(self.render_footer_buttons(cx))
     }
 }

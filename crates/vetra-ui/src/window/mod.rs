@@ -54,35 +54,42 @@ use zoom::PageZoomPopupUiState;
 
 use crate::platform::{
     CUSTOMIZE_SCRIM_ALPHA, ClientCursorPoll, DimmingScrimInput, HighResTimerGuard,
-    MODAL_SCRIM_ALPHA, ModalScrimGeometry, SavePageDialogStrings, activate_browser_window,
-    align_popup_hwnd_origin_for_anchor, align_popup_hwnd_origin_for_cursor, any_mouse_button_down,
-    apply_anonymous_window_privacy, apply_background_test_window_fullscreen,
-    apply_hidden_test_window_bounds, apply_window_z_order, bring_restarted_window_to_front,
-    capture_cursor_screen_pos, client_point_to_screen_px, compute_customize_scrim_geometry,
-    configure_drag_ghost_hwnd, configure_frameless_popup_menu_hwnd_hidden,
-    configure_owned_floating_panel_hwnd, configure_owned_floating_panel_hwnd_hidden,
+    MODAL_SCRIM_ALPHA, ModalScrimGeometry, SavePageDialogStrings, StagedCustomizeOverlaySync,
+    activate_browser_window, align_popup_hwnd_origin_for_anchor,
+    align_popup_hwnd_origin_for_cursor, any_mouse_button_down, apply_anonymous_window_privacy,
+    apply_background_test_window_fullscreen, apply_hidden_test_window_bounds, apply_window_z_order,
+    bring_restarted_window_to_front, capture_cursor_screen_pos,
+    clear_staged_customize_overlay_sync, client_point_to_screen_px,
+    compute_customize_scrim_geometry, configure_drag_ghost_hwnd,
+    configure_frameless_popup_menu_hwnd_hidden, configure_owned_floating_panel_hwnd_hidden,
     configure_owned_modal_dialog_hwnd, destroy_dimming_scrim_hwnd, ensure_dimming_scrim_hwnd,
     ensure_initial_window_maximized, ensure_initial_window_minimized,
     ensure_window_controls_diag_hook, escape_key_down, finalize_win32_fullscreen_transition,
-    find_visible_dock_target_hwnd, flush_window_paint_now, focus_owned_modal_dialog_hwnd,
-    focus_owner_from_modal_popup_hwnd, get_window_client_origin_offset_px,
-    get_window_outer_rect_px, hide_drag_ghost_hwnd, hide_window_immediately_for_exit,
-    is_app_foreground_on_current_thread, is_background_test_mode, is_hwnd_minimized,
-    is_persist_window_test_mode, is_point_inside_hwnd_rect, left_mouse_button_down,
-    local_utc_offset_minutes_for_unix_ms, make_popup_hwnd_clickthrough, move_drag_ghost_hwnd,
-    move_window_pos_no_resize, notify_windows_taskbar_fullscreen, open_path_in_os,
-    poll_client_cursor_logical, prepare_modal_exit_hwnds, prepare_tab_modal_exit_hwnds,
-    present_dimming_scrim_hwnd, present_dimming_scrim_hwnd_with_factor, query_modal_scrim_geometry,
-    quiesce_removed_gpui_hwnd, raise_window_below, raw_window_hwnd_usize,
-    remove_gpui_window_cleanly, request_system_window_move, resize_popup_hwnd,
-    restore_interactive_popup_hwnd_raw, restore_maximized_window_for_drag,
-    screen_point_to_client_logical, set_dimming_scrim_blocking, set_dimming_scrim_opacity_factor,
-    set_window_cloaked, set_window_enabled, should_persist_window_bounds,
-    show_and_focus_owned_modal_dialog_hwnd, show_file_in_os_folder, show_initial_window_at_z_order,
-    show_noactivate_popup_hwnd, show_owned_tab_modal_dialog_hwnd, show_pick_folder_dialog_blocking,
-    show_save_page_dialog_blocking, show_window_in_background_test_mode, sort_hwnds_by_z_order,
-    spawn_detached_restart, sync_popup_hwnd_rect, update_non_minimized_windows,
+    find_visible_dock_target_hwnd, flush_staged_customize_overlay_syncs, flush_window_paint_now,
+    focus_owned_modal_dialog_hwnd, focus_owner_from_modal_popup_hwnd,
+    get_window_client_origin_offset_px, get_window_outer_rect_px, hide_drag_ghost_hwnd,
+    hide_window_immediately_for_exit, is_app_foreground_on_current_thread, is_background_test_mode,
+    is_hwnd_minimized, is_persist_window_test_mode, is_point_inside_hwnd_rect,
+    left_mouse_button_down, local_utc_offset_minutes_for_unix_ms, make_popup_hwnd_clickthrough,
+    move_drag_ghost_hwnd, move_window_pos_no_resize, notify_windows_taskbar_fullscreen,
+    open_path_in_os, poll_client_cursor_logical, prepare_modal_exit_hwnds,
+    prepare_tab_modal_exit_hwnds, present_dimming_scrim_hwnd_below, query_hwnd_client_logical_size,
+    query_modal_scrim_geometry, quiesce_removed_gpui_hwnd, raise_window_below,
+    raw_window_hwnd_usize, remove_gpui_window_cleanly, request_system_window_move,
+    resize_popup_hwnd, restore_interactive_popup_hwnd_raw, restore_maximized_window_for_drag,
+    screen_point_to_client_logical, set_dimming_scrim_blocking, set_dimming_scrim_focus_target,
+    set_dimming_scrim_opacity_factor, set_window_cloaked, set_window_enabled,
+    should_persist_window_bounds, show_and_focus_owned_modal_dialog_hwnd, show_file_in_os_folder,
+    show_initial_window_at_z_order, show_noactivate_popup_hwnd, show_owned_tab_modal_dialog_hwnd,
+    show_pick_folder_dialog_blocking, show_save_page_dialog_blocking,
+    show_window_in_background_test_mode, sort_hwnds_by_z_order, spawn_detached_restart,
+    stage_customize_overlay_sync, sync_popup_hwnd_rect, update_non_minimized_windows,
     update_window_controls_hit_rect, was_menu_recently_closed, write_image_to_clipboard,
+};
+#[cfg(test)]
+use crate::platform::{
+    configure_owned_floating_panel_hwnd, present_dimming_scrim_hwnd,
+    present_dimming_scrim_hwnd_with_factor,
 };
 use crate::tab_layout::{
     DetachedDragHoverRaise, TabBarLayout, TabBarLayoutInput, TabDragState, TabSwitchCtx,
@@ -97,16 +104,18 @@ use crate::tab_layout::{
     sync_active_tab_to_engine, tab_icon_slot,
 };
 use crate::text_input::{TextInputController, TextInputKeyOutcome};
+#[cfg(test)]
+use crate::toolbar_drag::available_palette_items;
 use crate::toolbar_drag::{
     ChromePanel, CrossfadeGhost, NewPanelDropSlot, PANEL_SEAM_DRAG_MIN_DY_PX, PaletteDragState,
     TOOLBAR_CROSSFADE_DURATION, TOOLBAR_DRAG_THRESHOLD_PX, ToolbarDragState, ToolbarFadeGhost,
-    ToolbarItemKey, ToolbarSlideOffset, available_palette_items, collect_panel_seam_positions,
-    compute_toolbar_insert_index_by_key, compute_toolbar_reorder_by_key,
-    compute_toolbar_sync_slide_deltas, detect_single_moved_strip_item,
-    detect_single_moved_toolbar_item, global_panel_keys_for, hit_test_panel_seam_slot,
-    is_redundant_new_panel_slot, is_toolbar_layout_default, predict_toolbar_panel_sync_lefts,
-    predict_toolbar_slot_lefts_by_key, resolve_toolbar_item_resting_x, toolbar_crossfade_progress,
-    toolbar_customize_pulse,
+    ToolbarItemKey, ToolbarSlideOffset, available_palette_items_with_active_drag,
+    collect_panel_seam_positions, compute_toolbar_insert_index_by_key,
+    compute_toolbar_reorder_by_key, compute_toolbar_sync_slide_deltas,
+    detect_single_moved_strip_item, detect_single_moved_toolbar_item, global_panel_keys_for,
+    hit_test_panel_seam_slot, is_redundant_new_panel_slot, is_toolbar_layout_default,
+    predict_toolbar_panel_sync_lefts, predict_toolbar_slot_lefts_by_key,
+    resolve_toolbar_item_resting_x, toolbar_crossfade_progress, toolbar_customize_pulse,
 };
 use crate::window_placement::{
     BrowserWindowOptionsSpec, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, PreFullscreenGeometry,
@@ -150,8 +159,8 @@ use vetra_engine::{
 };
 
 use crate::dialogs::{
-    CLOSE_CONFIRM_DIALOG_HEIGHT, CLOSE_CONFIRM_DIALOG_WIDTH, CUSTOMIZE_TOOLBAR_PALETTE_WIDTH,
-    CloseConfirmDialogView, CustomizeToolbarBarView, FULLSCREEN_TOAST_HEIGHT, FullscreenToastView,
+    CLOSE_CONFIRM_DIALOG_HEIGHT, CLOSE_CONFIRM_DIALOG_WIDTH, CloseConfirmDialogView,
+    CustomizePaletteLayout, CustomizeToolbarBarView, FULLSCREEN_TOAST_HEIGHT, FullscreenToastView,
     MENU_POPUP_HEIGHT, MenuButtonIconConfig, MenuPopupView, ModalConfirmActionSpec,
     ModalConfirmPlacement, ModalConfirmSpec, ModalOverlayDriver, NavHistoryDirection,
     NavHistoryMenuAction, NavHistoryMenuEntry, NavHistoryMenuView, PageContextMenuView,
@@ -160,7 +169,7 @@ use crate::dialogs::{
     ToolbarContextMenuView, ToolbarDragGhostView, ToolbarPanelMenuSpec, ToolbarReloadActionSpec,
     ToolbarWidgetPopoverCallbacks, ToolbarWidgetPopoverView, ToolbarWidgetSettingsState,
     WIDGET_POPOVER_GAP_BELOW_ITEM_PX, clamp_context_menu_origin, clamp_submenu_origin,
-    compute_customize_palette_height, compute_modal_confirm_layout,
+    compute_customize_palette_layout, compute_modal_confirm_layout,
     compute_nav_history_menu_height, fullscreen_toast_copy, measure_fullscreen_toast_width,
     measure_main_menu_width, measure_nav_history_menu_width, measure_page_context_menu_width,
     measure_submenu_popup_width, measure_tab_context_menu_width,
@@ -1037,7 +1046,7 @@ struct VetraWindow {
     window_hwnd: Arc<AtomicUsize>,
     window_scale_bits: Arc<AtomicU32>,
     pending_paint_flush: Arc<AtomicBool>,
-    last_observed_bounds_state: ((u32, u32), bool, bool),
+    last_observed_bounds_state: ((i32, i32), (u32, u32), bool, bool),
     settings: AppSettings,
     shared_history: Arc<Mutex<SharedHistoryStore>>,
     history_path: PathBuf,
@@ -1280,7 +1289,7 @@ struct WindowBootstrapResult {
     focus_handle: FocusHandle,
     window_hwnd: Arc<AtomicUsize>,
     window_scale_bits: Arc<AtomicU32>,
-    last_observed_bounds_state: ((u32, u32), bool, bool),
+    last_observed_bounds_state: ((i32, i32), (u32, u32), bool, bool),
 }
 
 fn init_window_bootstrap(
@@ -1435,13 +1444,13 @@ struct WindowHostBootstrap {
     focus_handle: FocusHandle,
     window_hwnd: Arc<AtomicUsize>,
     window_scale_bits: Arc<AtomicU32>,
-    last_observed_bounds_state: ((u32, u32), bool, bool),
+    last_observed_bounds_state: ((i32, i32), (u32, u32), bool, bool),
 }
 
 fn init_window_host_and_observers(
     window: &mut Window,
     window_title: &str,
-    startup_system_window_frame: bool,
+    _startup_system_window_frame: bool,
     cx: &mut Context<VetraWindow>,
 ) -> WindowHostBootstrap {
     let focus_handle = cx.focus_handle();
@@ -1449,10 +1458,15 @@ fn init_window_host_and_observers(
     install_window_observers(window, cx);
     window.set_window_title(window_title);
     let hwnd_raw = raw_window_hwnd_usize(window);
-    if !startup_system_window_frame {
-        ensure_window_controls_diag_hook(hwnd_raw);
-    }
+    ensure_window_controls_diag_hook(hwnd_raw);
+    let sf = window.scale_factor();
+    let b = window.bounds();
+    let client_origin_px = client_point_to_screen_px(hwnd_raw, 0.0, 0.0, sf).unwrap_or((
+        vetra_core::num::f32_to_i32((f32::from(b.origin.x) * sf).round()),
+        vetra_core::num::f32_to_i32((f32::from(b.origin.y) * sf).round()),
+    ));
     let last_observed_bounds_state = (
+        client_origin_px,
         window_physical_size(window),
         is_hwnd_minimized(hwnd_raw),
         window.is_maximized(),
@@ -1671,13 +1685,24 @@ fn install_window_observers(window: &mut Window, cx: &mut Context<VetraWindow>) 
     .detach();
 
     cx.observe_window_bounds(window, |this, window, cx| {
+        let sf = window.scale_factor();
         this.window_scale_bits
-            .store(window.scale_factor().to_bits(), Ordering::Relaxed);
+            .store(sf.to_bits(), Ordering::Relaxed);
         this.refresh_tracked_window_placement(window, cx);
         this.stage_unsaved_session_snapshot(Instant::now());
         let win_phys = window_physical_size(window);
         let hwnd_raw = this.window_hwnd.load(Ordering::Relaxed);
-        let next_bounds_state = (win_phys, is_hwnd_minimized(hwnd_raw), window.is_maximized());
+        let b = window.bounds();
+        let client_origin_px = client_point_to_screen_px(hwnd_raw, 0.0, 0.0, sf).unwrap_or((
+            vetra_core::num::f32_to_i32((f32::from(b.origin.x) * sf).round()),
+            vetra_core::num::f32_to_i32((f32::from(b.origin.y) * sf).round()),
+        ));
+        let next_bounds_state = (
+            client_origin_px,
+            win_phys,
+            is_hwnd_minimized(hwnd_raw),
+            window.is_maximized(),
+        );
         if this.is_any_popup_menu_open(cx) {
             this.close_all_popup_menus(cx);
         }
@@ -1685,9 +1710,12 @@ fn install_window_observers(window: &mut Window, cx: &mut Context<VetraWindow>) 
             this.close_permission_prompt_popup(true, cx);
         }
         this.sync_js_dialog_for_active_tab(window, cx);
+        if !this.visual_fullscreen() {
+            this.sync_customize_toolbar_bar_window(window, cx);
+        }
         if this.last_observed_bounds_state != next_bounds_state {
             this.last_observed_bounds_state = next_bounds_state;
-            if !next_bounds_state.1 {
+            if !next_bounds_state.2 {
                 this.pending_paint_flush.store(true, Ordering::Release);
             }
             cx.notify();

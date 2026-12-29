@@ -218,6 +218,7 @@ impl VetraWindow {
                 || self.internal_pages.about_smooth_scroll.borrow().active
                 || self.internal_pages.credits_smooth_scroll.borrow().active
                 || self.tab_context_menu.closing_submenu_window.is_some()
+                || self.toolbar.closing_bar_window.is_some()
                 || self.close_confirm.closing_window.is_some()
                 || self.js_dialogs.closing_window.is_some()
                 || self.blocked_popups.closing_window.is_some()

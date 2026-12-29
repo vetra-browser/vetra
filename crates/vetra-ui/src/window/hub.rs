@@ -616,6 +616,11 @@ fn apply_opened_window_placement_and_visibility(
             });
         } else {
             show_window_in_background_test_mode(hwnd_raw);
+            let _ = handle.update(cx, |view, window, cx| {
+                view.pending_paint_flush.store(true, Ordering::Release);
+                window.refresh();
+                cx.notify();
+            });
         }
     } else if p.open_minimized {
         if cfg!(target_os = "windows") {
@@ -1074,6 +1079,7 @@ fn collect_pump_window_targets(
                         Vec::with_capacity(view.close_confirm.active_popup_hwnds.len() + 8);
                     for h in [
                         view.toolbar.bar_hwnd,
+                        view.toolbar.closing_bar_hwnd,
                         view.toolbar.drag_ghost_hwnd,
                         view.close_confirm.hwnd,
                         view.close_confirm.closing_hwnd,
@@ -1182,6 +1188,7 @@ fn spawn_shared_engine_pump(
                     }
                 }
                 update_non_minimized_windows(&windows_to_paint);
+                flush_staged_customize_overlay_syncs();
             }
         }
         drop(high_res_timer_guard);

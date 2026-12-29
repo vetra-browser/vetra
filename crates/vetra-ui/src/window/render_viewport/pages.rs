@@ -478,8 +478,22 @@ impl VetraWindow {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.focus_handle.focus(window, cx);
+                            let _ = this.engine.focus_host();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(|this, _, window, cx| {
+                            this.focus_handle.focus(window, cx);
+                            let _ = this.engine.focus_host();
+                            cx.stop_propagation();
+                        }),
+                    )
                     .on_scroll(|_, _, cx| cx.stop_propagation()),
             );
         }

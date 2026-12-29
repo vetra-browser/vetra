@@ -375,9 +375,11 @@ impl VetraWindow {
             p.is_fullscreen,
         );
         let scrim_hwnd = ensure_dimming_scrim_hwnd(0, p.parent_hwnd_raw, DimmingScrimInput::Block);
+        set_dimming_scrim_focus_target(scrim_hwnd, popup_hwnd);
         let initial_scrim_factor = if p.reduce_motion { 255 } else { 0 };
-        present_dimming_scrim_hwnd_with_factor(
+        present_dimming_scrim_hwnd_below(
             scrim_hwnd,
+            popup_hwnd,
             scrim_geom,
             MODAL_SCRIM_ALPHA,
             initial_scrim_factor,

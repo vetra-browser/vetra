@@ -334,6 +334,7 @@ impl VetraWindow {
             || !tab_slides_settled
             || !self.toolbar.fade_ghosts.is_empty()
             || !self.toolbar.item_fade_in.is_empty()
+            || self.toolbar.bar_height_animating
             || (self.toolbar.customize_active && !reduce_motion)
         {
             window.request_animation_frame();
@@ -383,7 +384,8 @@ impl VetraWindow {
     }
 
     fn is_actively_dragging_toolbar_item(&self) -> bool {
-        self.toolbar.drag.is_some_and(|d| d.dragging) || self.toolbar.palette_drag.is_some()
+        self.toolbar.drag.is_some_and(|d| d.dragging)
+            || self.toolbar.palette_drag.is_some_and(|d| d.dragging)
     }
 
     fn step_empty_edge_hint_animations(&mut self, now: Instant, reduce_motion: bool) -> bool {
@@ -960,6 +962,13 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let has_top_panels = self.settings.panel_count_on_edge(PanelEdge::Top) > 0;
+        let has_closing_top = self
+            .chrome_metrics
+            .closing_panels
+            .iter()
+            .any(|c| c.edge == PanelEdge::Top);
+        let hint_only_top = !has_top_panels && !has_closing_top;
         let chrome_style = self.resolve_chrome_style(Some("chrome"), &[]);
         let chrome_panels = self.build_edge_panels(PanelEdge::Top, metrics, window, cx);
 
@@ -976,7 +985,14 @@ impl VetraWindow {
         .absolute()
         .inset_0();
 
-        let mut chrome = apply_style(div(), &chrome_style).relative().flex_shrink_0();
+        let mut chrome = apply_style(div(), &chrome_style).flex_shrink_0();
+        if hint_only_top {
+            // Keep transient empty-edge drag hints out of normal flex flow so the web/internal
+            // viewport and live CEF child HWND stay 0px stationary on drag start and release.
+            chrome = chrome.absolute().left_0().right_0().top_0();
+        } else {
+            chrome = chrome.relative();
+        }
         chrome = chrome.child(chrome_bounds_probe);
         for panel in chrome_panels {
             chrome = chrome.child(panel);
@@ -1015,32 +1031,48 @@ impl VetraWindow {
             .closing_panels
             .iter()
             .any(|c| c.edge == PanelEdge::Bottom);
+        let has_real_bottom = has_bottom_panels || has_closing_bottom;
         let has_bottom_hint = self
             .toolbar
             .empty_edge_hints
             .contains_key(&PanelEdge::Bottom);
-        if !has_bottom_panels && !has_closing_bottom && !has_bottom_hint {
+        if !has_real_bottom && !has_bottom_hint {
             *self.chrome_metrics.bottom_chrome_top_y.borrow_mut() = None;
+            *self.chrome_metrics.real_bottom_chrome_top_y.borrow_mut() = None;
             return None;
+        }
+        if !has_real_bottom {
+            *self.chrome_metrics.real_bottom_chrome_top_y.borrow_mut() = None;
         }
         let bottom_style = self.resolve_chrome_style(Some("chrome-bottom"), &[]);
         let bottom_panels = self.build_edge_panels(PanelEdge::Bottom, metrics, window, cx);
         let bottom_top_slot = self.chrome_metrics.bottom_chrome_top_y.clone();
+        let real_bottom_top_slot = self.chrome_metrics.real_bottom_chrome_top_y.clone();
         let bottom_bounds_probe = canvas(
             move |bounds, _window, _cx| {
                 let top = f32::from(bounds.origin.y);
                 let h = f32::from(bounds.size.height);
-                *bottom_top_slot.borrow_mut() = (h > 0.5).then_some(top);
+                let measured = (h > 0.5).then_some(top);
+                *bottom_top_slot.borrow_mut() = measured;
+                if has_real_bottom {
+                    *real_bottom_top_slot.borrow_mut() = measured;
+                }
             },
             |_bounds, (), _window, _cx| {},
         )
         .absolute()
         .inset_0();
         let mut chrome_bottom = apply_style(div().id("chrome-bottom"), &bottom_style)
-            .relative()
             .w_full()
             .flex_shrink_0()
             .child(bottom_bounds_probe);
+        if has_real_bottom {
+            chrome_bottom = chrome_bottom.relative();
+        } else {
+            // Render transient empty-edge drag hints as an absolute bottom overlay so starting or
+            // ending a toolbar drag never shifts the viewport, live CEF HWND, or central palette.
+            chrome_bottom = chrome_bottom.absolute().left_0().right_0().bottom_0();
+        }
         for panel in bottom_panels {
             chrome_bottom = chrome_bottom.child(panel);
         }

@@ -215,11 +215,19 @@ unsafe fn position_popup_hwnd(
 
     unsafe {
         if placement.background_test {
+            let (bg_x, bg_y) = if matches!(kind, PopupHwndKind::OwnedFloatingPanel { .. })
+                && placement.target_x_px <= -10_000
+                && placement.target_y_px <= -10_000
+            {
+                (placement.target_x_px, placement.target_y_px)
+            } else {
+                (-30_500, -30_500)
+            };
             let _ = SetWindowPos(
                 hwnd,
                 HWND_BOTTOM,
-                -30_500,
-                -30_500,
+                bg_x,
+                bg_y,
                 placement.w_px,
                 placement.h_px,
                 SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
@@ -382,6 +390,7 @@ pub(crate) fn configure_frameless_popup_menu_hwnd_hidden(
 /// Configures a frameless `WS_POPUP` floating tool window owned by `owner_hwnd_raw`
 /// so it stays above the browser window and its CEF child `HWND`s without using
 /// `HWND_TOPMOST` (so switching to another application cleanly covers it).
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "Win32 popup positioning takes explicit anchor, cursor, size, and monitor bounds"
@@ -759,6 +768,72 @@ pub(crate) fn resize_popup_hwnd(
     let _ = (hwnd_raw, width_logical, height_logical, scale_factor);
 }
 
+/// Moves and/or resizes an already-configured owned floating panel `HWND` without passing
+/// `SWP_FRAMECHANGED` (which triggers DWM frame recalculation flashes on Windows 11), skipping
+/// `WM_SIZE` swapchain resizes whenever `(width_px, height_px)` already matches `GetClientRect`.
+pub(crate) fn sync_owned_floating_panel_rect_px(
+    hwnd_raw: usize,
+    x_px: i32,
+    y_px: i32,
+    width_px: i32,
+    height_px: i32,
+    background_test: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, HWND_TOP, IsWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            SWP_SHOWWINDOW, SetWindowPos,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        let w = width_px.max(1);
+        let h = height_px.max(1);
+        unsafe {
+            if IsWindow(hwnd) == 0 || is_hwnd_quiesced_for_removal(hwnd) {
+                return;
+            }
+            if background_test {
+                let (bg_x, bg_y) = if x_px <= -10_000 && y_px <= -10_000 {
+                    (x_px, y_px)
+                } else {
+                    (-30_500, -30_500)
+                };
+                let _ = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    bg_x,
+                    bg_y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                return;
+            }
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let same_size = GetClientRect(hwnd, &raw mut rc) != 0
+                && (rc.right - rc.left) == w
+                && (rc.bottom - rc.top) == h;
+            let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            if same_size {
+                flags |= SWP_NOSIZE;
+            }
+            let _ = SetWindowPos(hwnd, HWND_TOP, x_px, y_px, w, h, flags);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (hwnd_raw, x_px, y_px, width_px, height_px, background_test);
+}
+
 /// Synchronizes a popup `HWND`'s screen position and/or device-pixel dimensions in a single
 /// `SetWindowPos` call without activating or changing Z-order. Must only be called outside
 /// GPUI's `App` / `Window` borrow.
@@ -828,15 +903,52 @@ const NOACTIVATE_ORIG_WNDPROC_PROP: &[u16] = &[
 ];
 
 #[cfg(target_os = "windows")]
+unsafe fn resolve_activatable_root_owner(
+    popup_hwnd: windows_sys::Win32::Foundation::HWND,
+) -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetWindow, GetWindowLongPtrW, IsWindow, WS_DISABLED,
+        WS_EX_NOACTIVATE,
+    };
+
+    unsafe {
+        let mut cur = GetWindow(popup_hwnd, GW_OWNER);
+        let mut steps = 0usize;
+        while !cur.is_null() && steps < 16 {
+            let next = GetWindow(cur, GW_OWNER);
+            if next.is_null() {
+                break;
+            }
+            cur = next;
+            steps += 1;
+        }
+        if cur.is_null() || cur == popup_hwnd || IsWindow(cur) == 0 {
+            return std::ptr::null_mut();
+        }
+        let ex_style = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+        if (ex_style & vetra_core::num::u32_to_isize(WS_EX_NOACTIVATE)) != 0 {
+            return std::ptr::null_mut();
+        }
+        let style = GetWindowLongPtrW(cur, GWL_STYLE);
+        if (style & vetra_core::num::u32_to_isize(WS_DISABLED)) != 0 {
+            return std::ptr::null_mut();
+        }
+        cur
+    }
+}
+
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn noactivate_popup_wndproc(
     hwnd: windows_sys::Win32::Foundation::HWND,
     msg: u32,
     wparam: windows_sys::Win32::Foundation::WPARAM,
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, GetPropW, MA_NOACTIVATE, RemovePropW, WM_MOUSEACTIVATE,
-        WM_NCDESTROY,
+        CallWindowProcW, DefWindowProcW, GetForegroundWindow, GetPropW, MA_NOACTIVATE, RemovePropW,
+        SetForegroundWindow, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY,
+        WM_RBUTTONDOWN, WM_XBUTTONDOWN,
     };
 
     if msg == WM_MOUSEACTIVATE {
@@ -848,7 +960,7 @@ unsafe extern "system" fn noactivate_popup_wndproc(
             let _ = RemovePropW(hwnd, NOACTIVATE_ORIG_WNDPROC_PROP.as_ptr());
         }
     }
-    if orig.is_null() {
+    let result = if orig.is_null() {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     } else {
         let orig_fn: unsafe extern "system" fn(
@@ -858,7 +970,25 @@ unsafe extern "system" fn noactivate_popup_wndproc(
             windows_sys::Win32::Foundation::LPARAM,
         ) -> windows_sys::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
         unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) }
+    };
+    if !is_background_test_mode()
+        && matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        )
+    {
+        unsafe {
+            let root_owner = resolve_activatable_root_owner(hwnd);
+            if !root_owner.is_null()
+                && GetForegroundWindow() != root_owner
+                && GetActiveWindow() != root_owner
+            {
+                let _ = SetForegroundWindow(root_owner);
+                let _ = SetActiveWindow(root_owner);
+            }
+        }
     }
+    result
 }
 
 #[cfg(target_os = "windows")]

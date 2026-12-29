@@ -504,7 +504,19 @@ impl VetraWindow {
         let scrim_moved = self.js_dialogs.last_scrim_geom != Some(geom.scrim_geom);
         if scrim_moved && scrim_hwnd != 0 {
             self.js_dialogs.last_scrim_geom = Some(geom.scrim_geom);
-            present_dimming_scrim_hwnd(scrim_hwnd, geom.scrim_geom, MODAL_SCRIM_ALPHA, bg_test);
+            let popup_hwnd = self.js_dialogs.hwnd;
+            cx.foreground_executor()
+                .spawn(async move {
+                    present_dimming_scrim_hwnd_below(
+                        scrim_hwnd,
+                        popup_hwnd,
+                        geom.scrim_geom,
+                        MODAL_SCRIM_ALPHA,
+                        255,
+                        bg_test,
+                    );
+                })
+                .detach();
         }
         let anchor = (
             geom.target_x_px,
@@ -1007,8 +1019,9 @@ impl VetraWindow {
                     set_dimming_scrim_blocking(scrim_hwnd);
                 }
                 if scrim_moved && scrim_hwnd != 0 {
-                    present_dimming_scrim_hwnd_with_factor(
+                    present_dimming_scrim_hwnd_below(
                         scrim_hwnd,
+                        popup_hwnd,
                         scrim_geom,
                         MODAL_SCRIM_ALPHA,
                         scrim_factor,
@@ -1079,9 +1092,11 @@ impl VetraWindow {
 
                 let scrim_hwnd =
                     ensure_dimming_scrim_hwnd(0, parent_hwnd_raw, DimmingScrimInput::Block);
+                set_dimming_scrim_focus_target(scrim_hwnd, popup_hwnd);
                 let initial_scrim_factor = if reduce_motion { 255 } else { 0 };
-                present_dimming_scrim_hwnd_with_factor(
+                present_dimming_scrim_hwnd_below(
                     scrim_hwnd,
+                    popup_hwnd,
                     scrim_geom,
                     MODAL_SCRIM_ALPHA,
                     initial_scrim_factor,

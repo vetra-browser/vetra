@@ -11,6 +11,99 @@ pub(crate) enum DimmingScrimInput {
 }
 
 #[cfg(target_os = "windows")]
+const SCRIM_FOCUS_TARGET_PROP: &[u16] = &[
+    b'V' as u16,
+    b'e' as u16,
+    b't' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'S' as u16,
+    b'c' as u16,
+    b'r' as u16,
+    b'i' as u16,
+    b'm' as u16,
+    b'F' as u16,
+    b'o' as u16,
+    b'c' as u16,
+    b'u' as u16,
+    b's' as u16,
+    0,
+];
+
+#[cfg(target_os = "windows")]
+unsafe fn is_enabled_live_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetWindowLongPtrW, IsWindow, WS_DISABLED,
+    };
+
+    !hwnd.is_null()
+        && unsafe { IsWindow(hwnd) != 0 }
+        && (unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) }
+            & vetra_core::num::u32_to_isize(WS_DISABLED))
+            == 0
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn activate_scrim_focus_target(scrim_hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetActiveWindow, SetFocus};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GW_OWNER, GetPropW, GetWindow, IsChild, SetForegroundWindow,
+    };
+
+    if super::is_background_test_mode() {
+        return;
+    }
+    unsafe {
+        let prop_target = GetPropW(scrim_hwnd, SCRIM_FOCUS_TARGET_PROP.as_ptr());
+        let target = if is_enabled_live_hwnd(prop_target) {
+            prop_target
+        } else {
+            let owner = GetWindow(scrim_hwnd, GW_OWNER);
+            if is_enabled_live_hwnd(owner) {
+                owner
+            } else {
+                std::ptr::null_mut()
+            }
+        };
+        if !target.is_null() {
+            let _ = SetForegroundWindow(target);
+            let _ = SetActiveWindow(target);
+            let cur_focus = GetFocus();
+            let focus_inside =
+                !cur_focus.is_null() && (cur_focus == target || IsChild(target, cur_focus) != 0);
+            if !focus_inside {
+                let _ = SetFocus(target);
+            }
+        }
+    }
+}
+
+pub(crate) fn set_dimming_scrim_focus_target(scrim_hwnd_raw: usize, target_hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    if scrim_hwnd_raw != 0 {
+        use windows_sys::Win32::Foundation::{HANDLE, HWND};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, RemovePropW, SetPropW};
+
+        let hwnd = scrim_hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                if target_hwnd_raw != 0 && IsWindow(target_hwnd_raw as HWND) != 0 {
+                    let _ = SetPropW(
+                        hwnd,
+                        SCRIM_FOCUS_TARGET_PROP.as_ptr(),
+                        target_hwnd_raw as HANDLE,
+                    );
+                } else {
+                    let _ = RemovePropW(hwnd, SCRIM_FOCUS_TARGET_PROP.as_ptr());
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (scrim_hwnd_raw, target_hwnd_raw);
+}
+
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn dimming_scrim_wndproc(
     hwnd: windows_sys::Win32::Foundation::HWND,
     msg: u32,
@@ -21,11 +114,22 @@ unsafe extern "system" fn dimming_scrim_wndproc(
         BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetStockObject, PAINTSTRUCT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, MA_NOACTIVATE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT,
+        DefWindowProcW, MA_NOACTIVATE, RemovePropW, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
+        WM_LBUTTONDOWN, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT,
+        WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
     };
 
     match msg {
         WM_MOUSEACTIVATE => vetra_core::num::u32_to_isize(MA_NOACTIVATE),
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONDBLCLK
+        | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK => {
+            unsafe { activate_scrim_focus_target(hwnd) };
+            0
+        }
+        WM_NCDESTROY => unsafe {
+            let _ = RemovePropW(hwnd, SCRIM_FOCUS_TARGET_PROP.as_ptr());
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        },
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
@@ -62,6 +166,9 @@ pub(crate) fn ensure_dimming_scrim_hwnd(
 
         unsafe {
             if existing_raw != 0 && IsWindow(existing_raw as HWND) != 0 {
+                if owner_hwnd_raw != 0 {
+                    set_dimming_scrim_focus_target(existing_raw, owner_hwnd_raw);
+                }
                 return existing_raw;
             }
             let owner = if owner_hwnd_raw != 0 && IsWindow(owner_hwnd_raw as HWND) != 0 {
@@ -126,6 +233,9 @@ pub(crate) fn ensure_dimming_scrim_hwnd(
                 (&raw const border_none).cast(),
                 vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
             );
+            if owner_hwnd_raw != 0 {
+                set_dimming_scrim_focus_target(hwnd as usize, owner_hwnd_raw);
+            }
             hwnd as usize
         }
     }
@@ -428,6 +538,7 @@ pub(crate) fn query_modal_scrim_geometry(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn present_dimming_scrim_hwnd(
     scrim_hwnd_raw: usize,
     geom: ModalScrimGeometry,
@@ -438,8 +549,48 @@ pub(crate) fn present_dimming_scrim_hwnd(
 }
 
 #[cfg(target_os = "windows")]
+unsafe fn resolve_scrim_insert_after_hwnd(
+    scrim_hwnd: windows_sys::Win32::Foundation::HWND,
+    explicit_above_raw: usize,
+) -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GW_HWNDPREV, GW_OWNER, GetWindow, HWND_TOP, IsWindow, IsWindowVisible,
+    };
+
+    unsafe {
+        if explicit_above_raw != 0 {
+            let explicit = explicit_above_raw as HWND;
+            if explicit != scrim_hwnd && IsWindow(explicit) != 0 {
+                return explicit;
+            }
+        }
+        let owner = GetWindow(scrim_hwnd, GW_OWNER);
+        if !owner.is_null() && IsWindow(owner) != 0 {
+            // Walk upward from `owner` to find the lowest visible owned overlay popup (such as
+            // `CustomizeToolbarBarView`, `JsDialogView`, or `ModalConfirmDialogView`), placing
+            // `scrim_hwnd` strictly beneath all visible owned overlays while still above `owner`.
+            let mut cur = GetWindow(owner, GW_HWNDPREV);
+            let mut steps = 0usize;
+            while !cur.is_null() && steps < 256 {
+                if cur != scrim_hwnd
+                    && GetWindow(cur, GW_OWNER) == owner
+                    && IsWindowVisible(cur) != 0
+                {
+                    return cur;
+                }
+                cur = GetWindow(cur, GW_HWNDPREV);
+                steps += 1;
+            }
+        }
+        HWND_TOP
+    }
+}
+
+#[cfg(target_os = "windows")]
 unsafe fn render_scrim_dib_and_present(
     hwnd: windows_sys::Win32::Foundation::HWND,
+    above_overlay_hwnd_raw: usize,
     screen_dc: windows_sys::Win32::Graphics::Gdi::HDC,
     mem_dc: windows_sys::Win32::Graphics::Gdi::HDC,
     geom: ModalScrimGeometry,
@@ -452,7 +603,7 @@ unsafe fn render_scrim_dib_and_present(
         CreateDIBSection, DIB_RGB_COLORS, DeleteObject, SelectObject,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ULW_ALPHA,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ULW_ALPHA,
         UpdateLayeredWindow,
     };
 
@@ -515,9 +666,10 @@ unsafe fn render_scrim_dib_and_present(
                 &raw const blend,
                 ULW_ALPHA,
             );
+            let insert_after = resolve_scrim_insert_after_hwnd(hwnd, above_overlay_hwnd_raw);
             let _ = SetWindowPos(
                 hwnd,
-                HWND_TOP,
+                insert_after,
                 0,
                 0,
                 0,
@@ -530,8 +682,27 @@ unsafe fn render_scrim_dib_and_present(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn present_dimming_scrim_hwnd_with_factor(
     scrim_hwnd_raw: usize,
+    geom: ModalScrimGeometry,
+    alpha: u8,
+    factor_alpha: u8,
+    background_test: bool,
+) {
+    present_dimming_scrim_hwnd_below(
+        scrim_hwnd_raw,
+        0,
+        geom,
+        alpha,
+        factor_alpha,
+        background_test,
+    );
+}
+
+pub(crate) fn present_dimming_scrim_hwnd_below(
+    scrim_hwnd_raw: usize,
+    above_overlay_hwnd_raw: usize,
     geom: ModalScrimGeometry,
     alpha: u8,
     factor_alpha: u8,
@@ -554,13 +725,32 @@ pub(crate) fn present_dimming_scrim_hwnd_with_factor(
                 return;
             }
             if background_test {
+                let insert_after = if above_overlay_hwnd_raw != 0
+                    && above_overlay_hwnd_raw != scrim_hwnd_raw
+                    && IsWindow(above_overlay_hwnd_raw as HWND) != 0
+                {
+                    above_overlay_hwnd_raw as HWND
+                } else {
+                    HWND_BOTTOM
+                };
+                let (bg_x, bg_y, bg_w, bg_h) =
+                    if geom.rect.left <= -10_000 && geom.rect.top <= -10_000 {
+                        (
+                            geom.rect.left,
+                            geom.rect.top,
+                            geom.rect.width.max(1),
+                            geom.rect.height.max(1),
+                        )
+                    } else {
+                        (-30_500, -30_500, 1, 1)
+                    };
                 let _ = SetWindowPos(
                     hwnd,
-                    HWND_BOTTOM,
-                    -30_500,
-                    -30_500,
-                    1,
-                    1,
+                    insert_after,
+                    bg_x,
+                    bg_y,
+                    bg_w,
+                    bg_h,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
                 return;
@@ -572,14 +762,124 @@ pub(crate) fn present_dimming_scrim_hwnd_with_factor(
             }
             let mem_dc = CreateCompatibleDC(screen_dc);
             if !mem_dc.is_null() {
-                render_scrim_dib_and_present(hwnd, screen_dc, mem_dc, geom, alpha, factor_alpha);
+                render_scrim_dib_and_present(
+                    hwnd,
+                    above_overlay_hwnd_raw,
+                    screen_dc,
+                    mem_dc,
+                    geom,
+                    alpha,
+                    factor_alpha,
+                );
                 let _ = DeleteDC(mem_dc);
             }
             let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
         }
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = (scrim_hwnd_raw, geom, alpha, factor_alpha, background_test);
+    let _ = (
+        scrim_hwnd_raw,
+        above_overlay_hwnd_raw,
+        geom,
+        alpha,
+        factor_alpha,
+        background_test,
+    );
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StagedCustomizeOverlaySync {
+    pub(crate) owner_hwnd_raw: usize,
+    pub(crate) bar_hwnd_raw: usize,
+    pub(crate) bar_rect_px: Option<(i32, i32, i32, i32)>,
+    pub(crate) scrim_hwnd_raw: usize,
+    pub(crate) scrim_update: Option<(ModalScrimGeometry, u8, u8)>,
+    pub(crate) background_test: bool,
+}
+
+#[cfg(target_os = "windows")]
+std::thread_local! {
+    static STAGED_CUSTOMIZE_OVERLAY_SYNCS: std::cell::RefCell<Vec<StagedCustomizeOverlaySync>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn stage_customize_overlay_sync(next: StagedCustomizeOverlaySync) {
+    #[cfg(target_os = "windows")]
+    STAGED_CUSTOMIZE_OVERLAY_SYNCS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|item| item.owner_hwnd_raw == next.owner_hwnd_raw)
+        {
+            if next.bar_hwnd_raw != 0 {
+                existing.bar_hwnd_raw = next.bar_hwnd_raw;
+            }
+            if next.bar_rect_px.is_some() {
+                existing.bar_rect_px = next.bar_rect_px;
+            }
+            if next.scrim_hwnd_raw != 0 {
+                existing.scrim_hwnd_raw = next.scrim_hwnd_raw;
+            }
+            if next.scrim_update.is_some() {
+                existing.scrim_update = next.scrim_update;
+            }
+            existing.background_test = next.background_test;
+        } else {
+            list.push(next);
+        }
+    });
+    #[cfg(not(target_os = "windows"))]
+    let _ = next;
+}
+
+pub(crate) fn clear_staged_customize_overlay_sync(owner_hwnd_raw: usize) {
+    #[cfg(target_os = "windows")]
+    STAGED_CUSTOMIZE_OVERLAY_SYNCS.with(|cell| {
+        cell.borrow_mut()
+            .retain(|item| item.owner_hwnd_raw != owner_hwnd_raw);
+    });
+    #[cfg(not(target_os = "windows"))]
+    let _ = owner_hwnd_raw;
+}
+
+pub(crate) fn flush_staged_customize_overlay_syncs() {
+    #[cfg(target_os = "windows")]
+    {
+        let batch = STAGED_CUSTOMIZE_OVERLAY_SYNCS.with(|cell| {
+            let mut list = cell.borrow_mut();
+            if list.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *list)
+            }
+        });
+        for item in batch {
+            if item.bar_hwnd_raw != 0
+                && let Some((x, y, w, h)) = item.bar_rect_px
+            {
+                super::popups::sync_owned_floating_panel_rect_px(
+                    item.bar_hwnd_raw,
+                    x,
+                    y,
+                    w,
+                    h,
+                    item.background_test,
+                );
+            }
+            if item.scrim_hwnd_raw != 0
+                && let Some((geom, alpha, factor)) = item.scrim_update
+            {
+                present_dimming_scrim_hwnd_below(
+                    item.scrim_hwnd_raw,
+                    item.bar_hwnd_raw,
+                    geom,
+                    alpha,
+                    factor,
+                    item.background_test,
+                );
+            }
+        }
+    }
 }
 
 pub(crate) fn set_dimming_scrim_opacity_factor(

@@ -10,5 +10,6 @@ mod lifecycle;
 mod page_context_menu;
 mod permissions;
 mod session_and_history;
+mod toolbar_customize;
 mod web_content;
 mod window_and_chrome;

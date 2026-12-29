@@ -247,6 +247,600 @@ fn dimming_scrim_hwnd_supports_zero_copy_opacity_factor_updates_and_passthrough_
     destroy_dimming_scrim_hwnd(scrim);
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn dimming_scrim_click_activates_and_focuses_unfocused_owner_window() {
+    use super::super::{DimmingScrimInput, destroy_dimming_scrim_hwnd, ensure_dimming_scrim_hwnd};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetActiveWindow, GetFocus, SetActiveWindow, SetFocus,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SendMessageW, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    };
+
+    let class_static: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    unsafe {
+        let other = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class_static.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP | WS_VISIBLE,
+            -30_500,
+            -30_500,
+            80,
+            60,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        let owner = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class_static.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP | WS_VISIBLE,
+            -30_400,
+            -30_500,
+            120,
+            90,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        assert!(!other.is_null() && !owner.is_null());
+
+        let _ = SetActiveWindow(other);
+        let _ = SetFocus(other);
+        assert_eq!(GetActiveWindow(), other);
+
+        let scrim = ensure_dimming_scrim_hwnd(0, owner as usize, DimmingScrimInput::Block);
+        assert_ne!(scrim, 0);
+
+        let _ = SendMessageW(scrim as HWND, WM_MOUSEACTIVATE, owner as usize, 0x0201_0001);
+        let _ = SendMessageW(scrim as HWND, WM_LBUTTONDOWN, 1, 0);
+
+        let active_after = GetActiveWindow();
+        let focus_after = GetFocus();
+
+        destroy_dimming_scrim_hwnd(scrim);
+        let _ = DestroyWindow(owner);
+        let _ = DestroyWindow(other);
+
+        assert_eq!(
+            active_after, owner,
+            "clicking dimming scrim must activate its unfocused owner window"
+        );
+        assert_eq!(
+            focus_after, owner,
+            "clicking dimming scrim must transfer keyboard focus to its owner window"
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn is_hwnd_below_in_z_order(
+    upper: windows_sys::Win32::Foundation::HWND,
+    lower: windows_sys::Win32::Foundation::HWND,
+) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GW_HWNDNEXT, GetWindow};
+
+    unsafe {
+        let mut cur = GetWindow(upper, GW_HWNDNEXT);
+        while !cur.is_null() {
+            if cur == lower {
+                return true;
+            }
+            cur = GetWindow(cur, GW_HWNDNEXT);
+        }
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn create_offscreen_customize_scrim_fixture() -> (
+    windows_sys::Win32::Foundation::HWND,
+    windows_sys::Win32::Foundation::HWND,
+    usize,
+) {
+    use super::super::{
+        CUSTOMIZE_SCRIM_ALPHA, DimmingScrimInput, ModalScrimGeometry,
+        configure_owned_floating_panel_hwnd, ensure_dimming_scrim_hwnd, present_dimming_scrim_hwnd,
+    };
+    use crate::fullscreen_anim::PhysicalRect;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    };
+
+    let class_static: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    unsafe {
+        let owner = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class_static.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP | WS_VISIBLE,
+            -30_500,
+            -30_500,
+            200,
+            160,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        let overlay = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class_static.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            -30_500,
+            -30_500,
+            120,
+            80,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        assert!(!owner.is_null() && !overlay.is_null());
+
+        let scrim = ensure_dimming_scrim_hwnd(0, owner as usize, DimmingScrimInput::Block);
+        configure_owned_floating_panel_hwnd(
+            overlay as usize,
+            owner as usize,
+            -30_500,
+            -30_500,
+            120.0,
+            80.0,
+            1.0,
+            false,
+        );
+        let initial_geom = ModalScrimGeometry {
+            rect: PhysicalRect {
+                left: -30_500,
+                top: -30_500,
+                width: 200,
+                height: 140,
+            },
+            top_radius_px: 0.0,
+            bottom_radius_px: 7.0,
+        };
+        present_dimming_scrim_hwnd(scrim, initial_geom, CUSTOMIZE_SCRIM_ALPHA, false);
+        (owner, overlay, scrim)
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn presenting_dimming_scrim_never_rises_above_customize_overlay_popup_in_z_order() {
+    use super::super::destroy_dimming_scrim_hwnd;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    unsafe {
+        let (owner, overlay, scrim) = create_offscreen_customize_scrim_fixture();
+        let found_scrim_below_overlay = is_hwnd_below_in_z_order(overlay, scrim as HWND);
+
+        destroy_dimming_scrim_hwnd(scrim);
+        let _ = DestroyWindow(overlay);
+        let _ = DestroyWindow(owner);
+
+        assert!(
+            found_scrim_below_overlay,
+            "dimming scrim rose above customize overlay popup in Win32 Z-order"
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn staged_customize_overlay_flush_moves_resizes_and_preserves_z_order() {
+    use super::super::{
+        CUSTOMIZE_SCRIM_ALPHA, ModalScrimGeometry, StagedCustomizeOverlaySync,
+        destroy_dimming_scrim_hwnd, flush_staged_customize_overlay_syncs,
+        stage_customize_overlay_sync,
+    };
+    use crate::fullscreen_anim::PhysicalRect;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, GetWindowRect};
+
+    unsafe {
+        let (owner, overlay, scrim) = create_offscreen_customize_scrim_fixture();
+        let resized_scrim_geom = ModalScrimGeometry {
+            rect: PhysicalRect {
+                left: -30_320,
+                top: -30_360,
+                width: 160,
+                height: 110,
+            },
+            top_radius_px: 0.0,
+            bottom_radius_px: 7.0,
+        };
+        stage_customize_overlay_sync(StagedCustomizeOverlaySync {
+            owner_hwnd_raw: owner as usize,
+            bar_hwnd_raw: overlay as usize,
+            bar_rect_px: Some((-30_312, -30_344, 144, 72)),
+            scrim_hwnd_raw: scrim,
+            scrim_update: Some((resized_scrim_geom, CUSTOMIZE_SCRIM_ALPHA, 255)),
+            background_test: false,
+        });
+        flush_staged_customize_overlay_syncs();
+
+        let mut overlay_rc: RECT = std::mem::zeroed();
+        let mut scrim_rc: RECT = std::mem::zeroed();
+        let _ = GetWindowRect(overlay, &raw mut overlay_rc);
+        let _ = GetWindowRect(scrim as HWND, &raw mut scrim_rc);
+        let found_scrim_below = is_hwnd_below_in_z_order(overlay, scrim as HWND);
+
+        destroy_dimming_scrim_hwnd(scrim);
+        let _ = DestroyWindow(overlay);
+        let _ = DestroyWindow(owner);
+
+        assert_eq!(
+            (
+                overlay_rc.left,
+                overlay_rc.top,
+                overlay_rc.right - overlay_rc.left,
+                overlay_rc.bottom - overlay_rc.top,
+            ),
+            (-30_312, -30_344, 144, 72)
+        );
+        assert_eq!(
+            (
+                scrim_rc.left,
+                scrim_rc.top,
+                scrim_rc.right - scrim_rc.left,
+                scrim_rc.bottom - scrim_rc.top,
+            ),
+            (-30_320, -30_360, 160, 110)
+        );
+        assert!(found_scrim_below);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Default)]
+struct ModalResizeSimState {
+    overlay: usize,
+    scrim: usize,
+    sampled_overlay_during_drag: (i32, i32, i32, i32),
+    sampled_scrim_during_drag: (i32, i32, i32, i32),
+    scrim_below_during_drag: bool,
+}
+
+#[cfg(target_os = "windows")]
+std::thread_local! {
+    static MODAL_RESIZE_SIM: std::cell::Cell<ModalResizeSimState> =
+        const { std::cell::Cell::new(ModalResizeSimState {
+            overlay: 0,
+            scrim: 0,
+            sampled_overlay_during_drag: (0, 0, 0, 0),
+            sampled_scrim_during_drag: (0, 0, 0, 0),
+            scrim_below_during_drag: false,
+        }) };
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn stage_modal_resize_sim_overlay(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    st: ModalResizeSimState,
+) {
+    use super::super::{
+        CUSTOMIZE_SCRIM_ALPHA, ModalScrimGeometry, StagedCustomizeOverlaySync,
+        stage_customize_overlay_sync,
+    };
+    use crate::fullscreen_anim::PhysicalRect;
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+    if st.overlay == 0 || st.scrim == 0 {
+        return;
+    }
+    let mut client_rc: RECT = unsafe { std::mem::zeroed() };
+    let mut origin = POINT { x: 0, y: 0 };
+    if unsafe {
+        GetClientRect(hwnd, &raw mut client_rc) != 0 && ClientToScreen(hwnd, &raw mut origin) != 0
+    } {
+        let cw = (client_rc.right - client_rc.left).max(1);
+        let ch = (client_rc.bottom - client_rc.top).max(1);
+        let bar_x = origin.x + (cw - 120) / 2;
+        let bar_y = origin.y + (ch - 80) / 2;
+        let scrim_geom = ModalScrimGeometry {
+            rect: PhysicalRect {
+                left: origin.x,
+                top: origin.y,
+                width: cw,
+                height: ch,
+            },
+            top_radius_px: 0.0,
+            bottom_radius_px: 0.0,
+        };
+        stage_customize_overlay_sync(StagedCustomizeOverlaySync {
+            owner_hwnd_raw: hwnd as usize,
+            bar_hwnd_raw: st.overlay,
+            bar_rect_px: Some((bar_x, bar_y, 120, 80)),
+            scrim_hwnd_raw: st.scrim,
+            scrim_update: Some((scrim_geom, CUSTOMIZE_SCRIM_ALPHA, 255)),
+            background_test: false,
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn modal_resize_inner_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use std::cell::Cell;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_MOVE,
+        WM_NCLBUTTONDOWN, WM_SIZE,
+    };
+
+    match msg {
+        WM_MOVE | WM_SIZE => {
+            let st = MODAL_RESIZE_SIM.with(Cell::get);
+            unsafe { stage_modal_resize_sim_overlay(hwnd, st) };
+            0
+        }
+        WM_NCLBUTTONDOWN => {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    -30_180,
+                    -30_240,
+                    320,
+                    220,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            MODAL_RESIZE_SIM.with(|cell| {
+                let mut st = cell.get();
+                let mut ov_rc: RECT = unsafe { std::mem::zeroed() };
+                let mut sc_rc: RECT = unsafe { std::mem::zeroed() };
+                unsafe {
+                    let _ = GetWindowRect(st.overlay as HWND, &raw mut ov_rc);
+                    let _ = GetWindowRect(st.scrim as HWND, &raw mut sc_rc);
+                    st.sampled_overlay_during_drag = (
+                        ov_rc.left,
+                        ov_rc.top,
+                        ov_rc.right - ov_rc.left,
+                        ov_rc.bottom - ov_rc.top,
+                    );
+                    st.sampled_scrim_during_drag = (
+                        sc_rc.left,
+                        sc_rc.top,
+                        sc_rc.right - sc_rc.left,
+                        sc_rc.bottom - sc_rc.top,
+                    );
+                    st.scrim_below_during_drag =
+                        is_hwnd_below_in_z_order(st.overlay as HWND, st.scrim as HWND);
+                }
+                cell.set(st);
+            });
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn create_modal_resize_sim_fixture() -> (
+    windows_sys::Win32::Foundation::HWND,
+    windows_sys::Win32::Foundation::HWND,
+    usize,
+) {
+    use super::super::{
+        CUSTOMIZE_SCRIM_ALPHA, DimmingScrimInput, ModalScrimGeometry,
+        configure_owned_floating_panel_hwnd, ensure_dimming_scrim_hwnd,
+        ensure_window_controls_diag_hook, present_dimming_scrim_hwnd,
+    };
+    use crate::fullscreen_anim::PhysicalRect;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, RegisterClassExW, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    };
+
+    let host_class: Vec<u16> = "VetraModalResizeSimHost\0".encode_utf16().collect();
+    let static_class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: vetra_core::num::usize_to_u32(std::mem::size_of::<WNDCLASSEXW>()),
+            lpfnWndProc: Some(modal_resize_inner_wndproc),
+            lpszClassName: host_class.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        let _ = RegisterClassExW(&raw const wc);
+
+        let owner = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            host_class.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP | WS_VISIBLE,
+            -30_500,
+            -30_500,
+            400,
+            280,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        let overlay = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            static_class.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            -30_500,
+            -30_500,
+            120,
+            80,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        assert!(!owner.is_null() && !overlay.is_null());
+        ensure_window_controls_diag_hook(owner as usize);
+
+        let scrim = ensure_dimming_scrim_hwnd(0, owner as usize, DimmingScrimInput::Block);
+        configure_owned_floating_panel_hwnd(
+            overlay as usize,
+            owner as usize,
+            -30_360,
+            -30_400,
+            120.0,
+            80.0,
+            1.0,
+            false,
+        );
+        present_dimming_scrim_hwnd(
+            scrim,
+            ModalScrimGeometry {
+                rect: PhysicalRect {
+                    left: -30_500,
+                    top: -30_500,
+                    width: 400,
+                    height: 280,
+                },
+                top_radius_px: 0.0,
+                bottom_radius_px: 0.0,
+            },
+            CUSTOMIZE_SCRIM_ALPHA,
+            false,
+        );
+        (owner, overlay, scrim)
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn modal_resize_inside_nc_lbuttondown_flushes_staged_customize_overlay_immediately() {
+    use super::super::destroy_dimming_scrim_hwnd;
+    use std::cell::Cell;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, SendMessageW, WM_NCLBUTTONDOWN,
+    };
+
+    unsafe {
+        let (owner, overlay, scrim) = create_modal_resize_sim_fixture();
+        MODAL_RESIZE_SIM.with(|cell| {
+            cell.set(ModalResizeSimState {
+                overlay: overlay as usize,
+                scrim,
+                ..ModalResizeSimState::default()
+            });
+        });
+
+        // HTLEFT = 10: triggers simulated live border-drag resize inside WM_NCLBUTTONDOWN.
+        let _ = SendMessageW(owner, WM_NCLBUTTONDOWN, 10, 0);
+        let result = MODAL_RESIZE_SIM.with(Cell::get);
+        MODAL_RESIZE_SIM.with(|cell| cell.set(ModalResizeSimState::default()));
+
+        destroy_dimming_scrim_hwnd(scrim);
+        let _ = DestroyWindow(overlay);
+        let _ = DestroyWindow(owner);
+
+        assert_eq!(
+            result.sampled_overlay_during_drag,
+            (-30_080, -30_170, 120, 80),
+            "customize palette did not move synchronously during modal WM_NCLBUTTONDOWN border resize"
+        );
+        assert_eq!(
+            result.sampled_scrim_during_drag,
+            (-30_180, -30_240, 320, 220),
+            "dimming scrim did not move/resize synchronously during modal WM_NCLBUTTONDOWN border resize"
+        );
+        assert!(
+            result.scrim_below_during_drag,
+            "dimming scrim rose above customize palette during modal WM_NCLBUTTONDOWN border resize"
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn clicking_submenu_owned_by_noactivate_menu_preserves_active_main_window() {
+    use crate::platform::ensure_noactivate_popup_hwnd;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    };
+
+    let class_static: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    unsafe {
+        let main_win = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class_static.as_ptr(),
+            std::ptr::null(),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            -30_600,
+            -30_600,
+            240,
+            180,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        let parent_menu = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class_static.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP | WS_VISIBLE,
+            -30_550,
+            -30_550,
+            120,
+            120,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        ensure_noactivate_popup_hwnd(parent_menu);
+        let submenu = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class_static.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP | WS_VISIBLE,
+            -30_430,
+            -30_550,
+            120,
+            100,
+            parent_menu,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        ensure_noactivate_popup_hwnd(submenu);
+
+        let _ = SetActiveWindow(main_win);
+        assert_eq!(GetActiveWindow(), main_win);
+
+        let _ = SendMessageW(submenu, WM_LBUTTONDOWN, 1, 0x000A_000A);
+        let active_during_down = GetActiveWindow();
+        let _ = SendMessageW(submenu, WM_LBUTTONUP, 0, 0x000A_000A);
+        let active_after_up = GetActiveWindow();
+
+        let _ = DestroyWindow(submenu);
+        let _ = DestroyWindow(parent_menu);
+        let _ = DestroyWindow(main_win);
+
+        assert_eq!(
+            active_during_down, main_win,
+            "clicking submenu owned by noactivate menu must never deactivate main browser window"
+        );
+        assert_eq!(active_after_up, main_win);
+    }
+}
+
 #[test]
 fn alt_only_modifier_matches_only_bare_alt() {
     use super::super::tabs::is_alt_only_modifier;
@@ -665,38 +1259,81 @@ fn settings_persistence_coalesces_writes_and_filters_own_watcher_echoes() {
 #[test]
 fn customize_parent_geometry_cache_detects_stationary_and_changed_frames() {
     use super::super::CustomizeParentGeometryKey;
-    use gpui::{bounds, point, px, size};
+    use gpui::{px, size};
 
-    let b1 = bounds(point(px(100.0), px(80.0)), size(px(1280.0), px(820.0)));
+    let origin1 = (125, 100);
     let vp1 = size(px(1280.0), px(820.0));
-    let k1 = CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, -1.0, 310.0, false);
-    let k_same = CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, -1.0, 310.0, false);
+    let k1 = CustomizeParentGeometryKey::new(
+        origin1, vp1, 1.25, 76.0, -1.0, -1.0, 496.0, 310.0, false, false,
+    );
+    let k_same = CustomizeParentGeometryKey::new(
+        origin1, vp1, 1.25, 76.0, -1.0, -1.0, 496.0, 310.0, false, false,
+    );
     assert_eq!(k1, k_same);
 
-    let b_moved = bounds(point(px(101.0), px(80.0)), size(px(1280.0), px(820.0)));
+    let origin_moved = (126, 100);
     assert_ne!(
         k1,
-        CustomizeParentGeometryKey::new(b_moved, vp1, 1.25, 76.0, -1.0, 310.0, false)
+        CustomizeParentGeometryKey::new(
+            origin_moved,
+            vp1,
+            1.25,
+            76.0,
+            -1.0,
+            -1.0,
+            496.0,
+            310.0,
+            false,
+            false,
+        )
     );
     assert_ne!(
         k1,
-        CustomizeParentGeometryKey::new(b1, vp1, 1.5, 76.0, -1.0, 310.0, false)
+        CustomizeParentGeometryKey::new(
+            origin1, vp1, 1.5, 76.0, -1.0, -1.0, 496.0, 310.0, false, false,
+        )
     );
     assert_ne!(
         k1,
-        CustomizeParentGeometryKey::new(b1, vp1, 1.25, 40.0, -1.0, 310.0, false)
+        CustomizeParentGeometryKey::new(
+            origin1, vp1, 1.25, 40.0, -1.0, -1.0, 496.0, 310.0, false, false,
+        )
     );
     assert_ne!(
         k1,
-        CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, 740.0, 310.0, false)
+        CustomizeParentGeometryKey::new(
+            origin1, vp1, 1.25, 76.0, 740.0, -1.0, 496.0, 310.0, false, false,
+        )
     );
     assert_ne!(
         k1,
-        CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, -1.0, 386.0, false)
+        CustomizeParentGeometryKey::new(
+            origin1, vp1, 1.25, 76.0, -1.0, 740.0, 496.0, 310.0, false, false,
+        )
     );
     assert_ne!(
         k1,
-        CustomizeParentGeometryKey::new(b1, vp1, 1.25, 76.0, -1.0, 310.0, true)
+        CustomizeParentGeometryKey::new(
+            origin1, vp1, 1.25, 76.0, -1.0, -1.0, 344.0, 310.0, false, false,
+        )
+    );
+    assert_ne!(
+        k1,
+        CustomizeParentGeometryKey::new(
+            origin1, vp1, 1.25, 76.0, -1.0, -1.0, 496.0, 386.0, false, false,
+        )
+    );
+    assert_ne!(
+        k1,
+        CustomizeParentGeometryKey::new(
+            origin1, vp1, 1.25, 76.0, -1.0, -1.0, 496.0, 310.0, true, false,
+        )
+    );
+    assert_ne!(
+        k1,
+        CustomizeParentGeometryKey::new(
+            origin1, vp1, 1.25, 76.0, -1.0, -1.0, 496.0, 310.0, false, true,
+        )
     );
 }
 

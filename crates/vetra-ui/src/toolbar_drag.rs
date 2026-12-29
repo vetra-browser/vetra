@@ -18,9 +18,18 @@ pub(crate) struct ToolbarItemKey {
     pub(crate) occurrence: usize,
 }
 
+#[cfg(test)]
 pub(crate) fn available_palette_items(
     panels: &[ChromePanelConfig],
     include_window_controls: bool,
+) -> Vec<ToolbarItem> {
+    available_palette_items_with_active_drag(panels, include_window_controls, None)
+}
+
+pub(crate) fn available_palette_items_with_active_drag(
+    panels: &[ChromePanelConfig],
+    include_window_controls: bool,
+    active_palette_drag_item: Option<ToolbarItem>,
 ) -> Vec<ToolbarItem> {
     ToolbarItem::ALL_ITEMS
         .into_iter()
@@ -28,7 +37,9 @@ pub(crate) fn available_palette_items(
             if item == ToolbarItem::WindowControls && !include_window_controls {
                 return false;
             }
-            item.is_repeatable() || !panels.iter().any(|p| p.items.contains(&item))
+            item.is_repeatable()
+                || active_palette_drag_item == Some(item)
+                || !panels.iter().any(|p| p.items.contains(&item))
         })
         .collect()
 }
@@ -159,6 +170,10 @@ pub(crate) struct ToolbarDragState {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PaletteDragState {
     pub(crate) generation: u64,
+    pub(crate) item: ToolbarItem,
+    pub(crate) start_screen_x: i32,
+    pub(crate) start_screen_y: i32,
+    pub(crate) dragging: bool,
     pub(crate) placed: Option<(ChromePanel, usize)>,
     pub(crate) hovered_new_panel_slot: Option<NewPanelDropSlot>,
 }

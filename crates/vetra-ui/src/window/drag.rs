@@ -64,40 +64,49 @@ impl CustomizeToolbarSnapshot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CustomizeParentGeometryKey {
-    origin_x_bits: u32,
-    origin_y_bits: u32,
-    size_w_bits: u32,
-    size_h_bits: u32,
+    client_left_px: i32,
+    client_top_px: i32,
     vp_w_bits: u32,
     vp_h_bits: u32,
     scale_bits: u32,
     chrome_bottom_bits: u32,
-    bottom_chrome_top_bits: u32,
+    scrim_bottom_bits: u32,
+    real_bottom_bits: u32,
+    bar_width_bits: u32,
     bar_height_bits: u32,
+    needs_scroll: bool,
     is_fullscreen: bool,
 }
 
 impl CustomizeParentGeometryKey {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "geometry cache key captures independent parent screen origin, viewport, chrome bands, and palette dimensions"
+    )]
     pub(super) fn new(
-        parent_bounds: Bounds<Pixels>,
+        client_origin_px: (i32, i32),
         parent_vp: gpui::Size<Pixels>,
         scale_factor: f32,
         chrome_bottom: f32,
-        bottom_chrome_top: f32,
+        scrim_bottom_top: f32,
+        real_bottom_top: f32,
+        bar_width: f32,
         bar_height: f32,
+        needs_scroll: bool,
         is_fullscreen: bool,
     ) -> Self {
         Self {
-            origin_x_bits: f32::from(parent_bounds.origin.x).to_bits(),
-            origin_y_bits: f32::from(parent_bounds.origin.y).to_bits(),
-            size_w_bits: f32::from(parent_bounds.size.width).to_bits(),
-            size_h_bits: f32::from(parent_bounds.size.height).to_bits(),
+            client_left_px: client_origin_px.0,
+            client_top_px: client_origin_px.1,
             vp_w_bits: f32::from(parent_vp.width).to_bits(),
             vp_h_bits: f32::from(parent_vp.height).to_bits(),
             scale_bits: scale_factor.to_bits(),
             chrome_bottom_bits: chrome_bottom.to_bits(),
-            bottom_chrome_top_bits: bottom_chrome_top.to_bits(),
+            scrim_bottom_bits: scrim_bottom_top.to_bits(),
+            real_bottom_bits: real_bottom_top.to_bits(),
+            bar_width_bits: bar_width.to_bits(),
             bar_height_bits: bar_height.to_bits(),
+            needs_scroll,
             is_fullscreen,
         }
     }
@@ -141,7 +150,7 @@ impl VetraWindow {
             self.toolbar.redo_stack.clear();
             self.widget_popover.pending_open_target = None;
             self.close_widget_popover(false, cx);
-            self.close_customize_toolbar_bar(cx);
+            self.dismiss_customize_toolbar_bar(cx);
             self.prune_empty_panels();
             if committing {
                 self.persist_and_sync_settings(cx);
@@ -403,13 +412,13 @@ impl VetraWindow {
 
     pub(super) fn sync_customize_palette_state(&self, cx: &mut Context<Self>) {
         if let Some(bar) = self.toolbar.bar_window {
-            let available =
-                available_palette_items(&self.settings.panels, !self.startup_system_window_frame);
+            let (available, dragged_item) = self.effective_customize_palette_items();
             let is_default = is_toolbar_layout_default(&self.settings);
             let menu_icon = MenuButtonIconConfig::from_settings(&self.settings);
             let can_undo = !self.toolbar.undo_stack.is_empty();
             let can_redo = !self.toolbar.redo_stack.is_empty();
             let _ = bar.update(cx, |view, _win, cx| {
+                view.set_dragged_item(dragged_item, cx);
                 view.set_available_items(available, cx);
                 view.set_is_default_order(is_default, cx);
                 view.set_menu_icon(menu_icon, cx);
@@ -906,25 +915,16 @@ impl VetraWindow {
             .collect()
     }
 
-    fn step_palette_item_drag(
+    fn finish_palette_item_drag(
         &mut self,
         item: ToolbarItem,
-        generation: u64,
-        parent_hwnd_raw: usize,
+        drag: PaletteDragState,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(mut drag) = self.toolbar.palette_drag else {
-            self.hide_drag_ghost(cx);
-            return false;
-        };
-        if drag.generation != generation || !self.toolbar.customize_active {
-            self.hide_drag_ghost(cx);
-            return false;
-        }
-        if !left_mouse_button_down() {
-            self.toolbar.palette_drag = None;
-            let pre_drag_snap = self.toolbar.drag_start_snapshot.take();
-            self.hide_drag_ghost(cx);
+    ) {
+        self.toolbar.palette_drag = None;
+        let pre_drag_snap = self.toolbar.drag_start_snapshot.take();
+        self.hide_drag_ghost(cx);
+        if drag.dragging {
             if let Some(slot) = drag.hovered_new_panel_slot {
                 if let Some((prev_panel, prev_idx)) = drag.placed
                     && prev_panel < self.settings.panels.len()
@@ -945,18 +945,50 @@ impl VetraWindow {
                 self.prune_empty_panels();
                 self.persist_and_sync_settings(cx);
             }
-            self.sync_customize_palette_state(cx);
-            cx.notify();
+        }
+        self.sync_customize_palette_state(cx);
+        cx.notify();
+    }
+
+    fn step_palette_item_drag(
+        &mut self,
+        item: ToolbarItem,
+        generation: u64,
+        parent_hwnd_raw: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut drag) = self.toolbar.palette_drag else {
+            self.hide_drag_ghost(cx);
+            return false;
+        };
+        if drag.generation != generation || !self.toolbar.customize_active {
+            self.hide_drag_ghost(cx);
+            return false;
+        }
+        if !left_mouse_button_down() {
+            self.finish_palette_item_drag(item, drag, cx);
             return false;
         }
         let Some((sx, sy)) = capture_cursor_screen_pos() else {
             return true;
         };
-        let over_palette = is_point_inside_hwnd_rect(self.toolbar.bar_hwnd, sx, sy);
         let scale = self
             .toolbar
             .bar_last_anchor
             .map_or(1.0, |(_, _, _, _, sf)| sf);
+        if !drag.dragging {
+            let dist_px = vetra_core::num::i32_to_f32(sx - drag.start_screen_x)
+                .hypot(vetra_core::num::i32_to_f32(sy - drag.start_screen_y));
+            if dist_px < TOOLBAR_DRAG_THRESHOLD_PX * scale {
+                return true;
+            }
+            drag.dragging = true;
+            self.toolbar.palette_drag = Some(drag);
+            self.show_drag_ghost(item, sx, sy, scale, cx);
+            self.sync_customize_palette_state(cx);
+            cx.notify();
+        }
+        let over_palette = is_point_inside_hwnd_rect(self.toolbar.bar_hwnd, sx, sy);
         self.move_drag_ghost(sx, sy, scale, cx);
         let Some((lx, ly)) = screen_point_to_client_logical(parent_hwnd_raw, sx, sy, scale) else {
             return true;
@@ -1061,20 +1093,18 @@ impl VetraWindow {
         self.toolbar.drag_generation = self.toolbar.drag_generation.wrapping_add(1);
         let generation = self.toolbar.palette_drag_generation.wrapping_add(1);
         self.toolbar.palette_drag_generation = generation;
+        let (start_screen_x, start_screen_y) = capture_cursor_screen_pos().unwrap_or((0, 0));
         self.toolbar.drag_start_snapshot =
             Some(CustomizeToolbarSnapshot::from_settings(&self.settings));
         self.toolbar.palette_drag = Some(PaletteDragState {
             generation,
+            item,
+            start_screen_x,
+            start_screen_y,
+            dragging: false,
             placed: None,
             hovered_new_panel_slot: None,
         });
-        let initial_scale = self
-            .toolbar
-            .bar_last_anchor
-            .map_or(1.0, |(_, _, _, _, sf)| sf);
-        if let Some((sx, sy)) = capture_cursor_screen_pos() {
-            self.show_drag_ghost(item, sx, sy, initial_scale, cx);
-        }
         let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
         let weak_this = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {

@@ -26,10 +26,11 @@ pub use blocked_popups::{
     BlockedPopupsPopupView, blocked_popups_popup_height,
 };
 
+#[cfg(test)]
+pub use customize::{CUSTOMIZE_TOOLBAR_PALETTE_WIDTH, compute_customize_palette_height};
 pub use customize::{
-    CUSTOMIZE_TOOLBAR_PALETTE_WIDTH, CustomizeToolbarBarView, MenuButtonIconConfig,
-    ToolbarDragGhostView, compute_customize_palette_height, toolbar_drag_ghost_size,
-    toolbar_drag_ghost_size_for,
+    CustomizePaletteLayout, CustomizeToolbarBarView, MenuButtonIconConfig, ToolbarDragGhostView,
+    compute_customize_palette_layout, toolbar_drag_ghost_size, toolbar_drag_ghost_size_for,
 };
 pub(crate) use customize::{
     render_menu_button_content, render_static_menu_button_content, toolbar_item_icon,

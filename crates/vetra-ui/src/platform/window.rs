@@ -926,6 +926,42 @@ pub(crate) fn is_hwnd_minimized(hwnd_raw: usize) -> bool {
     query_hwnd_minimized_state(hwnd_raw).is_some()
 }
 
+pub(crate) fn query_hwnd_client_logical_size(
+    hwnd_raw: usize,
+    scale_factor: f32,
+) -> Option<gpui::Size<gpui::Pixels>> {
+    #[cfg(target_os = "windows")]
+    if hwnd_raw != 0 && !is_hwnd_minimized(hwnd_raw) {
+        use windows_sys::Win32::Foundation::{HWND, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow};
+
+        let hwnd = hwnd_raw as HWND;
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let has_client = unsafe { IsWindow(hwnd) != 0 && GetClientRect(hwnd, &raw mut rc) != 0 };
+        let w_px = rc.right - rc.left;
+        let h_px = rc.bottom - rc.top;
+        if has_client && w_px > 0 && h_px > 0 {
+            let s = if scale_factor.is_finite() && scale_factor > 0.01 {
+                scale_factor
+            } else {
+                1.0
+            };
+            return Some(gpui::size(
+                gpui::px(vetra_core::num::i32_to_f32(w_px) / s),
+                gpui::px(vetra_core::num::i32_to_f32(h_px) / s),
+            ));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (hwnd_raw, scale_factor);
+    None
+}
+
 pub(crate) fn get_window_outer_rect_px(hwnd_raw: usize) -> Option<(i32, i32, i32, i32)> {
     #[cfg(target_os = "windows")]
     {
@@ -1882,6 +1918,46 @@ unsafe fn log_window_controls_diag_msg(
 }
 
 #[cfg(target_os = "windows")]
+std::thread_local! {
+    static WINDOWPOS_CHANGE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(target_os = "windows")]
+struct WindowPosChangeGuard {
+    entered_windowpos: bool,
+    can_flush_on_exit: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl WindowPosChangeGuard {
+    fn enter(msg: u32) -> Self {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGED;
+
+        let entered_windowpos = msg == WM_WINDOWPOSCHANGED;
+        let prev = WINDOWPOS_CHANGE_DEPTH.with(|c| {
+            let v = c.get();
+            if entered_windowpos {
+                c.set(v.saturating_add(1));
+            }
+            v
+        });
+        Self {
+            entered_windowpos,
+            can_flush_on_exit: prev == 0,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowPosChangeGuard {
+    fn drop(&mut self) {
+        if self.entered_windowpos {
+            WINDOWPOS_CHANGE_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn window_controls_diag_wndproc(
     hwnd: windows_sys::Win32::Foundation::HWND,
     msg: u32,
@@ -1889,9 +1965,12 @@ unsafe extern "system" fn window_controls_diag_wndproc(
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, GetPropW, RemovePropW, WM_NCDESTROY, WM_NCHITTEST,
-        WM_NCLBUTTONDOWN,
+        CallWindowProcW, DefWindowProcW, GetPropW, RemovePropW, WM_EXITSIZEMOVE, WM_MOVE,
+        WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SIZE, WM_TIMER,
+        WM_WINDOWPOSCHANGED,
     };
+
+    let windowpos_guard = WindowPosChangeGuard::enter(msg);
 
     if msg == WM_APP_START_WINDOW_MOVE {
         unsafe { handle_start_window_move_msg(hwnd) };
@@ -1918,6 +1997,21 @@ unsafe extern "system" fn window_controls_diag_wndproc(
         ) -> windows_sys::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
         unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) }
     };
+
+    let should_flush_overlays = windowpos_guard.can_flush_on_exit
+        && matches!(
+            msg,
+            WM_WINDOWPOSCHANGED | WM_MOVE | WM_SIZE | WM_PAINT | WM_TIMER | WM_EXITSIZEMOVE
+        );
+    drop(windowpos_guard);
+    if should_flush_overlays {
+        // Track only `WM_WINDOWPOSCHANGED` nesting (which wraps `DefWindowProcW`'s synchronous
+        // `WM_MOVE` + `WM_SIZE` pair) rather than generic `wndproc` depth: during Win32's modal
+        // `DefWindowProcW(WM_NCLBUTTONDOWN)` / `WM_SYSCOMMAND` border-resize and move loops,
+        // `WM_NCLBUTTONDOWN` stays on the call stack until mouse release while `AppCell` is not
+        // borrowed, so flushing here moves/resizes floating overlays 1:1 on every drag step.
+        super::scrim::flush_staged_customize_overlay_syncs();
+    }
 
     if msg == WM_NCLBUTTONDOWN && wparam == 2 {
         // CallWindowProcW runs the modal SC_MOVE loop until mouse-up, so clear the flag once it returns.

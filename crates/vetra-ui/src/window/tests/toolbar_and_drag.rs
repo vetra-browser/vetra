@@ -1150,3 +1150,73 @@ fn separator_line_has_uniform_horizontal_and_vertical_gaps_between_toolbar_contr
         );
     }
 }
+
+#[test]
+fn palette_drag_retains_dragged_unique_item_until_drop_preventing_mid_drag_row_jumps() {
+    use super::super::available_palette_items_with_active_drag;
+    use vetra_core::{ChromePanelConfig, PanelEdge};
+
+    // Start with 5 items in the palette (2 rows: History, Downloads, Menu, Separator, Spacer).
+    let mut panels = vec![ChromePanelConfig {
+        id: "url-bar".to_string(),
+        edge: PanelEdge::Top,
+        auto_hide: false,
+        items: vec![
+            ToolbarItem::TabStrip,
+            ToolbarItem::Back,
+            ToolbarItem::Forward,
+            ToolbarItem::Reload,
+            ToolbarItem::AddressBar,
+            ToolbarItem::WindowControls,
+        ],
+    }];
+    let before = available_palette_items_with_active_drag(&panels, true, None);
+    assert_eq!(before.len(), 5);
+
+    // Mid-drag: user drags `Menu` onto `#url-bar` (`placed = Some`), temporarily inserting `Menu`
+    // into `panels[0].items` for live toolbar preview. Palette item list MUST remain 5 items
+    // (keeping `Menu` in its slot) so the palette window does not shrink from 2 rows to 1 row mid-drag.
+    panels[0].items.push(ToolbarItem::Menu);
+    let during_drag =
+        available_palette_items_with_active_drag(&panels, true, Some(ToolbarItem::Menu));
+    assert_eq!(during_drag, before);
+
+    // Once mouse button is released (`active_palette_drag_item = None`), `Menu` leaves the palette.
+    let after_drop = available_palette_items_with_active_drag(&panels, true, None);
+    assert_eq!(after_drop.len(), 4);
+    assert!(!after_drop.contains(&ToolbarItem::Menu));
+}
+
+#[test]
+fn customize_palette_anchor_clamps_inside_narrow_resized_viewport() {
+    use crate::dialogs::{
+        CUSTOMIZE_TOOLBAR_PALETTE_WIDTH, MenuButtonIconConfig, compute_customize_palette_height,
+    };
+
+    let parent_bounds = bounds(point(px(175.0), px(80.0)), size(px(360.0), px(280.0)));
+    let parent_vp = size(px(360.0), px(280.0));
+    let bar_h = compute_customize_palette_height(5, MenuButtonIconConfig::default());
+    let anchor = VetraWindow::compute_customize_bar_anchor(
+        0,
+        parent_bounds,
+        parent_vp,
+        1.0,
+        76.0,
+        None,
+        CUSTOMIZE_TOOLBAR_PALETTE_WIDTH.min((360.0 - 16.0_f32).max(220.0)),
+        bar_h,
+    );
+    let rendered_w = vetra_core::num::i32_to_f32(anchor.anchor.2);
+    let rendered_h = vetra_core::num::i32_to_f32(anchor.anchor.3);
+    assert!(
+        anchor.local_origin.0 >= 8.0 && anchor.local_origin.0 + rendered_w <= 360.0 - 8.0 + 0.5,
+        "palette horizontally overflowed narrow viewport: x={}, w={rendered_w}",
+        anchor.local_origin.0
+    );
+    assert!(
+        anchor.local_origin.1 >= 76.0 + 8.0
+            && anchor.local_origin.1 + rendered_h <= 280.0 - 8.0 + 0.5,
+        "palette vertically overflowed short viewport: y={}, h={rendered_h}",
+        anchor.local_origin.1
+    );
+}
