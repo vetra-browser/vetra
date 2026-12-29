@@ -23,7 +23,7 @@ sha1_smol = "1.0.1"
 sha2 = "0.11.3"
 tar = "0.4.47"
 thiserror.workspace = true
-ureq = { version = "3.6.0", features = ["json", "socks-proxy"] }
+ureq = { version = "3.6.1", features = ["json", "socks-proxy"] }
 
 [lints]
 workspace = true
