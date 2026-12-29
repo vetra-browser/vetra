@@ -57,11 +57,8 @@ impl SharedDownloadsStore {
         } else {
             None
         };
-        let opened_or_acknowledged = if ev.state == DownloadState::Completed {
-            prev.as_ref().is_some_and(|r| r.opened_or_acknowledged)
-        } else {
-            false
-        };
+        let opened_or_acknowledged = ev.state == DownloadState::Completed
+            && prev.as_ref().is_some_and(|r| r.opened_or_acknowledged);
 
         let filename = if ev.suggested_name.trim().is_empty() {
             prev.as_ref()
